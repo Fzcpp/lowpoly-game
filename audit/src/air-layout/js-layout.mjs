@@ -111,7 +111,8 @@
  * - position：static / relative（left/top/right/bottom 偏移，不影响兄弟流）/ absolute（相对最近非 static
  *   祖先的 padding box，无则相对视口）/ fixed（相对视口）。absolute/fixed 的 width/height 支持
  *   left+right / top+bottom 拉伸。M605 起块流中 auto inset 的 absolute 盒按静态位置
- *   （假设在流中的位置，行内级在行内、块级在新行）放置；flex/grid 容器内与 fixed
+ *   （假设在流中的位置，行内级在行内、块级在新行）放置，出流盒不影响其后流内内容的位置；
+ *   flex/grid 容器内与 fixed
  *   仍按包含块原点回退。
  * - overflow：overflowX 或 overflowY 任一为 HIDDEN / SCROLL / AUTO / CLIP 时，该盒的 padding box
  *   成为其后代的裁剪框；后代的 `clipRect` 是祖先裁剪框逐层交集（null 表示无裁剪）。
@@ -1752,6 +1753,11 @@ function layoutInlineRun(env, items, ctx) {
 function layoutBlock(env, node, S, box, frame, contentX, contentY, contentW, definiteContentH) {
   let cursorY = contentY;
   let inlineItems = [];
+  // M605 fix (P1-1): speculative bottom of the current pending inline run,
+  // measured while registering block-level abs/fixed boxes without flushing
+  // it. Keyed by run length; reset whenever the run is really flushed.
+  let pendingRunBottom = null;
+  let pendingRunCount = -1;
   const flushInline = () => {
     if (!inlineItems.length) return;
     cursorY = layoutInlineRun(env, inlineItems, {
@@ -1762,6 +1768,8 @@ function layoutBlock(env, node, S, box, frame, contentX, contentY, contentW, def
       clipOwner: frame.clipOwner,
     });
     inlineItems = [];
+    pendingRunBottom = null;
+    pendingRunCount = -1;
   };
   const tokens = blockFlowTokens(env, node, S);
   for (let i = 0; i < tokens.length; i++) {
@@ -1770,13 +1778,23 @@ function layoutBlock(env, node, S, box, frame, contentX, contentY, contentW, def
       // M605: static position = where the box would have started in flow
       // (CSS2 §10.6.4). An inline-level abs/fixed box hypothetically sits
       // mid-line after the pending inline run; a block-level box starts a
-      // new line at the content-left edge below preceding content, so the
-      // pending run is flushed first to advance the flow cursor.
+      // new line at the content-left edge below preceding content.
+      // M605 fix (P1-1): static positions are hypothetical only — measuring
+      // must not lay out or clear the pending inline run, or in-flow content
+      // after the out-of-flow box would reflow to a new line. The block-level
+      // static Y is the bottom of the pending run as if it ended here,
+      // measured speculatively (temp abs/fixed registrations inside are
+      // discarded, matching speculativeLayout's other callers); consecutive
+      // abs boxes over an unchanged run reuse the same bottom. Both
+      // horizontal insets definite → static X unused; both vertical insets
+      // definite → static Y unused and the run is not measured at all.
       const oE = edgesFor(env, tok.node, tok.S);
-      const d = tok.S.display;
+      const oS = tok.S;
+      const d = oS.display;
       const inlineLevel = d === DISPLAY.INLINE || d === DISPLAY.INLINE_BLOCK
         || d === DISPLAY.INLINE_FLEX || d === DISPLAY.INLINE_GRID;
       let flowX;
+      let flowY = cursorY + oE.marT;
       if (inlineLevel) {
         const pendingInlineW = inlineItems.reduce((sum, it) => {
           if (it.kind === 'text') return sum + measureTextItem(env, it, contentW).width;
@@ -1785,10 +1803,26 @@ function layoutBlock(env, node, S, box, frame, contentX, contentY, contentW, def
         }, 0);
         flowX = contentX + pendingInlineW + oE.marL;
       } else {
-        flushInline();
         flowX = contentX + oE.marL;
+        const vp = env.viewport;
+        const remBase = env.rootFontSize;
+        const topV = resolveLength(oS.top, definiteContentH, oS, vp, remBase);
+        const bottomV = resolveLength(oS.bottom, definiteContentH, oS, vp, remBase);
+        if (inlineItems.length && topV == null && bottomV == null) {
+          if (pendingRunBottom == null || pendingRunCount !== inlineItems.length) {
+            pendingRunBottom = speculativeLayout(env, () => layoutInlineRun(env, inlineItems, {
+              left: contentX,
+              top: cursorY,
+              width: contentW,
+              cbH: definiteContentH,
+              clipOwner: frame.clipOwner,
+            }));
+            pendingRunCount = inlineItems.length;
+          }
+          flowY = pendingRunBottom + oE.marT;
+        }
       }
-      registerOutOfFlow(env, frame, tok.node, tok.S, { x: flowX, y: cursorY + oE.marT });
+      registerOutOfFlow(env, frame, tok.node, tok.S, { x: flowX, y: flowY });
       continue;
     }
     if (tok.kind === 'block') {

@@ -255,6 +255,62 @@ test('M605 G3: block-level abs box static left is the content edge below precedi
   assert.deepEqual([a.x, a.y], [0, 0]);
 });
 
+// M605 fix (P1-1): registering a block-level abs/fixed box must not flush
+// the pending inline run — the static position is hypothetical only
+// (CSS2 §10.6.4), and following in-flow content stays on its original line.
+
+test('M605 G3 regression: following inline-block stays on the line after text + block abs', () => {
+  const m = charMeasurer(10, 20);
+  const t = text('hello');
+  const abs = el({ position: 'absolute', width: 20, height: 20 });
+  const ib = el({ display: 'inline-block', width: 30, height: 10 });
+  const parent = el({ position: 'relative', width: 300, height: 100 }, [t, abs, ib]);
+  const root = el({ width: 400 }, [parent]);
+  const res = layout(root, { measureTextRun: m });
+  assert.deepEqual([res.nodes.get(abs).x, res.nodes.get(abs).y], [0, 20]);
+  assert.deepEqual([res.nodes.get(ib).x, res.nodes.get(ib).y], [50, 0]);
+});
+
+test('M605 G3 regression: following text stays on the line after text + anchored block abs + text', () => {
+  const m = charMeasurer(10, 20);
+  const t1 = text('aaa');
+  const abs = el({ position: 'absolute', left: 5, top: 5, width: 20, height: 20 });
+  const t2 = text('bbb');
+  const parent = el({ position: 'relative', width: 300, height: 100 }, [t1, abs, t2]);
+  const root = el({ width: 400 }, [parent]);
+  const res = layout(root, { measureTextRun: m });
+  assert.deepEqual([res.nodes.get(abs).x, res.nodes.get(abs).y], [5, 5]);
+  assert.deepEqual(res.nodes.get(t2).lines, [{ x: 30, y: 0, w: 30, h: 20 }]);
+});
+
+test('M605 G3 regression: auto-height parent is not grown by a block abs between text runs', () => {
+  const m = charMeasurer(10, 20);
+  const t1 = text('aaa');
+  const abs = el({ position: 'absolute', width: 20, height: 20 });
+  const t2 = text('bbb');
+  const parent = el({ position: 'relative', width: 300 }, [t1, abs, t2]);
+  const root = el({ width: 400 }, [parent]);
+  const res = layout(root, { measureTextRun: m });
+  assert.deepEqual([res.nodes.get(abs).x, res.nodes.get(abs).y], [0, 20]);
+  assert.deepEqual(res.nodes.get(t2).lines, [{ x: 30, y: 0, w: 30, h: 20 }]);
+  assert.equal(res.nodes.get(parent).h, 20);
+});
+
+test('M605 G3 regression: consecutive block abs boxes keep the same static position without flushing', () => {
+  const m = charMeasurer(10, 20);
+  const t1 = text('aa');
+  const abs1 = el({ position: 'absolute', width: 20, height: 20 });
+  const abs2 = el({ position: 'absolute', width: 20, height: 20 });
+  const t2 = text('bb');
+  const parent = el({ position: 'relative', width: 300 }, [t1, abs1, abs2, t2]);
+  const root = el({ width: 400 }, [parent]);
+  const res = layout(root, { measureTextRun: m });
+  assert.deepEqual([res.nodes.get(abs1).x, res.nodes.get(abs1).y], [0, 20]);
+  assert.deepEqual([res.nodes.get(abs2).x, res.nodes.get(abs2).y], [0, 20]);
+  assert.deepEqual(res.nodes.get(t2).lines, [{ x: 20, y: 0, w: 20, h: 20 }]);
+  assert.equal(res.nodes.get(parent).h, 20);
+});
+
 // ---- Guards: blockification already correct; no vertical-align contract ----
 
 test('M605 guard: blockified inline flex/grid/abs sizing stays intact', () => {
