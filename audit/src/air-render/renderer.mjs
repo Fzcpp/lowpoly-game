@@ -90,7 +90,6 @@ import {
   writeRenderInstance,
   writeInstanceWithTextShadow,
   expandGlyphTextShadowSpecs,
-  expandGlyphStrokeSpecs,
   normalizeTextStrokeSpec,
   expandBoxShadowSpecs,
   expandOutlineSpecs,
