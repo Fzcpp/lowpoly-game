@@ -26,9 +26,10 @@
  *   段的 texturedPage，最后 backdrop 段自身的 page），与普通纹理段共用同一绑定逻辑。
  * - 混合页 caller batch（M598 G4）：`batchesInfo` 给出的单个 batch 若横跨两个纹理页
  *   （`_scanBatchInstances.mixedPages`），drawPlan 按连续同页段拆分绘制（顺序不变），
- *   每段单独解析/绑定纹理；`splitBatches` 统计新增段数。batch 自带显式 texture 句柄
+ *   每段单独解析/绑定纹理；`splitBatches` 统计页切换次数。batch 自带显式 texture 句柄
  *   或 texturePage 时不拆分（调用方已声明统一绑定）。未混合页帧的绘制序列不变，
- *   `splitBatches` 为 0。
+ *   `splitBatches` 为 0。同批含 BACKDROP_BLUR（默认 program 跳过）时同样按页拆分：
+ *   backdrop 实例终止当前段并被跳过，后续段重新解析纹理。
  * - 外来 program（M598 G5）：非默认 program 同样获得标准四 uniform
  *   （uViewport/uDpr/uTexture/uGradTable；location 按 program 对象缓存于 WeakMap，
  *   缺失或不可解析时逐项跳过，绝不抛错），在 program 切换与 resize 后重应用；
@@ -389,7 +390,6 @@ export class WebGL2InstancedRenderer {
     this._scanResult = { needGrad: false, hasTextured: false, texturedPage: -1, mixedPages: false, backdropCount: 0, backdropPage: -1 };
     this._texResult = { handle: null, page: 0, missing: false };
     this._fallbackGradBuilder = new GradientTableBuilder();
-    this._pageRun = { page: -1, start: 0, count: 0 };
     this._repackBuffer = null;
     this._repackBuilder = new GradientTableBuilder();
 
@@ -1270,22 +1270,33 @@ export class WebGL2InstancedRenderer {
         if (runCount > 0) this._stats.splitBatches += runCount;
       }
 
+      const throwMissingTexture = (page) => {
+        const err = new Error(`air-render: missing WebGLTexture for texture page ${String(page)} (provide textures/textureBindings handles; numeric texturePages IDs are not handles)`);
+        err.code = RENDER_ERROR_CODES.TEXTURE_MISSING;
+        err.page = page;
+        throw err;
+      };
+
       // Backdrop instances drawn via a foreign program sample uTexture like any
       // textured quad, so a pure-backdrop batch must still resolve and bind its
       // page texture — otherwise it samples null or a stale page from a prior batch.
-      const texInfo = this._resolveBatchTexture(b, scan, textures, !skipBackdrop && scan.backdropCount > 0);
-      if (texInfo.missing) {
-        this._stats.missingTextures += 1;
-        if (this._missingTexturePolicy === 'skip') {
-          this._stats.skippedBatches += 1;
-          continue;
+      // In the split path each run re-resolves below; only the first textured run
+      // is pre-checked here so a batch whose first page is missing fails closed
+      // before any draw (throw) or skips the whole batch (skip), matching the
+      // non-split semantics.
+      const skipPrecheck = splitMixedPages && scan.hasTextured;
+      if (!skipPrecheck) {
+        const texInfo = this._resolveBatchTexture(b, scan, textures, !skipBackdrop && scan.backdropCount > 0);
+        if (texInfo.missing) {
+          this._stats.missingTextures += 1;
+          if (this._missingTexturePolicy === 'skip') {
+            this._stats.skippedBatches += 1;
+            continue;
+          }
+          throwMissingTexture(texInfo.page);
         }
-        const err = new Error(`air-render: missing WebGLTexture for texture page ${String(texInfo.page)} (provide textures/textureBindings handles; numeric texturePages IDs are not handles)`);
-        err.code = RENDER_ERROR_CODES.TEXTURE_MISSING;
-        err.page = texInfo.page;
-        throw err;
+        if (texInfo.handle) this._bindMainTexture(texInfo.handle);
       }
-      if (texInfo.handle) this._bindMainTexture(texInfo.handle);
 
       const needGrad = b.hasGradient === true || scan.needGrad;
       if (needGrad) {
@@ -1306,11 +1317,14 @@ export class WebGL2InstancedRenderer {
         gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, n);
         this._stats.drawCalls += 1;
         this._stats.instanceCount += n;
-      } else if (splitMixedPages && !skipBackdrop) {
+      } else if (splitMixedPages) {
         // G4 split path: contiguous runs keyed by textured page; non-textured
         // instances (BOX/gradients) are page-agnostic and join the current run
         // instead of forcing a split. Only a textured instance on a different
-        // page than the run's established page breaks the run.
+        // page than the run's established page breaks the run. When the
+        // backdrop-skip path is also active, a backdrop instance ends the
+        // current run and is skipped between runs (counted at the top of the
+        // batch loop), so every drawn run re-resolves its own page below.
         let i = 0;
         while (i < n) {
           let runPage = -1;
@@ -1318,17 +1332,31 @@ export class WebGL2InstancedRenderer {
           while (j < n) {
             const jBase = (first + j) * INSTANCE_STRIDE_FLOATS;
             const jKind = Math.round(uploadData[jBase + PARAMS_OFFSET]);
-            if (isTexturedRenderKind(jKind) && jKind !== RENDER_KIND.BACKDROP_BLUR) {
+            if (skipBackdrop && jKind === RENDER_KIND.BACKDROP_BLUR) break;
+            // Foreign-program split batches draw backdrop instances: a backdrop
+            // page different from the run page also breaks the run so the
+            // runScan resolution sees a single page.
+            if (!skipBackdrop && jKind === RENDER_KIND.BACKDROP_BLUR && runPage >= 0) {
+              const jPage = Math.round(uploadData[jBase + PARAMS_OFFSET + 1]);
+              if (jPage !== runPage) break;
+              runPage = jPage;
+            } else if (isTexturedRenderKind(jKind) && jKind !== RENDER_KIND.BACKDROP_BLUR) {
               const jPage = Math.round(uploadData[jBase + PARAMS_OFFSET + 1]);
               if (runPage >= 0 && jPage !== runPage) break;
               runPage = jPage;
             }
             j += 1;
           }
+          if (j === i) {
+            // Skipped backdrop instance between runs (or a page-break at the
+            // run start, which the next pass handles): advance past it.
+            i += 1;
+            continue;
+          }
           const runLen = j - i;
           if (runPage >= 0) {
             const runScan = this._scanBatchInstances(uploadData, first + i, runLen);
-            const runInfo = this._resolveBatchTexture(b, runScan, textures, false);
+            const runInfo = this._resolveBatchTexture(b, runScan, textures, !skipBackdrop && runScan.backdropCount > 0);
             if (runInfo.missing) {
               this._stats.missingTextures += 1;
               if (this._missingTexturePolicy === 'skip') {
@@ -1336,10 +1364,7 @@ export class WebGL2InstancedRenderer {
                 i = j;
                 continue;
               }
-              const err = new Error(`air-render: missing WebGLTexture for texture page ${String(runInfo.page)} (provide textures/textureBindings handles; numeric texturePages IDs are not handles)`);
-              err.code = RENDER_ERROR_CODES.TEXTURE_MISSING;
-              err.page = runInfo.page;
-              throw err;
+              throwMissingTexture(runInfo.page);
             }
             if (runInfo.handle) this._bindMainTexture(runInfo.handle);
           }

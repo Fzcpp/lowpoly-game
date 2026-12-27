@@ -32,9 +32,12 @@ No browser/Cargo/npm-install runs: pixel claims are static/mock-GL probes.
 
 1. **G4** — `drawPlan` splits a `mixedPages` caller batch into contiguous
    single-page runs (paint order preserved), resolving/binding each run's
-   page texture in turn. New stat `splitBatches` counts splits; frames that
-   never mix pages are byte-identical (stat exposed only via new counters,
-   see Self-review). Explicit `b.texture` handles still win per run.
+   page texture in turn; a mixed batch that also contains `BACKDROP_BLUR`
+   instances under the default program splits the same way, with backdrop
+   instances ending the current run and skipped between runs (review
+   round 2, P2-1). New stat `splitBatches` counts page transitions; frames
+   that never mix pages keep identical draw sequences and the stat stays
+   0. Explicit `b.texture` / `b.texturePage` still opt out of splitting.
 2. **G5** — `_useProgramTracked` now sets the four standard uniforms on
    foreign programs too (locations resolved lazily per program id and
    cached in a `WeakMap`; missing locations are skipped, never thrown).

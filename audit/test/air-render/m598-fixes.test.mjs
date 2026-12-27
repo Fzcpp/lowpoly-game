@@ -25,6 +25,10 @@ function texQuad(page, x = 0) {
   return { kind: RENDER_KIND.TEXTURE_QUAD, x, y: 0, w: 10, h: 10, texturePage: page };
 }
 
+function backdropSpec(page = 0) {
+  return { kind: RENDER_KIND.BACKDROP_BLUR, rect: [30, 0, 10, 10], color: [1, 1, 1, 1], texOrAtlasPage: page };
+}
+
 function bindsOnUnit0(gl) {
   return gl.callsOf('bindTexture')
     .filter(([target, handle]) => target === gl.TEXTURE_2D && handle && handle.kind === 'Texture')
@@ -120,6 +124,58 @@ test('M598 G4: non-textured instances inside a mixed batch do not force page spl
   // the BOX joins the page-0 run; only the page-0->page-1 transition splits
   assert.equal(s.splitBatches, 1);
   assert.equal(s.drawCalls, 2);
+});
+
+test('M598 P2-1: mixed-page batch with a backdrop instance splits per page under the default program', () => {
+  const { gl, r } = makeRenderer();
+  const tex0 = gl.createTexture();
+  const tex1 = gl.createTexture();
+  const { data } = packedInstances([texQuad(0), backdropSpec(0), texQuad(1)]);
+  r.beginFrame();
+  gl.clearCallLog();
+  const s = r.drawPlan({ instances: data, count: 3, textures: [tex0, tex1], batchesInfo: [{ firstInstance: 0, count: 3 }] });
+  r.endFrame();
+  assert.equal(s.drawCalls, 2);
+  assert.equal(s.instanceCount, 2);
+  assert.equal(s.skippedInstances, 1);
+  assert.equal(s.splitBatches, 1);
+  const draws = gl.callsOf('drawArraysInstanced');
+  assert.deepEqual(draws.map((d) => d[3]), [1, 1]);
+  const binds = bindsOnUnit0(gl).filter((h) => h === tex0 || h === tex1);
+  assert.deepEqual(binds, [tex0, tex1]);
+});
+
+test('M598 P2-1: mixed+backdrop under skip policy draws the resolvable page runs only', () => {
+  const { gl, r } = makeRenderer({ missingTexturePolicy: 'skip' });
+  const tex0 = gl.createTexture();
+  const { data } = packedInstances([texQuad(0), backdropSpec(0), texQuad(1)]);
+  r.beginFrame();
+  gl.clearCallLog();
+  const s = r.drawPlan({ instances: data, count: 3, textures: [tex0], batchesInfo: [{ firstInstance: 0, count: 3 }] });
+  r.endFrame();
+  assert.equal(s.instanceCount, 1);
+  assert.equal(s.drawCalls, 1);
+  assert.equal(s.skippedInstances, 1);
+  assert.equal(s.missingTextures, 1);
+  assert.equal(s.skippedBatches, 1);
+  const binds = bindsOnUnit0(gl).filter((h) => h === tex0);
+  assert.deepEqual(binds, [tex0]);
+});
+
+test('M598 P2-1 edge: leading backdrop does not leak the first page bind into later runs', () => {
+  const { gl, r } = makeRenderer();
+  const tex0 = gl.createTexture();
+  const tex1 = gl.createTexture();
+  const { data } = packedInstances([backdropSpec(0), texQuad(0), texQuad(1)]);
+  r.beginFrame();
+  gl.clearCallLog();
+  const s = r.drawPlan({ instances: data, count: 3, textures: [tex0, tex1], batchesInfo: [{ firstInstance: 0, count: 3 }] });
+  r.endFrame();
+  assert.equal(s.instanceCount, 2);
+  assert.equal(s.skippedInstances, 1);
+  assert.equal(s.drawCalls, 2);
+  const binds = bindsOnUnit0(gl).filter((h) => h === tex0 || h === tex1);
+  assert.deepEqual(binds, [tex0, tex1]);
 });
 
 // --- G5: foreign program uniform setup ---
