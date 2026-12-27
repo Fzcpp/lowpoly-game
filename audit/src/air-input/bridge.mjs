@@ -166,13 +166,18 @@
 
 import { VEvent } from '../air-vnode/events.mjs';
 import {
+  OVERFLOW, STYLE_U32, readStyleU32,
+} from '../air-contracts/style-contract.mjs';
+import {
   elementChainOf, normalizeRect, normalizeViewport,
 } from './geometry.mjs';
 import {
   defaultGetLayoutOf, defaultStyleOfNode, hitTestDocument, readStyleInfo,
 } from './hit-test.mjs';
 import {
-  isActivatableElement, isFocusableElement, nearestFocusable, nextTabTarget,
+  collectRadioGroupMembers,
+  isActivatableElement, isDisabledForInteraction, isFocusableElement,
+  isLabelableElement, nearestFocusable, nextTabTarget, tabIndexAttribute,
 } from './focus.mjs';
 
 export const DEFAULT_CLICK_THRESHOLD_PX = 4;
@@ -314,6 +319,7 @@ export function createAirInputBridge(options = {}) {
   const bridgeWithinNodes = new Set();
   // 最近一次桥驱动焦点的通道（'keyboard' | 'pointer'），决定 :focus-visible 模态。
   let lastFocusModality = 'keyboard';
+  let labelActivationDepth = 0;
   let focusObserverAttached = false;
   let syntheticFocusPairDepth = 0;
   let activeSet = new Set();
@@ -620,7 +626,13 @@ export function createAirInputBridge(options = {}) {
         || type === 'image' || type === 'checkbox' || type === 'radio' || type === 'file') return false;
       return true;
     }
-    try { return el.isContentEditable === true; } catch { return false; }
+    try {
+      if (el.isContentEditable === true) return true;
+      // air-vnode 不实现 isContentEditable（M664 实测 undefined）：读 contenteditable 属性
+      // （空串/true 为可编辑，"false" 明确关闭，与 focus.mjs isNaturallyFocusable 同口径）。
+      const ce = readAttrSafe(el, 'contenteditable');
+      return ce !== null && ce.trim().toLowerCase() !== 'false';
+    } catch { return false; }
   }
 
   function readAttrSafe(el, name) {
@@ -685,27 +697,32 @@ export function createAirInputBridge(options = {}) {
         bridgeFocusNodes.delete(node);
       }
     }
-    // M662：焦点环伪类与 focus 同通道对账——漂移的元素清掉伪类集合；
-    // within 若仍包含真实焦点则保留（外部 focus() 只改 activeElement 时桥不强行补齐，
-    // 仅在 activeElement 完全离开已跟踪链时清 within，避免错误残留）。
+    // :focus-visible 只挂在真实 activeElement 上（外部 focus() 漂移后立即清除）。
     for (const node of [...bridgeVisibleNodes]) {
       if (node !== active) {
         setPseudo(node, 'focus-visible', false);
         bridgeVisibleNodes.delete(node);
       }
     }
-    if (bridgeWithinNodes.size > 0) {
-      let activeWithin = false;
-      if (active) {
-        let cur = active;
-        let guard = 0;
-        while (cur && typeof cur === 'object' && cur.nodeType === 1 && guard < 100000) {
-          if (bridgeWithinNodes.has(cur)) { activeWithin = true; break; }
-          cur = cur.parentNode;
-          guard += 1;
-        }
+    // :focus-within 无模态属性（规范只取决于 activeElement 祖先链）：与真实 activeElement
+    // 祖先链精确 diff 同步——外部 node.focus() 换到同容器内其他节点时也清掉旧链上残留、
+    // 补上真实新祖先链，不再保留「仍相交」的旧集合（M671）。仍不合成外部 focus 的 :focus-visible。
+    const withinChain = new Set(active ? elementChainOf(active) : []);
+    for (const node of [...bridgeWithinNodes]) {
+      if (!withinChain.has(node)) {
+        setPseudo(node, 'focus-within', false);
+        bridgeWithinNodes.delete(node);
       }
-      if (!activeWithin) clearFocusRingPseudos();
+    }
+    for (const node of withinChain) {
+      if (!bridgeWithinNodes.has(node)) {
+        setPseudo(node, 'focus-within', true);
+        bridgeWithinNodes.add(node);
+      }
+    }
+    if (active && active !== doc.body && bridgeVisibleNodes.size > 0
+      && !hasRingPseudo(active, 'focus-visible')) {
+      bridgeVisibleNodes.clear();
     }
     syncFocusObserver();
   }
@@ -1054,101 +1071,174 @@ export function createAirInputBridge(options = {}) {
     return Math.min(Math.max(v, 0), m);
   }
 
-  function scrollableOverflowOf(node) {
+  function isStyleRecordLike(style) {
+    if (!style || typeof style !== 'object') return false;
+    if (typeof ArrayBuffer !== 'undefined') {
+      if (style instanceof ArrayBuffer) return true;
+      if (ArrayBuffer.isView(style)) return typeof style.length === 'number' && style.length >= 51;
+    }
+    return !!(style.u32 && typeof style.u32.length === 'number' && style.u32.length >= 52);
+  }
+
+  // CSS overflow 值分类：'visible' | 'clip' | 'scrollable'（auto/scroll/hidden 均可编程滚动）。
+  // 字符串支持多 token（如 VStyleDeclaration 双值简写 "auto scroll"），数值对应 OVERFLOW 枚举。
+  function overflowValueKind(value) {
+    if (typeof value === 'number' && Number.isFinite(value)) {
+      if (value === OVERFLOW.HIDDEN || value === OVERFLOW.SCROLL || value === OVERFLOW.AUTO) return 'scrollable';
+      if (value === OVERFLOW.CLIP) return 'clip';
+      if (value === OVERFLOW.VISIBLE) return 'visible';
+      return null;
+    }
+    if (typeof value === 'string') {
+      const tokens = value.trim().toLowerCase().split(/\s+/).filter(Boolean);
+      if (!tokens.length || tokens.length > 2) return null;
+      for (const t of tokens) {
+        if (t !== 'visible' && t !== 'clip' && t !== 'auto' && t !== 'scroll' && t !== 'hidden') return null;
+      }
+      // CSS Overflow 3：仅当另一轴既非 visible 也非 clip 时，visible→auto、clip→hidden（可编程滚动）。
+      if (tokens.some((t) => t === 'auto' || t === 'scroll' || t === 'hidden')) return 'scrollable';
+      return tokens[0] === 'clip' && tokens.every((t) => t === 'clip') ? 'clip' : 'visible';
+    }
+    return null;
+  }
+
+  function readAxisOverflowRaw(raw, axis) {
+    const shortKey = axis === 'x' ? 'overflowX' : 'overflowY';
+    const kebabKey = axis === 'x' ? 'overflow-x' : 'overflow-y';
+    let val = raw[shortKey];
+    if (val === undefined || val === '') val = raw[kebabKey];
+    if ((val === undefined || val === '') && typeof raw.getPropertyValue === 'function') {
+      try { val = raw.getPropertyValue(kebabKey); } catch { val = undefined; }
+    }
+    if (val !== undefined && val !== '' && val !== null) return val;
+    return raw.overflow;
+  }
+
+  function overflowAxesOf(node) {
     try {
-      const info = styleInfoOf(node);
-      // readStyleInfo 无 overflow 字段：displayNone 不相关；overflow 从样式对象直读，
-      // StyleRecord 无 overflow 槽位（仅 OVERFLOW 枚举常量），按可见处理。
       const raw = styleOf(node);
       if (!raw || typeof raw !== 'object') return null;
-      let ov = raw.overflow;
-      if (ov === undefined) ov = raw['overflow'];
-      if (typeof ov === 'string') {
-        const s = ov.trim().toLowerCase();
-        return s === 'auto' || s === 'scroll' || s === 'hidden' ? s : null;
+      if (isStyleRecordLike(raw)) {
+        const x = readStyleU32(raw, STYLE_U32.OVERFLOW_X);
+        const y = readStyleU32(raw, STYLE_U32.OVERFLOW_Y);
+        const kx = overflowValueKind(x);
+        const ky = overflowValueKind(y);
+        return { x: kx || 'visible', y: ky || 'visible' };
       }
-      if (typeof ov === 'number' && Number.isFinite(ov)) {
-        // OVERFLOW 枚举（air-contracts）：1=hidden 2=scroll 3=auto 4=clip
-        if (ov === 1) return 'hidden';
-        if (ov === 2) return 'scroll';
-        if (ov === 3) return 'auto';
-        return null;
-      }
-      void info;
-      return null;
+      const kx = overflowValueKind(readAxisOverflowRaw(raw, 'x'));
+      const ky = overflowValueKind(readAxisOverflowRaw(raw, 'y'));
+      return { x: kx || 'visible', y: ky || 'visible' };
     } catch { return null; }
+  }
+
+  function isScrollableAxis(kind) {
+    return kind === 'scrollable';
+  }
+
+  function scrollRectOf(node) {
+    return rectOf(node);
+  }
+
+  // 估算容器内容在内容坐标系中的最大右/下边界（M671：有界扫描带矩形后代，上限 4096 节点，防超深/超宽树爆炸）。
+  function contentExtentOf(container, cRect, elRect) {
+    let contentBottom = elRect.y - cRect.y + elRect.height;
+    let contentRight = elRect.x - cRect.x + elRect.width;
+    const stack = [];
+    const kids = Array.isArray(container.childNodes) ? container.childNodes : [];
+    for (let i = kids.length - 1; i >= 0; i -= 1) stack.push(kids[i]);
+    let visited = 0;
+    while (stack.length && visited < 4096) {
+      const node = stack.pop();
+      visited += 1;
+      if (!node || typeof node !== 'object') continue;
+      const r = scrollRectOf(node);
+      if (r) {
+        const bottom = r.y - cRect.y + r.height;
+        const right = r.x - cRect.x + r.width;
+        if (bottom > contentBottom) contentBottom = bottom;
+        if (right > contentRight) contentRight = right;
+      }
+      const ck = Array.isArray(node.childNodes) ? node.childNodes : [];
+      for (let i = ck.length - 1; i >= 0; i -= 1) stack.push(ck[i]);
+    }
+    return { contentBottom, contentRight };
+  }
+
+  // 容器内容坐标（未滚动布局盒）：contentPos = elRect - cRect，可见窗口 = [curScroll, curScroll + clientSize]。
+  function scrollTargetInContainer(elRect, cRect, curTop, curLeft, maxTop, maxLeft) {
+    const contentTop = elRect.y - cRect.y;
+    const contentLeft = elRect.x - cRect.x;
+    let nextTop = curTop;
+    let nextLeft = curLeft;
+    if (contentTop < curTop) {
+      nextTop = contentTop;
+    } else if (contentTop + elRect.height > curTop + cRect.height) {
+      // 目标高于可视区时对齐其上边缘，否则最小滚动露出下边缘。
+      nextTop = elRect.height > cRect.height ? contentTop : contentTop + elRect.height - cRect.height;
+    }
+    if (contentLeft < curLeft) {
+      nextLeft = contentLeft;
+    } else if (contentLeft + elRect.width > curLeft + cRect.width) {
+      nextLeft = elRect.width > cRect.width ? contentLeft : contentLeft + elRect.width - cRect.width;
+    }
+    return { top: clampScroll(nextTop, maxTop), left: clampScroll(nextLeft, maxLeft) };
+  }
+
+  function writeContainerScroll(container, top, left) {
+    let wrote = false;
+    try {
+      const beforeTop = Number(container.scrollTop);
+      container.scrollTop = top;
+      if (typeof container.scrollTop !== 'number' || !Number.isFinite(beforeTop) || Math.abs(container.scrollTop - top) <= 0.5 || container.scrollTop !== beforeTop) wrote = true;
+    } catch { /* 只读忽略 */ }
+    try {
+      const beforeLeft = Number(container.scrollLeft);
+      container.scrollLeft = left;
+      if (typeof container.scrollLeft !== 'number' || !Number.isFinite(beforeLeft) || Math.abs(container.scrollLeft - left) <= 0.5 || container.scrollLeft !== beforeLeft) wrote = true;
+    } catch { /* 只读忽略 */ }
+    return wrote;
   }
 
   function scrollIntoViewForFocus(el) {
     if (preventScrollOnFocus || !el || typeof el !== 'object') return;
-    const elRect = rectOf(el);
+    // 宿主节点实现原生 scrollIntoView 时：DOM 语义是把 el 自身滚入视野，必须调在目标 el 上
+    // （M662 误调在祖先 cur 上——cur.scrollIntoView 滚的是祖先自己）。宿主钩子抛错时回退本地滚动。
+    if (typeof el.scrollIntoView === 'function') {
+      try {
+        el.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+        return;
+      } catch { /* 钩子抛错：继续本地容器最小滚动 */ }
+    }
+    const elRect = scrollRectOf(el);
     if (!elRect) return;
-    // 祖先链向上：首个可滚动祖先（overflow auto/scroll/hidden 且内容余量可推导）滚动到
-    // 使 el 可见所需的最小滚动；找不到则视口层不做（无布局/无 viewport 尺寸时跳过）。
+    // 容器层：沿祖先链自近及远对所有可滚动祖先做最小滚动（内层先滚，外层再把内层可见区纳入）。
+    // 注意：air-vnode/LK2 布局矩形不含 scrollTop 平移，因此内层写入 scrollTop 后 elRect 不变，
+    // 外层可见性按内层容器矩形与外层偏移合并计算；无布局矩形时跳过对应祖先。
     let cur = el.parentNode;
     let guard = 0;
-    const viewport = resolveViewport();
     while (cur && typeof cur === 'object' && cur.nodeType === 1 && guard < 100000) {
       guard += 1;
-      const overflow = scrollableOverflowOf(cur);
-      if (overflow) {
-        const cRect = rectOf(cur);
+      const axes = overflowAxesOf(cur);
+      if (axes && (isScrollableAxis(axes.x) || isScrollableAxis(axes.y))) {
+        const cRect = scrollRectOf(cur);
         if (cRect) {
-          const scrolling = overflow !== 'hidden';
-          // 当前滚动偏移：节点自有 scrollTop/scrollLeft（air-vnode 存储字段）；缺省 0。
-          let curTop = 0; let curLeft = 0;
-          try { curTop = Number(cur.scrollTop) || 0; } catch { curTop = 0; }
-          try { curLeft = Number(cur.scrollLeft) || 0; } catch { curLeft = 0; }
-          // el 在容器内容坐标中的位置：布局矩形为文档坐标，容器可见区左上为
-          // cRect 左上（文档坐标）；内容坐标 = 文档坐标 - cRect + scroll。
-          const contentTop = elRect.y - cRect.y + curTop;
-          const contentLeft = elRect.x - cRect.x + curLeft;
-          // 内容尺寸余量：仅当子元素文档矩形超出容器盒时才有余量（air-vnode
-          // scrollWidth 恒等于 client，无内容度量——不伪造，超出部分视为不可滚）。
-          let contentBottom = contentTop;
-          let contentRight = contentLeft;
-          try {
-            const kids = Array.isArray(cur.childNodes) ? cur.childNodes : [];
-            for (const kid of kids) {
-              const kr = rectOf(kid);
-              if (!kr) continue;
-              contentBottom = Math.max(contentBottom, kr.y - cRect.y + curTop + kr.height);
-              contentRight = Math.max(contentRight, kr.x - cRect.x + curLeft + kr.width);
+          let curTop = 0;
+          let curLeft = 0;
+          try { const v = Number(cur.scrollTop); if (Number.isFinite(v)) curTop = v; } catch { curTop = 0; }
+          try { const v = Number(cur.scrollLeft); if (Number.isFinite(v)) curLeft = v; } catch { curLeft = 0; }
+          const ext = contentExtentOf(cur, cRect, elRect);
+          const maxScrollTop = isScrollableAxis(axes.y) ? Math.max(0, ext.contentBottom - cRect.height) : 0;
+          const maxScrollLeft = isScrollableAxis(axes.x) ? Math.max(0, ext.contentRight - cRect.width) : 0;
+          if (maxScrollTop > 0 || maxScrollLeft > 0) {
+            const target = scrollTargetInContainer(elRect, cRect, curTop, curLeft, maxScrollTop, maxScrollLeft);
+            if (target.top !== curTop || target.left !== curLeft) {
+              writeContainerScroll(cur, target.top, target.left);
             }
-          } catch { /* 子矩形读取失败按 el 自身盒 */ }
-          const maxScrollTop = Math.max(0, contentBottom - cRect.height);
-          const maxScrollLeft = Math.max(0, contentRight - cRect.width);
-          if (!scrolling || (maxScrollTop <= 0 && maxScrollLeft <= 0)) {
-            cur = cur.parentNode;
-            continue;
           }
-          const nextTop = elRect.y < cRect.y ? curTop - (cRect.y - elRect.y)
-            : (elRect.y + elRect.height > cRect.y + cRect.height
-              ? curTop + (elRect.y + elRect.height - (cRect.y + cRect.height)) : curTop);
-          const nextLeft = elRect.x < cRect.x ? curLeft - (cRect.x - elRect.x)
-            : (elRect.x + elRect.width > cRect.x + cRect.width
-              ? curLeft + (elRect.x + elRect.width - (cRect.x + cRect.width)) : curLeft);
-          const clampedTop = clampScroll(nextTop, maxScrollTop);
-          const clampedLeft = clampScroll(nextLeft, maxScrollLeft);
-          // 优先节点自有 scrollIntoView 元素钩子（宿主桥接实现提供时）：
-          // air-vnode 节点无此方法，此分支仅在宿主节点实现时生效（不伪造）。
-          if (typeof cur.scrollIntoView === 'function') {
-            try { cur.scrollIntoView({ block: 'nearest', inline: 'nearest' }); } catch { /* 钩子失败回退直写 */ 
-              try { cur.scrollTop = clampedTop; } catch { /* 只读忽略 */ }
-              try { cur.scrollLeft = clampedLeft; } catch { /* 只读忽略 */ }
-            }
-            return;
-          }
-          try { cur.scrollTop = clampedTop; } catch { /* 只读忽略 */ }
-          try { cur.scrollLeft = clampedLeft; } catch { /* 只读忽略 */ }
-          return;
         }
       }
       cur = cur.parentNode;
     }
-    // 视口层：仅当 viewport 有正尺寸且 el 在视口外时——air-vnode 无文档滚动模型
-    // 可写（doc 无 scrollTop），按「无模型不伪造」跳过，仅保留容器层滚动。
-    void viewport;
   }
 
   function focusElement(el, relatedTarget = null, modality = 'pointer') {
@@ -1157,7 +1247,14 @@ export function createAirInputBridge(options = {}) {
     if (!isFocusableElement(el, { isExcluded: isStyleExcluded })) return false;
     reconcileFocusPseudo();
     const prev = activeElementNode();
-    if (prev === el) return false;
+    if (prev === el) {
+      // 目标已是当前焦点（如单元素页 Tab 环绕）：键盘通道仍按模态更新 :focus-visible（M671）。
+      if (modality === 'keyboard' && lastFocusModality !== 'keyboard') {
+        lastFocusModality = 'keyboard';
+        syncFocusRingPseudos(el, lastFocusModality);
+      }
+      return false;
+    }
     lastFocusModality = modality === 'keyboard' ? 'keyboard' : 'pointer';
     let prevFocused = null;
     if (prev && prev !== doc.body) {
@@ -1195,10 +1292,275 @@ export function createAirInputBridge(options = {}) {
     return true;
   }
 
+  // ---- label / checkbox / radio 默认激活（M671） ----
+  function tagUpper(el) {
+    return el && typeof el === 'object' ? String(el.tagName || el.nodeName || '').toUpperCase() : '';
+  }
+
+  function inputTypeLower(el) {
+    if (tagUpper(el) !== 'INPUT') return '';
+    return String(readAttrSafe(el, 'type') || el.type || 'text').trim().toLowerCase();
+  }
+
+  function rootNodeOf(node) {
+    let cur = node;
+    let guard = 0;
+    while (cur && cur.parentNode && guard < 100000) { cur = cur.parentNode; guard += 1; }
+    return cur || doc;
+  }
+
+  function findByIdInTree(root, id) {
+    if (!id) return null;
+    // 优先文档 id 索引 O(1) 命中；未命中或宿主文档无 _idIndex 时做一次有界前序扫描（首个树序匹配）。
+    if (doc && doc._idIndex instanceof Map) {
+      const set = doc._idIndex.get(id);
+      if (set && set.size) {
+        let best = null;
+        for (const n of set) {
+          if (!n || typeof n !== 'object' || !connectedToDoc(n)) continue;
+          if (!best) { best = n; continue; }
+          const c = compareTreePosition(best, n);
+          if (c > 0) best = n;
+        }
+        if (best) return best;
+      }
+    }
+    const stack = [root];
+    let guard = 0;
+    while (stack.length && guard < 200000) {
+      const node = stack.pop();
+      guard += 1;
+      if (!node || typeof node !== 'object') continue;
+      if (node.nodeType === 1 && readAttrSafe(node, 'id') === id) return node;
+      const kids = Array.isArray(node.childNodes) ? node.childNodes : [];
+      for (let i = kids.length - 1; i >= 0; i -= 1) stack.push(kids[i]);
+    }
+    return null;
+  }
+
+  function compareTreePosition(a, b) {
+    if (a === b) return 0;
+    const chainA = [];
+    const chainB = [];
+    let cur = a;
+    let guard = 0;
+    while (cur && guard < 100000) { chainA.push(cur); cur = cur.parentNode; guard += 1; }
+    cur = b;
+    guard = 0;
+    while (cur && guard < 100000) { chainB.push(cur); cur = cur.parentNode; guard += 1; }
+    let i = chainA.length - 1;
+    let j = chainB.length - 1;
+    while (i >= 0 && j >= 0 && chainA[i] === chainB[j]) { i -= 1; j -= 1; }
+    if (i < 0) return -1;
+    if (j < 0) return 1;
+    const kids = Array.isArray(chainA[i + 1].childNodes) ? chainA[i + 1].childNodes : [];
+    return kids.indexOf(chainA[i]) - kids.indexOf(chainB[j]);
+  }
+
+  function firstLabelableDescendant(label) {
+    const stack = [];
+    const pushKids = (node) => {
+      const kids = Array.isArray(node.childNodes) ? node.childNodes : [];
+      for (let i = kids.length - 1; i >= 0; i -= 1) stack.push(kids[i]);
+    };
+    pushKids(label);
+    let guard = 0;
+    while (stack.length && guard < 200000) {
+      const node = stack.pop();
+      guard += 1;
+      if (!node || typeof node !== 'object' || node.nodeType !== 1) continue;
+      if (tagUpper(node) === 'LABEL') continue; // 嵌套 label 不互抢（非规范内容，按各自最近 label 归属）
+      if (isLabelableElement(node)) return node;
+      pushKids(node);
+    }
+    return null;
+  }
+
+  function labeledControlOf(label) {
+    if (!label || typeof label !== 'object') return null;
+    const forAttr = readAttrSafe(label, 'for');
+    if (forAttr !== null) {
+      // HTML label `for`：精确 id 匹配（不 trim），首个匹配元素必须是 labelable，否则无 labeled control。
+      const found = findByIdInTree(rootNodeOf(label), forAttr);
+      return found && isLabelableElement(found) ? found : null;
+    }
+    return firstLabelableDescendant(label);
+  }
+
+  // HTML 简化 interactive content 判定（用于 label 激活边界：事件目标位于其他 interactive 后代内时 label 不动作）。
+  function isInteractiveContentElement(el) {
+    if (!el || typeof el !== 'object' || el.nodeType !== 1) return false;
+    const tag = tagUpper(el);
+    if (tag === 'LABEL') return false; // 由最近 label 归属逻辑处理，不作为阻断外层的 interactive 后代
+    if (tag === 'A' || tag === 'AREA') return readAttrSafe(el, 'href') !== null;
+    if (tag === 'BUTTON' || tag === 'SELECT' || tag === 'TEXTAREA' || tag === 'SUMMARY') return true;
+    if (tag === 'INPUT') return inputTypeLower(el) !== 'hidden';
+    if (tabIndexAttribute(el) !== null) return true;
+    if (readAttrSafe(el, 'contenteditable') !== null) return true;
+    const role = readAttrSafe(el, 'role');
+    return role !== null && role.trim().toLowerCase() === 'button';
+  }
+
+  function nearestLabelActivationTarget(start) {
+    // 从事件目标上溯：若先遇到其他 interactive 元素则返回 null（label 对其不动作）；先遇到 label 则返回该 label。
+    let cur = start;
+    let guard = 0;
+    while (cur && typeof cur === 'object' && cur.nodeType === 1 && guard < 100000) {
+      const tag = tagUpper(cur);
+      if (tag === 'LABEL') return cur;
+      if (isInteractiveContentElement(cur)) return null;
+      cur = cur.parentNode;
+      guard += 1;
+    }
+    return null;
+  }
+
   function focusOrBlurFromTarget(target) {
-    const focusable = nearestFocusable(target, { isExcluded: isStyleExcluded });
-    if (focusable) return focusElement(focusable);
+    // 与 nearestFocusable 相同的向上扫描，但在路径上遇到 `<label>` 时先聚焦其 labeled control（M671 LB-1）；
+    // 若 target 位于 label 内其他可聚焦元素（如 label 内的 button）上，则优先该内层可聚焦元素。
+    // disabled fieldset 内（首 legend 外）的 label 不聚焦其 control（LB-3），继续向祖先找可聚焦元素。
+    let cur = target;
+    let guard = 0;
+    while (cur && typeof cur === 'object' && cur.nodeType !== 9 && guard < 100000) {
+      if (cur.nodeType === 1) {
+        if (tagUpper(cur) === 'LABEL') {
+          const control = labeledControlOf(cur);
+          if (control && connectedToDoc(control) && !isDisabledForInteraction(cur)
+            && !isDisabledForInteraction(control)
+            && isFocusableElement(control, { isExcluded: isStyleExcluded })) {
+            return focusElement(control, null, 'pointer');
+          }
+          // label 无可用 labeled control：跳过 label 本身继续向祖先找可聚焦元素（保持旧行为）。
+        } else if (isFocusableElement(cur, { isExcluded: isStyleExcluded })) {
+          return focusElement(cur, null, 'pointer');
+        }
+      }
+      cur = cur.parentNode;
+      guard += 1;
+    }
     return blurActiveElement();
+  }
+
+  function setCheckedProperty(node, value) {
+    try { node.checked = value; } catch { /* 宿主只读属性忽略 */ }
+  }
+
+  function isNodeChecked(node) {
+    try { return node.checked === true; } catch { return false; }
+  }
+
+  function setRadioSelection(target, members) {
+    // 只改 checkedness，不发事件；事件由调用方按是否发生实际变化决定是否发 input/change。
+    let changed = false;
+    if (!isNodeChecked(target)) {
+      setCheckedProperty(target, true);
+      changed = true;
+    }
+    for (const m of members) {
+      if (m !== target && isNodeChecked(m)) setCheckedProperty(m, false);
+    }
+    return changed;
+  }
+
+  function fireInputAndChange(target) {
+    if (!connectedToDoc(target)) return;
+    const inEv = buildEvent('input', { bubbles: true, cancelable: false, detail: 0, timeStamp: now() });
+    inEv.composed = true;
+    dispatchEventSafe(target, inEv);
+    const chEv = buildEvent('change', { bubbles: true, cancelable: false, detail: 0, timeStamp: now() });
+    dispatchEventSafe(target, chEv);
+  }
+
+  // 完整 DOM 激活顺序（HTML legacy-pre-activation → 派发 click → 未取消则 activation behavior 发 input/change，
+  // 取消则 legacy-canceled-activation 回滚 checkedness）。label 转发点击也走这里，reentrancy 深度上限 8。
+  function dispatchClickWithDefaultAction(target, ev, norm, modality, depth, countKeyboard) {
+    if (labelActivationDepth >= 8) {
+      dispatchEventSafe(target, ev);
+      return !ev.defaultPrevented;
+    }
+    labelActivationDepth += 1;
+    try {
+      const type = inputTypeLower(target);
+      const canPreToggle = (type === 'checkbox' || type === 'radio')
+        && connectedToDoc(target) && !isDisabledForInteraction(target);
+      let prevChecked = false;
+      let prevRadioChecked = null;
+      let radioMembers = null;
+      if (canPreToggle) {
+        prevChecked = isNodeChecked(target);
+        if (type === 'checkbox') {
+          setCheckedProperty(target, !prevChecked);
+          try { if ('indeterminate' in target) target.indeterminate = false; } catch { /* 忽略 */ }
+        } else {
+          radioMembers = collectRadioGroupMembers(target);
+          prevRadioChecked = null;
+          for (const m of radioMembers) {
+            if (m !== target && isNodeChecked(m)) { prevRadioChecked = m; break; }
+          }
+          setRadioSelection(target, radioMembers);
+        }
+      }
+      dispatchEventSafe(target, ev);
+      if (countKeyboard) stats.keyboardClicks += 1;
+      else stats.clicks += 1;
+      if (ev.defaultPrevented) {
+        // legacy-canceled-activation 回滚 checkedness。
+        if (canPreToggle && type === 'checkbox') {
+          setCheckedProperty(target, prevChecked);
+        } else if (canPreToggle && type === 'radio' && radioMembers) {
+          setCheckedProperty(target, prevChecked);
+          for (const m of radioMembers) {
+            if (m !== target) setCheckedProperty(m, m === prevRadioChecked);
+          }
+        }
+        return false;
+      }
+      if (canPreToggle) {
+        const changed = type === 'checkbox' ? isNodeChecked(target) !== prevChecked : (prevRadioChecked !== target);
+        if (connectedToDoc(target)) {
+          if (type === 'checkbox') {
+            fireInputAndChange(target);
+          } else if (changed && isNodeChecked(target)) {
+            fireInputAndChange(target);
+          }
+        }
+      }
+      // label 激活行为：对非 interactive 后代的 label 点击聚焦并转发 click 到 labeled control。
+      const label = (modality === 'label-internal' || isDisabledForInteraction(target))
+        ? null
+        : nearestLabelActivationTarget(target);
+      if (label && connectedToDoc(label) && !isDisabledForInteraction(label)) {
+        const control = labeledControlOf(label);
+        if (control && control !== target && connectedToDoc(control) && !isDisabledForInteraction(control)) {
+          if (isFocusableElement(control, { isExcluded: isStyleExcluded })) {
+            focusElement(control, label, modality);
+          }
+          const nextEv = buildEvent('click', {
+            bubbles: true,
+            cancelable: true,
+            detail: 0,
+            x: 0,
+            y: 0,
+            button: 0,
+            buttons: 0,
+            timeStamp: norm && norm.timeStamp !== undefined ? norm.timeStamp : now(),
+            ctrlKey: !!(norm && norm.ctrlKey),
+            shiftKey: !!(norm && norm.shiftKey),
+            altKey: !!(norm && norm.altKey),
+            metaKey: !!(norm && norm.metaKey),
+            fromKeyboard: modality === 'keyboard',
+          });
+          dispatchClickWithDefaultAction(control, nextEv, norm, 'label-internal', depth + 1, false);
+        }
+      }
+      return true;
+    } finally {
+      labelActivationDepth -= 1;
+    }
+  }
+
+  function nearestFocusableFallback(start) {
+    return nearestFocusable(start, { isExcluded: isStyleExcluded });
   }
 
   // ---- 输入归一化 ----
@@ -1341,9 +1703,7 @@ export function createAirInputBridge(options = {}) {
       metaKey: norm.metaKey,
       timeStamp,
     });
-    dispatchEventSafe(target, ev);
-    stats.clicks += 1;
-    return !ev.defaultPrevented;
+    return dispatchClickWithDefaultAction(target, ev, norm, 'pointer', 0, false);
   }
 
   // ---- 指针通道 ----
@@ -1994,9 +2354,48 @@ export function createAirInputBridge(options = {}) {
       timeStamp: norm.timeStamp,
       fromKeyboard: true,
     });
-    dispatchEventSafe(el, ev);
-    stats.keyboardClicks += 1;
-    return !ev.defaultPrevented;
+    return dispatchClickWithDefaultAction(el, ev, norm, 'keyboard', 0, true);
+  }
+
+  // 键盘通道模态提升（M671 FV-3）：桥驱动焦点的元素首次收到非修饰键 keydown 时
+  // 按 keyboard 模态补齐 :focus-visible（含文本类之外的普通按钮）。
+  function promoteKeyboardModality(el) {
+    if (!el || !bridgeFocusNodes.has(el)) return;
+    if (lastFocusModality === 'keyboard' && hasRingPseudo(el, 'focus-visible')) return;
+    lastFocusModality = 'keyboard';
+    syncFocusRingPseudos(el, 'keyboard');
+  }
+
+  function isRadioArrowKey(key) {
+    return key === 'ArrowDown' || key === 'ArrowRight' || key === 'ArrowUp' || key === 'ArrowLeft';
+  }
+
+  // Radio 方向键导航（M671 RK-1）：同组内按树序环绕到下一个可交互成员，聚焦并选中它，
+  // 变化时在新选成员上派发 input/change。无其他成员或移动失败时不动作。
+  function moveRadioSelectionByArrow(current, key) {
+    const forward = key === 'ArrowDown' || key === 'ArrowRight';
+    const members = collectRadioGroupMembers(current);
+    if (members.length < 2) return false;
+    const idx = members.indexOf(current);
+    if (idx < 0) return false;
+    let next = null;
+    for (let step = 1; step < members.length; step += 1) {
+      const cand = forward
+        ? members[(idx + step) % members.length]
+        : members[(((idx - step) % members.length) + members.length) % members.length];
+      if (!cand || cand === current) continue;
+      if (!connectedToDoc(cand) || isDisabledForInteraction(cand)) continue;
+      if (!isFocusableElement(cand, { isExcluded: isStyleExcluded })) continue;
+      next = cand;
+      break;
+    }
+    if (!next) return false;
+    const wasChecked = isNodeChecked(next);
+    focusElement(next, current, 'keyboard');
+    if (doc.activeElement !== next) return false;
+    const changed = setRadioSelection(next, members);
+    if (changed && !wasChecked && isNodeChecked(next)) fireInputAndChange(next);
+    return true;
   }
 
   function handleKey(norm, phase) {
@@ -2025,10 +2424,16 @@ export function createAirInputBridge(options = {}) {
     if (phase === 'keydown' && !ev.defaultPrevented) {
       if (norm.key === 'Tab') {
         if (moveFocusByTab(norm.shiftKey ? -1 : 1)) stats.tabMoves += 1;
+      } else if (isRadioArrowKey(norm.key) && activeFocusable
+        && inputTypeLower(active) === 'radio' && !norm.ctrlKey && !norm.altKey && !norm.metaKey) {
+        if (!moveRadioSelectionByArrow(active, norm.key)) promoteKeyboardModality(active);
       } else if (isActivationKey(norm.key, norm.code) && !norm.repeat) {
         if (activeFocusable && isActivatableElement(active)) {
           dispatchKeyboardClick(active, norm);
         }
+      } else if (norm.key && norm.key !== 'Shift' && norm.key !== 'Control'
+        && norm.key !== 'Alt' && norm.key !== 'Meta' && activeFocusable) {
+        promoteKeyboardModality(active);
       }
     }
     stats[phase] += 1;
