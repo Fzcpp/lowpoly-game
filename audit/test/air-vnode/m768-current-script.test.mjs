@@ -236,6 +236,142 @@ test('parsed scripts carry reflections and can drive currentScript directly', ()
   assert.equal(doc.currentScript, null);
 });
 
+test('out-of-order async settle removes own frames by identity (no leak, value/rejection identity kept)', async () => {
+  const doc = createVirtualDocument();
+  const a = doc.createElement('script');
+  const b = doc.createElement('script');
+  let releaseA;
+  let releaseB;
+  const gateA = new Promise((r) => { releaseA = r; });
+  const gateB = new Promise((r) => { releaseB = r; });
+  const pA = doc.withCurrentScript(a, async () => { await gateA; return 'A'; });
+  const pB = doc.withCurrentScript(b, async () => { await gateB; return 'B'; });
+  // LIFO-held stack is [A, B]; settle A first (out of nested order).
+  releaseA();
+  assert.equal(await pA, 'A');
+  // A's frame is gone; B's later frame still shows (resync, no leak).
+  assert.equal(doc.currentScript, b);
+  releaseB();
+  assert.equal(await pB, 'B');
+  assert.equal(doc.currentScript, null);
+  assert.equal(doc._currentScript, null);
+  assert.equal(doc._currentScriptStack.length, 0);
+
+  // Rejections keep identity too, also out of order.
+  const boomA = new Error('A boom');
+  const boomB = new Error('B boom');
+  let rA2;
+  let rB2;
+  const gA2 = new Promise((r) => { rA2 = r; });
+  const gB2 = new Promise((r) => { rB2 = r; });
+  const qA = doc.withCurrentScript(a, async () => { await gA2; throw boomA; });
+  const qB = doc.withCurrentScript(b, async () => { await gB2; throw boomB; });
+  rA2();
+  await assert.rejects(qA, (err) => err === boomA);
+  rB2();
+  await assert.rejects(qB, (err) => err === boomB);
+  assert.equal(doc.currentScript, null);
+  assert.equal(doc._currentScriptStack.length, 0);
+});
+
+test('unawaited import settles importer while nested null module frame is on top', async () => {
+  const doc = createVirtualDocument();
+  const classic = doc.createElement('script');
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  // Importer (classic) returns a promise that settles when gate opens; inside,
+  // a dynamic import was started without await, so a null module frame (held
+  // by its own withCurrentScript below) settled after the importer. Remove by
+  // identity must not strand the classic frame.
+  let moduleSeen = 'unset';
+  let importSettled = false;
+  const importPromise = (async () => { await gate; moduleSeen = doc.currentScript; })();
+  const importer = doc.withCurrentScript(classic, async () => {
+    void importPromise.then(() => { importSettled = true; });
+    return 'importer-done';
+  });
+  // Simulate the module evaluation's null frame held across its own settle:
+  const moduleOuter = doc.withCurrentScript(null, async () => {
+    await gate;
+    return 'mod';
+  });
+  release();
+  assert.equal(await importer, 'importer-done');
+  assert.equal(await moduleOuter, 'mod');
+  assert.equal(importSettled, true);
+  await importPromise;
+  assert.equal(moduleSeen, null);
+  assert.equal(doc.currentScript, null);
+  assert.equal(doc._currentScriptStack.length, 0);
+});
+
+test('fn that already exited its own frame: settle keeps original value/error', async () => {
+  const doc = createVirtualDocument();
+  const s = doc.createElement('script');
+  // Sync: fn manually exits, wrapper's settle must not re-exit/mask.
+  const v = doc.withCurrentScript(s, () => {
+    doc.exitScript(s);
+    return 7;
+  });
+  assert.equal(v, 7);
+  assert.equal(doc.currentScript, null);
+  assert.equal(doc._currentScriptStack.length, 0);
+
+  const boom = new Error('sync original');
+  assert.throws(() => doc.withCurrentScript(s, () => {
+    doc.exitScript(s);
+    throw boom;
+  }), (err) => err === boom);
+  assert.equal(doc._currentScriptStack.length, 0);
+
+  // Async: fn exits before returning its promise's value.
+  const va = await doc.withCurrentScript(s, async () => {
+    doc.exitScript(s);
+    return 'async kept';
+  });
+  assert.equal(va, 'async kept');
+  assert.equal(doc.currentScript, null);
+  assert.equal(doc._currentScriptStack.length, 0);
+});
+
+test('manual exitScript keeps strict-LIFO TypeError semantics', () => {
+  const doc = createVirtualDocument();
+  const a = doc.createElement('script');
+  const b = doc.createElement('script');
+  doc.enterScript(a);
+  doc.enterScript(b);
+  assert.throws(() => doc.exitScript(a), TypeError);
+  assert.equal(doc.currentScript, b);
+  assert.equal(doc._currentScriptStack.length, 2);
+  assert.equal(doc.exitScript(b), b === doc._currentScript ? a : a);
+  assert.equal(doc.exitScript(a), null);
+  assert.equal(doc._currentScriptStack.length, 0);
+});
+
+test('HTML script adopted into SVG subtree loses reflection surface', () => {
+  const doc = createVirtualDocument();
+  const s = doc.createElement('script');
+  s.setAttribute('src', 'x.js');
+  s.setAttribute('defer', '');
+  // Surface exists while HTML-owned.
+  assert.equal(s.src, 'x.js');
+  assert.equal(s.defer, true);
+  // Adopt into an SVG subtree (createElement wrapper, un-fixed namespace).
+  const svg = doc.createElement('svg');
+  svg.appendChild(s);
+  assert.equal(s._svgNamespace, true);
+  assert.equal(s.src, undefined);
+  assert.equal(s.type, undefined);
+  assert.equal(s.async, undefined);
+  assert.equal(s.defer, undefined);
+  assert.equal(s.noModule, undefined);
+  // Writing through attributes still works; reflections stay gone.
+  s.setAttribute('src', 'y.js');
+  assert.equal(s.src, undefined);
+  // And the stack normalizes this former HTML script to a null frame.
+  assert.equal(doc.withCurrentScript(s, () => doc.currentScript), null);
+});
+
 test('cloneNode keeps the script reflections (attributes are the state)', () => {
   const doc = createVirtualDocument();
   const s = doc.createElement('script');

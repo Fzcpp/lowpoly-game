@@ -148,7 +148,7 @@ throwing script; module entry and a dynamically imported dependency
 observe `null`; a classic script that `await import()`s a module sees
 its own element before the import and `null` inside the module.
 
-## Tests (new: `test/air-vnode/m768-current-script.test.mjs`, 11 tests)
+## Tests (`test/air-vnode/m768-current-script.test.mjs`, 16 tests)
 
 - Null outside execution; read-only assignment (idle and active).
 - Sync exposure + return passthrough + `_currentScript` cache sync;
@@ -165,6 +165,9 @@ its own element before the import and `null` inside the module.
   `undefined` surface.
 - Parsed-document drive (host-style loop over `doc.scripts`).
 - Clone keeps reflections and can sit on the stack.
+- R2: out-of-order async settle by identity (value + rejection identity,
+  no leak); unawaited-import pattern; `fn` already exiting its frame;
+  strict-LIFO manual pairing; SVG-adoption reflection drop.
 
 Mutation teeth: removing the stack push in `withCurrentScript` turns
 the exposure tests red (`currentScript` stays `null`); removing the
@@ -177,8 +180,9 @@ checks turns the normalization/cross-document tests red; removing
 - Baseline before fixes: `node --test test/air-vnode/*.test.mjs` =
   304 pass / 0 fail.
 - New file: 11 pass / 0 fail.
-- Directed: `node --test test/air-vnode/*.test.mjs` = **315 pass /
-  0 fail, exit 0** (304 baseline + 11 new).
+- Directed: `node --test test/air-vnode/*.test.mjs` = 315 pass /
+  0 fail, exit 0 at R1 (304 baseline + 11 new); **320 pass / 0 fail,
+  exit 0 after the R2 fix** (+5 settle/adoption tests, same file).
 - Neighbours (unchanged code paths, regression check):
   air-webhost 254/254 exit 0; air-input 242/242; air-style 373/373;
   air-layout 447/447; air-canvas-host 260/260; air-sample-runner
@@ -197,6 +201,34 @@ checks turns the normalization/cross-document tests red; removing
   (no `node:` imports / DOM globals / codegen in runtime sources)
   passes within the 315. Full `npm test` not run (directed module
   suites per mission scope).
+
+## Round 2 fix (review p1-1)
+
+The round-1 review showed `withCurrentScript`'s settle path delegated to
+the strict-LIFO `exitScript`, so an out-of-order settle (overlapping
+evaluations, or an unawaited dynamic `import()` settling the importer
+while a nested `null` module frame is still on top) threw the mismatch
+`TypeError`, leaked the wrapper's frame permanently, and replaced the
+settled value/error. Fixed in `document.mjs`: the settle handlers (sync
+return, catch, thenable both branches) now remove the wrapper's own
+topmost frame by identity (`_removeOwnCurrentScriptFrame`:
+`lastIndexOf` + `splice`) and resync `_currentScript`; value/error
+identity is now preserved in every settle order, including when `fn`
+already called `exitScript` itself. Manual `enterScript`/`exitScript`
+keep strict-LIFO `TypeError` semantics (locked by test). The optional
+SVG-adoption nit was also fixed in `nodes.mjs`: an HTML `<script>`
+adopted into an SVG subtree (`_adoptNamespace(true)`) now drops its
+reflection properties, matching parsed/`createElementNS` SVG scripts.
+
+New/updated tests (5, in `m768-current-script.test.mjs`): overlapping
+async evaluations settling out of order (value + rejection identity,
+stack empty afterwards); unawaited-import pattern (importer settles
+while a nested `null` module frame is on top); `fn` exiting its own
+frame (sync throw/value and async value keep identity); strict-LIFO
+manual pairing; SVG-adoption reflection drop.
+
+Verification: `node --test test/air-vnode/*.test.mjs` =
+**320 pass / 0 fail, exit 0** (315 R1 + 5 new).
 
 ## Follow-ups left open
 

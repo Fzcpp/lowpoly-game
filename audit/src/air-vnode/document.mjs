@@ -9,6 +9,9 @@
  * 脚本时用 withCurrentScript(el, fn) 包裹求值（栈式：嵌套推入/弹出、异常与
  * 异步在途均在 finally 恢复、非 script 元素归一化为 null、跨文档入栈拒绝），
  * 或用 enterScript(el)/exitScript(el) 成对手动入栈/出栈（出栈不匹配时抛错）。
+ * withCurrentScript 的 settle（同步返回/抛错/thenable 结算）按身份摘除自身帧
+ * （lastIndexOf+splice），容忍乱序 settle 与 fn 内手动 exitScript——值/错误身份
+ * 不被栈错掩盖；手动 exitScript 保持严格 LIFO 语义不变。
  * _currentScriptStack 为内部栈、_currentScript 为内部当前值（只读面勿直写）。
  *
  * 文档面安全默认：hidden=false、visibilityState='visible'、fullscreenElement=null、
@@ -176,6 +179,14 @@ export class VirtualDocument extends VNode {
     stack.pop();
     return this._syncCurrentScript();
   }
+  /** Remove this wrapper's own topmost frame (if still present), then resync. */
+  _removeOwnCurrentScriptFrame(accepted) {
+    if (!this._currentScriptStack) this._currentScriptStack = [];
+    const stack = this._currentScriptStack;
+    const idx = stack.lastIndexOf(accepted);
+    if (idx >= 0) stack.splice(idx, 1);
+    return this._syncCurrentScript();
+  }
   withCurrentScript(el, fn) {
     if (typeof fn !== 'function') throw new TypeError('withCurrentScript requires a function');
     const accepted = this._acceptedCurrentScript(el);
@@ -184,14 +195,14 @@ export class VirtualDocument extends VNode {
       const result = fn();
       if (result && typeof result.then === 'function') {
         return result.then(
-          (value) => { this.exitScript(accepted); return value; },
-          (err) => { this.exitScript(accepted); throw err; },
+          (value) => { this._removeOwnCurrentScriptFrame(accepted); return value; },
+          (err) => { this._removeOwnCurrentScriptFrame(accepted); throw err; },
         );
       }
-      this.exitScript(accepted);
+      this._removeOwnCurrentScriptFrame(accepted);
       return result;
     } catch (err) {
-      this.exitScript(accepted);
+      this._removeOwnCurrentScriptFrame(accepted);
       throw err;
     }
   }

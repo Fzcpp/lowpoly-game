@@ -3061,6 +3061,13 @@ export class VElement extends VNode {
       const entries = [...this._attrs.entries()];
       this._attrs.clear();
       for (const [k, v] of entries) this._attrs.set(canonicalAttrName(k, true), v);
+      // M768 R2 nit: an HTML <script> adopted into SVG loses the script
+      // reflection surface (parsed / createElementNS SVG scripts never get one).
+      if (this._tagLower === 'script') {
+        for (const prop of ['src', 'type', 'async', 'defer', 'noModule']) {
+          try { delete this[prop]; } catch { /* non-configurable: leave readable */ }
+        }
+      }
     }
   }
   _isSvgContext() {
