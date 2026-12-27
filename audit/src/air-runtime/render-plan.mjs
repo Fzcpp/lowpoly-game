@@ -3047,7 +3047,10 @@ export function normalizeBoxExtras(raw) {
     animation: typeof raw.animation === 'string' ? raw.animation : null,
     transition: typeof raw.transition === 'string' ? raw.transition : null,
     backgroundLayers: Array.isArray(backgroundLayersRaw) ? cloneExtraValue(backgroundLayersRaw) : null,
-    textGradient: (raw.textGradient && typeof raw.textGradient === 'object' && !Array.isArray(raw.textGradient)) ? cloneExtraValue(raw.textGradient) : null,
+    // M791-R2: no `textGradient` key here. The strict contracts validator does not declare a
+    // BoxExtras field by that name, so emitting it (cloned or null) breaks strict validation of
+    // legitimate normalized output (M775). The clipped-text glyph fill still resolves an explicit
+    // record from the raw extras via mergeBoxExtrasFields below; only the normalized record omits it.
     backgroundClip: normalizeBackgroundClip(raw.backgroundClip !== undefined ? raw.backgroundClip : raw.background_clip),
     textFillColor: normalizeTextFillColor(raw.textFillColor !== undefined ? raw.textFillColor : raw.text_fill_color),
     textStroke: normalizeTextStrokeRecord(raw.textStroke !== undefined ? raw.textStroke : raw.text_stroke),
@@ -3118,8 +3121,14 @@ function mergeBoxExtrasFields(explicit, extras) {
   if (backgroundLayers === null && box && Array.isArray(box.backgroundLayers)) backgroundLayers = box.backgroundLayers;
   // M791: the gradient source rides the same explicit > extras merge as backgroundLayers so the clip:text
   // glyph fill can be resolved at the element visit even when the layer list comes from a provider.
+  // M791-R2: the extras record is read raw (not via normalizeBoxExtras) because the normalized record
+  // no longer carries `textGradient` (undeclared in the strict contracts validator); only plain-object
+  // records are accepted, matching explicitBoxFieldsFromStyle.
   let textGradientSource = explicit.textGradient !== undefined ? explicit.textGradient : null;
-  if (textGradientSource === null && box && box.textGradient !== null && box.textGradient !== undefined) textGradientSource = box.textGradient;
+  if (textGradientSource === null && extras && typeof extras === 'object' && !Array.isArray(extras)
+    && extras.textGradient && typeof extras.textGradient === 'object' && !Array.isArray(extras.textGradient)) {
+    textGradientSource = cloneExtraValue(extras.textGradient);
+  }
   let textStroke = explicit.textStroke !== undefined ? explicit.textStroke : null;
   if (textStroke === null && box && box.textStroke) textStroke = box.textStroke;
   let backgroundClip = explicit.backgroundClip !== undefined ? explicit.backgroundClip : null;

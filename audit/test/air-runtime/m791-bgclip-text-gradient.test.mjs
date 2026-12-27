@@ -7,6 +7,7 @@ import assert from 'node:assert/strict';
 
 import { RENDER_KIND, createStyleRecord } from '../../src/air-contracts/index.mjs';
 import { buildRenderPlan, normalizeStyle, normalizeBoxExtras } from '../../src/air-runtime/render-plan.mjs';
+import { validateBoxExtrasRecord } from '../../src/air-contracts/side-records.mjs';
 
 let __id = 1;
 function el(tagName, opts = {}) {
@@ -287,19 +288,44 @@ test('M791 pseudo placeholder samples the gradient at the content center', () =>
   assert.ok(mirrored.textGradient);
 });
 
-test('M791 normalizeBoxExtras / normalizeStyle carry textGradient with precedence', () => {
-  const extras = normalizeBoxExtras({
+test('M791 normalizeBoxExtras omits textGradient; raw-extras merge still resolves it', () => {
+  // M791-R2 (rev-m791-r1 p2): normalizeBoxExtras must NOT emit `textGradient` — the strict
+  // contracts validator does not declare it, so the field broke strict validation of legitimate
+  // normalized output (M775). The merge still reads the raw extras record so the explicit ->
+  // extras precedence for the glyph fill keeps working.
+  const rawExtras = {
     backgroundClip: 'text',
     textGradient: { kind: 'linear', angle: 90, stops: [{ offset: 0, color: [0, 0, 0, 1] }] },
-  });
-  assert.ok(extras.textGradient);
-  assert.equal(extras.textGradient.kind, 'linear');
-  const merged = normalizeStyle({}, null, extras);
+  };
+  const extras = normalizeBoxExtras(rawExtras);
+  assert.equal('textGradient' in extras, false, 'normalized extras omit textGradient');
+  const merged = normalizeStyle({}, null, rawExtras);
   assert.ok(merged.textGradient);
+  assert.equal(merged.textGradient.kind, 'linear');
   const explicit = normalizeStyle({
     textGradient: { kind: 'radial', angle: 0, stops: [{ offset: 0, color: [1, 1, 1, 1] }] },
-  }, null, extras);
+  }, null, rawExtras);
   assert.equal(explicit.textGradient.kind, 'radial', 'explicit style wins over extras');
+  const noExplicit = normalizeStyle({}, null, extras);
+  assert.equal(noExplicit.textGradient, null, 'already-normalized extras carry no textGradient');
+});
+
+test('M791-R2 normalizeBoxExtras output passes strict contract validation (declared fields)', () => {
+  // Regression teeth for the R1 p2: before this, `props` below included `textGradient`
+  // unconditionally and validateBoxExtrasRecord(strict) rejected it as undeclared.
+  // Re-adding the field to normalizeBoxExtras turns this test red.
+  assert.equal(validateBoxExtrasRecord(normalizeBoxExtras({ objectFit: 'fill' }), { strict: true }).ok, true);
+  assert.equal(validateBoxExtrasRecord(normalizeBoxExtras({
+    backgroundClip: 'text',
+    textGradient: { kind: 'linear', angle: 90, stops: [{ offset: 0, color: [0, 0, 0, 1] }] },
+  }), { strict: true }).ok, true);
+  // Teeth check: the validator still catches genuinely undeclared fields.
+  const bad = validateBoxExtrasRecord(
+    { ...normalizeBoxExtras({ objectFit: 'fill' }), textGradient: null },
+    { strict: true },
+  );
+  assert.equal(bad.ok, false, 'validator still rejects undeclared textGradient');
+  assert.ok(bad.errors.some((e) => e.includes('textGradient')), 'error names the field');
 });
 
 test('M791 gradient glyph colors are cloned per item (no aliasing)', () => {
