@@ -63,6 +63,63 @@ test('host resize with unchanged viewport is skipped: no resize dispatch, no lay
   }
 });
 
+test('readLiveViewport divergence does not drop a real host resize to the host size', async () => {
+  const resized = [];
+  const html = '<html><body><div id="content"></div><script>watch</script></body></html>';
+  const evaluator = createRecordingEvaluator({
+    run(record) {
+      record.win.addEventListener('resize', () => {
+        resized.push([record.win.innerWidth, record.win.innerHeight, record.win.devicePixelRatio]);
+      });
+    },
+  });
+  const envBundle = createFakeEnv();
+  const hostBundle = createFakeHost({ gl: envBundle.gl, width: 1000, height: 900, dpr: 1 });
+  const stubAssembly = createStubAssemblyFactory();
+  const boot = createAirGameBoot({
+    env: envBundle.env,
+    host: hostBundle.host,
+    baseUrl: undefined,
+    viewport: { width: 800, height: 600, dpr: 1 },
+    options: {
+      html,
+      evaluator: evaluator.evaluate,
+      deps: { createAssembly: stubAssembly },
+    },
+  });
+  try {
+    await boot.init();
+    const record = stubAssembly.instances[0].record;
+    const layoutCallsAfterInit = record.layoutTreeCalls;
+
+    // Explicit boot viewport (800x600) differs from host.getViewport() (1000x900).
+    // readLiveViewport() paths sync the closure viewport to the host size without applying it:
+    // boot.viewport, virtual window innerWidth and the screen canvas stay at 800x600.
+    boot.inputBridge.getState();
+    assert.deepEqual(boot.getViewport(), { width: 1000, height: 900, dpr: 1 });
+    assert.deepEqual(boot.viewport, { width: 800, height: 600, dpr: 1 });
+    assert.equal(boot.window.innerWidth, 800);
+    assert.equal(boot.screenCanvas.style.width, '800px');
+
+    // A real host resize to the host size must still be applied, not skipped as "unchanged".
+    hostBundle.emitResize({ width: 1000, height: 900, dpr: 1 });
+    assert.deepEqual(resized, [[1000, 900, 1]]);
+    assert.deepEqual(boot.viewport, { width: 1000, height: 900, dpr: 1 });
+    assert.equal(boot.window.innerWidth, 1000);
+    assert.equal(boot.window.innerHeight, 900);
+    assert.equal(boot.screenCanvas.style.width, '1000px');
+    assert.equal(boot.screenCanvas.style.height, '900px');
+    assert.equal(record.layoutTreeCalls, layoutCallsAfterInit + 1, 'changed applied viewport refreshes layout once');
+
+    // The ResizeObserver echo of the now-applied viewport is skipped again.
+    hostBundle.emitResize({ width: 1000, height: 900, dpr: 1 });
+    assert.deepEqual(resized, [[1000, 900, 1]]);
+    assert.equal(record.layoutTreeCalls, layoutCallsAfterInit + 1);
+  } finally {
+    boot.dispose();
+  }
+});
+
 test('host resize with changed dimensions or dpr still updates viewport, dispatches resize and lays out once', async () => {
   const { boot, resized, hostBundle, stubAssembly } = makeResizeBoot();
   try {
