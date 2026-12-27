@@ -55,6 +55,13 @@
 // doc-sourced entry resolves through the doc cache and fails closed with
 // ERR_AIR_TEXTURE_IMAGE_MISSING when the doc no longer resolves it.
 //
+// Metrics (M661, additive): getStats() additionally reports cumulative
+// uploads (fresh creates + in-place pixel updates + forced re-uploads),
+// releases (entry drops via release/releasePage/syncFromDoc/dispose), and
+// dedupeHits (identical-fingerprint sync short-circuits). Page lookups go
+// through a page->src index maintained by publish/unpublish, so allocation
+// and per-page operations are O(1)-ish rather than linear scans.
+//
 // Entry lifecycle is explicit: the uploader never evicts on its own. Callers
 // release with release(src) / releaseAll() / dispose(), or prune entries
 // whose src left the doc cache with syncFromDoc(). syncFromDoc only prunes
@@ -191,12 +198,16 @@ export function createImageResourceUploader(options = {}) {
   const gl = options.gl !== undefined && options.gl !== null ? options.gl : null;
 
   const entries = new Map();
+  const pageToSrc = new Map();
   const errors = new Map();
   const resourceMap = new Map();
   let generation = 0;
   let disposed = false;
   let doc = null;
   let unsubscribeDirty = null;
+  let uploadCount = 0;
+  let releaseCount = 0;
+  let dedupeHitCount = 0;
 
   function ensureTextureManager() {
     if (textureManager) return textureManager;
@@ -243,22 +254,18 @@ export function createImageResourceUploader(options = {}) {
   }
 
   // Lowest-free page allocation from startPage over the live entry pages.
-  // entries.size is capped by maxEntries, so the worst case is a bounded
-  // maxEntries scan per allocation (no unbounded growth under churn).
+  // pageToSrc is kept in sync by publish/unpublish (the single choke points
+  // for entry visibility), so allocation and page lookups stay O(1)-ish
+  // instead of rescanning every live entry per call (bounded by maxEntries).
   function allocatePage() {
-    const used = new Set();
-    for (const candidate of entries.values()) used.add(candidate.page);
     let page = startPage;
-    while (used.has(page)) page += 1;
+    while (pageToSrc.has(page)) page += 1;
     return page;
   }
 
   function entryByPage(page) {
-    // Linear scan over live entries (bounded by maxEntries); pages are unique.
-    for (const candidate of entries.values()) {
-      if (candidate.page === page) return candidate;
-    }
-    return null;
+    const src = pageToSrc.get(page);
+    return src === undefined ? null : (entries.get(src) || null);
   }
 
   function unknownPageError(page) {
@@ -283,6 +290,7 @@ export function createImageResourceUploader(options = {}) {
   }
 
   function publish(entry) {
+    pageToSrc.set(entry.page, entry.src);
     entry.resource = Object.freeze({
       image: entry.image,
       width: entry.width,
@@ -298,6 +306,9 @@ export function createImageResourceUploader(options = {}) {
   }
 
   function unpublish(entry) {
+    if (pageToSrc.get(entry.page) === entry.src) {
+      pageToSrc.delete(entry.page);
+    }
     if (resourceMap.get(entry.src) === entry.resource) {
       resourceMap.delete(entry.src);
     }
@@ -308,6 +319,7 @@ export function createImageResourceUploader(options = {}) {
     entry.texId = null;
     unpublish(entry);
     entries.delete(entry.src);
+    releaseCount += 1;
   }
 
   function recordError(src, err) {
@@ -354,6 +366,7 @@ export function createImageResourceUploader(options = {}) {
     // share the fingerprint with the last upload, and only an explicit
     // refresh request can tell them apart from an unchanged upload.
     if (existing && !(opts && opts.force) && fingerprintEqual(existing.fingerprint, fingerprint)) {
+      dedupeHitCount += 1;
       existing.pinnedExplicit = sourceOrigin === 'explicit';
       existing.fromDoc = sourceOrigin === 'doc';
       errors.delete(src);
@@ -378,6 +391,7 @@ export function createImageResourceUploader(options = {}) {
       } catch (err) {
         throw recordError(src, err);
       }
+      uploadCount += 1;
       existing.fingerprint = fingerprint;
       existing.image = normalized.image;
       existing.lastDecoded = rawEntry;
@@ -415,6 +429,7 @@ export function createImageResourceUploader(options = {}) {
     }
 
     if (existing) {
+      uploadCount += 1;
       unpublish(existing);
       releaseTex(existing.texId);
       existing.texId = texId;
@@ -445,6 +460,7 @@ export function createImageResourceUploader(options = {}) {
       pinnedExplicit: sourceOrigin === 'explicit',
       resource: null,
     };
+    uploadCount += 1;
     entries.set(src, entry);
     errors.delete(src);
     publish(entry);
@@ -798,12 +814,7 @@ export function createImageResourceUploader(options = {}) {
     getTextureHandle(srcOrPage) {
       let entry = null;
       if (typeof srcOrPage === 'number') {
-        for (const candidate of entries.values()) {
-          if (candidate.page === srcOrPage) {
-            entry = candidate;
-            break;
-          }
-        }
+        entry = entryByPage(srcOrPage);
       } else if (srcOrPage !== undefined && srcOrPage !== null) {
         entry = entries.get(String(srcOrPage)) || null;
       }
@@ -833,6 +844,9 @@ export function createImageResourceUploader(options = {}) {
         startPage,
         maxEntries,
         errors: errors.size,
+        uploads: uploadCount,
+        releases: releaseCount,
+        dedupeHits: dedupeHitCount,
         disposed,
       };
     },
