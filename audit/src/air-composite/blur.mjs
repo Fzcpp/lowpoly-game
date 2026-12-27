@@ -650,17 +650,30 @@ export function computeBackdropComposite({
   coverage = 1,
   opacity = 1,
 } = {}) {
-  const t = clamp01(Number(tintColor[3]) || 0);
-  const k = clamp01(Number(coverage) || 0) * clamp01(opacity === undefined ? 1 : (Number(opacity) || 0));
+  // M826: JS reference must agree with the shader path for null/garbage
+  // channels instead of coercing them to 0 via `|| 0` (which also turned an
+  // explicit `opacity: null` into 0). Missing (undefined/null) coverage
+  // keeps the documented default of 1; missing opacity keeps 1; present
+  // non-finite tint/bg/coverage/opacity fail closed.
+  const finiteChannel = (value, label) => {
+    const n = Number(value);
+    if (!Number.isFinite(n)) throw new RangeError(`computeBackdropComposite: ${label} must be finite, got ${String(value)}`);
+    return n;
+  };
+  const channel = (value, label) => (value === undefined || value === null ? 0 : finiteChannel(value, label));
+  const t = clamp01(channel(tintColor[3], 'tintColor alpha'));
+  const coverageValue = coverage === undefined || coverage === null ? 1 : finiteChannel(coverage, 'coverage');
+  const opacityValue = opacity === undefined || opacity === null ? 1 : finiteChannel(opacity, 'opacity');
+  const k = clamp01(coverageValue) * clamp01(opacityValue);
   const inv = 1 - t;
-  const bgR = Number(bg[0]) || 0;
-  const bgG = Number(bg[1]) || 0;
-  const bgB = Number(bg[2]) || 0;
-  const bgA = Number(bg[3]) || 0;
+  const bgR = channel(bg[0], 'bg[0]');
+  const bgG = channel(bg[1], 'bg[1]');
+  const bgB = channel(bg[2], 'bg[2]');
+  const bgA = channel(bg[3], 'bg[3]');
   return [
-    ((Number(tintColor[0]) || 0) * t + bgR * inv) * k,
-    ((Number(tintColor[1]) || 0) * t + bgG * inv) * k,
-    ((Number(tintColor[2]) || 0) * t + bgB * inv) * k,
+    (channel(tintColor[0], 'tintColor[0]') * t + bgR * inv) * k,
+    (channel(tintColor[1], 'tintColor[1]') * t + bgG * inv) * k,
+    (channel(tintColor[2], 'tintColor[2]') * t + bgB * inv) * k,
     (t + bgA * inv) * k,
   ];
 }
@@ -1488,8 +1501,11 @@ export function runBackdropPass(options = {}) {
       ? vpRaw[3]
       : undefined;
 
+  // M826: an explicit null opacity previously threw (Number(null) === 0 is
+  // finite, so it silently composited at 0). Missing (undefined/null) keeps
+  // the default of 1, matching computeBackdropComposite and the pass layer.
   let opacity = 1;
-  if (options.opacity !== undefined) {
+  if (options.opacity !== undefined && options.opacity !== null) {
     opacity = Number(options.opacity);
     if (!Number.isFinite(opacity)) {
       throw new RangeError(`runBackdropPass: opacity must be finite, got ${String(options.opacity)}`);

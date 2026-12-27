@@ -1696,6 +1696,13 @@ export function createBackdropBlurPass(options = {}) {
     for (const key of ['sourceBounds', 'sourceWidth', 'sourceHeight', 'targetOriginX', 'targetOriginY']) {
       if (ctx[key] !== undefined && mergedOpts[key] === undefined) mergedOpts[key] = ctx[key];
     }
+    // M826: ctx-level blur controls. `apply()` already honors these via call
+    // opts and the pipeline forwards the call-opts forms, but `composite(ctx)`
+    // hosts pass them on the ctx object (like scroll/viewport above), so
+    // merge them here too; explicit call opts keep precedence.
+    for (const key of ['tintColor', 'earlyRelease', 'levels', 'algorithm']) {
+      if (ctx[key] !== undefined && mergedOpts[key] === undefined) mergedOpts[key] = ctx[key];
+    }
     if (mergedOpts.backdropItems === undefined && ctx.backdropItems !== undefined) mergedOpts.backdropItems = ctx.backdropItems;
     if (mergedOpts.backdropBlurs === undefined && ctx.backdropBlurs !== undefined) mergedOpts.backdropBlurs = ctx.backdropBlurs;
     return apply(plan, mergedOpts);
@@ -1789,6 +1796,16 @@ export function createBackdropBlurPass(options = {}) {
         if (mergedOpts.backdropItems === undefined && presentCtx && presentCtx.backdropItems !== undefined) mergedOpts.backdropItems = presentCtx.backdropItems;
         if (mergedOpts.backdropBlurs === undefined && presentCtx && presentCtx.backdropBlurs !== undefined) mergedOpts.backdropBlurs = presentCtx.backdropBlurs;
         if (mergedOpts.phase === undefined && presentCtx && presentCtx.phase !== undefined) mergedOpts.phase = presentCtx.phase;
+        // M826: keep present(ctx, opts) ctx-level blur controls reachable,
+        // mirroring composite(ctx) above. `earlyRelease` stays forced false
+        // so the snapshot texture outlives the present pass.
+        for (const key of ['tintColor', 'levels', 'algorithm', 'targetViewport', 'targetOriginX', 'targetOriginY',
+          'sourceBounds', 'sourceWidth', 'sourceHeight', 'scrollX', 'scrollY', 'maskOffsetX', 'maskOffsetY']) {
+          if (mergedOpts[key] === undefined && presentCtx && presentCtx[key] !== undefined) mergedOpts[key] = presentCtx[key];
+        }
+        if (mergedOpts.clipRect === undefined && mergedOpts.clip === undefined && presentCtx && presentCtx.clipRect !== undefined) {
+          mergedOpts.clipRect = presentCtx.clipRect;
+        }
         let result = null;
         let caught = null;
         try {

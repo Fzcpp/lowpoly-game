@@ -45,19 +45,6 @@ function identityMatrix() {
   return [1, 0, 0, 0, 1, 0, 0, 0, 1];
 }
 
-export function multiplyColorMatrices(a, b) {
-  const out = new Array(9);
-  for (let r = 0; r < 3; r += 1) {
-    for (let c = 0; c < 3; c += 1) {
-      out[r * 3 + c] =
-        a[r * 3] * b[c] +
-        a[r * 3 + 1] * b[3 + c] +
-        a[r * 3 + 2] * b[6 + c];
-    }
-  }
-  return out;
-}
-
 function finiteStepArray(value, length, label) {
   if (!Array.isArray(value) && !ArrayBuffer.isView(value)) {
     throw new TypeError(`${label} must be an array`);
@@ -70,6 +57,21 @@ function finiteStepArray(value, length, label) {
     if (!Number.isFinite(n)) throw new RangeError(`${label}[${index}] must be finite`);
     return n;
   });
+}
+
+export function multiplyColorMatrices(a, b) {
+  const left = finiteStepArray(a, 9, 'multiplyColorMatrices: a');
+  const right = finiteStepArray(b, 9, 'multiplyColorMatrices: b');
+  const out = new Array(9);
+  for (let r = 0; r < 3; r += 1) {
+    for (let c = 0; c < 3; c += 1) {
+      out[r * 3 + c] =
+        left[r * 3] * right[c] +
+        left[r * 3 + 1] * right[3 + c] +
+        left[r * 3 + 2] * right[6 + c];
+    }
+  }
+  return out;
 }
 
 /**
@@ -219,7 +221,18 @@ export function buildFilterState(filter, options = {}) {
   const steps = [];
   // opacity() never consumes a matrix step and is folded even past the 8-matrix-step truncation
   // (baseline folds every opacity() before checking steps.length >= FILTER_MAX_OPS).
-  let filterAlpha = opts.opacity !== undefined ? clamp01(Number(opts.opacity) || 0) : 1;
+  // M826: a present-but-undefined/null/non-finite/garbage opacity option
+  // previously folded to alpha 0 (Number(x) || 0), silently blanking the
+  // filter. Missing opacity defaults to 1; present non-finite fails closed
+  // like descriptor/step alpha validation elsewhere in this module.
+  let filterAlpha = 1;
+  if (opts.opacity !== undefined && opts.opacity !== null) {
+    const opacityValue = Number(opts.opacity);
+    if (!Number.isFinite(opacityValue)) {
+      throw new RangeError(`buildFilterState: opacity option must be finite, got ${String(opts.opacity)}`);
+    }
+    filterAlpha = clamp01(opacityValue);
+  }
   for (const fn of rawFunctions) {
     if (fn.name !== 'opacity') continue;
     filterAlpha *= filterMatrixFor('opacity', fn.value).alpha;
