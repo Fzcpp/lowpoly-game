@@ -192,7 +192,10 @@
  * the renderer's per-frame state caches so the next drawPlan re-applies
  * viewport/blend/caps/VAO/program/uniforms/textures (and endFrame restores the pre-frame
  * context snapshot). Host font registration + shared-context `texImage*` source unwrapping are
- * recorded in diagnostics (`glSourceUnwrap`).
+ * recorded in diagnostics (`glSourceUnwrap`). A rendered `webgl2-3d` frame counts into
+ * `frames.sharedGlFrames` (and `frames.sharedGlPresentedFrames` = presenter presents +
+ * shared-context frames) and flushes the shared context once; the canvas2d presenter counters
+ * (`uploadedFrames` / `presentedFrames`) intentionally stay zero in `webgl2-3d` (M609).
  *
  * Pure JS: zero Node imports, no ambient host globals (window/document/fetch/globalThis are
  * reached only through the injected env/options/deps), no eval / Function constructor.
@@ -265,12 +268,16 @@ const QUIET_CANCEL_FRAME = () => {};
 const MAX_RECORDED_ERRORS = 100;
 
 // Default WebGL2 attributes for an owned host: 3D games render to the default framebuffer
-// (Three.js `renderer.render`), which needs a depth buffer, and request antialiasing. Game
-// `canvas.getContext('webgl2', attrs)` requests and explicit `options.contextAttributes`
-// override these before the shared context is created.
+// (Three.js `renderer.render`), which needs a depth buffer, and request antialiasing. The
+// drawing buffer is preserved by default (M609): game and AIR1 UI overlay share one default
+// framebuffer that is read back asynchronously (canvas `toDataURL` and compositor screenshots
+// taken after the frame), so a non-preserved buffer can be cleared before the readback lands
+// and yield an empty capture. Game `canvas.getContext('webgl2', attrs)` requests and explicit
+// `options.contextAttributes` override these before the shared context is created.
 const BOOT_WEBGL2_CONTEXT_ATTRIBUTES = Object.freeze({
   depth: true,
   antialias: true,
+  preserveDrawingBuffer: true,
 });
 const WEBGL2_BOOLEAN_ATTRIBUTE_KEYS = Object.freeze([
   'alpha', 'depth', 'stencil', 'antialias', 'premultipliedAlpha',
@@ -635,6 +642,7 @@ export function createAirGameBoot(input = {}) {
     uploadedFrames: 0,
     presentCalls: 0,
     presentedFrames: 0,
+    sharedGlFrames: 0,
     presentSkipped: 0,
     presentErrors: 0,
     compositeCalls: 0,
@@ -2444,6 +2452,21 @@ export function createAirGameBoot(input = {}) {
       const rendered = !!(assemblyResult && assemblyResult.rendered === true);
       if (rendered) {
         renderedFrames += 1;
+        if (resolvedMode === 'webgl2-3d') {
+          // Game 3D pass + AIR1 overlay both landed on the shared default framebuffer:
+          // count the frame as presented on the shared context (the canvas2d presenter
+          // counters stay zero in this mode by construction, M609) and submit the queued
+          // commands so an immediate compositor/`toDataURL` readback sees a complete frame.
+          stats.sharedGlFrames += 1;
+          const sharedGl = sharedGlState.gl;
+          if (sharedGl && typeof sharedGl.flush === 'function') {
+            try {
+              sharedGl.flush();
+            } catch (err) {
+              pushError({ phase: 'gl-flush', message: errorMessage(err) });
+            }
+          }
+        }
         if (docSync && typeof docSync.markStylesResolved === 'function') docSync.markStylesResolved();
       } else if (assemblyResult && assemblyResult.error) {
         pushError({ phase: 'assembly-frame', message: String(assemblyResult.error), code: assemblyResult.code || null, timestamp: ts });
@@ -3315,6 +3338,8 @@ export function createAirGameBoot(input = {}) {
         uploadedFrames: stats.uploadedFrames,
         presentCalls: stats.presentCalls,
         presentedFrames: stats.presentedFrames,
+        sharedGlFrames: stats.sharedGlFrames,
+        sharedGlPresentedFrames: stats.presentedFrames + stats.sharedGlFrames,
         presentSkipped: stats.presentSkipped,
         presentErrors: stats.presentErrors,
         compositeCalls: stats.compositeCalls,
