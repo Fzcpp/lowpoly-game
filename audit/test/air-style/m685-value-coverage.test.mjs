@@ -165,6 +165,33 @@ test('m685 resolver resolves hsl gradient stops and border oklch shorthand', () 
   assert.ok(Math.abs(readStyleF32(brec, STYLE_U32.BORDER_COLOR_G)) <= 0.02);
 });
 
+test('m685-r1 backdrop blur slot finds blur() anywhere in the chain (F1)', () => {
+  const a = el('div', { style: { backdropFilter: 'brightness(1) blur(6px)' } });
+  const b = el('div', { style: { backdropFilter: 'contrast(2) opacity(0.5) blur(6px)' } });
+  const c = el('div', { style: { backdropFilter: 'blur(4px) brightness(2)' } });
+  const d = el('div', { style: { backdropFilter: 'brightness(1) blur(calc(2px + 3px))' } });
+  const { resolver, res } = resolve([a, b, c, d]);
+  assert.deepEqual(resolver.getBoxExtras(a)?.backdropFilter, [
+    { type: 'brightness', value: 1 },
+    { type: 'blur', value: 6 },
+  ]);
+  assert.equal(readStyleF32(res.styles.get(a), STYLE_U32.BACKDROP_BLUR), 6);
+  assert.equal(readStyleF32(res.styles.get(b), STYLE_U32.BACKDROP_BLUR), 6);
+  assert.equal(readStyleF32(res.styles.get(c), STYLE_U32.BACKDROP_BLUR), 4);
+  assert.equal(readStyleF32(res.styles.get(d), STYLE_U32.BACKDROP_BLUR), 5);
+});
+
+test('m685-r1 matrix/matrix3d accept scientific-notation factors (F2)', () => {
+  assert.deepEqual(parseTransform('matrix(1e2, 0, 0, 1, 0, 0)'), [100, 0, 0, 1, 0, 0]);
+  assert.deepEqual(parseTransform('matrix(1E1, 0, 0, 2.5e-1, 1e1, -2e0)'), [10, 0, 0, 0.25, 10, -2]);
+  assert.deepEqual(
+    parseTransform('matrix3d(1e0, 0, 0, 0, 0, 1e0, 0, 0, 0, 0, 1, 0, 5, 6, 0, 1)'),
+    [1, 0, 0, 1, 5, 6],
+  );
+  assert.equal(parseTransform('matrix(1e400, 0, 0, 1, 0, 0)'), null);
+  assert.equal(parseTransform('matrix(1e, 0, 0, 1, 0, 0)'), null);
+});
+
 test('m685 repeated new-form parsing stays correct (linear scan)', () => {
   for (let i = 0; i < 500; i += 1) {
     colorNear(parseColor('hsl(0 100% 50%)'), { r: 1, g: 0, b: 0, a: 1 }, 1e-9);

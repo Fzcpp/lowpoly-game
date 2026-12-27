@@ -501,6 +501,7 @@ const FONT_SIZE_KEYWORDS = Object.freeze({
 const BORDER_WIDTH_KEYWORDS = Object.freeze({ thin: 1, medium: 3, thick: 5 });
 
 const NUMBER_RE = /^[+-]?(?:\d+\.?\d*|\.\d+)$/;
+const TRANSFORM_NUMBER_RE = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/;
 
 function normalizeViewport(viewport) {
   const v = viewport && typeof viewport === 'object' ? viewport : {};
@@ -1014,7 +1015,7 @@ function parseScaleFactor(raw, ctx) {
     const n = parseFloat(s.slice(0, -1));
     return Number.isFinite(n) ? n / 100 : null;
   }
-  if (NUMBER_RE.test(s)) {
+  if (TRANSFORM_NUMBER_RE.test(s)) {
     const n = Number(s);
     return Number.isFinite(n) ? n : null;
   }
@@ -2387,9 +2388,9 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
     const s = backdropRaw.trim().toLowerCase();
     if (s === 'none') writeStyleF32(rec, STYLE_U32.BACKDROP_BLUR, 0);
     else {
-      const blurMatch = /^blur\(/i.exec(backdropRaw.trim());
+      const blurMatch = /blur\(/i.exec(backdropRaw);
       if (blurMatch) {
-        const argStart = blurMatch[0].length + (backdropRaw.length - backdropRaw.trimStart().length);
+        const argStart = blurMatch.index + blurMatch[0].length;
         let depth = 1;
         let argEnd = -1;
         for (let i = argStart; i < backdropRaw.length; i += 1) {
