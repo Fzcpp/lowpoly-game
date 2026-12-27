@@ -111,8 +111,19 @@
  * re-exports are rejected at link time only against statically known exports,
  * and `export *` ambiguity is approximated by counting distinct source URLs
  * (two star sources that resolve the same origin binding are treated as
- * ambiguous); top-level await and import maps are unsupported, and the only
- * honored import attribute is `type: "json"`.
+ * ambiguous); import maps are unsupported, and the only
+ * honored import attribute is `type: "json"`. An empty attribute clause
+ * (`with {}`) is accepted and records no attribute type.
+ *
+ * Top-level await is supported: a top-level `await` expression (or `for await`
+ * loop) outside any function/method/class-field scope makes the emitted
+ * wrapper an async function (`await` inside nested async/async-generator
+ * functions, getters, methods, `await using` or as an ordinary identifier
+ * does not). The host awaits the evaluator result, so dependents, later
+ * entry scripts and lifecycle only proceed after it settles; a rejection
+ * surfaces like any other evaluation throw. `await` in class field
+ * initializers (including computed class keys) stays a syntax error at the
+ * evaluator, matching native.
  * Dynamic imports are serialized per run in call order and share the static
  * module cache (a failed target is cached and re-rejects for later callers);
  * they are not listed in the static `dependencies` metadata, matching ESM.
@@ -1154,6 +1165,26 @@ function scanModuleSyntax(tokens) {
   return { hasImportMeta, hasDynamicImport, hasStaticImport, hasExport, dynamicImports, importMetaRanges };
 }
 
+function hasTopLevelAwait(tokens) {
+  for (let i = 0; i < tokens.length; i += 1) {
+    const tok = tokens[i];
+    if (tok.type !== 'ident' || tok.value !== 'await' || isAfterDot(tokens, i)) continue;
+    if (isIdentToken(tokens[i + 1], 'using')) continue;
+    const prev = tokens[i - 1];
+    if (prev && prev.type === 'ident' && prev.value === 'for') continue;
+    let brace = null;
+    for (let j = i - 1; j >= 0; j -= 1) {
+      const back = tokens[j];
+      if (back.templateId !== tok.templateId) continue;
+      if (back.type === 'punct' && back.value === '}') break;
+      if (back.type === 'punct' && back.value === '{') { brace = back; break; }
+    }
+    if (brace && (brace.scopeKind === 'function' || brace.scopeKind === 'class' || brace.scopeKind === 'static')) continue;
+    return true;
+  }
+  return false;
+}
+
 /**
  * Detect static import/export declarations, import.meta and dynamic import
  * syntax in module code (comments, strings, template literals and regex
@@ -1206,6 +1237,7 @@ function passthroughResult(source, moduleUrl) {
     exportSpecs: [],
     exportNames: [],
     staticExportNames: [],
+    usesTopLevelAwait: false,
   };
 }
 
@@ -1213,8 +1245,10 @@ function passthroughResult(source, moduleUrl) {
  * Transform an ES module source string into an evaluable classic-script
  * wrapper. Returns `{ code, passthrough, url, imports, dependencies,
  * localExports, namedReexports, namespaceReexports, starReexports,
- * exportSpecs, exportNames }`; passthrough is true when the source has no
- * module syntax and `code` is the original text unchanged.
+ * exportSpecs, exportNames, usesTopLevelAwait }`; passthrough is true when
+ * the source has no module syntax (nor top-level await) and `code` is the
+ * original text unchanged. A module with only top-level await is wrapped
+ * (as an async function) instead of passed through.
  *
  * @param {string} source
  * @param {{ url?: string, resolveSpecifier?: (specifier: string, importerUrl: string) => string, allowDynamicImport?: boolean }} [options]
@@ -1237,7 +1271,8 @@ export function transformModuleSource(source, options) {
     );
   }
   const scan = scanModuleSyntax(tokens);
-  if (!scan.hasImportMeta && !scan.hasDynamicImport && !scan.hasStaticImport && !scan.hasExport) {
+  const topLevelAwait = hasTopLevelAwait(tokens);
+  if (!topLevelAwait && !scan.hasImportMeta && !scan.hasDynamicImport && !scan.hasStaticImport && !scan.hasExport) {
     return passthroughResult(rawSource, moduleUrl);
   }
   if (scan.dynamicImports.length > 0 && !allowDynamicImport) {
@@ -1484,7 +1519,6 @@ export function transformModuleSource(source, options) {
       }
       attributeType = 'json';
     }
-    if (first) throw syntaxError('expected import attribute name', tokens[q - 1] || attrTok);
     return { attributeType, next: q };
   }
 
@@ -2106,7 +2140,7 @@ export function transformModuleSource(source, options) {
   out += rawSource.slice(cursor);
 
   const prologue = [];
-  prologue.push(`(function (${winVar}) {`);
+  prologue.push(topLevelAwait ? `(async function (${winVar}) {` : `(function (${winVar}) {`);
   prologue.push('"use strict";');
   prologue.push(`var ${runtimeVar} = ${winVar} && ${winVar}[${JSON.stringify(MODULE_RUNTIME_KEY)}];`);
   prologue.push(`var ${moduleVar} = ${runtimeVar} && ${runtimeVar}.active;`);
@@ -2196,5 +2230,6 @@ export function transformModuleSource(source, options) {
     exportSpecs: exportSpecs.map((spec) => Object.assign({}, spec)),
     exportNames,
     staticExportNames: exportNames,
+    usesTopLevelAwait: topLevelAwait,
   };
 }
