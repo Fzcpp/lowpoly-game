@@ -235,6 +235,13 @@
  *     `svg.lastError`/`svgFailedTotal`. `options.svgOptions.maxEntries` forwards a
  *     positive-integer cap to the SVG registry (default registry cap otherwise); cap
  *     overflow surfaced during scan stays in the registry's own errors, never boot's.
+ *     M786: `options.svgOptions.decodeTimeoutMs` (positive finite ms; default
+ *     disabled) bounds each tracked SVG ensure — a host decoder that never
+ *     settles rejects as `svg decode timed out`, counted in
+ *     `svgFailedTotal`/`svg.lastError` and latched out of the gate, so
+ *     `decodeInFlight` cannot pin frames forever behind the whole-gate
+ *     fail-open. Tracked ensures decode the exact pending entry via the
+ *     registry's `ensureEntry(key)` (M786), so scoped twins settle too.
  *
  * Viewport and resize: explicit plain-object viewports are passed to the assembly as a live
  * getter so runtime, renderer and layout track `boot.viewport`; on host resize the screen
@@ -655,6 +662,26 @@ function validateFactoryInput(input) {
     }
     svgMaxEntries = svgOptions.maxEntries;
   }
+  // M786: per-decode timeout for inline SVG rasterization. A host decoder
+  // that never settles (hanging createImageBitmap / <img> load) previously
+  // held svgEnsurePromises — and with them the media gate — forever; the
+  // 5000ms gate budget only fails the gate open per episode while
+  // decodeInFlight stays stuck. `options.svgOptions.decodeTimeoutMs`
+  // (positive finite ms; null/undefined = disabled, the default) bounds
+  // each tracked ensure: on expiry the ensure rejects with an
+  // `svg decode timed out` Error, counted as a real failure
+  // (svgFailedTotal / lastError) so diagnostics name the cause. The
+  // underlying raster decode is abandoned, not cancelled (the host API
+  // offers no abort); its late settle is ignored by the registry's
+  // stale-entry guard.
+  let svgDecodeTimeoutMs;
+  if (svgOptions && svgOptions.decodeTimeoutMs !== undefined && svgOptions.decodeTimeoutMs !== null) {
+    const timeoutValue = svgOptions.decodeTimeoutMs;
+    if (typeof timeoutValue !== 'number' || !Number.isFinite(timeoutValue) || timeoutValue <= 0) {
+      throw airWebBootError(CODES.INVALID_OPTIONS, 'createAirGameBoot: options.svgOptions.decodeTimeoutMs must be a positive finite number (ms), or null/undefined to disable');
+    }
+    svgDecodeTimeoutMs = timeoutValue;
+  }
   const mediaGateTimeoutRaw = options.mediaGateTimeoutMs;
   let mediaGateTimeoutMs = DEFAULT_MEDIA_GATE_TIMEOUT_MS;
   if (mediaGateTimeoutRaw !== undefined && mediaGateTimeoutRaw !== null) {
@@ -704,6 +731,7 @@ function validateFactoryInput(input) {
     mediaGateTimeoutMs,
     holdClockWhileMediaGated,
     svgMaxEntries,
+    svgDecodeTimeoutMs,
   };
 }
 
@@ -772,6 +800,9 @@ export function createAirGameBoot(input = {}) {
   let svgEnsurePromises = new Map();
   const svgEnsureRejected = new Set();
   const svgEnsureStartedAt = new Map();
+  // M786: per-key decode timers for svgOptions.decodeTimeoutMs, cleared on
+  // settle (dispose clears any survivors) so a timed-out race never leaks.
+  const svgDecodeTimers = new Map();
   let svgRefreshNeeded = false;
   // M701 R4: media-gate budget episode state (boot-clock ms).
   let mediaGatePendingSinceMs = null;
@@ -1643,7 +1674,14 @@ export function createAirGameBoot(input = {}) {
     if (typeof doc.setImageLoader === 'function') doc.setImageLoader(docImageLoader);
     else doc._imageLoader = docImageLoader;
     primeDocumentImages();
-    svgDecoder = createSvgImageDecoder({ env, platform: host });
+    svgDecoder = createSvgImageDecoder({
+      env,
+      platform: host,
+      // M786: forward the per-decode budget to the <img> leg as well, so a
+      // hanging element load fails closed inside the decoder instead of
+      // only at boot's tracked-ensure race.
+      imageElementTimeoutMs: cfg.svgDecodeTimeoutMs,
+    });
     // Lazy live->assembly style bridge: the registry scans live document nodes, while the
     // assembly StyleResolver resolves the paired assembly nodes owned by doc-sync (created
     // after this function runs), so both getters are read on every lookup.
@@ -1779,9 +1817,66 @@ export function createAirGameBoot(input = {}) {
       if (svgEnsurePromises.has(key) || svgEnsureRejected.has(key)) continue;
       let raw;
       try {
-        raw = svgRegistry.ensure(entry.node);
+        // M786: decode the exact pending entry. ensure(node) re-resolves
+        // the node's default variant, so a scoped twin entry stayed
+        // `pending` forever while its key sat in svgEnsurePromises and
+        // held the media gate (the M781 14 -> 28 boxhead stall).
+        // ensureEntry settles its own entry by key. Default entries keep
+        // the legacy ensure(node) path (bare ensure now resolves the
+        // default identity exactly, M786 registry fix) so cap/stale
+        // rejections from ensure() keep flowing through the handler
+        // below; registries without ensureEntry keep ensure(node) too.
+        const isDefaultEntry = typeof svgRegistry.get === 'function'
+          && svgRegistry.get(entry.node) === entry;
+        raw = !isDefaultEntry && typeof svgRegistry.ensureEntry === 'function'
+          ? svgRegistry.ensureEntry(key)
+          : svgRegistry.ensure(entry.node);
       } catch (err) {
         raw = Promise.reject(err);
+      }
+      // M786: bound a never-settling decode. The tracked promise races
+      // the registry decode against the svgOptions.decodeTimeoutMs
+      // budget (real timers; the injected env may supply setTimeout).
+      // On expiry the ensure rejects as a real failure below — the
+      // entry stays registered/`pending` in the registry, but boot
+      // stops gating on it and counts the failure, so frames present.
+      // The abandoned decode's late settle is handled by the registry
+      // (entry.promise catch is already swallowed there).
+      if (typeof cfg.svgDecodeTimeoutMs === 'number') {
+        const decodePromise = Promise.resolve(raw);
+        // Real timers (mirroring images.mjs loadImageElement): the injected
+        // env setTimeout may be a virtual/game clock that never fires while
+        // media is gated, which would defeat the bound exactly when needed.
+        raw = new Promise((resolve, reject) => {
+          let settled = false;
+          let timer = null;
+          const finish = (fn, value) => {
+            if (settled) return;
+            settled = true;
+            if (timer !== null) {
+              svgDecodeTimers.delete(key);
+              try { globalThis.clearTimeout(timer); } catch { /* best-effort */ }
+              timer = null;
+            }
+            fn(value);
+          };
+          try {
+            timer = globalThis.setTimeout(() => {
+              const err = new Error(
+                `svg decode timed out after ${cfg.svgDecodeTimeoutMs}ms for ${key}`,
+              );
+              err.code = 'SVG_DECODE_TIMEOUT';
+              finish(reject, err);
+            }, cfg.svgDecodeTimeoutMs);
+            svgDecodeTimers.set(key, timer);
+          } catch {
+            timer = null;
+          }
+          decodePromise.then(
+            (value) => finish(resolve, value),
+            (err) => finish(reject, err),
+          );
+        });
       }
       const tracked = Promise.resolve(raw).then(
         () => {
@@ -1806,7 +1901,16 @@ export function createAirGameBoot(input = {}) {
             return;
           }
           lastSvgError = errorMessage(err);
-          if (still && still.status === 'error') svgFailedTotal += 1;
+          // M786: a decode-timeout rejection leaves the registry entry
+          // `pending` (the abandoned decode may still settle late and
+          // flip it ready), so the `still.status === 'error'` test would
+          // miss it. Timeouts always count as failures and latch the key
+          // in svgEnsureRejected so the gate never re-holds on it; a
+          // later refresh re-keys the entry and clears the latch.
+          if (code === 'SVG_DECODE_TIMEOUT') {
+            svgFailedTotal += 1;
+            svgEnsureRejected.add(key);
+          } else if (still && still.status === 'error') svgFailedTotal += 1;
           else svgEnsureRejected.add(key);
           if (!mediaDisposed) ensureSvgResources();
         },
@@ -2114,7 +2218,12 @@ export function createAirGameBoot(input = {}) {
     if (!entry || entry.status !== 'ready' || entry.resource !== resource) return;
     if (entry.textureRef === resource.textureRef && entry.page === resource.page) return;
     try {
-      const pending = svgRegistry.ensure(entry.node, { textureRef: resource.textureRef, page: resource.page });
+      // M786: stamp through ensureEntry so a scoped twin entry (not the
+      // node's default variant) receives its textureRef/page; registries
+      // without ensureEntry keep the legacy ensure(node) path.
+      const pending = typeof svgRegistry.ensureEntry === 'function'
+        ? svgRegistry.ensureEntry(key, { textureRef: resource.textureRef, page: resource.page })
+        : svgRegistry.ensure(entry.node, { textureRef: resource.textureRef, page: resource.page });
       if (pending && typeof pending.catch === 'function') pending.catch(() => {});
     } catch {
       // Entry bookkeeping is best-effort; the resource already carries textureRef/page.
@@ -3704,6 +3813,11 @@ export function createAirGameBoot(input = {}) {
     svgEnsurePromises = new Map();
     svgEnsureStartedAt.clear();
     svgEnsureRejected.clear();
+    // M786: clear any live decode-timeout timers so dispose never leaks.
+    for (const timer of svgDecodeTimers.values()) {
+      try { globalThis.clearTimeout(timer); } catch { /* best-effort */ }
+    }
+    svgDecodeTimers.clear();
     svgScanRoot = null;
     svgStyleBridge = null;
     liveDocImageScanNeeded = true;
