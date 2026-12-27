@@ -146,7 +146,7 @@ const LAYER_CALLBACK_KEYS = Object.freeze(['run', 'composite', 'present', 'apply
 const BACKDROP_FORWARD_KEYS = Object.freeze([
   'viewport', 'fboPool', 'blur', 'algorithm', 'levels', 'dpr', 'scale', 'blurScale',
   'pixelScale', 'tintColor', 'targetFramebuffer', 'sourceTexture', 'clipRect', 'clip',
-  'targetViewport', 'targetOriginX', 'targetOriginY',
+  'targetViewport', 'targetOriginX', 'targetOriginY', 'earlyRelease',
 ]);
 
 export function createCompositePipelineError(code, message, details = undefined, cause = undefined, Ctor = Error) {

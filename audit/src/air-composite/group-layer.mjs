@@ -36,6 +36,21 @@ const GL_FALLBACK = Object.freeze({
   BLEND_DST_ALPHA: 0x80ca,
   BLEND_EQUATION_RGB: 0x8009,
   BLEND_EQUATION_ALPHA: 0x883d,
+  SRC_COLOR: 0x0300,
+  ONE_MINUS_SRC_COLOR: 0x0301,
+  DST_ALPHA: 0x0304,
+  ONE_MINUS_DST_ALPHA: 0x0305,
+  DST_COLOR: 0x0306,
+  ONE_MINUS_DST_COLOR: 0x0307,
+  SRC_ALPHA_SATURATE: 0x0308,
+  CONSTANT_COLOR: 0x8001,
+  ONE_MINUS_CONSTANT_COLOR: 0x8002,
+  CONSTANT_ALPHA: 0x8003,
+  ONE_MINUS_CONSTANT_ALPHA: 0x8004,
+  FUNC_SUBTRACT: 0x800a,
+  FUNC_REVERSE_SUBTRACT: 0x800b,
+  MIN: 0x8007,
+  MAX: 0x8008,
 });
 
 function enumOf(gl, key) {
@@ -650,7 +665,7 @@ export function createLayerCompositor(options = {}) {
     callIf(gl, 'disable', enumOf(gl, 'STENCIL_TEST'));
     callIf(gl, 'disable', enumOf(gl, 'DEPTH_TEST'));
     callIf(gl, 'disable', enumOf(gl, 'CULL_FACE'));
-    if (entry.blendMode === 'none') {
+    if (entry.blendMode === 'none' && !entry.blendHook) {
       callIf(gl, 'disable', enumOf(gl, 'BLEND'));
     } else {
       callIf(gl, 'enable', enumOf(gl, 'BLEND'));
@@ -742,7 +757,7 @@ export function createLayerCompositor(options = {}) {
       : (opts.parentFramebuffer !== undefined ? opts.parentFramebuffer : (currentFb === undefined ? null : currentFb));
 
     const rect = computeTargetRect(opts.bounds, frameW, frameH);
-    const premultiplied = opts.premultiplied !== undefined ? Boolean(opts.premultiplied) : true;
+    const premultiplied = opts.premultiplied !== undefined && opts.premultiplied !== null ? Boolean(opts.premultiplied) : true;
     const localMatrix = normalizeMatrix2D(opts.matrix);
     const parentMatrix = parentEntry ? parentEntry.matrix : IDENTITY_MATRIX_2D;
     const worldMatrix = multiplyAffine2D(parentMatrix, localMatrix);
@@ -937,6 +952,7 @@ export function createLayerCompositor(options = {}) {
   function unwind(reason = 'unwind') {
     const results = [];
     let finalState = null;
+    let firstFailure = null;
     while (stack.length > 0) {
       const top = stack[stack.length - 1];
       stack.pop();
@@ -951,14 +967,14 @@ export function createLayerCompositor(options = {}) {
       try {
         fboPool.release(top.fboHandle);
         releaseCount += 1;
-      } catch {
-        // keep unwinding remaining groups; restore state before returning
-        restoreState(gl, finalState);
-        finalState = null;
-        throw new Error(`unwind: failed to release group ${String(top.groupId)} FBO`);
+      } catch (err) {
+        if (firstFailure === null) {
+          firstFailure = new Error(`unwind: failed to release group ${String(top.groupId)} FBO`, { cause: err });
+        }
       }
     }
     if (finalState) restoreState(gl, finalState);
+    if (firstFailure) throw firstFailure;
     return results;
   }
 
