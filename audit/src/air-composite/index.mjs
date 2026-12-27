@@ -56,3 +56,10 @@ export {
   computeBackdropBlurRegion,
   isBackdropBlurItem,
 } from './backdrop-blur-pass.mjs';
+
+export {
+  createCompositePipeline,
+  createCompositePipelineError,
+  COMPOSITE_PIPELINE_ERROR_CODES,
+  COMPOSITE_PIPELINE_PHASES,
+} from './composite-pipeline.mjs';
