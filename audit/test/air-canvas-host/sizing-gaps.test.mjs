@@ -237,6 +237,101 @@ test('M582 G1 (r1) getDirtyVersion on a webgl2 passthrough record leaves gl.canv
   assert.equal(sharedCanvas.height, 600);
 });
 
+// M582 G1+G2 (round 2): getDirtyVersion must observe resizes on an adopted host canvas,
+// where the element mutation already resized the backing (rec.hostCanvas === rec.element).
+function createAdoptableCanvas(width = 200, height = 100) {
+  const attrs = new Map([['width', String(width)], ['height', String(height)]]);
+  const el = {
+    tagName: 'CANVAS',
+    ownerDocument: { nodeType: 9, createElement: () => null },
+    getAttribute(name) {
+      return attrs.has(name) ? attrs.get(name) : null;
+    },
+    setAttribute(name, value) {
+      attrs.set(name, String(value));
+    },
+    get width() {
+      const n = Number(attrs.get('width'));
+      return Number.isFinite(n) ? Math.floor(n) : 300;
+    },
+    set width(value) {
+      attrs.set('width', String(value));
+    },
+    get height() {
+      const n = Number(attrs.get('height'));
+      return Number.isFinite(n) ? Math.floor(n) : 150;
+    },
+    set height(value) {
+      attrs.set('height', String(value));
+    },
+    toDataURL() {
+      return 'data:image/png;base64,AAA';
+    },
+  };
+  const ctx2d = { canvas: el, fillRect() {} };
+  el.getContext = (function getContext(kind) {
+    return kind === '2d' ? ctx2d : null;
+  }).bind(null);
+  assert.ok(
+    Function.prototype.toString.call(el.getContext).includes('[native code]'),
+    'fixture really carries a native-looking getContext',
+  );
+  return el;
+}
+
+test('M582 G1+G2 (r2) adopted canvas property resize bumps getDirtyVersion exactly once', () => {
+  const backend = createCanvasBackend({ env: {}, adoptHostCanvasElement: true });
+  const el = createAdoptableCanvas(200, 100);
+  backend.getContext(el, '2d');
+  const v1 = backend.getDirtyVersion(el);
+  assert.equal(v1, 2, 'baseline version after adoption + context creation');
+  assert.equal(backend.getStats().sizeSyncs, 0);
+  assert.equal(backend.getStats().resizeClears, 0);
+
+  el.width = 500;
+  const v2 = backend.getDirtyVersion(el);
+  assert.ok(v2 > v1, 'property resize on adopted canvas is visible through getDirtyVersion alone');
+  assert.equal(backend.getDirtyVersion(el), v2, 'repeated read after sync does not bump again');
+  assert.equal(backend.getStats().sizeSyncs, 1, 'self-resized adopted backing counts one size sync');
+  assert.equal(backend.getStats().resizeClears, 1, 'host-side clear on resize is counted');
+  assert.equal(el.width, 500);
+});
+
+test('M582 G1+G2 (r2) adopted canvas setAttribute resize bumps getDirtyVersion exactly once', () => {
+  const backend = createCanvasBackend({ env: {}, adoptHostCanvasElement: true });
+  const el = createAdoptableCanvas(200, 100);
+  backend.getContext(el, '2d');
+  const v1 = backend.getDirtyVersion(el);
+
+  el.setAttribute('width', '500');
+  const v2 = backend.getDirtyVersion(el);
+  assert.ok(v2 > v1, 'attribute resize on adopted canvas bumps version exactly once');
+  assert.equal(backend.getDirtyVersion(el), v2, 'repeated read stays stable');
+
+  el.setAttribute('height', '90');
+  const v3 = backend.getDirtyVersion(el);
+  assert.ok(v3 > v2, 'single-axis attribute resize on adopted canvas bumps again');
+  assert.equal(el.height, 90);
+});
+
+test('M582 G1+G2 (r2) adopted canvas double resize 300 -> 600 -> 300 bumps on each leg', () => {
+  const backend = createCanvasBackend({ env: {}, adoptHostCanvasElement: true });
+  const el = createAdoptableCanvas(300, 150);
+  backend.getContext(el, '2d');
+  const v1 = backend.getDirtyVersion(el);
+  assert.equal(backend.getDirtyVersion(el), v1, 'read without resize is stable');
+
+  el.width = 600;
+  const v2 = backend.getDirtyVersion(el);
+  assert.ok(v2 > v1, 'first leg bumps');
+
+  el.width = 300;
+  const v3 = backend.getDirtyVersion(el);
+  assert.ok(v3 > v2, 'round-trip leg back to the original size still bumps');
+  assert.equal(backend.getStats().resizeClears, 2, 'both host-side clears counted');
+  assert.equal(el.width, 300);
+});
+
 // M582 G3: zero clamping is counted, sizes unchanged.
 test('M582 G3 explicit zero attributes clamp to 1x1 and increment zeroClampedSyncs', () => {
   const factory = createFakeHostCanvasFactory();

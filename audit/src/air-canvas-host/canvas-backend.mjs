@@ -26,7 +26,10 @@
 //   clamp is counted in the zeroClampedSyncs stat so 1x1 degeneration is observable.
 // - getDirtyVersion(element) syncs the tracked size before answering, so an
 //   attribute-only resize bumps the version exactly once even without an intervening
-//   getContext/toDataURL/syncElement call; repeated reads are idempotent. WebGL2
+//   getContext/toDataURL/syncElement call; repeated reads are idempotent. The sync
+//   compares against the record's last-synced dimensions as well as the backing, so
+//   a resize of an adopted host canvas (where the element mutation already resized
+//   the backing) is observed too. WebGL2
 //   passthrough records are exempt: a version read never resizes their (possibly
 //   shared) GL canvas, whose drawing buffer WebGL owns.
 // - options.adoptHostCanvasElement === true lets a real host canvas passed as the
@@ -472,7 +475,17 @@ export function createCanvasBackend(options = {}) {
     }
     const curW = readBackingDimension(hostCanvas, 'width');
     const curH = readBackingDimension(hostCanvas, 'height');
-    const sizeChanged = curW !== targetW || curH !== targetH || !rec.sizeInitialized;
+    const trackedChanged = rec.sizeInitialized && (rec.width !== targetW || rec.height !== targetH);
+    const sizeChanged = curW !== targetW || curH !== targetH || !rec.sizeInitialized || trackedChanged;
+    // An adopted host canvas (hostCanvas === element) already resized/cleared itself
+    // when the element was mutated, so count the tracked change as a resize clear
+    // even when no backing write is needed below.
+    const hostResizedItself = trackedChanged && curW === targetW && curH === targetH;
+
+    if (hostResizedItself) {
+      sizeSyncs += 1;
+      resizeClears += 1;
+    }
 
     if (curW !== targetW || curH !== targetH) {
       try {
