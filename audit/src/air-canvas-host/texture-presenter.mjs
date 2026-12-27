@@ -110,16 +110,20 @@
 //   entry remembers the backing canvas plus every element identity that resolved to it
 //   (`entry.elements`), so markDirty(element|canvas) and dispose(element|canvas) match either
 //   identity. Explicit opts.key still selects its own `key:*` entry.
-// - Readback/dirty/dispose selectors (M719): getTextureHandle/getTextureId, markDirty and
-//   per-entry dispose all resolve the same selector shapes — (a) no argument -> primary
-//   entry, (b) an element or backing-canvas identity (`entry.elements` / `entry.canvas`,
-//   unwrapping `{ __raw }` canvas spellings where the upload path does), (c) a live entry
-//   object or `{ id }` / `{ key }` entry-like, (d) a string/number `key:*` key, (e) a live
-//   texture handle or texId. A null/undefined `id`/`key` counts as absent, so
-//   `{ id: null, element }` / `{ key: null, canvas }` hybrids (and plain `{ element }` /
-//   `{ canvas }` wrappers) still resolve by the identity they carry, while a non-null
-//   explicit `id`/`key` miss never falls through to identity matching. An unmatched
-//   selector resolves to null / false — it never falls back to the primary texture.
+// - Readback/dirty/dispose selectors (M719, M753): getTextureHandle/getTextureId, markDirty and
+//   per-entry dispose all resolve the same selector shapes — (a) no argument (or null) ->
+//   primary entry (the first unkeyed entry, or the oldest ready entry once that primary is
+//   disposed; markDirty() with no argument targets that same resolved primary rather than
+//   returning false just because no unkeyed entry was ever created), (b) an element or
+//   backing-canvas identity (`entry.elements` / `entry.canvas`, unwrapping `{ __raw }` canvas
+//   spellings where the upload path does), (c) a live entry object, an upload result object
+//   (`{ entryId, texId, handle }`), or a `{ id }` / `{ key }` entry-like, (d) a string/number
+//   `key:*` key, (e) a live texture handle or texId. A null/undefined `id`/`key` counts as
+//   absent, so `{ id: null, element }` / `{ key: null, canvas }` hybrids (and plain
+//   `{ element }` / `{ canvas }` wrappers) still resolve by the identity they carry, while a
+//   non-null explicit `id`/`key` miss never falls through to identity matching. An unmatched
+//   selector resolves to null / false — it never falls back to the primary texture, and a null
+//   selector never matches a zero-size entry whose texId is null.
 //   `dispose(element|canvas)` releases every entry that identity resolves to (a keyed
 //   and an unkeyed entry can share one element), while `dispose()` with no target
 //   still disposes the whole presenter.
@@ -1222,11 +1226,16 @@ export function createCanvasTexturePresenter(options = {}) {
   }
 
   function resolvePrimaryEntry() {
-    if (primaryEntry && entries.has(primaryEntry.key) && !primaryEntry.disposed) {
+    if (primaryEntry && entries.has(primaryEntry.key) && !primaryEntry.disposed && primaryEntry.ready) {
       return primaryEntry;
     }
+    // M753: a not-ready primary (e.g. a zero-size first upload) must not mask a
+    // ready sibling from the no-argument readbacks/draw/markDirty.
     for (const entry of entries.values()) {
       if (!entry.disposed && entry.ready) return entry;
+    }
+    if (primaryEntry && entries.has(primaryEntry.key) && !primaryEntry.disposed) {
+      return primaryEntry;
     }
     return null;
   }
@@ -1278,6 +1287,23 @@ export function createCanvasTexturePresenter(options = {}) {
           if (entry.id === keyOrEntry.id) return entry;
         }
       }
+      // M753: upload() results carry the entry as `entryId` plus its live texId/handle;
+      // accept them wherever a live entry / { id } entry-like is accepted.
+      if (keyOrEntry.entryId !== undefined && keyOrEntry.entryId !== null) {
+        for (const entry of entries.values()) {
+          if (entry.id === keyOrEntry.entryId) return entry;
+        }
+      }
+      if ((keyOrEntry.handle !== undefined && keyOrEntry.handle !== null)
+        || (keyOrEntry.texId !== undefined && keyOrEntry.texId !== null)) {
+        for (const entry of entries.values()) {
+          const liveHandle = entry.manager
+            ? getManagerHandle(entry.manager, entry.texId)
+            : entry.handle;
+          if ((keyOrEntry.handle != null && liveHandle === keyOrEntry.handle)
+            || (keyOrEntry.texId != null && entry.texId === keyOrEntry.texId)) return entry;
+        }
+      }
       // Late-binding guard: a live entry object also carries `element`/`canvas`
       // identities, but those spellings must not shadow an explicit id/key miss.
       // Null id/key counts as absent (see hasExplicitIdOrKey), so hybrids like
@@ -1319,12 +1345,25 @@ export function createCanvasTexturePresenter(options = {}) {
     if (!isObjectLike(selector)) {
       const single = resolveEntryFromArg(selector);
       if (single) return [single];
+      // M753: a null/undefined selector must not match a zero-size entry (texId null).
+      if (selector === null || selector === undefined) return [];
       for (const entry of entries.values()) {
         if (entry.texId === selector || entry.handle === selector) return [entry];
       }
       return [];
     }
     if (entries.get(selector.key) === selector) return [selector];
+    // M753: upload results ({ entryId, texId, handle }) and live handle/texId-carrying
+    // objects resolve to their single owning entry, like a live entry object.
+    if (selector.entryId !== undefined && selector.entryId !== null) {
+      const single = resolveEntryFromArg(selector);
+      return single ? [single] : [];
+    }
+    if ((selector.handle !== undefined && selector.handle !== null)
+      || (selector.texId !== undefined && selector.texId !== null)) {
+      const byHandle = resolveEntryFromArg(selector);
+      if (byHandle) return [byHandle];
+    }
     if (hasExplicitIdOrKey(selector)) {
       const single = resolveEntryFromArg(selector);
       return single ? [single] : [];
@@ -1348,7 +1387,13 @@ export function createCanvasTexturePresenter(options = {}) {
     }
     if (matched.length === 0) {
       for (const entry of entries.values()) {
-        if (entry.texId === selector || entry.handle === selector) matched.push(entry);
+        const liveHandle = entry.manager
+          ? getManagerHandle(entry.manager, entry.texId)
+          : entry.handle;
+        if (liveHandle === selector
+          || (entry.texId !== null && entry.texId !== undefined && entry.texId === selector)
+          || (selector.handle !== undefined && selector.handle !== null && liveHandle === selector.handle)
+          || (selector.texId !== undefined && selector.texId !== null && entry.texId === selector.texId)) matched.push(entry);
       }
     }
     return matched;
@@ -1360,7 +1405,7 @@ export function createCanvasTexturePresenter(options = {}) {
       const resolved = resolveEntryFromArg(keyOrEntry);
       if (resolved) return getLiveTexIdForEntry(resolved);
       for (const entry of entries.values()) {
-        if (entry.texId === keyOrEntry || entry.handle === keyOrEntry) return getLiveTexIdForEntry(entry);
+        if ((entry.texId !== null && entry.texId !== undefined && entry.texId === keyOrEntry) || entry.handle === keyOrEntry) return getLiveTexIdForEntry(entry);
       }
       // Explicit selector that matches nothing: null, never the primary texture.
       return null;
@@ -1375,7 +1420,7 @@ export function createCanvasTexturePresenter(options = {}) {
       const resolved = resolveEntryFromArg(keyOrEntry);
       if (resolved) return getHandleForEntry(resolved, true);
       for (const entry of entries.values()) {
-        if (entry.texId === keyOrEntry || entry.handle === keyOrEntry) return getHandleForEntry(entry, true);
+        if ((entry.texId !== null && entry.texId !== undefined && entry.texId === keyOrEntry) || entry.handle === keyOrEntry) return getHandleForEntry(entry, true);
       }
       // Explicit selector that matches nothing: null, never the primary texture.
       return null;
@@ -2227,9 +2272,13 @@ export function createCanvasTexturePresenter(options = {}) {
 
   function markDirty(target) {
     assertNotDisposed('markDirty');
-    if (target === undefined) {
-      if (primaryEntry) {
-        primaryEntry.forceNextUpload = true;
+    if (target === undefined || target === null) {
+      // M753: no-argument markDirty targets the same resolved primary entry as the
+      // no-argument readbacks (getTextureHandle/getTextureId/getTextureInfo), including
+      // presenters whose entries are all keyed.
+      const primary = resolvePrimaryEntry();
+      if (primary) {
+        primary.forceNextUpload = true;
         return true;
       }
       return false;
@@ -2262,7 +2311,7 @@ export function createCanvasTexturePresenter(options = {}) {
       const matched = resolveEntriesFromArg(target);
       if (matched.length === 0) {
         for (const entry of entries.values()) {
-          if (entry.texId === target || entry.handle === target) {
+          if ((entry.texId !== null && entry.texId !== undefined && entry.texId === target) || entry.handle === target) {
             return disposeEntry(entry);
           }
         }
