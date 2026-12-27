@@ -76,22 +76,28 @@ function planWithBoxes() {
   };
 }
 
-test('createSegmentDrawPlan remaps box indices to global draw ordinals', () => {
+test('createSegmentDrawPlan slices mirrors to segment-local ordinals (P2-1)', () => {
   const plan = planWithBoxes();
   const segs = planBackdropDrawSegments(plan);
-  const map = new Int32Array(3).fill(-1);
-  let ord = 0;
-  for (const seg of segs) for (const d of seg.drawItems) { map[d.fullIndex] = ord; ord += 1; }
-  const seg0 = createSegmentDrawPlan(plan, segs[0], map);
+  const seg0 = createSegmentDrawPlan(plan, segs[0], null);
   assert.equal(seg0.items.length, 1);
-  assert.deepEqual(seg0.boxes.map((b) => b.itemIndex), [0, -1, 1].map((v) => (v === -1 ? 1 : v)));
-  // Box pointing at the backdrop item itself keeps its index (not a draw item).
-  assert.equal(seg0.boxes[1].itemIndex, 1);
-  const seg1 = createSegmentDrawPlan(plan, segs[1], map);
+  // Only this segment's box survives, remapped to local ordinal 0; boxes for
+  // the backdrop item and later segments are filtered out (mirrors
+  // sliceDrawPlanView), not kept with stale full-plan/global indices.
+  assert.deepEqual(seg0.boxes.map((b) => b.itemIndex), [0]);
+  assert.deepEqual(seg0.boxes.map((b) => b.nodeId), [1]);
+  // Segment view carries only its own backdrop items: seg0 owns the blur.
+  assert.equal(seg0.backdropBlurs.length, 1);
+  assert.equal(seg0.backdropBlurs[0].itemIndex, 1);
+  assert.deepEqual(seg0.texturePages, [0]);
+  const seg1 = createSegmentDrawPlan(plan, segs[1], null);
   assert.equal(seg1.items.length, 1);
-  assert.equal(seg1.boxes[2].itemIndex, 1);
+  assert.deepEqual(seg1.boxes.map((b) => b.itemIndex), [0]);
+  assert.deepEqual(seg1.boxes.map((b) => b.nodeId), [3]);
   assert.deepEqual(seg1.texturePages, [0]);
-  assert.deepEqual(seg1.backdropBlurs, plan.backdropBlurs);
+  assert.deepEqual(seg1.backdropBlurs, []);
+  assert.equal(segs[0].backdropItems.length, 1);
+  assert.equal(segs[0].backdropItems[0].item.nodeId, undefined);
 });
 
 // ---- frame-level ordering (recording fakes) -------------------------------
@@ -221,9 +227,63 @@ test('draw segments cover exactly the non-backdrop items', () => {
   assert.ok(drawnKinds.length > 0);
 });
 
+// ---- clear-faithful frame lifecycle (P1-2) --------------------------------
+// A fake that models the real WebGL2 renderer's beginFrame semantics:
+// beginFrame clears the canvas (default clear:true) unless told otherwise.
+// A segmented frame must open/close exactly once so earlier segments
+// survive; per-segment beginFrame would erase segment 0.
+
+test('clear-faithful renderer: one begin/end per segmented frame, segment 0 survives', () => {
+  const { root, styles, boxesMap } = makeTree();
+  const canvas = [];
+  let begins = 0;
+  let ends = 0;
+  const renderer = {
+    beginFrame(info) {
+      begins += 1;
+      const clear = !info || info.clear === undefined ? true : Boolean(info.clear);
+      if (clear) canvas.length = 0;
+    },
+    drawPlan(input) {
+      for (const item of input.items || []) canvas.push(item.kind);
+      return { drawCalls: 1, instanceCount: input.count, drawMs: 0.1 };
+    },
+    endFrame() { ends += 1; },
+  };
+  const runtime = createAirRuntime({
+    styleResolver: { styleOf: (n) => styles.get(n) || null, resolveTree() { return true; }, resolveDirty() { return true; } },
+    layoutEngine: { layoutTree() { return { layoutOf: (n) => boxesMap.get(n) || null }; } },
+    fontEngine: {
+      layoutTree() {},
+      layoutText(node) {
+        if (node.nodeType !== 3) return null;
+        return { runs: [{ text: node.textContent, rect: [20, 20, 60, 16], glyphs: [{ rect: [20, 20, 8, 16], uvs: [0, 0, 0.1, 1], textureRef: 1 }] }] };
+      },
+    },
+    renderer,
+    composite: {
+      snapshot(ctx) { canvas.push('snapshot'); },
+      composite(ctx) { canvas.push('composite'); },
+    },
+    viewport: { width: 400, height: 300 },
+    now: () => 1000,
+  });
+  runtime.init({ root });
+  const res = runtime.renderFrame(0);
+  assert.equal(res.rendered, true, JSON.stringify(res));
+  assert.equal(begins, 2, 'segment-boundary re-begin uses clear:false (no second clear)');
+  assert.equal(ends, 1, 'endFrame runs once per segmented frame');
+  // Segment 0 content is still on the canvas after the subtree draw: the
+  // single clear happened before segment 0, never between segments.
+  assert.ok(canvas.length >= 3, `expected accumulated canvas, got ${JSON.stringify(canvas)}`);
+  assert.equal(canvas[0], RENDER_KIND.BOX);
+  const snapAt = canvas.indexOf('snapshot');
+  assert.ok(snapAt > 0 && snapAt < canvas.length - 1, `snapshot must sit between segments, got ${JSON.stringify(canvas)}`);
+});
+
 // ---- integration with the real air-composite pipeline ---------------------
 
-test('integrates with createCompositePipeline: legacy fallback until the pipeline exposes snapshot()', async () => {
+test('integrates with createCompositePipeline via pre-draw snapshot split (P1-1)', async () => {
   const { createCompositePipeline } = await import('../../src/air-composite/composite-pipeline.mjs');
   const { createFboPool } = await import('../../src/air-composite/fbo-pool.mjs');
   const { createMockGL } = await import('../air-composite/helpers.mjs');
@@ -241,10 +301,21 @@ test('integrates with createCompositePipeline: legacy fallback until the pipelin
       run(ctx) { seen.push({ phase: ctx.phase, called: true }); },
     }],
   });
-  // Wrap: the pipeline has no snapshot() hook today, so runtime falls back to
-  // legacy single-draw + post composite. Assert that contract holds and the
-  // blur still applies.
+  assert.equal(typeof pipeline.snapshot, 'function', 'real pipeline exposes snapshot() (P1-1)');
+  // Order trace across runtime draws and the real mock-GL pipeline: the
+  // segment snapshot copy must land between the background draw and the
+  // subtree draw, and the blur must apply exactly the segment's backdrop
+  // item (never re-blurred on a later segment).
   const events = [];
+  const order = [];
+  const origDraw = env.gl.drawArrays;
+  if (typeof origDraw === 'function') {
+    env.gl.drawArrays = function (...args) { order.push('gl-draw'); return origDraw.apply(this, args); };
+  }
+  const origCopy = env.gl.copyTexSubImage2D;
+  if (typeof origCopy === 'function') {
+    env.gl.copyTexSubImage2D = function (...args) { order.push('gl-copy'); return origCopy.apply(this, args); };
+  }
   const runtime = createAirRuntime({
     styleResolver: { styleOf: (n) => styles.get(n) || null, resolveTree() { return true; }, resolveDirty() { return true; } },
     layoutEngine: { layoutTree() { return { layoutOf: (n) => boxesMap.get(n) || null }; } },
@@ -256,7 +327,7 @@ test('integrates with createCompositePipeline: legacy fallback until the pipelin
       },
     },
     renderer: {
-      drawPlan(input) { events.push(['draw', input.count]); return { drawCalls: 1, instanceCount: input.count, drawMs: 0.1 }; },
+      drawPlan(input) { events.push(['draw', input.count]); order.push('runtime-draw'); return { drawCalls: 1, instanceCount: input.count, drawMs: 0.1 }; },
     },
     composite: pipeline,
     viewport: { width: 400, height: 300 },
@@ -265,6 +336,21 @@ test('integrates with createCompositePipeline: legacy fallback until the pipelin
   runtime.init({ root });
   const res = runtime.renderFrame(0);
   assert.equal(res.rendered, true, JSON.stringify(res));
-  assert.equal(events.filter((e) => e[0] === 'draw').length, 1, 'pipeline without snapshot() uses legacy single draw');
+  const drawCount = events.filter((e) => e[0] === 'draw').length;
+  assert.ok(drawCount >= 2, `real pipeline takes the segmented path, got ${drawCount} draws`);
+  const stats = pipeline.getStats();
+  assert.equal(stats.snapshots, 1, 'exactly one pre-draw snapshot taken');
+  assert.equal(stats.segmentPresents, 1, 'segment blurred exactly once (no re-blur)');
+  assert.equal(stats.backdropApplied, 1, 'only the segment backdrop item was blurred');
+  assert.equal(pool.getStats().inUse, 0, 'snapshot FBO released after present');
+  // Ordering: background draw -> snapshot copy -> subtree draw.
+  const firstDraw = order.indexOf('runtime-draw');
+  const copyAt = order.indexOf('gl-copy');
+  const secondDraw = order.indexOf('runtime-draw', firstDraw + 1);
+  assert.ok(firstDraw >= 0 && copyAt > firstDraw, `snapshot copy follows segment-0 draw: ${JSON.stringify(order)}`);
+  assert.ok(secondDraw > copyAt, `subtree draw follows snapshot copy: ${JSON.stringify(order)}`);
+  assert.equal(stats.failures, 0, 'segmented present ran without failures');
+  assert.equal(stats.backdropRuns, 1, 'exactly one backdrop run for the single segment');
+  assert.equal(seen.length, 1, 'before-blur layer runs once around the segmented blur step');
   pipeline.dispose();
 });

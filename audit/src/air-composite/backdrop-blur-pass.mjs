@@ -623,6 +623,49 @@ export function isBackdropBlurItem(item) {
     || (item.blurPx !== undefined && (item.bounds !== undefined || item.rect !== undefined));
 }
 
+export function extractBackdropSegmentItems(ctx, callOpts = {}) {
+  const callItems = callOpts && typeof callOpts === 'object' ? callOpts.backdropItems : undefined;
+  if (callItems !== undefined && callItems !== null) {
+    if (!Array.isArray(callItems)) {
+      throw createBackdropBlurPassError(
+        BACKDROP_BLUR_ERROR_CODES.INVALID_PLAN,
+        'apply: backdropItems must be an array when provided',
+        { type: typeof callItems },
+        undefined,
+        TypeError,
+      );
+    }
+    return callItems.map((entry) => (entry && typeof entry === 'object' && 'item' in entry ? entry.item : entry)).filter(Boolean);
+  }
+  const ctxItems = ctx && typeof ctx === 'object' ? ctx.backdropItems : undefined;
+  if (ctxItems !== undefined && ctxItems !== null) {
+    if (!Array.isArray(ctxItems)) {
+      throw createBackdropBlurPassError(
+        BACKDROP_BLUR_ERROR_CODES.INVALID_PLAN,
+        'apply: backdropItems must be an array when provided',
+        { type: typeof ctxItems },
+        undefined,
+        TypeError,
+      );
+    }
+    return ctxItems.map((entry) => (entry && typeof entry === 'object' && 'item' in entry ? entry.item : entry)).filter(Boolean);
+  }
+  const ctxBlurs = ctx && typeof ctx === 'object' ? ctx.backdropBlurs : undefined;
+  if (ctxBlurs !== undefined && ctxBlurs !== null) {
+    if (!Array.isArray(ctxBlurs)) {
+      throw createBackdropBlurPassError(
+        BACKDROP_BLUR_ERROR_CODES.INVALID_PLAN,
+        'apply: backdropBlurs must be an array when provided',
+        { type: typeof ctxBlurs },
+        undefined,
+        TypeError,
+      );
+    }
+    return ctxBlurs.filter(Boolean);
+  }
+  return null;
+}
+
 function extractItemList(input) {
   if (input === undefined || input === null) return { list: [], viewport: undefined };
   if (Array.isArray(input)) return { list: input, viewport: undefined };
@@ -1309,12 +1352,19 @@ export function createBackdropBlurPass(options = {}) {
     let currentItemIndex = null;
 
     try {
-      const extracted = extractItemList(input);
+      const segmentItems = extractBackdropSegmentItems(input, callOpts);
+      const extracted = segmentItems === null
+        ? extractItemList(input)
+        : { list: segmentItems, viewport: input && typeof input === 'object' ? input.viewport : undefined };
       const matched = [];
       for (let i = 0; i < extracted.list.length; i += 1) {
         const candidate = extracted.list[i];
         if (candidate === null || candidate === undefined) continue;
-        if (isBackdropBlurItem(candidate)) matched.push({ item: candidate, itemIndex: i });
+        const wrappedIndex = candidate && typeof candidate === 'object' && 'item' in candidate && candidate.item && Number.isInteger(candidate.itemIndex)
+          ? candidate.itemIndex
+          : i;
+        const bare = candidate && typeof candidate === 'object' && 'item' in candidate ? candidate.item : candidate;
+        if (bare && isBackdropBlurItem(bare)) matched.push({ item: bare, itemIndex: wrappedIndex });
       }
 
       result.itemCount = matched.length;
@@ -1642,7 +1692,128 @@ export function createBackdropBlurPass(options = {}) {
     for (const key of ['sourceBounds', 'sourceWidth', 'sourceHeight', 'targetOriginX', 'targetOriginY']) {
       if (ctx[key] !== undefined && mergedOpts[key] === undefined) mergedOpts[key] = ctx[key];
     }
+    if (mergedOpts.backdropItems === undefined && ctx.backdropItems !== undefined) mergedOpts.backdropItems = ctx.backdropItems;
+    if (mergedOpts.backdropBlurs === undefined && ctx.backdropBlurs !== undefined) mergedOpts.backdropBlurs = ctx.backdropBlurs;
     return apply(plan, mergedOpts);
+  }
+
+  function snapshot(ctxOrPlan, callOptions = {}) {
+    if (disposed) {
+      throw createBackdropBlurPassError(
+        BACKDROP_BLUR_ERROR_CODES.DISPOSED,
+        'createBackdropBlurPass.snapshot: pass has been disposed',
+        {},
+        undefined,
+        Error,
+      );
+    }
+    const ctx = ctxOrPlan && typeof ctxOrPlan === 'object' ? ctxOrPlan : {};
+    const callOpts = callOptions && typeof callOptions === 'object' ? callOptions : {};
+    const segmentItems = extractBackdropSegmentItems(ctx, callOpts);
+    if (segmentItems === null) {
+      throw createBackdropBlurPassError(
+        BACKDROP_BLUR_ERROR_CODES.INVALID_PLAN,
+        'snapshot: backdropItems or backdropBlurs segment is required (full-plan snapshots are the legacy present path, not pre-draw)',
+        {},
+        undefined,
+        TypeError,
+      );
+    }
+    const pool = resolvePoolForCall(true);
+    const vpInput = callOpts.viewport !== undefined ? callOpts.viewport : ctx.viewport;
+    const scales = resolveDprAndScales({ ...callOpts, viewport: vpInput }, factoryOptions);
+    const vpInfo = resolveTargetViewport(gl, vpInput, scales.scale, 'snapshot');
+    if (!vpInfo.viewport || vpInfo.width <= 0 || vpInfo.height <= 0) {
+      throw createBackdropBlurPassError(
+        BACKDROP_BLUR_ERROR_CODES.INVALID_VIEWPORT,
+        'createBackdropBlurPass.snapshot: a positive target viewport is required',
+        { viewport: vpInfo.viewport },
+        undefined,
+        RangeError,
+      );
+    }
+    const saved = snapshotGLState(gl);
+    try {
+      callIf(gl, 'flush');
+      const handle = pool.acquire({ width: Math.ceil(vpInfo.width), height: Math.ceil(vpInfo.height), needDepth: false });
+      try {
+        callIf(gl, 'bindFramebuffer', enumOf(gl, 'DRAW_FRAMEBUFFER'), handle.framebuffer);
+        callIf(gl, 'disable', enumOf(gl, 'SCISSOR_TEST'));
+        if (typeof gl.clearColor === 'function') gl.clearColor(0, 0, 0, 0);
+        callIf(gl, 'clear', enumOf(gl, 'COLOR_BUFFER_BIT'));
+        callIf(gl, 'bindFramebuffer', enumOf(gl, 'READ_FRAMEBUFFER'), saved.drawFb || null);
+        if (typeof gl.blitFramebuffer === 'function' && typeof gl.copyTexSubImage2D !== 'function') {
+          callIf(gl, 'disable', enumOf(gl, 'SCISSOR_TEST'));
+          gl.blitFramebuffer(
+            vpInfo.viewport[0], vpInfo.viewport[1], vpInfo.viewport[0] + vpInfo.width, vpInfo.viewport[1] + vpInfo.height,
+            0, 0, handle.width, handle.height,
+            enumOf(gl, 'COLOR_BUFFER_BIT'), enumOf(gl, 'NEAREST'),
+          );
+        } else if (typeof gl.copyTexSubImage2D === 'function') {
+          callIf(gl, 'activeTexture', enumOf(gl, 'TEXTURE0'));
+          callIf(gl, 'bindTexture', enumOf(gl, 'TEXTURE_2D'), handle.texture);
+          gl.copyTexSubImage2D(
+            enumOf(gl, 'TEXTURE_2D'), 0, 0, 0,
+            vpInfo.viewport[0], vpInfo.viewport[1], Math.ceil(vpInfo.width), Math.ceil(vpInfo.height),
+          );
+          callIf(gl, 'bindTexture', enumOf(gl, 'TEXTURE_2D'), null);
+        } else {
+          throw createBackdropBlurPassError(
+            BACKDROP_BLUR_ERROR_CODES.FBO_UNAVAILABLE,
+            'createBackdropBlurPass.snapshot: gl.copyTexSubImage2D or gl.blitFramebuffer is required',
+            {},
+            undefined,
+            Error,
+          );
+        }
+      } catch (err) {
+        try { pool.release(handle); } catch { /* best-effort */ }
+        throw err;
+      }
+      const sourceTexture = handle.texture;
+      const sourceWidth = handle.width;
+      const sourceHeight = handle.height;
+      const releaseSnapshot = () => {
+        try { pool.release(handle); } catch { /* best-effort */ }
+      };
+      const presentSegment = (presentCtx, presentOpts = {}) => {
+        const presentCallOpts = presentOpts && typeof presentOpts === 'object' ? presentOpts : {};
+        const segItems = extractBackdropSegmentItems(presentCtx, presentCallOpts) || segmentItems;
+        const fullPlan = presentCtx && typeof presentCtx === 'object' && presentCtx.plan !== undefined ? presentCtx.plan : presentCtx;
+        const mergedOpts = { ...presentCallOpts, sourceTexture, sourceWidth, sourceHeight, earlyRelease: false };
+        if (mergedOpts.viewport === undefined && presentCtx && presentCtx.viewport !== undefined) mergedOpts.viewport = presentCtx.viewport;
+        if (mergedOpts.backdropItems === undefined && presentCtx && presentCtx.backdropItems !== undefined) mergedOpts.backdropItems = presentCtx.backdropItems;
+        if (mergedOpts.backdropBlurs === undefined && presentCtx && presentCtx.backdropBlurs !== undefined) mergedOpts.backdropBlurs = presentCtx.backdropBlurs;
+        if (mergedOpts.phase === undefined && presentCtx && presentCtx.phase !== undefined) mergedOpts.phase = presentCtx.phase;
+        let result = null;
+        let caught = null;
+        try {
+          result = apply(fullPlan, { ...mergedOpts, backdropItems: segItems });
+        } catch (err) {
+          caught = err;
+        }
+        releaseSnapshot();
+        if (caught) throw caught;
+        return { ...result, segmentAppliedCount: result ? result.appliedCount || 0 : 0, snapshotTexture: sourceTexture };
+      };
+      return {
+        ok: true,
+        phase: 'pre-draw-snapshot',
+        segmentIndex: ctx.segmentIndex !== undefined ? ctx.segmentIndex : null,
+        backdropHover: ctx.backdropHover !== undefined ? ctx.backdropHover : null,
+        itemCount: segmentItems.length,
+        sourceTexture,
+        sourceWidth,
+        sourceHeight,
+        viewport: vpInfo.viewport.slice(),
+        snapshotFlushed: true,
+        liveCanvas: true,
+        present: presentSegment,
+        release: releaseSnapshot,
+      };
+    } finally {
+      restoreGLState(gl, saved);
+    }
   }
 
   function getStats() {
@@ -1678,6 +1849,58 @@ export function createBackdropBlurPass(options = {}) {
     process: apply,
     composite,
     present: composite,
+    snapshot: function snapshotWithWrapper(ctxOrPlan, callOptions = {}) {
+      const ownComposite = composite;
+      const current = handle.composite;
+      const snap = snapshot(ctxOrPlan, callOptions);
+      if (!snap || typeof snap.present !== 'function' || current === ownComposite) return snap;
+      const origPresent = snap.present;
+      snap.present = (presentCtx, presentOpts = {}) => {
+        const result = origPresent(presentCtx, presentOpts);
+        const presentCallOpts = presentOpts && typeof presentOpts === 'object' ? presentOpts : {};
+        const wrappedThrow = presentCallOpts.throwOnError !== undefined
+          ? Boolean(presentCallOpts.throwOnError)
+          : (presentCallOpts.errorMode === 'return' ? false : options.throwOnError !== false && options.errorMode !== 'return');
+        const segmentCtx = presentCtx && typeof presentCtx === 'object' ? presentCtx : ctxOrPlan;
+        const statsBefore = { ...stats };
+        let observed;
+        try {
+          observed = current.call(handle, segmentCtx);
+        } catch (err) {
+          if (!wrappedThrow) {
+            return {
+              ok: false,
+              code: err && err.code,
+              reasonCode: err && err.code,
+              message: err && err.message ? err.message : String(err),
+              error: err,
+              errors: [err],
+              appliedCount: result ? result.appliedCount || 0 : 0,
+              items: result ? result.items || [] : [],
+              results: result ? result.results || [] : [],
+              backdropResult: result,
+            };
+          }
+          throw err;
+        }
+        if (observed && typeof observed === 'object' && observed.ok === false) {
+          if (wrappedThrow) throw (observed.error || observed);
+          return observed;
+        }
+        // The wrapper already re-ran apply(); don't double-count its stats.
+        for (const key of Object.keys(stats)) {
+          if (key === 'lastError') continue;
+          if (typeof stats[key] === 'number' && typeof statsBefore[key] === 'number') {
+            stats[key] = statsBefore[key];
+          } else if (statsBefore[key] !== undefined) {
+            stats[key] = statsBefore[key];
+          }
+        }
+        if (statsBefore.lastError !== undefined) stats.lastError = statsBefore.lastError;
+        return result;
+      };
+      return snap;
+    },
     getStats,
     get stats() {
       return getStats();

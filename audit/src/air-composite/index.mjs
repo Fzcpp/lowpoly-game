@@ -61,6 +61,7 @@ export {
   collectBackdropBlurItems,
   computeBackdropBlurRegion,
   isBackdropBlurItem,
+  extractBackdropSegmentItems,
 } from './backdrop-blur-pass.mjs';
 
 export {

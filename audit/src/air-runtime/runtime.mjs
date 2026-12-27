@@ -211,41 +211,67 @@ export function planBackdropDrawSegments(plan) {
   return segments;
 }
 
-// M765: derive the renderer draw view for one pre-draw segment. Same remap
-// contract as `createDrawRenderPlan` (items/boxes/textRuns/images/
-// backgroundLayers indices remapped onto the segment's draw items), keeping
-// the full plan's `backdropBlurs` mirror. `gradTable` and `texturePages`
-// carry over from the full plan.
+// M765: derive the renderer draw view for one pre-draw segment. Mirrors
+// `sliceDrawPlanView` (air-web-boot/present-split): mirror entries are
+// FILTERED to this segment and remapped to slice-relative ordinals (0-based
+// within the segment) so `itemCount` and mirrors agree; entries pointing at
+// backdrop items or other segments are dropped. `texturePages` is recomputed
+// from the segment's own items (like `createDrawRenderPlan`), `gradTable`
+// carries over, and precomputed full-plan `batches`/`batchesInfo` are dropped
+// (their ranges are out of bounds for a segment; the renderer re-groups).
+// `backdropBlurs` on the segment view holds ONLY this segment's backdrop
+// items with FULL-PLAN itemIndex values — the renderer never draws them,
+// so the indices only serve composite/diagnostic consumers; the composite
+// ctx carries the same `backdropItems`/`backdropBlurs` for the segment.
 export function createSegmentDrawPlan(plan, segment, fullIndexToDrawIndex) {
   if (!plan || typeof plan !== 'object' || !segment || !Array.isArray(segment.drawItems)) return null;
   const drawItems = segment.drawItems.map((d) => d.item);
-  const remap = (index) => {
-    if (!Number.isInteger(index) || index < 0 || !fullIndexToDrawIndex) return index;
-    const mapped = fullIndexToDrawIndex[index];
-    // Match `createDrawRenderPlan`: entries pointing at backdrop items (no
-    // draw ordinal) keep their full-plan index untouched.
-    return mapped !== undefined && mapped >= 0 ? mapped : index;
+  const localOrdinal = new Map();
+  for (let i = 0; i < segment.drawItems.length; i++) {
+    localOrdinal.set(segment.drawItems[i].fullIndex, i);
+  }
+  const remapLocal = (index) => (Number.isInteger(index) && localOrdinal.has(index) ? localOrdinal.get(index) : -1);
+  const remapList = (list, key) => {
+    if (!Array.isArray(list)) return list;
+    const out = [];
+    for (const entry of list) {
+      if (!entry || typeof entry !== 'object' || !Number.isInteger(entry[key])) continue;
+      const mapped = remapLocal(entry[key]);
+      if (mapped < 0) continue;
+      out.push({ ...entry, [key]: mapped });
+    }
+    return out;
   };
-  const remapList = (list, key) => (Array.isArray(list)
-    ? list.map((entry) => (entry && typeof entry === 'object' && Number.isInteger(entry[key])
-      ? { ...entry, [key]: remap(entry[key]) }
-      : entry))
-    : list);
   const boxes = remapList(plan.boxes, 'itemIndex');
   const textRuns = remapList(plan.textRuns, 'instanceIndex');
   const images = remapList(plan.images, 'itemIndex');
   const backgroundLayers = Array.isArray(plan.backgroundLayers)
-    ? plan.backgroundLayers.map((entry) => {
-      if (!entry || typeof entry !== 'object' || !Array.isArray(entry.layers)) return entry;
-      return {
-        ...entry,
-        layers: entry.layers.map((layer) => (layer && typeof layer === 'object' && Number.isInteger(layer.itemIndex)
-          ? { ...layer, itemIndex: remap(layer.itemIndex) }
-          : layer)),
-      };
+    ? plan.backgroundLayers.flatMap((entry) => {
+      if (!entry || typeof entry !== 'object' || !Array.isArray(entry.layers)) return [];
+      const layers = [];
+      for (const layer of entry.layers) {
+        if (!layer || typeof layer !== 'object' || !Number.isInteger(layer.itemIndex)) continue;
+        const mapped = remapLocal(layer.itemIndex);
+        if (mapped >= 0) layers.push({ ...layer, itemIndex: mapped });
+      }
+      if (layers.length === 0) return [];
+      const mappedEntry = { ...entry, layers };
+      if (Number.isInteger(entry.itemIndex)) {
+        const mapped = remapLocal(entry.itemIndex);
+        if (mapped >= 0) mappedEntry.itemIndex = mapped;
+        else delete mappedEntry.itemIndex;
+      }
+      return [mappedEntry];
     })
     : plan.backgroundLayers;
-  return {
+  const segmentBackdropBlurs = Array.isArray(segment.backdropItems)
+    ? segment.backdropItems.map((b) => ({ ...b.item, itemIndex: b.itemIndex }))
+    : [];
+  const pageSet = new Set();
+  for (const item of drawItems) {
+    pageSet.add(item && Number.isFinite(item.texOrAtlasPage) ? Math.max(0, Math.trunc(item.texOrAtlasPage)) : 0);
+  }
+  const view = {
     ...plan,
     items: drawItems,
     boxes,
@@ -253,10 +279,13 @@ export function createSegmentDrawPlan(plan, segment, fullIndexToDrawIndex) {
     images,
     backgroundLayers,
     itemCount: drawItems.length,
-    backdropBlurs: plan.backdropBlurs,
-    texturePages: Array.isArray(plan.texturePages) ? plan.texturePages.slice() : plan.texturePages,
+    backdropBlurs: segmentBackdropBlurs,
+    texturePages: [...pageSet].sort((a, b) => a - b),
     gradTable: plan.gradTable,
   };
+  delete view.batches;
+  delete view.batchesInfo;
+  return view;
 }
 
 // Dirty-mask merge: `undefined` means "not queued yet"; `null` is the absorbing full-invalidation sentinel,
@@ -1281,9 +1310,13 @@ export function createAirRuntime(deps) {
     : composite && typeof composite.present === 'function'
       ? (ctx) => composite.present(ctx)
       : null;
-  const compositeSnapshotFn = composite && typeof composite.snapshot === 'function'
-    ? (ctx) => composite.snapshot(ctx)
+  // Resolve snapshot at call time: hosts/tests may wrap `composite` (or add
+  // `snapshot`) after wiring, and the segmented path must observe the
+  // current wrapper rather than a stale reference captured at create time.
+  const compositeSnapshotFn = composite
+    ? (ctx) => (typeof composite.snapshot === 'function' ? composite.snapshot(ctx) : null)
     : null;
+  const hasCompositeSnapshot = () => Boolean(composite && typeof composite.snapshot === 'function');
   const platform = deps.platform && typeof deps.platform === 'object' ? deps.platform : null;
 
   const nowFn = typeof deps.now === 'function'
@@ -2116,7 +2149,7 @@ export function createAirRuntime(deps) {
       // with no hook there is nothing to present between segments.
       const compositeCtx = { viewport, plan, packed, timestamp };
       let drawSegments = null;
-      if (compositePresentFn && compositeSnapshotFn) {
+      if (compositePresentFn && compositeSnapshotFn && hasCompositeSnapshot()) {
         drawSegments = planBackdropDrawSegments(plan);
       }
       phase = 'draw';
@@ -2124,20 +2157,12 @@ export function createAirRuntime(deps) {
       let drawStats = null;
       let frameInstanceCount = drawPacked ? drawPacked.instanceCount : 0;
       let drawCallsTotal = 0;
-      const drawSegment = (segmentPlan, segmentPacked, segmentInstanceCount, segmentIndex) => {
+      const drawSegmentPart = (segmentPlan, segmentPacked, segmentInstanceCount, segmentIndex) => {
         let segStats = null;
-        if (renderer) {
-          if (typeof renderer.beginFrame === 'function') {
-            renderer.beginFrame({ plan: segmentPlan, packed: segmentPacked, viewport, timestamp, segmentIndex });
-          }
-          if (typeof renderer.drawPlan === 'function') {
-            const drawInput = buildDrawInput(segmentPlan, segmentPacked, uploadStats);
-            segStats = renderer.drawPlan(drawInput, segmentPacked, { viewport, timestamp, segmentIndex });
-            assertDrawResult(segStats, segmentPacked);
-          }
-          if (typeof renderer.endFrame === 'function') {
-            renderer.endFrame({ plan: segmentPlan, packed: segmentPacked, viewport, timestamp, stats: segStats || null, segmentIndex });
-          }
+        if (renderer && typeof renderer.drawPlan === 'function') {
+          const drawInput = buildDrawInput(segmentPlan, segmentPacked, uploadStats);
+          segStats = renderer.drawPlan(drawInput, segmentPacked, { viewport, timestamp, segmentIndex });
+          assertDrawResult(segStats, segmentPacked);
         }
         const segCalls = segStats && Number.isInteger(segStats.drawCalls) && segStats.drawCalls >= 0 ? segStats.drawCalls : 0;
         drawCallsTotal += segCalls;
@@ -2154,48 +2179,143 @@ export function createAirRuntime(deps) {
         return segStats;
       };
       if (drawSegments) {
-        // Index remaps are GLOBAL (matching createDrawRenderPlan): the
-        // draw-plane ordinal of a full-plan item is its position among all
-        // non-backdrop items, not a per-segment ordinal, so snapshots and
-        // segment packs line up with the legacy draw view's indices.
-        const fullIndexToDrawIndex = new Int32Array(plan.items.length).fill(-1);
-        let drawOrdinal = 0;
-        for (const seg of drawSegments) {
-          for (const d of seg.drawItems) {
-            fullIndexToDrawIndex[d.fullIndex] = drawOrdinal;
-            drawOrdinal += 1;
+        // Segment views are slice-relative (mirroring sliceDrawPlanView): each
+        // segment packs/draws its own instances with local ordinals.
+        // M765 P1-2: beginFrame/endFrame run ONCE for the whole segmented
+        // frame. The real WebGL2 renderer clears on every beginFrame
+        // (default clear:true) and resets/restores frame state on endFrame,
+        // so per-segment begin/end would erase earlier segments and the
+        // blurred result between them. Segments accumulate in one
+        // framebuffer; the single endFrame also aggregates segment stats.
+        const segmentPackOptions = basePackOptions.target instanceof Float32Array
+          ? { ...basePackOptions, target: undefined }
+          : basePackOptions;
+        // Cumulative pack for the whole segmented frame: each segment's
+        // instances are copied to a running offset so the real renderer's
+        // single instance VBO (rewritten from offset 0 on every drawPlan)
+        // never replays only the last segment. One begin/end frame.
+        let cumulativePacked = null;
+        let cumulativeOffset = 0;
+        const packSegmentCumulative = (segPlan) => {
+          const segPacked = packRenderPlan(segPlan, segmentPackOptions);
+          const count = segPacked.instanceCount;
+          if (count === 0) {
+            return { packed: segPacked, instanceCount: 0, offset: cumulativeOffset };
           }
-        }
+          const needed = (cumulativeOffset + count) * INSTANCE_STRIDE_FLOATS;
+          if (!cumulativePacked || cumulativePacked.buffer.length < needed) {
+            const grown = new Float32Array(Math.max(needed, cumulativePacked ? cumulativePacked.buffer.length * 2 : needed));
+            if (cumulativePacked) grown.set(cumulativePacked.buffer);
+            cumulativePacked = { ...segPacked, buffer: grown };
+          }
+          cumulativePacked.buffer.set(segPacked.buffer.subarray(0, count * INSTANCE_STRIDE_FLOATS), cumulativeOffset * INSTANCE_STRIDE_FLOATS);
+          cumulativePacked.instanceCount = cumulativeOffset + count;
+          cumulativePacked.floatLength = cumulativePacked.instanceCount * INSTANCE_STRIDE_FLOATS;
+          cumulativePacked.byteLength = cumulativePacked.floatLength * 4;
+          const view = {
+            ...cumulativePacked,
+            buffer: cumulativePacked.buffer.subarray(0, cumulativePacked.instanceCount * INSTANCE_STRIDE_FLOATS),
+            instanceCount: cumulativePacked.instanceCount,
+            floatLength: cumulativePacked.instanceCount * INSTANCE_STRIDE_FLOATS,
+            byteLength: cumulativePacked.instanceCount * INSTANCE_STRIDE_FLOATS * 4,
+          };
+          const result = { packed: view, instanceCount: view.instanceCount, offset: cumulativeOffset };
+          cumulativeOffset += count;
+          return result;
+        };
+        const segBegin = (segmentPlan, segmentPacked) => {
+          if (renderer && typeof renderer.beginFrame === 'function') {
+            renderer.beginFrame({ plan: segmentPlan, packed: segmentPacked, viewport, timestamp, segmentIndex: 0 });
+          }
+        };
+        const segEnd = () => {
+          if (renderer && typeof renderer.endFrame === 'function') {
+            renderer.endFrame({ plan: drawPlan, packed: drawPacked, viewport, timestamp, stats: drawStats || null });
+          }
+        };
+        const segRebegin = (segmentPlan, segmentPacked) => {
+          // Real renderer: beginFrame while already in-frame only resets
+          // stats/state and binds the new plan; it never re-clears unless
+          // clear is requested. Segment boundary re-bind keeps per-segment
+          // draw inputs accurate without a second clear/end.
+          if (renderer && typeof renderer.beginFrame === 'function') {
+            renderer.beginFrame({ plan: segmentPlan, packed: segmentPacked, viewport, timestamp, segmentIndex: segIndex, clear: false });
+          }
+        };
         let segIndex = 0;
         const wholeDraw = drawSegments.length === 1 && drawSegments[0].backdropItems.length === 0;
-        for (const seg of drawSegments) {
-          const segPlan = createSegmentDrawPlan(plan, seg, fullIndexToDrawIndex);
-          let segDrawPlan = segPlan;
-          let segDrawPacked;
-          if (wholeDraw) {
-            segDrawPlan = drawPlan;
-            segDrawPacked = drawPacked;
-          } else {
-            segDrawPacked = packRenderPlan(segPlan, basePackOptions);
+        let frameOpened = false;
+        try {
+          for (const seg of drawSegments) {
+            const segPlan = wholeDraw ? null : createSegmentDrawPlan(plan, seg, null);
+            let segDrawPlan = segPlan;
+            let segDrawPacked;
+            let segInstanceCount;
+            if (wholeDraw) {
+              segDrawPlan = drawPlan;
+              segDrawPacked = drawPacked;
+              segInstanceCount = segDrawPacked.instanceCount;
+            } else {
+              const cum = packSegmentCumulative(segPlan);
+              segDrawPacked = cum.packed;
+              segInstanceCount = cum.instanceCount;
+            }
+            if (!frameOpened) {
+              segBegin(segDrawPlan, segDrawPacked);
+              frameOpened = true;
+            } else if (!wholeDraw) {
+              segRebegin(segDrawPlan, segDrawPacked);
+            }
+            drawSegmentPart(segDrawPlan, segDrawPacked, segDrawPacked.instanceCount, segIndex);
+            if (seg.backdropItems.length > 0) {
+              // Pre-draw snapshot: capture the framebuffer now (it holds only
+              // content painted before this backdrop in plan order). The
+              // pipeline's snapshot.blur now (segment items only, live copy
+              // from the snapshot texture) and releases the snapshot FBO;
+              // non-pipeline hooks receive the classic snapshot+present pair.
+              const snapshotCtx = {
+                ...compositeCtx,
+                phase: 'pre-draw-snapshot',
+                segmentIndex: segIndex,
+                backdropHover: 'pre-draw',
+                backdropItems: seg.backdropItems.map((b) => ({ itemIndex: b.itemIndex, item: b.item })),
+                backdropBlurs: seg.backdropItems.map((b) => b.item),
+              };
+              let snapResult;
+              try {
+                snapResult = compositeSnapshotFn(snapshotCtx);
+              } catch (err) {
+                phase = 'composite';
+                throw err;
+              }
+              if (snapResult && typeof snapResult === 'object' && snapResult.ok === false) {
+                phase = 'composite';
+                throw snapResult.error || new Error('air-runtime: composite snapshot failed');
+              }
+              if (snapResult && typeof snapResult === 'object' && typeof snapResult.present === 'function') {
+                let segResult;
+                try {
+                  segResult = snapResult.present(snapshotCtx);
+                } catch (err) {
+                  phase = 'composite';
+                  throw err;
+                }
+                if (segResult && typeof segResult === 'object' && segResult.ok === false) {
+                  phase = 'composite';
+                  throw segResult.error || new Error('air-runtime: composite segment present failed');
+                }
+                if (segResult && typeof segResult === 'object' && segResult.backdropResult && segResult.backdropResult.ok === false) {
+                  phase = 'composite';
+                  throw segResult.backdropResult.error || new Error('air-runtime: composite segment present failed');
+                }
+              } else {
+                compositePresentFn(snapshotCtx);
+              }
+            }
+            segIndex += 1;
           }
-          drawSegment(segDrawPlan, segDrawPacked, segDrawPacked.instanceCount, segIndex);
-          if (seg.backdropItems.length > 0) {
-            // Pre-draw snapshot: capture the framebuffer now (it holds only
-            // content painted before this backdrop in plan order), then
-            // present the blur for this segment's items before any later
-            // segment (the backdrop subtree's own content) paints over it.
-            const snapshotCtx = {
-              ...compositeCtx,
-              phase: 'pre-draw-snapshot',
-              segmentIndex: segIndex,
-              backdropHover: 'pre-draw',
-              backdropItems: seg.backdropItems.map((b) => ({ itemIndex: b.itemIndex, item: b.item })),
-              backdropBlurs: seg.backdropItems.map((b) => b.item),
-            };
-            compositeSnapshotFn(snapshotCtx);
-            compositePresentFn(snapshotCtx);
-          }
-          segIndex += 1;
+        } finally {
+          if (frameOpened) segEnd();
         }
         if (drawStats && Number.isInteger(drawCallsTotal)) {
           // Single aggregated return so diagnostics keep their shape.
