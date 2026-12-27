@@ -207,6 +207,12 @@ const STRICT_VAR_PROPS = new Set([
   'stroke-width', 'stroke-dasharray', 'stroke-dashoffset',
   'stroke-linecap', 'stroke-linejoin', 'stroke-miterlimit',
   'font-size', 'letter-spacing', 'word-spacing',
+  // M982: `vector-effect` joins the strict set so a resolvable
+  // `var(--ve, non-scaling-stroke)` in an inline style, an authored
+  // attribute, or a resolved value bakes concretely instead of leaving a
+  // dangling token the standalone rasterizer would drop (which silently
+  // re-enables stroke scaling for non-scaling-stroke line icons).
+  'vector-effect',
 ]);
 
 // M720: URL-valued reference props. Only local fragment / safe data:image
@@ -1347,6 +1353,45 @@ const PAINT_FALLBACK_FN_NAMES = new Set([
 const PAINT_FALLBACK_WIDE_KEYWORDS = new Set([
   'initial', 'inherit', 'unset', 'revert', 'revert-layer',
 ]);
+
+// M982 r2: value-domain check for STRICT_VAR_PROPS winners before the
+// inline->attribute fold. The paint sanitizer accepts any balanced ident
+// token, so a bogus ident (`stroke-width: bogus-value-xyz`) would otherwise
+// fold into both carriers agreeing on an invalid value; the fold must
+// instead keep the valid authored carrier.
+function isValidStrictFoldValue(prop, raw) {
+  const t = String(raw ?? '').trim();
+  if (!t) return false;
+  const low = t.toLowerCase();
+  const isLengthToken = (tok) => /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[a-z%]+)?$/i.test(tok)
+    || /^calc\(.+\)$/is.test(tok);
+  switch (prop) {
+    case 'stroke-linecap':
+      return low === 'butt' || low === 'round' || low === 'square';
+    case 'stroke-linejoin':
+      return low === 'miter' || low === 'round' || low === 'bevel' || low === 'arcs';
+    case 'stroke-miterlimit':
+      return /^\+?(?:\d+\.?\d*|\.\d+)$/.test(t);
+    case 'vector-effect':
+      return low === 'none' || low === 'non-scaling-stroke'
+        || low === 'non-scaling-size' || low === 'non-rotation'
+        || low === 'fixed-position';
+    case 'stroke-dasharray': {
+      if (low === 'none') return true;
+      const toks = t.split(/[\s,]+/).filter(Boolean);
+      return toks.length > 0 && toks.every(isLengthToken);
+    }
+    case 'font-size':
+      return isLengthToken(t)
+        || ['xx-small', 'x-small', 'small', 'medium', 'large', 'x-large',
+          'xx-large', 'xxx-large', 'larger', 'smaller', 'math'].includes(low);
+    case 'letter-spacing':
+    case 'word-spacing':
+      return low === 'normal' || isLengthToken(t);
+    default: // stroke-width, stroke-dashoffset: a single length/percentage
+      return isLengthToken(t);
+  }
+}
 
 function isPaintServerProp(propLower) {
   return propLower === 'fill' || propLower === 'stroke';
@@ -3331,6 +3376,113 @@ function serializeElement(node, ctx, inheritedColor, depth, ancestors, isRoot) {
     // the useShadowColor note above). Only when nothing else already
     // emits a color for this element.
     overrides.set('color', bakeCurrentColor(useShadowColor, effectiveColor));
+  }
+  // M982: with no resolver override for a presentation prop, a winning
+  // inline declaration outranks a stale authored presentation attribute
+  // in the true cascade (inline style > presentation attribute, which
+  // has author-origin specificity 0). Emitting both carried the stale
+  // attribute into a standalone markup whose decoder must re-apply
+  // that priority (line icons relying on `style="fill:none"` over a
+  // stray `fill="blue"` attribute painted filled wherever the host did
+  // not cascade). Fold the winning inline value into the attribute when
+  // it sanitizes as a presentation value, keep the inline declaration
+  // verbatim, and drop it when the inline value cannot be carried as an
+  // attribute (unresolvable var(), url() fallbacks, keywords) — the
+  // inline declaration alone then carries the true value. This runs
+  // only for direct presentation attributes the standalone viewer
+  // understands (CSS_PRESENTATION_ATTRS plus the M720 keyword set);
+  // `color`/`opacity` keep the resolver/override paths above, and a
+  // resolver reset/override for the prop already handled it.
+  const INLINE_ATTR_FOLD_PROPS = new Set([
+    ...CSS_PRESENTATION_ATTRS,
+    'vector-effect', 'paint-order', 'visibility',
+  ]);
+  for (const prop of INLINE_ATTR_FOLD_PROPS) {
+    if (prop === 'color' || prop === 'opacity') continue;
+    if (overrides.has(prop)) continue;
+    const attrEntry = attrs.get(prop);
+    if (!attrEntry) continue;
+    const winner = winningInlineDecl(inlineDecls, prop);
+    if (!winner) continue;
+    // M982: fold only the *concrete* winning inline value. A `var()`
+    // token the scope cannot resolve, or a paint-server value whose
+    // emitted inline form recovers a fallback (`url(ext) #f80` ->
+    // `#f80`) while the raw winner does not sanitize as-is, keeps both
+    // carriers authored: in the standalone output the inline
+    // declaration still outranks the attribute, and the earlier
+    // channels (BAKE_PROPS literal rewrite, strict substitution on
+    // numeric props, paint-fallback recovery) have already aligned
+    // each carrier with what the viewer will compute. Folding the raw
+    // winner in those cases would instead plant a value the inline
+    // channel deliberately did not emit (e.g. folding `currentColor`
+    // over `url(#grad)`).
+    const rawWinner = String(winner.value ?? '').trim();
+    // M982 r2 (P2-1): a CSS-wide keyword winner (`fill: inherit`,
+    // `stroke-width: initial`, …) must never fold into the presentation
+    // attribute. A presentation attribute is not a declaration carrier
+    // for wide keywords — decoders that drop the invalid attribute value
+    // fall back to the property initial (black fill) instead of
+    // inheriting, and the serializer's own reset machinery (resolver
+    // `RESOLVED_RESETS` / paint-fallback handling) already resolves
+    // these when a resolver is present. Leave both carriers authored
+    // exactly as base: the inline declaration resolves in the
+    // standalone viewer. The check runs on the raw winner and also on
+    // a `var()`-substituted result, since a custom property can carry
+    // a wide keyword (`--p: inherit`).
+    if (PAINT_FALLBACK_WIDE_KEYWORDS.has(rawWinner.toLowerCase())) continue;
+    let strictSub = null;
+    let strictConcrete = false;
+    if (/var\(/.test(rawWinner)) {
+      strictSub = resolveOpacityVarsIn(rawWinner).trim();
+      if (/var\(/.test(strictSub)) continue;
+      // The strict pass only "succeeded" when it actually substituted;
+      // an untouched token (defensive re-check above) still continues.
+      if (strictSub !== rawWinner) strictConcrete = true;
+    }
+    if (isPaintServerProp(prop)
+      && recoverPaintServerFallback(rawWinner) !== null
+      && sanitizeCssPaintValue(rawWinner) === null) {
+      continue;
+    }
+    // M982 r2 (P2-2): for STRICT_VAR_PROPS and the opacity family the
+    // inline channel substitutes literal fallbacks strictly
+    // (`resolveOpacityVarsIn`); folding the non-strict result kept the
+    // stale attribute (`stroke-width="9"` + `stroke-width: 2`), the
+    // exact carrier split the fold exists to remove. Fold the strict
+    // value instead. Paint props keep the non-strict P2-2
+    // authored-token contract.
+    const isStrictFold = STRICT_VAR_PROPS.has(prop) || OPACITY_PROPS.has(prop);
+    const substituted = isStrictFold && strictConcrete
+      ? strictSub
+      : resolveVarsIn(rawWinner);
+    if (/var\(/.test(substituted)) continue;
+    if (PAINT_FALLBACK_WIDE_KEYWORDS.has(substituted.toLowerCase())) continue;
+    // M982: a currentColor-shaped winner belongs to the BAKE channels
+    // (standalone-token bake in each carrier, P2-2 pinned contract):
+    // folding the baked color over a paint-server attribute would
+    // clobber a `url(#…)` reference the pin preserves.
+    if (/currentcolor/i.test(substituted)) continue;
+    // M982 r2 (P2-3): never fold a winner that fails its value domain
+    // (bogus `fill-opacity`/`stroke-width` idents). The paint sanitizer
+    // accepts any balanced ident, so both carriers agreeing on an
+    // invalid value is worse than keeping the valid authored carrier
+    // for the standalone decoder to fall back on.
+    if (OPACITY_PROPS.has(prop)) {
+      if (parseOpacityValue(substituted) === null) continue;
+    } else if (STRICT_VAR_PROPS.has(prop)) {
+      if (!isValidStrictFoldValue(prop, substituted)) continue;
+    }
+    const folded = sanitizeResolvedPresentationValue(prop, substituted);
+    if (folded !== null) {
+      // Opacity-family folds go through the numeric clamp so the
+      // attribute carries the same [0,1] value the inline channel
+      // emits (`2` -> `1`, `50%` -> `0.5`).
+      attrEntry.value = OPACITY_PROPS.has(prop)
+        ? fmtNum(parseOpacityValue(substituted))
+        : bakeCurrentColor(folded, effectiveColor);
+    } else {
+      attrs.delete(prop);
+    }
   }
   let finalInlineDecls = inlineDecls;
   if (overrides.size > 0) {
