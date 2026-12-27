@@ -1402,8 +1402,13 @@ test('M569 kinsoku fuzz: no prohibited line start or opening line end under norm
           assert.equal(isProhibitLineStart(t.codePointAt(0)), false, `${label} line ${li} starts with prohibited punctuation: ${JSON.stringify(t)} all=${JSON.stringify(r.lines.map((l) => l.text))}`);
         }
         if (li < r.lines.length - 1 && isProhibitLineEnd(t.codePointAt(t.length - 1))) {
-          // 仅当没有任何合法禁则断点能放进 maxWidth 时才允许紧急回退到开括号行尾，且该行必须放得下
-          assert.ok(r.lines[li].width <= maxWidth + 1e-6, `${label} line ${li} opening-end emergency fallback must fit maxWidth: ${JSON.stringify(t)} width=${r.lines[li].width} all=${JSON.stringify(r.lines.map((l) => l.text))}`);
+          // 仅当没有任何合法禁则断点能放进 maxWidth 时才允许紧急回退到开括号行尾；
+          // 此类紧急断点行只能由行首开括号簇与空白组成（不得夹带正常文字合并溢出）
+          const effective = Array.from(t.replace(/[ \t]/g, ''));
+          assert.ok(
+            effective.length > 0 && effective.every((ch) => isProhibitLineEnd(ch.codePointAt(0))),
+            `${label} line ${li} opening-end emergency fallback must be an opening-bracket cluster only: ${JSON.stringify(t)} all=${JSON.stringify(r.lines.map((l) => l.text))}`,
+          );
         }
       }
     }
@@ -1499,21 +1504,32 @@ function assertPreWrapKinsoku(result, label) {
       assert.equal(isProhibitLineStart(firstCp), false, `${label} line ${li} effective first char is prohibited to start: ${JSON.stringify(t)} all=${JSON.stringify(result.lines.map((l) => l.text))}`);
     }
     const lastCp = effectiveLastCodePoint(t);
-    if (li < result.lines.length - 1 && lastCp !== null) {
-      assert.equal(isProhibitLineEnd(lastCp), false, `${label} line ${li} effective last char is prohibited to end: ${JSON.stringify(t)} all=${JSON.stringify(result.lines.map((l) => l.text))}`);
+    if (li < result.lines.length - 1 && lastCp !== null && isProhibitLineEnd(lastCp)) {
+      // 紧急回退仅限行首开括号簇/空白：整行去掉空白后必须全部是行尾禁则开括号
+      const effective = Array.from(t.replace(/[ \t]/g, ''));
+      assert.ok(
+        effective.length > 0 && effective.every((ch) => isProhibitLineEnd(ch.codePointAt(0))),
+        `${label} line ${li} opening-end emergency fallback must be an opening-bracket cluster only: ${JSON.stringify(t)} all=${JSON.stringify(result.lines.map((l) => l.text))}`,
+      );
     }
   }
 }
 
 test('M569 r1 fix P1-3: pre-wrap applies kinsoku across preserved spaces and tabs', () => {
   const cases = [
-    ['a （ b', 22, ['a ', '（ b'], [14, 30]],
-    ['字 （ 字', 24, ['字 ', '（ 字'], [20, 36]],
-    ['字（ 字', 32, ['字', '（ 字'], [16, 36]],
-    ['（ 字', 32, ['（ 字'], [36]],
+    ['a （ b', 22, ['a ', '（ ', 'b'], [14, 20, 10]],
+    ['字 （ 字', 24, ['字 ', '（ ', '字'], [20, 20, 16]],
+    ['字（ 字', 32, ['字', '（ ', '字'], [16, 20, 16]],
+    ['（ 字', 32, ['（ ', '字'], [20, 16]],
+    ['（ （ 字', 32, ['（ ', '（ ', '字'], [20, 20, 16]],
+    ['（ （ 字', 40, ['（ （ ', '字'], [40, 16]],
+    ['（ （ （ 字', 60, ['（ （ （ ', '字'], [60, 16]],
+    [`${'（ '.repeat(5)}字`, 60, ['（ （ （ ', '（ （ 字'], [60, 56]],
+    ['「 「 「 「 注', 50, ['「 「 ', '「 「 ', '注'], [40, 40, 16]],
+    ['（ hello world', 40, ['（ ', 'hello ', 'world'], [20, 54, 50]],
     ['a ，b', 20, ['a ，', 'b'], [30, 10]],
     ['a\t，b', 30, ['a\t，', 'b'], [36, 10]],
-    ['字（\t字', 32, ['字', '（\t字'], [16, 42]],
+    ['字（\t字', 32, ['字', '（\t', '字'], [16, 26, 16]],
     ['你、《  ，。《」b）好', 36, ['你、', '《  ，。', '《」', 'b）', '好'], [32, 56, 32, 26, 16]],
   ];
   for (const [text, maxWidth, expectedLines, expectedWidths] of cases) {
@@ -1564,5 +1580,86 @@ test('M569 r1 fix P1-3 pre-wrap fuzz: preserved spaces and tabs never dodge kins
     assertGlyphInvariants(r, label);
     assert.equal(r.lines.map((l) => l.text).join(''), text, `${label} preserves every character`);
     assertPreWrapKinsoku(r, label);
+  }
+});
+
+// ---------- M569 复评 r2：pre-wrap 紧急回退 / 连续开括号簇 / 线性扫描护栏 ----------
+
+test('M569 r2 fix P1-1: pre-wrap breaks repeated opening-bracket+space runs instead of merging into one unbounded line', () => {
+  const cases = [
+    ['（ （ 字', 32, ['（ ', '（ ', '字'], [20, 20, 16]],
+    ['（ （ 字', 40, ['（ （ ', '字'], [40, 16]],
+    ['（ （ （ 字', 60, ['（ （ （ ', '字'], [60, 16]],
+    [`${'（ '.repeat(5)}字`, 60, ['（ （ （ ', '（ （ 字'], [60, 56]],
+    ['「 「 「 「 注', 50, ['「 「 ', '「 「 ', '注'], [40, 40, 16]],
+    ['（ 字', 32, ['（ ', '字'], [20, 16]],
+    ['（ hello world', 40, ['（ ', 'hello ', 'world'], [20, 54, 50]],
+  ];
+  for (const [text, maxWidth, expectedLines, expectedWidths] of cases) {
+    const r = layoutWithFake(text, { whiteSpace: 'pre-wrap', maxWidth });
+    const label = `r2 P1-1 pre-wrap ${JSON.stringify(text)} @${maxWidth}`;
+    assert.deepEqual(r.lines.map((l) => l.text), expectedLines, `${label} lines`);
+    assert.deepEqual(r.lines.map((l) => l.width), expectedWidths, `${label} widths`);
+    assert.equal(r.lines.map((l) => l.text).join(''), text, `${label} preserves all characters`);
+    assertPreWrapKinsoku(r, label);
+    assertGlyphInvariants(r, label);
+    for (const line of r.lines) {
+      if (line.width > maxWidth + 1e-6) {
+        // 放不下的只能是不含内部断点的单个拉丁词（可带 pre-wrap 保留的行尾空格），不能是开括号+后续内容合并
+        assert.equal(line.text.trim().includes(' '), false, `${label} overflowing line must be a single Latin token, got ${JSON.stringify(line.text)} (${line.width}px)`);
+        assert.equal(/[（《「『【(]/.test(line.text), false, `${label} overflowing line must not merge an opening bracket cluster with following content: ${JSON.stringify(line.text)}`);
+      }
+    }
+  }
+});
+
+test('M569 r2 fix P1-2: consecutive opening brackets before a space wrap instead of merging into one overflowing line', () => {
+  const cases = [
+    ['（（ 字', 24, ['（（', '字'], [32, 16]],
+    ['（（ a', 20, ['（（', 'a'], [32, 10]],
+    ['（「 乙', 24, ['（「', '乙'], [32, 16]],
+    ['好（（ 字', 24, ['好', '（（', '字'], [16, 32, 16]],
+    ['“‘ hello', 24, ['“‘', 'hello'], [20, 50]],
+  ];
+  for (const ws of ['normal', 'pre-line']) {
+    for (const [text, maxWidth, expectedLines, expectedWidths] of cases) {
+      const r = layoutWithFake(text, { whiteSpace: ws, maxWidth });
+      const label = `r2 P1-2 ${ws} ${JSON.stringify(text)} @${maxWidth}`;
+      assert.deepEqual(r.lines.map((l) => l.text), expectedLines, `${label} lines`);
+      assert.deepEqual(r.lines.map((l) => l.width), expectedWidths, `${label} widths`);
+      assert.equal(stripWhitespace(r.lines.map((l) => l.text).join('')), stripWhitespace(text), `${label} preserves non-whitespace chars`);
+      for (let li = 0; li < r.lines.length; li += 1) {
+        const t = r.lines[li].text;
+        if (li > 0) assert.equal(isProhibitLineStart(t.codePointAt(0)), false, `${label} line ${li} starts prohibited: ${JSON.stringify(t)}`);
+        if (li < r.lines.length - 1 && isProhibitLineEnd(t.codePointAt(t.length - 1))) {
+          // 紧急回退行只能是纯开括号簇（不得把后续正文并进同一行）
+          const effective = Array.from(t.replace(/[ \t]/g, ''));
+          assert.ok(effective.every((ch) => isProhibitLineEnd(ch.codePointAt(0))), `${label} opening-end emergency line must be an opening-bracket cluster: ${JSON.stringify(t)}`);
+        }
+      }
+      assertGlyphInvariants(r, label);
+    }
+  }
+});
+
+test('M569 r2 fix P1-2: repeated opening-bracket runs scan linearly without cubic rescanning', () => {
+  const pairs = 1600;
+  const text = `${'（ '.repeat(pairs)}字`;
+  const maxWidth = 320;
+  for (const ws of ['normal', 'pre-line', 'pre-wrap']) {
+    const opts = { text, font: { sizePx: 16 }, whiteSpace: ws, maxWidth, lineHeightPx: 20, metricsProvider: makeFakeProvider() };
+    const t0 = performance.now();
+    let r;
+    for (let k = 0; k < 3; k += 1) r = layoutText(opts);
+    const elapsedMs = (performance.now() - t0) / 3;
+    const label = `r2 perf ${ws} pairs=${pairs} (${text.length} chars)`;
+    // 旧 O(n^3) 回退循环在该规模约需 ~1s；线性扫描（含 JIT/CI 抖动）应在 250ms 内完成
+    assert.ok(elapsedMs < 250, `${label} took ${elapsedMs.toFixed(1)}ms (expected linear-time scan <250ms)`);
+    assert.ok(r.lines.length >= 50, `${label} must wrap into many lines, got ${r.lines.length}`);
+    assert.equal(stripWhitespace(r.lines.map((l) => l.text).join('')), stripWhitespace(text), `${label} preserves non-whitespace chars`);
+    for (const line of r.lines) {
+      assert.ok(line.width <= maxWidth + 1e-6, `${label} line ${JSON.stringify(line.text)} width ${line.width} exceeds ${maxWidth}`);
+    }
+    assertGlyphInvariants(r, label);
   }
 });

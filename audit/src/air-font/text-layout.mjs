@@ -39,9 +39,10 @@
  *   但禁则判断以跳过连续空白后的有效首/末字符为准（前导空白后接行首禁则标点、尾随空白前的行尾禁则开括号同样禁止）。
  *   被拉回上一行的行首禁则标点会同步并入上一行的输出区间 [start, chosenEnd)，绝不跳过任何非空格字符。
  *   行尾禁则开括号会连同后续内容一起拉到下一行（断点回退到开括号之前），不留在上一行行尾；
- *   仅当当前行段没有任何合法禁则断点能在 maxWidth 内放下时，normal / pre-line 才回退到一个放宽行尾禁则的紧急断点
- *   （避免把多个 "（ 字" 片段合并成远超容器宽度的单行），pre-wrap 保持禁则严格。
- *   行首禁则闭合标点（CJK / 全角标点）之后允许折行；ASCII `.` `,` `:` `;` `!` `?` `’` 等不在词内创造断点。
+ *   仅当当前行段没有任何合法禁则断点能在 maxWidth 内放下时，才回退到一个放宽行尾禁则的紧急断点
+ *   （避免把多个 "（ 字" 或开括号簇片段合并成远超容器宽度的单行；normal / pre-line / pre-wrap 均适用，
+ *   紧急断点行只包含开括号簇与空白）；行首禁则闭合标点（CJK / 全角标点）之后允许折行；
+ *   ASCII `.` `,` `:` `;` `!` `?` `’` 等不在词内创造断点。
  * - textAlign center/right 默认相对文本块内容宽（rect.width = max(line.width)）对齐；
  *   若显式传入 options.width（固定容器宽）则相对 options.width 对齐且 rect.width = options.width。
  * - lineHeightPx 严格按像素解释（不会把 (0,4) 的小数当倍数）；无单位倍数只作用于 options.lineHeight。
@@ -451,6 +452,44 @@ export function layoutText(options = {}) {
     }
   }
 
+  // 行尾禁则回退的 O(1) 查表（与 start 无关，按硬换行分段重置）：
+  // - safeEndBefore[k]：trim 模式下 [段首, k) 内最后一个非空白非行尾禁则字符之后的索引；
+  // - prevNonSpaceBefore[k] / openingClusterStart[j]：pre-wrap 跳过保留空白后的有效末字符，
+  //   以及由空白分隔的连续开括号簇的首个开括号索引（整簇一起拉到下一行，不在簇内回退到行首重扫）。
+  const safeEndBefore = new Int32Array(n + 1);
+  const prevNonSpaceBefore = new Int32Array(n + 1);
+  const openingClusterStart = new Int32Array(n);
+  {
+    let lastSafe = -1;
+    let lastNonSpace = -1;
+    let lastClusterStart = -1;
+    for (let k = 0; k < n; k += 1) {
+      safeEndBefore[k] = lastSafe + 1;
+      prevNonSpaceBefore[k] = lastNonSpace;
+      const it = items[k];
+      if (it.kind === 'hard-break') {
+        lastSafe = -1;
+        lastNonSpace = -1;
+        lastClusterStart = -1;
+        continue;
+      }
+      if (isSpaceLikeItem(it)) continue;
+      if (!isProhibitLineEnd(it.cp)) {
+        lastSafe = k;
+        lastNonSpace = k;
+        lastClusterStart = -1;
+        continue;
+      }
+      openingClusterStart[k] = (lastNonSpace >= 0 && isProhibitLineEnd(items[lastNonSpace].cp) && lastClusterStart >= 0)
+        ? lastClusterStart
+        : k;
+      lastClusterStart = openingClusterStart[k];
+      lastNonSpace = k;
+    }
+    safeEndBefore[n] = lastSafe + 1;
+    prevNonSpaceBefore[n] = lastNonSpace;
+  }
+
   const rawLines = [];
   const emptyLine = () => ({ text: '', width: 0, glyphs: [] });
 
@@ -495,7 +534,7 @@ export function layoutText(options = {}) {
       let nextPos = -1;
       let bestOpportunity = -1;
       let firstOpportunity = -1;
-      // 仅 trimEdgeSpaces 模式启用：合法禁则断点都放不下时，放宽行尾禁则的紧急断点（开括号可留行尾）
+      // 仅紧急回退使用：合法禁则断点都放不下时，放宽行尾禁则的断点（开括号可留行尾），仅当该断点宽度放得下才记录
       let relaxedBestOpportunity = -1;
       prefixWidth[start] = 0;
       for (let i = start; i < n; i += 1) {
@@ -515,36 +554,43 @@ export function layoutText(options = {}) {
         const trimmedEnd = lineEndInfo(start, rawEnd, false);
         // 行尾禁则：开括号不能留在上一行行尾——把断点回退到尾部开括号（及其前空白）之前，
         // 即把开括号连同后续内容拉到下一行；段落末尾（isLastItem）允许以开括号收尾。
-        // pre-wrap 保留空格，按跳过尾随空白后的有效末字符判断（不会把开括号+空格当合法行尾）。
+        // 查表 O(1)：trim 模式取最后一个非空白非开括号字符之后；pre-wrap 跳过尾随空白看有效末字符，
+        // 连续开括号整簇回退到首个开括号之前（不在簇内反复回退到行首）。
         let strictEnd = trimmedEnd;
         if (!isLastItem) {
-          for (;;) {
-            let idx = strictEnd - 1;
-            while (idx >= start && isSpaceLikeItem(items[idx])) idx -= 1;
-            if (idx < start) break;
-            if (!isProhibitLineEnd(items[idx].cp)) break;
-            strictEnd = idx;
-            if (trimEdgeSpaces) {
-              while (strictEnd > start && items[strictEnd - 1].kind === 'space') strictEnd -= 1;
+          if (trimEdgeSpaces) {
+            const safe = safeEndBefore[trimmedEnd];
+            strictEnd = safe > start ? safe : start;
+          } else {
+            const j = prevNonSpaceBefore[trimmedEnd];
+            if (j >= start && isProhibitLineEnd(items[j].cp)) {
+              const cs = openingClusterStart[j];
+              strictEnd = cs > start ? cs : start;
             }
           }
         }
+        const pulled = strictEnd < trimmedEnd;
         if (strictEnd > start) {
           const w = prefixWidth[strictEnd];
           if (firstOpportunity < 0) firstOpportunity = strictEnd;
           if (w <= wrapLimit + 1e-6) {
             bestOpportunity = strictEnd;
-          } else if (allStepsNonNegative && bestOpportunity > start) {
-            // 步进全部非负时更长前缀只会更宽：已有放得下的合法断点且当前候选超宽，提前结束扫描
-            break;
           }
+        } else if (pulled && trimmedEnd > start && firstOpportunity < 0) {
+          // 整段行首就是开括号簇、严格回退到行首无法前进：把放宽断点记为紧急首机会（不合并整段）
+          firstOpportunity = trimmedEnd;
         }
-        if (trimEdgeSpaces && trimmedEnd > start && strictEnd < trimmedEnd) {
+        if (pulled && trimmedEnd > start) {
           // 合法断点被回退到开括号之前（或开括号就在行首）：保留未回退断点作为紧急回退候选
           const w = prefixWidth[trimmedEnd];
           if (w <= wrapLimit + 1e-6) relaxedBestOpportunity = trimmedEnd;
         }
         if (isLastItem) break;
+        if (allStepsNonNegative && prefixWidth[trimmedEnd] > wrapLimit + 1e-6) {
+          // 步进全部非负时后续 trimmedEnd 只会更宽；strictEnd 单调不减，后续不可能再出现
+          // 更晚且放得下的合法/紧急断点（同一 strictEnd 也不算更优），立即结束扫描避免 O(n^2)/O(n^3)。
+          break;
+        }
       }
 
       if (chosenEnd < 0) {
