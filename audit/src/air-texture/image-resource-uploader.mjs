@@ -81,6 +81,36 @@
 // src records under the empty src (observable via getError('')) instead of
 // propagating unrecorded.
 //
+// Orientation + premultiply convention (M1054):
+// The texture the uploader publishes is sampled by the AIR batch shader
+// (air-render/shaders.mjs): TEXTURE_QUAD applies `texel * vColor` then
+// `toPremul(combined) = (rgb * a, a)`, and the framebuffer blends with
+// (ONE, ONE_MINUS_SRC_ALPHA). The shader therefore multiplies alpha ONCE at
+// draw time, so uploaded texels MUST be unpremultiplied: the create path
+// forwards `premultiplyAlpha: false, flipY: false` (the texture manager
+// pins UNPACK_PREMULTIPLY_ALPHA_WEBGL / UNPACK_FLIP_Y_WEBGL off and has no
+// support for either flag, so asking for true would be a lie). A
+// decoded-entry hint asking for either transform (`premultiply` /
+// `premultiplyAlpha` / `premultipliedAlpha`, `flipY` / `flipYWebGL`, using
+// the air-assembly texture-pipeline boolean vocabulary) is recorded on the
+// fingerprint + published resource, and a hint flip re-creates the texture
+// (never an in-place pixel update, which cannot observe the flag). UVs are
+// NOT adjusted here: batch packing (air-render/batch.mjs) never sets
+// UV_FLIP_Y today, so sampling stays flags=0 over this unflipped texture —
+// an entry that asked for flipY uploads identically to a plain entry apart
+// from its recorded hint, and a future batch-side UV_FLIP_Y must arrive
+// together with an upload that actually flips. The plain-typed-array data
+// path honours the hints in-process instead (see transformPixelData):
+// premultiply multiplies rgb by alpha once here because a raw byte buffer
+// bypasses the manager's UNPACK pin, and flipY reverses row order. A
+// native image SOURCE ignores both hints at upload (they are still
+// recorded) because the manager pins the GL flags off. The published
+// `premultiplyAlpha`/`flipY` booleans are the APPLIED state (false unless
+// a pixel-data entry asked for the transform); `requestedPremultiplyAlpha`
+// / `requestedFlipY` echo the hint verbatim. Options `premultiplyAlpha` /
+// `flipY` set the uploader-wide hint default: absent = false, true asks for
+// the transform on every entry (applied only to pixel-data entries).
+//
 // Entry lifecycle is explicit: the uploader never evicts on its own. Callers
 // release with release(src) / releaseAll() / dispose(), or prune entries
 // whose src left the doc cache with syncFromDoc(). syncFromDoc only prunes
@@ -235,6 +265,63 @@ function resolveEntrySampling(decoded) {
   };
 }
 
+// M1054: read a boolean transform hint (`premultiply`/`premultiplyAlpha`/
+// `premultipliedAlpha` or `flipY`/`flipYWebGL`, the air-assembly
+// texture-pipeline vocabulary) off a decoded entry. Guarded like the
+// sampling hints: a throwing getter degrades to the uploader default, and
+// string spellings ('true'/'premultiply'...) resolve like the pipeline's
+// normalizeBooleanVariant. The FIRST present field wins.
+function resolveBoolHint(decoded, names) {
+  for (const name of names) {
+    const raw = safeEntryRead(decoded, name);
+    if (raw === undefined || raw === null) continue;
+    if (typeof raw === 'string') {
+      const s = raw.trim().toLowerCase();
+      if (s === 'true' || s === '1' || s === 'yes' || s === 'premultiply' || s === 'premultiplied' || s === 'flip' || s === 'flipped') return true;
+      if (s === 'false' || s === '0' || s === 'no' || s === 'none' || s === 'unpremultiplied') return false;
+      continue;
+    }
+    return Boolean(raw);
+  }
+  return null;
+}
+
+// M1054: apply the requested premultiply/flipY transforms to raw RGBA bytes
+// IN-PROCESS (mirrors air-assembly texture-pipeline applyPixelTransforms).
+// This runs only on the pixel-data path: a native image source bypasses it
+// because texSubImage2D with a TexImageSource would double-transform if the
+// GL unpack flags flipped it (the manager pins both flags off, so a source
+// upload always lands unpremultiplied and unflipped).
+function transformPixelData(data, width, height, premultiply, flipY) {
+  if (!premultiply && !flipY) return data;
+  if (!(data instanceof Uint8Array) && !(data instanceof Uint8ClampedArray)) return data;
+  const out = new Uint8Array(data.length);
+  out.set(data);
+  if (premultiply) {
+    for (let i = 0; i + 3 < out.length; i += 4) {
+      const a = out[i + 3];
+      if (a === 255) continue;
+      out[i] = Math.round((out[i] * a) / 255);
+      out[i + 1] = Math.round((out[i + 1] * a) / 255);
+      out[i + 2] = Math.round((out[i + 2] * a) / 255);
+    }
+  }
+  if (flipY) {
+    const rowBytes = width * 4;
+    if (rowBytes > 0 && out.length >= rowBytes * height) {
+      const tmp = new Uint8Array(rowBytes);
+      for (let y = 0; y < Math.floor(height / 2); y += 1) {
+        const top = y * rowBytes;
+        const bottom = (height - 1 - y) * rowBytes;
+        tmp.set(out.subarray(top, top + rowBytes));
+        out.set(out.subarray(bottom, bottom + rowBytes), top);
+        out.set(tmp, bottom);
+      }
+    }
+  }
+  return out;
+}
+
 function normalizeDecoded(src, decoded) {
   if (!isObjectLike(decoded)) return null;
   const width = positiveIntOrNull(
@@ -254,6 +341,12 @@ function normalizeDecoded(src, decoded) {
   // the descriptor itself being uploaded as an image source handle.
   const data = rawData !== null ? (binaryBytes(rawData) ?? rawData) : null;
   const entrySampling = resolveEntrySampling(decoded);
+  // M1054: per-entry flipY/premultiply hints, null when the entry carries
+  // none (the uploader default applies). Applied state is resolved in
+  // uploadEntry: pixel-data entries transform in-process; native sources
+  // never transform (the manager pins the GL unpack flags off).
+  const premultiplyHint = resolveBoolHint(decoded, ['premultiply', 'premultiplyAlpha', 'premultipliedAlpha']);
+  const flipYHint = resolveBoolHint(decoded, ['flipY', 'flipYWebGL']);
   return {
     image,
     data,
@@ -263,6 +356,8 @@ function normalizeDecoded(src, decoded) {
     // M934: null = uploader default; 'nearest' = M912 pixelated hint.
     entryFilter: entrySampling.filter,
     imageRendering: entrySampling.imageRendering,
+    premultiplyHint,
+    flipYHint,
   };
 }
 
@@ -284,6 +379,11 @@ function normalizeDecoded(src, decoded) {
  *   manager built from options.gl when textureManager is not supplied.
  * @param {string} [options.filter] texture filter 'linear' (default) or 'nearest'.
  * @param {string} [options.wrap] texture wrap 'clamp' (default) or 'repeat'.
+ * @param {boolean} [options.premultiplyAlpha] uploader-wide M1054 premultiply
+ *   hint default (false). Applied in-process to pixel-data entries only;
+ *   native sources always upload unpremultiplied (manager pins the flag off).
+ * @param {boolean} [options.flipY] uploader-wide M1054 flipY hint default
+ *   (false). Applied in-process to pixel-data entries only.
  * @returns {object} uploader facade
  */
 export function createImageResourceUploader(options = {}) {
@@ -347,6 +447,19 @@ export function createImageResourceUploader(options = {}) {
   if (wrap !== 'clamp' && wrap !== 'repeat') {
     throw new RangeError(`createImageResourceUploader: unsupported wrap "${describeValue(wrapOption)}" (expected clamp or repeat)`);
   }
+
+  // M1054: uploader-wide flipY/premultiply hint defaults. Guarded reads
+  // (M861 discipline): an unreadable option degrades to false instead of
+  // leaking the raw getter throw; the resolveBoolHint string vocabulary
+  // ('true'/'false'/...) applies.
+  const premultiplyOption = readOption(options, 'premultiplyAlpha');
+  const premultiplyDefault = premultiplyOption === UNREADABLE_OPTION || premultiplyOption === undefined || premultiplyOption === null
+    ? false
+    : (resolveBoolHint({ premultiplyAlpha: premultiplyOption }, ['premultiplyAlpha']) === true);
+  const flipYOption = readOption(options, 'flipY');
+  const flipYDefault = flipYOption === UNREADABLE_OPTION || flipYOption === undefined || flipYOption === null
+    ? false
+    : (resolveBoolHint({ flipY: flipYOption }, ['flipY']) === true);
 
   const textureManagerOption = readOption(options, 'textureManager');
   let textureManager = textureManagerOption !== undefined && textureManagerOption !== null && textureManagerOption !== UNREADABLE_OPTION
@@ -447,6 +560,12 @@ export function createImageResourceUploader(options = {}) {
       // texture, not dedupe-hit the old LINEAR one.
       filter: normalized.entryFilter,
       imageRendering: normalized.imageRendering,
+      // M1054: requested flipY/premultiply hints are upload identity too —
+      // a hint flip changes the uploaded bytes (pixel data) or the
+      // recorded applied state (native sources), so it must never
+      // dedupe-hit the previous texture.
+      premultiplyHint: normalized.premultiplyHint,
+      flipYHint: normalized.flipYHint,
       // A hostile decoded entry may throw on version reads; an unreadable
       // version fingerprints as undefined rather than failing the upload.
       version: isObjectLike(rawEntry) ? safeRead(() => rawEntry.version) : undefined,
@@ -461,7 +580,9 @@ export function createImageResourceUploader(options = {}) {
       && a.width === b.width
       && a.height === b.height
       && a.filter === b.filter
-      && a.imageRendering === b.imageRendering;
+      && a.imageRendering === b.imageRendering
+      && Object.is(a.premultiplyHint, b.premultiplyHint)
+      && Object.is(a.flipYHint, b.flipYHint);
   }
 
   // Lowest-free page allocation from startPage over the live entry pages.
@@ -509,6 +630,17 @@ export function createImageResourceUploader(options = {}) {
     // the M912 descriptor vocabulary air-assembly emits. Frozen snapshots
     // keep their creation-time values (a re-upload replaces the object).
     const entryFilter = entry.fingerprint ? entry.fingerprint.filter : null;
+    // M1054: applied vs requested transform state. The texture manager pins
+    // UNPACK_PREMULTIPLY_ALPHA_WEBGL / UNPACK_FLIP_Y_WEBGL off, so a native
+    // source always lands unpremultiplied + unflipped (applied false) even
+    // when the entry asked for true; pixel-data entries apply the request
+    // in-process (uploadEntry stores the applied pair on the entry).
+    const requestedPremultiplyAlpha = entry.premultiplyHint === null || entry.premultiplyHint === undefined
+      ? premultiplyDefault
+      : entry.premultiplyHint;
+    const requestedFlipY = entry.flipYHint === null || entry.flipYHint === undefined
+      ? flipYDefault
+      : entry.flipYHint;
     entry.resource = Object.freeze({
       image: entry.image,
       width: entry.width,
@@ -524,6 +656,10 @@ export function createImageResourceUploader(options = {}) {
       imageRendering: entry.fingerprint && entry.fingerprint.imageRendering
         ? entry.fingerprint.imageRendering
         : 'auto',
+      premultiplyAlpha: entry.appliedPremultiply === true,
+      flipY: entry.appliedFlipY === true,
+      requestedPremultiplyAlpha,
+      requestedFlipY,
     });
     resourceMap.set(entry.src, entry.resource);
   }
@@ -613,6 +749,17 @@ export function createImageResourceUploader(options = {}) {
     }
 
     const isPixelData = normalized.data !== null;
+    // M1054: resolve the effective transform request (entry hint wins over
+    // the uploader default). Only pixel-data uploads apply it (in-process);
+    // native sources stay unpremultiplied + unflipped under the manager's
+    // UNPACK pin, so their applied state is always false/false.
+    const requestedPremultiply = normalized.premultiplyHint === null ? premultiplyDefault : normalized.premultiplyHint;
+    const requestedFlipY = normalized.flipYHint === null ? flipYDefault : normalized.flipYHint;
+    const appliedPremultiply = isPixelData ? requestedPremultiply : false;
+    const appliedFlipY = isPixelData ? requestedFlipY : false;
+    const uploadData = isPixelData
+      ? transformPixelData(normalized.data, normalized.width, normalized.height, appliedPremultiply, appliedFlipY)
+      : null;
     const canUpdateInPlace = existing
       && isPixelData
       && existing.width === normalized.width
@@ -620,6 +767,10 @@ export function createImageResourceUploader(options = {}) {
       // M934: an in-place pixel update cannot change the texture's filter;
       // a hint flip must go through the recreate path below.
       && (existing.fingerprint ? existing.fingerprint.filter : null) === (fingerprint.filter)
+      // M1054: same for the transform hints — a premultiply/flipY flip with
+      // identical bytes must re-create, not silently keep the old bytes.
+      && Object.is(existing.premultiplyHint, fingerprint.premultiplyHint)
+      && Object.is(existing.flipYHint, fingerprint.flipYHint)
       && typeof safeManagerRead(manager, 'updateSubTexture') === 'function';
     if (canUpdateInPlace) {
       try {
@@ -628,7 +779,7 @@ export function createImageResourceUploader(options = {}) {
           y: 0,
           width: normalized.width,
           height: normalized.height,
-          data: normalized.data,
+          data: uploadData,
         });
       } catch (err) {
         // Fail closed: a failed in-place update must not leave the stale
@@ -640,6 +791,10 @@ export function createImageResourceUploader(options = {}) {
       existing.fingerprint = fingerprint;
       existing.image = normalized.image;
       existing.lastDecoded = rawEntry;
+      existing.premultiplyHint = fingerprint.premultiplyHint;
+      existing.flipYHint = fingerprint.flipYHint;
+      existing.appliedPremultiply = appliedPremultiply;
+      existing.appliedFlipY = appliedFlipY;
       existing.pinnedExplicit = sourceOrigin === 'explicit';
       existing.fromDoc = sourceOrigin === 'doc';
       errors.delete(src);
@@ -673,7 +828,14 @@ export function createImageResourceUploader(options = {}) {
         createOptions.imageRendering = normalized.imageRendering;
       }
     }
-    if (isPixelData) createOptions.data = normalized.data;
+    // M1054: the uploaded texels are unpremultiplied + unflipped unless a
+    // pixel-data entry asked for a transform (applied in-process above).
+    // Forward the applied state explicitly so fake/foreign managers (and
+    // future manager support) see the same contract the real manager's
+    // UNPACK pin produces; a native source never requests GL transforms.
+    createOptions.premultiplyAlpha = appliedPremultiply;
+    createOptions.flipY = appliedFlipY;
+    if (isPixelData) createOptions.data = uploadData;
     else createOptions.source = normalized.image;
 
     let texId;
@@ -709,6 +871,10 @@ export function createImageResourceUploader(options = {}) {
       existing.image = normalized.image;
       existing.fingerprint = fingerprint;
       existing.lastDecoded = rawEntry;
+      existing.premultiplyHint = fingerprint.premultiplyHint;
+      existing.flipYHint = fingerprint.flipYHint;
+      existing.appliedPremultiply = appliedPremultiply;
+      existing.appliedFlipY = appliedFlipY;
       existing.generation = generation;
       existing.pinnedExplicit = sourceOrigin === 'explicit';
       existing.fromDoc = sourceOrigin === 'doc';
@@ -726,6 +892,10 @@ export function createImageResourceUploader(options = {}) {
       image: normalized.image,
       fingerprint,
       lastDecoded: rawEntry,
+      premultiplyHint: fingerprint.premultiplyHint,
+      flipYHint: fingerprint.flipYHint,
+      appliedPremultiply,
+      appliedFlipY,
       generation,
       fromDoc: sourceOrigin === 'doc',
       pinnedExplicit: sourceOrigin === 'explicit',
@@ -1237,6 +1407,10 @@ export function createImageResourceUploader(options = {}) {
         width: entry.width,
         height: entry.height,
         byteLength: entry.width * entry.height * 4,
+        // M1054: applied transform state actually uploaded (pixel data
+        // only; native sources are always false/false under the pin).
+        premultiplyAlpha: entry.appliedPremultiply === true,
+        flipY: entry.appliedFlipY === true,
         generation: entry.generation,
       };
     },

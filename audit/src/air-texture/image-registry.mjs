@@ -21,6 +21,17 @@
 // its (propagating) host release, so a throwing release still replaces the
 // entry instead of leaving the old ready texture registered under the new
 // descriptor.
+// M1054: flipY/premultiply orientation convention mirrors the uploader —
+// the batch shader multiplies alpha once (toPremul) and blends premultiplied,
+// so uploaded texels must be unpremultiplied + unflipped. The registry
+// forwards `premultiplyAlpha`/`flipY` (applied booleans) on every create:
+// true only when a pixel-data (`data`) load requested the transform, which
+// the registry applies in-process before createTexture (the manager has no
+// flipY/premultiply support and pins the GL unpack flags off). A native
+// source/image hint is recorded on buildTextureOptions but never applied
+// (applied false), matching air-assembly texture-pipeline semantics.
+// Registry options `premultiplyAlpha` / `flipY` set the load-wide hint
+// default; a decoded hint wins over the default, the entry hint over both.
 
 function isObjectLike(value) {
   return value !== null && (typeof value === 'object' || typeof value === 'function');
@@ -111,6 +122,29 @@ function buildTextureOptions(entry, decoded) {
   if (format !== undefined) opts.format = format;
   if (entry.filter !== undefined) opts.filter = entry.filter;
   if (entry.wrap !== undefined) opts.wrap = entry.wrap;
+  // M1054: forward the uploader-default filter/wrap when the entry carries
+  // none, so a registry-level `filter: 'nearest'` / `wrap: 'repeat'`
+  // decision is not silently dropped (the manager would otherwise default
+  // to linear/clamp). Entry values above already won.
+  if (opts.filter === undefined && entry.defaultFilter !== undefined) opts.filter = entry.defaultFilter;
+  if (opts.wrap === undefined && entry.defaultWrap !== undefined) opts.wrap = entry.defaultWrap;
+  // M1054: flipY/premultiply. Request precedence: decoded hint > entry
+  // hint > registry default. Only a pixel-`data` payload applies the
+  // transform (in-process, above); a native source/image upload always
+  // lands unpremultiplied + unflipped under the manager's UNPACK pin.
+  const premultiplyRequest = resolveBoolHintOf(decoded, ['premultiply', 'premultiplyAlpha', 'premultipliedAlpha'])
+    ?? entry.premultiplyHint
+    ?? (entry.defaultPremultiplyAlpha === true);
+  const flipYRequest = resolveBoolHintOf(decoded, ['flipY', 'flipYWebGL'])
+    ?? entry.flipYHint
+    ?? (entry.defaultFlipY === true);
+  const appliedPremultiply = data !== undefined ? premultiplyRequest : false;
+  const appliedFlipY = data !== undefined ? flipYRequest : false;
+  opts.premultiplyAlpha = appliedPremultiply;
+  opts.flipY = appliedFlipY;
+  if (data !== undefined) {
+    opts.data = transformPixelData(data, width, height, appliedPremultiply, appliedFlipY);
+  }
   // M934: M912 sampling hints. A decoded result or the registered entry
   // carrying sampling:'nearest' / imageRendering:'pixelated'|'crisp-edges'
   // (or an explicit filter:'nearest' on the decoded result) forwards the
@@ -141,6 +175,66 @@ function buildTextureOptions(entry, decoded) {
   return opts;
 }
 
+// M1054: boolean transform-hint reader mirroring the uploader's
+// resolveBoolHint vocabulary — first present field wins, string spellings
+// ('true'/'premultiply'/'flip'...) resolve, hostile getters degrade to null.
+function resolveBoolHintOf(obj, names) {
+  if (!obj || (typeof obj !== 'object' && typeof obj !== 'function')) return null;
+  for (const name of names) {
+    let raw;
+    try {
+      raw = obj[name];
+    } catch (_readError) {
+      return null;
+    }
+    if (raw === undefined || raw === null) continue;
+    if (typeof raw === 'string') {
+      const s = raw.trim().toLowerCase();
+      if (s === 'true' || s === '1' || s === 'yes' || s === 'premultiply' || s === 'premultiplied' || s === 'flip' || s === 'flipped') return true;
+      if (s === 'false' || s === '0' || s === 'no' || s === 'none' || s === 'unpremultiplied') return false;
+      continue;
+    }
+    return Boolean(raw);
+  }
+  return null;
+}
+
+// M1054: in-process premultiply/flipY for raw RGBA byte payloads (the only
+// path where the manager's UNPACK pin does not already decide the result).
+// Mirrors air-assembly texture-pipeline applyPixelTransforms.
+function transformPixelData(data, width, height, premultiply, flipY) {
+  if (!premultiply && !flipY) return data;
+  let bytes = null;
+  if (data instanceof ArrayBuffer) bytes = new Uint8Array(data);
+  else if (data instanceof Uint8Array || data instanceof Uint8ClampedArray) bytes = data;
+  else return data;
+  const out = new Uint8Array(bytes.length);
+  out.set(bytes);
+  if (premultiply) {
+    for (let i = 0; i + 3 < out.length; i += 4) {
+      const a = out[i + 3];
+      if (a === 255) continue;
+      out[i] = Math.round((out[i] * a) / 255);
+      out[i + 1] = Math.round((out[i + 1] * a) / 255);
+      out[i + 2] = Math.round((out[i + 2] * a) / 255);
+    }
+  }
+  if (flipY) {
+    const rowBytes = width * 4;
+    if (rowBytes > 0 && out.length >= rowBytes * height) {
+      const tmp = new Uint8Array(rowBytes);
+      for (let y = 0; y < Math.floor(height / 2); y += 1) {
+        const top = y * rowBytes;
+        const bottom = (height - 1 - y) * rowBytes;
+        tmp.set(out.subarray(top, top + rowBytes));
+        out.set(out.subarray(bottom, bottom + rowBytes), top);
+        out.set(tmp, bottom);
+      }
+    }
+  }
+  return out;
+}
+
 function safeCreateTextureRead(manager) {
   try {
     return manager ? manager.createTexture : undefined;
@@ -160,6 +254,30 @@ export function createImageRegistry(options = {}) {
   const decodeOption = readOption(options, 'decodeImageBytes');
   const decodeImageBytes = decodeOption === UNREADABLE_OPTION ? undefined : decodeOption;
   const textureManager = managerOption;
+
+  // M1054: registry-wide defaults forwarded to every load (an entry or
+  // decoded hint always wins). Guarded reads (M861 discipline): unreadable
+  // options degrade to the documented defaults (linear/clamp/false/false).
+  const defaultFilterOption = isObjectLike(options) ? readOption(options, 'filter') : undefined;
+  const defaultFilter = defaultFilterOption === UNREADABLE_OPTION || defaultFilterOption === undefined || defaultFilterOption === null
+    ? undefined
+    : (typeof defaultFilterOption === 'string' && (defaultFilterOption.trim().toLowerCase() === 'linear' || defaultFilterOption.trim().toLowerCase() === 'nearest')
+      ? defaultFilterOption.trim().toLowerCase()
+      : undefined);
+  const defaultWrapOption = isObjectLike(options) ? readOption(options, 'wrap') : undefined;
+  const defaultWrap = defaultWrapOption === UNREADABLE_OPTION || defaultWrapOption === undefined || defaultWrapOption === null
+    ? undefined
+    : (typeof defaultWrapOption === 'string' && (defaultWrapOption.trim().toLowerCase() === 'clamp' || defaultWrapOption.trim().toLowerCase() === 'repeat')
+      ? defaultWrapOption.trim().toLowerCase()
+      : undefined);
+  const premultiplyDefaultOption = isObjectLike(options) ? readOption(options, 'premultiplyAlpha') : undefined;
+  const defaultPremultiplyAlpha = premultiplyDefaultOption === UNREADABLE_OPTION || premultiplyDefaultOption === undefined || premultiplyDefaultOption === null
+    ? false
+    : resolveBoolHintOf({ premultiplyAlpha: premultiplyDefaultOption }, ['premultiplyAlpha']) === true;
+  const flipYDefaultOption = isObjectLike(options) ? readOption(options, 'flipY') : undefined;
+  const defaultFlipY = flipYDefaultOption === UNREADABLE_OPTION || flipYDefaultOption === undefined || flipYDefaultOption === null
+    ? false
+    : resolveBoolHintOf({ flipY: flipYDefaultOption }, ['flipY']) === true;
 
   const resources = new Map();
   let generation = 0;
@@ -208,6 +326,11 @@ export function createImageRegistry(options = {}) {
     // the existing entry is touched).
     const sampling = descriptor.sampling;
     const imageRendering = descriptor.imageRendering;
+    // M1054: snapshot the flipY/premultiply hints with the same
+    // no-displace discipline (a throwing hint getter fails the
+    // re-registration before the existing entry is touched).
+    const premultiplyHint = resolveBoolHintOf(descriptor, ['premultiply', 'premultiplyAlpha', 'premultipliedAlpha']);
+    const flipYHint = resolveBoolHintOf(descriptor, ['flipY', 'flipYWebGL']);
     const hasBytes = bytes !== undefined && bytes !== null;
     const hasSource = source !== undefined && source !== null;
     if (!hasBytes && !hasSource) {
@@ -233,6 +356,14 @@ export function createImageRegistry(options = {}) {
       format,
       filter,
       wrap,
+      // M1054: registry-wide defaults (buildTextureOptions forwards them
+      // when the entry carries no filter/wrap/hint of its own).
+      defaultFilter,
+      defaultWrap,
+      defaultPremultiplyAlpha,
+      defaultFlipY,
+      premultiplyHint,
+      flipYHint,
       sampling,
       imageRendering,
       state: 'registered',
