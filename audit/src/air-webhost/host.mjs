@@ -306,10 +306,39 @@ export function createAirWebHost(options = {}) {
 
   let disposed = false;
   let hist = null;
+  let lastHref = null;
+  function isFragmentOnlyChange(previousHref, nextHref) {
+    if (!previousHref || !nextHref || previousHref === nextHref) return false;
+    const stripFragment = (href) => {
+      const index = String(href).indexOf('#');
+      return index >= 0 ? String(href).slice(0, index) : String(href);
+    };
+    return stripFragment(previousHref) === stripFragment(nextHref);
+  }
+  function dispatchHashChange(previousHref, nextHref) {
+    if (disposed) return;
+    const event = makeEvent('hashchange', { bubbles: false, cancelable: false });
+    trySet(event, 'oldURL', previousHref);
+    trySet(event, 'newURL', nextHref);
+    try { windowEvents.dispatchEvent(event); } catch { /* isolated hashchange listener failure */ }
+    if (typeof win.onhashchange === 'function') {
+      try { win.onhashchange.call(win, event); } catch (err) { hostConsole.error('window.onhashchange threw:', err); }
+    }
+  }
+  function noteNavigation(nextHref, previousHref) {
+    if (hist) hist._recordPush(nextHref);
+    if (isFragmentOnlyChange(previousHref, nextHref)) dispatchHashChange(previousHref, nextHref);
+    lastHref = nextHref;
+  }
   const loc = createLocation(options.baseUrl, {
-    onAssign: (href) => { if (hist) hist._recordPush(href); },
-    onReplace: (href) => { if (hist) hist._recordReplace(href); },
+    onAssign: (nextHref, previousHref) => { noteNavigation(nextHref, previousHref); },
+    onReplace: (nextHref, previousHref) => {
+      if (hist) hist._recordReplace(nextHref);
+      if (isFragmentOnlyChange(previousHref, nextHref)) dispatchHashChange(previousHref, nextHref);
+      lastHref = nextHref;
+    },
   });
+  lastHref = loc.href;
 
   const mediaTracker = createMediaTracker({
     getViewport: getViewportCopy,
@@ -388,10 +417,15 @@ export function createAirWebHost(options = {}) {
   function dispatchPopState(state) {
     const event = makeEvent('popstate', { bubbles: false, cancelable: false });
     trySet(event, 'state', state);
+    const previousHref = lastHref && loc.href !== lastHref ? lastHref : null;
     windowEvents.dispatchEvent(event);
     if (typeof win.onpopstate === 'function') {
       try { win.onpopstate.call(win, event); } catch (err) { hostConsole.error('window.onpopstate threw:', err); }
     }
+    if (previousHref && isFragmentOnlyChange(previousHref, loc.href)) {
+      dispatchHashChange(previousHref, loc.href);
+    }
+    lastHref = loc.href;
   }
 
   hist = createHistory({ location: loc, dispatchPopState });
@@ -442,8 +476,17 @@ export function createAirWebHost(options = {}) {
   // as a microtask (Promise.resolve().then) so listeners still run after
   // postMessage returns (fresh event per delivery, errors via host console,
   // and a delivery queued before dispose() is dropped by the disposed check).
+  function resolvePostMessageTarget(targetOrigin) {
+    if (targetOrigin === undefined || targetOrigin === null) return '*';
+    if (typeof targetOrigin === 'object') {
+      const nested = targetOrigin.targetOrigin;
+      return nested === undefined || nested === null ? '*' : String(nested);
+    }
+    return String(targetOrigin);
+  }
+
   function selfPostMessage(message, targetOrigin) {
-    const origin = targetOrigin === undefined || targetOrigin === null ? '*' : String(targetOrigin);
+    const origin = resolvePostMessageTarget(targetOrigin);
     selfMessages.push({ message, targetOrigin: origin, at: resolveNow() });
     if (disposed) return;
     if (!hasTimerSource) {
@@ -523,6 +566,7 @@ export function createAirWebHost(options = {}) {
   win.onresize = null;
   win.onpopstate = null;
   win.onmessage = null;
+  win.onhashchange = null;
 
   Object.defineProperty(win, 'innerWidth', {
     enumerable: true,

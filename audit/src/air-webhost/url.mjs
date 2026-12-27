@@ -396,9 +396,14 @@ export class VURLSearchParams {
     this._entries.push([String(name), String(value)]);
   }
 
-  delete(name) {
+  delete(name, value) {
     const target = String(name);
-    this._entries = this._entries.filter(([key]) => key !== target);
+    if (value === undefined) {
+      this._entries = this._entries.filter(([key]) => key !== target);
+      return;
+    }
+    const targetValue = String(value);
+    this._entries = this._entries.filter(([key, existing]) => key !== target || existing !== targetValue);
   }
 
   get(name) {
@@ -414,9 +419,11 @@ export class VURLSearchParams {
     return out;
   }
 
-  has(name) {
+  has(name, value) {
     const target = String(name);
-    return this._entries.some(([key]) => key === target);
+    if (value === undefined) return this._entries.some(([key]) => key === target);
+    const targetValue = String(value);
+    return this._entries.some(([key, existing]) => key === target && existing === targetValue);
   }
 
   set(name, value) {
@@ -446,7 +453,10 @@ export class VURLSearchParams {
     if (typeof callback !== 'function') {
       throw new TypeError('URLSearchParams.forEach requires a callback function');
     }
-    for (const [key, value] of this._entries.slice()) callback.call(thisArg, value, key, this);
+    for (let index = 0; index < this._entries.length; index += 1) {
+      const [key, value] = this._entries[index];
+      callback.call(thisArg, value, key, this);
+    }
   }
 
   *keys() {
