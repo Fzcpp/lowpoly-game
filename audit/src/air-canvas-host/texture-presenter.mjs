@@ -13,9 +13,10 @@
 // match a full upload pixel-for-pixel). A full-canvas/'full' dirty box, a size
 // change, a first upload, a dirty-mode switch, a non-RGBA format, or a backend
 // that cannot crop pixels falls back to the full 7-arg upload. A null (empty)
-// dirty box after a pure version bump skips the GL upload entirely. The dirty
-// box resets only after a successful GL upload; a failed upload keeps it (and
-// the entry's forceNextUpload) for the next call.
+// dirty box after a pure version bump also falls back to a full upload (M943
+// P2-1: untracked writes sharing the backing must not be masked by the skip).
+// The dirty box resets only after a successful GL upload; a failed upload
+// keeps it (and the entry's forceNextUpload) for the next call.
 // Works with direct WebGL2 calls by default (zero sibling runtime imports besides air-contracts),
 // or delegates texture lifecycle to an injected options.textureManager implementing the
 // air-texture createTextureManager surface (createTexture / getTextureHandle / bindTexture / release).
@@ -1247,18 +1248,13 @@ export function createCanvasTexturePresenter(options = {}) {
 
     if (versionContinuous) {
       const peeked = peekBackendDirtyRect(backendForDirty, resolved.element, width, height);
-      if (peeked === null) {
-        // Every draw since the last upload was zero-area or fully off-canvas:
-        // the backing pixels are unchanged, so skip without a GL upload and
-        // advance the version token.
-        entry.skipped += 1;
-        skippedUnchanged += 1;
-        entry.lastToken = dirtyInfo.token;
-        const result = buildUploadResult(entry, false, 'unchanged', width, height, false, 0);
-        entry.lastResult = result;
-        return result;
-      }
-      if (peeked !== 'full') {
+      // M943 P2-1: a null (empty) box after a version bump falls through to a
+      // full upload. Tracked ops may have been zero-area/off-canvas, but
+      // pixels can also have changed via an untracked path sharing the
+      // backing (raw context, second wrapContexts:false backend); skipping
+      // the GL upload would leave stale texture pixels. Never invent a
+      // sub-rect from an empty box.
+      if (peeked !== null && peeked !== 'full') {
         const patch = readSubRectImageData(backendForDirty, resolved.element, canvas, peeked);
         if (patch) {
           subRect = peeked;

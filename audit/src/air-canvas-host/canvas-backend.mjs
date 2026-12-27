@@ -300,9 +300,11 @@ function textRectForOp(ctx, name, args) {
     }
   }
   const fontPx = readFontPx(ctx);
-  let w = str.length * fontPx;
-  const maxW = args.length > 3 ? safeNum(args[3]) : NaN;
-  if (Number.isFinite(maxW) && maxW > 0 && maxW < w) w = maxW;
+  // M943 P1-1: maxWidth must never shrink the dirty bound (host condensing,
+  // letterSpacing and advances can exceed it safely only when the bound stays
+  // wide). The box must span [lx - padX, x + w + padX] (equivalently
+  // lx + w + padX on the right) for every textAlign/direction combination.
+  const wEst = str.length * fontPx;
   let align = 'start';
   try {
     const a = ctx.textAlign;
@@ -310,16 +312,35 @@ function textRectForOp(ctx, name, args) {
   } catch {
     return FULL_DIRTY;
   }
-  let lx = x;
-  if (align === 'center') lx = x - w / 2;
-  else if (align === 'right' || align === 'end') lx = x - w;
+  let x0 = x;
+  let x1 = x + wEst;
+  if (align === 'center') {
+    x0 = x - wEst / 2;
+    x1 = x + wEst / 2;
+  } else if (align === 'right' || align === 'end') {
+    x0 = x - wEst;
+    x1 = x;
+  } else if (align !== 'start' && align !== 'left') {
+    // Unknown alignment string: widen to cover start and right placements.
+    x0 = x - wEst;
+    x1 = x + wEst;
+  }
   // Conservative overestimate (never calls host measureText, never touches
-  // host opLog): covers direction:rtl flipping start/end, italic overhang,
-  // and every textBaseline alignment.
-  const padX = w + fontPx * 2;
-  const top = y - fontPx * 2;
-  const bottom = y + fontPx * 2;
-  return { x: lx - padX, y: top, width: (w + padX) - (lx - padX), height: bottom - top };
+  // host opLog): also covers direction:rtl (start/end flip, so union both
+  // sides), italic overhang, wide glyphs, and every textBaseline alignment.
+  const padX = wEst + fontPx * 2;
+  x0 -= padX;
+  x1 += padX;
+  // M943 P1-1: strokeText ink extends by half the stroke width beyond the
+  // glyph box on every side (lineWidth = 100 extends ~50px past the glyph).
+  if (name === 'strokeText') {
+    const lw = readNumericProp(ctx, 'lineWidth', 1);
+    const half = Number.isFinite(lw) ? Math.abs(lw) / 2 + fontPx : fontPx + 1;
+    x0 -= half;
+    x1 += half;
+    return { x: x0, y: y - fontPx * 2 - half, width: x1 - x0, height: fontPx * 4 + half * 2 };
+  }
+  return { x: x0, y: y - fontPx * 2, width: x1 - x0, height: fontPx * 4 };
 }
 
 function imageDataDestRect(args) {
@@ -447,13 +468,25 @@ function registerWrappedOwner(context, owner) {
   if (state.enhance) seedEnhancedStateFromHost(state, context);
 
   function updateDirtyMatrixForCall(name, args) {
+    // M943 P1-2: keep dirtyStack balanced with the real host save stack at
+    // all times (always push on save, even while unknown, and restore both
+    // matrix and unknown flag). Skipping a push while unknown unbalances the
+    // stack so a later restore pops an outer entry and installs the wrong
+    // matrix once setTransform/resetTransform has cleared the unknown flag.
     if (name === 'save') {
-      if (!state.dirtyTransformUnknown) state.dirtyStack.push(state.dirtyMatrix.slice());
+      state.dirtyStack.push({ m: state.dirtyMatrix.slice(), unknown: state.dirtyTransformUnknown === true });
       return;
     }
     if (name === 'restore') {
       const prev = state.dirtyStack.pop();
-      if (prev && !state.dirtyTransformUnknown) state.dirtyMatrix = prev;
+      if (prev) {
+        state.dirtyMatrix = Array.isArray(prev.m) ? prev.m.slice() : [1, 0, 0, 1, 0, 0];
+        state.dirtyTransformUnknown = prev.unknown === true;
+      } else {
+        // Unbalanced restore (host ignores it): no tracked entry to restore.
+        // Fault conservative from here on rather than trusting a stale matrix.
+        state.dirtyTransformUnknown = true;
+      }
       return;
     }
     if (name === 'resetTransform') {

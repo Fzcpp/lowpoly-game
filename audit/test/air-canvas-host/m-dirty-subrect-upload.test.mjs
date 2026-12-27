@@ -232,16 +232,37 @@ function createPixel2DContext(canvas) {
     }
     return [0, 0, 0, 255];
   };
-  let tx = 0;
-  let ty = 0;
-  const xStack = [];
-  const yStack = [];
+  // Spec-shaped transform state: non-finite ops are ignored wholesale,
+  // save/restore stack matrices, setTransform/resetTransform replace.
+  let matrix = [1, 0, 0, 1, 0, 0];
+  const mStack = [];
+  const mul = (m1, m2) => [
+    m1[0] * m2[0] + m1[2] * m2[1],
+    m1[1] * m2[0] + m1[3] * m2[1],
+    m1[0] * m2[2] + m1[2] * m2[3],
+    m1[1] * m2[2] + m1[3] * m2[3],
+    m1[0] * m2[4] + m1[2] * m2[5] + m1[4],
+    m1[1] * m2[4] + m1[3] * m2[5] + m1[5],
+  ];
+  const allFinite = (arr) => arr.every((n) => Number.isFinite(n));
+  const fontPxOf = () => {
+    const m = /(\d+(?:\.\d+)?)px/.exec(String(ctx.font || ''));
+    const n = m ? Number(m[1]) : 10;
+    return Number.isFinite(n) && n > 0 ? n : 10;
+  };
   const paint = (x, y, w2, h2, erase) => {
     const [r, g, b, a] = erase ? [0, 0, 0, 0] : parseColor(ctx.fillStyle);
-    const x0 = Math.max(0, Math.floor(x + tx));
-    const y0 = Math.max(0, Math.floor(y + ty));
-    const x1 = Math.min(canvas.width, Math.ceil(x + tx + w2));
-    const y1 = Math.min(canvas.height, Math.ceil(y + ty + h2));
+    const [ma, mb, mc, md, me, mf] = matrix;
+    const corners = [
+      [x, y], [x + w2, y], [x, y + h2], [x + w2, y + h2],
+    ].map(([px, py]) => [ma * px + mc * py + me, mb * px + md * py + mf]);
+    const xs = corners.map((p) => p[0]);
+    const ys = corners.map((p) => p[1]);
+    const x0 = Math.max(0, Math.floor(Math.min(...xs)));
+    const y0 = Math.max(0, Math.floor(Math.min(...ys)));
+    const x1 = Math.min(canvas.width, Math.ceil(Math.max(...xs)));
+    const y1 = Math.min(canvas.height, Math.ceil(Math.max(...ys)));
+    if (x1 <= x0 || y1 <= y0) return;
     for (let yy = y0; yy < y1; yy += 1) {
       for (let xx = x0; xx < x1; xx += 1) {
         const i = (yy * canvas.width + xx) * 4;
@@ -293,9 +314,35 @@ function createPixel2DContext(canvas) {
       }
     }
   };
-  ctx.fillText = () => {};
-  ctx.strokeText = () => {};
-  ctx.measureText = (t) => ({ width: String(t).length * 6 });
+  // Genuine text painting: per-glyph blocks at advance = fontPx * 0.6 (so a
+  // test glyph is narrower than the backend's length*fontPx estimate), with
+  // textAlign/direction placement and a maxWidth squeeze. fillText inks the
+  // glyph block; strokeText inks a lineWidth-wide outline band. Pixels are
+  // really written so sub-rect parity vs full upload is observable.
+  const paintText = (text, x, y, maxWidth, stroke) => {
+    const str = String(text ?? '');
+    const fp = fontPxOf();
+    const adv = fp * 0.6;
+    let wEst = str.length * adv;
+    if (Number.isFinite(maxWidth) && maxWidth > 0 && maxWidth < wEst) wEst = maxWidth;
+    const rtl = ctx.direction === 'rtl';
+    let lx = x;
+    if (ctx.textAlign === 'center') lx = x - wEst / 2;
+    else if (ctx.textAlign === 'right' || ctx.textAlign === 'end') lx = rtl && ctx.textAlign === 'end' ? x : x - wEst;
+    else if (ctx.textAlign === 'start' || ctx.textAlign === 'left') lx = rtl && ctx.textAlign === 'start' ? x - wEst : x;
+    if (!stroke) {
+      paint(lx, y - fp * 0.7, wEst, fp * 0.9, false);
+      return;
+    }
+    const lw = Number.isFinite(ctx.lineWidth) && ctx.lineWidth > 0 ? ctx.lineWidth : 1;
+    paint(lx, y - fp * 0.7, wEst, lw, false);
+    paint(lx, y + fp * 0.2 - lw, wEst, lw, false);
+    paint(lx, y - fp * 0.7, lw, fp * 0.9, false);
+    paint(lx + wEst - lw, y - fp * 0.7, lw, fp * 0.9, false);
+  };
+  ctx.fillText = (t, x, y, maxWidth) => paintText(t, x, y, maxWidth, false);
+  ctx.strokeText = (t, x, y, maxWidth) => paintText(t, x, y, maxWidth, true);
+  ctx.measureText = (t) => ({ width: String(t).length * fontPxOf() * 0.6 });
   ctx.fill = () => {};
   ctx.stroke = () => {};
   ctx.beginPath = () => {};
@@ -304,13 +351,39 @@ function createPixel2DContext(canvas) {
   ctx.closePath = () => {};
   ctx.rect = () => {};
   ctx.arc = () => {};
-  ctx.save = () => { xStack.push(tx); yStack.push(ty); };
-  ctx.restore = () => { if (xStack.length) { tx = xStack.pop(); ty = yStack.pop(); } };
-  ctx.translate = (dx, dy) => { tx += Number(dx) || 0; ty += Number(dy) || 0; };
-  ctx.rotate = () => {};
-  ctx.scale = () => {};
-  ctx.setTransform = () => {};
-  ctx.getTransform = () => ({ a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 });
+  ctx.save = () => { mStack.push(matrix.slice()); };
+  ctx.restore = () => { if (mStack.length) matrix = mStack.pop(); };
+  ctx.translate = (dx, dy) => {
+    const t = [Number(dx), Number(dy)];
+    if (allFinite(t)) matrix = mul(matrix, [1, 0, 0, 1, t[0], t[1]]);
+  };
+  ctx.rotate = (ang) => {
+    const a = Number(ang);
+    if (Number.isFinite(a)) matrix = mul(matrix, [Math.cos(a), Math.sin(a), -Math.sin(a), Math.cos(a), 0, 0]);
+  };
+  ctx.scale = (sx, sy) => {
+    const s = [Number(sx), Number(sy)];
+    if (allFinite(s)) matrix = mul(matrix, [s[0], 0, 0, s[1], 0, 0]);
+  };
+  ctx.transform = (a, b, c, d, e, f) => {
+    const m = [a, b, c, d, e, f].map(Number);
+    if (allFinite(m)) matrix = mul(matrix, m);
+  };
+  ctx.setTransform = (...args) => {
+    let m = null;
+    if (args.length >= 6) {
+      const cand = args.slice(0, 6).map(Number);
+      if (allFinite(cand)) m = cand;
+    } else if (args.length === 1 && args[0] && typeof args[0] === 'object') {
+      const cand = ['a', 'b', 'c', 'd', 'e', 'f'].map((k) => Number(args[0][k]));
+      if (allFinite(cand)) m = cand;
+    } else if (args.length === 0) {
+      m = [1, 0, 0, 1, 0, 0];
+    }
+    if (m) matrix = m;
+  };
+  ctx.resetTransform = () => { matrix = [1, 0, 0, 1, 0, 0]; };
+  ctx.getTransform = () => ({ a: matrix[0], b: matrix[1], c: matrix[2], d: matrix[3], e: matrix[4], f: matrix[5] });
   ctx.createLinearGradient = () => ({ addColorStop() {} });
   ctx.createRadialGradient = () => ({ addColorStop() {} });
   ctx.createPattern = () => ({});
@@ -427,8 +500,15 @@ test('M943 off-canvas rects clip to the canvas with pixel equality', () => {
   assert.equal(backend.peekDirtyRect(el), null, 'fully off-canvas op dirties nothing');
   const subsBefore = subCalls(gl).length;
   const res2 = presenter.upload(el, { backend });
-  assert.equal(res2.uploaded, false);
-  assert.equal(subCalls(gl).length, subsBefore, 'no GL upload for an empty dirty box');
+  // M943 P2-1: an empty dirty box after a version bump must NOT skip the
+  // upload (untracked writes sharing the backing could be masked). It falls
+  // back to exactly one full 7-arg upload, never a sub-rect.
+  assert.equal(res2.uploaded, true, 'null dirty box falls back to a full upload (P2-1), never a skip');
+  assert.equal(res2.dirtyRect, undefined, 'null box never produces a sub-rect');
+  assert.equal(subCalls(gl).length, subsBefore + 1, 'exactly one full GL upload for the empty box');
+  const lastFull = subCalls(gl).at(-1);
+  assert.deepEqual(lastFull.args.slice(0, 6), [GL.TEXTURE_2D, 0, 0, 0, GL.RGBA, GL.UNSIGNED_BYTE]);
+  assert.deepEqual(Uint8ClampedArray.from(tex.pixels), referencePixels(backend.getHostCanvas(el)));
 });
 
 test('M943 resize always reallocates and uploads full with pixel equality', () => {
@@ -901,6 +981,134 @@ test('M943 unreadable dirty pixels (getImageData throws or wrong size) fall back
     const tex = gl.textures.filter((t) => !t.deleted).at(-1);
     assert.deepEqual(Uint8ClampedArray.from(tex.pixels), referencePixels(host));
   }
+});
+
+test('M943 P1-1 fillText at HUD position covers ink pixels (width around x, not near origin)', () => {
+  const { gl, backend, el, ctx, presenter, tex } = setupPixel(800, 200);
+  const host = backend.getHostCanvas(el);
+  ctx.font = '16px sans-serif';
+  ctx.fillStyle = '#ffffff';
+  ctx.fillText('SCORE: 100', 600, 100);
+  const dr = backend.peekDirtyRect(el);
+  assert.ok(dr && dr !== 'full', 'text dirties a bounded box');
+  assert.ok(dr.x <= 600 && dr.x + dr.width >= 600 + 'SCORE: 100'.length * 16 * 0.6,
+    `dirty box must cover the ink at x=600.. (got x=${dr.x} width=${dr.width})`);
+  const res = presenter.upload(el, { backend });
+  assert.equal(res.uploaded, true);
+  assert.deepEqual(Uint8ClampedArray.from(tex.pixels), fullTexImage2DReference(host, false, false),
+    'texture pixels equal full upload after HUD text');
+});
+
+test('M943 P1-1 fillText/strokeText pixel parity across aligns, direction, maxWidth and wide strokes', () => {
+  const cases = [
+    { name: 'start/left', setup(c) { c.textAlign = 'start'; c.direction = 'ltr'; }, draw(c) { c.fillText('HELLO', 30, 60); } },
+    { name: 'center', setup(c) { c.textAlign = 'center'; }, draw(c) { c.fillText('CENTER', 300, 60); } },
+    { name: 'right', setup(c) { c.textAlign = 'right'; }, draw(c) { c.fillText('RIGHT', 700, 60); } },
+    { name: 'end rtl direction', setup(c) { c.textAlign = 'end'; c.direction = 'rtl'; }, draw(c) { c.fillText('ENDRTL', 700, 60); } },
+    { name: 'start rtl direction', setup(c) { c.textAlign = 'start'; c.direction = 'rtl'; }, draw(c) { c.fillText('STARTRTL', 400, 60); } },
+    { name: 'maxWidth squeeze', setup(c) { c.textAlign = 'start'; }, draw(c) { c.fillText('XXXXXXXXXX', 100, 60, 20); } },
+    { name: 'maxWidth larger than text', setup(c) { c.textAlign = 'start'; }, draw(c) { c.fillText('HI', 500, 60, 400); } },
+    { name: 'strokeText wide lineWidth', setup(c) { c.textAlign = 'center'; c.lineWidth = 100; }, draw(c) { c.strokeText('WIDE', 400, 100); } },
+    { name: 'strokeText normal lineWidth at right edge', setup(c) { c.textAlign = 'start'; c.lineWidth = 2; }, draw(c) { c.strokeText('EDGE', 740, 60); } },
+  ];
+  for (const kase of cases) {
+    const { gl, backend, el, ctx, presenter, tex } = setupPixel(800, 200);
+    const host = backend.getHostCanvas(el);
+    ctx.font = '16px sans-serif';
+    ctx.fillStyle = '#ffffff';
+    ctx.strokeStyle = '#ffffff';
+    kase.setup(ctx);
+    kase.draw(ctx);
+    const dr = backend.peekDirtyRect(el);
+    const res = presenter.upload(el, { backend });
+    assert.equal(res.uploaded, true, kase.name);
+    assert.deepEqual(Uint8ClampedArray.from(tex.pixels), fullTexImage2DReference(host, false, false),
+      `pixel parity: ${kase.name} (dirty=${JSON.stringify(dr)})`);
+  }
+});
+
+test('M943 P1-2 dirty stack stays balanced across non-finite transform + save/restore/setTransform', () => {
+  const { gl, backend, el, ctx, presenter, tex } = setupPixel(200, 60);
+  const host = backend.getHostCanvas(el);
+  ctx.translate(50, 0);
+  ctx.save();
+  ctx.translate(20, 0);
+  ctx.translate(Number.NaN, 0);
+  ctx.save();
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.restore();
+  ctx.fillStyle = '#ff0000';
+  ctx.fillRect(0, 0, 10, 10);
+  const dr = backend.peekDirtyRect(el);
+  // The exact T(70,0) sub-rect (pixel-exact) or a conservative 'full' are both
+  // correct outcomes; the WRONG outcome (pre-fix bug) is a bounded box at the
+  // stale T(50,0) offset x=50 that misses the ink at x=70..80 entirely.
+  assert.ok(
+    dr === 'full' || (dr && dr.x === 70 && dr.width === 10),
+    `dirty box must follow the host matrix T(70,0) after restore (got ${JSON.stringify(dr)})`,
+  );
+  const res = presenter.upload(el, { backend });
+  assert.equal(res.uploaded, true);
+  assert.deepEqual(Uint8ClampedArray.from(tex.pixels), fullTexImage2DReference(host, false, false),
+    'texture pixels equal full upload after save/restore resync');
+});
+
+test('M943 P1-2 non-finite scale/transform and nested save/restore resync exactly', () => {
+  const { backend, el, ctx, presenter, tex, gl } = setupPixel(300, 120);
+  const host = backend.getHostCanvas(el);
+  const parity = (label) => {
+    presenter.upload(el, { backend });
+    assert.deepEqual(Uint8ClampedArray.from(tex.pixels), fullTexImage2DReference(host, false, false), label);
+  };
+  ctx.fillStyle = '#00ff00';
+  ctx.save();
+  ctx.scale(2, 2);
+  ctx.scale(Number.NaN, 1);
+  ctx.fillRect(10, 10, 20, 10); // host: still scale(2,2) -> device 20..60 x 20..40
+  ctx.restore();
+  parity('scale(NaN) ignored by host; restore resyncs');
+  ctx.save();
+  ctx.transform(1, 0, 0, 1, Number.POSITIVE_INFINITY, 0);
+  ctx.translate(30, 5);
+  ctx.fillRect(0, 0, 15, 12);
+  ctx.restore();
+  parity('transform(Infinity) ignored by host; restore resyncs');
+  ctx.save();
+  ctx.save();
+  ctx.translate(10, 0);
+  ctx.translate(Number.NaN, 0);
+  ctx.restore(); // back to identity (inner save)
+  ctx.fillStyle = '#0000ff';
+  ctx.fillRect(5, 40, 12, 12);
+  ctx.restore();
+  parity('nested save/restore after unknown transform');
+  // Unbalanced restore faults conservative: a following fillRect must still
+  // upload pixel-exact (full fallback), never a misplaced sub-rect.
+  ctx.restore();
+  ctx.fillStyle = '#ffff00';
+  ctx.fillRect(100, 20, 20, 20);
+  parity('after unbalanced restore');
+  void gl;
+});
+
+test('M943 P2-1 null dirty box after version bump still full-uploads untracked writes', () => {
+  const { gl, backend, el, ctx, presenter, tex } = setupPixel(120, 60);
+  const host = backend.getHostCanvas(el);
+  const rawCtx = backend.getRawContext2D(el);
+  rawCtx.fillStyle = '#ff00ff';
+  rawCtx.fillRect(40, 10, 20, 15);
+  // A tracked zero-area op bumps the version with a null box; the untracked
+  // raw write must not be masked by skipping the GL upload.
+  ctx.fillRect(5, 5, 0, 10);
+  assert.equal(backend.peekDirtyRect(el), null);
+  const subsBefore = subCalls(gl).length;
+  const res = presenter.upload(el, { backend });
+  assert.equal(res.uploaded, true, 'P2-1: null box must full-upload, not skip');
+  assert.equal(res.dirtyRect, undefined);
+  assert.equal(subCalls(gl).length, subsBefore + 1);
+  const last = subCalls(gl).at(-1);
+  assert.deepEqual(last.args.slice(0, 6), [GL.TEXTURE_2D, 0, 0, 0, GL.RGBA, GL.UNSIGNED_BYTE]);
+  assert.deepEqual(Uint8ClampedArray.from(tex.pixels), fullTexImage2DReference(host, false, false));
 });
 
 test('M943 switching backend instance for same element forces full upload (never stale sub-rect)', () => {
