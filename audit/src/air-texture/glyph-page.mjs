@@ -1,6 +1,8 @@
 // Pure buffer glyph atlas page allocator and blitter (row-band shelf packing).
 // Pure JS, host-agnostic: manages a CPU Uint8Array mirror with no platform calls.
 
+import { coalesceDirtyRects } from './atlas-dirty.mjs';
+
 const CHANNELS_BY_FORMAT = Object.freeze({
   r8: 1,
   rgba: 4,
@@ -108,6 +110,8 @@ export function createGlyphPageAllocator(options = {}) {
   let lastFailureSize = null;
   let blitCount = 0;
   let blitBytes = 0;
+  let dirtyRects = [];
+  let dirtyFull = false;
 
   function alloc(size = {}) {
     if (!size || typeof size !== 'object') {
@@ -202,11 +206,29 @@ export function createGlyphPageAllocator(options = {}) {
     }
     blitCount += 1;
     blitBytes += w * h * channels;
+    if (!dirtyFull) {
+      dirtyRects.push({ x, y, w, h });
+      if (dirtyRects.length > 64) {
+        dirtyRects = coalesceDirtyRects(dirtyRects, { width, height });
+      }
+    }
     return { x, y, width: w, height: h };
   }
 
   function getPixels() {
     return pixels;
+  }
+
+  function getDirtyRects() {
+    if (dirtyFull) return [{ x: 0, y: 0, w: width, h: height, width, height }];
+    return coalesceDirtyRects(dirtyRects, { width, height });
+  }
+
+  function consumeDirtyRects() {
+    const out = getDirtyRects();
+    dirtyRects = [];
+    dirtyFull = false;
+    return out;
   }
 
   function clear() {
@@ -223,6 +245,8 @@ export function createGlyphPageAllocator(options = {}) {
     lastFailureSize = null;
     blitCount = 0;
     blitBytes = 0;
+    dirtyRects = [];
+    dirtyFull = true;
   }
 
   // Occupancy snapshot for callers deciding when to retire a page. Allocated
@@ -257,7 +281,7 @@ export function createGlyphPageAllocator(options = {}) {
     };
   }
 
-  const api = { alloc, blit, getPixels, clear, reset: clear, getStats };
+  const api = { alloc, blit, getPixels, clear, reset: clear, getStats, getDirtyRects, consumeDirtyRects };
   Object.defineProperties(api, {
     width: { value: width, enumerable: false },
     height: { value: height, enumerable: false },
