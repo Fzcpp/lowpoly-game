@@ -25,27 +25,31 @@ import { parseKeyframes } from '../air-style/values.mjs';
 /** Selector matching elements that must not produce layout/render boxes. */
 export const NON_RENDERED_SELECTOR = 'head, style, script, meta, link, title, base, noscript, template';
 
-/** UA `[hidden]` attribute selector (HTML Standard UA stylesheet, M811). */
+/**
+ * UA `[hidden]` attribute selector (HTML Standard UA stylesheet, M811).
+ * Exported for callers/tests that need the selector text; the hiding
+ * declaration itself lives at UA origin in the resolver
+ * (`UA_HIDDEN_RULE`) because `BASE_HIDE_RULES` are fed as ordinary
+ * author-origin rules — an author-origin `[hidden]` entry (specificity
+ * [0,1,0]) would outrank low-specificity author display rules such as
+ * `div { display: flex }` or `* { display: flex }`, while the UA rule must
+ * lose to every author declaration regardless of specificity.
+ */
 export const HIDDEN_SELECTOR = '[hidden]';
 
-/** Base rules applied ahead of authored CSS (order far below author rules). */
+/**
+ * Base rules applied ahead of authored CSS (order far below author rules).
+ * Deliberately no `[hidden]` entry here: assembly constructs its resolver
+ * with UA defaults on, so the resolver's UA-origin `UA_HIDDEN_RULE` ([hidden] -> display:none)
+ * already hides attribute carriers and loses to any author display rule,
+ * including `*` and element selectors. (M811 round 2, P2-1.)
+ */
 export const BASE_HIDE_RULES = Object.freeze([
   Object.freeze({
     selector: NON_RENDERED_SELECTOR,
     declarations: Object.freeze([Object.freeze({ prop: 'display', value: 'none', important: false })]),
     media: null,
     order: -1000000,
-  }),
-  // UA [hidden] (M811): hides any element carrying the attribute. It keeps
-  // author origin with an order far below author CSS, so any author
-  // display rule (including `*`) still overrides it; the resolver
-  // additionally carries the same rule at UA origin (UA_HIDDEN_RULE) for
-  // bare StyleResolver use without assembly.
-  Object.freeze({
-    selector: HIDDEN_SELECTOR,
-    declarations: Object.freeze([Object.freeze({ prop: 'display', value: 'none', important: false })]),
-    media: null,
-    order: -999999,
   }),
 ]);
 

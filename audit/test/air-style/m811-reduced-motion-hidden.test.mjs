@@ -188,7 +188,7 @@ test('M811 uaDefaults:false disables the [hidden] rule with the other UA default
   assert.equal(disp(res, node), DISPLAY.BLOCK);
 });
 
-test('M811 UA_HIDDEN_RULE and BASE_HIDE_RULES expose the [hidden] UA rule', () => {
+test('M811 UA_HIDDEN_RULE carries [hidden]; BASE_HIDE_RULES must not duplicate it at author origin', () => {
   assert.equal(UA_HIDDEN_RULE.selector, '[hidden]');
   assert.deepEqual(UA_HIDDEN_RULE.declarations, { display: 'none' });
   assert.ok(Object.isFrozen(UA_HIDDEN_RULE) && Object.isFrozen(UA_HIDDEN_RULE.declarations));
@@ -199,26 +199,17 @@ test('M811 UA_HIDDEN_RULE and BASE_HIDE_RULES expose the [hidden] UA rule', () =
     }
   }
   assert.equal(HIDDEN_SELECTOR, '[hidden]');
-  const hiddenBase = BASE_HIDE_RULES.find((rule) => rule.selector === HIDDEN_SELECTOR);
-  assert.ok(hiddenBase, 'BASE_HIDE_RULES carries the [hidden] rule');
-  assert.ok(hiddenBase.order < 0, 'the base [hidden] rule precedes author CSS');
-  // The assembly-level rule is an author-origin rule fed before author CSS,
-  // so a bare resolver with BASE_HIDE_RULES also hides [hidden] elements
-  // while an explicit author display rule still wins on later order. The
-  // [hidden] base rule has attribute-class specificity; author `div`
-  // ([0,0,1]) loses to it — the bare-resolver override needs a rule that
-  // also outranks it, as in the UA-origin test above (`*` wins there
-  // because UA origin ranks below every author declaration).
-  const node = el('div', { attributes: { hidden: '' } });
+  // P2-1 (M811 r2): BASE_HIDE_RULES are fed to the resolver as ordinary
+  // author-origin rules ahead of author CSS, so an author-origin
+  // [hidden] entry (specificity [0,1,0]) would outrank low-specificity
+  // author display rules (`div`, `*`) on hidden elements. The UA-origin
+  // UA_HIDDEN_RULE already covers assembly (assembly never disables UA
+  // defaults), so BASE_HIDE_RULES carries no [hidden] rule.
+  assert.equal(BASE_HIDE_RULES.find((rule) => rule.selector === HIDDEN_SELECTOR), undefined,
+    'BASE_HIDE_RULES must not carry an author-origin [hidden] rule');
+  // The non-rendered base rule still hides script elements even with
+  // UA defaults off.
   const clone = BASE_HIDE_RULES.map((rule) => ({ ...rule }));
-  const { res } = resolve([node], [
-    ...clone,
-    { selector: '[hidden]', declarations: { display: 'flex' }, order: 0 },
-  ], VP, { uaDefaults: false });
-  assert.equal(disp(res, node), DISPLAY.FLEX);
-  const node2 = el('section', { attributes: { hidden: '' } });
-  const baseOnly = resolve([node2], clone, VP, { uaDefaults: false }).res;
-  assert.equal(disp(baseOnly, node2), DISPLAY.NONE);
   const node3 = el('script');
   assert.equal(disp(resolve([node3], clone, VP, { uaDefaults: false }).res, node3), DISPLAY.NONE,
     'the non-rendered base rule still hides script elements');
