@@ -154,20 +154,35 @@ function parseBackgroundPositionEntry(text) {
     return { x: keywordToken('center'), y: keywordToken('center') };
   }
   if (tokens.length === 2) {
+    // A keyword followed by a bare length is the 3-value edge+offset form
+    // (`left 10px` == `left 10px center`, `top 10px` == `center top 10px`):
+    // the offset belongs to the keyword's axis and the other axis centers.
+    // Two bare lengths are plain (x, y); two keywords may appear in either
+    // axis order ('bottom right' == 'right bottom'). `center` + length has
+    // no valid reading here (a center offset would need the 3/4-value form)
+    // and degrades with the rest of the invalid entries.
     const first = parsePositionToken(tokens[0]);
     const second = parsePositionToken(tokens[1]);
     if (!first || !second) return fallback;
-    // Keyword order is axis-flexible ('bottom right' == 'right bottom'):
-    // a vertical keyword first means the pair is (y, x).
-    const firstIsVertical = first.type === 'keyword' && (first.keyword === 'top' || first.keyword === 'bottom');
-    const secondIsHorizontal = second.type === 'keyword' && (second.keyword === 'left' || second.keyword === 'right');
-    if (firstIsVertical && secondIsHorizontal) return { x: second, y: first };
-    if (first.type === 'keyword' && first.keyword === 'center') {
-      // 'center <y>' -> x center; '<x> center' handled below by position.
-      if (second.type === 'keyword' && (second.keyword === 'left' || second.keyword === 'right')) {
-        return { x: second, y: first };
-      }
-      return { x: first, y: second };
+    if (first.type === 'keyword' && second.type === 'length') {
+      if (first.keyword === 'center') return fallback;
+      const axisToken = { type: 'keyword', keyword: first.keyword, offset: second.length };
+      return first.keyword === 'left' || first.keyword === 'right'
+        ? { x: axisToken, y: keywordToken('center') }
+        : { x: keywordToken('center'), y: axisToken };
+    }
+    if (first.type === 'keyword' && second.type === 'keyword') {
+      const firstIsVertical = first.keyword === 'top' || first.keyword === 'bottom';
+      const secondIsHorizontal = second.keyword === 'left' || second.keyword === 'right';
+      if (firstIsVertical && secondIsHorizontal) return { x: second, y: first };
+      const firstIsHorizontal = first.keyword === 'left' || first.keyword === 'right';
+      const secondIsVertical = second.keyword === 'top' || second.keyword === 'bottom';
+      if (firstIsHorizontal && secondIsVertical) return { x: first, y: second };
+      if (first.keyword === 'center' && secondIsVertical) return { x: first, y: second };
+      if (firstIsHorizontal && second.keyword === 'center') return { x: first, y: second };
+      if (firstIsVertical && second.keyword === 'center') return { x: second, y: first };
+      if (secondIsHorizontal && first.keyword === 'center') return { x: second, y: first };
+      return fallback;
     }
     return { x: first, y: second };
   }
@@ -790,6 +805,61 @@ function cloneGradientForTile(gradient) {
   return copy;
 }
 
+// Sub-rectangle of a url tile inside the positioned image, as fractions of
+// the source item's uvRect span. `area`/`image` reuse the positioning-area
+// math of `resolveLayerTileRects` (same box, same insets, same ctx), so the
+// fractions line up with the tile's unclipped origin: a tile is the
+// intersection of one image placement with the painting area. Returns null
+// when the geometry has no concrete image size / positioning area to map
+// against (the caller keeps the full uvRect, i.e. the legacy sample).
+function cloneTileUv(uvRect, geom, box, tile, natural, geometry, ctx) {
+  try {
+    const sizeCtx = {
+      fontSize: finiteNumber(ctx?.fontSize) ?? 16,
+      rootFontSize: finiteNumber(ctx?.rootFontSize) ?? 16,
+      viewport: ctx?.viewport && typeof ctx.viewport === 'object' ? ctx.viewport : { width: 0, height: 0 },
+    };
+    const area = areaForBoxKeyword(box, geom.origin, geometry);
+    if (!(area.w > 0) || !(area.h > 0)) return null;
+    const image = resolveImageSize(geom.size, area, natural, sizeCtx);
+    if (!(image.w > 0) || !(image.h > 0)) return null;
+    const position = geom.position || parseBackgroundPositionEntry('0% 0%');
+    const originX = resolvePositionAxisPx(position.x, area.x, area.w, image.w, sizeCtx);
+    const originY = resolvePositionAxisPx(position.y, area.y, area.h, image.h, sizeCtx);
+    const repeat = geom.repeat && typeof geom.repeat === 'object' ? geom.repeat : { x: 'repeat', y: 'repeat' };
+    const xIntervals = tileAxisIntervals(area.x, area.w, image.w, originX, repeat.x);
+    const yIntervals = tileAxisIntervals(area.y, area.h, image.h, originY, repeat.y);
+    // Tile rects are clipped placements; recover the placement origin by
+    // walking the axis intervals for the one containing the tile edge.
+    const placement = (tileStart, tileSize, intervals) => {
+      for (const interval of intervals) {
+        if (tileStart >= interval.start - 1e-9 && tileStart + tileSize <= interval.start + interval.size + 1e-9) {
+          return interval;
+        }
+      }
+      return null;
+    };
+    const xPlacement = placement(tile.x, tile.w, xIntervals);
+    const yPlacement = placement(tile.y, tile.h, yIntervals);
+    if (!xPlacement || !yPlacement) return null;
+    const [u0, v0, u1, v1] = uvRect;
+    if (![u0, v0, u1, v1].every((n) => Number.isFinite(n))) return null;
+    const fx0 = (tile.x - xPlacement.start) / xPlacement.size;
+    const fx1 = (tile.x + tile.w - xPlacement.start) / xPlacement.size;
+    const fy0 = (tile.y - yPlacement.start) / yPlacement.size;
+    const fy1 = (tile.y + tile.h - yPlacement.start) / yPlacement.size;
+    const clamp01 = (n) => Math.min(1, Math.max(0, n));
+    return [
+      u0 + clamp01(fx0) * (u1 - u0),
+      v0 + clamp01(fy0) * (v1 - v0),
+      u0 + clamp01(fx1) * (u1 - u0),
+      v0 + clamp01(fy1) * (v1 - v0),
+    ];
+  } catch {
+    return null;
+  }
+}
+
 function screenRectOfItems(items, indexes) {
   let minX = Infinity;
   let minY = Infinity;
@@ -906,11 +976,28 @@ export function applyBackgroundGeometryToPlan(plan, infoByKey, opts = {}) {
           });
           continue;
         }
-        const clones = tiles.map((tile) => ({
-          ...source,
-          rect: [tile.x, tile.y, tile.w, tile.h],
-          ...(source.gradient ? { gradient: cloneGradientForTile(source.gradient) } : {}),
-        }));
+        const clones = tiles.map((tile) => {
+          const clone = {
+            ...source,
+            rect: [tile.x, tile.y, tile.w, tile.h],
+            ...(source.gradient ? { gradient: cloneGradientForTile(source.gradient) } : {}),
+          };
+          // Url tiles sample the sub-rectangle each tile covers of the
+          // positioned image: the source item spans the whole entry box with
+          // the full resource uvRect, so a tile at (tile - origin) inside a
+          // (imageW x imageH) image maps to that fraction of the uv span.
+          // The offsets reuse the entry-box-relative geometry the tile rects
+          // were clipped from; see `resolveLayerTileRects` for the image size.
+          if (layer.type === 'url' && Array.isArray(source.uvRect) && source.uvRect.length >= 4) {
+            const uv = cloneTileUv(source.uvRect, geom, entryBox, tile, natural, info.geometry, {
+              fontSize: info.fontSize,
+              rootFontSize: info.rootFontSize,
+              viewport: info.viewport,
+            });
+            if (uv) clone.uvRect = uv;
+          }
+          return clone;
+        });
         replacements.set(layer.itemIndex, { count: layer.itemCount, items: clones });
         noteLayer(entry, index, {
           backgroundGeometry: geom,

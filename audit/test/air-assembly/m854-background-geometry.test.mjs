@@ -146,6 +146,27 @@ test('M854 resolveBackgroundGeometry degrades invalid entries to defaults withou
   assert.equal(boxGeometry.borderInsets.left, 2);
 });
 
+test('M854 resolveBackgroundGeometry parses edge+offset 2-value positions (M854 fix)', () => {
+  // 'left 10px' is the 3-value form 'left 10px center'; 'top 10px' is
+  // 'center top 10px'. A length first stays a bare (x, y) pair.
+  const box = rect(0, 0, 100, 50);
+  const tilesFor = (position, size = '20px 10px') => {
+    const geometry = geometryFrom({
+      'background-position': position,
+      'background-size': size,
+      'background-repeat': 'no-repeat',
+    });
+    return resolveLayerTileRects(box, geometry.layers[0], geometry, null, { viewport: VIEWPORT });
+  };
+  assert.deepEqual(tilesFor('left 10px'), [rect(10, 20, 20, 10)]);
+  assert.deepEqual(tilesFor('top 10px'), [rect(40, 10, 20, 10)]);
+  assert.deepEqual(tilesFor('right 10px'), [rect(70, 20, 20, 10)]);
+  assert.deepEqual(tilesFor('10px 5px'), [rect(10, 5, 20, 10)]);
+  // Same-axis keyword pairs are invalid and degrade to 0% 0%.
+  assert.deepEqual(tilesFor('left right'), [rect(0, 0, 20, 10)]);
+  assert.deepEqual(tilesFor('top bottom'), [rect(0, 0, 20, 10)]);
+});
+
 // ---------------------------------------------------------------------------
 // resolveLayerTileRects (concrete rectangles)
 // ---------------------------------------------------------------------------
@@ -404,6 +425,65 @@ test('M854 applyBackgroundGeometryToPlan synthesizes conic-only mirrors and leav
   const hostile = applyBackgroundGeometryToPlan(null, null);
   assert.equal(hostile.changed, false);
   assert.equal(hostile.plan, null);
+});
+
+test('M854 applyBackgroundGeometryToPlan maps url tiles to sub-rectangle uv (M854 fix)', () => {
+  // A 20x10 no-repeat image at 5px 6px inside a 100x50 box: the single tile
+  // samples the full resource, but a tiled repeat grid must sample only the
+  // fraction each tile covers — previously every tile cloned the full
+  // uvRect and repeated the whole image per tile.
+  const urlPlan = () => ({
+    items: [{
+      kind: 3, role: 'image', nodeId: 2, rect: [0, 0, 100, 50],
+      texOrAtlasPage: 0, src: 'a.png', uvRect: [0, 0, 1, 1],
+    }],
+    boxes: [],
+    images: [{ itemIndex: 0, src: 'a.png' }],
+    textRuns: [],
+    backgroundLayers: [{
+      nodeId: 2, layerCount: 1,
+      layers: [{ index: 0, type: 'url', paint: 'image', url: 'a.png', itemIndex: 0, itemCount: 1 }],
+    }],
+    itemCount: 1,
+    texturePages: [0],
+  });
+  const geometryFor = (map) => geometryFrom(map, 1);
+  const infoFor = (geometry) => new Map([['2|', { geometry, conic: null, viewport: VIEWPORT }]]);
+
+  const repeated = applyBackgroundGeometryToPlan(urlPlan(), infoFor(geometryFor({
+    'background-size': '20px 10px',
+  })), { naturalSizeOf: () => ({ width: 200, height: 100 }) });
+  assert.equal(repeated.changed, true);
+  assert.equal(repeated.plan.items.length, 25, '20x10 tiles over 100x50');
+  assert.deepEqual(repeated.plan.items[0].uvRect, [0, 0, 1, 1], 'first tile covers the image start');
+  assert.deepEqual(repeated.plan.items[0].rect, [0, 0, 20, 10]);
+  // CSS repeat: every tile is a fresh placement of the whole image, and the
+  // 20x10 size divides the 100x50 box exactly, so interior tiles sample the
+  // full resource — the sub-rect matters only where a placement is clipped
+  // by the painting area (below).
+  assert.deepEqual(repeated.plan.items[1].rect, [20, 0, 20, 10]);
+  assert.deepEqual(repeated.plan.items[1].uvRect, [0, 0, 1, 1], 'each repeat tile is a full placement');
+
+  // Clipped edge tile at a negative offset: position 5px 6px, size 20x10,
+  // repeated — the top-left placement starts at (-15, -4) and clips to
+  // [0,0,5,6], which is the placement's bottom-right portion: u from
+  // 15/20=0.75, v from 4/10=0.4.
+  const offset = applyBackgroundGeometryToPlan(urlPlan(), infoFor(geometryFor({
+    'background-size': '20px 10px',
+    'background-position': '5px 6px',
+  })), { naturalSizeOf: () => ({ width: 200, height: 100 }) });
+  const first = offset.plan.items[0];
+  assert.deepEqual(first.rect, [0, 0, 5, 6]);
+  assert.ok(Math.abs(first.uvRect[0] - 0.75) < 1e-9, 'clipped tile starts 75% into the placement');
+  assert.ok(Math.abs(first.uvRect[1] - 0.4) < 1e-9, 'clipped tile starts 40% down the placement');
+  assert.equal(first.uvRect[2], 1);
+  assert.equal(first.uvRect[3], 1);
+
+  // Input plan is never mutated by the uv remap.
+  const source = urlPlan();
+  applyBackgroundGeometryToPlan(source, infoFor(geometryFor({ 'background-size': '20px 10px' })));
+  assert.deepEqual(source.items[0].uvRect, [0, 0, 1, 1]);
+  assert.deepEqual(source.items[0].rect, [0, 0, 100, 50]);
 });
 
 {}
