@@ -1503,6 +1503,61 @@ function extractBorderWidthDecl(decls) {
   return undefined;
 }
 
+// M684: animated border-radius uses the same single-value TRBL model as border-width
+// (top token representative, expanded to a uniform 4-tuple); elliptical `/` forms and
+// percentage tokens fail closed (undefined) because the sampler has no box-relative base.
+function extractBorderRadiusDecl(decls) {
+  if (!decls || typeof decls !== 'object') return undefined;
+  const direct = animatedPropertyValue(decls, 'border-radius');
+  if (direct === undefined) return undefined;
+  if (typeof direct !== 'string') return undefined;
+  const expanded = expandFourTokens(direct);
+  return expanded ? expanded[0] : undefined;
+}
+
+function parseAnimatedVisibility(raw) {
+  if (typeof raw === 'number') {
+    return raw === VISIBILITY.VISIBLE || raw === VISIBILITY.HIDDEN || raw === VISIBILITY.COLLAPSE ? raw : null;
+  }
+  if (typeof raw !== 'string') return null;
+  const low = raw.trim().toLowerCase();
+  return Object.prototype.hasOwnProperty.call(VISIBILITY_BY_NAME, low) ? VISIBILITY_BY_NAME[low] : null;
+}
+
+// CSS Transitions/Animations visibility interpolation: if either endpoint is `visible`,
+// the segment stays visible throughout (flips only at the exact endpoints, which the
+// sampler's first/last-stop paths already return as authored); otherwise discrete at eased 0.5.
+function interpolateAnimatedVisibility(stops, progress, easeLocal, easeSegment) {
+  const first = stops[0];
+  const last = stops[stops.length - 1];
+  if (progress >= last.offset) return parseAnimatedVisibility(last.value);
+  if (progress <= first.offset) {
+    if (stops.length < 2) return parseAnimatedVisibility(first.value);
+    const segmentEased = easeSegment ? easeSegment(first, 0) : null;
+    const eased = segmentEased !== null && segmentEased !== undefined ? segmentEased : (easeLocal ? easeLocal(0) : 0);
+    const a = parseAnimatedVisibility(first.value);
+    const b = parseAnimatedVisibility(stops[1].value);
+    if (a === null || b === null) return eased < 0.5 ? a : b;
+    if (a === VISIBILITY.VISIBLE || b === VISIBILITY.VISIBLE) return VISIBILITY.VISIBLE;
+    return eased < 0.5 ? a : b;
+  }
+  for (let i = 1; i < stops.length; i += 1) {
+    const prev = stops[i - 1];
+    const next = stops[i];
+    if (progress > next.offset) continue;
+    const span = next.offset - prev.offset;
+    const local = span > 0 ? (progress - prev.offset) / span : 0;
+    const easedSeg = easeSegment ? easeSegment(prev, local) : null;
+    const eased = easedSeg !== null && easedSeg !== undefined ? easedSeg : (easeLocal ? easeLocal(local) : local);
+    const a = parseAnimatedVisibility(prev.value);
+    const b = parseAnimatedVisibility(next.value);
+    if (a === null || b === null) return eased < 0.5 ? a : b;
+    if (a === VISIBILITY.VISIBLE || b === VISIBILITY.VISIBLE) return VISIBILITY.VISIBLE;
+    return eased < 0.5 ? a : b;
+  }
+  return parseAnimatedVisibility(last.value);
+}
+
 function extractBorderStyleDecl(decls) {
   if (!decls || typeof decls !== 'object') return undefined;
   const direct = animatedPropertyValue(decls, 'border-style');
@@ -1583,6 +1638,10 @@ function parseAnimatedShadowLayers(raw, currentColor, lengthCtx) {
     return null;
   }
   if (!Array.isArray(parsed)) return null;
+  // M684: CSS forbids <percentage> lengths in box-shadow; air-style resolves them against
+  // context bases, which would silently mis-size the layer — reject the value instead so
+  // interpolation falls back discretely/static like any malformed endpoint.
+  if (text.includes('%')) return null;
   return parsed.map((layer) => ({
     x: finiteOr(layer.offsetX, 0),
     y: finiteOr(layer.offsetY, 0),
@@ -1885,7 +1944,12 @@ function sampleRecordAtElapsed(spec, elapsedMs) {
  *     `border-style` (`none|hidden|solid|dashed|dotted`);
  *   - `box-shadow` lists via air-style `parseShadowList` (premultiplied color, numeric lengths,
  *     transparent zero-length padding with matching `inset`, discrete flip on `inset` mismatch
- *     or malformed endpoint) returned as a `shadowRef` layer array (empty array = no shadow).
+ *     or malformed endpoint) returned as a `shadowRef` layer array (empty array = no shadow);
+ *   - M684: `border-radius` lengths (uniform 4-tuple from the top-token representative;
+ *     percentage/elliptical forms fail closed) returned as `radius`, and discrete
+ *     `visibility` (CSS rule: visible throughout any segment with a visible endpoint)
+ *     returned as the `VISIBILITY` enum. Percentage lengths inside `box-shadow` values are
+ *     invalid per CSS and reject the value (discrete/static fallback).
  * Multiple comma-separated animations compose in order with later in-effect records winning
  * per property; when an in-effect record omits a 0% or 100% endpoint for a property, that
  * endpoint synthesizes from the underlying chain (lower in-effect records, else static style)
@@ -1966,6 +2030,11 @@ export function sampleAnimatedStyle(input = {}) {
     borderStyle: style.borderStyle !== undefined && style.borderStyle !== null
       ? style.borderStyle
       : (baseBorderWidth > 0 ? BORDER_STYLE.SOLID : BORDER_STYLE.NONE),
+    // M684: uniform radius value (top corner) + static visibility for endpoint synthesis.
+    radius: normalizeRadius(style.radius !== undefined ? style.radius : style.borderRadius)[0],
+    visibility: style.visibility !== undefined && style.visibility !== null
+      ? style.visibility
+      : VISIBILITY.VISIBLE,
     shadow: getStaticShadowLayers(),
   };
 
@@ -1975,6 +2044,7 @@ export function sampleAnimatedStyle(input = {}) {
     if (kind === 'borderColor') return stopsForExtractor(frames, extractBorderColorDecl);
     if (kind === 'borderWidth') return stopsForExtractor(frames, extractBorderWidthDecl);
     if (kind === 'borderStyle') return stopsForExtractor(frames, extractBorderStyleDecl);
+    if (kind === 'radius') return stopsForExtractor(frames, extractBorderRadiusDecl);
     const directProp = kind === 'shadow' ? 'box-shadow' : kind;
     return keyframeStopsFor(frames, directProp);
   };
@@ -1988,6 +2058,10 @@ export function sampleAnimatedStyle(input = {}) {
       borderColor: (raw) => parseAnimatedColor(raw, currentColor),
       borderWidth: (raw) => parseAnimatedLengthPx(raw, lengthCtx),
       borderStyle: parseAnimatedBorderStyle,
+      // M684: percentage radii are box-relative in CSS but the sampler has no box base;
+      // fail closed (null -> property absent) instead of resolving against an unrelated base.
+      radius: (raw) => (typeof raw === 'string' && raw.includes('%') ? null : parseAnimatedLengthPx(raw, lengthCtx)),
+      visibility: parseAnimatedVisibility,
       shadow: (raw) => parseAnimatedShadowLayers(raw, currentColor, lengthCtx),
     };
     const parseValue = parseFns[kind];
@@ -2028,6 +2102,8 @@ export function sampleAnimatedStyle(input = {}) {
         value = interpolateAnimatedShadows(full, sampler.progress, parseValue, sampler.easeLocal, sampler.easeSegment);
       } else if (kind === 'borderStyle') {
         value = interpolateDiscreteStops(full, sampler.progress, parseValue, sampler.easeLocal, sampler.easeSegment);
+      } else if (kind === 'visibility') {
+        value = interpolateAnimatedVisibility(full, sampler.progress, sampler.easeLocal, sampler.easeSegment);
       } else {
         const mixer = kind === 'color' || kind === 'bgColor' || kind === 'borderColor'
           ? mixAnimatedColors
@@ -2067,6 +2143,13 @@ export function sampleAnimatedStyle(input = {}) {
     out.borderWidths = [out.borderWidth, out.borderWidth, out.borderWidth, out.borderWidth];
   }
   put('borderStyle', evalProperty('borderStyle'), false);
+  const radiusVal = evalProperty('radius');
+  if (radiusVal !== null && radiusVal !== undefined) {
+    if (!out) out = {};
+    const r = Math.max(0, radiusVal);
+    out.radius = [r, r, r, r];
+  }
+  put('visibility', evalProperty('visibility'), false);
   put('shadowRef', evalProperty('shadow'), false);
   return out;
 }
@@ -4058,7 +4141,10 @@ export function buildRenderPlan(input = {}) {
       const iterations = spec.iterationCount === 'infinite' ? Infinity : Number(spec.iterationCount === undefined ? 1 : spec.iterationCount);
       const delayMs = Number(spec.delay || 0) * 1000;
       const localMs = sampleTime - delayMs;
-      if (localMs < 0 || (Number.isFinite(durMs) && durMs > 0 && (!Number.isFinite(iterations) || localMs < durMs * iterations - 1e-6))) return true;
+      // M684 (F1): a zero-duration infinite animation never enters the sampler's active
+      // phase, but it is still time-dependent for frame driving (its forwards-fill value
+      // must be re-evaluated on explicit frames instead of sticking at `clean` forever).
+      if (localMs < 0 || (Number.isFinite(durMs) && durMs > 0 && (!Number.isFinite(iterations) || localMs < durMs * iterations - 1e-6)) || (Number.isFinite(durMs) && durMs === 0 && !Number.isFinite(iterations))) return true;
     }
     return false;
   }
@@ -4248,6 +4334,11 @@ export function buildRenderPlan(input = {}) {
     if (animated.borderWidths !== undefined) out.borderWidths = animated.borderWidths.slice();
     if (animated.borderWidth !== undefined) out.borderWidth = animated.borderWidth;
     if (animated.borderStyle !== undefined) out.borderStyle = animated.borderStyle;
+    if (animated.radius !== undefined) out.radius = animated.radius.slice();
+    if (animated.visibility !== undefined) {
+      out.visibility = animated.visibility;
+      out.visibilityExplicit = true;
+    }
     if (animated.shadowRef !== undefined) out.shadowRef = animated.shadowRef.map((layer) => ({ ...layer, color: layer.color.slice() }));
     return out;
   }
