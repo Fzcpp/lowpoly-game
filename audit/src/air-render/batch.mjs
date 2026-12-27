@@ -22,8 +22,14 @@
  *   `sampleGradientPremul` 上限）：超长 stops 只保留经 CSS fixup 后的前缀，stopCount 槽位随之钳制，
  *   保证表内容、槽位与 shader 读取一致；`normalizeStops` 本身仍接受任意长度。
  * - 阴影对象 `{ blur, spread, offsetX/offsetY 或 x/y, inset }` 通过 `resolveShadowEncoding` 映射到
- *   INSTANCE_FLAGS 与 aExtra；`aParams.w` 只允许低 6 位 INSTANCE_FLAGS，禁止把 style-contract
+ *   INSTANCE_FLAGS 与 aExtra；`aParams.w` 只允许低 7 位 INSTANCE_FLAGS，禁止把 style-contract
  *   `STYLE_U32.FLAGS` 原样拷入（见 shaders.mjs 说明与 sanitizeInstanceFlags）。
+ * - 文本描边（M613）：GLYPH spec 携带 `textStroke: { width, color }`（air-font
+ *   emitGlyphQuads 的规范形，或 `{ widthPx, color }`）时置 FLAG_GLYPH_STROKE，
+ *   `aExtra = [width, sdfRadiusPx (默认 1.5), 0, 0]`，`aBorderColor` 取描边色。
+ *   无描边 / width<=0 / 非有限 spec 保持旧行为（无标志位、aExtra 全零）。
+ *   spec 级 `strokeWidth`/`strokeColor`（及 `sdfRadiusPx`）别名等价。非 GLYPH
+ *   kind 携带 textStroke 时忽略，不置位。
  */
 
 import {
@@ -814,7 +820,7 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
   }
 
   const borderColorRaw = pick('aBorderColor') !== undefined ? pick('aBorderColor') : pick('borderColor');
-  const aBorderColor = borderColorRaw !== undefined ? parseColor(borderColorRaw) : [0, 0, 0, 0];
+  let aBorderColor = borderColorRaw !== undefined ? parseColor(borderColorRaw) : [0, 0, 0, 0];
 
   const clipRaw = pick('aClipRect') !== undefined ? pick('aClipRect') : pick('clipRect');
   let aClipRect;
@@ -836,6 +842,38 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
     let uvRaw = pick('aUVRect') !== undefined ? pick('aUVRect') : pick('uvRect');
     if ((uvRaw === undefined || uvRaw === null) && pick('glyphUvs') !== undefined) uvRaw = pick('glyphUvs');
     aUVRect = uvRaw ? readVec4(uvRaw, [0, 0, 1, 1]) : [0, 0, 1, 1];
+  }
+
+  // M613 text-stroke: GLYPH-only. Spec forms: textStroke {width|widthPx, color},
+  // or flat strokeWidth/strokeColor (+ optional sdfRadiusPx on either shape).
+  // Invalid width/color leaves the instance exactly as before (no flag).
+  if (kind === RENDER_KIND.GLYPH) {
+    const tsOuter = hasOwn(spec, 'textStroke') && spec.textStroke !== undefined ? spec.textStroke : undefined;
+    const tsInner = inner && typeof inner === 'object' && hasOwn(inner, 'textStroke') ? inner.textStroke : undefined;
+    const tsBox = tsOuter !== undefined && tsOuter !== null && typeof tsOuter === 'object' && !Array.isArray(tsOuter)
+      ? tsOuter
+      : (tsInner !== undefined && tsInner !== null && typeof tsInner === 'object' && !Array.isArray(tsInner) ? tsInner : null);
+    const widthRaw = pick('strokeWidth') !== undefined ? pick('strokeWidth')
+      : (tsBox ? (tsBox.width !== undefined ? tsBox.width : tsBox.widthPx) : undefined);
+    const strokeW = widthRaw !== undefined ? finiteOr(widthRaw, 0) : 0;
+    if (strokeW > 0 && Number.isFinite(strokeW)) {
+      let strokeColorRaw = pick('strokeColor');
+      if (strokeColorRaw === undefined && tsBox) strokeColorRaw = tsBox.color;
+      if (strokeColorRaw === undefined && tsBox) strokeColorRaw = tsBox.strokeColor;
+      let strokeColor = null;
+      if (strokeColorRaw !== undefined && strokeColorRaw !== null) {
+        try { strokeColor = parseColor(strokeColorRaw); } catch (_e) { strokeColor = null; }
+      }
+      if (strokeColor) {
+        let radiusRaw = pick('sdfRadiusPx');
+        if (radiusRaw === undefined && tsBox) radiusRaw = tsBox.sdfRadiusPx;
+        if (radiusRaw === undefined && tsBox) radiusRaw = tsBox.sdfRadius;
+        const sdfRadius = Math.max(0.0001, finiteOr(radiusRaw, 1.5));
+        flags |= INSTANCE_FLAGS.GLYPH_STROKE;
+        aExtra = [strokeW, sdfRadius, 0, 0];
+        aBorderColor = strokeColor;
+      }
+    }
   }
 
   const texPage = Math.max(0, Math.round(finiteOr(

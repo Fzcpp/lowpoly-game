@@ -117,6 +117,76 @@ function makeContractObject(enumerableFields, extraFields) {
   return obj;
 }
 
+// Normalizes the optional `-webkit-text-stroke` side-channel for emitGlyphQuads.
+// Input is the air-style / air-contracts shape `{ width: px, color: { r, g, b, a } }`
+// (width absent -> 0, color absent -> the fill color); array colors
+// `[r, g, b, a]` / `[r, g, b]` and `{ r, g, b }` are accepted too. Returns
+// `{ width, color: [r,g,b,a], visible }` or null when no stroke is requested
+// (null/undefined input, non-finite or non-positive clamped width, fully
+// transparent stroke color). Never throws: hostile input is treated as absent.
+export function normalizeTextStrokeInput(textStroke, fallbackColor) {
+  const normalized = normalizeTextStroke(textStroke, fallbackColor);
+  return normalized;
+}
+
+function cloneStrokeColor(raw) {
+  let r = 0;
+  let g = 0;
+  let b = 0;
+  let a = 1;
+  let hasAlpha = false;
+  if (Array.isArray(raw) || ArrayBuffer.isView(raw)) {
+    if (raw.length < 3) return null;
+    r = Number(raw[0]);
+    g = Number(raw[1]);
+    b = Number(raw[2]);
+    if (raw.length > 3) {
+      a = Number(raw[3]);
+      hasAlpha = true;
+    }
+  } else if (raw && typeof raw === 'object') {
+    r = Number(raw.r);
+    g = Number(raw.g);
+    b = Number(raw.b);
+    if (raw.a !== undefined) {
+      a = Number(raw.a);
+      hasAlpha = true;
+    }
+  } else {
+    return null;
+  }
+  if (!Number.isFinite(r) || !Number.isFinite(g) || !Number.isFinite(b)) return null;
+  if (hasAlpha && !Number.isFinite(a)) return null;
+  if (!hasAlpha) a = 1;
+  const clamp01 = (v) => (v < 0 ? 0 : (v > 1 ? 1 : v));
+  return [clamp01(r), clamp01(g), clamp01(b), clamp01(a)];
+}
+
+function normalizeTextStroke(textStroke, fallbackColor) {
+  if (!textStroke || typeof textStroke !== 'object') return null;
+  if (Array.isArray(textStroke) || ArrayBuffer.isView(textStroke)) return null;
+  let width = 0;
+  try {
+    width = Number(textStroke.width);
+  } catch (_e) {
+    return null;
+  }
+  if (!Number.isFinite(width) || width <= 0) return null;
+  let rawColor;
+  try {
+    rawColor = textStroke.color;
+  } catch (_e) {
+    return null;
+  }
+  let color = rawColor !== undefined && rawColor !== null ? cloneStrokeColor(rawColor) : null;
+  if (!color) {
+    color = cloneStrokeColor(fallbackColor);
+    if (!color) return null;
+  }
+  if (color[3] <= 0) return null;
+  return { width, color, visible: true };
+}
+
 function createBlankShelfState(pad) {
   return {
     cursorX: pad,
@@ -823,6 +893,18 @@ export function createGlyphAtlas(options = {}) {
  *
  * 返回数组元素（契约字段齐全，另附 pageIndex/key/codePoint 便于纹理页分组）：
  *   { x, y, w, h, u0, v0, u1, v1, color, clipRect, pageIndex, key, codePoint }
+ *
+ * 文本描边（`-webkit-text-stroke`）旁路：options.textStroke 或单字形
+ * glyph.textStroke（单字形优先）可携带 air-style 规范形
+ * `{ width: CSSpx, color: { r, g, b, a } }`（数组色与缺 alpha 亦可，见
+ * normalizeTextStrokeInput）。无描边时返回的 quad 与旧版本逐字段一致；有描边
+ * 时每个命中的字形 quad 附非枚举字段 `textStroke: { width, color: [r,g,b,a] }`
+ * 与 `strokeVisible: true`（ enumerable 键集不变），并把 quad 矩形按 width
+ * 向外扩张（x/y 减 width、w/h 加 2*width），UV 同步按扩张比平移使字形本体
+ * 采样位置不变——扩张区采到的是同一栅格字形的页内邻接像素，空气 render 端
+ * 的 SDF 分支（FLAG_GLYPH_STROKE）负责把扩张带着色为描边色。缺失字形
+ * （missing）绝不生成描边 quad；描边色缺省回退填充色、width 缺省为 0
+ * （即无描边）。本函数不做任何颜色到页面的烘焙，普通无描边文本零开销。
  */
 export function emitGlyphQuads(options = {}) {
   const {
@@ -837,6 +919,7 @@ export function emitGlyphQuads(options = {}) {
     skipMissing = true,
     advanceMissing = false,
     fallbackFonts = [],
+    textStroke,
   } = options || {};
 
   const quads = [];
@@ -926,24 +1009,69 @@ export function emitGlyphQuads(options = {}) {
         : (Number(info.bearingX) || 0);
       const quadLeft = penScreenX + penOffset;
       const quadTop = baselineScreenY - (Number(info.baselineY) || 0);
-      quads.push(makeContractObject(
-        {
-          x: quadLeft,
-          y: quadTop,
-          w: info.width,
-          h: info.height,
-          u0: info.u0,
-          v0: info.v0,
-          u1: info.u1,
-          v1: info.v1,
-          color: Array.isArray(defaultColor) ? defaultColor.slice() : defaultColor,
-          clipRect: clipRect ? (Array.isArray(clipRect) ? clipRect.slice() : { ...clipRect }) : clipRect,
-        },
-        {
+
+      // Per-glyph textStroke wins over the run-level option; missing glyphs
+      // never reach here, so stroke quads always pair with a real glyph cell.
+      let stroke = null;
+      const rawStroke = g.textStroke !== undefined && g.textStroke !== null ? g.textStroke : textStroke;
+      if (rawStroke !== undefined && rawStroke !== null) {
+        stroke = normalizeTextStroke(rawStroke, defaultColor);
+      }
+
+      let emitX = quadLeft;
+      let emitY = quadTop;
+      let emitW = info.width;
+      let emitH = info.height;
+      let emitU0 = info.u0;
+      let emitV0 = info.v0;
+      let emitU1 = info.u1;
+      let emitV1 = info.v1;
+      if (stroke && info.width > 0 && info.height > 0) {
+        // Expand the quad by width on every side so the renderer's SDF
+        // stroke branch has pixels to color; shift UVs by the same ratio so
+        // the glyph body samples identically. The expanded ring samples the
+        // page neighborhood (padding/transparent), never the glyph ink.
+        const sw = stroke.width;
+        const pageW = info.width / Math.max(1e-9, info.u1 - info.u0 || 1);
+        const pageH = info.height / Math.max(1e-9, info.v1 - info.v0 || 1);
+        emitX = quadLeft - sw;
+        emitY = quadTop - sw;
+        emitW = info.width + sw * 2;
+        emitH = info.height + sw * 2;
+        emitU0 = info.u0 - sw / pageW;
+        emitV0 = info.v0 - sw / pageH;
+        emitU1 = info.u1 + sw / pageW;
+        emitV1 = info.v1 + sw / pageH;
+      } else {
+        stroke = null;
+      }
+      const strokeExtra = stroke
+        ? {
           pageIndex: info.pageIndex,
           key: info.key,
           codePoint: cp,
+          textStroke: { width: stroke.width, color: stroke.color.slice() },
+          strokeVisible: true,
+        }
+        : {
+          pageIndex: info.pageIndex,
+          key: info.key,
+          codePoint: cp,
+        };
+      quads.push(makeContractObject(
+        {
+          x: emitX,
+          y: emitY,
+          w: emitW,
+          h: emitH,
+          u0: emitU0,
+          v0: emitV0,
+          u1: emitU1,
+          v1: emitV1,
+          color: Array.isArray(defaultColor) ? defaultColor.slice() : defaultColor,
+          clipRect: clipRect ? (Array.isArray(clipRect) ? clipRect.slice() : { ...clipRect }) : clipRect,
         },
+        strokeExtra,
       ));
     }
   }
