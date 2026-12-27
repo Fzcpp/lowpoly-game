@@ -85,6 +85,7 @@
 import {
   createBackdropBlurPass,
   collectBackdropBlurItems,
+  extractBackdropSegmentItems,
   resolveSnapshotSegmentItems,
   BACKDROP_BLUR_ERROR_CODES,
 } from './backdrop-blur-pass.mjs';
@@ -1182,13 +1183,12 @@ export function createCompositePipeline(options = {}) {
       // 'backdropItems or backdropBlurs segment is required' on sheep-sheep).
       // Malformed explicit segment arrays still fail closed in the resolvers.
       const explicitBackdropItems = extractBackdropSegmentItems(rawCtx, callOpts);
-      const backdropDerived = explicitBackdropItems !== null
-        ? resolveSnapshotSegmentItems(rawCtx, callOpts, planLike)
-        : (explicitFilterItems !== null
-          ? null
-          : resolveSnapshotSegmentItems(rawCtx, callOpts, planLike));
+      const backdropDerived = explicitFilterItems !== null && explicitBackdropItems === null
+        ? null
+        : resolveSnapshotSegmentItems(rawCtx, callOpts, planLike);
+      const backdropSegItems = backdropDerived || [];
       let filterSegItems = explicitFilterItems;
-      if (filterSegItems === null && backdropDerived === null) {
+      if (filterSegItems === null && explicitBackdropItems === null) {
         const filterPlanSource = planLike !== null && planLike !== undefined
           ? planLike
           : (Array.isArray(rawCtx.items) || Array.isArray(rawCtx.filters) ? rawCtx : null);
@@ -1202,7 +1202,6 @@ export function createCompositePipeline(options = {}) {
           }
         }
       }
-      const backdropSegItems = backdropDerived || [];
       const filterList = filterSegItems || [];
       const hasFilterSeg = filterList.length > 0;
       if (backdropSegItems.length === 0 && !hasFilterSeg) return null;

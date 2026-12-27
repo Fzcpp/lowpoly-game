@@ -222,3 +222,66 @@ test('m890 regression guard: collectBackdropBlurItems agrees with the derived se
   const collected = collectBackdropBlurItems(PLAN).map((entry) => entry.item);
   assert.deepEqual(derived, collected);
 });
+
+test('m890+M872 combined: plain ctx derives backdrop and filter segments together without cross-leak', async () => {
+  const { buildFilterState } = await import('../../src/air-composite/filters.mjs');
+  const { env, pool } = makeEnv();
+  const pipe = createCompositePipeline({ gl: env.gl, fboPool: pool, viewport: VP });
+  const filterState = buildFilterState('brightness(1.5)');
+  const filterItem = {
+    kind: RENDER_KIND.LAYER_QUAD,
+    role: 'filter',
+    nodeId: 77,
+    bounds: [10, 10, 120, 80],
+    rect: [10, 10, 120, 80],
+    radius: [4, 4, 4, 4],
+    matrix: [1, 0, 0, 1, 0, 0],
+    clipRect: null,
+    opacity: 0.8,
+    blur: 0,
+    extra: [0, 0, 0, 0],
+    filterState,
+    filter: {
+      blur: 0,
+      blurPx: 0,
+      steps: filterState.steps,
+      alpha: filterState.alpha,
+      filterAlpha: filterState.filterAlpha,
+    },
+  };
+
+  const filterOnlySnap = pipe.snapshot({ viewport: VP, plan: { items: [filterItem] }, packed: {} });
+  assert.ok(filterOnlySnap && filterOnlySnap.ok === true, 'filter-only plain plan derives through filter pass');
+  assert.equal(filterOnlySnap.itemCount, 0);
+  assert.equal(filterOnlySnap.filterItemCount, 1);
+  assert.equal(filterOnlySnap.present({ viewport: VP, plan: { items: [filterItem] } }).filterAppliedCount, 1);
+  filterOnlySnap.release();
+
+  const mixedPlan = { items: [SCREEN_ITEM, filterItem] };
+  const mixedSnap = pipe.snapshot({ viewport: VP, plan: mixedPlan, packed: {} });
+  assert.ok(mixedSnap && mixedSnap.ok === true);
+  assert.equal(mixedSnap.itemCount, 1);
+  assert.equal(mixedSnap.filterItemCount, 1);
+  const mixedPresent = mixedSnap.present({ viewport: VP, plan: mixedPlan });
+  assert.equal(mixedPresent.ok, true);
+  assert.equal(mixedPresent.backdrop.appliedCount, 1);
+  assert.equal(mixedPresent.filterAppliedCount, 1);
+  mixedSnap.release();
+
+  const segSnap = pipe.snapshot({
+    viewport: VP,
+    plan: mixedPlan,
+    phase: 'pre-draw-snapshot',
+    segmentIndex: 1,
+    filterItems: [{ item: filterItem, itemIndex: 1 }],
+    filters: [filterItem],
+  });
+  assert.ok(segSnap && segSnap.ok === true, 'M765 filter-only segment must not snapshot plan backdrops');
+  assert.equal(segSnap.itemCount, 0);
+  assert.equal(segSnap.filterItemCount, 1);
+  segSnap.release();
+
+  assert.equal(env.errors.length, 0);
+  assert.equal(pool.getStats().inUse, 0);
+  pipe.dispose();
+});
