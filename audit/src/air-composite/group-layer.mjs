@@ -1,5 +1,5 @@
 import { createCompositePrograms, normalizeRadii, shaderSources } from './blur.mjs';
-import { buildFilterMatrix } from './filters.mjs';
+import { buildFilterMatrix, isIdentityColorMatrix } from './filters.mjs';
 
 const GL_FALLBACK = Object.freeze({
   FRAMEBUFFER: 0x8d40,
@@ -460,6 +460,15 @@ const FILTER_UNIFORM_MAX_STEPS = 8;
  * drop-shadow-only descriptor still normalizes (shadow geometry remains a
  * filter-exec concern); `supported: false` is blocked unless the unsupported
  * list is drop-shadow-only.
+ *
+ * Identity collapse (M958): after all fail-closed checks above, a descriptor
+ * with zero blur, alpha 1, and steps whose matrices/offsets are ALL exact
+ * identity (tolerance 0 — brightness(1), contrast(1), saturate(1), sepia(0),
+ * grayscale(0), hue-rotate(0), invert(0), or any chain of exact identity steps)
+ * normalizes to `null` just like `filter: 'none'`. Filter-specific work (filter
+ * isolation flag and non-zero `u_filterStepCount`) is skipped for such groups,
+ * while the group's own layer FBO is still opened normally so group opacity,
+ * blend mode, or explicit `isolated` isolation semantics are untouched.
  */
 export function normalizeGroupFilter(filter) {
   if (filter === undefined || filter === null) return null;
@@ -526,7 +535,14 @@ export function normalizeGroupFilter(filter) {
   const alpha = alphaRaw < 0 ? 0 : alphaRaw > 1 ? 1 : alphaRaw;
   const blurRaw = descriptor.blurPx !== undefined && descriptor.blurPx !== null ? Number(descriptor.blurPx) : 0;
   const blurPx = Number.isFinite(blurRaw) && blurRaw > 0 ? blurRaw : 0;
-  if (steps.length === 0 && alpha === 1 && blurPx <= 0) return null;
+  // M958: collapse provably exact identity descriptors (brightness(1),
+  // contrast(1), saturate(1), sepia(0), grayscale(0), hue-rotate(0), invert(0),
+  // all-noop step lists with zero blur and alpha 1) to `null` AFTER all
+  // fail-closed unsupported/truncated/finite checks above. Non-identity steps
+  // or alpha != 1 still return a descriptor; `blurPx > 0` still returns a
+  // descriptor for filter-exec (group-layer only uploads colour uniforms, and
+  // callers decide blur passes separately).
+  if (alpha === 1 && blurPx <= 0 && steps.every((step) => isIdentityColorMatrix(step.matrix, step.offset))) return null;
   return Object.freeze({
     kind: 'filter-steps',
     steps: Object.freeze(steps.map((step) => Object.freeze({

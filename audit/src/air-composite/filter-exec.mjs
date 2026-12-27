@@ -41,6 +41,20 @@
  * `functions[]` positions would require re-snapshotting between stages;
  * that is deliberately deferred until M871 needs positional fidelity.
  *
+ * Identity fast path (M958): an item whose filter is provably identity (no
+ * shadows, blurPx <= 0, alpha === 1, every colour step exactly identity 3x3 +
+ * zero offset with tolerance 0, `supported` and not blocked/truncated, no
+ * backdrop flag and no independent `needsOffscreenPass` reason) skips ALL
+ * offscreen FBO allocation, snapshot copies, blur/shadow passes and group-layer
+ * snapshot composites. It draws the item quad once directly on the target with
+ * its original item opacity (`u_opacity = item.opacity`, `u_filterAlpha = 1`,
+ * `u_filterStepCount = 0`), marked `identity: true` / `result.identity: true`
+ * and counted in `result.identityCount`. Fail-closed `geo.skipped` items (e.g.
+ * `url(...)`, `chain>8`) are classified and skipped BEFORE the identity check
+ * and never take this path. In pre-draw `snapshot()` segments made up entirely
+ * of identity filters, no viewport snapshot FBO is acquired either
+ * (`snapshotFlushed: false`, `sourceTexture: null`, `identityFastPath: true`).
+ *
  * Fail-closed policies pinned alongside (M872 P2-2): an item whose
  * descriptor reports `supported: false` (including any `url()` function or
  * any other unsupported function name) is skipped with reason
@@ -97,8 +111,16 @@ import {
   normalizeTintColor,
 } from './blur.mjs';
 import { createFboPool } from './fbo-pool.mjs';
-import { buildFilterMatrix, buildFilterState, FILTER_MAX_OPS } from './filters.mjs';
+import {
+  buildFilterState,
+  FILTER_MAX_OPS,
+  isIdentityColorMatrix,
+  isIdentityFilterDescriptor,
+  isIdentityFilterPlan,
+} from './filters.mjs';
 import { normalizeGroupFilter, normalizeMatrix2D } from './group-layer.mjs';
+
+export { isIdentityFilterDescriptor, isIdentityFilterPlan };
 
 const LAYER_QUAD_KIND = 9;
 
@@ -1052,6 +1074,15 @@ function finiteOrZero(value) {
   return Number.isFinite(n) ? n : 0;
 }
 
+function hasDeclaredFilterSeats(item) {
+  if (item.filterState && typeof item.filterState === 'object') return true;
+  if (item.filter && typeof item.filter === 'object') return true;
+  if (Array.isArray(item.filter)) return true;
+  if (typeof item.filter === 'string') return true;
+  if (Array.isArray(item.steps)) return true;
+  return false;
+}
+
 function resolveItemFilter(item, label) {
   let source = null;
   if (item.filterState && typeof item.filterState === 'object') {
@@ -1128,6 +1159,51 @@ function resolveItemFilter(item, label) {
       }
     }
   }
+  // M958-r2 (P1): every declared filter seat must agree on fail-closed
+  // classification. The normalizer below refuses unsupported/truncated chains
+  // by throwing; that refusal is only converted into the structured per-item
+  // skip when the classification seeded from the declared state supports it.
+  // Seeding `unsupported`/`supported` from ALL seats (item.filterState, the
+  // item.filter object alias, a bare mirror's self-declaration, and a CSS
+  // string `filter` parsed via buildFilterState) closes the hole where a
+  // string-form `url(...)` item had no seeded evidence, ran the full
+  // offscreen path pre-M958, and became an identity pass-through post-M958.
+  // `blocked` is then guaranteed to fire for any classification refusal, and
+  // `identity` (checked after `blocked`) can never approve it.
+  const declaredSeats = [];
+  if (item.filterState && typeof item.filterState === 'object') declaredSeats.push(item.filterState);
+  if (item.filter && typeof item.filter === 'object' && !Array.isArray(item.filter)) {
+    declaredSeats.push(item.filter.state && typeof item.filter.state === 'object' ? item.filter.state : item.filter);
+  }
+  if (typeof item.filter === 'string') {
+    try {
+      declaredSeats.push(buildFilterState(item.filter));
+    } catch {
+      // A throwing parse of a declared string filter will surface through the
+      // normalizer below as a hard INVALID_ITEM; keep the structured seats.
+    }
+  }
+  let refusalBlocked = false;
+  for (const seat of declaredSeats) {
+    if (!seat || typeof seat !== 'object') continue;
+    if (Array.isArray(seat.unsupported)) {
+      for (const entry of seat.unsupported) {
+        if (!unsupported.includes(entry)) unsupported.push(entry);
+      }
+    }
+    if (seat.supported !== undefined && seat.supported === false) supported = false;
+    if (seat.truncated === true && !unsupported.includes(`chain>${FILTER_MAX_OPS}`)) {
+      unsupported.push(`chain>${FILTER_MAX_OPS}`);
+    }
+  }
+  if (Array.isArray(item.unsupported)) {
+    for (const entry of item.unsupported) {
+      if (!unsupported.includes(entry)) unsupported.push(entry);
+    }
+  }
+  if (typeof item.supported === 'boolean' && item.supported === false) supported = false;
+  else if (item.supported !== undefined && item.supported === false) supported = false;
+
   let groupFilter = null;
   let normalizeError = null;
   try {
@@ -1139,13 +1215,15 @@ function resolveItemFilter(item, label) {
     // P2-A: when the group-layer normalizer refused an unsupported/truncated
     // chain, convert the refusal into the pass's structured per-item skip
     // instead of a hard INVALID_ITEM failure. The blocked classification
-    // below (seeded from state/mirror `supported`/`unsupported`) already
-    // distinguishes url/unknown vs chain-too-long and the drop-shadow-only
-    // exception, so only genuinely malformed/hostile descriptors throw.
+    // below (seeded from every declared seat above) distinguishes
+    // url/unknown vs chain-too-long and the drop-shadow-only exception, so
+    // only genuinely malformed/hostile descriptors throw — and a refusal
+    // with NO blocking classification is malformed, never a pass-through.
     const message = normalizeError && normalizeError.message ? normalizeError.message : String(normalizeError);
-    const isClassificationRefusal = /unsupported filter function/.test(message)
-      || /chain exceeds the 8-step/.test(message)
+    const isUnsupportedRefusal = /unsupported filter function/.test(message);
+    const isChainRefusal = /chain exceeds the 8-step/.test(message)
       || /exceed the group shader bound/.test(message);
+    const isClassificationRefusal = isUnsupportedRefusal || isChainRefusal;
     if (!isClassificationRefusal) {
       throw fail(
         ELEMENT_FILTER_ERROR_CODES.INVALID_ITEM,
@@ -1155,10 +1233,30 @@ function resolveItemFilter(item, label) {
         normalizeError && normalizeError.name === 'TypeError' ? TypeError : RangeError,
       );
     }
+    const onlyDropShadowUnsupportedSeeded = unsupported.length > 0
+      && unsupported.every((entry) => entry === 'drop-shadow');
+    const hasBlockingSeeded = unsupported.some((entry) => entry !== 'drop-shadow')
+      || unsupported.includes(`chain>${FILTER_MAX_OPS}`)
+      || (supported === false && !onlyDropShadowUnsupportedSeeded);
+    if (isUnsupportedRefusal && !hasBlockingSeeded) {
+      // The normalizer refused a chain no declared seat classifies as
+      // blocking (e.g. a string filter beside structured seats that declare
+      // nothing): fail closed as a structured skip, never as pass-through.
+      // Seeded seats above already include the parsed string state, so this
+      // is the belt-and-suspenders branch; marking blocked here guarantees
+      // `geo.skipped` with 'unsupported-filter' before any identity check.
+      refusalBlocked = true;
+      if (supported !== false) supported = false;
+      if (!unsupported.includes('url')) unsupported.push('url');
+    }
+    if (isChainRefusal) {
+      refusalBlocked = true;
+      if (!unsupported.includes(`chain>${FILTER_MAX_OPS}`)) unsupported.push(`chain>${FILTER_MAX_OPS}`);
+    }
   }
   const alpha = groupFilter ? groupFilter.alpha : clamp01(alphaRaw);
   const effectiveBlurPx = groupFilter && groupFilter.blurPx > 0 ? groupFilter.blurPx : blurPx;
-  const hasColorSteps = Boolean(groupFilter && groupFilter.stepCount > 0);
+  const hasColorSteps = Boolean(groupFilter && groupFilter.stepCount > 0 && groupFilter.steps.some((s) => !isIdentityColorMatrix(s.matrix, s.offset)));
   const unsupportedFilter = unsupported.includes('url');
   // M872 P2-2: fail-closed classification. `supported` from filters.mjs is
   // false for `url()`, unknown functions AND for `drop-shadow` (which this
@@ -1177,7 +1275,34 @@ function resolveItemFilter(item, label) {
   const blocked = hasBlockingUnsupported
     || unsupportedFilter
     || (supported === false && !onlyDropShadowUnsupported)
-    || chainTooLong;
+    || chainTooLong
+    || refusalBlocked;
+  // M958: exact identity filter predicate — fail-closed `blocked` is checked
+  // FIRST so url()/unknown/chain>8 items never become identity pass-throughs.
+  // Item-level offscreen flags (backdropBlur/backdropFilter/needsOffscreenPass
+  // outside blur(0)) also disqualify identity.
+  const colorStepsIdentity = groupFilter === null || (
+    groupFilter.alpha === 1
+    && groupFilter.blurPx <= 0
+    && Array.isArray(groupFilter.steps)
+    && groupFilter.steps.every((step) => isIdentityColorMatrix(step.matrix, step.offset))
+  );
+  const identity = !blocked
+    && !chainTooLong
+    && shadows.length === 0
+    && !(effectiveBlurPx > 0)
+    && Number.isFinite(effectiveBlurPx)
+    && alpha === 1
+    && colorStepsIdentity
+    // M958-r2: `isIdentityFilterPlan` is the pure helper gate (string
+    // parsing, vacuity, item-form). For a bare mirror (no declared filter
+    // seats — `source === null`) the helper's item-form guard must not veto
+    // the pass's own degraded mirror path: mirrors carry no
+    // texture/uv/matrix/colour by contract, and the conjunction above plus
+    // the seeded `blocked` classification gate them. Any declared seat
+    // (filterState / filter object / filter string / steps array) is always
+    // gated by the helper.
+    && (source === null ? true : isIdentityFilterPlan(item));
   return {
     groupFilter,
     functions,
@@ -1185,6 +1310,7 @@ function resolveItemFilter(item, label) {
     blurPx: effectiveBlurPx,
     alpha,
     hasColorSteps,
+    identity: Boolean(identity),
     unsupportedFilter,
     supported: supported && !unsupportedFilter,
     unsupported,
@@ -1333,6 +1459,8 @@ function computeFilterRegion(item, context) {
   const radii = parseRadiiTarget(rawRadius, radiiRefW, radiiRefH, scale);
   const blurPx = blurCss * blurScale;
 
+  const identityFilter = !skipped && filter.identity === true;
+
   return {
     bounds: boundsCss,
     content: contentCss,
@@ -1349,6 +1477,8 @@ function computeFilterRegion(item, context) {
     blur: blurPx,
     opacity,
     filterAlpha: filter.alpha,
+    identityFilter,
+    identity: identityFilter,
     matrix,
     groupFilter: filter.groupFilter,
     functions: filter.functions,
@@ -1425,6 +1555,7 @@ export function computeElementFilterRegion(item, options = {}) {
     blurCss: geo.blurCss,
     opacity: geo.opacity,
     filterAlpha: geo.filterAlpha,
+    identityFilter: Boolean(geo.identityFilter && !geo.skipped),
     matrix: geo.matrix ? geo.matrix.slice() : null,
     algorithm: geo.algorithm,
     levels: geo.levels,
@@ -1459,6 +1590,87 @@ function makeUniformSetter(gl) {
     fv1(program, name, v) { const l = loc(program, name); if (l !== null && l !== undefined && typeof gl.uniform1fv === 'function') gl.uniform1fv(l, v); },
     m3(program, name, v) { const l = loc(program, name); if (l !== null && l !== undefined && typeof gl.uniformMatrix3fv === 'function') gl.uniformMatrix3fv(l, false, v instanceof Float32Array ? v : new Float32Array(v)); },
   };
+}
+
+const IDENTITY_ITEM_VERTEX = `#version 300 es
+precision highp float;
+uniform mat3 u_matrix;
+uniform vec2 u_layerSize;
+uniform vec2 u_quadSizePx;
+uniform vec4 u_viewport;
+out vec2 v_uv;
+void main() {
+  vec2 q = vec2(float(gl_VertexID & 1), float((gl_VertexID >> 1) & 1));
+  v_uv = q;
+  vec2 quadSize = (u_quadSizePx.x > 0.0 && u_quadSizePx.y > 0.0) ? u_quadSizePx : u_layerSize;
+  vec2 localPx = vec2(q.x, 1.0 - q.y) * quadSize;
+  vec2 page = (u_matrix * vec3(localPx, 1.0)).xy;
+  vec2 win = vec2(u_viewport.x + page.x, u_viewport.y + u_viewport.w - page.y);
+  vec2 ndc = ((win - u_viewport.xy) / u_viewport.zw) * 2.0 - 1.0;
+  gl_Position = vec4(ndc, 0.0, 1.0);
+}
+`;
+
+const IDENTITY_ITEM_FRAGMENT = `#version 300 es
+precision highp float;
+in vec2 v_uv;
+uniform sampler2D u_texture;
+uniform int u_useTexture;
+uniform vec4 u_uvRect;
+uniform vec4 u_color;
+uniform float u_opacity;
+uniform float u_filterAlpha;
+uniform int u_filterStepCount;
+out vec4 outColor;
+void main() {
+  vec2 uv = u_uvRect.xy + v_uv * (u_uvRect.zw - u_uvRect.xy);
+  vec4 src = u_useTexture == 1 ? texture(u_texture, uv) : u_color;
+  float a = clamp(src.a, 0.0, 1.0) * clamp(u_opacity, 0.0, 1.0);
+  outColor = vec4(clamp(src.rgb, 0.0, 1.0) * a, a);
+}
+`;
+
+const IDENTITY_PROGRAM_CACHE = new WeakMap();
+
+function getIdentityItemProgram(gl) {
+  if (!gl || typeof gl.createProgram !== 'function' || typeof gl.createShader !== 'function'
+    || typeof gl.shaderSource !== 'function' || typeof gl.attachShader !== 'function') {
+    return null;
+  }
+  if (IDENTITY_PROGRAM_CACHE.has(gl)) return IDENTITY_PROGRAM_CACHE.get(gl);
+  const compile = (type, source) => {
+    const shader = gl.createShader(type);
+    gl.shaderSource(shader, source);
+    gl.compileShader(shader);
+    if (typeof gl.getShaderParameter === 'function' && !gl.getShaderParameter(shader, enumOf(gl, 'COMPILE_STATUS'))) {
+      const log = typeof gl.getShaderInfoLog === 'function' ? gl.getShaderInfoLog(shader) : '';
+      callIf(gl, 'deleteShader', shader);
+      throw new Error(`createElementFilterPass: identity item shader compile failed: ${String(log || '')}`);
+    }
+    return shader;
+  };
+  const program = gl.createProgram();
+  let vs = null;
+  let fs = null;
+  try {
+    vs = compile(enumOf(gl, 'VERTEX_SHADER'), IDENTITY_ITEM_VERTEX);
+    fs = compile(enumOf(gl, 'FRAGMENT_SHADER'), IDENTITY_ITEM_FRAGMENT);
+    gl.attachShader(program, vs);
+    gl.attachShader(program, fs);
+    gl.linkProgram(program);
+    if (typeof gl.getProgramParameter === 'function' && !gl.getProgramParameter(program, enumOf(gl, 'LINK_STATUS'))) {
+      const log = typeof gl.getProgramInfoLog === 'function' ? gl.getProgramInfoLog(program) : '';
+      throw new Error(`createElementFilterPass: identity item program link failed: ${String(log || '')}`);
+    }
+  } catch (err) {
+    callIf(gl, 'deleteProgram', program);
+    throw err;
+  } finally {
+    if (vs) callIf(gl, 'deleteShader', vs);
+    if (fs) callIf(gl, 'deleteShader', fs);
+  }
+  IDENTITY_PROGRAM_CACHE.set(gl, program);
+  return program;
 }
 
 function windowUvClampFor(contentTarget, region) {
@@ -1643,6 +1855,8 @@ function makeSkippedItemResult(item, itemIndex, order, geo) {
     passCount: 0,
     drawCalls: 0,
     shadowsApplied: 0,
+    identity: false,
+    identityFilter: false,
     unsupportedFilter: geo.unsupportedFilter,
     supported: geo.supported,
     unsupported: geo.unsupported ? geo.unsupported.slice() : [],
@@ -1714,6 +1928,7 @@ export function createElementFilterPass(options = {}) {
   const stats = {
     runs: 0,
     applied: 0,
+    identityApplied: 0,
     skipped: 0,
     itemsSeen: 0,
     blurCalls: 0,
@@ -1799,6 +2014,7 @@ export function createElementFilterPass(options = {}) {
     const result = {
       ok: true,
       appliedCount: 0,
+      identityCount: 0,
       skippedCount: 0,
       itemCount: 0,
       count: 0,
@@ -1939,7 +2155,8 @@ export function createElementFilterPass(options = {}) {
           TypeError,
         );
       }
-      const pool = callPool || resolvePoolForCall(useDefaultExecutor);
+      const hasOffscreenItems = geos.some((geo) => !geo.skipped && !geo.identityFilter);
+      const pool = hasOffscreenItems ? (callPool || resolvePoolForCall(useDefaultExecutor)) : callPool || null;
 
       const targetFramebuffer = callOpts.targetFramebuffer !== undefined
         ? callOpts.targetFramebuffer
@@ -1949,7 +2166,10 @@ export function createElementFilterPass(options = {}) {
         : (input && typeof input === 'object' && input.sourceTexture !== undefined ? input.sourceTexture : undefined);
       result.liveCanvas = sourceTexture === undefined || sourceTexture === null;
       const earlyRelease = Boolean(callOpts.earlyRelease);
-      const programs = options.programs || createCompositePrograms(gl);
+      const programs = hasOffscreenItems ? (options.programs || createCompositePrograms(gl)) : (options.programs || null);
+      const drawItemHook = typeof callOpts.drawItem === 'function'
+        ? callOpts.drawItem
+        : (typeof options.drawItem === 'function' ? options.drawItem : null);
       const drawTarget = enumOf(gl, 'DRAW_FRAMEBUFFER');
       const readTarget = enumOf(gl, 'READ_FRAMEBUFFER');
       const textureTarget = enumOf(gl, 'TEXTURE_2D');
@@ -1988,11 +2208,141 @@ export function createElementFilterPass(options = {}) {
           liveCanvas: sourceTexture === undefined || sourceTexture === null,
           snapshotFlushed: false,
           snapshotSource: sourceTexture !== undefined && sourceTexture !== null ? 'sourceTexture' : 'live-canvas',
+          identity: false,
+          identityFilter: false,
         };
 
         if (geo.skipped) {
           result.skippedCount += 1;
           stats.skipped += 1;
+          result.results.push(itemResult);
+          result.items.push(itemResult);
+          continue;
+        }
+
+        if (geo.identityFilter) {
+          // M958 identity fast path: zero FBO acquire, zero snapshot copy/blit,
+          // zero blur/shadow/offscreen composite passes. Draw the item itself
+          // once with its original item opacity (u_opacity = item.opacity,
+          // filterAlpha = 1, filterStepCount = 0). Never re-samples a captured
+          // sourceTexture over the target (which would double-blend pixels
+          // already painted there).
+          const content = geo.contentTarget;
+          const cw = Math.max(0, content[2]);
+          const ch = Math.max(0, content[3]);
+          const targetFb = targetFramebuffer !== undefined
+            ? targetFramebuffer
+            : safeGetParameter(gl, enumOf(gl, 'DRAW_FRAMEBUFFER_BINDING')) || null;
+          const vpRaw = safeGetParameter(gl, enumOf(gl, 'VIEWPORT'));
+          const parentViewport = vpRaw && typeof vpRaw.length === 'number' && vpRaw.length >= 4
+            ? [Number(vpRaw[0]), Number(vpRaw[1]), Number(vpRaw[2]), Number(vpRaw[3])]
+            : [0, 0, vpInfo.width || cw, vpInfo.height || ch];
+          const itemSaved = snapshotGLState(gl);
+          let itemDrawCalls = 0;
+          try {
+            callIf(gl, 'bindFramebuffer', enumOf(gl, 'DRAW_FRAMEBUFFER'), targetFb);
+            callIf(gl, 'viewport', parentViewport[0], parentViewport[1], parentViewport[2], parentViewport[3]);
+            if (drawItemHook) {
+              const hookRet = drawItemHook({
+                gl,
+                item,
+                itemIndex,
+                order,
+                nodeId: itemResult.nodeId,
+                bounds: geo.bounds.slice(),
+                rect: content.slice(),
+                region: content.slice(),
+                opacity: geo.opacity,
+                filterAlpha: 1,
+                identity: true,
+                viewport: parentViewport.slice(),
+                targetFramebuffer: targetFb,
+              });
+              itemDrawCalls = hookRet && Number.isFinite(hookRet.drawCalls) ? hookRet.drawCalls : 1;
+            } else {
+              const prog = getIdentityItemProgram(gl);
+              if (!prog) throw new Error('createElementFilterPass: identity item program is unavailable');
+              callIf(gl, 'disable', enumOf(gl, 'SCISSOR_TEST'));
+              callIf(gl, 'disable', enumOf(gl, 'STENCIL_TEST'));
+              callIf(gl, 'disable', enumOf(gl, 'DEPTH_TEST'));
+              callIf(gl, 'disable', enumOf(gl, 'CULL_FACE'));
+              callIf(gl, 'enable', enumOf(gl, 'BLEND'));
+              if (typeof gl.blendEquationSeparate === 'function') {
+                gl.blendEquationSeparate(enumOf(gl, 'FUNC_ADD'), enumOf(gl, 'FUNC_ADD'));
+              } else {
+                callIf(gl, 'blendEquation', enumOf(gl, 'FUNC_ADD'));
+              }
+              if (typeof gl.blendFuncSeparate === 'function') {
+                gl.blendFuncSeparate(enumOf(gl, 'ONE'), 0x0303, enumOf(gl, 'ONE'), 0x0303);
+              } else {
+                callIf(gl, 'blendFunc', enumOf(gl, 'ONE'), 0x0303);
+              }
+              callIf(gl, 'useProgram', prog);
+              if (typeof gl.bindVertexArray === 'function') {
+                const vao = resolveDefaultVao();
+                callIf(gl, 'bindVertexArray', vao || null);
+              }
+              callIf(gl, 'activeTexture', texture0);
+              callIf(gl, 'bindTexture', textureTarget, null);
+              const colorRaw = Array.isArray(item.color) || ArrayBuffer.isView(item.color) ? item.color : null;
+              const drawColor = colorRaw && colorRaw.length >= 4
+                ? [Number(colorRaw[0]), Number(colorRaw[1]), Number(colorRaw[2]), 1]
+                : [0, 0, 0, 0];
+              setU.i1(prog, 'u_useTexture', 0);
+              setU.i1(prog, 'u_texture', 0);
+              setU.f4(prog, 'u_uvRect', [0, 0, 1, 1]);
+              setU.f4(prog, 'u_color', drawColor);
+              setU.f1(prog, 'u_opacity', geo.opacity);
+              setU.f1(prog, 'u_filterAlpha', 1);
+              setU.i1(prog, 'u_filterStepCount', 0);
+              setU.f2(prog, 'u_layerSizePx', cw, ch);
+              setU.f2(prog, 'u_layerSize', cw, ch);
+              setU.f2(prog, 'u_quadSizePx', cw, ch);
+              setU.f2(prog, 'u_contentOffsetPx', 0, 0);
+              setU.f4(prog, 'u_viewport', parentViewport);
+              setU.f4(prog, 'u_radius', geo.radius);
+              setU.m3(prog, 'u_matrix', new Float32Array([1, 0, 0, 0, 1, 0, content[0], content[1], 1]));
+              callIf(gl, 'drawArrays', enumOf(gl, 'TRIANGLE_STRIP'), 0, 4);
+              callIf(gl, 'bindTexture', textureTarget, null);
+              itemDrawCalls = 1;
+            }
+          } finally {
+            restoreGLState(gl, itemSaved);
+          }
+          itemResult.identity = true;
+          itemResult.identityFilter = true;
+          itemResult.snapshotSource = 'identity-direct';
+          itemResult.passCount = itemDrawCalls;
+          itemResult.drawCalls = itemDrawCalls;
+          itemResult.result = {
+            identity: true,
+            passCount: itemDrawCalls,
+            drawCalls: itemDrawCalls,
+            filterPassCount: 0,
+            offscreenDrawCalls: 0,
+            blurPx: 0,
+            region: geo.region.slice(),
+            contentRect: geo.content.slice(),
+            extent: geo.extent.slice(),
+            acquired: 0,
+            released: 0,
+            peakInUse: 0,
+            earlyRelease: false,
+            liveCanvas: sourceTexture === undefined || sourceTexture === null,
+            snapshotFlushed: false,
+            snapshotSource: 'identity-direct',
+            parentViewport: parentViewport.slice(),
+            targetFramebuffer: targetFb,
+          };
+          result.appliedCount += 1;
+          result.identityCount += 1;
+          result.passCount += itemDrawCalls;
+          result.drawCalls += itemDrawCalls;
+          if (itemResult.liveCanvas) result.liveCanvasItems += 1;
+          stats.applied += 1;
+          stats.identityApplied += 1;
+          stats.passCount += itemDrawCalls;
+          stats.drawCalls += itemDrawCalls;
           result.results.push(itemResult);
           result.items.push(itemResult);
           continue;
@@ -2450,7 +2800,6 @@ export function createElementFilterPass(options = {}) {
         TypeError,
       );
     }
-    const pool = resolvePoolForCall(true);
     const vpInput = callOpts.viewport !== undefined ? callOpts.viewport : ctx.viewport;
     const scales = resolveDprAndScales({ ...callOpts, viewport: vpInput }, factoryOptions);
     const vpInfo = resolveTargetViewport(gl, vpInput, scales.scale, 'snapshot');
@@ -2463,6 +2812,42 @@ export function createElementFilterPass(options = {}) {
         RangeError,
       );
     }
+    // M958: an all-identity filter segment needs no offscreen pre-draw snapshot
+    // at all — present() draws each item directly once with original alpha and
+    // never acquires an FBO or copies pixels.
+    const needsSnapshot = segmentItems.some((entry) => !isIdentityFilterPlan(entry));
+    if (!needsSnapshot) {
+      const presentIdentitySegment = (presentCtx, presentOpts = {}) => {
+        const presentCallOpts = presentOpts && typeof presentOpts === 'object' ? presentOpts : {};
+        const segItems = extractFilterSegmentItems(presentCtx, presentCallOpts) || segmentItems;
+        const fullPlan = presentCtx && typeof presentCtx === 'object' && presentCtx.plan !== undefined ? presentCtx.plan : presentCtx;
+        const mergedOpts = { ...presentCallOpts, earlyRelease: false };
+        delete mergedOpts.sourceTexture;
+        delete mergedOpts.sourceWidth;
+        delete mergedOpts.sourceHeight;
+        if (mergedOpts.viewport === undefined && presentCtx && presentCtx.viewport !== undefined) mergedOpts.viewport = presentCtx.viewport;
+        mergedOpts.filterItems = segItems;
+        const res = apply(fullPlan, mergedOpts);
+        return { ...res, segmentAppliedCount: res ? res.appliedCount || 0 : 0, snapshotTexture: null, identityFastPath: true };
+      };
+      return {
+        ok: true,
+        phase: 'pre-draw-snapshot',
+        segmentIndex: ctx.segmentIndex !== undefined ? ctx.segmentIndex : null,
+        backdropHover: ctx.backdropHover !== undefined ? ctx.backdropHover : null,
+        itemCount: segmentItems.length,
+        sourceTexture: null,
+        sourceWidth: 0,
+        sourceHeight: 0,
+        viewport: vpInfo.viewport.slice(),
+        snapshotFlushed: false,
+        liveCanvas: true,
+        identityFastPath: true,
+        present: presentIdentitySegment,
+        release: () => {},
+      };
+    }
+    const pool = resolvePoolForCall(true);
     const saved = snapshotGLState(gl);
     try {
       callIf(gl, 'flush');
