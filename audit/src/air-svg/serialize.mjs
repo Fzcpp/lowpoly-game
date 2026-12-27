@@ -37,7 +37,9 @@
  * other than validated xlink:href are removed; href/src/xlink:href attributes
  * only survive as #fragment or data:image/* references; CSS url(...) tokens
  * (including unclosed or CSS-escaped forms) must be well-formed local
- * fragments, and image-set()/-webkit-image-set()/image()/src() arguments may
+ * fragments or safe data:image/* references (the same data:image/* forms
+ * href/src attributes may carry), and
+ * image-set()/-webkit-image-set()/image()/src() arguments may
  * only carry local fragments or safe data:image strings; CSS comments are
  * recognized only on unescaped `/*` outside strings and unquoted `url(...)`
  * tokens (whose `/*` text is literal URL content per CSS Syntax 3) before
@@ -715,7 +717,7 @@ function scanCssUrls(decoded) {
           break;
         }
         if (c === '"' || c === "'" || c === '(' || c === '\\'
-          || c === ';' || c === '{' || c === '}' || c === '<' || c === '>'
+          || c === '{' || c === '}' || c === '<' || c === '>'
           || c === ' ' || c === '\t' || c === '\n' || c === '\r' || c === '\f'
           || c.charCodeAt(0) < 0x20 || c.charCodeAt(0) === 0x7f) {
           break;
@@ -731,6 +733,21 @@ function scanCssUrls(decoded) {
     i = Math.max(j, idx + 3);
   }
   return { urls, malformed };
+}
+
+function maskCssUrlTokens(s, urls) {
+  const str = String(s ?? '');
+  if (!urls || urls.length === 0) return str;
+  let out = '';
+  let last = 0;
+  for (const u of urls) {
+    if (u.start < last) continue;
+    out += str.slice(last, u.start);
+    out += 'url()';
+    last = u.end;
+  }
+  out += str.slice(last);
+  return out;
 }
 
 const RESOURCE_FN_NAMES = new Set(['image-set', 'image', 'src']);
@@ -976,9 +993,9 @@ function isSafeUrlAttrValue(value) {
 function analyzeCssTokens(value, { allowDataImage = false, rejectStrayQuotes = false } = {}) {
   const raw = String(value ?? '').trim();
   if (!raw) return { ok: false, value: null };
-  if (/[;{}=]/.test(raw)) return { ok: false, value: null };
+  if (/[;{}=]/.test(maskCssUrlTokens(raw, scanCssUrls(raw).urls))) return { ok: false, value: null };
   const decoded = decodeCssForScan(raw);
-  if (/[;{}=]/.test(decoded)) return { ok: false, value: null };
+  if (/[;{}=]/.test(maskCssUrlTokens(decoded, scanCssUrls(decoded).urls))) return { ok: false, value: null };
   if (/expression\s*\(/i.test(decoded)) return { ok: false, value: null };
   if (/(?:javascript|vbscript|livescript)\s*:/i.test(decoded)) return { ok: false, value: null };
   if (/@import\b/i.test(decoded)) return { ok: false, value: null };
@@ -1013,31 +1030,33 @@ function sanitizeCssPaintValue(raw) {
     return null;
   }
   if (!s) return null;
-  if (/[;{}\\\r\n<>]/.test(s)) return null;
-  if (s.includes('/*') || s.includes('*/')) return null;
+  const masked = maskCssUrlTokens(s, scanCssUrls(s).urls);
+  if (/[;{}\\\r\n<>]/.test(masked)) return null;
+  if (masked.includes('/*') || masked.includes('*/')) return null;
   if (/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(s)) return null;
-  const check = analyzeCssTokens(s, { allowDataImage: false, rejectStrayQuotes: true });
+  const check = analyzeCssTokens(s, { allowDataImage: true, rejectStrayQuotes: true });
   return check.ok ? s : null;
 }
 
 function sanitizeCssDeclarationValue(raw) {
   const s = xmlSafeText(raw).trim();
   if (!s) return null;
-  if (/[;{}]/.test(s)) return null;
-  if (s.includes('/*') || s.includes('*/')) return null;
+  const masked = maskCssUrlTokens(s, scanCssUrls(s).urls);
+  if (/[;{}]/.test(masked)) return null;
+  if (masked.includes('/*') || masked.includes('*/')) return null;
   if (/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(s)) return null;
   if (hasOddTrailingBackslash(s)) return null;
   if (hasStructuralCssEscape(s)) return null;
   if (hasUnclosedCssString(s)) return null;
   const decoded = decodeCssForScan(s);
-  if (/[;{}]/.test(decoded)) return null;
+  if (/[;{}]/.test(maskCssUrlTokens(decoded, scanCssUrls(decoded).urls))) return null;
   if (/expression\s*\(/i.test(decoded)) return null;
   if (/(?:javascript|vbscript|livescript)\s*:/i.test(decoded)) return null;
   if (/@import\b/i.test(decoded)) return null;
   const scan = scanCssUrls(decoded);
   if (scan.malformed) return null;
   for (const u of scan.urls) {
-    if (!isSafeFragmentUrl(u.target)) return null;
+    if (!isSafeFragmentUrl(u.target) && !isSafeDataImageUrl(u.target)) return null;
   }
   if (!cssResourceFunctionsAreSafe(decoded)) return null;
   return s;
@@ -1059,7 +1078,7 @@ function isSafeAttrValue(nameLower, rawValue) {
   const scan = scanCssUrls(decoded);
   if (scan.malformed) return false;
   for (const u of scan.urls) {
-    if (!isSafeFragmentUrl(u.target)) return false;
+    if (!isSafeFragmentUrl(u.target) && !isSafeDataImageUrl(u.target)) return false;
   }
   if (!cssResourceFunctionsAreSafe(decoded)) return false;
   return true;
@@ -1614,7 +1633,7 @@ function serializeStyleElement(node, ctx, tag) {
   const scan = scanCssUrls(decoded);
   if (scan.malformed) return '';
   for (const u of scan.urls) {
-    if (!isSafeFragmentUrl(u.target)) return '';
+    if (!isSafeFragmentUrl(u.target) && !isSafeDataImageUrl(u.target)) return '';
   }
   if (!cssResourceFunctionsAreSafe(decoded)) return '';
   const attrs = buildAttrMap(node, ctx);

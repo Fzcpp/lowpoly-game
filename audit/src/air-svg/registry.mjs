@@ -60,7 +60,11 @@
  * itself, a descendant, every registered svg ancestor whose serialized
  * subtree contains it, or every registered svg inside a dirtied ancestor)
  * bumps that node's version, drops its raster cache entries and
- * re-registers a fresh pending entry; newly appearing svg subtrees under a
+ * re-registers a fresh pending entry. When exactly one of width/height is
+ * given explicitly to ensure(), the other dimension scales proportionally
+ * to the viewBox aspect (or the authored width/height pair aspect when
+ * there is no usable viewBox) instead of falling back to the raw other
+ * dimension; newly appearing svg subtrees under a
  * dirty node are registered, and entries whose node left the tree are
  * dropped. markDirty(node) applies the same rule to one node eagerly and
  * returns how many svg nodes it invalidated. refresh(doc?) reconciles
@@ -215,6 +219,28 @@ function deriveSize(node) {
   if (h === null && vb && vb.height > 0) h = vb.height;
   if (w === null || h === null) return null;
   return { width: w, height: h };
+}
+
+function scaleOneSided(width, height, node, explicitWidth, explicitHeight) {
+  const vb = viewBoxSize(node);
+  const authored = deriveSize(node);
+  let ratioW = 0;
+  let ratioH = 0;
+  if (vb && vb.width > 0 && vb.height > 0) {
+    ratioW = vb.width;
+    ratioH = vb.height;
+  } else if (authored && authored.width > 0 && authored.height > 0) {
+    ratioW = authored.width;
+    ratioH = authored.height;
+  }
+  if (!(ratioW > 0 && ratioH > 0)) return { width, height };
+  if (explicitWidth && !explicitHeight && width !== null) {
+    return { width, height: (width * ratioH) / ratioW };
+  }
+  if (explicitHeight && !explicitWidth && height !== null) {
+    return { width: (height * ratioW) / ratioH, height };
+  }
+  return { width, height };
 }
 
 function rootColorFor(node, resolveStyle) {
@@ -465,6 +491,12 @@ export function createSvgResourceRegistry(options = {}) {
       throw new SvgRegistryError('BAD_DIMENSIONS', 'createSvgResourceRegistry: color must be a string');
     }
     const color = explicitColor !== null ? explicitColor : rootColorFor(node, resolveStyle);
+    const explicitWidth = v.width !== null && v.width !== undefined;
+    const explicitHeight = v.height !== null && v.height !== undefined;
+    if (explicitWidth !== explicitHeight) {
+      const scaled = scaleOneSided(width, height, node, explicitWidth, explicitHeight);
+      return { width: scaled.width, height: scaled.height, dpr, color, explicitColor };
+    }
     return { width, height, dpr, color, explicitColor };
   }
 
