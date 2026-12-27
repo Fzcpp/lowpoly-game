@@ -23,10 +23,16 @@
  * `resolveStyle` object passed to air-svg's registry: live SVG nodes are mapped to their
  * paired assembly nodes and resolved through the current assembly StyleResolver (cascade
  * fill / stroke / color / opacity and reset reads included), returning null before the
- * assembly exists.
+ * assembly exists. Its `_cache` is a `Map` (required by air-svg's resolver-entry reader) that
+ * resolves entries on demand without storing live nodes, so detached SVG subtrees are never
+ * retained. Its `_rules` exposes only reset-relevant resolver rules: rules that declare a
+ * reset-capable property with a reset keyword (`inherit` / `initial` / `unset` / `var()`), or
+ * reset-capable declarations when such a keyword or an `!important` reset-capable declaration
+ * exists (inline reset declarations are read directly from the node by air-svg, so typical
+ * stylesheets with no reset keywords yield an empty list and skip the per-node selector scan).
  *
  * Resource-map helpers: `seedBootResourceMap` snapshots a user `options.resourceMap`
- * (Map / array-like / plain object) into a fresh live Map; `resourceTargetHas/Set/Delete/Size`
+ * (Map / array-like / plain object) into a fresh live Map; `resourceTargetGet/Has/SetIfAbsent/Delete/Size`
  * read and write either a Map or a plain object target (the assembly creates a merged plain
  * object when images descriptors exist and the caller resourceMap was not a Map).
  *
@@ -427,6 +433,24 @@ export function createSvgImageDecoder(options = {}) {
   return decodeSvgImage;
 }
 
+const BRIDGE_RESET_PROPS = new Set([
+  'fill', 'stroke', 'opacity', 'fill-opacity', 'stroke-opacity', 'stroke-width',
+]);
+
+function normalizeBridgeProp(prop) {
+  let p = String(prop ?? '').trim();
+  if (!p) return '';
+  if (p.startsWith('--')) return p;
+  p = p.replace(/[A-Z]/g, (m) => `-${m.toLowerCase()}`).toLowerCase();
+  if (/^-(?:webkit|moz|ms)-/.test(p)) p = p.replace(/^-(?:webkit|moz|ms)-/, '');
+  return p;
+}
+
+function isBridgeResetValue(value) {
+  const raw = String(value ?? '').trim().toLowerCase();
+  return raw === 'inherit' || raw === 'initial' || raw === 'unset' || raw.startsWith('var(');
+}
+
 /**
  * Create the lazy `resolveStyle` bridge for air-svg's registry so inline SVG styles come from
  * the live document's computed cascade.
@@ -437,9 +461,12 @@ export function createSvgImageDecoder(options = {}) {
  * matches air-svg's resolver-object shape:
  *   - `resolveNode(liveNode)` resolves the paired assembly node and returns its StyleRecord;
  *   - `_cache` is a Map (required by air-svg's resolver-entry reader) whose `get(liveNode)`
- *     lazily resolves and returns the assembly resolver cache entry (`effective` declarations
- *     drive cascade fill / stroke / color / opacity and reset reads);
- *   - `_rules` exposes the assembly resolver rules for cascade candidate / reset reads.
+ *     resolves the assembly resolver cache entry on demand without storing live nodes
+ *     (`effective` declarations drive cascade fill / stroke / color / opacity and reset reads);
+ *   - `_rules` exposes only reset-relevant resolver rules (reset-capable declarations with
+ *     `inherit` / `initial` / `unset` / `var()`, or all reset-capable rules when such a keyword
+ *     or an `!important` reset-capable declaration exists) so normal stylesheets skip the
+ *     per-node selector scan in air-svg reset reads.
  * Before the assembly exists (or when a stub assembly has no style resolver) every lookup
  * returns null, so the registry falls back to inline style / presentation attributes only and
  * `refresh()` recomputes signatures (version bump) once the resolver appears.
@@ -512,11 +539,12 @@ export function createLiveSvgStyleBridge(options = {}) {
     return cachedEntry(resolver, asmNode);
   }
 
+  // Map-compatible view without strong retention: air-svg's readResolverEntry checks
+  // `instanceof Map` and calls `.get(node)`, so entries are resolved on demand and never
+  // stored in the backing Map (detached live nodes cannot accumulate here).
   class LiveResolverEntryCache extends Map {
     get(liveNode) {
-      const entry = resolveEntry(liveNode);
-      if (entry !== undefined) super.set(liveNode, entry);
-      return entry;
+      return resolveEntry(liveNode);
     }
 
     has(liveNode) {
@@ -525,11 +553,41 @@ export function createLiveSvgStyleBridge(options = {}) {
   }
 
   const entryCache = new LiveResolverEntryCache();
+  const filteredRulesCache = new WeakMap();
+
+  function relevantRules(resolver) {
+    let rules;
+    try { rules = resolver._rules; } catch { rules = null; }
+    if (!Array.isArray(rules) || rules.length === 0) return [];
+    const cached = filteredRulesCache.get(rules);
+    if (cached && cached.length === rules.length) return cached.rules;
+    const kept = [];
+    let sawReset = false;
+    let sawImportant = false;
+    for (let i = 0; i < rules.length; i += 1) {
+      const rule = rules[i];
+      if (!rule || typeof rule !== 'object' || !Array.isArray(rule.declarations)) continue;
+      let relevant = false;
+      for (let j = 0; j < rule.declarations.length; j += 1) {
+        const decl = rule.declarations[j];
+        if (!decl || typeof decl.prop !== 'string') continue;
+        const prop = normalizeBridgeProp(decl.prop);
+        if (!BRIDGE_RESET_PROPS.has(prop)) continue;
+        relevant = true;
+        if (isBridgeResetValue(decl.value)) sawReset = true;
+        if (decl.important === true) sawImportant = true;
+      }
+      if (relevant) kept.push(rule);
+    }
+    const result = sawReset || sawImportant ? kept : [];
+    filteredRulesCache.set(rules, { length: rules.length, rules: result });
+    return result;
+  }
 
   return {
     get _rules() {
       const resolver = currentResolver();
-      return resolver && Array.isArray(resolver._rules) ? resolver._rules : [];
+      return resolver ? relevantRules(resolver) : [];
     },
     get _cache() {
       return entryCache;
@@ -541,8 +599,6 @@ export function createLiveSvgStyleBridge(options = {}) {
       if (!asmNode) return null;
       const record = resolveRecord(liveNode, resolver, asmNode, resolveOptions());
       if (record === null || record === undefined) return null;
-      const entry = cachedEntry(resolver, asmNode);
-      if (entry !== undefined) entryCache.set(liveNode, entry);
       return record;
     },
   };
@@ -571,6 +627,14 @@ export function seedBootResourceMap(userResourceMap) {
 
 function isMapTarget(target) {
   return target instanceof Map;
+}
+
+/** Read the entry stored under `key` in a Map or plain-object resource target. */
+export function resourceTargetGet(target, key) {
+  if (target === null || target === undefined) return undefined;
+  if (isMapTarget(target)) return target.get(key);
+  if (typeof target === 'object') return target[key];
+  return undefined;
 }
 
 /** True when a Map or plain-object resource target already resolves `key`. */

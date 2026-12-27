@@ -127,7 +127,7 @@ test('m566 r1 P2-1: createLiveSvgStyleBridge resolves live nodes through the inj
   const cached = bridge._cache.get(path);
   assert.ok(cached && cached.effective instanceof Map, 'lazy cache exposes the paired assembly cache entry');
   assert.equal(cached.effective.get('fill'), '#00ff00');
-  assert.equal(bridge._rules.length, 2);
+  assert.equal(bridge._rules.length, 0, 'normal cascade rules are filtered out of the reset scan (no reset keywords)');
   assert.ok(mapped.includes(svg) && mapped.includes(path), 'live nodes were mapped before resolving');
 
   const markup = serializeSvgNode(svg, { resolveStyle: bridge });
@@ -372,7 +372,7 @@ test('m566 r1 P2-3: changing an img src or removing the img prunes stale resourc
   }
 });
 
-test('m566 r1 P2-3: resolved descriptor URLs reserve the absolute img src form and skip doc image duplicates', async () => {
+test('m566 r1 P2-3: resolved descriptor URLs reserve the absolute img src form and alias doc images to the descriptor entry', async () => {
   const html = '<html><body><img id="pic" src="https://games.test/game/hero.png" style="width:20px;height:10px"></body></html>';
   const { boot } = createRealBoot({
     html,
@@ -391,9 +391,14 @@ test('m566 r1 P2-3: resolved descriptor URLs reserve the absolute img src form a
     assert.ok(descriptor, 'descriptor entry published under its raw src');
     assert.equal(descriptor.page, IMAGE_PAGE_BASE);
     assert.equal(descriptor.image, undefined, 'descriptor entry was not shadowed');
-    assert.equal(boot.resourceMap.has('https://games.test/game/hero.png'), false, 'absolute img src resolving to the descriptor URL is skipped');
+    assert.equal(
+      resourceEntry(boot.runtimeHandle.resourceMap, 'https://games.test/game/hero.png'),
+      descriptor,
+      'absolute img src aliases the descriptor entry instead of being omitted',
+    );
     const diag = boot.getDiagnostics();
     assert.equal(diag.imageResources.resourceMap.syncedDoc, 0);
+    assert.equal(diag.imageResources.resourceMap.aliasedDoc >= 1, true);
     assert.equal(diag.imageResources.textures.uploaded, 0, 'no duplicate document-image texture uploaded');
   } finally {
     boot.dispose();
@@ -418,9 +423,11 @@ test('m566 r1 P2-3: relative descriptor src reserves its resolved URL against a 
     const descriptor = resourceEntry(boot.runtimeHandle.resourceMap, 'https://games.test/game/hero.png');
     assert.ok(descriptor, 'absolute descriptor entry published');
     assert.equal(descriptor.page, IMAGE_PAGE_BASE);
-    assert.equal(boot.resourceMap.has('hero.png'), false, 'relative img resolving to the descriptor URL is skipped');
-    assert.equal(boot.resourceMap.has('https://games.test/game/hero.png'), true);
+    assert.equal(boot.resourceMap.has('hero.png'), true, 'relative img src aliases the descriptor entry');
+    assert.equal(resourceEntry(boot.runtimeHandle.resourceMap, 'hero.png'), descriptor);
     assert.equal(boot.getDiagnostics().imageResources.resourceMap.syncedDoc, 0);
+    assert.equal(boot.getDiagnostics().imageResources.resourceMap.aliasedDoc >= 1, true);
+    assert.equal(boot.getDiagnostics().imageResources.textures.uploaded, 0);
   } finally {
     boot.dispose();
   }
