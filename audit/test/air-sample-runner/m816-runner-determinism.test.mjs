@@ -16,14 +16,27 @@
 //     URL and runner page into `bootSampleInPage`, defaulting to live.
 // These tests pin the plumbing end to end (CLI -> runner URL -> runner page
 // config -> browser-boot forwarding/stamping -> poll/report shaping). No
-// Chrome is launched; the boot factory is faked.
+// Chrome is launched; the boot factory is faked for the plumbing tests.
+// Round 2 adds real-boot-loop tests: the actual `createAirGameBoot`
+// start/render loop (stub assembly, fake host) must present frozen-phase
+// timestamps when frozen mode is on — a `virtualTime` seed alone is
+// superseded by the first real host rAF timestamp (M816 r1 P1).
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
+import { createAirGameBoot } from '../../src/air-web-boot/index.mjs';
+import {
+  createFakeEnv,
+  createFakeHost,
+  createRecordingEvaluator,
+  createStubAssemblyFactory,
+} from '../air-web-boot/helpers.mjs';
 import {
   applyStandalonePresentationToVirtualWindow,
   bootSampleInPage,
+  createFrozenFrameDriver,
+  FROZEN_CLOCK_FRAME_STEP_MS,
   sanitizeFrozenClockMs as sanitizeBootFrozenClockMs,
 } from '../../tools/air-sample-runner/browser-boot.mjs';
 import {
@@ -294,6 +307,253 @@ test('m816 browser-boot: embedded resolves on the sample; frozen clock forwards 
   assert.equal(sanitizeBootFrozenClockMs('250'), null);
   assert.equal(sanitizeFrozenClockMs(250), 250);
   assert.equal(sanitizeFrozenClockMs(true), null);
+});
+
+// --- Round 2: the frozen phase must hold through the REAL boot loop -------
+// M816 r1 P1: `virtualTime` only seeds the boot clock; the first real host
+// rAF timestamp (explicit tick candidate) supersedes it, so the pre-fix
+// capture landed at real elapsed time. These tests drive the real
+// `createAirGameBoot` (stub assembly + fake host, no Chrome) through
+// `bootSampleInPage` with the page rAF drained at real-world timestamps
+// (5000+) and assert every game-visible timestamp lands on the frozen
+// sequence `250 + frameIndex * 16` instead.
+
+const REAL_BOOT_HTML = '<html><body><div>hi</div></body></html>';
+
+function realBootFactory(fakeHost, fakeEnv) {
+  let bootRef = null;
+  const createBoot = (input) => {
+    bootRef = createAirGameBoot({ ...input, host: fakeHost.host, env: fakeEnv.env });
+    createBoot.boot = bootRef;
+    return bootRef;
+  };
+  return createBoot;
+}
+
+async function bootRealSample({ frozenClockMs, minFrames = 3, bootOptionsExtra = {}, onTick = null } = {}) {
+  const fakeHost = createFakeHost({ startTime: 9000 });
+  const fakeEnv = createFakeEnv();
+  const recording = createRecordingEvaluator();
+  const { globals, drainRaf } = createFakePageGlobals();
+  const createBoot = realBootFactory(fakeHost, fakeEnv);
+  const promise = bootSampleInPage({
+    globals,
+    baseUrl: 'https://games.test/game/',
+    createBoot,
+    shaperWasmBytes: new Uint8Array([1]),
+    mode: 'dom-ui',
+    minFrames,
+    timeoutMs: 15000,
+    ...(frozenClockMs !== undefined ? { frozenClockMs } : {}),
+    bootOptions: {
+      html: REAL_BOOT_HTML,
+      evaluator: recording.evaluate,
+      deps: { createAssembly: createStubAssemblyFactory() },
+      ...bootOptionsExtra,
+    },
+  });
+  let settled = false;
+  let failure = null;
+  promise.then(() => { settled = true; }, (err) => { settled = true; failure = err; });
+  for (let i = 0; i < 120 && !settled; i += 1) {
+    drainRaf(1000 + i * 16);
+    if (onTick) onTick(i);
+    await new Promise((r) => setTimeout(r, 0));
+  }
+  if (failure) throw failure;
+  assert.ok(settled, 'real boot sample settled within the drain budget');
+  const { sample, boot } = await promise;
+  return { sample, boot, drainRaf, fakeHost };
+}
+
+async function drainPageFrames(drainRaf, count, startTs = 5000) {
+  for (let i = 0; i < count; i += 1) {
+    drainRaf(startTs + i * 16);
+    await new Promise((r) => setTimeout(r, 0));
+  }
+}
+
+test('m816 r2 real boot: frozen mode presents the seed sequence through start() (seed 250, host rAF at 5000+)', async () => {
+  const { sample, boot, drainRaf } = await bootRealSample({ frozenClockMs: 250, minFrames: 3 });
+  try {
+    assert.equal(sample.frozenClockMs, 250);
+    assert.equal(sample.frozenClockDriver, 'installed');
+    assert.ok(sample.frozenClockFrames >= 3, `expected >= 3 synthesized ticks, got ${sample.frozenClockFrames}`);
+    assert.ok(sample.frameCount >= 3);
+
+    // The captured game-visible clock sits on the frozen sequence, not at
+    // the real page time the host rAFs carried (1000+ / 5000+). The loop
+    // keeps ticking after `ready`, so `boot.now()` may have advanced a
+    // tick or two past the sampled `frozenClockFrames` count — but it must
+    // stay on the `250 + n*16` lattice and far below host rAF time.
+    const step = FROZEN_CLOCK_FRAME_STEP_MS;
+    const nowAtCapture = boot.now();
+    assert.ok(nowAtCapture >= 250, `frozen clock starts at the seed, got ${nowAtCapture}`);
+    assert.equal((nowAtCapture - 250) % step, 0, `now() ${nowAtCapture} must sit on the frozen lattice`);
+    assert.ok(nowAtCapture < 1000, `now() ${nowAtCapture} must not follow host rAF time (5000+)`);
+    assert.equal(boot.window.performance.now(), nowAtCapture);
+    const clock = boot.getDiagnostics().clock;
+    assert.equal(clock.virtual, true);
+    assert.equal((clock.timestamp - 250) % step, 0);
+    assert.ok(clock.lastTickTimestamp >= 250 && clock.lastTickTimestamp < 1000);
+    assert.equal(clock.lastTickTimestamp % step, 250 % step);
+
+    // Game rAF callbacks driven by further real host frames keep receiving
+    // consecutive frozen-sequence timestamps on the same lattice (the loop
+    // keeps ticking past `ready`; the runner never stops it).
+    const seen = [];
+    boot.window.requestAnimationFrame(function loop(ts) {
+      seen.push(ts);
+      if (seen.length < 4) boot.window.requestAnimationFrame(loop);
+    });
+    await drainPageFrames(drainRaf, 8);
+    assert.equal(seen.length, 4);
+    for (let i = 0; i < seen.length; i += 1) {
+      assert.equal((seen[i] - 250) % step, 0, `game rAF ts ${seen[i]} off the frozen lattice`);
+      assert.ok(seen[i] >= 250 && seen[i] < 1000, `game rAF ts ${seen[i]} followed host time`);
+      if (i > 0) assert.equal(seen[i] - seen[i - 1], step, 'consecutive presented frames step by exactly 16ms');
+    }
+    assert.ok(boot.now() >= seen[3], `boot clock stays on the frozen axis, got ${boot.now()}`);
+    assert.ok(boot.now() < 5000, `boot clock must not follow host rAF time, got ${boot.now()}`);
+  } finally {
+    boot.dispose();
+  }
+});
+
+test('m816 r2 real boot: unfrozen mode keeps real host timestamps (mutation guard)', async () => {
+  const fakeHost = createFakeHost({ startTime: 9000 });
+  const fakeEnv = createFakeEnv();
+  const recording = createRecordingEvaluator();
+  const { globals, drainRaf } = createFakePageGlobals();
+  const createBoot = realBootFactory(fakeHost, fakeEnv);
+  const promise = bootSampleInPage({
+    globals,
+    baseUrl: 'https://games.test/game/',
+    createBoot,
+    shaperWasmBytes: new Uint8Array([1]),
+    mode: 'dom-ui',
+    minFrames: 3,
+    timeoutMs: 15000,
+    bootOptions: {
+      html: REAL_BOOT_HTML,
+      evaluator: recording.evaluate,
+      deps: { createAssembly: createStubAssemblyFactory() },
+    },
+  });
+  let settled = false;
+  let failure = null;
+  promise.then(() => { settled = true; }, (err) => { settled = true; failure = err; });
+  for (let i = 0; i < 120 && !settled; i += 1) {
+    drainRaf(1000 + i * 16);
+    fakeHost.drainFrames(5000 + i * 16);
+    await new Promise((r) => setTimeout(r, 0));
+  }
+  if (failure) throw failure;
+  assert.ok(settled, 'unfrozen real boot sample settled');
+  const { sample, boot } = await promise;
+  try {
+    assert.equal(sample.frozenClockMs, null);
+    assert.equal(sample.frozenClockDriver, null);
+    assert.ok(sample.frameCount >= 3, `expected >= 3 rendered frames, got ${sample.frameCount}`);
+    // Live mode: the game-visible clock followed the real host rAF axis
+    // (5000+), proving the frozen assertions above are not vacuous.
+    assert.ok(boot.now() >= 5000, `live now() should track host rAF time, got ${boot.now()}`);
+    assert.equal(boot.getDiagnostics().clock.virtual, false);
+  } finally {
+    boot.dispose();
+  }
+});
+
+test('m816 r2 real boot: caller-supplied deps.requestFrame wins verbatim (recorded caller, no synthesis)', async () => {
+  const callerFrames = new Map();
+  let callerId = 0;
+  const callerRequestFrame = (cb) => {
+    callerId += 1;
+    callerFrames.set(callerId, cb);
+    return callerId;
+  };
+  const callerCancelFrame = (id) => { callerFrames.delete(id); };
+  const driveCallerOnce = () => {
+    const entries = [...callerFrames.values()];
+    callerFrames.clear();
+    for (const cb of entries) cb(7000);
+  };
+  const { sample, boot, drainRaf } = await bootRealSample({
+    frozenClockMs: 250,
+    minFrames: 1,
+    onTick: driveCallerOnce,
+    bootOptionsExtra: {
+      deps: {
+        createAssembly: createStubAssemblyFactory(),
+        requestFrame: callerRequestFrame,
+        cancelFrame: callerCancelFrame,
+      },
+    },
+  });
+  try {
+    assert.equal(sample.frozenClockDriver, 'caller');
+    assert.equal(sample.frozenClockFrames, 0, 'runner never synthesizes ticks for a caller loop');
+    // The caller loop was registered with exactly the caller's function.
+    assert.ok(callerFrames.size >= 1, 'boot loop registered through the caller requestFrame');
+    // Driving the caller queue with real timestamps presents them verbatim
+    // (caller semantics preserved; scrubbing is the caller's own choice).
+    const seen = [];
+    boot.window.requestAnimationFrame(function loop(ts) {
+      seen.push(ts);
+      if (seen.length < 2) boot.window.requestAnimationFrame(loop);
+    });
+    for (let i = 0; i < 4 && seen.length < 2; i += 1) {
+      const entries = [...callerFrames.values()];
+      callerFrames.clear();
+      for (const cb of entries) cb(7000 + i * 16);
+      await drainPageFrames(drainRaf, 1);
+    }
+    assert.deepEqual(seen, [7000, 7016]);
+  } finally {
+    boot.dispose();
+  }
+});
+
+test('m816 r2 frozen driver: sequence, cancellation, dispose, and syncBootClock unit contract', () => {
+  const scheduled = new Map();
+  let hostId = 0;
+  const driver = createFrozenFrameDriver({
+    seed: 250,
+    schedule: (cb) => { hostId += 1; scheduled.set(hostId, cb); return hostId; },
+    cancelHostFrame: (id) => { scheduled.delete(id); },
+  });
+  const seen = [];
+  const id1 = driver.requestFrame((ts) => seen.push(ts));
+  const id2 = driver.requestFrame((ts) => seen.push(ts));
+  driver.cancelFrame(id2);
+  assert.equal(scheduled.size, 1, 'cancel drops the pending host frame');
+  for (const cb of [...scheduled.values()]) cb(99999);
+  scheduled.clear();
+  assert.deepEqual(seen, [250], 'first tick presents the seed exactly, host timestamp ignored');
+  assert.equal(driver.getStats().frameIndex, 1);
+  assert.equal(driver.timestampForIndex(2), 282);
+
+  // Junk seed sanitises to the 0-based sequence start.
+  const zeroDriver = createFrozenFrameDriver({ seed: 'soon' });
+  const zeroSeen = [];
+  zeroDriver.requestFrame((ts) => zeroSeen.push(ts));
+  assert.equal(zeroDriver.getStats().seed, null);
+  assert.equal(zeroDriver.timestampForIndex(0), 0);
+  zeroDriver.dispose();
+
+  // syncBootClock scrubs a virtual boot to the next frozen instant and
+  // fails soft on live/fake boots.
+  const scrubbed = [];
+  const fakeBoot = { setVirtualTime(ts) { scrubbed.push(ts); } };
+  driver.syncBootClock(fakeBoot);
+  assert.deepEqual(scrubbed, [266]);
+  assert.equal(driver.syncBootClock({}), false);
+  assert.equal(driver.syncBootClock(null), false);
+
+  driver.dispose();
+  assert.throws(() => driver.requestFrame(() => {}), /disposed|cannot/);
+  assert.equal(driver.getStats().pending, 0);
+  assert.ok(id1 > 0);
 });
 
 test('m816 poll: parseSamplePollValue carries embedded/frozenClockMs with junk normalised', () => {
