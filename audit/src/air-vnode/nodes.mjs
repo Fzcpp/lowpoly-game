@@ -1372,7 +1372,7 @@ export class VElement extends VNode {
   closest(selector) {
     let cur = this;
     while (cur) {
-      if (cur.nodeType === 1 && matchesElement(cur, selector)) return cur;
+      if (cur.nodeType === 1 && matchesElement(cur, selector, this)) return cur;
       cur = cur.parentNode;
     }
     return null;

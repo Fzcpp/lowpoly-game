@@ -1,6 +1,6 @@
 # M583 air-vnode gap study: VirtualDocument / vnode DOM semantics
 
-Scope read: `audit/src/air-vnode/{nodes,document,query,events,html-parser,serialize,style,helpers,html-builder,index}.mjs` + 9 test files. Baseline: `node --test test/air-vnode/*.test.mjs` = 187 pass / 0 fail (exit 0). Probes: `probe.mjs` in this dir (Node, no browser).
+Scope read: `audit/src/air-vnode/{nodes,document,query,events,html-parser,serialize,style,helpers,html-builder,index}.mjs` + 9 test files. Baseline: `node --test test/air-vnode/*.test.mjs` = 187 pass / 0 fail (exit 0). Probes were run from throwaway OS-temp scripts (Node, no browser; not committed) — the probe outputs are quoted in the table below.
 
 ## Surfaces mapped
 
@@ -34,4 +34,4 @@ Implement G1, G3–G7 + G8 path + G9, all additive/localized inside `audit/src/a
 
 ## Callers (read-only check)
 
-Direct consumers located by grep over `audit/src`: `dom-bridge/*`, `air-assembly/css-text.mjs`, `air-style/selector.mjs`, `ir-loader/load-template.mjs`, `reconcile*`, `template-matcher/selector.mjs`. None depend on duplicated-attribute last-wins, HTML `/>` closing, or static query lists in a way these fixes would break; `-of-type` support only turns current no-matches into correct matches.
+Actual importers of `air-vnode` (grep over `audit/src` for `air-vnode`, re-verified): `air-assembly/assembly.mjs` (html-builder), `air-canvas-host` (comment only — canvasBackend hook contract), `air-input/{bridge,hit-test}.mjs` (events / tree walk), `air-layout/js-layout.mjs` (comment only), `air-svg/{registry,serialize}.mjs` (helpers), `air-texture/image-resource-uploader.mjs` (comment only), `air-web-boot/{boot,doc-sync,resources}.mjs` (html-builder / nodes / serialize), `air-webhost/{events,host,media,scripts}.mjs` (event system). `dom-bridge`, `air-style/selector.mjs`, `ir-loader/load-template.mjs`, `reconcile*` and `template-matcher/selector.mjs` contain no `air-vnode` reference and do not import this module. None of the importers depend on duplicated-attribute last-wins, HTML `/>` closing, or static query lists in a way these fixes would break; `-of-type` support only turns current no-matches into correct matches. Downstream suites run after the fixes: `air-canvas-host`, `air-input`, `air-layout`, `air-svg`, `air-texture`, `air-web-boot`, `air-webhost`.

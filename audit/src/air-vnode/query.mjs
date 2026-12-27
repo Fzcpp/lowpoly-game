@@ -348,7 +348,7 @@ export function parseCompound(text, selector) {
         if (arg !== null) throw new SelectorSyntaxError(`:${name} takes no argument`, selector);
         compound.pseudos.push({ name });
       } else {
-        // 合法但未实现的伪类（如 :is/:where/:has/:nth-of-type/:dir）：不抛错，按不匹配处理。
+        // 合法但未实现的伪类（如 :is/:where/:has/:dir）：不抛错，按不匹配处理。
         compound.unsupported = true;
       }
       i += consumed; continue;
@@ -481,7 +481,7 @@ function isDisableable(el) {
   return DISABLEABLE_TAGS.has(tag);
 }
 function matchesPseudo(el, p, scopeRoot) {
-  if (p.name === 'not') return !matchesCompound(el, p.arg);
+  if (p.name === 'not') return !matchesCompound(el, p.arg, scopeRoot);
   if (p.name === 'first-child') { const sibs = elementSiblings(el); return sibs[0] === el; }
   if (p.name === 'last-child') { const sibs = elementSiblings(el); return sibs[sibs.length - 1] === el; }
   if (p.name === 'only-child') { const sibs = elementSiblings(el); return sibs.length === 1 && sibs[0] === el; }
@@ -511,7 +511,7 @@ function matchesPseudo(el, p, scopeRoot) {
   if (p.name === 'empty') {
     for (const c of el.childNodes || []) {
       if (c.nodeType === 1) return false;
-      if ((c.nodeType === 3 || c.nodeType === 8) && String(c.data ?? '').length > 0) return false;
+      if (c.nodeType === 3 && String(c.data ?? '').length > 0) return false;
     }
     return true;
   }
@@ -678,13 +678,13 @@ export function queryOne(root, selector, includeRoot) {
   }
   return null;
 }
-export function matchesElement(el, selector) {
+export function matchesElement(el, selector, scopeRoot = el) {
   const compiled = compileSelector(selector);
   if (compiled.idList) {
     if (!isElement(el)) return false;
     const id = readAttr(el, 'id');
     return compiled.idList.includes(id);
   }
-  return matchesAnyGroup(el, compiled.groups, el);
+  return matchesAnyGroup(el, compiled.groups, scopeRoot);
 }
 export { STRUCTURAL_PSEUDOS, STATE_PSEUDOS };

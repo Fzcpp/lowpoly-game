@@ -1,8 +1,11 @@
 /**
- * M583 gap fixes: duplicate-attribute first-wins, HTML self-close restriction,
+ * M583 gap fixes: duplicate-attribute first-wins,
  * cssText top-level semicolons + priority case-fold, attributes-view key
- * canonicalization, numeric-reference U+FFFD mapping, of-type/empty/root/scope
+ * canonicalization, numeric-reference U+FFFD mapping (incl. >0x10FFFF),
+ * of-type/empty (comments ignored)/root/scope (+ :not()/closest() scoping)
  * pseudos, VEvent.composedPath(), loaded-img clone state.
+ * G2 (HTML self-close restriction) was reverted: tolerance is locked by the
+ * second test below and the pre-existing parser suite.
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -64,8 +67,9 @@ test('attributes Map view canonicalizes keys like getAttribute', () => {
   assert.equal(el.hasAttribute('id'), false);
 });
 
-test('numeric character references map NUL and surrogates to U+FFFD', () => {
-  assert.equal(decodeEntities('&#0;&#xD800;&#x110000;'), '\uFFFD\uFFFD&#x110000;');
+test('numeric character references map NUL, surrogates and out-of-range to U+FFFD', () => {
+  assert.equal(decodeEntities('&#0;&#xD800;&#x110000;'), '\uFFFD\uFFFD\uFFFD');
+  assert.equal(decodeEntities('&#1114112;'), '\uFFFD');
   assert.equal(decodeEntities('&#65;&copy;'), 'A\u00a9');
 });
 
@@ -91,6 +95,32 @@ test(':empty and :root match per DOM', () => {
   assert.equal(div.querySelectorAll('span:empty').length, 1);
   assert.equal(doc.querySelector(':root'), doc.documentElement);
   assert.equal(doc.documentElement.matches(':root'), true);
+});
+
+test(':empty ignores comments (comment-only element is empty)', () => {
+  const doc = createVirtualDocument();
+  const div = doc.createElement('div');
+  doc.body.appendChild(div);
+  div.innerHTML = '<p><!--comment--></p><em><!--x--> </em><b>y<!--z--></b>';
+  const p = div.querySelector('p');
+  assert.equal(p.matches(':empty'), true);
+  assert.deepEqual([...div.querySelectorAll(':empty')].map((e) => e.tagName), ['P']);
+});
+
+test(':scope inside :not() and closest() keeps the fixed scoping root', () => {
+  const doc = createVirtualDocument();
+  const a = doc.createElement('div');
+  a.setAttribute('id', 'a');
+  doc.body.appendChild(a);
+  a.innerHTML = '<div><span id="s1"></span></div><span id="s2"></span>';
+  // :scope must resolve to `a` inside :not(), so only the grandchild span
+  // matches (the direct-child span s2 is a child of :scope itself).
+  assert.deepEqual([...a.querySelectorAll(':not(:scope) > span')].map((e) => e.getAttribute('id')), ['s1']);
+  const s = a.querySelector('#s1');
+  // closest() scoping root is fixed to the element `closest` was called on
+  // (`s`), so no ancestor is `:scope` and the result must be null.
+  assert.equal(s.closest('div:scope'), null);
+  assert.equal(s.closest(':scope'), s);
 });
 
 test(':scope resolves to the query root element', () => {
