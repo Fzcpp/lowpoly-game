@@ -1328,3 +1328,470 @@ test('failed dependency modules are cached and not refetched for later module en
   assert.deepEqual(env.calls, []);
   env.host.dispose();
 });
+
+test('anonymous export default function/class declarations terminate before following IIFE, array and template statements', async () => {
+  const env = await runHtml(scriptForModule([
+    "import fn from './fn.js';",
+    "import asyncFn from './async-fn.js';",
+    "import genFn from './gen-fn.js';",
+    "import C from './cls.js';",
+    "import C2 from './cls-iife.js';",
+    'window.__defaults2 = {',
+    '  fn: fn(), fnName: fn.name,',
+    '  asyncType: typeof asyncFn,',
+    '  gen: [...genFn()],',
+    '  clsValue: new C().m(),',
+    '  clsIife: new C2().v(),',
+    '};',
+  ].join('\n')), {
+    files: {
+      'https://example.com/app/fn.js': [
+        'export default function () { window.__insideCalled = (window.__insideCalled || 0) + 1; return 42; }',
+        '(function () { window.__iifeRan = (window.__iifeRan || 0) + 1; })();',
+        'window.__bodyRan = (window.__bodyRan || 0) + 1;',
+      ].join('\n'),
+      'https://example.com/app/async-fn.js': [
+        'export default async function () { return 7; }',
+        '(function () { window.__asyncIife = (window.__asyncIife || 0) + 1; })();',
+      ].join('\n'),
+      'https://example.com/app/gen-fn.js': [
+        'export default function* () { yield 1; yield 2; }',
+        '[3, 4].forEach((x) => { window.__genArray = (window.__genArray || 0) + x; });',
+      ].join('\n'),
+      'https://example.com/app/cls.js': [
+        'export default class { m() { return 5; } }',
+        '[1, 2].forEach((x) => { window.__clsArray = (window.__clsArray || 0) + x; });',
+        '`cls`.trim(); window.__clsTemplateRan = 1;',
+      ].join('\n'),
+      'https://example.com/app/cls-iife.js': [
+        'export default class { v() { return 6; } }',
+        '(function () { window.__clsIifeRan = 1; })();',
+      ].join('\n'),
+    },
+  });
+  assert.equal(env.summary.failed, 0);
+  assert.equal(env.summary.executed, 1);
+  assert.equal(env.win.__insideCalled, 1, 'default function body runs only when the importer calls it');
+  assert.equal(env.win.__iifeRan, 1);
+  assert.equal(env.win.__bodyRan, 1);
+  assert.equal(env.win.__asyncIife, 1);
+  assert.equal(env.win.__genArray, 7);
+  assert.equal(env.win.__clsArray, 3);
+  assert.equal(env.win.__clsTemplateRan, 1);
+  assert.equal(env.win.__clsIifeRan, 1);
+  assert.deepEqual(plain(env.win.__defaults2), {
+    fn: 42,
+    fnName: '__airDefault',
+    asyncType: 'function',
+    gen: [1, 2],
+    clsValue: 5,
+    clsIife: 6,
+  });
+  env.host.dispose();
+});
+
+test('transformModuleSource emits anonymous default declarations as named declarations and keeps expression defaults', () => {
+  const fnOut = transformModuleSource('export default function () { return 1; }\n(function () {})();', { url: BASE });
+  assert.match(fnOut.code, /\bfunction __airDefault \(\)/);
+  assert.equal(fnOut.code.includes('const __airDefault = function'), false);
+  assert.equal(fnOut.code.includes('export default'), false);
+  assert.match(fnOut.code, /\(function \(\) \{\}\)\(\);/);
+
+  const genOut = transformModuleSource('export default function* () { yield 1; }', { url: BASE });
+  assert.match(genOut.code, /\bfunction\* __airDefault \(\)/);
+  const asyncOut = transformModuleSource('export default async function () { return 1; }', { url: BASE });
+  assert.match(asyncOut.code, /\basync function __airDefault \(\)/);
+  const tightOut = transformModuleSource('export default function() { return 2; }', { url: BASE });
+  assert.match(tightOut.code, /\bfunction __airDefault\(\)/);
+  const clsOut = transformModuleSource('export default class extends Base {}', { url: BASE });
+  assert.match(clsOut.code, /\bclass __airDefault extends Base \{\}/);
+
+  const exprOut = transformModuleSource('export default 4 + 5;', { url: BASE });
+  assert.match(exprOut.code, /const __airDefault = 4 \+ 5;/);
+  const exprContinuation = transformModuleSource('export default 4 + 5\nconst marker = 1;', { url: BASE });
+  assert.match(exprContinuation.code, /const __airDefault = 4 \+ 5\nconst marker = 1;/);
+});
+
+test('regex literals after control-flow headers and block braces are not misread as module syntax', async () => {
+  const url = 'https://example.com/app/regex.js';
+  const src = [
+    'if (1) /export/.test("x");',
+    'if (true) /import("not-dynamic")/.test("x");',
+    "if (true) /don't/.test(\"don't\"); else /export const fake = 1;/.test(\"x\");",
+    'while (false) /export const w = 1;/.test("x");',
+    'for (let i = 0; i < 0; i += 1) /import\\("x"\\)/.test("x");',
+    'if (true) { window.__blockRan = 1; } /export/.test("x");',
+    'function helper() {} /import/.test("x");',
+    'const ratio = 100 / 4 / 5;',
+    'const arrow = () => /export/.test("x");',
+    'let nested = false;',
+    'if ((1)) { while (false) { nested = true; } }',
+    'export const ok = ratio + (arrow() ? 1 : 0);',
+    'window.__regexResult = { ok, block: window.__blockRan, nested };',
+  ].join('\n');
+  const out = transformModuleSource(src, { url });
+  assert.deepEqual(out.dependencies, []);
+  assert.equal(out.code.includes('/export/.test("x")'), true);
+  assert.equal(out.code.includes('/import("not-dynamic")/.test("x")'), true);
+  assert.equal(out.code.includes("don't"), true);
+
+  const passthroughOut = transformModuleSource('while (true) /import("x")/.test(s);', { url });
+  assert.equal(passthroughOut.passthrough, true);
+  const passthroughExport = transformModuleSource('if (1) /export/.test("x"); const ok = 1;', { url });
+  assert.equal(passthroughExport.passthrough, true);
+
+  const env = await runHtml(scriptForModule(src), { files: {} });
+  assert.equal(env.summary.failed, 0);
+  assert.equal(env.summary.executed, 1);
+  assert.deepEqual(plain(env.win.__regexResult), { ok: 5, block: 1, nested: false });
+  env.host.dispose();
+});
+
+test('module namespaces are null-prototype objects that expose only own exports', async () => {
+  const env = await runHtml(scriptForModule([
+    "import * as ns from './m.js';",
+    'window.__nsInfo = {',
+    '  hasNullProto: Object.getPrototypeOf(ns) === null,',
+    '  toStringIn: "toString" in ns,',
+    '  constructorIn: "constructor" in ns,',
+    '  valueOfIn: "valueOf" in ns,',
+    '  hasOwnToString: Object.prototype.hasOwnProperty.call(ns, "toString"),',
+    '  keys: Object.keys(ns),',
+    '  tag: Object.prototype.toString.call(ns),',
+    '  x: ns.x,',
+    '  spread: { ...ns },',
+    '};',
+  ].join('\n')), {
+    files: { 'https://example.com/app/m.js': 'export const x = 1;' },
+  });
+  assert.equal(env.summary.failed, 0);
+  assert.equal(env.win.__nsInfo.hasNullProto, true);
+  assert.equal(env.win.__nsInfo.toStringIn, false);
+  assert.equal(env.win.__nsInfo.constructorIn, false);
+  assert.equal(env.win.__nsInfo.valueOfIn, false);
+  assert.equal(env.win.__nsInfo.hasOwnToString, false);
+  assert.equal(env.win.__nsInfo.tag, '[object Module]');
+  assert.equal(env.win.__nsInfo.x, 1);
+  assert.deepEqual(plain(env.win.__nsInfo.keys), ['x']);
+  assert.deepEqual(plain(env.win.__nsInfo.spread), { x: 1 });
+  env.host.dispose();
+});
+
+test('imports and re-exports of names the dependency does not export fail as MODULE_SYNTAX_ERROR during link', async () => {
+  const missing = await runHtml(scriptForModule("import { constructor, valueOf } from './m.js'; window.__leaked = [typeof constructor, typeof valueOf];"), {
+    files: { 'https://example.com/app/m.js': 'export const x = 1;' },
+  });
+  assert.equal(missing.summary.failed, 1);
+  assert.equal(missing.summary.executed, 0);
+  assert.equal(missing.calls.length, 0);
+  assert.equal(missing.win.__leaked, undefined);
+  const rec = missing.summary.errors[0];
+  assert.equal(rec.phase, 'module-syntax');
+  assert.equal(rec.code, 'MODULE_SYNTAX_ERROR');
+  assert.equal(rec.moduleUrl, BASE);
+  assert.equal(rec.dependencyUrl, 'https://example.com/app/m.js');
+  assert.equal(rec.importerUrl, BASE);
+  assert.equal(rec.specifier, './m.js');
+  assert.match(rec.message, /does not provide an export named 'constructor'/);
+  assert.equal(missing.summary.entries[0].status, 'failed');
+  assert.equal(missing.summary.entries[0].error.code, 'MODULE_SYNTAX_ERROR');
+  missing.host.dispose();
+
+  const missingDefault = await runHtml(scriptForModule("import value from './m.js'; window.__v = value;"), {
+    files: { 'https://example.com/app/m.js': 'export const x = 1;' },
+  });
+  assert.equal(missingDefault.summary.failed, 1);
+  assert.equal(missingDefault.calls.length, 0);
+  assert.equal(missingDefault.summary.errors[0].code, 'MODULE_SYNTAX_ERROR');
+  assert.match(missingDefault.summary.errors[0].message, /does not provide an export named 'default'/);
+  missingDefault.host.dispose();
+
+  const missingReexport = await runHtml(scriptForModule("export { nope } from './m.js';"), {
+    files: { 'https://example.com/app/m.js': 'export const x = 1;' },
+  });
+  assert.equal(missingReexport.summary.failed, 1);
+  assert.equal(missingReexport.calls.length, 0);
+  assert.equal(missingReexport.summary.errors[0].phase, 'module-syntax');
+  assert.equal(missingReexport.summary.errors[0].code, 'MODULE_SYNTAX_ERROR');
+  assert.match(missingReexport.summary.errors[0].message, /does not provide an export named 'nope' \(re-exported by/);
+  missingReexport.host.dispose();
+
+  const starProvides = await runHtml(scriptForModule("import { fromStar } from './mid.js'; window.__fromStar = fromStar;"), {
+    files: {
+      'https://example.com/app/leaf.js': 'export const fromStar = 11;',
+      'https://example.com/app/mid.js': "export * from './leaf.js';",
+    },
+  });
+  assert.equal(starProvides.summary.failed, 0);
+  assert.equal(starProvides.win.__fromStar, 11);
+  starProvides.host.dispose();
+});
+
+test('export { name } must reference a declared or imported module binding', async () => {
+  const err = moduleError(
+    () => transformModuleSource('export { neverDeclared };', { url: 'https://example.com/app/bad.js' }),
+    MODULE_ERROR_CODES.SYNTAX,
+    /Export 'neverDeclared' is not defined in module/,
+  );
+  assert.equal(err.moduleUrl, 'https://example.com/app/bad.js');
+  assert.equal(err.line, 1);
+  for (const src of [
+    'export { missing };',
+    'const only = 1; export { missing };',
+    'export { inner }; const f = function inner() {};',
+    'export { cls }; const C = class cls {};',
+  ]) {
+    moduleError(() => transformModuleSource(src, { url: BASE }), MODULE_ERROR_CODES.SYNTAX, /is not defined in module/);
+  }
+
+  const env = await runHtml(scriptForModule('export { neverDeclared };\nwindow.__ran = true;'), { files: {} });
+  assert.equal(env.summary.failed, 1);
+  assert.equal(env.summary.executed, 0);
+  assert.equal(env.summary.errors[0].phase, 'module-syntax');
+  assert.equal(env.summary.errors[0].code, 'MODULE_SYNTAX_ERROR');
+  assert.equal(env.win.__ran, undefined);
+  assert.equal(env.calls.length, 0);
+  env.host.dispose();
+
+  const broken = await runHtml(scriptForModule("import { missingLocal } from './bad.js'; window.__ran = true;"), {
+    files: { 'https://example.com/app/bad.js': 'export { missingLocal };' },
+  });
+  assert.equal(broken.summary.failed, 1);
+  assert.equal(broken.summary.executed, 0);
+  assert.equal(broken.calls.length, 0);
+  const badRec = broken.summary.errors[0];
+  assert.equal(badRec.code, 'MODULE_SYNTAX_ERROR');
+  assert.equal(badRec.phase, 'module-syntax');
+  assert.equal(badRec.moduleUrl, 'https://example.com/app/bad.js');
+  assert.equal(badRec.filename, 'https://example.com/app/bad.js');
+  assert.match(badRec.message, /Export 'missingLocal' is not defined in module/);
+  broken.host.dispose();
+
+  const valid = await runHtml(scriptForModule([
+    "import { a as b } from './m.js';",
+    'export { later, b, helper, p, r };',
+    'const later = 1;',
+    'function helper() { return 2; }',
+    'const { p, q: r } = { p: 3, q: 4 };',
+    'window.__validExports = { later, b, helper: helper(), p, r };',
+  ].join('\n')), {
+    files: { 'https://example.com/app/m.js': 'export const a = 9;' },
+  });
+  assert.equal(valid.summary.failed, 0);
+  assert.deepEqual(plain(valid.win.__validExports), { later: 1, b: 9, helper: 2, p: 3, r: 4 });
+  assert.deepEqual(valid.summary.entries[0].exports, ['later', 'b', 'helper', 'p', 'r']);
+  valid.host.dispose();
+});
+
+test('duplicate top-level bindings and import/local conflicts fail as MODULE_SYNTAX_ERROR before evaluation', async () => {
+  for (const [src, pattern] of [
+    ["import { a } from './m.js'; const a = 2;", /duplicate declaration of "a" conflicts with an imported binding/],
+    ["import { a } from './m.js'; let a = 2;", /duplicate declaration of "a"/],
+    ["import { a } from './m.js'; var a = 2;", /duplicate declaration of "a"/],
+    ["import { a } from './m.js'; function a() {}", /duplicate declaration of "a"/],
+    ["import { a } from './m.js'; class a {}", /duplicate declaration of "a"/],
+    ['const b = 1; const b = 2; export const marker = 0;', /duplicate declaration of "b"/],
+    ['let b = 1; var b = 2; export const marker = 0;', /duplicate declaration of "b"/],
+    ['var v = 1; function f() {} let f = 2; export const marker = 0;', /duplicate declaration of "f"/],
+    ['const a = 1; export const a = 2;', /duplicate declaration of "a"/],
+    ['export const a = 1; export const a = 2;', /duplicate export name "a"/],
+  ]) {
+    const err = moduleError(() => transformModuleSource(src, { url: BASE }), MODULE_ERROR_CODES.SYNTAX, pattern);
+    assert.equal(err.moduleUrl, BASE);
+  }
+  for (const src of [
+    'var v = 1; var v = 2; var v; export const marker = 0;',
+    'var v = 1; function v() {} export const marker = 0;',
+    'const a = 1; function f(a) { const a = 2; return a; } export { a, f };',
+    'const o = { const: 1, let: 2 }; const value = o.const + o.let; export { value };',
+    'function helper() {} export { helper };',
+    'var declared = 1; export { declared };',
+  ]) {
+    const out = transformModuleSource(src, { url: BASE });
+    assert.equal(typeof out.code, 'string');
+  }
+
+  const env = await runHtml(scriptForModule("import { a } from './m.js'; const a = 2; window.__ran = true;"), {
+    files: { 'https://example.com/app/m.js': 'export const a = 1;' },
+  });
+  assert.equal(env.summary.failed, 1);
+  assert.equal(env.summary.executed, 0);
+  assert.equal(env.summary.errors[0].phase, 'module-syntax');
+  assert.equal(env.summary.errors[0].code, 'MODULE_SYNTAX_ERROR');
+  assert.equal(env.calls.length, 0);
+  assert.equal(env.win.__ran, undefined);
+  env.host.dispose();
+});
+
+test('passthrough module entries are cached by URL across script tags and static imports', async () => {
+  const twice = await runHtml('<html><body><script type="module" src="plain.js"></script><script type="module" src="plain.js"></script></body></html>', {
+    files: { 'https://example.com/app/plain.js': 'window.__c = (window.__c || 0) + 1;' },
+  });
+  assert.equal(twice.summary.failed, 0);
+  assert.equal(twice.summary.executed, 2);
+  assert.equal(twice.win.__c, 1);
+  assert.deepEqual(twice.loaded.map((l) => l.url), ['https://example.com/app/plain.js']);
+  assert.equal(twice.calls.length, 1);
+  assert.deepEqual(twice.summary.entries.map((e) => [e.status, e.exports, e.moduleUrl]), [
+    ['executed', [], 'https://example.com/app/plain.js'],
+    ['executed', [], 'https://example.com/app/plain.js'],
+  ]);
+  twice.host.dispose();
+
+  const srcThenImport = await runHtml([
+    '<html><body>',
+    '<script type="module" src="plain.js"></script>',
+    scriptForModule("import './plain.js'; window.__afterImport = window.__c;"),
+    '</body></html>',
+  ].join(''), {
+    files: { 'https://example.com/app/plain.js': 'window.__c = (window.__c || 0) + 1;' },
+  });
+  assert.equal(srcThenImport.summary.failed, 0);
+  assert.equal(srcThenImport.summary.executed, 2);
+  assert.equal(srcThenImport.win.__c, 1);
+  assert.equal(srcThenImport.win.__afterImport, 1);
+  assert.deepEqual(srcThenImport.loaded.map((l) => l.url), ['https://example.com/app/plain.js']);
+  srcThenImport.host.dispose();
+
+  const importThenSrc = await runHtml([
+    '<html><body>',
+    scriptForModule("import './plain.js'; window.__afterImport = window.__c;"),
+    '<script type="module" src="plain.js"></script>',
+    '</body></html>',
+  ].join(''), {
+    files: { 'https://example.com/app/plain.js': 'window.__c = (window.__c || 0) + 1;' },
+  });
+  assert.equal(importThenSrc.summary.failed, 0);
+  assert.equal(importThenSrc.summary.executed, 2);
+  assert.equal(importThenSrc.win.__c, 1);
+  assert.equal(importThenSrc.win.__afterImport, 1);
+  assert.deepEqual(importThenSrc.loaded.map((l) => l.url), ['https://example.com/app/plain.js']);
+  assert.deepEqual(importThenSrc.calls.map((c) => [c.meta.moduleRole, c.meta.moduleUrl]), [
+    ['dependency', 'https://example.com/app/plain.js'],
+    ['entry', BASE],
+  ]);
+  importThenSrc.host.dispose();
+
+  const failing = await runHtml('<html><body><script type="module" src="boom.js"></script><script type="module" src="boom.js"></script></body></html>', {
+    files: { 'https://example.com/app/boom.js': 'window.__boomRun = (window.__boomRun || 0) + 1; throw new Error("plain boom");' },
+  });
+  assert.equal(failing.summary.executed, 0);
+  assert.equal(failing.summary.failed, 2);
+  assert.equal(failing.win.__boomRun, 1);
+  assert.deepEqual(failing.loaded.map((l) => l.url), ['https://example.com/app/boom.js']);
+  assert.equal(failing.calls.length, 1);
+  assert.deepEqual(failing.summary.errors.map((e) => [e.phase, e.code]), [
+    ['evaluate', 'SCRIPT_EVALUATION_ERROR'],
+    ['evaluate', 'SCRIPT_EVALUATION_ERROR'],
+  ]);
+  assert.match(failing.summary.errors[1].message, /plain boom/);
+  failing.host.dispose();
+});
+
+test('export * excludes names shared by two star sources while explicit exports and single-source names win', async () => {
+  const env = await runHtml(scriptForModule([
+    "import * as mid from './mid.js';",
+    "import * as explicitMid from './explicit.js';",
+    "import * as twiceMid from './twice.js';",
+    'window.__stars = {',
+    '  midKeys: Object.keys(mid),',
+    '  midSharedIn: "shared" in mid,',
+    '  midSharedOwn: Object.prototype.hasOwnProperty.call(mid, "shared"),',
+    '  midValues: [mid.a, mid.b],',
+    '  explicitKeys: Object.keys(explicitMid),',
+    '  explicitShared: explicitMid.shared,',
+    '  twiceKeys: Object.keys(twiceMid),',
+    '  twiceShared: twiceMid.shared,',
+    '};',
+  ].join('\n')), {
+    files: {
+      'https://example.com/app/a.js': 'export const shared = "A";\nexport const a = 1;',
+      'https://example.com/app/b.js': 'export const shared = "B";\nexport const b = 2;',
+      'https://example.com/app/mid.js': "export * from './a.js';\nexport * from './b.js';",
+      'https://example.com/app/explicit.js': "export * from './a.js';\nexport * from './b.js';\nexport const shared = 'explicit';",
+      'https://example.com/app/twice.js': "export * from './a.js';\nexport * from './a.js';",
+    },
+  });
+  assert.equal(env.summary.failed, 0);
+  const res = plain(env.win.__stars);
+  assert.deepEqual(res.midKeys, ['a', 'b']);
+  assert.equal(res.midSharedIn, false);
+  assert.equal(res.midSharedOwn, false);
+  assert.deepEqual(res.midValues, [1, 2]);
+  assert.deepEqual(res.explicitKeys, ['shared', 'a', 'b']);
+  assert.equal(res.explicitShared, 'explicit');
+  assert.deepEqual(res.twiceKeys, ['shared', 'a']);
+  assert.equal(res.twiceShared, 'A');
+  env.host.dispose();
+
+  const ambiguousImport = await runHtml(scriptForModule("import { shared } from './mid.js'; window.__used = shared;"), {
+    files: {
+      'https://example.com/app/a.js': 'export const shared = "A";',
+      'https://example.com/app/b.js': 'export const shared = "B";',
+      'https://example.com/app/mid.js': "export * from './a.js';\nexport * from './b.js';",
+    },
+  });
+  assert.equal(ambiguousImport.summary.failed, 1);
+  assert.equal(ambiguousImport.summary.errors[0].code, 'MODULE_SYNTAX_ERROR');
+  assert.match(ambiguousImport.summary.errors[0].message, /does not provide an export named 'shared'/);
+  assert.equal(ambiguousImport.calls.length, 0);
+  assert.equal(ambiguousImport.win.__used, undefined);
+  ambiguousImport.host.dispose();
+});
+
+test('cached dependency failures are re-attributed to each importing entry', async () => {
+  const env = await runHtml([
+    '<html><body>',
+    '<script type="module" src="e1.js"></script>',
+    '<script type="module" src="e2.js"></script>',
+    '</body></html>',
+  ].join(''), {
+    files: {
+      'https://example.com/app/e1.js': "import './bad-dep.js';",
+      'https://example.com/app/e2.js': "import './bad-dep.js';",
+      'https://example.com/app/bad-dep.js': 'window.__badDepRuns = (window.__badDepRuns || 0) + 1;\nthrow new Error("dep boom");',
+    },
+  });
+  assert.equal(env.summary.failed, 2);
+  assert.equal(env.summary.executed, 0);
+  assert.equal(env.win.__badDepRuns, 1);
+  assert.equal(env.loaded.filter((l) => l.url.endsWith('bad-dep.js')).length, 1);
+  assert.equal(env.calls.length, 1);
+  assert.equal(env.calls[0].meta.moduleUrl, 'https://example.com/app/bad-dep.js');
+  assert.deepEqual(env.summary.errors.map((e) => [e.phase, e.code]), [
+    ['module-evaluate', 'MODULE_EVALUATE_ERROR'],
+    ['module-evaluate', 'MODULE_EVALUATE_ERROR'],
+  ]);
+  assert.equal(env.summary.errors[0].moduleUrl, 'https://example.com/app/bad-dep.js');
+  assert.equal(env.summary.errors[0].importerUrl, 'https://example.com/app/e1.js');
+  assert.equal(env.summary.errors[0].filename, 'https://example.com/app/bad-dep.js');
+  assert.match(env.summary.errors[0].message, /imported by https:\/\/example\.com\/app\/e1\.js/);
+  assert.equal(env.summary.errors[1].moduleUrl, 'https://example.com/app/bad-dep.js');
+  assert.equal(env.summary.errors[1].importerUrl, 'https://example.com/app/e2.js');
+  assert.equal(env.summary.errors[1].filename, 'https://example.com/app/bad-dep.js');
+  assert.match(env.summary.errors[1].message, /imported by https:\/\/example\.com\/app\/e2\.js/);
+  assert.equal(env.summary.errors[1].message.includes('e1.js'), false);
+  assert.deepEqual(env.summary.entries.map((e) => e.status), ['failed', 'failed']);
+  env.host.dispose();
+
+  const loadFail = await runHtml([
+    '<html><body>',
+    '<script type="module" src="l1.js"></script>',
+    '<script type="module" src="l2.js"></script>',
+    '</body></html>',
+  ].join(''), {
+    files: {
+      'https://example.com/app/l1.js': "import './missing-dep.js';",
+      'https://example.com/app/l2.js': "import './missing-dep.js';",
+    },
+  });
+  assert.equal(loadFail.summary.failed, 2);
+  assert.equal(loadFail.loaded.filter((l) => l.url.endsWith('missing-dep.js')).length, 1);
+  assert.deepEqual(loadFail.summary.errors.map((e) => [e.phase, e.code, e.importerUrl]), [
+    ['module-load', 'MODULE_LOAD_ERROR', 'https://example.com/app/l1.js'],
+    ['module-load', 'MODULE_LOAD_ERROR', 'https://example.com/app/l2.js'],
+  ]);
+  assert.match(loadFail.summary.errors[1].message, /imported by https:\/\/example\.com\/app\/l2\.js/);
+  assert.equal(loadFail.summary.errors[1].message.includes('l1.js'), false);
+  loadFail.host.dispose();
+});

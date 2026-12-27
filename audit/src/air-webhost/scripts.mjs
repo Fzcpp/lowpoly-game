@@ -21,11 +21,21 @@
  *       importers) with a per-run dedup cache keyed by absolute URL; inline entry
  *       modules are distinct records that share the document base URL; cycles share
  *       a placeholder namespace object and never recurse or evaluate twice;
+ *       passthrough modules without module syntax are registered in the same URL
+ *       cache so repeated <script src> tags or static imports evaluate them once;
+ *     - after the graph is prepared, link validation rejects imports or named
+ *       re-exports of names the dependency does not export (MODULE_SYNTAX_ERROR,
+ *       phase module-syntax) before any module in the graph evaluates;
  *     - imports become `let` binding snapshots refreshed once after the graph
  *       settles, namespace imports hold the shared namespace object, exports are
  *       exposed through namespace getters (local `let`/`var` mutations stay visible
  *       through the namespace), named/namespace/star re-exports are forwarded, and
- *       `export *` excludes `default`; `import.meta` is exposed as `{ url }`;
+ *       `export *` excludes `default` and names provided ambiguously by two or more
+ *       distinct star sources (an explicit local export wins); `import.meta` is
+ *       exposed as `{ url }`;
+ *     - namespaces and raw export maps are null-prototype objects tagged
+ *       `[object Module]`, so only own exports exist (`"toString" in ns` and
+ *       `import { constructor }` cannot leak Object.prototype members);
  *     - dynamic import(...) fails with MODULE_DYNAMIC_IMPORT_UNSUPPORTED and
  *       malformed import/export syntax fails with MODULE_SYNTAX_ERROR before the
  *       evaluator runs; top-level await, import maps/attributes and truly live
@@ -46,6 +56,9 @@
  *   MODULE_SYNTAX_ERROR / MODULE_DYNAMIC_IMPORT_UNSUPPORTED (module-syntax) and
  *   MODULE_EVALUATE_ERROR (module-evaluate); an entry module's own evaluation
  *   throw keeps the classic phase 'evaluate' / SCRIPT_EVALUATION_ERROR behavior.
+ *   A cached dependency failure is re-attributed to the entry currently reporting
+ *   it (importerUrl / "imported by" reflect that entry, while moduleUrl/filename
+ *   keep pointing at the failing dependency).
  * - runScripts always returns a Promise. When every script/evaluator/loader is
  *   synchronous, classic scripts and lifecycle events complete before the call
  *   returns and the promise is already resolved; asynchronous steps continue via
@@ -285,6 +298,26 @@ function moduleErrorFields(err) {
   return fields;
 }
 
+function failureAttributedToEntry(err, entryUrl) {
+  if (!err || typeof err !== 'object' || typeof entryUrl !== 'string' || entryUrl.length === 0) return err;
+  if (typeof err.importerUrl !== 'string' || err.importerUrl.length === 0) return err;
+  if (err.importerUrl === entryUrl || err.moduleUrl === entryUrl) return err;
+  if (err.moduleUrl === err.importerUrl) return err;
+  const previousImporter = err.importerUrl;
+  let message = err.message !== undefined ? String(err.message) : String(err);
+  const needle = `imported by ${previousImporter}`;
+  if (message.indexOf(needle) >= 0) message = message.split(needle).join(`imported by ${entryUrl}`);
+  else if (message.indexOf(entryUrl) < 0) message = `${message} (imported by ${entryUrl})`;
+  const fields = { importerUrl: entryUrl };
+  if (typeof err.moduleUrl === 'string') fields.moduleUrl = err.moduleUrl;
+  if (typeof err.dependencyUrl === 'string') fields.dependencyUrl = err.dependencyUrl;
+  if (typeof err.specifier === 'string') fields.specifier = err.specifier;
+  if (typeof err.line === 'number') fields.line = err.line;
+  if (err.cause !== undefined) fields.cause = err.cause;
+  const code = typeof err.code === 'string' && err.code.length > 0 ? err.code : MODULE_ERROR_CODES.EVALUATE;
+  return createModuleError(code, message, fields);
+}
+
 /**
  * Create a runScripts(options) function bound to a virtual document/window.
  *
@@ -496,6 +529,104 @@ export function createScriptRunner(context) {
       Object.defineProperty(ns, name, { enumerable: true, configurable: true, get: getter });
     }
 
+    function nullPrototypeFrom(source) {
+      const out = Object.create(null);
+      if (!source || typeof source !== 'object') return out;
+      for (const key of Object.keys(source)) {
+        const descriptor = Object.getOwnPropertyDescriptor(source, key);
+        if (!descriptor) continue;
+        try {
+          Object.defineProperty(out, key, descriptor);
+        } catch {
+          // Non-copyable export descriptors are skipped.
+        }
+      }
+      return out;
+    }
+
+    function computeStaticExports(record, cache) {
+      if (cache.has(record)) return cache.get(record);
+      const result = { names: new Set(), ambiguous: new Set() };
+      cache.set(record, result);
+      const parsed = record.parsed;
+      if (!parsed || parsed.passthrough) return result;
+      for (const spec of parsed.exportSpecs || []) result.names.add(spec.exported);
+      const starSources = new Map();
+      for (const spec of parsed.starReexports || []) {
+        const dep = moduleCache.get('url:' + spec.url);
+        if (!dep) continue;
+        const depResult = computeStaticExports(dep, cache);
+        for (const name of depResult.names) {
+          if (name === 'default') continue;
+          let sources = starSources.get(name);
+          if (!sources) {
+            sources = new Set();
+            starSources.set(name, sources);
+          }
+          sources.add(spec.url);
+        }
+      }
+      for (const [name, sources] of starSources) {
+        if (result.names.has(name)) continue;
+        if (sources.size > 1) {
+          result.ambiguous.add(name);
+          continue;
+        }
+        result.names.add(name);
+      }
+      return result;
+    }
+
+    function missingExportFailure(record, dep, name, specifier, kind) {
+      const phrase = kind === 'reexport' ? 're-exported by' : 'imported by';
+      return createModuleError(
+        MODULE_ERROR_CODES.SYNTAX,
+        `The requested module '${dep.url}' does not provide an export named '${name}' (${phrase} ${record.url})`,
+        {
+          moduleUrl: record.url,
+          dependencyUrl: dep.url,
+          importerUrl: record.url,
+          specifier,
+        },
+      );
+    }
+
+    function validateModuleLinks(record, seen) {
+      if (!record || seen.has(record.key)) return;
+      seen.add(record.key);
+      const parsed = record.parsed;
+      if (!parsed || parsed.passthrough) return;
+      for (const edge of parsed.dependencies || []) {
+        const dep = moduleCache.get('url:' + edge.url);
+        if (dep) validateModuleLinks(dep, seen);
+      }
+      const exportCache = new Map();
+      function recordLinkFailure(failure) {
+        record.state = 'failed';
+        record.failure = failure;
+        record.failureKind = 'module';
+        record.visitState = 'failed';
+        throw failure;
+      }
+      for (const imp of parsed.imports || []) {
+        const dep = moduleCache.get('url:' + imp.url);
+        if (!dep) continue;
+        const depExports = computeStaticExports(dep, exportCache);
+        for (const binding of imp.bindings || []) {
+          if (binding.imported === '*') continue;
+          if (depExports.names.has(binding.imported)) continue;
+          recordLinkFailure(missingExportFailure(record, dep, binding.imported, imp.specifier, 'import'));
+        }
+      }
+      for (const reexport of parsed.namedReexports || []) {
+        const dep = moduleCache.get('url:' + reexport.url);
+        if (!dep) continue;
+        const depExports = computeStaticExports(dep, exportCache);
+        if (depExports.names.has(reexport.imported)) continue;
+        recordLinkFailure(missingExportFailure(record, dep, reexport.imported, reexport.specifier, 'reexport'));
+      }
+    }
+
     function finalizeModuleNamespace(record) {
       const ns = record.namespace;
       if (!ns) return;
@@ -533,21 +664,33 @@ export function createScriptRunner(context) {
           defineExportGetter(ns, name, () => (record.rawExports ? record.rawExports[name] : undefined));
         }
       }
+      const starSources = new Map();
       for (const spec of parsed.starReexports || []) {
         const depRecord = moduleCache.get('url:' + spec.url) || null;
         if (!depRecord) continue;
-        const keys = [];
+        const keys = new Set();
         if (depRecord.parsed && Array.isArray(depRecord.parsed.staticExportNames)) {
-          for (const key of depRecord.parsed.staticExportNames) keys.push(key);
+          for (const key of depRecord.parsed.staticExportNames) keys.add(key);
         }
         if (depRecord.namespace) {
-          for (const key of Object.keys(depRecord.namespace)) keys.push(key);
+          for (const key of Object.keys(depRecord.namespace)) keys.add(key);
         }
         for (const key of keys) {
           if (key === 'default') continue;
           if (Object.prototype.hasOwnProperty.call(ns, key)) continue;
-          defineExportGetter(ns, key, () => (depRecord && depRecord.namespace ? depRecord.namespace[key] : undefined));
+          let sources = starSources.get(key);
+          if (!sources) {
+            sources = new Set();
+            starSources.set(key, sources);
+          }
+          sources.add(spec.url);
         }
+      }
+      for (const [key, sources] of starSources) {
+        if (sources.size !== 1) continue;
+        const sourceUrl = sources.values().next().value;
+        const depRecord = moduleCache.get('url:' + sourceUrl) || null;
+        defineExportGetter(ns, key, () => (depRecord && depRecord.namespace ? depRecord.namespace[key] : undefined));
       }
     }
 
@@ -734,7 +877,7 @@ export function createScriptRunner(context) {
         if (record.state === 'failed') throw record.failure;
         if (record.state === 'evaluating') return record.namespace;
         record.state = 'evaluating';
-        if (!record.namespace) record.namespace = {};
+        if (!record.namespace) record.namespace = Object.create(null);
         try {
           const deps = (record.parsed && record.parsed.dependencies) || [];
           for (const edge of deps) {
@@ -785,7 +928,9 @@ export function createScriptRunner(context) {
               recordEvaluationError(record, err);
             }
             moduleRuntime.active = null;
-            record.rawExports = slot.rawExports && typeof slot.rawExports === 'object' ? slot.rawExports : null;
+            record.rawExports = slot.rawExports && typeof slot.rawExports === 'object'
+              ? nullPrototypeFrom(slot.rawExports)
+              : null;
             record.refreshImports = typeof slot.refreshImports === 'function' ? slot.refreshImports : null;
           }
           finalizeModuleNamespace(record);
@@ -861,7 +1006,38 @@ export function createScriptRunner(context) {
         return;
       }
       if (parsed.passthrough) {
-        hooks.evaluateRaw(code);
+        let record = moduleCache.get(recordKey) || null;
+        if (!record) {
+          record = createModuleRecord(recordKey, moduleBase, !isExternal);
+          moduleCache.set(recordKey, record);
+        }
+        record.source = code;
+        record.sourceLoaded = true;
+        record.parsed = parsed;
+        record.failure = null;
+        record.failureKind = null;
+        record.state = 'evaluating';
+        record.visitState = 'done';
+        hooks.evaluateRaw(code, (error) => {
+          if (error) {
+            record.state = 'failed';
+            record.failure = error;
+            record.failureKind = 'entry-evaluate';
+            record.visitState = 'failed';
+            return;
+          }
+          record.state = 'evaluated';
+          if (!record.namespace) record.namespace = Object.create(null);
+          record.namespaceTagged = true;
+          if (typeof Symbol === 'function' && Symbol.toStringTag) {
+            try {
+              Object.defineProperty(record.namespace, Symbol.toStringTag, { value: 'Module', configurable: true });
+            } catch {
+              // Symbol tagging is best-effort.
+            }
+          }
+          fillModuleEntry(entry, record);
+        });
         return;
       }
       entry.imports = importMetadataOf(parsed);
@@ -891,6 +1067,16 @@ export function createScriptRunner(context) {
       };
       (async () => {
         await visitModuleGraph(record, plan.index);
+        try {
+          validateModuleLinks(record, new Set());
+        } catch (err) {
+          if (record.state !== 'failed') {
+            record.state = 'failed';
+            record.failure = err;
+            record.failureKind = 'module';
+          }
+          throw err;
+        }
         await evaluateModuleGraph(record, evalContext);
       })().then(() => {
         fillModuleEntry(entry, record);
@@ -987,13 +1173,14 @@ export function createScriptRunner(context) {
           failEvaluate(failure);
           return;
         }
-        const err = failure !== null && failure !== undefined
+        const baseErr = failure !== null && failure !== undefined
           ? failure
           : createModuleError(
             MODULE_ERROR_CODES.EVALUATE,
             `Module execution failed for ${record && record.url ? record.url : url}`,
             { moduleUrl: record && record.url ? record.url : undefined },
           );
+        const err = failureAttributedToEntry(baseErr, moduleBase || url);
         const code = typeof err === 'object' && err && typeof err.code === 'string' && err.code
           ? err.code
           : MODULE_ERROR_CODES.EVALUATE;
@@ -1070,18 +1257,26 @@ export function createScriptRunner(context) {
         return fail(planRef, 'load', wrapped, failedUrl, { code: wrapped.code, src: failedUrl });
       }
 
-      function evaluateRawCode(code) {
+      function evaluateRawCode(code, onSettled) {
         let result;
         try {
           result = evaluate.call(win, code, win, meta);
         } catch (err) {
+          if (typeof onSettled === 'function') onSettled(err);
           failEvaluate(err);
           return;
         }
         if (isThenable(result)) {
-          Promise.resolve(result).then(markExecuted, failEvaluate);
+          Promise.resolve(result).then(() => {
+            if (typeof onSettled === 'function') onSettled(null);
+            markExecuted();
+          }, (err) => {
+            if (typeof onSettled === 'function') onSettled(err);
+            failEvaluate(err);
+          });
           return;
         }
+        if (typeof onSettled === 'function') onSettled(null);
         markExecuted();
       }
 

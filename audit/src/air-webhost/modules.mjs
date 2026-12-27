@@ -4,7 +4,10 @@
  * Pure browser-safe JS (zero node: imports, zero dynamic code generation). A
  * small tokenizer understands comments, strings, template literals (including
  * nested template expressions), regular expression literals and bracket nesting
- * so module syntax is only recognized in real code positions.
+ * so module syntax is only recognized in real code positions. Parenthesis and
+ * brace context is tracked so a regex literal after `if (...)`, `while (...)`,
+ * `for (...)`, `with (...)`, `switch (...)`, `catch (...)` conditions or after
+ * a block `}` is lexed as a regex, not as division.
  *
  * Supported static module syntax, rewritten into a strict wrapper function that
  * the injected evaluator runs as a classic script:
@@ -17,11 +20,22 @@
  *   [from "x"], export * from "x", export * as ns from "x"
  * - import.meta (rewritten to an object with `url` set to the module URL)
  *
+ * Anonymous `export default function` / `export default class` declarations are
+ * emitted as named declarations (`function __airDefault(...) {}`,
+ * `class __airDefault ...`), so they terminate at their closing brace exactly
+ * like native declarations; a following statement starting with `(`, `[`, a
+ * template literal or an operator stays a separate statement. `export default
+ * <expression>` is rewritten as `const __airDefault = <expression>`, preserving
+ * native ESM continuation/ASI behavior across line breaks.
+ *
  * Structured error codes thrown while transforming a module:
  * - MODULE_DYNAMIC_IMPORT_UNSUPPORTED for dynamic import(...)
  * - MODULE_IMPORT_UNRESOLVED for bare, empty or otherwise unresolvable specifiers
  * - MODULE_SYNTAX_ERROR for malformed import/export declarations, duplicate
- *   export names, duplicate import bindings and unsupported import attributes
+ *   export names, duplicate declarations (import bindings colliding with
+ *   top-level lexical/var/function/class declarations or each other),
+ *   `export { name }` references that do not resolve to a module-scope binding
+ *   and unsupported import attributes; all reported before any module executes
  *
  * Specifiers resolve through the existing pure JS resolveUrl() against the
  * importing module URL (inline modules use the document base URL). Relative
@@ -40,11 +54,14 @@
  * Documented best-effort limitations: imported named/default bindings are
  * refreshed snapshots rather than continuously live bindings and are not
  * enforced read-only; in a cycle a top-level read of an unfinished exporter
- * observes undefined; an anonymous `export default` function/class/arrow is
- * bound to a generated temp name (so its inferred `.name` is not "default");
+ * observes undefined; an anonymous `export default` function/class is bound to
+ * a generated name (`__airDefault`, so its inferred `.name` is not "default");
  * `export *` from a module still executing in a cycle only sees that module's
- * statically declared export names; top-level await and import maps/attributes
- * are unsupported.
+ * statically declared export names; missing named/default imports and named
+ * re-exports are rejected at link time only against statically known exports,
+ * and `export *` ambiguity is approximated by counting distinct source URLs
+ * (two star sources that resolve the same origin binding are treated as
+ * ambiguous); top-level await and import maps/attributes are unsupported.
  */
 import { resolveUrl, defaultBaseHref } from './url.mjs';
 
@@ -161,9 +178,26 @@ function isDigitCode(code) {
   return code >= 48 && code <= 57;
 }
 
+function isBlockBraceOpener(prev) {
+  if (!prev) return true;
+  if (prev.type === 'punct') {
+    return prev.value === ')' || prev.value === '}' || prev.value === ';' || prev.value === '{' || prev.value === '=>';
+  }
+  if (prev.type === 'ident') {
+    return prev.value === 'else' || prev.value === 'do' || prev.value === 'try' || prev.value === 'finally';
+  }
+  return false;
+}
+
+const CONTROL_HEADER_KEYWORDS = new Set(['if', 'while', 'for', 'with', 'switch', 'catch']);
+
 function regexAllowed(prev) {
   if (!prev) return true;
-  if (prev.type === 'punct') return REGEX_PRECEDER_PUNCT.has(prev.value);
+  if (prev.type === 'punct') {
+    if (prev.value === ')') return prev.controlParen === true;
+    if (prev.value === '}') return prev.blockBrace === true;
+    return REGEX_PRECEDER_PUNCT.has(prev.value);
+  }
   if (prev.type === 'ident') return REGEX_PRECEDER_KEYWORDS.has(prev.value);
   return false;
 }
@@ -299,6 +333,13 @@ function tokenizeModuleSource(source) {
     let exprBrace = 0;
     let sawBreak = false;
     let prev = null;
+    let prev2 = null;
+    const parenStack = [];
+    const braceStack = [];
+    function setPrev(token) {
+      prev2 = prev;
+      prev = token;
+    }
     while (i < n) {
       const ch = s[i];
       const code = s.charCodeAt(i);
@@ -337,14 +378,14 @@ function tokenizeModuleSource(source) {
       if (closeExprBrace && ch === '}' && exprBrace === 0) return i + 1;
       if (ch === '`') {
         i = scanTemplate(i + 1);
-        prev = { type: 'template', value: '`' };
+        setPrev({ type: 'template', value: '`' });
         sawBreak = false;
         continue;
       }
       if (ch === "'" || ch === '"') {
         const token = readString(i, ch, templateId, sawBreak);
         tokens.push(token);
-        prev = token;
+        setPrev(token);
         i = token.end;
         sawBreak = false;
         continue;
@@ -353,7 +394,7 @@ function tokenizeModuleSource(source) {
         const token = readRegex(i, templateId, sawBreak);
         if (token) {
           tokens.push(token);
-          prev = token;
+          setPrev(token);
           i = token.end;
           sawBreak = false;
           continue;
@@ -367,7 +408,7 @@ function tokenizeModuleSource(source) {
           lineBreakBefore: sawBreak, depth: nest, templateId,
         };
         tokens.push(token);
-        prev = token;
+        setPrev(token);
         i = j;
         sawBreak = false;
         continue;
@@ -391,7 +432,7 @@ function tokenizeModuleSource(source) {
           lineBreakBefore: sawBreak, depth: nest, templateId,
         };
         tokens.push(token);
-        prev = token;
+        setPrev(token);
         i = j;
         sawBreak = false;
         continue;
@@ -404,8 +445,21 @@ function tokenizeModuleSource(source) {
         type: 'punct', value: punct, start: i, end: i + punct.length, line,
         lineBreakBefore: sawBreak, depth: nest, templateId,
       };
+      if (punct === '(') {
+        const isControl = !!prev && prev.type === 'ident' && CONTROL_HEADER_KEYWORDS.has(prev.value)
+          && !(prev2 && prev2.type === 'punct' && (prev2.value === '.' || prev2.value === '?.'));
+        parenStack.push(isControl);
+      } else if (punct === ')') {
+        const isControl = parenStack.length > 0 ? parenStack.pop() : false;
+        if (isControl) token.controlParen = true;
+      } else if (punct === '{') {
+        braceStack.push(isBlockBraceOpener(prev));
+      } else if (punct === '}') {
+        const isBlock = braceStack.length > 0 ? braceStack.pop() : false;
+        if (isBlock) token.blockBrace = true;
+      }
       tokens.push(token);
-      prev = token;
+      setPrev(token);
       if (closeExprBrace) {
         if (punct === '{') exprBrace += 1;
         else if (punct === '}') exprBrace -= 1;
@@ -618,7 +672,35 @@ export function transformModuleSource(source, options) {
   const starReexports = [];
   const exportSpecs = [];
   const exportedNameSet = new Set();
+  const declaredLexical = new Set();
+  const declaredVarLike = new Set();
+  const localExportRefs = [];
+  const consumedTokens = new Array(tokens.length).fill(false);
   let importCounter = 0;
+
+  function markConsumed(start, end) {
+    for (let q = start; q < end && q < consumedTokens.length; q += 1) consumedTokens[q] = true;
+  }
+
+  function isModuleBindingDeclared(name) {
+    return boundLocals.has(name) || declaredLexical.has(name) || declaredVarLike.has(name);
+  }
+
+  function registerDeclaration(name, kind, tok) {
+    if (typeof name !== 'string' || name.length === 0) return;
+    if (boundLocals.has(name)) {
+      throw syntaxError(`duplicate declaration of "${name}" conflicts with an imported binding`, tok);
+    }
+    const hasLexical = declaredLexical.has(name);
+    const hasVarLike = declaredVarLike.has(name);
+    if (kind === 'lexical') {
+      if (hasLexical || hasVarLike) throw syntaxError(`duplicate declaration of "${name}"`, tok);
+      declaredLexical.add(name);
+      return;
+    }
+    if (hasLexical) throw syntaxError(`duplicate declaration of "${name}"`, tok);
+    declaredVarLike.add(name);
+  }
 
   function syntaxError(message, tok) {
     const line = tok && typeof tok.line === 'number' ? tok.line : 1;
@@ -782,6 +864,7 @@ export function transformModuleSource(source, options) {
     });
     generateImportBindings(url, bindings);
     edits.push({ start: importTok.start, end: endTok.end, text: '' });
+    markConsumed(importIndex, k);
     return k;
   }
 
@@ -925,6 +1008,22 @@ export function transformModuleSource(source, options) {
     return k;
   }
 
+  function declarationEndIndex(startIdx) {
+    const baseDepth = tokens[startIdx] ? tokens[startIdx].depth : 0;
+    let j = startIdx + 1;
+    while (j < tokens.length) {
+      const tk = tokens[j];
+      if (tk.templateId === 0 && tk.type === 'punct') {
+        if (tk.value === '(') { j = skipBalanced(j, '(', ')'); continue; }
+        if (tk.value === '[') { j = skipBalanced(j, '[', ']'); continue; }
+        if (tk.value === '{' && tk.depth === baseDepth) return skipBalanced(j, '{', '}');
+        if (tk.value === ';' && tk.depth === baseDepth) return j + 1;
+      }
+      j += 1;
+    }
+    return tokens.length;
+  }
+
   function parseExportDeclaration(exportIndex) {
     const exportTok = tokens[exportIndex];
     let k = exportIndex + 1;
@@ -941,40 +1040,55 @@ export function transformModuleSource(source, options) {
       }
       let fnIdx = -1;
       if (isIdentToken(afterDefault, 'function')) fnIdx = k;
-      else if (isIdentToken(afterDefault, 'async') && isIdentToken(tokens[k + 1], 'function')) fnIdx = k + 1;
+      else if (isIdentToken(afterDefault, 'async') && isIdentToken(tokens[k + 1], 'function')
+        && !tokens[k + 1].lineBreakBefore) fnIdx = k + 1;
       if (fnIdx >= 0) {
         let m = fnIdx + 1;
         if (isPunctToken(tokens[m], '*')) m += 1;
         const nameTok = tokens[m];
+        const endIndex = declarationEndIndex(fnIdx);
         if (isIdentToken(nameTok)) {
           addExportName('default', defaultTok);
+          registerDeclaration(nameTok.value, 'function', nameTok);
           localExports.push({ exported: 'default', local: nameTok.value });
           exportSpecs.push({ kind: 'local', exported: 'default' });
           edits.push({ start: exportTok.start, end: defaultTok.end, text: '' });
-          return k;
+          markConsumed(exportIndex, endIndex);
+          return endIndex;
         }
+        const parenTok = tokens[m];
+        if (!isPunctToken(parenTok, '(')) throw syntaxError('expected "(" in default function declaration', parenTok || defaultTok);
+        const nameInsertPos = isPunctToken(tokens[fnIdx + 1], '*') ? tokens[fnIdx + 1].end : tokens[fnIdx].end;
         const defVar = ensureDefaultVar();
         addExportName('default', defaultTok);
         localExports.push({ exported: 'default', local: defVar });
         exportSpecs.push({ kind: 'local', exported: 'default' });
-        edits.push({ start: exportTok.start, end: defaultTok.end, text: `const ${defVar} =` });
-        return k;
+        edits.push({ start: exportTok.start, end: defaultTok.end, text: '' });
+        edits.push({ start: nameInsertPos, end: nameInsertPos, text: ` ${defVar}` });
+        markConsumed(exportIndex, endIndex);
+        return endIndex;
       }
       if (isIdentToken(afterDefault, 'class')) {
+        const classTok = tokens[k];
         const nameTok = tokens[k + 1];
+        const endIndex = declarationEndIndex(k);
         if (isIdentToken(nameTok) && nameTok.value !== 'extends') {
           addExportName('default', defaultTok);
+          registerDeclaration(nameTok.value, 'lexical', nameTok);
           localExports.push({ exported: 'default', local: nameTok.value });
           exportSpecs.push({ kind: 'local', exported: 'default' });
           edits.push({ start: exportTok.start, end: defaultTok.end, text: '' });
-          return k;
+          markConsumed(exportIndex, endIndex);
+          return endIndex;
         }
         const defVar = ensureDefaultVar();
         addExportName('default', defaultTok);
         localExports.push({ exported: 'default', local: defVar });
         exportSpecs.push({ kind: 'local', exported: 'default' });
-        edits.push({ start: exportTok.start, end: defaultTok.end, text: `const ${defVar} =` });
-        return k;
+        edits.push({ start: exportTok.start, end: defaultTok.end, text: '' });
+        edits.push({ start: classTok.end, end: classTok.end, text: ` ${defVar}` });
+        markConsumed(exportIndex, endIndex);
+        return endIndex;
       }
       const defVar = ensureDefaultVar();
       addExportName('default', defaultTok);
@@ -984,7 +1098,8 @@ export function transformModuleSource(source, options) {
       return k;
     }
 
-    const isAsyncFn = isIdentToken(t, 'async') && isIdentToken(tokens[k + 1], 'function');
+    const isAsyncFn = isIdentToken(t, 'async') && isIdentToken(tokens[k + 1], 'function')
+      && !tokens[k + 1].lineBreakBefore;
     if (isIdentToken(t, 'class') || isIdentToken(t, 'function') || isAsyncFn) {
       const kwIdx = isAsyncFn ? k + 1 : k;
       let nameIdx = kwIdx + 1;
@@ -993,14 +1108,18 @@ export function transformModuleSource(source, options) {
       if (!isIdentToken(nameTok)) throw syntaxError('exported declaration requires a name', nameTok || t);
       const name = nameTok.value;
       addExportName(name, nameTok);
+      registerDeclaration(name, isIdentToken(t, 'class') ? 'lexical' : 'function', nameTok);
       localExports.push({ exported: name, local: name });
       exportSpecs.push({ kind: 'local', exported: name });
       edits.push({ start: exportTok.start, end: exportTok.end, text: '' });
-      return exportIndex + 1;
+      const endIndex = declarationEndIndex(k);
+      markConsumed(exportIndex, endIndex);
+      return endIndex;
     }
 
     if (isIdentToken(t, 'const') || isIdentToken(t, 'let') || isIdentToken(t, 'var')) {
       const baseDepth = t.depth;
+      const declKind = t.value === 'var' ? 'var' : 'lexical';
       let m = k + 1;
       while (true) {
         const startTok = tokens[m];
@@ -1010,6 +1129,7 @@ export function transformModuleSource(source, options) {
         if (names.length === 0) throw syntaxError('exported declaration has no bindings', startTok);
         for (const name of names) {
           addExportName(name, startTok);
+          registerDeclaration(name, declKind, startTok);
           localExports.push({ exported: name, local: name });
           exportSpecs.push({ kind: 'local', exported: name });
         }
@@ -1024,6 +1144,7 @@ export function transformModuleSource(source, options) {
         throw syntaxError('unexpected token in exported declaration', tokens[m]);
       }
       edits.push({ start: exportTok.start, end: exportTok.end, text: '' });
+      markConsumed(exportIndex, m);
       return m;
     }
 
@@ -1055,6 +1176,7 @@ export function transformModuleSource(source, options) {
         }
         entries.push({
           localName: firstTok.value,
+          localTok: firstTok,
           localIsString: firstTok.type === 'string',
           exportedName,
           exportedTok,
@@ -1082,6 +1204,7 @@ export function transformModuleSource(source, options) {
           });
         }
         edits.push({ start: exportTok.start, end: endTok.end, text: '' });
+        markConsumed(exportIndex, kk);
         return kk;
       }
       let endTok = tokens[kk - 1];
@@ -1091,8 +1214,10 @@ export function transformModuleSource(source, options) {
         addExportName(entry.exportedName, entry.exportedTok);
         localExports.push({ exported: entry.exportedName, local: entry.localName });
         exportSpecs.push({ kind: 'local', exported: entry.exportedName });
+        localExportRefs.push({ localName: entry.localName, tok: entry.localTok });
       }
       edits.push({ start: exportTok.start, end: endTok.end, text: '' });
+      markConsumed(exportIndex, kk);
       return kk;
     }
 
@@ -1127,6 +1252,7 @@ export function transformModuleSource(source, options) {
         starReexports.push({ specifier, url });
       }
       edits.push({ start: exportTok.start, end: endTok.end, text: '' });
+      markConsumed(exportIndex, kk);
       return kk;
     }
 
@@ -1161,6 +1287,86 @@ export function transformModuleSource(source, options) {
       continue;
     }
     parseIndex += 1;
+  }
+
+  function isTopLevelDeclarationPosition(index) {
+    const tok = tokens[index];
+    const prevTok = tokens[index - 1];
+    if (!prevTok) return true;
+    if (prevTok.type === 'punct') {
+      if (prevTok.value === ';' || prevTok.value === '}' || prevTok.value === '{' || prevTok.value === ')') return true;
+      if (prevTok.value === ']') return !!tok.lineBreakBefore;
+      return false;
+    }
+    if (prevTok.type === 'ident') {
+      if (prevTok.value === 'else' || prevTok.value === 'do') return true;
+      return !!tok.lineBreakBefore && !CONTINUATION_PRECEDER_KEYWORDS.has(prevTok.value);
+    }
+    if (prevTok.type === 'number' || prevTok.type === 'string' || prevTok.type === 'template' || prevTok.type === 'regex') {
+      return !!tok.lineBreakBefore;
+    }
+    return false;
+  }
+
+  // Collect top-level binding names from non-exported declarations so `export { name }`
+  // references and duplicate import/local declarations are validated statically.
+  for (let i = 0; i < tokens.length; i += 1) {
+    if (consumedTokens[i]) continue;
+    const tok = tokens[i];
+    if (tok.type !== 'ident' || !isDeclarationToken(tok)) continue;
+    if (isAfterDot(tokens, i)) continue;
+    if (!isTopLevelDeclarationPosition(i)) continue;
+    const value = tok.value;
+    if (value === 'var' || value === 'let' || value === 'const') {
+      const baseDepth = tok.depth;
+      const declKind = value === 'var' ? 'var' : 'lexical';
+      let m = i + 1;
+      const declared = [];
+      try {
+        while (m < tokens.length) {
+          const startTok = tokens[m];
+          if (!startTok) break;
+          const names = [];
+          m = parseBindingPattern(m, names);
+          for (const name of names) declared.push({ name, tok: startTok });
+          if (isPunctToken(tokens[m], '=')) {
+            m += 1;
+            m = skipInitializer(m, baseDepth);
+          }
+          if (isPunctToken(tokens[m], ',')) { m += 1; continue; }
+          if (isPunctToken(tokens[m], ';')) { m += 1; break; }
+          if (m >= tokens.length) break;
+          if (startsNewStatement(tokens[m], tokens[m - 1], baseDepth)) break;
+          break;
+        }
+      } catch (err) {
+        if (isAirModuleError(err) && err.code === MODULE_ERROR_CODES.SYNTAX) {
+          // Binding collection is best-effort for shapes the lightweight pattern
+          // parser does not understand; the evaluator still checks real syntax.
+          m = i + 1;
+        } else {
+          throw err;
+        }
+      }
+      for (const item of declared) registerDeclaration(item.name, declKind, item.tok);
+      i = Math.max(m, i + 1) - 1;
+      continue;
+    }
+    if (value === 'class' || value === 'function'
+      || (value === 'async' && isIdentToken(tokens[i + 1], 'function') && !tokens[i + 1].lineBreakBefore)) {
+      const kwIdx = value === 'async' ? i + 1 : i;
+      let nameIdx = kwIdx + 1;
+      if (isPunctToken(tokens[nameIdx], '*')) nameIdx += 1;
+      const nameTok = tokens[nameIdx];
+      if (isIdentToken(nameTok)) {
+        registerDeclaration(nameTok.value, value === 'class' ? 'lexical' : 'function', nameTok);
+      }
+    }
+  }
+
+  for (const ref of localExportRefs) {
+    if (isModuleBindingDeclared(ref.localName)) continue;
+    throw syntaxError(`Export '${ref.localName}' is not defined in module`, ref.tok);
   }
 
   edits.sort((a, b) => (a.start - b.start) || (a.end - b.end));

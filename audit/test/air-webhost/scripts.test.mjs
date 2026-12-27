@@ -218,6 +218,7 @@ test('module scripts with import/export syntax are transformed and execute inste
     evaluator: recorder.evaluate,
     loadBytes: async (url) => {
       loaded.push(url);
+      if (url.endsWith('/x.js')) return utf8Bytes('export default 0;');
       return utf8Bytes('export const z = 2;');
     },
   });
