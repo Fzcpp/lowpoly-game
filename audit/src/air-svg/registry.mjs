@@ -60,11 +60,17 @@
  * itself, a descendant, every registered svg ancestor whose serialized
  * subtree contains it, or every registered svg inside a dirtied ancestor)
  * bumps that node's version, drops its raster cache entries and
- * re-registers a fresh pending entry. When exactly one of width/height is
- * given explicitly to ensure(), the other dimension scales proportionally
- * to the viewBox aspect (or the authored width/height pair aspect when
- * there is no usable viewBox) instead of falling back to the raw other
- * dimension; newly appearing svg subtrees under a
+ * re-registers a fresh pending entry. Registry-internal invalidation drops
+ * raster cache entries by exact node (see the raster cache header), so
+ * invalidating an outer svg never stales an in-flight decode of a nested
+ * svg whose own subtree is unchanged; the public registry.markDirty()
+ * still invalidates every registered svg it touches. When exactly one of
+ * width/height is given explicitly to ensure(), the other dimension
+ * scales proportionally to the viewBox aspect (or the authored
+ * width/height pair aspect when there is no usable viewBox) instead of
+ * falling back to the raw other dimension; the scaled dimension is
+ * rounded to an integer logical size, matching the raster cache. Newly
+ * appearing svg subtrees under a
  * dirty node are registered, and entries whose node left the tree are
  * dropped. markDirty(node) applies the same rule to one node eagerly and
  * returns how many svg nodes it invalidated. refresh(doc?) reconciles
@@ -235,10 +241,10 @@ function scaleOneSided(width, height, node, explicitWidth, explicitHeight) {
   }
   if (!(ratioW > 0 && ratioH > 0)) return { width, height };
   if (explicitWidth && !explicitHeight && width !== null) {
-    return { width, height: (width * ratioH) / ratioW };
+    return { width, height: Math.round((width * ratioH) / ratioW) };
   }
   if (explicitHeight && !explicitWidth && height !== null) {
-    return { width: (height * ratioW) / ratioH, height };
+    return { width: Math.round((height * ratioW) / ratioH), height };
   }
   return { width, height };
 }
@@ -636,7 +642,11 @@ export function createSvgResourceRegistry(options = {}) {
     const nextVersion = state.version + 1;
     for (const entry of [...state.variants.values()]) removeEntry(entry);
     byNode.delete(node);
-    rasterCache.markDirty(node);
+    // Exact-node drop only: invalidation bookkeeping above already visits
+    // every affected svg individually (ancestors, descendants), so a
+    // walking markDirty would also stale nested svg entries whose own
+    // subtree did not change.
+    rasterCache.markDirtyExact(node);
     freshState(node, nextVersion);
     const registered = registerDefault(node);
     if (registered.error) byNode.delete(node);
@@ -648,12 +658,12 @@ export function createSvgResourceRegistry(options = {}) {
     if (!state) return 0;
     for (const entry of [...state.variants.values()]) removeEntry(entry);
     byNode.delete(node);
-    rasterCache.markDirty(node);
+    rasterCache.markDirtyExact(node);
     return 1;
   }
 
   function clearAll() {
-    for (const node of [...byNode.keys()]) rasterCache.markDirty(node);
+    for (const node of [...byNode.keys()]) rasterCache.markDirtyExact(node);
     entries.clear();
     resourceMapView.clear();
     byNode.clear();

@@ -9,15 +9,20 @@
  * inherited color (serializeSvgNode semantics); `overrideColor` forces the
  * root color and overrides any authored/resolved root color. Concurrent
  * requests for the same key share one in-flight decode; failures reject with
- * a structured `SvgRasterError` and are never cached. markDirty(node) drops
- * every entry derived from the given node and from any registered svg
- * ancestor or descendant of it (so a mutation anywhere inside a cached
+ * a structured `SvgRasterError` and are never cached. markDirty(node)
+ * drops every entry derived from the given node and from any registered
+ * svg ancestor or descendant of it (so a mutation anywhere inside a cached
  * subtree, or on a host ancestor of it, invalidates), including in-flight
  * slots, which then resolve with a stale error instead of populating the
- * cache. When exactly one of width/height is given explicitly, the other
- * dimension scales proportionally to the viewBox aspect (or the authored
- * width/height pair aspect when there is no usable viewBox) instead of
- * falling back to the raw other dimension.
+ * cache. markDirty(node, { exact: true }) (also exposed as
+ * markDirtyExact(node)) drops only entries derived from that exact node;
+ * the resource registry uses exact drops internally so invalidating one
+ * svg never stales a nested svg entry sharing its cache. When exactly one
+ * of width/height is given explicitly, the other dimension scales
+ * proportionally to the viewBox aspect (or the authored width/height pair
+ * aspect when there is no usable viewBox) instead of falling back to the
+ * raw other dimension; the scaled dimension is rounded to an integer
+ * logical size.
  *
  * Pure JS: no host builtin imports, no host globals, no DOM access.
  */
@@ -106,10 +111,13 @@ function deriveRasterSize(node, width, height) {
   let w = width;
   let h = height;
   const vb = viewBoxSize(node);
-  if (w === null || w === undefined) w = parseAttrSize(attrDim(node, 'width'));
-  if (h === null || h === undefined) h = parseAttrSize(attrDim(node, 'height'));
-  const authoredW = w;
-  const authoredH = h;
+  // Capture the authored pair BEFORE filling missing dimensions from the
+  // explicit options or the viewBox; otherwise the one-sided authored-pair
+  // fallback below can only ever see a 1:1 (already-filled) ratio.
+  const authoredW = parseAttrSize(attrDim(node, 'width'));
+  const authoredH = parseAttrSize(attrDim(node, 'height'));
+  if (w === null || w === undefined) w = authoredW;
+  if (h === null || h === undefined) h = authoredH;
   if ((w === null || w === undefined) && vb && vb.width > 0) w = vb.width;
   if ((h === null || h === undefined) && vb && vb.height > 0) h = vb.height;
   const explicitW = width !== null && width !== undefined;
@@ -125,8 +133,8 @@ function deriveRasterSize(node, width, height) {
       ratioH = authoredH;
     }
     if (ratioW > 0 && ratioH > 0) {
-      if (explicitW) h = (w * ratioH) / ratioW;
-      else w = (h * ratioW) / ratioH;
+      if (explicitW) h = Math.round((w * ratioH) / ratioW);
+      else w = Math.round((h * ratioW) / ratioH);
     }
   }
   if (w === null || w === undefined || h === null || h === undefined) {
@@ -187,26 +195,31 @@ export function createSvgRasterCache(options = {}) {
     return true;
   }
 
-  function markDirty(node) {
+  function markDirty(node, options) {
     if (!node || (typeof node !== 'object' && typeof node !== 'function')) return 0;
+    const exactOnly = Boolean(options && typeof options === 'object' && options.exact);
     const affected = new Set();
-    const seen = new Set();
-    let ancestor = node;
-    while (ancestor && (typeof ancestor === 'object' || typeof ancestor === 'function') && !seen.has(ancestor)) {
-      seen.add(ancestor);
-      if (byNode.has(ancestor)) affected.add(ancestor);
-      ancestor = ancestor.parentNode;
-    }
-    const stack = [node];
-    const visited = new Set();
-    while (stack.length > 0) {
-      const current = stack.pop();
-      if (!current || (typeof current !== 'object' && typeof current !== 'function')) continue;
-      if (visited.has(current)) continue;
-      visited.add(current);
-      if (byNode.has(current)) affected.add(current);
-      const kids = Array.isArray(current.childNodes) ? current.childNodes : [];
-      for (let i = kids.length - 1; i >= 0; i -= 1) stack.push(kids[i]);
+    if (exactOnly) {
+      if (byNode.has(node)) affected.add(node);
+    } else {
+      const seen = new Set();
+      let ancestor = node;
+      while (ancestor && (typeof ancestor === 'object' || typeof ancestor === 'function') && !seen.has(ancestor)) {
+        seen.add(ancestor);
+        if (byNode.has(ancestor)) affected.add(ancestor);
+        ancestor = ancestor.parentNode;
+      }
+      const stack = [node];
+      const visited = new Set();
+      while (stack.length > 0) {
+        const current = stack.pop();
+        if (!current || (typeof current !== 'object' && typeof current !== 'function')) continue;
+        if (visited.has(current)) continue;
+        visited.add(current);
+        if (byNode.has(current)) affected.add(current);
+        const kids = Array.isArray(current.childNodes) ? current.childNodes : [];
+        for (let i = kids.length - 1; i >= 0; i -= 1) stack.push(kids[i]);
+      }
     }
     const keys = new Set();
     for (const affectedNode of affected) {
@@ -345,6 +358,9 @@ export function createSvgRasterCache(options = {}) {
   return {
     rasterize,
     markDirty,
+    markDirtyExact(node) {
+      return markDirty(node, { exact: true });
+    },
     has(svgNode) {
       const set = byNode.get(svgNode);
       return Boolean(set && set.size > 0);

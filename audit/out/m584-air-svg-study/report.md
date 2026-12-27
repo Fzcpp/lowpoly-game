@@ -31,10 +31,20 @@ or npm install was used; all probes were pure Node against the worktree.
   descendants of the node (via `childNodes` walk), dropping each affected
   entry once and returning the entry count. Exact-node callers see the
   same counts as before; `null`/primitive/detached inputs stay no-ops.
+  `markDirty(node, { exact: true })` (also `markDirtyExact(node)`) drops
+  only the exact node's entries. The registry's internal
+  invalidate/remove/clear paths use exact drops: their own bookkeeping
+  already visits every affected svg (ancestors, descendants, removals)
+  individually, so a walking drop would stale in-flight decodes of nested
+  svgs whose own subtree did not change. The public
+  `registry.markDirty()` still invalidates all registered svgs it touches.
 - G3 `raster-cache.mjs` + `registry.mjs`: when exactly one dimension is
   explicit, the other scales by the viewBox aspect, falling back to the
-  authored width/height pair aspect. Two-sided and no-option sizing are
-  byte-identical to before.
+  authored width/height pair aspect (captured from the width/height
+  attributes before the missing dimension is filled from options or
+  viewBox). The scaled dimension rounds to an integer logical size in
+  both modules, so registry entry/resource sizes match the raster cache.
+  Two-sided and no-option sizing are byte-identical to before.
 
 ## Out-of-scope root cause filed for follow-up
 
@@ -48,11 +58,33 @@ Proposed follow-up mission: paren-aware `;` splitting in
 
 ## Verification
 
-- Directed suite after fixes: 154 tests / 154 pass / 0 fail, exit 0.
-- New tests in `test/air-svg/m584-gaps.test.mjs` (10 tests) cover G1
+- Directed suite after fixes: 158 tests / 158 pass / 0 fail, exit 0.
+  Round 1: 154/154. Round 2 (review fixes below): 158/158.
+- New tests in `test/air-svg/m584-gaps.test.mjs` (14 tests) cover G1
   keep/drop matrix across inline style, paint attr, and style element;
-  G3 both directions, authored-pair fallback, two-sided/no-option
-  unchanged; G2 descendant, ancestor, in-flight STALE, null/primitive/
-  detached no-ops, idempotent clear; 1200-size linear perf guard.
-- Mutation teeth verified by reverting each fix hunk locally and
-  confirming the matching new tests turn red.
+  G3 both directions, authored-pair fallback via one-sided options,
+  integer rounding of scaled dims, two-sided/no-option unchanged; G2
+  descendant, ancestor, in-flight STALE, exact-node mode, null/primitive/
+  detached no-ops, idempotent clear; nested-svg registry in-flight
+  protection; 1200-size linear perf guard.
+- Mutation teeth (OS-temp copies via reverted hunks, files restored
+  byte-identical): deleting the authored-pair fallback in raster-cache
+  or in registry, restoring walking markDirty in the registry internals,
+  dropping the exact flag, or removing the rounding each turned exactly
+  the matching new test(s) red (exit 1).
+
+## Round 2 (review r1 fixes)
+
+- P2-1: `raster-cache.mjs` captured authoredW/authoredH after filling
+  missing dims from attrs, making the no-viewBox authored-pair fallback
+  unreachable (1:1 ratio); the test passed both dims explicitly and
+  skipped the branch. Fixed capture order; test now passes one-sided
+  options ({width:64} -> 64x32, {height:48} -> 96x48) for both modules.
+- P2-2: the registry's shared raster cache was dirtied with the widened
+  walking markDirty, so an outer-only change staled an in-flight nested
+  decode (STALE, entry lost from resourceMap). Registry internals now
+  drop by exact node; external markDirty keeps ancestor/descendant
+  semantics. G2 wording above corrected accordingly.
+- P3: scaled logical sizes in both modules now round to integers
+  (e.g. viewBox 0 0 24 10 with {width:50} -> height 21, matching the
+  raster decode). G3 wording above corrected accordingly.

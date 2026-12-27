@@ -89,10 +89,14 @@ test('M584: one-sided rasterize falls back to authored pair aspect without usabl
   const svg = parseSvg(doc, '<svg width="32" height="16"><rect width="2" height="2"/></svg>');
   const { decodeImage, requests } = fakeDecoder();
   const cache = createSvgRasterCache({ decodeImage });
-  const res = await cache.rasterize(svg, { width: 64, height: 16 });
-  assert.deepEqual(requests[0], { width: 64, height: 16, dpr: 1 });
+  const res = await cache.rasterize(svg, { width: 64 });
+  assert.deepEqual(requests[0], { width: 64, height: 32, dpr: 1 });
   assert.equal(res.width, 64);
-  assert.equal(res.height, 16);
+  assert.equal(res.height, 32);
+  const resH = await cache.rasterize(svg, { height: 48 });
+  assert.deepEqual(requests[1], { width: 96, height: 48, dpr: 1 });
+  assert.equal(resH.width, 96);
+  assert.equal(resH.height, 48);
   const bad = parseSvg(doc, '<svg><rect width="2" height="2"/></svg>');
   await assert.rejects(cache.rasterize(bad, { width: 10 }), (err) => err.code === 'BAD_DIMENSIONS');
 });
@@ -130,6 +134,45 @@ test('M584: registry one-sided ensure scales by viewBox aspect', async () => {
   const both = await registry.ensure(svg, { width: 10, height: 10 });
   assert.equal(both.width, 10);
   assert.equal(both.height, 10);
+});
+
+test('M584: registry one-sided ensure falls back to authored pair aspect without usable viewBox', async () => {
+  const doc = makeDoc();
+  const host = doc.createElement('div');
+  host.innerHTML = '<svg width="32" height="16"><rect width="2" height="2"/></svg>';
+  doc.body.appendChild(host);
+  const fake = fakeDecoder();
+  const registry = createSvgResourceRegistry({ doc, decodeImage: fake.decodeImage });
+  const svg = host.firstChild;
+  const res = await registry.ensure(svg, { width: 64 });
+  assert.deepEqual(fake.requests[0], { width: 64, height: 32, dpr: 1 });
+  assert.equal(res.width, 64);
+  assert.equal(res.height, 32);
+  const resH = await registry.ensure(svg, { height: 48 });
+  assert.deepEqual(fake.requests[1], { width: 96, height: 48, dpr: 1 });
+  assert.equal(resH.width, 96);
+  assert.equal(resH.height, 48);
+});
+
+test('M584: one-sided scaling rounds the scaled dimension to an integer logical size', async () => {
+  const doc = makeDoc();
+  const svg = parseSvg(doc, '<svg viewBox="0 0 24 10"><rect width="2" height="2"/></svg>');
+  const { decodeImage, requests } = fakeDecoder();
+  const cache = createSvgRasterCache({ decodeImage });
+  const res = await cache.rasterize(svg, { width: 50 });
+  assert.deepEqual(requests[0], { width: 50, height: 21, dpr: 1 });
+  assert.equal(res.height, 21);
+  const host = doc.createElement('div');
+  host.innerHTML = '<svg viewBox="0 0 24 10"><rect width="2" height="2"/></svg>';
+  doc.body.appendChild(host);
+  const fake = fakeDecoder();
+  const registry = createSvgResourceRegistry({ doc, decodeImage: fake.decodeImage });
+  const resReg = await registry.ensure(host.firstChild, { width: 50 });
+  assert.equal(resReg.width, 50);
+  assert.equal(resReg.height, 21);
+  assert.equal(resReg.naturalHeight, 21);
+  const entry = registry.get(host.firstChild, { width: 50 });
+  assert.equal(entry.height, 21);
 });
 
 test('M584: raster markDirty on descendant or ancestor invalidates the svg entry', async () => {
@@ -214,4 +257,62 @@ test('M584: 1200 distinct raster sizes stay linear and markDirty by descendant c
   assert.ok(elapsed < 8000, '1200 sizes took ' + elapsed + 'ms');
   assert.equal(cache.markDirty(svg.childNodes[0]), 1200);
   assert.equal(cache.size(), 0);
+});
+
+test('M584: markDirty exact mode drops only the exact node; default walk still drops descendants', async () => {
+  const doc = makeDoc();
+  const svg = parseSvg(doc, '<svg viewBox="0 0 24 24"><g><rect width="2" height="2"/></g></svg>');
+  const host = doc.createElement('div');
+  host.appendChild(svg);
+  const { decodeImage } = fakeDecoder();
+  const cache = createSvgRasterCache({ decodeImage });
+  await cache.rasterize(svg);
+  const rect = svg.childNodes[0].childNodes[0];
+  assert.equal(cache.markDirty(rect, { exact: true }), 0);
+  assert.equal(cache.markDirty(host, { exact: true }), 0);
+  assert.equal(cache.size(), 1);
+  assert.equal(cache.markDirtyExact(rect), 0);
+  assert.equal(cache.size(), 1);
+  assert.equal(cache.markDirty(rect, { exact: true }), 0);
+  assert.equal(cache.size(), 1);
+  assert.equal(cache.markDirty(rect), 1);
+  assert.equal(cache.size(), 0);
+  await cache.rasterize(svg);
+  assert.equal(cache.markDirtyExact(svg), 1);
+  assert.equal(cache.size(), 0);
+  assert.equal(cache.markDirty(null, { exact: true }), 0);
+  assert.equal(cache.markDirtyExact(undefined), 0);
+});
+
+test('M584: registry outer-only refresh does not stale an in-flight nested svg decode', async () => {
+  const doc = makeDoc();
+  const host = doc.createElement('div');
+  host.innerHTML = '<svg id="outer" viewBox="0 0 24 24"><svg id="inner" viewBox="0 0 10 10"><rect width="2" height="2"/></svg></svg>';
+  doc.body.appendChild(host);
+  const outer = host.firstChild;
+  const inner = outer.firstChild;
+  const gate = deferred();
+  let gated = false;
+  const decodeImage = async (src, request) => {
+    if (!gated && request.width === 10 && request.height === 10) {
+      gated = true;
+      await gate.promise;
+    }
+    return { image: 'img:' + request.width + 'x' + request.height, width: request.width, height: request.height };
+  };
+  const registry = createSvgResourceRegistry({ doc, decodeImage });
+  assert.equal(registry.has(outer), true);
+  assert.equal(registry.has(inner), true);
+  const pending = registry.ensure(inner);
+  outer.setAttribute('data-foo', 'bar');
+  const summary = registry.refresh();
+  assert.equal(summary.changed, 1);
+  assert.equal(summary.unchanged, 1);
+  gate.resolve();
+  const res = await pending;
+  assert.equal(res.width, 10);
+  assert.equal(res.height, 10);
+  assert.equal(registry.get(inner).status, 'ready');
+  assert.equal(registry.resourceMap.has(registry.get(inner).key), true);
+  assert.equal(registry.refresh().unchanged, 2);
 });
