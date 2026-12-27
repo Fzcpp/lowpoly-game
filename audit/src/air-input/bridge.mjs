@@ -80,7 +80,18 @@
  *   M862：阈值内跨兄弟落到共同祖先时 click 目标升为共同祖先——与 Chrome「click 目标为最近共同
  *   祖先」一致；共同祖先须为元素、且非按下目标的祖先链外任意节点）、且 `pointerdown` 与
  *   `pointerup` 都未被 `preventDefault()`，则在 `pointerup`（以及兼容 `mouseup`）之后向 click 目标
- *   派发 `click`（bubbles/cancelable，`detail` 连续计数）。
+ *   派发 `click`（bubbles/cancelable，`detail` 连续计数）。M1017：按下/抬起目标
+ *   处于祖先-后代关系时 click 目标仍为二者最近共同（含）祖先（如按下按钮内 span、
+ *   抬起于按钮空白处，click 冒泡至按钮监听者）；抬起目标为根元素回退（释放点无命中）
+ *   时共同祖先视为释放点外，不合成。指针捕获生效时 click 目标恒为捕获元素，
+ *   但抬起点已超出阈值（moved）时仍不合成（与无捕获同门控）；`pointercancel`
+ *   永不合成 click/auxclick，捕获亦于 `pointerup` 后、click 目标决定前释放
+ *   （但 click 目标仍取释放前的捕获目标）。
+ *   `preventDefault` 门控（M1017 对齐）：主通道 `pointerdown`/`pointerup`
+ *   （显式通道 `mousedown`/`mouseup`）被阻止时不合成 click/auxclick；
+ *   兼容鼠标事件（`mousedown`/`mouseup` 由指针通道合成）上的
+ *   `preventDefault()` 只读观察、不影响主通道与 click 合成——与浏览器中
+ *   兼容鼠标事件为独立派发、click 由指针序列决定一致。
  * - 显式鼠标通道的 `mousedown→mouseup` 使用同一规则合成 click；`detail` 在同一目标、`clickIntervalMs`
  *   （默认 500ms）内且与上次点击落点距离 ≤ 链半径时递增，否则重置为 1（M799：链半径取
  *   `max(5px, clickThresholdPx)`，与 UI Events 双击近似 5px 对齐；阈值调大时仍胜出）。
@@ -2840,8 +2851,16 @@ export function createAirInputBridge(options = {}) {
   // 未超阈值时，click 目标为二者的最近共同祖先元素）。沿 up 目标祖先链（含自身）
   // 在 down 目标祖先链（含自身）中查首个命中；无共同元素祖先返回 null（不合成）。
   // 捕获生效路径不走这里（captureTarget 优先，口径不变）。
+  // M1017：抬起目标为根元素回退（释放点无命中时 target=rootElement()）时，
+  // 根元素虽形式上同属按下链，却代表「释放点之外」而非真实命中——Chrome 在
+  // 按下后于元素外松开（无命中）不合成 click 到文档根；故此时不把根元素
+  // 当作共同祖先返回 null（且按下目标本身是根元素时不走本函数近路之外
+  // 由调用方 same-target 分支处理）。同理按下目标为根元素回退时亦无真实
+  // 共同祖先语义，返回 null。
   function commonAncestorOf(downTarget, upTarget) {
     if (!downTarget || !upTarget || downTarget === upTarget) return downTarget || null;
+    const root = rootElement();
+    if (upTarget === root || downTarget === root) return null;
     const downChain = new Set(elementChainOf(downTarget));
     let cur = upTarget;
     let guard = 0;
@@ -2872,6 +2891,9 @@ export function createAirInputBridge(options = {}) {
   function synthesizeClick(plan) {
     const { target, x, y, pointerId, pointerType, timeStamp, norm } = plan;
     const button = plan.button !== undefined ? plan.button : 0;
+    // M1017：防御性门控——无目标或非主/中/右键（3/4 前进后退键）永不合成
+    // click/auxclick（调用方已按 0/1/2 门控，这里保证合成入口自身不越界）。
+    if (!target || (button !== 0 && button !== 1 && button !== 2)) return false;
     if (button === 1 || button === 2) {
       // M799：中/右键不合成 click；松开且未移动时补发 auxclick（UI Events：
       // auxclick button 1/2, detail 1, bubbles/cancelable）。同时作废主按键
