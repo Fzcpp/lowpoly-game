@@ -48,7 +48,13 @@
  *
  * When resolveStyle supplies fill/stroke/color/opacity for an element, those
  * declarations are removed from the emitted inline style and emitted as
- * presentation attributes instead, so the baked value always wins. The same
+ * presentation attributes instead, so the baked value always wins. An
+ * element whose computed `display` is `none` or whose computed opacity is 0
+ * — from the resolver cascade (a host stylesheet rule such as
+ * `.hud-icon .sound-off { opacity: 0 }`), a winning inline declaration, or
+ * the presentation attribute — is omitted entirely (M1007, svgcsscascade);
+ * `visibility: hidden` rides the M703 presentation-attribute bake so a
+ * descendant's own `visibility: visible` still shows. The same
  * bake now covers the M690 set (stop-opacity/flood-opacity as clamped
  * opacity numbers, and font-size/font-family/font-weight/font-style/
  * letter-spacing/word-spacing/text-anchor as sanitized presentation values —
@@ -3137,6 +3143,12 @@ function serializeChildNode(node, ctx, inheritedColor, depth, ancestors) {
   if (!node || typeof node !== 'object') return '';
   if (node.nodeType === 3) return escapeText(textDataOf(node));
   if (node.nodeType === 1) {
+    // M1007: `display: none` on an ancestor (inline style or a matching
+    // host stylesheet rule already resolved/baked on the ancestor)
+    // generates no boxes for the subtree, so the descendant is omitted
+    // without resolving it — a child cannot re-show itself. The flag is
+    // set by serializeElement on `ctx` for its own subtree only.
+    if (ctx.displayNoneDepth > 0) return '';
     return serializeElement(node, ctx, inheritedColor, depth, ancestors, false);
   }
   if (node.nodeType === 11 || node.nodeType === 9) {
@@ -3484,6 +3496,99 @@ function serializeElement(node, ctx, inheritedColor, depth, ancestors, isRoot) {
       attrs.delete(prop);
     }
   }
+  // M1007 (svgcsscascade): compute the cascaded hide/opacity state of THIS
+  // element, in true cascade order, so a host stylesheet rule such as
+  // `.hud-icon .sound-off { opacity: 0 }` takes effect in standalone output.
+  // Channels, highest first: an `!important` resolver/inline winner, then
+  // the winning inline style declaration, then a matching stylesheet rule
+  // (the `overrides` bake from resolveStyle), then the presentation
+  // attribute. The `overrides` map already encodes rule > attribute (with
+  // inherited-only values suppressed for inherited props), so the inline
+  // winner must outrank it — but a bare StyleRecord's default opacity of 1
+  // must not (the M720 RECORD_OPACITY_CASCADE guard keeps that contract).
+  // `display: none` omits the whole subtree in a browser (no child can
+  // re-show it); `visibility: hidden` hides paint but a descendant may
+  // override with `visible`, so only `display` (and effective opacity 0,
+  // which already paints nothing and must not depend on viewer support
+  // for group opacity) omit nodes outright. `visibility` needs no fold:
+  // the resolver bake above already emits it as a presentation attribute.
+  // Precedence mirrors the bake contract above: a resolver-supplied value
+  // (`overrides`, which for a real StyleResolver is the fully cascaded
+  // computed style — stylesheet rules, `!important` and the inline style
+  // already ordered by the resolver) is the baked value and wins; the
+  // winning inline declaration is next (it outranks the presentation
+  // attribute, author-origin specificity 0); the attribute is last. Wide
+  // keywords and unresolvable var() tokens never decide visibility here.
+  const computedKeyword = (prop) => {
+    if (overrides.has(prop)) return overrides.get(prop);
+    const winner = winningInlineDecl(inlineDecls, prop);
+    if (winner) {
+      const raw = String(winner.value ?? '').trim();
+      if (!PAINT_FALLBACK_WIDE_KEYWORDS.has(raw.toLowerCase())) {
+        const substituted = resolveVarsIn(raw).trim();
+        if (!/var\(/.test(substituted)
+          && !PAINT_FALLBACK_WIDE_KEYWORDS.has(substituted.toLowerCase())) {
+          return substituted;
+        }
+      }
+    }
+    const attrEntry = attrs.get(prop);
+    return attrEntry ? attrEntry.value : null;
+  };
+  const computedOpacity = () => {
+    if (overrides.has('opacity')) {
+      const parsed = parseOpacityValue(overrides.get('opacity'));
+      if (parsed !== null) return parsed;
+    }
+    const winner = winningInlineDecl(inlineDecls, 'opacity');
+    if (winner) {
+      const raw = String(winner.value ?? '').trim();
+      if (!PAINT_FALLBACK_WIDE_KEYWORDS.has(raw.toLowerCase())) {
+        const parsed = parseOpacityValue(resolveOpacityVarsIn(raw));
+        if (parsed !== null) return parsed;
+      }
+    }
+    const attrEntry = attrs.get('opacity');
+    if (attrEntry) {
+      const parsed = parseOpacityValue(resolveOpacityVarsIn(attrEntry.value));
+      if (parsed !== null) return parsed;
+    }
+    return 1;
+  };
+  if (!isRoot) {
+    // `display` is carried as a presentation attribute by the M720 bake,
+    // and that pin (a Map/plain-object `display: 'none'` value baked onto
+    // an authored `display` attribute) must survive verbatim. A real
+    // element is omitted only when a *stylesheet/inline CSS* value — the
+    // resolver override when the resolveStyle source is a real
+    // StyleResolver (its `effective` map already ordered rules, inline
+    // style and `!important`), or a winning inline declaration — computes
+    // to `none`. A plain-object/Map/function resolveStyle value has no
+    // cascade provenance, so its `display: none` keeps the authored
+    // attribute bake instead of deleting the element. Opacity 0 omits
+    // from any carrier: `opacity` IS a presentation attribute and group
+    // opacity 0 paints nothing in any viewer.
+    let omitForDisplay = false;
+    if (overrides.has('display') && overrides.get('display').toLowerCase() === 'none') {
+      const isResolverObject = resolved
+        && (resolved[RESOLVED_DIRECT_CASCADES] instanceof Set
+          || resolved[RESOLVED_RESETS] !== null && resolved[RESOLVED_RESETS] !== undefined
+          || resolved[RECORD_NORMALIZED] !== true && resolved[CUSTOM_PROPS] !== undefined
+          && ctx.resolveStyle !== null && ctx.resolveStyle !== undefined
+          && typeof ctx.resolveStyle.resolveNode === 'function');
+      if (isResolverObject) omitForDisplay = true;
+    }
+    if (!omitForDisplay) {
+      const inlineDisplay = computedKeyword('display');
+      if (typeof inlineDisplay === 'string' && inlineDisplay.toLowerCase() === 'none'
+        && winningInlineDecl(inlineDecls, 'display') !== null
+        && !overrides.has('display')) {
+        omitForDisplay = true;
+      }
+    }
+    if (omitForDisplay) return '';
+    if (computedOpacity() === 0) return '';
+  }
   let finalInlineDecls = inlineDecls;
   if (overrides.size > 0) {
     finalInlineDecls = finalInlineDecls.filter((d) => !overrides.has(d.prop.toLowerCase()));
@@ -3703,6 +3808,7 @@ function serializeElement(node, ctx, inheritedColor, depth, ancestors, isRoot) {
   let inner = '';
   try {
     const prevViewport = ctx.viewportSize;
+    const prevDisplayNoneDepth = ctx.displayNoneDepth || 0;
     if (nestedViewport) {
       ctx.viewportSize = { width: nestedViewport.width, height: nestedViewport.height };
     }
@@ -3712,6 +3818,7 @@ function serializeElement(node, ctx, inheritedColor, depth, ancestors, isRoot) {
       }
     } finally {
       ctx.viewportSize = prevViewport;
+      ctx.displayNoneDepth = prevDisplayNoneDepth;
     }
   } finally {
     ancestors.delete(node);
@@ -3906,6 +4013,11 @@ export function serializeSvgNode(svgNode, options = {}) {
     usesXlink: false,
     derived,
     varScope: bootScope,
+    // M1007: >0 while serializing children of a `display:none` element.
+    // Non-root elements are omitted before recursing, so this stays 0 in
+    // practice; it is the belt-and-suspenders guard serializeChildNode
+    // consults (and the root <svg> itself is never omitted).
+    displayNoneDepth: 0,
     // M910: root viewport for nested % resolution — the baked raster
     // size when known, else the derived viewBox size.
     viewportSize: (() => {
