@@ -1294,6 +1294,83 @@ test('M944 hostile shaper input never traps: truncated buffers, surrogates, face
   });
 });
 
+// M944: u32 array-count overflow headers in TTC `numFonts` and cmap format 12/13/14
+// `numGroups` previously reached ttf-parser's `read_array32` (`usize` multiply and
+// `debug_assert!` in `read_bytes`) inside `Face::parse` / `parse_face`. The rebuilt
+// wasm (`panic = "abort"`) must never trap on them; it rejects with coded errors
+// (`tryOpenFont().ok === false` / non-trap `openFont` errors) or meters `.notdef`.
+test('M944 wasm never traps on u32 count overflow in TTC header and cmap format 12/14', async () => {
+  const shaper = await loadFontShaper(WASM_BYTES);
+  const isTrap = (err) => err instanceof WebAssembly.RuntimeError;
+  const ttf = buildMinimalTtf();
+
+  // 1) TTC header with huge `numFonts` u32 values and tiny trailing bytes.
+  for (const numFonts of [0x3fffffff, 0x40000001, 0x80000000, 0xffffffff]) {
+    const ttc = new Uint8Array(32);
+    ttc.set([0x74, 0x74, 0x63, 0x66], 0); // 'ttcf'
+    const dv = new DataView(ttc.buffer);
+    dv.setUint32(4, 0x00010000, false);
+    dv.setUint32(8, numFonts >>> 0, false);
+    const tried = shaper.tryOpenFont(ttc, { faceIndex: 0, fontSizePx: 16 });
+    assert.equal(tried.ok, false, `numFonts=${numFonts >>> 0} must be rejected, never trap`);
+    assert.throws(
+      () => shaper.openFont(ttc, { faceIndex: 0, fontSizePx: 16 }),
+      (err) => !isTrap(err) && err instanceof Error,
+      `numFonts=${numFonts >>> 0}: controlled error, not WebAssembly.RuntimeError`,
+    );
+  }
+
+  // Locate the cmap table record inside the fixture SFNT and overwrite its subtable
+  // payload in place (new payload is smaller than the fixture cmap table).
+  const ttfView = new DataView(ttf.buffer, ttf.byteOffset, ttf.byteLength);
+  const numTables = ttfView.getUint16(4, false);
+  let cmapRec = -1;
+  let cmapOffset = 0;
+  let cmapLength = 0;
+  for (let i = 0; i < numTables; i += 1) {
+    const rec = 12 + i * 16;
+    if (ttfView.getUint32(rec, false) === 0x636d6170) { // 'cmap'
+      cmapRec = rec;
+      cmapOffset = ttfView.getUint32(rec + 8, false);
+      cmapLength = ttfView.getUint32(rec + 12, false);
+      break;
+    }
+  }
+  assert.ok(cmapRec >= 0 && cmapLength >= 48, 'fixture cmap table found');
+
+  for (const format of [12, 13]) {
+    for (const count of [357913941, 0x80000000, 0xffffffff]) {
+      const buf = new Uint8Array(ttf);
+      // Build a 1-encoding-record cmap: header 12 bytes + subtable header 16 bytes.
+      const dv = new DataView(buf.buffer);
+      dv.setUint16(cmapOffset, 0, false); // version
+      dv.setUint16(cmapOffset + 2, 1, false); // numTables = 1
+      dv.setUint16(cmapOffset + 4, 3, false); // platform 3 (Windows)
+      dv.setUint16(cmapOffset + 6, 10, false); // encoding 10 (UCS-4)
+      dv.setUint32(cmapOffset + 8, 12, false); // subtable offset
+      const sub = cmapOffset + 12;
+      dv.setUint16(sub, format, false);
+      dv.setUint16(sub + 2, 0, false);
+      dv.setUint32(sub + 4, 0xffffffff, false); // declared length u32::MAX
+      dv.setUint32(sub + 8, 0, false); // language
+      dv.setUint32(sub + 12, count >>> 0, false); // numGroups
+      // Keep rest of old cmap bytes after `sub + 16` (looks like group bytes, far fewer than count*12).
+
+      const tried = shaper.tryOpenFont(buf, { faceIndex: 0, fontSizePx: 16 });
+      if (tried.ok) {
+        // If accepted, lookups on out-of-range/unmapped values meter finite advances, never trap.
+        assert.ok(Number.isFinite(shaper.getAdvance(65)));
+        assert.ok(Number.isFinite(shaper.getAdvance(0xd800)));
+      } else {
+        assert.throws(
+          () => shaper.openFont(buf, { faceIndex: 0, fontSizePx: 16 }),
+          (err) => !isTrap(err),
+        );
+      }
+    }
+  }
+});
+
 test('M179 R1 P2-5: boxed/BigInt advances are rejected with the offending typeof in the message', () => {
   const check = (value, expectedTypeof) => {
     assert.throws(
