@@ -13,8 +13,13 @@
  * condition held. `@keyframes` blocks (top-level, inside `@media` or `@supports`) are
  * captured into the additive `keyframes` result field (`{name, frames}` records from
  * `air-style/values.mjs` `parseKeyframes` semantics) instead of producing rules; malformed
- * `@keyframes` blocks are skipped and counted in stats like other at-rules. Other at-rules
- * (`@font-face`, `@layer`, `@import`, ...) are skipped and counted in stats.
+ * `@keyframes` blocks are skipped and counted in stats like other at-rules. Top-level
+ * `@import` rules are collected (in source order) into the additive `imports` result field
+ * (`{ href, media, order }` records; `media` is the trailing media-query text or null) instead
+ * of producing rules; a nested or malformed `@import` is skipped and counted. Other at-rules
+ * (`@font-face`, `@layer`, ...) are skipped and counted in stats. Block comments are replaced
+ * by a single space only where the neighbouring characters would otherwise glue into a
+ * different token; comment-like text inside quoted strings and `url(...)` tokens is preserved.
  * Invalid complex selectors are dropped individually (browser-like recovery); a rule whose
  * selector list has no valid complex selector left is skipped entirely.
  */
@@ -57,34 +62,104 @@ function isSpaceChar(ch) {
   return ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f';
 }
 
-/** Remove block comments while preserving string literals verbatim. */
+const IDENT_CHAR_RE = /[A-Za-z0-9_-]/;
+const HEX_RE = /[0-9A-Fa-f]/;
+function isIdentChar(ch) {
+  return ch !== undefined && (IDENT_CHAR_RE.test(ch) || ch.charCodeAt(0) >= 0x80);
+}
+function isHexChar(ch) {
+  return ch !== undefined && HEX_RE.test(ch);
+}
+
+/** Width of the CSS escape starting at `i` (backslash included), or 0 when there is none. */
+function consumeCssEscape(text, i) {
+  if (text[i] !== '\\' || i + 1 >= text.length) return 0;
+  if (isHexChar(text[i + 1])) {
+    let end = i + 2;
+    while (end < text.length && end - (i + 1) < 6 && isHexChar(text[end])) end += 1;
+    if (end < text.length && isSpaceChar(text[end])) end += 1;
+    return end - i;
+  }
+  return 2;
+}
+
+/** True when the `url(` token starting at `i` holds unquoted content (comments stay literal). */
+function isBareUrlStart(text, i) {
+  let j = i + 4;
+  while (j < text.length && isSpaceChar(text[j])) j += 1;
+  return text[j] !== '"' && text[j] !== "'";
+}
+
+/**
+ * Remove block comments while preserving string literals verbatim. A closed comment is
+ * replaced by a single space only when its neighbours are both name/number characters
+ * (e.g. a number directly followed by a comment and a unit must not glue together);
+ * otherwise it is dropped entirely.
+ */
 export function stripCssComments(text) {
   const src = String(text == null ? '' : text);
   let out = '';
-  let quote = null;
-  for (let i = 0; i < src.length; i += 1) {
+  let i = 0;
+  while (i < src.length) {
     const ch = src[i];
-    if (quote) {
-      out += ch;
-      if (ch === '\\' && i + 1 < src.length) {
-        out += src[i + 1];
-        i += 1;
-        continue;
-      }
-      if (ch === quote) quote = null;
+    if (ch === '\\') {
+      const width = consumeCssEscape(src, i);
+      out += src.slice(i, width > 0 ? i + width : i + 1);
+      i += width > 0 ? width : 1;
       continue;
     }
     if (ch === '"' || ch === "'") {
-      quote = ch;
+      const quote = ch;
       out += ch;
+      i += 1;
+      while (i < src.length) {
+        const inner = src[i];
+        if (inner === '\\') {
+          const width = consumeCssEscape(src, i);
+          out += src.slice(i, width > 0 ? i + width : i + 1);
+          i += width > 0 ? width : 1;
+          continue;
+        }
+        out += inner;
+        i += 1;
+        if (inner === quote) break;
+      }
+      continue;
+    }
+    if (
+      (ch === 'u' || ch === 'U') &&
+      src.slice(i, i + 4).toLowerCase() === 'url(' &&
+      !isIdentChar(src[i - 1]) &&
+      isBareUrlStart(src, i)
+    ) {
+      let j = i + 4;
+      out += src.slice(i, j);
+      i = j;
+      while (i < src.length) {
+        const inner = src[i];
+        if (inner === '\\') {
+          const width = consumeCssEscape(src, i);
+          out += src.slice(i, width > 0 ? i + width : i + 1);
+          i += width > 0 ? width : 1;
+          continue;
+        }
+        out += inner;
+        i += 1;
+        if (inner === ')') break;
+      }
       continue;
     }
     if (ch === '/' && src[i + 1] === '*') {
       const end = src.indexOf('*/', i + 2);
-      i = end < 0 ? src.length : end + 1;
+      if (end < 0) break;
+      const prev = out.length > 0 ? out[out.length - 1] : '';
+      const next = end + 2 < src.length ? src[end + 2] : '';
+      if (prev && next && isIdentChar(prev) && isIdentChar(next)) out += ' ';
+      i = end + 2;
       continue;
     }
     out += ch;
+    i += 1;
   }
   return out;
 }
@@ -96,16 +171,22 @@ function findBlockEnd(text, openIndex) {
   for (let i = openIndex; i < text.length; i += 1) {
     const ch = text[i];
     if (quote) {
-      if (ch === '\\' && i + 1 < text.length) {
-        i += 1;
-        continue;
+      if (ch === '\\') {
+        const width = consumeCssEscape(text, i);
+        if (width > 0) {
+          i += width - 1;
+          continue;
+        }
       }
       if (ch === quote) quote = null;
       continue;
     }
-    if (ch === '\\' && i + 1 < text.length) {
-      i += 1;
-      continue;
+    if (ch === '\\') {
+      const width = consumeCssEscape(text, i);
+      if (width > 0) {
+        i += width - 1;
+        continue;
+      }
     }
     if (ch === '"' || ch === "'") {
       quote = ch;
@@ -121,6 +202,101 @@ function findBlockEnd(text, openIndex) {
   return -1;
 }
 
+/** Split a `url(...)` argument into {href, rest}; returns null when `args` is not a bare url() token. */
+function extractUrlTarget(args) {
+  const rest = String(args == null ? '' : args).trimStart();
+  if (rest.length < 4 || rest.slice(0, 4).toLowerCase() !== 'url(') return null;
+  let i = 4;
+  while (i < rest.length && isSpaceChar(rest[i])) i += 1;
+  if (rest[i] === '"' || rest[i] === "'") {
+    const quote = rest[i];
+    let j = i + 1;
+    let href = '';
+    while (j < rest.length) {
+      const ch = rest[j];
+      if (ch === '\\') {
+        const width = consumeCssEscape(rest, j);
+        if (width > 0) {
+          href += rest.slice(j, j + width);
+          j += width;
+          continue;
+        }
+      }
+      if (ch === quote) break;
+      href += ch;
+      j += 1;
+    }
+    if (j >= rest.length) return null;
+    let k = j + 1;
+    while (k < rest.length && isSpaceChar(rest[k])) k += 1;
+    if (rest[k] !== ')') return null;
+    return { href, rest: rest.slice(k + 1).trim() };
+  }
+  let j = i;
+  let href = '';
+  while (j < rest.length) {
+    const ch = rest[j];
+    if (ch === '\\') {
+      const width = consumeCssEscape(rest, j);
+      if (width > 0) {
+        href += rest.slice(j, j + width);
+        j += width;
+        continue;
+      }
+    }
+    if (ch === ')') break;
+    href += ch;
+    j += 1;
+  }
+  if (j >= rest.length) return null;
+  return { href: href.trim(), rest: rest.slice(j + 1).trim() };
+}
+
+/**
+ * Parse an `@import` prelude body (text after the at-keyword) into {href, media}.
+ * `media` is the trailing media-query text (collapsed whitespace) or null when absent.
+ */
+export function parseCssImport(preludeBody) {
+  const args = String(preludeBody == null ? '' : preludeBody).trim();
+  if (!args) return null;
+  const first = args[0];
+  if (first === '"' || first === "'") {
+    let j = 1;
+    let href = '';
+    while (j < args.length) {
+      const ch = args[j];
+      if (ch === '\\') {
+        const width = consumeCssEscape(args, j);
+        if (width > 0) {
+          href += args.slice(j, j + width);
+          j += width;
+          continue;
+        }
+      }
+      if (ch === first) break;
+      href += ch;
+      j += 1;
+    }
+    if (j >= args.length) return null;
+    const tail = args.slice(j + 1).trim();
+    if (extractUrlTarget(tail) !== null) return null;
+    const lowerTail = tail.toLowerCase();
+    if (tail === '' || lowerTail.startsWith('supports(') || lowerTail.startsWith('layer')) {
+      return { href, media: null };
+    }
+    if (tail.includes('"') || tail.includes("'") || tail.includes(';') || tail.includes('{') || tail.includes('}')) return null;
+    return { href, media: tail.replace(/\s+/g, ' ') };
+  }
+  const url = extractUrlTarget(args);
+  if (url === null || !url.href) return null;
+  const tail = url.rest;
+  const lowerTail = tail.toLowerCase();
+  if (tail === '' || lowerTail.startsWith('supports(') || lowerTail.startsWith('layer')) {
+    return { href: url.href, media: null };
+  }
+  return { href: url.href, media: tail.replace(/\s+/g, ' ') };
+}
+
 /** Split text at top-level delimiters (outside quotes, backslash escapes, parentheses, and brackets). */
 export function splitTopLevelCss(text, delimiter) {
   const src = String(text == null ? '' : text);
@@ -132,17 +308,23 @@ export function splitTopLevelCss(text, delimiter) {
   for (let i = 0; i < src.length; i += 1) {
     const ch = src[i];
     if (quote) {
-      if (ch === '\\' && i + 1 < src.length) {
-        i += 1;
-        continue;
+      if (ch === '\\') {
+        const width = consumeCssEscape(src, i);
+        if (width > 0) {
+          i += width - 1;
+          continue;
+        }
       }
       if (ch === quote) quote = null;
       continue;
     }
-    if (ch === '\\' && i + 1 < src.length) {
+    if (ch === '\\') {
       // Escaped delimiters (for example `.a\,b`) stay inside the current part.
-      i += 1;
-      continue;
+      const width = consumeCssEscape(src, i);
+      if (width > 0) {
+        i += width - 1;
+        continue;
+      }
     }
     if (ch === '"' || ch === "'") {
       quote = ch;
@@ -187,12 +369,22 @@ export function parseCssDeclarations(blockText) {
     for (let i = 0; i < entry.length; i += 1) {
       const ch = entry[i];
       if (quote) {
-        if (ch === '\\' && i + 1 < entry.length) {
-          i += 1;
-          continue;
+        if (ch === '\\') {
+          const width = consumeCssEscape(entry, i);
+          if (width > 0) {
+            i += width - 1;
+            continue;
+          }
         }
         if (ch === quote) quote = null;
         continue;
+      }
+      if (ch === '\\') {
+        const width = consumeCssEscape(entry, i);
+        if (width > 0) {
+          i += width - 1;
+          continue;
+        }
       }
       if (ch === '"' || ch === "'") {
         quote = ch;
@@ -251,22 +443,24 @@ export function combineMediaQueries(parentMedia, query) {
  * Parse a CSS text into resolver rule objects. `@keyframes` blocks are captured
  * into the additive `keyframes` field (source order; callers feed it to
  * `StyleResolver.setKeyframes`, where a later same-name block replaces an
- * earlier one) and produce no rules.
+ * earlier one) and produce no rules. `@import` rules are collected into the
+ * additive `imports` field (`{href, media, order}`) instead of rules.
  * @param {string} cssText
  * @param {{ startOrder?: number, parentMedia?: string|null }} [options]
- * @returns {{ rules: Array<object>, keyframes: Array<object>, skippedRules: number, parseErrors: string[] }}
+ * @returns {{ rules: Array<object>, keyframes: Array<object>, imports: Array<object>, skippedRules: number, parseErrors: string[] }}
  */
 export function parseCssTextToRules(cssText, options = {}) {
   const state = {
     rules: [],
     keyframes: [],
+    imports: [],
     skippedRules: 0,
     parseErrors: [],
     order: Number.isFinite(options.startOrder) ? Number(options.startOrder) : 0,
   };
   const parentMedia = typeof options.parentMedia === 'string' ? options.parentMedia : null;
   parseBlock(stripCssComments(cssText), parentMedia, state);
-  return { rules: state.rules, keyframes: state.keyframes, skippedRules: state.skippedRules, parseErrors: state.parseErrors, nextOrder: state.order };
+  return { rules: state.rules, keyframes: state.keyframes, imports: state.imports, skippedRules: state.skippedRules, parseErrors: state.parseErrors, nextOrder: state.order };
 }
 
 function parseBlock(text, parentMedia, state) {
@@ -293,17 +487,23 @@ function parseBlock(text, parentMedia, state) {
     while (j < n) {
       const ch = text[j];
       if (quote) {
-        if (ch === '\\' && j + 1 < n) {
-          j += 2;
-          continue;
+        if (ch === '\\') {
+          const width = consumeCssEscape(text, j);
+          if (width > 0) {
+            j += width;
+            continue;
+          }
         }
         if (ch === quote) quote = null;
         j += 1;
         continue;
       }
-      if (ch === '\\' && j + 1 < n) {
-        j += 2;
-        continue;
+      if (ch === '\\') {
+        const width = consumeCssEscape(text, j);
+        if (width > 0) {
+          j += width;
+          continue;
+        }
       }
       if (ch === '"' || ch === "'") {
         quote = ch;
@@ -349,9 +549,29 @@ function parseBlock(text, parentMedia, state) {
     const prelude = text.slice(i, j).trim();
     if (terminator === ';') {
       i = j + 1;
-      if (prelude && !prelude.startsWith('@')) {
-        state.skippedRules += 1;
-        state.parseErrors.push(`stray declaration list: ${prelude.slice(0, 80)}`);
+      if (prelude) {
+        const at = /^@([A-Za-z-]+)\s*([\s\S]*)$/.exec(prelude);
+        const name = at ? at[1].toLowerCase() : '';
+        if (name === 'import') {
+          if (parentMedia) {
+            state.skippedRules += 1;
+            state.parseErrors.push(`nested @import skipped: ${prelude.slice(0, 80)}`);
+            continue;
+          }
+          const parsedImport = parseCssImport(at[2]);
+          if (parsedImport === null) {
+            state.skippedRules += 1;
+            state.parseErrors.push(`malformed @import skipped: ${prelude.slice(0, 80)}`);
+            continue;
+          }
+          state.imports.push({ href: parsedImport.href, media: parsedImport.media, order: state.order });
+          continue;
+        }
+        if (name === 'charset') continue;
+        if (!prelude.startsWith('@')) {
+          state.skippedRules += 1;
+          state.parseErrors.push(`stray declaration list: ${prelude.slice(0, 80)}`);
+        }
       }
       continue;
     }
@@ -471,6 +691,7 @@ export function compileCssTextsToRules(cssTexts = []) {
   const state = {
     rules: [],
     keyframes: [],
+    imports: [],
     skippedRules: 0,
     skippedSelectors: [],
     parseErrors: [],
@@ -489,6 +710,7 @@ export function compileCssTextsToRules(cssTexts = []) {
     for (const message of parsed.parseErrors) state.parseErrors.push(`css[${sourceIndex}]: ${message}`);
     for (const rule of parsed.rules) state.rules.push(rule);
     if (Array.isArray(parsed.keyframes)) for (const entry of parsed.keyframes) state.keyframes.push(entry);
+    if (Array.isArray(parsed.imports)) for (const entry of parsed.imports) state.imports.push(entry);
     sourceIndex += 1;
   }
   const validRules = [];
@@ -527,10 +749,12 @@ export function compileCssTextsToRules(cssTexts = []) {
   return {
     rules: validRules,
     keyframes: state.keyframes,
+    imports: state.imports,
     stats: {
       sourceCount: sources.length,
       ruleCount: validRules.length,
       keyframesCount: state.keyframes.length,
+      imports: state.imports,
       skippedRules: state.skippedRules,
       skippedSelectors: state.skippedSelectors,
       parseErrors: state.parseErrors,
