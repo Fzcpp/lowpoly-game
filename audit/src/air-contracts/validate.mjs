@@ -149,7 +149,7 @@ export function validateSideRecordContracts(overrides) {
     }
   }
   const boxList = Array.isArray(boxExtrasFields) ? boxExtrasFields : [];
-  for (const required of ['textStroke', 'animation', 'transition']) {
+  for (const required of ['textStroke', 'animation', 'transition', 'fontStyle']) {
     if (!boxList.includes(required)) errors.push(`BOX_EXTRAS_FIELDS must declare ${required}`);
   }
   if (transformOriginSlot !== 'transformOrigin' || boxList.includes(transformOriginSlot)) {
@@ -197,6 +197,7 @@ export function validateSideRecordContracts(overrides) {
     ['validateTransformOriginRecord', 'rejects its canonical { x, y } pair', () => validators.validateTransformOriginRecord({ x: 0, y: 0 }, { strict: true })],
     ['validateGridStyleRecord', 'rejects its canonical shape', () => validators.validateGridStyleRecord({ templateColumns: [{ type: 'length', unit: 'px', value: 100 }] }, { strict: true })],
     ['validateBoxExtrasRecord', 'rejects its canonical verbatim-string shape', () => validators.validateBoxExtrasRecord({ animation: 'fade 1s', transition: 'opacity .2s' }, { strict: true })],
+    ['validateBoxExtrasRecord', 'rejects its canonical fontStyle shape', () => validators.validateBoxExtrasRecord({ fontStyle: 'italic' }, { strict: true })],
   ];
   for (const [fnName, message, run] of canonicalChecks) {
     let result;
