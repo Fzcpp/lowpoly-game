@@ -14,6 +14,16 @@ function evilToString() {
   return { toString() { throw new Error('toString boom'); } };
 }
 
+function evilCoerce() {
+  // Throws on every implicit conversion path: String(), Number() and
+  // Symbol.toPrimitive lowercasing all invoke one of these.
+  return {
+    toString() { throw new Error('coerce boom'); },
+    valueOf() { throw new Error('coerce boom'); },
+    [Symbol.toPrimitive]() { throw new Error('coerce boom'); },
+  };
+}
+
 test('M861 texture-manager resolveRecord survives a throwing texId getter as unknown, single-read pinned', () => {
   const gl = createMockGL();
   const tm = createTextureManager({ gl });
@@ -260,4 +270,121 @@ test('M861 glyph-page constructor and alloc survive hostile option values', () =
     (err) => err instanceof RangeError && /width/.test(err.message),
   );
   assert.equal(page.getStats().allocated, 0, 'a rejected alloc leaves the cursor untouched');
+});
+
+test('M861-P2 constructor coercions of hostile returned values fail with documented errors', () => {
+  // Review round 2 (P2): the guarded option read only covers the getter;
+  // Number()/String() coercion of a returned hostile object must not leak
+  // the raw toString/valueOf throw either.
+  const gl = createMockGL();
+  assert.throws(
+    () => createTextureManager({ gl, maxTextureBytes: evilCoerce() }),
+    (err) => err instanceof RangeError && /maxTextureBytes must be a non-negative number/.test(err.message),
+  );
+
+  for (const [name, pattern] of [
+    ['startPage', /startPage must be/],
+    ['maxEntries', /maxEntries must be/],
+    ['maxTextureBytes', /maxTextureBytes must be/],
+  ]) {
+    assert.throws(
+      () => createImageResourceUploader({ [name]: evilCoerce() }),
+      (err) => err instanceof RangeError && pattern.test(err.message),
+      `${name} coercion failure is the documented RangeError`,
+    );
+  }
+  assert.throws(
+    () => createImageResourceUploader({ filter: evilCoerce() }),
+    (err) => err instanceof RangeError && /unsupported filter/.test(err.message),
+  );
+  assert.throws(
+    () => createImageResourceUploader({ wrap: evilCoerce() }),
+    (err) => err instanceof RangeError && /unsupported wrap/.test(err.message),
+  );
+
+  assert.throws(
+    () => createGlyphPageAllocator({ width: 8, height: 8, format: evilCoerce() }),
+    (err) => err instanceof RangeError && /unsupported format/.test(err.message),
+  );
+
+  // Same coercion guard on the per-create format/filter/wrap options.
+  const tm = createTextureManager({ gl });
+  for (const [opt, pattern] of [
+    ['format', /unsupported format/],
+    ['filter', /unsupported filter/],
+    ['wrap', /unsupported wrap/],
+  ]) {
+    assert.throws(
+      () => tm.createTexture({ width: 2, height: 2, [opt]: evilCoerce() }),
+      (err) => err instanceof RangeError && pattern.test(err.message),
+      `createTexture ${opt} coercion failure is the documented RangeError`,
+    );
+  }
+});
+
+test('M861-P2 flip-flopping pixelStorei getter is read once per normalize, cached and called on gl', () => {
+  const gl = createMockGL();
+  const origPixelStorei = gl.pixelStorei;
+  let reads = 0;
+  Object.defineProperty(gl, 'pixelStorei', {
+    configurable: true,
+    get() {
+      reads += 1;
+      if (reads > 1) throw new Error('pixelStorei flip boom');
+      return origPixelStorei;
+    },
+  });
+  const tm = createTextureManager({ gl });
+  const t = tm.createTexture({ width: 2, height: 2, data: new Uint8Array(16) });
+  assert.equal(tm.has(t), true, 'createTexture survives a flip-flopping pixelStorei getter');
+  assert.equal(reads, 1, 'pixelStorei is read exactly once per normalization');
+  assert.equal(gl.callsTo('pixelStorei').length, 5, 'cached fn still pins all five unpack states');
+
+  // Permanently-throwing getter still degrades like a missing method.
+  const gl2 = createMockGL();
+  Object.defineProperty(gl2, 'pixelStorei', {
+    configurable: true,
+    get() { throw new Error('pixelStorei getter boom'); },
+  });
+  const tm2 = createTextureManager({ gl: gl2 });
+  const t2 = tm2.createTexture({ width: 2, height: 2, data: new Uint8Array(16) });
+  assert.equal(tm2.has(t2), true);
+});
+
+test('M861-P2 flip-flopping deleteTexture/getParameter getters are read once and called on gl', () => {
+  const gl = createMockGL();
+  const tm = createTextureManager({ gl });
+  const t = tm.createTexture({ width: 2, height: 2, data: new Uint8Array(16) });
+
+  const origDelete = gl.deleteTexture;
+  let deleteReads = 0;
+  Object.defineProperty(gl, 'deleteTexture', {
+    configurable: true,
+    get() {
+      deleteReads += 1;
+      if (deleteReads > 1) throw new Error('deleteTexture flip boom');
+      return origDelete;
+    },
+  });
+  assert.equal(tm.release(t), true, 'release survives a flip-flopping deleteTexture getter');
+  assert.equal(deleteReads, 1, 'deleteTexture is read exactly once per destroy');
+  assert.equal(tm.has(t), false);
+
+  // getParameter: first read (typeof check) valid, second read throws.
+  // The cached .call(gl, ...) form must use the first read, not re-read.
+  const gl2 = createMockGL();
+  const tm2 = createTextureManager({ gl: gl2 });
+  const origParam = gl2.getParameter;
+  let paramReads = 0;
+  Object.defineProperty(gl2, 'getParameter', {
+    configurable: true,
+    get() {
+      paramReads += 1;
+      if (paramReads > 1) throw new Error('getParameter flip boom');
+      return origParam;
+    },
+  });
+  const t2 = tm2.createTexture({ width: 2, height: 2, data: new Uint8Array(16) });
+  assert.equal(tm2.has(t2), true, 'bind during create survives a flip-flopping getParameter getter');
+  assert.equal(tm2.bindTexture(t2, 1), true, 'non-zero bind still works with the cached getParameter');
 });

@@ -43,6 +43,17 @@ function toUint8Bytes(data) {
   throw new TypeError('glyph-page.blit: data must be a Uint8Array, ArrayBuffer or typed array view');
 }
 
+function safeLowerString(value) {
+  // String() conversion invokes valueOf/toString/Symbol.toPrimitive on the
+  // returned option value; a hostile one throws raw. null routes to the
+  // documented unsupported-format error instead (M861 follow-up).
+  try {
+    return String(value).toLowerCase();
+  } catch (_coerceError) {
+    return null;
+  }
+}
+
 const UNREADABLE_OPTION = Symbol('unreadable-option');
 
 function readOption(options, name) {
@@ -64,7 +75,7 @@ export function createGlyphPageAllocator(options = {}) {
   const formatOption = readOption(options, 'format');
   const rawFormat = formatOption === undefined || formatOption === null
     ? 'r8'
-    : String(formatOption).toLowerCase();
+    : safeLowerString(formatOption);
   if (!Object.prototype.hasOwnProperty.call(CHANNELS_BY_FORMAT, rawFormat)) {
     throw new RangeError(`createGlyphPageAllocator: unsupported format "${describeValue(formatOption)}" (expected r8 or rgba)`);
   }

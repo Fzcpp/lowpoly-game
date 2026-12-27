@@ -148,6 +148,25 @@ function readOption(options, name) {
   }
 }
 
+function safeNumber(value) {
+  // Number() coercion invokes valueOf/toString/Symbol.toPrimitive on the
+  // returned option value; a hostile one throws raw. NaN routes to the
+  // documented validation error instead (M861 follow-up).
+  try {
+    return Number(value);
+  } catch (_coerceError) {
+    return NaN;
+  }
+}
+
+function safeLowerString(value) {
+  try {
+    return String(value).toLowerCase();
+  } catch (_coerceError) {
+    return null;
+  }
+}
+
 function positiveIntOrNull(value) {
   // Number() coercion can throw on a hostile valueOf/toString (M861);
   // an uncoercible dimension is simply invalid (null), so the caller
@@ -234,7 +253,7 @@ export function createImageResourceUploader(options = {}) {
   if (startPageOption === UNREADABLE_OPTION || imagePageBaseOption === UNREADABLE_OPTION) {
     throw new RangeError('createImageResourceUploader: startPage must be a non-negative integer, got <unreadable>');
   }
-  const startPage = Number(startPageRaw);
+  const startPage = safeNumber(startPageRaw);
   if (!Number.isInteger(startPage) || startPage < 0) {
     throw new RangeError(`createImageResourceUploader: startPage must be a non-negative integer, got ${describeValue(startPageRaw)}`);
   }
@@ -246,7 +265,7 @@ export function createImageResourceUploader(options = {}) {
   const maxEntriesRaw = maxEntriesOption !== undefined && maxEntriesOption !== null
     ? maxEntriesOption
     : DEFAULT_MAX_ENTRIES;
-  const maxEntries = Number(maxEntriesRaw);
+  const maxEntries = safeNumber(maxEntriesRaw);
   if (!Number.isInteger(maxEntries) || maxEntries <= 0) {
     throw new RangeError(`createImageResourceUploader: maxEntries must be a positive integer, got ${describeValue(maxEntriesRaw)}`);
   }
@@ -257,7 +276,7 @@ export function createImageResourceUploader(options = {}) {
   }
   const maxTextureBytes = maxTextureBytesOption === undefined || maxTextureBytesOption === null
     ? undefined
-    : Number(maxTextureBytesOption);
+    : safeNumber(maxTextureBytesOption);
   if (maxTextureBytes !== undefined && (Number.isNaN(maxTextureBytes) || maxTextureBytes < 0)) {
     throw new RangeError(`createImageResourceUploader: maxTextureBytes must be a non-negative number, got ${describeValue(maxTextureBytesOption)}`);
   }
@@ -265,14 +284,14 @@ export function createImageResourceUploader(options = {}) {
   const filterOption = readOption(options, 'filter');
   const filter = filterOption === undefined || filterOption === null
     ? 'linear'
-    : String(filterOption).toLowerCase();
+    : safeLowerString(filterOption);
   if (filter !== 'linear' && filter !== 'nearest') {
     throw new RangeError(`createImageResourceUploader: unsupported filter "${describeValue(filterOption)}" (expected linear or nearest)`);
   }
   const wrapOption = readOption(options, 'wrap');
   const wrap = wrapOption === undefined || wrapOption === null
     ? 'clamp'
-    : String(wrapOption).toLowerCase();
+    : safeLowerString(wrapOption);
   if (wrap !== 'clamp' && wrap !== 'repeat') {
     throw new RangeError(`createImageResourceUploader: unsupported wrap "${describeValue(wrapOption)}" (expected clamp or repeat)`);
   }

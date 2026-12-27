@@ -121,6 +121,33 @@ in `audit/` — **228 tests / 228 pass / 0 fail / exit 0** (21 files;
 matches (runtime modules stay host-agnostic; `hygiene.test.mjs` enforces
 LF + import rules inside the directed run).
 
+## Review round 2 (P2 follow-up)
+
+Round-1 review (rev-m861-1-auto, P2, merge) pinned residual coercion leaks
+the round-1 tests did not reach: a *returned* hostile value (throwing
+`toString`/`valueOf`/`Symbol.toPrimitive`) passed as a typed option threw
+raw from `Number(...)`/`String(...).toLowerCase()`, and flip-flopping
+`pixelStorei`/`deleteTexture` getters escaped after the typeof check
+re-read them. Fixed:
+
+- `safeNumber` (NaN on coercion throw) for
+  `createTextureManager` `maxTextureBytes`, uploader `startPage`/
+  `maxEntries`/`maxTextureBytes`;
+- `safeLowerString` (null → unsupported-value rejection) for uploader
+  `filter`/`wrap`, glyph-page `format`, and texture-manager
+  `createTexture` `format`/`filter`/`wrap` (with `describeValue` in the
+  messages);
+- `normalizeUnpackState` caches `pixelStorei` once and calls it via
+  `.call(gl, ...)` (mirroring `activeTexture`); `destroyRecord` and the
+  create-failure rollback do the same for `deleteTexture`, and
+  `readActiveTextureEnum` for `getParameter`.
+
+Pinned by 3 new tests in `m861-followups.test.mjs` (13 total there).
+Mutation check: with `src/air-texture` stashed back to the round-1 tip,
+the new tests fail (`deleteTexture flip boom` etc.); with fixes, all
+pass. Directed run: `node --test "test/air-texture/*.test.mjs"` —
+**231 pass / 0 fail / exit 0** (228 previous + 3 new).
+
 ## Open follow-ups
 
 - None in scope. No hard-gate numbers were touched; no browser/L4 claim

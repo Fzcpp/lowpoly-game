@@ -65,6 +65,25 @@ function readOption(options, name) {
   }
 }
 
+function safeNumber(value) {
+  // Number() coercion invokes valueOf/toString/Symbol.toPrimitive on the
+  // returned value; a hostile one throws raw. NaN routes to the documented
+  // validation error instead (M861 follow-up).
+  try {
+    return Number(value);
+  } catch (_coerceError) {
+    return NaN;
+  }
+}
+
+function safeLowerString(value) {
+  try {
+    return String(value).toLowerCase();
+  } catch (_coerceError) {
+    return null;
+  }
+}
+
 function requirePositiveInt(value, label) {
   if (!Number.isInteger(value) || value <= 0) {
     throw new RangeError(`createTextureManager: ${label} must be a positive integer, got ${describeValue(value)}`);
@@ -170,7 +189,7 @@ export function createTextureManager(options = {}) {
   }
   const maxTextureBytes = maxTextureBytesOption === undefined || maxTextureBytesOption === null
     ? Infinity
-    : Number(maxTextureBytesOption);
+    : safeNumber(maxTextureBytesOption);
   if (Number.isNaN(maxTextureBytes) || maxTextureBytes < 0) {
     throw new RangeError('createTextureManager: maxTextureBytes must be a non-negative number');
   }
@@ -242,11 +261,12 @@ export function createTextureManager(options = {}) {
   }
 
   function readActiveTextureEnum() {
-    if (typeof glMethod('getParameter') !== 'function') return null;
+    const getParameterFn = glMethod('getParameter');
+    if (typeof getParameterFn !== 'function') return null;
     if (ACTIVE_TEXTURE === undefined || ACTIVE_TEXTURE === null) return null;
     let value;
     try {
-      value = gl.getParameter(ACTIVE_TEXTURE);
+      value = getParameterFn.call(gl, ACTIVE_TEXTURE);
     } catch (err) {
       return null;
     }
@@ -362,21 +382,25 @@ export function createTextureManager(options = {}) {
   // Pins the unpack state so uploads never inherit external skip/flip/premultiply
   // state (docs/07 §6.1): skip origin 0, no vertical flip, no premultiply, 1-byte alignment.
   function normalizeUnpackState() {
-    if (typeof glMethod('pixelStorei') !== 'function') return;
+    // Single guarded read (M861 follow-up): re-reading gl.pixelStorei per
+    // pin let a flip-flopping getter escape createTexture/updateSubTexture
+    // raw; cache the fn and .call(gl, ...) like activeTexture.
+    const pixelStoreiFn = glMethod('pixelStorei');
+    if (typeof pixelStoreiFn !== 'function') return;
     if (UNPACK_SKIP_PIXELS !== undefined && UNPACK_SKIP_PIXELS !== null) {
-      gl.pixelStorei(UNPACK_SKIP_PIXELS, 0);
+      pixelStoreiFn.call(gl, UNPACK_SKIP_PIXELS, 0);
     }
     if (UNPACK_SKIP_ROWS !== undefined && UNPACK_SKIP_ROWS !== null) {
-      gl.pixelStorei(UNPACK_SKIP_ROWS, 0);
+      pixelStoreiFn.call(gl, UNPACK_SKIP_ROWS, 0);
     }
     if (UNPACK_FLIP_Y_WEBGL !== undefined && UNPACK_FLIP_Y_WEBGL !== null) {
-      gl.pixelStorei(UNPACK_FLIP_Y_WEBGL, false);
+      pixelStoreiFn.call(gl, UNPACK_FLIP_Y_WEBGL, false);
     }
     if (UNPACK_PREMULTIPLY_ALPHA_WEBGL !== undefined && UNPACK_PREMULTIPLY_ALPHA_WEBGL !== null) {
-      gl.pixelStorei(UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+      pixelStoreiFn.call(gl, UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
     }
     if (UNPACK_ALIGNMENT !== undefined && UNPACK_ALIGNMENT !== null) {
-      gl.pixelStorei(UNPACK_ALIGNMENT, 1);
+      pixelStoreiFn.call(gl, UNPACK_ALIGNMENT, 1);
     }
   }
 
@@ -450,8 +474,12 @@ export function createTextureManager(options = {}) {
     if (primaryBoundTexId === rec.texId) {
       primaryBoundTexId = null;
     }
-    if (typeof glMethod('deleteTexture') === 'function') {
-      gl.deleteTexture(rec.handle);
+    // Single guarded read + cached call (M861 follow-up, mirroring
+    // pixelStorei): a flip-flopping deleteTexture getter must not escape
+    // release()/destroyAll() raw after accounting already completed.
+    const deleteTextureFn = glMethod('deleteTexture');
+    if (typeof deleteTextureFn === 'function') {
+      deleteTextureFn.call(gl, rec.handle);
     }
     return true;
   }
@@ -466,23 +494,23 @@ export function createTextureManager(options = {}) {
       const height = requirePositiveInt(createOptions.height, 'height');
       const formatName = createOptions.format === undefined || createOptions.format === null
         ? 'rgba8'
-        : String(createOptions.format).toLowerCase();
+        : safeLowerString(createOptions.format);
       if (!Object.prototype.hasOwnProperty.call(FORMAT_SPECS, formatName)) {
-        throw new RangeError(`createTexture: unsupported format "${String(createOptions.format)}" (expected rgba8, r8 or rgba32f)`);
+        throw new RangeError(`createTexture: unsupported format "${describeValue(createOptions.format)}" (expected rgba8, r8 or rgba32f)`);
       }
       const enums = formatEnumInfo(formatName);
 
       const filterName = createOptions.filter === undefined || createOptions.filter === null
         ? (formatName === 'rgba32f' ? 'nearest' : 'linear')
-        : String(createOptions.filter).toLowerCase();
+        : safeLowerString(createOptions.filter);
       if (filterName !== 'linear' && filterName !== 'nearest') {
-        throw new RangeError(`createTexture: unsupported filter "${String(createOptions.filter)}" (expected linear or nearest)`);
+        throw new RangeError(`createTexture: unsupported filter "${describeValue(createOptions.filter)}" (expected linear or nearest)`);
       }
       const wrapName = createOptions.wrap === undefined || createOptions.wrap === null
         ? 'clamp'
-        : String(createOptions.wrap).toLowerCase();
+        : safeLowerString(createOptions.wrap);
       if (wrapName !== 'clamp' && wrapName !== 'repeat') {
-        throw new RangeError(`createTexture: unsupported wrap "${String(createOptions.wrap)}" (expected clamp or repeat)`);
+        throw new RangeError(`createTexture: unsupported wrap "${describeValue(createOptions.wrap)}" (expected clamp or repeat)`);
       }
 
       if (key !== undefined && byKey.has(key)) {
@@ -577,9 +605,10 @@ export function createTextureManager(options = {}) {
             }
           }
         }
-        if (typeof glMethod('deleteTexture') === 'function') {
+        const rollbackDeleteFn = glMethod('deleteTexture');
+        if (typeof rollbackDeleteFn === 'function') {
           try {
-            gl.deleteTexture(handle);
+            rollbackDeleteFn.call(gl, handle);
           } catch (_deleteError) {
             // Best-effort rollback: the original upload error stays the
             // caller-visible failure (M774).
