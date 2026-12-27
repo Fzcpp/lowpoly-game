@@ -12,7 +12,7 @@ Baseline directed tests: 118/118 exit 0 (before fixes).
 | G1 | `isPlainObject` rejects cross-realm plain objects (vm/iframe `{}` proto is other realm `Object.prototype`); `options`/`contextAttributes` throw TypeError | `browser-host.mjs:50-54` (pre-fix) | Medium | Yes — fixed |
 | G2 | `getScreenCanvas` requires `env.document.createElement`; `env.realDocument`-only and wx-style `env.createCanvas()`/`env.wx.createCanvas()` envs fail | `browser-host.mjs:166-180` (pre-fix) | Medium | Yes — fixed |
 | G3 | `getContext('webgl2')` throwing is not cached; every retry re-calls host (breaks single-instance, error object differs) | `browser-host.mjs:194` (pre-fix) | Low | Yes — fixed |
-| G4 | `fetchBytes` rejects `ok===false` even when bytes are available; wx fetch is non-standard Response (no `ok`, `status=0`) per `wx-wasm-loader.mjs:439` | `browser-host.mjs:322` (pre-fix) | Medium | Yes — fixed |
+| G4 | `fetchBytes` rejects wx-style fetch lacking `ok` (non-standard Response without an `ok` field — but still providing `arrayBuffer()`) | `browser-host.mjs:322` (pre-fix, `res.ok === false` only) | Medium | Yes — fixed (r1) |
 | G5 | Glyph rasterizer requires `env.realDocument` only; `env.document`-only envs (browser-host shape) fail rasterize + loadFont | `browser-glyph-rasterizer.mjs:72,96` (pre-fix) | Medium | Yes — fixed |
 | G6 | Glyph rasterizer has no `env.createCanvas`/`env.wx.createCanvas` fallback (wx offscreen path) | `browser-glyph-rasterizer.mjs:68-83` (pre-fix) | Low | Yes — fixed |
 | G7 | Script loader requires `env.document` only; `env.realDocument`-only envs fail | `browser-script-loader.mjs:72` (pre-fix) | Low | Yes — fixed |
@@ -28,8 +28,12 @@ Baseline directed tests: 118/118 exit 0 (before fixes).
   plain objects) while still rejecting class instances/Date/Map/Set/arrays;
   `resolveHostDocument` (`document` -> `realDocument`) + `resolveHostCreateCanvas`
   (`env.createCanvas` -> `env.wx.createCanvas`) fallbacks in `getScreenCanvas`;
-  `getContext` throws cached in `glError`; `fetchBytes` tolerates missing `ok`
-  and `ok===false` when bytes exist (still fails when no bytes + `ok===false`).
+  `getContext` throws cached in `glError`; `fetchBytes` tolerates missing
+  `ok` (`res.ok === undefined` only). `res.ok === false` always fails fast —
+  the round-1 attempt to also return bytes when `ok === false` + `arrayBuffer`
+  existed was a regression (every real WHATWG 404/500 Response also exposes
+  `arrayBuffer()`, so error-page HTML was returned as valid bytes) and was
+  reverted. `decodeImage` keeps the same strict `ok === false` failure.
 - `browser-glyph-rasterizer.mjs`: `resolveRealDocument()` (`realDocument` ->
   `document`, realDocument first = existing behavior preserved) for canvas +
   `fonts.add`; `env.createCanvas`/`env.wx.createCanvas` canvas fallbacks.
@@ -37,16 +41,23 @@ Baseline directed tests: 118/118 exit 0 (before fixes).
 
 ## Verification
 
-- Directed: `node --test test/air-platform/*.test.mjs` 134/134 exit 0
-  (118 pre-existing + 16 new M591 tests in `browser-host-capability.test.mjs`,
-  `canvas-fallback.test.mjs`).
+- Directed: `node --test test/air-platform/*.test.mjs` exit 0
+  (118 pre-existing + new M591 tests in `browser-host-capability.test.mjs`,
+  `canvas-fallback.test.mjs`; exact counts in the r1 delivery report).
 - Adjacent callers: `test/air-assembly` + `test/air-web-boot` 286/286 exit 0.
-- Mutation teeth: reverting `browser-host.mjs` to HEAD turns 6/16 new tests red;
-  restored fix returns 16/16 green.
+- Mutation teeth: reverting `browser-host.mjs` to the pre-fix base turns the
+  new G1-G3/G5-G7 tests red; restoring the r1 fix (strict `ok === false`)
+  turns the realistic 404/500 rejection tests red if the round-1 relaxation
+  is re-applied.
 - Edge matrix: undefined/null/empty-string/number/bool/array/object/null-proto
   attrs; Date/Map/Set options throw; class instances throw; `__proto__` key
   rejected; symbol keys ignored. Default attrs JSON byte-identical.
 - Perf guard: 1000x `fetchBytes` linear test included.
+- Note (non-blocking): the glyph rasterizer wx fallback uses
+  `wx.createCanvas()`, whose FIRST call returns the on-screen canvas
+  (`platform/wx/wx-env.mjs`). Callers currently take the screen canvas via
+  `getWebGL2Context()` first, so offscreen rasterization stays isolated;
+  a standalone rasterizer used before GL init would need care.
 - Hygiene: LF endings, zero `node:` imports in `src/`, no drive-letter literals
   in tests, no browser/cargo/npm-install used.
 

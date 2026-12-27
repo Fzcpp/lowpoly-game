@@ -93,12 +93,44 @@ test('M591 fetchBytes tolerates wx-style fetch without ok field', async () => {
   assert.deepEqual([...bytes], [9, 8]);
 });
 
-test('M591 fetchBytes returns bytes when ok is false but arrayBuffer is available (wx status 0)', async () => {
+test('M591 fetchBytes rejects when ok is false even with arrayBuffer (realistic 404 Response shape)', async () => {
   const env = createFakeEnv({
-    fetchImpl: async () => ({ ok: false, status: 0, arrayBuffer: async () => new Uint8Array([7]).buffer }),
+    fetchImpl: async () => ({
+      ok: false,
+      status: 404,
+      arrayBuffer: async () => new TextEncoder().encode('<html>404 Not Found</html>').buffer,
+    }),
   });
-  const bytes = await createBrowserHost(env).fetchBytes('pkg.bin');
-  assert.deepEqual([...bytes], [7]);
+  await assert.rejects(() => createBrowserHost(env).fetchBytes('pkg.bin'), /fetch failed \(404\) for pkg\.bin/);
+});
+
+test('M591 fetchBytes rejects a real WHATWG Response with status 500', async () => {
+  const env = createFakeEnv({
+    fetchImpl: async () => new Response('Internal Server Error', { status: 500 }),
+  });
+  await assert.rejects(() => createBrowserHost(env).fetchBytes('pkg.bin'), /fetch failed \(500\) for pkg\.bin/);
+});
+
+test('M591 decodeImage(url) rejects when ok is false even with blob/arrayBuffer (realistic 404 shape)', async () => {
+  const env = createFakeEnv({
+    fetchImpl: async () => ({
+      ok: false,
+      status: 404,
+      blob: async () => ({ kind: 'error-blob' }),
+      arrayBuffer: async () => new Uint8Array([60, 104, 116, 109, 108, 62]).buffer,
+    }),
+  });
+  await assert.rejects(() => createBrowserHost(env).decodeImage('hero.png'), /decodeImage fetch failed \(404\) for hero\.png/);
+  assert.equal(env.__record.createImageBitmapCalls.length, 0);
+});
+
+test('M591 decodeImage(url) tolerates wx-style fetch without ok field', async () => {
+  const env = createFakeEnv({
+    fetchImpl: async () => ({ arrayBuffer: async () => new Uint8Array([1, 2]).buffer }),
+  });
+  const decoded = await createBrowserHost(env).decodeImage('hero.png');
+  assert.equal(decoded.width, 64);
+  assert.equal(env.__record.createImageBitmapCalls.length, 1);
 });
 
 test('M591 fetchBytes still fails when ok is false and no bytes are available', async () => {

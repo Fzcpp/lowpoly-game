@@ -15,9 +15,11 @@
  *   → `env.realDocument.createElement("canvas")` → `env.createCanvas()`
  *   → `env.wx.createCanvas()`（wx 风格）；命中回退工厂时跳过 id 赋值与 body 挂载
  *   （wx 离屏画布无 DOM 语义）。四者皆缺时维持既有 fail-fast 报错。
- * - `fetchBytes` 对 wx 风格 fetch 的容忍：响应不带 `ok` 字段时不按失败处理；
- *   `ok === false` 且能取到字节（arrayBuffer 本身或响应本身为字节）时仍按字节返回，
- *   避免 wx fetch 非标准 Response（无 ok / status=0）误杀合法字节。
+ * - `fetchBytes` / `decodeImage` 对 wx 风格 fetch 的容忍仅限 `ok` 缺失
+ *   （`res.ok === undefined`，wx fetch 非标准 Response 不带 `ok` 字段但提供
+ *   `arrayBuffer()`）：不按失败处理。`res.ok === false` 一律 fail-fast 拒绝，
+ *   即使响应带 `arrayBuffer()`——真实浏览器 404/500 的 Response 同样带
+ *   `arrayBuffer()`，放宽会把错误页 HTML 当合法字节返回。
  */
 
 import { AUDIT_GLOBAL_NAME } from '../air-contracts/diagnostics-contract.mjs';
@@ -369,10 +371,9 @@ export function createBrowserHost(env, options) {
     }
     const res = await env.fetch(url);
     if (!res) throw new Error(`BrowserHost: fetch failed for ${url}`);
-    // wx 风格 fetch 不是标准 Response（可能无 ok 字段、status=0）：仅当取不到
-    // 字节时才按 ok===false 判失败；`ok` 缺失（undefined）不判失败。
-    const hasBytes = typeof res.arrayBuffer === 'function' || ArrayBuffer.isView(res) || isArrayBuffer(res);
-    if (!hasBytes && res.ok === false) throw new Error(`BrowserHost: fetch failed (${res.status}) for ${url}`);
+    // ok === false 一律失败（含带 arrayBuffer 的真实 404/500 Response）；
+    // 仅 ok 缺失（undefined，wx 风格非标准 Response）不判失败。
+    if (res.ok === false) throw new Error(`BrowserHost: fetch failed (${res.status}) for ${url}`);
     if (typeof res.arrayBuffer === 'function') {
       const buf = await res.arrayBuffer();
       if (ArrayBuffer.isView(buf)) {
