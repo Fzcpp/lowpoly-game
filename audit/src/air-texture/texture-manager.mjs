@@ -662,6 +662,21 @@ export function createTextureManager(options = {}) {
       };
     },
 
+    // Live budget/headroom view; separate from getStats() and getCumulativeStats()
+    // whose key sets are pinned by existing contract tests.
+    getBudgetStats() {
+      return {
+        textures: byId.size,
+        totalTextureBytes,
+        maxTextureBytes,
+        remainingTextureBytes: Number.isFinite(maxTextureBytes)
+          ? Math.max(0, maxTextureBytes - totalTextureBytes)
+          : Infinity,
+        peakTextureBytes,
+        budgetRejections: budgetRejectionsTotal,
+      };
+    },
+
     destroyAll() {
       for (const rec of Array.from(byId.values())) {
         destroyRecord(rec);
