@@ -17,8 +17,11 @@
  *   2. runs the existing blur chain (`blur-snapshot-chain`, dual-kawase by default or separable
  *      gaussian) with `blurPx = item.blur * blurScale`;
  *   3. composites (`rounded-mask-composite-back`) back over `region` on the target framebuffer
- *      using the rounded-rect SDF coverage mask (per-corner `radius` scaled and clamped to half
- *      the region size, anti-aliased in `BACKDROP_COMPOSITE_FRAGMENT`) and `u_opacity = opacity`
+ *      using the item's supported coverage mask (per-corner `radius` scaled and clamped to half
+ *      the region size for rounded-rect; polygon / inset / circle / ellipse geometry from the
+ *      item's `mask` / `resolvedClipPath` / polygon `clipPath` at the same scale, see
+ *      `normalizeBackdropMask` in `blur.mjs`; all anti-aliased in
+ *      `BACKDROP_COMPOSITE_FRAGMENT`) and `u_opacity = opacity`
  *      with premultiplied `(ONE, ONE_MINUS_SRC_ALPHA)` blending.
  * Because each item snapshots the live target when its turn runs, later items see the already
  * composited result of earlier items (deterministic sequential compositing). If the host draws
@@ -47,6 +50,7 @@ import {
   runBackdropPass,
   normalizeRadii,
   normalizeTintColor,
+  normalizeBackdropMask,
 } from './blur.mjs';
 import { createFboPool } from './fbo-pool.mjs';
 
@@ -99,6 +103,18 @@ export const BACKDROP_BLUR_PASS_ORDER = Object.freeze([
   'snapshot-bounds-from-current-target',
   'blur-snapshot-chain',
   'rounded-mask-composite-back',
+]);
+
+// Backed mask kinds for the composite-back step (M769): rounded-rect (the
+// legacy radii SDF), polygon, inset, circle and ellipse are all supported;
+// anything else fails closed at normalize time. See `normalizeBackdropMask`
+// in blur.mjs.
+export const BACKDROP_SUPPORTED_MASK_TYPES = Object.freeze([
+  'rounded-rect',
+  'polygon',
+  'inset',
+  'circle',
+  'ellipse',
 ]);
 
 /**
@@ -466,6 +482,38 @@ function parseRadii(rawRadius, width, height, scale) {
     undefined,
     TypeError,
   );
+}
+
+// Resolve the clip mask for one item (M769). Precedence mirrors paint:
+// `item.mask` (explicit mask geometry) wins, then the resolved concrete
+// `item.resolvedClipPath`, then a `polygon` `item.clipPath` whose points are
+// already absolute numbers (unit-less resolved records use plain { x, y }
+// numbers; symbolic length records fail closed in normalizeBackdropMask).
+// Returns the blur.mjs normalized shape scaled by `scale`, or null for the
+// legacy rounded-rect radii mask. Failures are structured INVALID_ITEM.
+function parseItemMask(item, scale, label) {
+  const candidates = [];
+  if (item.mask !== undefined && item.mask !== null) candidates.push(item.mask);
+  if (item.resolvedClipPath !== undefined && item.resolvedClipPath !== null) {
+    candidates.push(item.resolvedClipPath);
+  }
+  if (item.clipPath !== undefined && item.clipPath !== null
+    && typeof item.clipPath === 'object' && item.clipPath.type === 'polygon') {
+    candidates.push(item.clipPath);
+  }
+  if (candidates.length === 0) return null;
+  const candidate = candidates[0];
+  try {
+    return normalizeBackdropMask(candidate, scale);
+  } catch (err) {
+    throw createBackdropBlurPassError(
+      BACKDROP_BLUR_ERROR_CODES.INVALID_ITEM,
+      `${label}: unsupported or invalid clip mask: ${err && err.message ? err.message : String(err)}`,
+      { mask: candidate },
+      err,
+      err && err.name === 'TypeError' ? TypeError : RangeError,
+    );
+  }
 }
 
 function parseTintColor(value, code) {
@@ -862,6 +910,9 @@ function computeRegionFromItem(item, context) {
     ? item.radius
     : (item.backdrop && item.backdrop.radius !== undefined ? item.backdrop.radius : 0);
   const radii = parseRadii(rawRadius, radiiRefW, radiiRefH, scale);
+  // M769: validated even for skipped items so a bad mask fails closed before
+  // any GL work; the normalized shape rides along to the composite-back step.
+  const mask = parseItemMask(item, scale, label);
   const blurPx = blurCss * blurScale;
 
   return {
@@ -872,6 +923,8 @@ function computeRegionFromItem(item, context) {
     rect: skipForRegion ? [0, 0, 0, 0] : region.slice(),
     radius: radii,
     radii: radii.slice(),
+    mask,
+    maskType: mask ? mask.type : 'rounded-rect',
     blurCss,
     blurPx,
     blur: blurPx,
@@ -935,6 +988,8 @@ export function computeBackdropBlurRegion(item, options = {}) {
     clampedRect: geo.region.slice(),
     radius: geo.radius.slice(),
     radii: geo.radius.slice(),
+    mask: geo.mask ? JSON.parse(JSON.stringify(geo.mask)) : null,
+    maskType: geo.maskType,
     blurPx: geo.blurPx,
     blur: geo.blurPx,
     opacity: geo.opacity,
@@ -955,6 +1010,8 @@ function makeSkippedItemResult(item, itemIndex, order, geo) {
     region: geo.region.slice(),
     rect: geo.region.slice(),
     radius: geo.radius.slice(),
+    mask: geo.mask ? JSON.parse(JSON.stringify(geo.mask)) : null,
+    maskType: geo.maskType,
     blurPx: geo.blurPx,
     blur: geo.blurPx,
     opacity: geo.opacity,
@@ -1315,6 +1372,8 @@ export function createBackdropBlurPass(options = {}) {
           region: geo.region.slice(),
           rect: geo.region.slice(),
           radius: geo.radius.slice(),
+          mask: geo.mask ? JSON.parse(JSON.stringify(geo.mask)) : null,
+          maskType: geo.maskType,
           blurPx: geo.blurPx,
           blur: geo.blurPx,
           opacity: geo.opacity,
@@ -1345,6 +1404,8 @@ export function createBackdropBlurPass(options = {}) {
           scaledBounds: geo.boundsTarget.slice(),
           radius: geo.radius.slice(),
           radii: geo.radius.slice(),
+          mask: geo.mask ? JSON.parse(JSON.stringify(geo.mask)) : null,
+          maskType: geo.maskType,
           blurPx: geo.blurPx,
           blur: geo.blurPx,
           blurCss: geo.blurCss,
