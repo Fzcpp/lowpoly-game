@@ -435,11 +435,13 @@ export function normalizeBlendHook(gl, blend) {
   return Object.freeze({ factors: Object.freeze(resolved), equation, equationAlpha });
 }
 
-// M1045: cap for auto-derived group layer sizes. Absurd shadow/filter
-// geometry (Infinity/NaN/huge values) collapses to zero reach below, and a
-// finite-but-enormous reach clamps here instead of letting the FBO acquire
-// fail with an opaque pool error. 16384 matches the common WebGL2
-// MAX_TEXTURE_SIZE floor and stays a power of two.
+// M1045: max width/height (per axis, total extent) of auto-derived group
+// layer bounds. Absurd shadow/filter geometry (Infinity/NaN/huge values)
+// collapses to zero reach below, and finite-but-enormous reach clamps each
+// axis to at most GROUP_LAYER_MAX_DIMENSION (and to fboPool max dims in
+// beginGroup) while keeping the content rect inside, so a declared huge
+// shadow cannot force an over-limit FBO acquire. 16384 matches the common
+// WebGL2 MAX_TEXTURE_SIZE floor and stays a power of two.
 export const GROUP_LAYER_MAX_DIMENSION = 16384;
 
 function finiteOrZero(value) {
@@ -517,6 +519,49 @@ export function parseShadowOutsetInput(value) {
   };
 }
 
+// M1045: outset for one CSS shadow declaration (or a single shadow object).
+// `boxShadow: true` treats `inset` as zero outset: inset shadows paint inside
+// the element border box by CSS. Text-shadow and drop-shadow() have no inset.
+// Comma-separated lists are split outside parentheses and reduced by max
+// reach so `rgb(a, b, c)` commas never split a shadow and a later shadow's
+// offset never becomes an earlier shadow's spread.
+export function parseShadowOutset(value, { boxShadow = false } = {}) {
+  if (boxShadow && value !== null && typeof value === 'object' && safeField(value, 'inset')) return 0;
+  if (typeof value !== 'string') {
+    const parsed = parseShadowOutsetInput(value);
+    return parsed ? shadowOutsetFor(parsed) : 0;
+  }
+  let best = 0;
+  for (const part of splitTopLevelCommas(value)) {
+    if (boxShadow && hasInsetKeyword(part)) continue;
+    const parsed = parseShadowOutsetInput(part);
+    if (parsed) best = Math.max(best, shadowOutsetFor(parsed));
+  }
+  return best;
+}
+
+function splitTopLevelCommas(text) {
+  const parts = [];
+  let start = 0;
+  let depth = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (ch === '(') depth += 1;
+    else if (ch === ')') depth = Math.max(0, depth - 1);
+    else if (ch === ',' && depth === 0) {
+      parts.push(text.slice(start, i));
+      start = i + 1;
+    }
+  }
+  parts.push(text.slice(start));
+  return parts;
+}
+
+function hasInsetKeyword(part) {
+  const stripped = part.replace(/\([^)]*\)/g, ' ');
+  return stripped.trim().split(/\s+/).some((token) => token.toLowerCase() === 'inset');
+}
+
 // M1045: union child rects with their shadow/filter outsets. Children are
 // page-space `{ bounds|rect|x/y/width/height|[x,y,w,h], boxShadow,
 // textShadow, filter }` entries (`drop-shadow(...)` / `blur(...)` parsed
@@ -545,10 +590,8 @@ export function computeGroupPaintBounds(contentRect, children = []) {
       y1 = Math.max(y1, rect.y + rect.height + g);
     };
     try {
-      const box = parseShadowOutsetInput(safeField(child, 'boxShadow'));
-      if (box) grow(shadowOutsetFor(box));
-      const text = parseShadowOutsetInput(safeField(child, 'textShadow'));
-      if (text) grow(shadowOutsetFor(text));
+      grow(parseShadowOutset(safeField(child, 'boxShadow'), { boxShadow: true }));
+      grow(parseShadowOutset(safeField(child, 'textShadow')));
       for (const outset of filterOutsetsFor(child)) grow(outset);
     } catch {
       // Hostile child descriptors contribute only the base rects.
@@ -560,14 +603,15 @@ export function computeGroupPaintBounds(contentRect, children = []) {
   }
   if (![x0, y0, x1, y1].every(Number.isFinite)) return null;
   const max = GROUP_LAYER_MAX_DIMENSION;
-  const cx0 = Math.max(x0, base.x - max);
-  const cy0 = Math.max(y0, base.y - max);
-  const cx1 = Math.min(x1, base.x + max);
-  const cy1 = Math.min(y1, base.y + max);
-  const ix0 = Math.floor(cx0);
-  const iy0 = Math.floor(cy0);
-  const ix1 = Math.ceil(cx1);
-  const iy1 = Math.ceil(cy1);
+  const fitAxis = (lo, hi, bLo, bSize) => {
+    const minOrigin = bLo + bSize - max;
+    const maxOrigin = bLo;
+    const start = Math.min(maxOrigin, Math.max(minOrigin, Math.floor(lo)));
+    const end = Math.max(start + 1, Math.min(bLo + max, Math.ceil(hi), start + max));
+    return [start, end];
+  };
+  const [ix0, ix1] = fitAxis(x0, x1, base.x, base.width);
+  const [iy0, iy1] = fitAxis(y0, y1, base.y, base.height);
   if (!(ix1 > ix0 && iy1 > iy0)) return null;
   return { x: ix0, y: iy0, width: ix1 - ix0, height: iy1 - iy0 };
 }
@@ -625,8 +669,8 @@ function filterOutsetsFor(child) {
       const b = parseCssPxLength(safeField(fn, 'value'));
       if (b !== null) outsets.push(filterBlurOutset(b));
     } else if (key === 'drop-shadow' || key === 'drop_shadow' || key === 'dropshadow') {
-      const shadow = parseShadowOutsetInput(safeField(fn, 'value'));
-      if (shadow) outsets.push(shadowOutsetFor(shadow));
+      const reach = parseShadowOutset(safeField(fn, 'value'));
+      if (reach > 0) outsets.push(reach);
     }
   };
   if (typeof filter === 'string') {
@@ -645,8 +689,8 @@ function filterOutsetsFor(child) {
     const shadows = safeField(filter, 'shadows');
     if (Array.isArray(shadows)) {
       for (const shadow of shadows) {
-        const parsed = parseShadowOutsetInput(shadow);
-        if (parsed) outsets.push(shadowOutsetFor(parsed));
+        const reach = parseShadowOutset(shadow);
+        if (reach > 0) outsets.push(reach);
       }
     }
     const blurPx = safeField(filter, 'blurPx');
@@ -857,6 +901,36 @@ function uploadGroupFilterUniforms(gl, getLocation, filter, contentOffsetPx, qua
     const size = quadSizePx || [0, 0];
     gl.uniform2f(quadLoc, size[0] || 0, size[1] || 0);
   }
+}
+
+// M1045: enforce clipRect at composite time via the parent target's GL scissor
+// (`entry.clipScissor` is precomputed in parent framebuffer window coords using
+// the exact `win` mapping of GROUP_LAYER_VERTEX for `entry.parentViewport`).
+// Intersects with an already-active caller scissor instead of widening it.
+// endGroup restores the caller's scissor box + enable bit via savedState.
+function applyCompositeScissor(gl, entry) {
+  const box = entry.clipScissor;
+  if (!box) {
+    callIf(gl, 'disable', enumOf(gl, 'SCISSOR_TEST'));
+    return;
+  }
+  let x0 = box[0];
+  let y0 = box[1];
+  let x1 = box[0] + box[2];
+  let y1 = box[1] + box[3];
+  if (entry.parentScissorEnabled && entry.parentScissorBox) {
+    const ps = entry.parentScissorBox;
+    x0 = Math.max(x0, ps[0]);
+    y0 = Math.max(y0, ps[1]);
+    x1 = Math.min(x1, ps[0] + ps[2]);
+    y1 = Math.min(y1, ps[1] + ps[3]);
+  }
+  const sx = Math.floor(x0);
+  const sy = Math.floor(y0);
+  const sw = Math.max(0, Math.ceil(x1) - sx);
+  const sh = Math.max(0, Math.ceil(y1) - sy);
+  callIf(gl, 'scissor', sx, sy, sw, sh);
+  callIf(gl, 'enable', enumOf(gl, 'SCISSOR_TEST'));
 }
 
 function interiorBlendFactors(gl, premultiplied) {
@@ -1252,6 +1326,7 @@ export function createLayerCompositor(options = {}) {
       radii: entry.radii || [0, 0, 0, 0],
       clipPath: entry.clipPath || null,
       clipRect: entry.clipRect ? { ...entry.clipRect } : null,
+      ...(entry.clipScissor ? { clipScissor: entry.clipScissor.slice() } : {}),
       stencil: entry.stencil || null,
       blendHook: entry.blendHook || null,
       blendId: entry.blendId,
@@ -1448,7 +1523,7 @@ export function createLayerCompositor(options = {}) {
         const drawTarget = enumOf(gl, 'DRAW_FRAMEBUFFER');
         callIf(gl, 'bindFramebuffer', drawTarget, entry.parentFramebuffer === undefined ? null : entry.parentFramebuffer);
         callIf(gl, 'viewport', drawViewport[0], drawViewport[1], drawViewport[2], drawViewport[3]);
-        callIf(gl, 'disable', enumOf(gl, 'SCISSOR_TEST'));
+        applyCompositeScissor(gl, entry);
         callIf(gl, 'disable', enumOf(gl, 'STENCIL_TEST'));
         callIf(gl, 'disable', enumOf(gl, 'DEPTH_TEST'));
         callIf(gl, 'disable', enumOf(gl, 'CULL_FACE'));
@@ -1529,7 +1604,7 @@ export function createLayerCompositor(options = {}) {
     const drawTarget = enumOf(gl, 'DRAW_FRAMEBUFFER');
     callIf(gl, 'bindFramebuffer', drawTarget, entry.parentFramebuffer === undefined ? null : entry.parentFramebuffer);
     callIf(gl, 'viewport', drawViewport[0], drawViewport[1], drawViewport[2], drawViewport[3]);
-    callIf(gl, 'disable', enumOf(gl, 'SCISSOR_TEST'));
+    applyCompositeScissor(gl, entry);
     callIf(gl, 'disable', enumOf(gl, 'STENCIL_TEST'));
     callIf(gl, 'disable', enumOf(gl, 'DEPTH_TEST'));
     callIf(gl, 'disable', enumOf(gl, 'CULL_FACE'));
@@ -1665,7 +1740,13 @@ export function createLayerCompositor(options = {}) {
     // is metadata today (the offscreen capture already isolates by
     // construction); it is surfaced on params/stack snapshots so hosts can
     // assert the boundary held.
-    const groupFilter = normalizeGroupFilter(opts.filter);
+    let rawGroupFilter;
+    try {
+      rawGroupFilter = opts.filter;
+    } catch {
+      rawGroupFilter = undefined;
+    }
+    const groupFilter = normalizeGroupFilter(rawGroupFilter);
     const isolated = Boolean(opts.isolated) || groupFilter !== null;
     const premultiplied = opts.premultiplied !== undefined && opts.premultiplied !== null ? Boolean(opts.premultiplied) : true;
     const localMatrix = normalizeMatrix2D(opts.matrix);
@@ -1739,28 +1820,45 @@ export function createLayerCompositor(options = {}) {
     // with boxShadow/textShadow/filter drop-shadow()/blur(), or the
     // group's own `opts.filter` blur/drop-shadow) so the layer FBO covers
     // the full halo instead of hard-clipping at the parent border-box.
-    // `opts.clipRect` (ancestor overflow / element clip) still bounds the
-    // visible composite: it only narrows the backing layer, never widens
-    // it beyond the declared paint bounds. Explicit `extent` always wins.
+    // `opts.clipRect` (ancestor overflow / element clip) bounds the backing
+    // store to `paintBounds ∩ clipRect` AND is enforced at composite time
+    // via `entry.clipScissor` (GL scissor in parent-target window coords),
+    // so a cut content edge never paints outside the clip. A clip that
+    // fails to intersect the content rect fails closed before any acquire.
+    // Explicit `extent` always wins for layer sizing. Huge finite outsets
+    // are capped to `GROUP_LAYER_MAX_DIMENSION` and to `fboPool` max dims
+    // (when known) per axis, anchored at the content origin so the layer
+    // request never exceeds pool limits. Unreadable `opts.filter` /
+    // `opts.children` degrade to legacy sizing; malformed / hostile
+    // `opts.clipRect` fails closed with RangeError (never silently unclipped).
     let paintBounds = layerRect;
     let clipRectBounds = null;
     {
+      let childList;
+      try {
+        childList = opts.children;
+      } catch {
+        childList = undefined;
+      }
+      const optFilter = rawGroupFilter;
       let sawSources = false;
-      const childList = opts.children;
       if (childList !== undefined && childList !== null) sawSources = true;
       // The group's own filter counts even when normalizeGroupFilter
       // collapses a drop-shadow-only chain to `null` (no colour step):
       // the shadow geometry still paints past the border-box.
-      if (opts.filter !== undefined && opts.filter !== null) {
-        const ownOutsets = typeof opts.filter === 'string'
-          ? filterOutsetsFor({ filter: opts.filter })
-          : filterOutsetsFor({ filter: opts.filter });
-        if (ownOutsets.length > 0) sawSources = true;
+      if (optFilter !== undefined && optFilter !== null) {
+        if (filterOutsetsFor({ filter: optFilter }).length > 0) sawSources = true;
       }
       if (groupFilter !== null && groupFilter.blurPx > 0) sawSources = true;
       if (Array.isArray(groupFilter && groupFilter.functions)
         && groupFilter.functions.some((fn) => fn && (fn.name === 'blur' || fn.name === 'drop-shadow'))) sawSources = true;
-      const rawClip = opts.clipRect !== undefined ? opts.clipRect : opts.clip;
+
+      let rawClip;
+      try {
+        rawClip = opts.clipRect !== undefined ? opts.clipRect : opts.clip;
+      } catch {
+        throw new RangeError('beginGroup: clipRect must be a finite [x, y, width, height] rect (unreadable clipRect)');
+      }
       if (rawClip !== undefined && rawClip !== null) {
         sawSources = true;
         const clip = normalizePaintRect(rawClip);
@@ -1775,89 +1873,65 @@ export function createLayerCompositor(options = {}) {
           throw new RangeError('beginGroup: clipRect width/height must be > 0');
         }
       }
+      if (clipRectBounds) {
+        const cx0 = Math.max(clipRectBounds.x, rect.x);
+        const cy0 = Math.max(clipRectBounds.y, rect.y);
+        const cx1 = Math.min(clipRectBounds.x + clipRectBounds.width, rect.x + rect.width);
+        const cy1 = Math.min(clipRectBounds.y + clipRectBounds.height, rect.y + rect.height);
+        if (!(cx1 > cx0 && cy1 > cy0)) {
+          throw new RangeError(
+            `beginGroup: clipRect [${clipRectBounds.x}, ${clipRectBounds.y}, ${clipRectBounds.width}, ${clipRectBounds.height}] does not intersect content rect [${rect.x}, ${rect.y}, ${rect.width}, ${rect.height}]`,
+          );
+        }
+      }
       if (sawSources && !hasExtent && !hasContentOffset) {
         const children = [];
         if (Array.isArray(childList)) children.push(...childList);
         else if (childList !== undefined && childList !== null) children.push(childList);
-        if (groupFilter !== null || (opts.filter !== undefined && opts.filter !== null)) {
-          const own = { bounds: [rect.x, rect.y, rect.width, rect.height], filter: opts.filter };
-          children.push(own);
+        if (groupFilter !== null || (optFilter !== undefined && optFilter !== null)) {
+          children.push({ bounds: [rect.x, rect.y, rect.width, rect.height], filter: optFilter });
         }
-        let expanded = computeGroupPaintBounds(
+        const expanded = computeGroupPaintBounds(
           { x: rect.x, y: rect.y, width: rect.width, height: rect.height },
           children,
-        );
-        if (expanded === null) {
-          expanded = paintBounds === layerRect
-            ? { x: rect.x, y: rect.y, width: rect.width, height: rect.height }
-            : { ...layerRect };
-        }
+        ) || { x: rect.x, y: rect.y, width: rect.width, height: rect.height };
+
+        const poolMaxW = Number(fboPool.maxWidth);
+        const poolMaxH = Number(fboPool.maxHeight);
+        const maxW = Math.max(1, Math.floor(Math.min(
+          GROUP_LAYER_MAX_DIMENSION,
+          Number.isFinite(poolMaxW) && poolMaxW > 0 ? poolMaxW : GROUP_LAYER_MAX_DIMENSION,
+        )));
+        const maxH = Math.max(1, Math.floor(Math.min(
+          GROUP_LAYER_MAX_DIMENSION,
+          Number.isFinite(poolMaxH) && poolMaxH > 0 ? poolMaxH : GROUP_LAYER_MAX_DIMENSION,
+        )));
+        const fitWindow = (lo, hi, rLo, rSize, cap) => {
+          const start = Math.floor(Math.min(Math.max(lo, rLo + rSize - cap), rLo));
+          const end = Math.ceil(Math.min(Math.max(hi, rLo + rSize), start + cap));
+          return [start, end];
+        };
+        const [wx0, wx1] = fitWindow(expanded.x, expanded.x + expanded.width, rect.x, rect.width, maxW);
+        const [wy0, wy1] = fitWindow(expanded.y, expanded.y + expanded.height, rect.y, rect.height, maxH);
+        let target = wx1 > wx0 && wy1 > wy0
+          ? { x: wx0, y: wy0, width: wx1 - wx0, height: wy1 - wy0 }
+          : { x: rect.x, y: rect.y, width: rect.width, height: rect.height };
+
         if (clipRectBounds) {
-          const ix0 = Math.max(expanded.x, clipRectBounds.x);
-          const iy0 = Math.max(expanded.y, clipRectBounds.y);
-          const ix1 = Math.min(expanded.x + expanded.width, clipRectBounds.x + clipRectBounds.width);
-          const iy1 = Math.min(expanded.y + expanded.height, clipRectBounds.y + clipRectBounds.height);
-          if (!(ix1 > ix0 && iy1 > iy0)) {
-            throw new RangeError(
-              `beginGroup: clipRect [${clipRectBounds.x}, ${clipRectBounds.y}, ${clipRectBounds.width}, ${clipRectBounds.height}] does not intersect group paint bounds [${expanded.x}, ${expanded.y}, ${expanded.width}, ${expanded.height}]`,
-            );
-          }
-          expanded = { x: ix0, y: iy0, width: ix1 - ix0, height: iy1 - iy0 };
+          const ix0 = Math.max(target.x, clipRectBounds.x);
+          const iy0 = Math.max(target.y, clipRectBounds.y);
+          const ix1 = Math.min(target.x + target.width, clipRectBounds.x + clipRectBounds.width);
+          const iy1 = Math.min(target.y + target.height, clipRectBounds.y + clipRectBounds.height);
+          target = { x: ix0, y: iy0, width: ix1 - ix0, height: iy1 - iy0 };
         }
-        // The expanded layer is a backing store, not the visible region:
-        // keep the full halo even where it spills past the root viewport
-        // (the parent attachment clips at composite time). Only the
-        // explicit clipRect above narrows it. Clamping to the viewport
-        // here would hard-clip the halo at the frame edge exactly like
-        // the border-box clip this expansion exists to remove.
-        paintBounds = expanded;
+        paintBounds = target;
       }
       const differs = paintBounds.x !== rect.x || paintBounds.y !== rect.y
         || paintBounds.width !== rect.width || paintBounds.height !== rect.height;
       if (differs && paintBounds.width > 0 && paintBounds.height > 0) {
-        let offX = rect.x - paintBounds.x;
-        let offY = rect.y - paintBounds.y;
-        const fits = (px, py, pw, ph, ox, oy) => ox >= 0 && oy >= 0 && ox + pw <= px + 0.5 && oy + ph <= py + 0.5;
-        if (!fits(paintBounds.width, paintBounds.height, rect.width, rect.height, offX, offY)) {
-          // Clip/viewport clamping cut into the content rect: fall back to
-          // the clamped paint union when the content still fits there,
-          // otherwise keep the legacy single-rect layer (the clip then
-          // bounds only via the host's own scissor/stencil, never by
-          // shrinking the backing store below the content).
-          const union = computeGroupPaintBounds(
-            { x: rect.x, y: rect.y, width: rect.width, height: rect.height },
-            [],
-          );
-          let adopted = null;
-          if (union) {
-            const ox = rect.x - union.x;
-            const oy = rect.y - union.y;
-            if (fits(union.width, union.height, rect.width, rect.height, ox, oy)) {
-              adopted = { x: union.x, y: union.y, width: union.width, height: union.height };
-              offX = ox;
-              offY = oy;
-            }
-          }
-          if (adopted) {
-            paintBounds = adopted;
-          } else {
-            paintBounds = { x: rect.x, y: rect.y, width: rect.width, height: rect.height };
-            offX = 0;
-            offY = 0;
-          }
-        }
-        if (!fits(paintBounds.width, paintBounds.height, rect.width, rect.height, offX, offY)) {
-          throw new RangeError(
-            `beginGroup: content rect [${rect.x}, ${rect.y}, ${rect.width}, ${rect.height}] does not fit inside expanded layer [${paintBounds.x}, ${paintBounds.y}, ${paintBounds.width}, ${paintBounds.height}]`,
-          );
-        }
-        const stillDiffers = paintBounds.x !== rect.x || paintBounds.y !== rect.y
-          || paintBounds.width !== rect.width || paintBounds.height !== rect.height;
-        if (stillDiffers) {
-          layerRect = paintBounds;
-          contentOffsetPx = [offX, offY];
-          quadSizePx = [paintBounds.width, paintBounds.height];
-        }
+        layerRect = { x: paintBounds.x, y: paintBounds.y, width: paintBounds.width, height: paintBounds.height };
+        contentOffsetPx = [rect.x - layerRect.x, rect.y - layerRect.y];
+        quadSizePx = [layerRect.width, layerRect.height];
       }
     }
 
@@ -1869,6 +1943,16 @@ export function createLayerCompositor(options = {}) {
     const coordOffX = layerRect.x === 0 ? 0 : -layerRect.x;
     const coordOffY = layerRect.y + layerRect.height;
     const layerViewport = [coordOffX, coordOffY - frameH, frameW, frameH];
+
+    let clipScissor = null;
+    if (clipRectBounds) {
+      const wx0 = parentViewport[0] + clipRectBounds.x;
+      const wy1 = parentViewport[1] + parentViewport[3] - clipRectBounds.y;
+      const wy0 = parentViewport[1] + parentViewport[3] - (clipRectBounds.y + clipRectBounds.height);
+      const sx = Math.floor(wx0);
+      const sy = Math.floor(wy0);
+      clipScissor = [sx, sy, Math.max(0, Math.ceil(wx0 + clipRectBounds.width) - sx), Math.max(0, Math.ceil(wy1) - sy)];
+    }
 
     const savedState = snapshotState(gl);
     let fboHandle = null;
@@ -1897,6 +1981,9 @@ export function createLayerCompositor(options = {}) {
         bounds: opts.bounds !== undefined ? opts.bounds : null,
         extent: hasExtent ? opts.extent : null,
         clipRect: clipRectBounds ? { ...clipRectBounds } : null,
+        clipScissor,
+        parentScissorBox: savedState.scissorBox ? savedState.scissorBox.slice() : null,
+        parentScissorEnabled: savedState.caps.SCISSOR_TEST === true,
         rect: { x: rect.x, y: rect.y, width: rect.width, height: rect.height },
         layerRect: { x: layerRect.x, y: layerRect.y, width: layerRect.width, height: layerRect.height },
         contentOffsetPx,

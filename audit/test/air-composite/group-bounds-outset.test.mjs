@@ -9,15 +9,22 @@ const {
   shadowOutsetFor,
   filterBlurOutset,
   parseShadowOutsetInput,
+  parseShadowOutset,
   GROUP_LAYER_MAX_DIMENSION,
 } = await import(srcModuleUrl('group-layer.mjs'));
 
 const PARENT = { x: 100, y: 50, width: 80, height: 40 };
 
 function setup(options = {}) {
-  const env = createMockGL();
-  const pool = createFboPool({ gl: env.gl, maxWidth: 2048, maxHeight: 2048, bucketSize: 32 });
-  const comp = createLayerCompositor({ gl: env.gl, fboPool: pool, viewport: [0, 0, 800, 600], ...options });
+  const env = createMockGL({ defaultViewportWidth: 800, defaultViewportHeight: 600 });
+  const pool = createFboPool({
+    gl: env.gl,
+    maxWidth: options.poolMaxWidth || 2048,
+    maxHeight: options.poolMaxHeight || 2048,
+    bucketSize: 32,
+  });
+  const { poolMaxWidth, poolMaxHeight, ...compOptions } = options;
+  const comp = createLayerCompositor({ gl: env.gl, fboPool: pool, viewport: [0, 0, 800, 600], ...compOptions });
   const acquireSizes = [];
   const origAcquire = pool.acquire.bind(pool);
   pool.acquire = (req) => {
@@ -105,8 +112,11 @@ test('m1045: box-shadow / text-shadow / blur() children expand the union; descri
 test('m1045: NaN/Infinity/huge shadow geometry is guarded by the texture-dimension cap', () => {
   const huge = computeGroupPaintBounds(PARENT,
     [{ bounds: [100, 50, 80, 40], boxShadow: { offsetX: 0, offsetY: 0, blur: 1e9 } }]);
-  assert.equal(huge.width, GROUP_LAYER_MAX_DIMENSION * 2);
-  assert.equal(huge.height, GROUP_LAYER_MAX_DIMENSION * 2);
+  assert.equal(huge.width, GROUP_LAYER_MAX_DIMENSION);
+  assert.equal(huge.height, GROUP_LAYER_MAX_DIMENSION);
+  assert.ok(huge.x <= PARENT.x && huge.x + huge.width >= PARENT.x + PARENT.width,
+    'capped paint bounds still contain the content rect');
+  assert.ok(huge.y <= PARENT.y && huge.y + huge.height >= PARENT.y + PARENT.height);
   assert.ok([huge.x, huge.y, huge.width, huge.height].every(Number.isFinite));
 
   const nanChild = computeGroupPaintBounds(PARENT,
@@ -265,4 +275,197 @@ test('m1045: nested overflow:hidden contrast — inner expanded layer clipped by
   comp.endGroup(outer);
   assert.deepEqual(env.errors, []);
   assert.equal(pool.getStats().inUse, 0);
+});
+
+test('m1045 P2-1: huge finite outsets in beginGroup never exceed pool max and succeed cleanly', () => {
+  const { env, pool, comp, acquireSizes } = setup();
+  const h1 = comp.beginGroup({
+    opacity: 0.5,
+    bounds: [100, 50, 80, 40],
+    children: [{ bounds: [100, 50, 80, 40], filter: 'blur(1e9px)' }],
+  });
+  assert.ok(h1.layerRect.width <= 2048 && h1.layerRect.height <= 2048);
+  assert.ok(h1.contentOffsetPx[0] >= 0 && h1.contentOffsetPx[0] + h1.rect.width <= h1.layerRect.width + 0.5);
+  assert.ok(h1.contentOffsetPx[1] >= 0 && h1.contentOffsetPx[1] + h1.rect.height <= h1.layerRect.height + 0.5);
+  comp.endGroup(h1);
+
+  const h2 = comp.beginGroup({
+    opacity: 0.5,
+    bounds: [100, 50, 80, 40],
+    children: [{ bounds: [100, 50, 80, 40], boxShadow: '0 0 0 10000px black' }],
+  });
+  assert.ok(h2.layerRect.width <= 2048 && h2.layerRect.height <= 2048);
+  assert.ok(h2.layerRect.width > 80, 'still expands within the pool limit');
+  comp.endGroup(h2);
+
+  // Even when pool max exceeds GROUP_LAYER_MAX_DIMENSION, layer dims stay <= GROUP_LAYER_MAX_DIMENSION.
+  const big = setup({ poolMaxWidth: 65536, poolMaxHeight: 65536 });
+  const hb = big.comp.beginGroup({
+    opacity: 1,
+    bounds: [100, 50, 80, 40],
+    filter: 'blur(1e9px)',
+  });
+  assert.ok(hb.layerRect.width <= GROUP_LAYER_MAX_DIMENSION);
+  assert.ok(hb.layerRect.height <= GROUP_LAYER_MAX_DIMENSION);
+  big.comp.endGroup(hb);
+
+  assert.equal(acquireSizes.length, 2);
+  assert.ok(acquireSizes.every(([w, h]) => w <= 2048 && h <= 2048));
+  assert.equal(comp.getStackDepth(), 0);
+  assert.equal(pool.getStats().inUse, 0);
+  assert.equal(big.pool.getStats().inUse, 0);
+  assert.deepEqual(env.errors, []);
+  assert.deepEqual(big.env.errors, []);
+});
+
+test('m1045 P2-2: clipRect excludes/cuts content: disjoint fails closed, partial cut enforced by FBO and composite scissor', () => {
+  const { env, pool, comp, acquireSizes } = setup();
+  // Disjoint from content (overlapping only halo) -> fail closed, zero acquires.
+  assert.throws(() => comp.beginGroup({
+    opacity: 0.5,
+    bounds: [100, 50, 80, 40],
+    children: [{ bounds: [100, 50, 80, 40], filter: 'drop-shadow(0 10px 30px red)' }],
+    clipRect: [200, 50, 50, 40],
+  }), RangeError);
+  assert.equal(acquireSizes.length, 0);
+  assert.equal(comp.getStackDepth(), 0);
+  assert.equal(pool.getStats().inUse, 0);
+
+  // Partial cut of content ([150, 50, 80, 40] cuts content [100,50,80,40] at x=150):
+  // backing layer shrinks to the intersection AND composite enforces scissor at the clip.
+  const h = comp.beginGroup({
+    opacity: 0.5,
+    bounds: [100, 50, 80, 40],
+    children: [{ bounds: [100, 50, 80, 40], filter: 'drop-shadow(0 10px 30px red)' }],
+    clipRect: [150, 50, 80, 40],
+  });
+  assert.deepEqual(h.layerRect, { x: 150, y: 50, width: 80, height: 40 },
+    'layer covers expanded paint ∩ clip (halo on right kept inside clip, left of 150 clipped)');
+  assert.ok(h.layerRect.x === 150 && h.quadSizePx !== null,
+    'clipped backing store keeps its own origin/size instead of silently resetting to legacy parent rect');
+  assert.deepEqual(h.contentOffsetPx, [-50, 0], 'content offset reflects content cut inside the backing layer');
+  comp.endGroup(h);
+
+  const draw = env.lastDraw();
+  assert.equal(draw.scissorTest, true, 'SCISSOR_TEST enabled during composite drawArrays');
+  // Root viewport is [0, 0, 800, 600]; clip [150,50,80,40] -> winX 150..230, winY = 600-90=510 .. 600-50=550.
+  const scissorCalls = env.callsTo('scissor').map((c) => c.args);
+  assert.ok(scissorCalls.some(([x, y, w, hh]) => x === 150 && y === 510 && w === 80 && hh === 40),
+    `clip scissor [150, 510, 80, 40] issued before draw (got ${JSON.stringify(scissorCalls)})`);
+  assert.deepEqual(env.state.scissorBox, [0, 0, 800, 600], 'caller scissor box restored after endGroup');
+  assert.equal(env.state.enabled.has(env.gl.SCISSOR_TEST), false, 'caller SCISSOR_TEST flag restored');
+  assert.equal(pool.getStats().inUse, 0);
+  assert.deepEqual(env.errors, []);
+});
+
+test('m1045 P2-2b: already-active caller scissor is intersected, never widened, at composite time', () => {
+  const { env, pool, comp } = setup();
+  // Root viewport [0,0,800,600]; caller scissor [120, 490, 30, 40].
+  env.gl.scissor(120, 490, 30, 40);
+  env.gl.enable(env.gl.SCISSOR_TEST);
+  const h = comp.beginGroup({
+    opacity: 0.5,
+    bounds: [100, 50, 80, 40],
+    clipRect: [110, 60, 60, 30],
+  });
+  comp.endGroup(h);
+  const draw = env.lastDraw();
+  assert.equal(draw.scissorTest, true);
+  const scissorCalls = env.callsTo('scissor').map((c) => c.args);
+  // clip window box: x 110..170, y 510..540; caller scissor x 120..150, y 490..530 -> intersection x 120..150, y 510..530.
+  assert.ok(scissorCalls.some(([x, y, w, hh]) => x === 120 && y === 510 && w === 30 && hh === 20),
+    `intersected scissor issued (got ${JSON.stringify(scissorCalls)})`);
+  assert.deepEqual(env.state.scissorBox, [120, 490, 30, 40]);
+  assert.equal(env.state.enabled.has(env.gl.SCISSOR_TEST), true);
+  assert.equal(pool.getStats().inUse, 0);
+  assert.deepEqual(env.errors, []);
+});
+
+test('m1045 P2-3: inset box-shadow contributes zero outset and never expands the layer', () => {
+  assert.deepEqual(computeGroupPaintBounds(PARENT,
+    [{ bounds: [100, 50, 80, 40], boxShadow: 'inset 0 10px 30px red' }]), PARENT);
+  assert.deepEqual(computeGroupPaintBounds(PARENT,
+    [{ bounds: [100, 50, 80, 40], boxShadow: '0 10px 30px rgba(0, 0, 0, 0.5) inset' }]), PARENT);
+  assert.deepEqual(computeGroupPaintBounds(PARENT,
+    [{ bounds: [100, 50, 80, 40], boxShadow: { offsetX: 0, offsetY: 10, blur: 30, inset: true } }]), PARENT);
+
+  // Mixed list: inset shadow + small outer shadow -> only outer shadow expands.
+  const mixed = computeGroupPaintBounds(PARENT, [{
+    bounds: [100, 50, 80, 40],
+    boxShadow: 'inset 0 10px 30px red, 2px 2px 4px blue',
+  }]);
+  const outerOnly = computeGroupPaintBounds(PARENT, [{
+    bounds: [100, 50, 80, 40],
+    boxShadow: '2px 2px 4px blue',
+  }]);
+  assert.deepEqual(mixed, outerOnly);
+  assert.ok(parseShadowOutset('0 10px 30px red') > 0, 'non-box shadows do not treat inset specially');
+
+  const { comp, pool, env } = setup();
+  const h = comp.beginGroup({
+    opacity: 0.5,
+    bounds: [100, 50, 80, 40],
+    children: [{ bounds: [100, 50, 80, 40], boxShadow: 'inset 0 10px 30px red' }],
+  });
+  assert.deepEqual(h.layerRect, { x: 100, y: 50, width: 80, height: 40 });
+  assert.equal(h.quadSizePx, null, 'inset-only child does not create an extended quad');
+  comp.endGroup(h);
+  assert.equal(pool.getStats().inUse, 0);
+  assert.deepEqual(env.errors, []);
+});
+
+test('m1045 P2-4: comma-separated multi-shadow lists split outside parens and take max per-shadow outset', () => {
+  const single = parseShadowOutsetInput('0 10px 30px rgba(0, 0, 0, 0.5)');
+  assert.deepEqual(single, { offsetX: 0, offsetY: 10, blur: 30, spread: 0 });
+
+  const list = parseShadowOutset('0 10px 30px rgb(0, 0, 0), 5px 5px 10px blue');
+  assert.equal(list, Math.max(55, parseShadowOutset('5px 5px 10px blue')));
+  assert.equal(list, 55);
+
+  // Under-expansion case from review: small first shadow, large second blur.
+  const smallFirst = computeGroupPaintBounds(PARENT, [{
+    bounds: [100, 50, 80, 40],
+    boxShadow: '1px 1px 2px red, 0 20px 100px blue',
+  }]);
+  const secondOnly = computeGroupPaintBounds(PARENT, [{
+    bounds: [100, 50, 80, 40],
+    boxShadow: '0 20px 100px blue',
+  }]);
+  assert.deepEqual(smallFirst, secondOnly, 'max over list matches the largest shadow');
+  assert.ok(smallFirst.height > 40 + 100, 'large second blur is not misparsed as spread of first');
+
+  const textMulti = computeGroupPaintBounds(PARENT, [{
+    bounds: [100, 50, 80, 40],
+    textShadow: '0 0 2px #fff, 3px -4px 12px rgba(0, 0, 0, 0.3)',
+  }]);
+  assert.deepEqual(textMulti, computeGroupPaintBounds(PARENT, [{
+    bounds: [100, 50, 80, 40],
+    textShadow: '3px -4px 12px rgba(0, 0, 0, 0.3)',
+  }]));
+});
+
+test('m1045 P2-5: hostile top-level filter/children/clipRect getters do not leak raw host errors', () => {
+  const { env, pool, comp, acquireSizes } = setup();
+  for (const key of ['filter', 'children']) {
+    const opts = { opacity: 0.5, bounds: [100, 50, 80, 40] };
+    Object.defineProperty(opts, key, {
+      get() { throw new Error('evil_' + key); },
+    });
+    const h = comp.beginGroup(opts);
+    assert.deepEqual(h.layerRect, { x: 100, y: 50, width: 80, height: 40 },
+      `hostile opts.${key} degrades to legacy layer`);
+    assert.equal(h.quadSizePx, null);
+    comp.endGroup(h);
+  }
+  // Hostile clipRect fails closed with RangeError (never silently unclipped).
+  const badClip = { opacity: 0.5, bounds: [100, 50, 80, 40] };
+  Object.defineProperty(badClip, 'clipRect', {
+    get() { throw new Error('evil_clip'); },
+  });
+  assert.throws(() => comp.beginGroup(badClip), RangeError);
+
+  assert.equal(comp.getStackDepth(), 0);
+  assert.equal(pool.getStats().inUse, 0);
+  assert.equal(acquireSizes.length, 2, 'only the two degraded legacy groups acquired FBOs');
+  assert.deepEqual(env.errors, []);
 });
