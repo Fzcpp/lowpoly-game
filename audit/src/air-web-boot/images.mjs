@@ -425,6 +425,22 @@ function positiveRequestDimension(value) {
   return Number.isFinite(n) && n > 0 ? n : null;
 }
 
+function safeRequestDimension(request, key) {
+  try {
+    return positiveRequestDimension(request && request[key]);
+  } catch {
+    return null;
+  }
+}
+
+function safeImageDimension(image, key) {
+  try {
+    return positiveDimension(image && image[key]);
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Create the air-svg raster cache decodeImage adapter. See the module header.
  */
@@ -508,9 +524,18 @@ export function createSvgImageDecoder(options = {}) {
           } catch (err) {
             done(err);
           }
+          // A cached image may already be complete before the handlers run;
+          // settle from `complete` (proven by positive natural size) instead
+          // of waiting for a load event that already fired.
+          try {
+            if (img.complete === true
+              && positiveDimension(img.naturalWidth) !== null) {
+              done(null);
+            }
+          } catch { /* keep waiting for the load/error handlers */ }
         });
-        const reqW = positiveRequestDimension(meta.width);
-        const reqH = positiveRequestDimension(meta.height);
+        const reqW = safeRequestDimension(meta, 'width');
+        const reqH = safeRequestDimension(meta, 'height');
         let decoded = null;
         let decodeError = null;
         if (env && typeof env.createImageBitmap === 'function') {
@@ -520,10 +545,15 @@ export function createSvgImageDecoder(options = {}) {
             decodeError = err;
           }
         }
-        let normalized = decoded ? normalizeDecodedImage(decoded, meta) : null;
+        let normalized = null;
+        try {
+          normalized = decoded ? normalizeDecodedImage(decoded, meta) : null;
+        } catch (err) {
+          if (decodeError === null) decodeError = err;
+        }
         if (!normalized) {
-          const natW = positiveDimension(img.naturalWidth);
-          const natH = positiveDimension(img.naturalHeight);
+          const natW = safeImageDimension(img, 'naturalWidth');
+          const natH = safeImageDimension(img, 'naturalHeight');
           if (natW !== null && natH !== null) {
             normalized = { image: img, width: Math.trunc(natW), height: Math.trunc(natH) };
           } else if (reqW !== null && reqH !== null) {

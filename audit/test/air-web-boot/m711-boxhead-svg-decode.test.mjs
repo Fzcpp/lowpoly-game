@@ -45,6 +45,25 @@ function svgDataUrl(markup) {
 
 // Fake off-DOM image element: assigning `src` starts the load; handlers fire
 // on a microtask exactly like the real asynchronous load event.
+function makeCachedFakeImageClass(behavior = {}) {
+  const instances = [];
+  class FakeImage {
+    constructor() {
+      this.onload = null;
+      this.onerror = null;
+      this.naturalWidth = behavior.naturalWidth === undefined ? 24 : behavior.naturalWidth;
+      this.naturalHeight = behavior.naturalHeight === undefined ? 24 : behavior.naturalHeight;
+      this.complete = true;
+      instances.push(this);
+    }
+
+    set src(value) { this._src = value; }
+
+    get src() { return this._src || ''; }
+  }
+  return { FakeImage, instances };
+}
+
 function makeFakeImageClass(behavior = {}) {
   const instances = [];
   class FakeImage {
@@ -189,4 +208,41 @@ test('m711: boxhead icon + logo shapes rasterize end-to-end when Blob bitmaps ar
   assert.ok(logo.key.includes('34.2x18.7@1'), 'logo cache key carries fractional viewBox size');
   assert.equal(decoder.getStats().imageElement, 4);
   assert.equal(decoder.getStats().failed, 0);
+});
+
+test('m711: already-complete cached <img> (no load event) still decodes', async () => {
+  const { FakeImage, instances } = makeCachedFakeImageClass({ naturalWidth: 24, naturalHeight: 24 });
+  const decoder = createSvgImageDecoder({ env: { Image: FakeImage } });
+  const result = await decoder(svgDataUrl(bhIcon('play')), { width: 24, height: 24, dpr: 1 });
+  assert.equal(result.image, instances[0]);
+  assert.equal(result.width, 24);
+  assert.equal(decoder.getStats().imageElement, 1);
+});
+
+test('m711: hostile env getters degrade to window.Image / requested size', async () => {
+  const { FakeImage } = makeFakeImageClass({ naturalWidth: 0, naturalHeight: 0 });
+  const env = { window: { Image: FakeImage } };
+  Object.defineProperty(env, 'Image', { get() { throw new Error('hostile Image getter'); } });
+  const decoder = createSvgImageDecoder({ env });
+  const request = {};
+  Object.defineProperty(request, 'width', { get() { throw new Error('hostile width getter'); } });
+  Object.defineProperty(request, 'height', { value: 24 });
+  await assert.rejects(
+    decoder(svgDataUrl(bhIcon('play')), request),
+    /svg image decode failed/,
+  );
+  const ok = await decoder(svgDataUrl(bhIcon('play')), { width: 24, height: 24, dpr: 1 });
+  assert.equal(ok.width, 24);
+  assert.equal(ok.height, 24);
+});
+
+test('m711: throwing <img> constructor fails closed without corrupting stats', async () => {
+  class ThrowingImage { constructor() { throw new Error('image constructor unavailable'); } }
+  const decoder = createSvgImageDecoder({ env: { Image: ThrowingImage } });
+  await assert.rejects(
+    decoder(svgDataUrl(bhIcon('play')), { width: 24, height: 24, dpr: 1 }),
+    /svg image decode failed: image constructor unavailable/,
+  );
+  assert.equal(decoder.getStats().failed, 1);
+  assert.equal(decoder.getStats().imageElement, 0);
 });
