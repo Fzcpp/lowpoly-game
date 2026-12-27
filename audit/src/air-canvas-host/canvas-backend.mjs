@@ -19,6 +19,27 @@
 // TO_DATA_URL_UNSUPPORTED error. options.preferOffscreen === true restores the legacy
 // OffscreenCanvas-first ordering; options.createRealCanvas(width, height, element)
 // supplies the real-canvas factory directly.
+//
+// Sizing contract (M582):
+// - Backing size always follows the element width/height attributes (or reflected
+//   properties), never CSS layout size. Explicit 0 clamps to a 1px backing; each such
+//   clamp is counted in the zeroClampedSyncs stat so 1x1 degeneration is observable.
+// - getDirtyVersion(element) syncs the tracked size before answering, so an
+//   attribute-only resize bumps the version exactly once even without an intervening
+//   getContext/toDataURL/syncElement call; repeated reads are idempotent. The sync
+//   compares against the record's last-synced dimensions as well as the backing, so
+//   a resize of an adopted host canvas (where the element mutation already resized
+//   the backing) is observed too. WebGL2
+//   passthrough records are exempt: a version read never resizes their (possibly
+//   shared) GL canvas, whose drawing buffer WebGL owns.
+// - options.adoptHostCanvasElement === true lets a real host canvas passed as the
+//   element be adopted as its own backing (browser HTMLCanvasElement and
+//   WeChat-style host canvases alike; no factory mint, no FACTORY_MISSING).
+//   Air-vnode VElement canvases are detected specifically (an `_attrs` Map or a
+//   VirtualDocument ownerDocument) and are never adopted; they keep the
+//   factory-minted backing. Default off: adoption never happens.
+// - options.wrapContexts === false returns the raw 2D context: mutations through it
+//   do not advance getDirtyVersion, so version-based presenters must keep wrapping.
 
 import { CANVAS_HOST_ERROR_CODES as CODES, createCanvasHostError } from './errors.mjs';
 
@@ -155,6 +176,26 @@ function looksLikeCanvasElement(value) {
 
 function isHostCanvasLike(value) {
   return isObjectLike(value) && typeof value.getContext === 'function';
+}
+
+// Air-vnode VElement detection for the adoption branch only. Real host canvases
+// must NOT match: a browser HTMLCanvasElement carries ownerDocument +
+// getAttribute but its document has no `_canvasBackend` slot, and a WeChat-style
+// host canvas has neither ownerDocument nor getAttribute. A VElement always has
+// an `_attrs` Map (createVirtualCanvasElement mimics the same shape) and, once
+// attached to a VirtualDocument, an ownerDocument holding `_canvasBackend`.
+function isAirVnodeElementLike(value) {
+  if (!isObjectLike(value)) return false;
+  if (value.__airHostCanvas === true) return false;
+  if (value._attrs && typeof value._attrs.get === 'function') return true;
+  if (value.attributes && typeof value.attributes.get === 'function') return true;
+  let doc = null;
+  try {
+    doc = value.ownerDocument;
+  } catch {
+    return false;
+  }
+  return !!doc && typeof doc === 'object' && '_canvasBackend' in doc;
 }
 
 function isVirtualElementLike(value) {
@@ -298,6 +339,7 @@ export function createCanvasBackend(options = {}) {
   const realCanvasFactory = resolveRealCanvasFactory(opts, env);
 
   const getWebGL2 = resolveWebGL2Getter(opts);
+  const adoptHostCanvasElement = opts.adoptHostCanvasElement === true;
   const wrapContexts = opts.wrapContexts !== false;
   const defaultContextAttributes = isObjectLike(opts.contextAttributes) ? { ...opts.contextAttributes } : {};
   const strictErrors = opts.strictErrors === true;
@@ -311,6 +353,7 @@ export function createCanvasBackend(options = {}) {
   let hostCanvasesCreated = 0;
   let sizeSyncs = 0;
   let resizeClears = 0;
+  let zeroClampedSyncs = 0;
   let webgl2Requests = 0;
   let webgl2Passthroughs = 0;
   let toDataURLCalls = 0;
@@ -359,6 +402,18 @@ export function createCanvasBackend(options = {}) {
 
   function ensureHostCanvas(rec, width, height, operation) {
     if (rec.hostCanvas) {
+      syncHostCanvasSize(rec, width, height, operation);
+      return rec.hostCanvas;
+    }
+    if (adoptHostCanvasElement && isHostCanvasLike(rec.element) && !isAirVnodeElementLike(rec.element)) {
+      rec.hostCanvas = rec.element;
+      rec.directHostCanvas = true;
+      hostCanvasesCreated += 1;
+      try {
+        Object.defineProperty(rec.hostCanvas, '__airHostCanvas', { value: true, configurable: true, enumerable: false });
+      } catch {
+        rec.hostCanvas.__airHostCanvas = true;
+      }
       syncHostCanvasSize(rec, width, height, operation);
       return rec.hostCanvas;
     }
@@ -415,9 +470,22 @@ export function createCanvasBackend(options = {}) {
     const hostCanvas = rec.hostCanvas;
     const targetW = Math.max(1, Math.round(width));
     const targetH = Math.max(1, Math.round(height));
+    if ((targetW !== width || targetH !== height) && (width <= 0 || height <= 0)) {
+      zeroClampedSyncs += 1;
+    }
     const curW = readBackingDimension(hostCanvas, 'width');
     const curH = readBackingDimension(hostCanvas, 'height');
-    const sizeChanged = curW !== targetW || curH !== targetH || !rec.sizeInitialized;
+    const trackedChanged = rec.sizeInitialized && (rec.width !== targetW || rec.height !== targetH);
+    const sizeChanged = curW !== targetW || curH !== targetH || !rec.sizeInitialized || trackedChanged;
+    // An adopted host canvas (hostCanvas === element) already resized/cleared itself
+    // when the element was mutated, so count the tracked change as a resize clear
+    // even when no backing write is needed below.
+    const hostResizedItself = trackedChanged && curW === targetW && curH === targetH;
+
+    if (hostResizedItself) {
+      sizeSyncs += 1;
+      resizeClears += 1;
+    }
 
     if (curW !== targetW || curH !== targetH) {
       try {
@@ -774,7 +842,14 @@ export function createCanvasBackend(options = {}) {
     assertUsable('getDirtyVersion');
     if (!isObjectLike(canvasElOrInput)) return null;
     const rec = records.get(canvasElOrInput);
-    if (rec) return rec.dirtyVersion;
+    if (rec) {
+      // WebGL2 passthrough records (same exclusion as the toDataURL webgl2 branch):
+      // never resize their possibly-shared GL canvas from a read-only version query.
+      if (rec.hostCanvas && !(rec.webgl2Context && !rec.context2d)) {
+        syncHostCanvasSize(rec, readDimension(rec.element, 'width'), readDimension(rec.element, 'height'), 'getDirtyVersion');
+      }
+      return rec.dirtyVersion;
+    }
     if (typeof canvasElOrInput.__drawVersion === 'function') {
       try {
         return canvasElOrInput.__drawVersion();
@@ -839,6 +914,7 @@ export function createCanvasBackend(options = {}) {
       trackedElements: allRecords.size,
       sizeSyncs,
       resizeClears,
+      zeroClampedSyncs,
       webgl2Requests,
       webgl2Passthroughs,
       unsupportedKindRequests,
