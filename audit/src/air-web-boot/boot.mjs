@@ -913,6 +913,14 @@ export function createAirGameBoot(input = {}) {
     compositeSnapshotCalls: 0,
     compositeBackdropRuns: 0,
     loopTicks: 0,
+    // M840: per-tick game-drain honesty counters. `drainedCallbacks`/
+    // `drainedFrames` aggregate every presented tick's drain (immediate,
+    // split-point and fallback alike) so a `sharedGlPresentedFrames` total
+    // can no longer mask ticks whose game pass invoked nothing. Gated and
+    // aborted ticks never drain and never count here.
+    drainedCallbacks: 0,
+    drainedFrames: 0,
+    emptyDrainFrames: 0,
     modeSwitches: 0,
     mediaGatedFrames: 0,
     mediaGateTimeouts: 0,
@@ -3790,6 +3798,17 @@ export function createAirGameBoot(input = {}) {
         }
       }
       const rendered = !!(assemblyResult && assemblyResult.rendered === true);
+      // M840: aggregate this tick's drain into the honesty counters exactly
+      // once per presented tick (immediate, split-point and fallback drains
+      // all funnel through `drain`). Gated ticks returned earlier and
+      // aborted/disposed ticks return above, so neither inflates the totals.
+      // A presented tick that invoked nothing is an empty drain — visible
+      // here instead of being masked by sharedGlPresentedFrames.
+      if (rendered) {
+        stats.drainedFrames += 1;
+        stats.drainedCallbacks += drain.invoked;
+        if (drain.invoked <= 0) stats.emptyDrainFrames += 1;
+      }
       if (rendered) {
         renderedFrames += 1;
         if (resolvedMode === 'webgl2-3d') {
@@ -4947,6 +4966,14 @@ export function createAirGameBoot(input = {}) {
         presentedFrames: stats.presentedFrames,
         sharedGlFrames: stats.sharedGlFrames,
         sharedGlPresentedFrames: stats.presentedFrames + stats.sharedGlFrames,
+        // M840: aggregated per-tick game drains over presented ticks.
+        // `drainedFrames` counts presented ticks, `drainedCallbacks` the
+        // total game rAF callbacks they invoked, `emptyDrainFrames` the
+        // presented ticks that invoked none — the drain-starvation signal
+        // sharedGlPresentedFrames alone cannot express.
+        drainedCallbacks: stats.drainedCallbacks,
+        drainedFrames: stats.drainedFrames,
+        emptyDrainFrames: stats.emptyDrainFrames,
         presentSkipped: stats.presentSkipped,
         presentErrors: stats.presentErrors,
         compositeCalls: stats.compositeCalls,
