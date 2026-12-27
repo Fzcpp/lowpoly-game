@@ -1309,7 +1309,10 @@ export function normalizeTextShadowLayers(raw) {
 // premultiply, so nested/string fills premultiply copies correctly.
 export function expandGlyphTextShadowSpecs(spec) {
   if (!spec || typeof spec !== 'object' || Array.isArray(spec) || ArrayBuffer.isView(spec)) return [spec];
-  const inner = spec.fields && typeof spec.fields === 'object' ? spec.fields : null;
+  let inner = null;
+  try {
+    inner = spec.fields && typeof spec.fields === 'object' ? spec.fields : null;
+  } catch (_e) { inner = null; }
   const pickOuter = (key) => {
     try {
       if (hasOwn(spec, key) && spec[key] !== undefined) return spec[key];
@@ -1414,7 +1417,18 @@ export function expandGlyphTextShadowSpecs(spec) {
   for (let i = layers.length - 1; i >= 0; i -= 1) {
     const layer = layers[i];
     const grow = layer.blur;
-    const copy = { ...spec };
+    // M700 R3: spread invokes every own-enumerable getter, so an accessor
+    // spec — even on a key irrelevant to expansion — must degrade this spec
+    // to the identity/no-expansion path instead of throwing out of the
+    // batch/draw path (same degrade contract as the rect/alpha/layers
+    // guards above and the M629 stroke hostiles in createInstanceFields).
+    let copy = null;
+    try {
+      copy = { ...spec };
+    } catch (_e) {
+      return [spec];
+    }
+    if (copy === null || typeof copy !== 'object') return [spec];
     delete copy.textShadow;
     delete copy.textShadows;
     delete copy.textStroke;
@@ -1422,7 +1436,13 @@ export function expandGlyphTextShadowSpecs(spec) {
     delete copy.strokeColor;
     delete copy.sdfRadiusPx;
     if (copy.fields && typeof copy.fields === 'object') {
-      const fieldsCopy = { ...copy.fields };
+      let fieldsCopy = null;
+      try {
+        fieldsCopy = { ...copy.fields };
+      } catch (_e) {
+        return [spec];
+      }
+      if (fieldsCopy === null || typeof fieldsCopy !== 'object') return [spec];
       delete fieldsCopy.textStroke;
       delete fieldsCopy.textShadow;
       delete fieldsCopy.textShadows;

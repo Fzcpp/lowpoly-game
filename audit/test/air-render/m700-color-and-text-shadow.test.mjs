@@ -326,3 +326,56 @@ test('M700 R2 fill alpha: string and fields-nested fills premultiply copies; nes
   assert.equal(xywh.length, 2, 'x/y/w/h rect expands');
   closeArray(xywh[0].rect, [13, 21, 20, 24], 0, 'xywh copy shifted');
 });
+
+// M700 R3 (rev3-m700-r2 P2): the per-layer copy construction used object
+// spread outside any try/catch, so an enumerable throwing getter on ANY
+// spec key made expandGlyphTextShadowSpecs throw out of the batch/draw path
+// instead of degrading to the identity/no-expansion contract the M629
+// stroke guards already honor. Every hostile shape must pass through as
+// the untouched fill spec (length 1, identity).
+test('M700 R3 hostile getters: expand degrades to identity, never throws', () => {
+  const layer = [{ x: 1, y: 0, blur: 0, color: [0, 0, 0, 1] }];
+  const boom = () => { throw new Error('hostile getter'); };
+  const hostileOuterKeys = [
+    'strokeWidth', 'strokeColor', 'textStroke', 'sdfRadiusPx', 'flags',
+    'aParams', 'aExtra', 'aBorderColor', 'color', 'opacity', 'aUVRect',
+    'texturePage', 'customUnrelatedKey',
+  ];
+  for (const key of hostileOuterKeys) {
+    const spec = glyphSpec({ textShadow: layer });
+    Object.defineProperty(spec, key, { enumerable: true, configurable: true, get: boom });
+    let out;
+    assert.doesNotThrow(() => { out = expandGlyphTextShadowSpecs(spec); }, `outer ${key} getter`);
+    assert.equal(out.length, 1, `outer ${key}: degrades to single fill instance`);
+    assert.equal(out[0], spec, `outer ${key}: identity pass-through`);
+  }
+  // fields-nested hostiles (spec.fields itself, and throwing fields keys).
+  const fieldsHostiles = [null, 'textStroke', 'strokeWidth', 'color'];
+  for (const key of fieldsHostiles) {
+    const spec = glyphSpec({ textShadow: layer, fields: { color: [1, 1, 1, 1] } });
+    if (key === null) {
+      Object.defineProperty(spec, 'fields', { enumerable: true, configurable: true, get: boom });
+    } else {
+      Object.defineProperty(spec.fields, key, { enumerable: true, configurable: true, get: boom });
+    }
+    let out;
+    assert.doesNotThrow(() => { out = expandGlyphTextShadowSpecs(spec); }, `fields ${String(key)} getter`);
+    assert.equal(out.length, 1, `fields ${String(key)}: degrades to single fill instance`);
+    assert.equal(out[0], spec, `fields ${String(key)}: identity pass-through`);
+  }
+  // Non-enumerable hostiles are invisible to spread and keep expanding.
+  const hidden = glyphSpec({ textShadow: layer, strokeWidth: 2, strokeColor: [0, 1, 0, 1] });
+  Object.defineProperty(hidden, 'strokeWidth', { enumerable: false, configurable: true, get: boom });
+  const hiddenOut = expandGlyphTextShadowSpecs(hidden);
+  assert.equal(hiddenOut.length, 2, 'non-enumerable throwing getter still expands');
+  assert.deepEqual(createInstanceFields(hiddenOut[0]).aExtra, [0, 0, 0, 0]);
+  // The degrade also holds through the batcher's expansion counting/writing
+  // for an accessor on a key the fill path never reads (expand is the only
+  // consumer) — one fill instance, no throw.
+  const bad = glyphSpec({ textShadow: layer });
+  Object.defineProperty(bad, 'customUnrelatedKey', { enumerable: true, configurable: true, get: boom });
+  const batcher = new RenderBatcher();
+  assert.doesNotThrow(() => batcher.push(bad));
+  assert.equal(batcher.instanceCount, 1, 'hostile spec pushes one fill instance only');
+  assert.equal(batcher.build().count, 1);
+});
