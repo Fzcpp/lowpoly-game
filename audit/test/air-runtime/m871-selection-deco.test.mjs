@@ -384,6 +384,187 @@ test('M871 wavy paints a zigzag band of BOX bars with the declared style/color',
   assert.ok(plan.textDecorations.every((entry) => entry.style === 'wavy'));
 });
 
+test('M871 run/node selection given as a range array selects only that range (round-1 P1-1)', () => {
+  // A range-valued `selection` is a range, never a whole-run selection.
+  const runRange = makeScene({
+    provider: (node) => (node.nodeType !== 3 ? null : {
+      runs: [{
+        text: 'ABCD',
+        rect: [0, 0, 40, 20],
+        selection: [1, 3],
+        glyphs: [glyphQuad(0), glyphQuad(10), glyphQuad(20), glyphQuad(30)],
+      }],
+    }),
+  });
+  const runPlan = build(runRange);
+  assert.deepEqual(selectionItems(runPlan).map((h) => h.rect), [[10, 0, 20, 20]]);
+  assert.deepEqual(glyphItems(runPlan).map((g) => g.selected === true), [false, true, true, false]);
+  assert.deepEqual(runPlan.selectionHighlights.map((h) => h.rect), [[10, 0, 20, 20]]);
+
+  // Same shape at the node level.
+  const nodePlan = build(makeScene({ textNodeExtra: { selection: [1, 3] } }));
+  assert.deepEqual(selectionItems(nodePlan).map((h) => h.rect), [[10, 0, 20, 20]]);
+  assert.deepEqual(glyphItems(nodePlan).map((g) => g.selected === true), [false, true, true, false]);
+
+  // Object form { start, end } is a range too; scalar `selection: true` stays whole-run.
+  const objectRange = makeScene({
+    provider: (node) => (node.nodeType !== 3 ? null : {
+      runs: [{
+        text: 'ABCD',
+        rect: [0, 0, 40, 20],
+        selection: { start: 1, end: 3 },
+        glyphs: [glyphQuad(0), glyphQuad(10), glyphQuad(20), glyphQuad(30)],
+      }],
+    }),
+  });
+  assert.deepEqual(selectionItems(build(objectRange)).map((h) => h.rect), [[10, 0, 20, 20]]);
+
+  const glyphRange = makeScene({
+    provider: (node) => (node.nodeType !== 3 ? null : {
+      runs: [{
+        text: 'ABCD',
+        rect: [0, 0, 40, 20],
+        glyphs: [
+          glyphQuad(0, 10, { selection: [0, 1] }),
+          glyphQuad(10),
+          glyphQuad(20),
+          glyphQuad(30),
+        ],
+      }],
+    }),
+  });
+  const glyphPlan = build(glyphRange);
+  assert.equal(selectionItems(glyphPlan).length, 0, 'a glyph-level range must not flag the glyph');
+  assert.ok(glyphItems(glyphPlan).every((g) => g.selected === undefined));
+});
+
+function makeLinesScene({ lines, resultExtra = {}, text = 'ABCD', textRect = { x: 0, y: 0, width: 100, height: 20 } }) {
+  const textNode = { nodeType: 3, nodeId: 10, textContent: text };
+  const box = { nodeId: 2, tagName: 'DIV', childNodes: [textNode] };
+  const root = { nodeId: 1, tagName: 'DIV', childNodes: [box] };
+  const rects = new Map([
+    [root, { x: 0, y: 0, width: 200, height: 80 }],
+    [box, { x: 0, y: 0, width: 60, height: 40 }],
+    [textNode, textRect],
+  ]);
+  return buildRenderPlan({
+    root,
+    styleOf: (node) => (node === box ? { color: [1, 1, 1, 1], fontSize: 20 } : {}),
+    layoutOf: (node) => rects.get(node) || null,
+    textRunsProvider: (node) => (node.nodeType !== 3 ? null : { lines, rect: { width: 40, height: 20 }, ...resultExtra }),
+    viewport: { width: 300, height: 200 },
+  });
+}
+
+function lineGlyph(x, i, extra = {}) {
+  return {
+    x,
+    advancePx: 10,
+    codePoint: 65 + i,
+    uvs: [x / 100, 0, (x + 10) / 100, 1],
+    textureRef: 3,
+    ...extra,
+  };
+}
+
+test('M871 {lines} layout-result path carries per-glyph flags and line ranges (round-1 P1-2)', () => {
+  // Per-glyph `selected: true` flags (undeclared on the other glyphs) survive
+  // the lines flattening and paint exactly those glyphs.
+  const flagged = makeLinesScene({
+    lines: [{
+      y: 0,
+      height: 20,
+      glyphs: [
+        lineGlyph(0, 0),
+        lineGlyph(10, 1, { selected: true }),
+        lineGlyph(20, 2, { selected: true }),
+        lineGlyph(30, 3),
+      ],
+    }],
+  });
+  assert.deepEqual(selectionItems(flagged).map((h) => h.rect), [[10, 0, 20, 20]]);
+  assert.deepEqual(glyphItems(flagged).map((g) => g.selected === true), [false, true, true, false]);
+
+  // Explicit true/false flags behave the same.
+  const explicit = makeLinesScene({
+    lines: [{
+      y: 0,
+      height: 20,
+      glyphs: [0, 1, 2, 3].map((i) => lineGlyph(i * 10, i, { selected: i >= 1 && i <= 2 })),
+    }],
+  });
+  assert.deepEqual(selectionItems(explicit).map((h) => h.rect), [[10, 0, 20, 20]]);
+
+  // A line-level range is re-based onto the flattened glyph list.
+  const lineRange = makeLinesScene({
+    lines: [{
+      y: 0,
+      height: 20,
+      selectionRange: [1, 3],
+      glyphs: [0, 1, 2, 3].map((i) => lineGlyph(i * 10, i)),
+    }],
+  });
+  assert.deepEqual(selectionItems(lineRange).map((h) => h.rect), [[10, 0, 20, 20]]);
+  assert.deepEqual(glyphItems(lineRange).map((g) => g.selected === true), [false, true, true, false]);
+
+  // Two lines, each with its own range: the second range shifts forward by
+  // the surviving glyphs flattened from the first line.
+  const twoLines = makeLinesScene({
+    text: 'ABAB',
+    textRect: { x: 0, y: 0, width: 20, height: 40 },
+    lines: [
+      { y: 0, height: 20, selectionRange: [0, 1], glyphs: [lineGlyph(0, 0), lineGlyph(10, 1)] },
+      { y: 20, height: 20, selectionRange: [1, 2], glyphs: [lineGlyph(0, 0), lineGlyph(10, 1)] },
+    ],
+  });
+  assert.deepEqual(selectionItems(twoLines).map((h) => h.rect), [[0, 0, 10, 20], [10, 20, 10, 20]]);
+  assert.deepEqual(glyphItems(twoLines).map((g) => g.selected === true), [true, false, false, true]);
+
+  // The top-level whole-result range still applies as before.
+  const wholeResult = makeLinesScene({
+    resultExtra: { selectionRange: [1, 3] },
+    lines: [{ y: 0, height: 20, glyphs: [0, 1, 2, 3].map((i) => lineGlyph(i * 10, i)) }],
+  });
+  assert.deepEqual(selectionItems(wholeResult).map((h) => h.rect), [[10, 0, 20, 20]]);
+});
+
+test('M871 ellipsis-truncated run paints only the in-bounds part of a selection range (round-1 P2)', () => {
+  // M850 ellipsis scene (10 glyphs x 10px, 60px clamped box: prefix ABCDE +
+  // ellipsis) with a run range reaching past the surviving prefix: only the
+  // in-bounds selected prefix glyphs paint a highlight; the ellipsis quad and
+  // the dropped tail never do.
+  const scene = makeScene({
+    text: 'ABCDEFGHIJ',
+    containerStyle: { overflowX: 'hidden', whiteSpace: 'nowrap', textOverflow: 'ellipsis' },
+    provider: (node) => (node.nodeType !== 3 ? null : {
+      runs: [{
+        text: 'ABCDEFGHIJ',
+        rect: [0, 0, 100, 20],
+        selectionRange: [3, 9],
+        glyphs: Array.from({ length: 10 }, (_, i) => glyphQuad(i * 10)),
+      }],
+    }),
+  });
+  // The clamped (ellipsized) text box, mirroring the M850 scene layout.
+  const { root, textNode } = scene;
+  const plan = buildRenderPlan({
+    root,
+    styleOf: scene.styleOf,
+    layoutOf: (node) => (node === textNode
+      ? { x: 0, y: 0, width: 60, height: 20, contentW: 60, ellipsis: true }
+      : scene.layoutOf(node)),
+    textRunsProvider: scene.textRunsProvider,
+    viewport: { width: 300, height: 200 },
+  });
+  const glyphs = glyphItems(plan);
+  assert.equal(glyphs.length, 6, 'ABCDE + ellipsis quad');
+  assert.ok(glyphs.every((g) => g.ellipsis === true));
+  // Selected indices 3-8 pre-truncation; surviving prefix glyphs 3-4 paint.
+  assert.deepEqual(selectionItems(plan).map((h) => h.rect), [[30, 0, 20, 20]]);
+  assert.deepEqual(glyphs.map((g) => g.selected === true), [false, false, false, true, true, false]);
+  assert.equal(plan.selectionHighlights.length, 1);
+});
+
 test('M871 preset-record style/color paint through the plan (dotted + explicit color)', () => {
   const scene = makeScene({
     text: 'ABCD',

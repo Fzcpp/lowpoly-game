@@ -171,8 +171,11 @@
  *     from a `selectionStyle` / `'::selection'` style or box-extras declaration (CSS declaration
  *     string or record; the element's own `color`/`backgroundColor` never count). Selected glyphs
  *     arrive via provider metadata — per-glyph `selected` flags (`selected` / `isSelected` /
- *     `selection: true`, any declared flag wins per run), a run/node `selectionRange` `[start, end)`
- *     (code-point indices), or a run/node `selection: true`. Before a run's glyphs, consecutive
+ *     scalar `selection: true`, any declared flag wins per run) or a run/node range —
+ *     `selectionRange` / `selectedRange` `[start, end)` or a range-valued `selection`
+ *     (treated purely as a range, never as a whole-run selection; code-point indices over
+ *     the run's glyphs). The `{ lines }` layout-result path carries per-glyph flags verbatim
+ *     and re-bases each line's range onto the flattened glyph list. Before a run's glyphs, consecutive
  *     selected glyphs on one baseline emit BOX items (role `'selection'`, metadata
  *     `selectionStyle`) in screen px colored by the declared record (nearest ancestor wins, mirroring
  *     text-stroke) or the platform default highlight `[0.2, 0.45, 0.85, 0.45]` when none is declared;
@@ -1961,39 +1964,54 @@ function selectionStyleFromFields(source, currentColor) {
   }
 }
 
-// M871: per-glyph selected flag from host metadata (`selected` / `isSelected`
-// / `inSelection` / `highlighted` booleans, a `selection` boolean/record, or a
-// `state: 'selected'` marker). Returns true/false when declared, undefined else.
-function selectionFlagValue(raw) {
+// M871: resolve which of `raw`'s glyphs are selected. `raw.selection` carries
+// two different meanings, split first: a range array/object (`selectionRangeFromValue`
+// parses it) is a *range*, never a whole-run/per-glyph truth flag — otherwise a
+// run with `selection: [1, 3]` would select the whole run; only a scalar
+// `selection` (`true`/`false`/`'true'`/`'false'`) is a declared flag. Used
+// at glyph level, run level and node level uniformly.
+//    `flag`: declared scalar flag from host metadata (`selected` / `isSelected`
+//      / `inSelection` / `highlighted` / `selectionActive` booleans or strings,
+//      a scalar `selection`, or a `state: 'selected'` marker): `true`/`false`
+//      when declared, `undefined` otherwise.
+//    `range`: normalized `{ start, end }` code-point range from any of
+//      `selectionRange` / `selectedRange` / `selection`, or `null`.
+function selectionInfoOf(raw) {
+  let flag = undefined;
+  let range = null;
   try {
-    if (!raw || typeof raw !== 'object') return undefined;
+    if (!raw || typeof raw !== 'object') return { flag, range };
     for (const key of ['selected', 'isSelected', 'inSelection', 'highlighted', 'selectionActive']) {
       const value = raw[key];
       if (value === undefined || value === null) continue;
-      if (value === true) return true;
-      if (value === false) return false;
+      if (value === true) { flag = true; break; }
+      if (value === false) { flag = false; break; }
       if (typeof value === 'string') {
         const t = value.trim().toLowerCase();
-        if (t === 'true') return true;
-        if (t === 'false') return false;
+        if (t === 'true') { flag = true; break; }
+        if (t === 'false') { flag = false; break; }
       }
     }
-    const sel = raw.selection;
-    if (sel !== undefined && sel !== null) {
-      if (sel === true) return true;
-      if (sel === false) return false;
-      if (typeof sel === 'object') return true;
-      if (typeof sel === 'string') {
+    range = selectionRangeFromValue(raw.selectionRange ?? raw.selectedRange ?? raw.selection);
+    if (flag === undefined) {
+      const sel = raw.selection;
+      if (sel === true) flag = true;
+      else if (sel === false) flag = false;
+      else if (typeof sel === 'string') {
         const t = sel.trim().toLowerCase();
-        if (t === 'true') return true;
-        if (t === 'false') return false;
+        if (t === 'true') flag = true;
+        else if (t === 'false') flag = false;
       }
+      if (flag === undefined && raw.state === 'selected') flag = true;
     }
-    if (raw.state === 'selected') return true;
-    return undefined;
+    return { flag, range };
   } catch (_e) {
-    return undefined;
+    return { flag, range };
   }
+}
+
+function selectionFlagValue(raw) {
+  return selectionInfoOf(raw).flag;
 }
 
 function selectionRangeEndpoint(value) {
@@ -2040,8 +2058,11 @@ function selectionRangeFromValue(value) {
 }
 
 // M871: resolve which of a run's glyphs are selected. Explicit per-glyph flags
-// win outright (unflagged glyphs are unselected); otherwise the run-level
-// range, otherwise the node's range, otherwise nothing is selected. No host
+// (from `normalizeGlyph`'s `selection` stamp when present) win outright
+// (unflagged glyphs are unselected); otherwise the run-level range, otherwise
+// the node's range, otherwise a scalar `selection: true`, otherwise nothing.
+// A range-valued `selection` (array/range record) on the run or node is
+// applied purely as that range — never as a whole-run selection. No host
 // selection metadata at all keeps plans byte-identical (no highlight items).
 function selectionFlagsForRun(run, node) {
   const glyphs = run && Array.isArray(run.glyphs) ? run.glyphs : [];
@@ -2053,16 +2074,35 @@ function selectionFlagsForRun(run, node) {
   });
   if (anyFlag) return flags;
   let range = null;
+  let wholeRun = false;
   try {
-    range = (run ? selectionRangeFromValue(run.selectionRange ?? run.selectedRange ?? run.selection) : null)
-      || (node ? selectionRangeFromValue(node.selectionRange ?? node.selectedRange ?? node.selection) : null);
+    const runInfo = selectionInfoOf(run);
+    const runRanges = [];
+    if (runInfo.range) runRanges.push(runInfo.range);
+    if (run && Array.isArray(run.selectionRanges)) {
+      for (const entry of run.selectionRanges) {
+        const parsed = selectionRangeFromValue(entry);
+        if (parsed) runRanges.push(parsed);
+      }
+    }
+    if (runRanges.length > 0) {
+      const flags = glyphs.map(() => false);
+      for (const one of runRanges) {
+        for (let i = Math.max(0, one.start); i < Math.min(one.end, glyphs.length); i++) flags[i] = true;
+      }
+      return flags;
+    }
+    if (runInfo.flag === true) wholeRun = true;
+    else {
+      const nodeInfo = selectionInfoOf(node);
+      if (nodeInfo.range) range = nodeInfo.range;
+      else if (nodeInfo.flag === true) wholeRun = true;
+    }
   } catch (_e) {
     range = null;
+    wholeRun = false;
   }
-  try {
-    if (run && run.selection === true) return glyphs.map(() => true);
-    if (node && node.selection === true) return glyphs.map(() => true);
-  } catch (_e) { /* fall through to ranges */ }
+  if (wholeRun) return glyphs.map(() => true);
   if (!range) return glyphs.map(() => false);
   return glyphs.map((_, i) => i >= range.start && i < range.end);
 }
@@ -5757,16 +5797,9 @@ function textDecorationSourceValue(raw) {
 function selectionFlagOf(raw) {
   // M871: carry the declared selected flag onto the normalized glyph so the
   // text paint can split runs into highlight segments; undefined = undeclared.
-  try {
-    const flag = selectionFlagValue(raw);
-    if (flag === true) return true;
-    if (flag === false) return false;
-    if (raw && typeof raw === 'object' && raw.selection !== undefined && raw.selection !== null
-      && typeof raw.selection === 'object') return true;
-    return undefined;
-  } catch (_e) {
-    return undefined;
-  }
+  // A range-shaped `selection` (array/range record) yields no flag here — it
+  // is applied as a run/node range, never as a per-glyph truth.
+  return selectionFlagValue(raw);
 }
 
 function normalizeGlyph(raw) {
@@ -5848,11 +5881,21 @@ function textRunsFromLayoutLines(node, raw, fallbackRect) {
   const rawPageRef = firstDefinedValue([raw.textureRef, raw.page, raw.atlasPage, raw.texPage, raw.pageIndex]);
   const glyphs = [];
   let unpaintable = 0;
+  // M871: collect every line's selection declaration so it survives the
+  // flattening into the single returned run: per-glyph flags ride on the
+  // normalized glyphs verbatim (see below), while a line-level range is
+  // re-based by the number of *surviving* glyphs already flattened (the
+  // range indices count paintable glyphs of that line, preceding lines in
+  // flattened order) and later lines' ranges are shifted forward likewise.
+  const lineRanges = [];
   for (const line of lines) {
     if (!line || typeof line !== 'object' || !Array.isArray(line.glyphs)) continue;
     const lineY = finiteOr(line.y, finiteOr(line.lineTop, 0));
     const lineHeight = Math.max(0, finiteOr(line.height, boxHeight));
     const linePageRef = firstDefinedValue([line.textureRef, line.page, line.atlasPage, line.texPage, line.pageIndex, rawPageRef]);
+    const lineSelection = selectionRangeFromValue(line.selectionRange ?? line.selectedRange ?? line.selection);
+    const lineBase = glyphs.length;
+    let lineSurvivors = 0;
     for (const g of line.glyphs) {
       if (!g || typeof g !== 'object') continue;
       if (g.hidden === true || g.collapsed === true) continue;
@@ -5865,20 +5908,32 @@ function textRunsFromLayoutLines(node, raw, fallbackRect) {
       const explicitUvs = firstDefinedValue([g.uvs, g.glyphUvs, g.uvRect, g.uv])
         ?? (g.u0 !== undefined ? [g.u0, g.v0, g.u1, g.v1] : undefined);
       const pageRef = firstDefinedValue([g.textureRef, g.page, g.atlasPage, g.texPage, g.pageIndex, linePageRef]);
+      // M871: carry the glyph's declared selection flag through normalization
+      // (scalar flag only — a range-shaped `selection` resolves as the
+      // line/run range, never as a whole-glyph/per-glyph truth).
+      const glyphFlag = selectionInfoOf(g).flag;
       const normalized = normalizeGlyph({
         rect: [originX + gx, originY + lineY, w, lineHeight],
         uvs: explicitUvs,
         textureRef: pageRef,
         color: g.color,
+        ...(glyphFlag !== undefined ? { selected: glyphFlag } : null),
       });
       if (!normalized) continue;
       const hasUvs = Array.isArray(normalized.uvs) && normalized.uvs.length === 4;
       const hasPage = typeof normalized.textureRef === 'number' && Number.isFinite(normalized.textureRef) && normalized.textureRef >= 0;
       if (hasUvs && hasPage) {
         glyphs.push(normalized);
+        lineSurvivors += 1;
       } else if (cp === undefined || !isWhitespaceCodePoint(cp)) {
         unpaintable += 1;
       }
+    }
+    if (lineSelection) {
+      lineRanges.push({
+        start: lineBase + lineSelection.start,
+        end: lineBase + lineSelection.end,
+      });
     }
   }
   if (unpaintable > 0) {
@@ -5891,6 +5946,14 @@ function textRunsFromLayoutLines(node, raw, fallbackRect) {
   const bounds = boundsOfGlyphs(glyphs);
   const width = boxWidth > 0 ? boxWidth : (bounds ? bounds.w : 1);
   const height = boxHeight > 0 ? boxHeight : (bounds ? bounds.h : 1);
+  const resultSelection = runSelectionFields(raw);
+  // M871: a multi-line result has no single run range — carry every line's
+  // re-based range so paint can resolve them all against the flattened glyphs.
+  // A top-level range still applies as-is; per-glyph flags (any declared)
+  // win over all ranges at paint time, mirroring the `runs` path.
+  const selectionRanges = lineRanges.length > 0
+    ? [...(resultSelection.selectionRange ? [resultSelection.selectionRange] : []), ...lineRanges]
+    : null;
   return [{
     text,
     rect: { x: originX, y: originY, w: width, h: height },
@@ -5903,9 +5966,22 @@ function textRunsFromLayoutLines(node, raw, fallbackRect) {
     // M850: raw decoration declaration at the lines-result level.
     textDecoration: textDecorationSourceValue(raw),
     // M871: run-level selection range / flag at the lines-result level.
-    ...(selectionRangeFromValue(raw.selectionRange ?? raw.selectedRange) ? { selectionRange: selectionRangeFromValue(raw.selectionRange ?? raw.selectedRange) } : null),
-    ...(selectionFlagValue(raw) !== undefined ? { selection: selectionFlagValue(raw) } : null),
+    ...resultSelection,
+    ...(selectionRanges ? { selectionRanges } : null),
   }];
+}
+
+// M871: the run-level selection declaration for one raw run record, in the
+// normalized shape paint resolves: the parsed range when one is declared
+// (via `selectionRange` / `selectedRange` / a range-valued `selection`), else
+// the declared scalar `selection` flag. A range `selection` must never be
+// re-stamped as a `selection: true` run flag (that would select the whole run).
+function runSelectionFields(raw) {
+  const info = selectionInfoOf(raw);
+  return {
+    ...(info.range ? { selectionRange: info.range } : null),
+    ...(info.flag !== undefined ? { selection: info.flag } : null),
+  };
 }
 
 function normalizeTextRuns(node, raw, fallbackRect) {
@@ -5964,8 +6040,11 @@ function normalizeTextRuns(node, raw, fallbackRect) {
       textDecoration: textDecorationSourceValue(run),
       // M871: run-level selection range / flag (resolved at paint time against
       // the run's glyphs; per-glyph flags win when any glyph declares one).
-      ...(selectionRangeFromValue(run.selectionRange ?? run.selectedRange) ? { selectionRange: selectionRangeFromValue(run.selectionRange ?? run.selectedRange) } : null),
-      ...(selectionFlagValue(run) !== undefined ? { selection: selectionFlagValue(run) } : null),
+      // A provider-supplied `selectionRanges` list is re-normalized verbatim.
+      ...runSelectionFields(run),
+      ...(Array.isArray(run.selectionRanges)
+        ? { selectionRanges: run.selectionRanges.map((entry) => selectionRangeFromValue(entry)).filter(Boolean) }
+        : null),
     });
   }
   return runs;
@@ -8446,15 +8525,25 @@ export function buildRenderPlan(input = {}) {
       );
       // M871: selection flags over the run's (possibly truncated) glyphs; the
       // highlight boxes paint BEFORE the glyphs and the glyphs themselves
-      // recolor when the `::selection` record declares a `color`.
+      // recolor when the `::selection` record declares a `color`. On an
+      // ellipsis-truncated run the flags resolve against the *pre-truncation*
+      // run — the surviving prefix glyphs keep their declared flags/ranges,
+      // the synthesized ellipsis quad is never selected, and a range reaching
+      // past the prefix paints only its in-bounds part.
       const selectionFlags = cut.truncated
-        ? run.glyphs.map((glyph) => glyph.selection === true)
+        ? (() => {
+          const fullFlags = selectionFlagsForRun(rawRun, node);
+          // The truncated run's last glyph is the synthesized ellipsis quad
+          // (present whenever anything painted); it is never selected.
+          const isEllipsisQuad = (i) => i === run.glyphs.length - 1 && run.glyphs.length > 0 && rawRun.glyphs.length > run.glyphs.length - 1;
+          return run.glyphs.map((glyph, i) => !isEllipsisQuad(i) && fullFlags[i] === true);
+        })()
         : selectionFlagsForRun(run, node);
       const selectionSegments = selectionSegmentsForRun(run, selectionFlags);
       emitSelectionHighlights(
         selectionSegments, selectionRecord, nodeIdOf(node), opacity, ctx.clipScreen, IDENTITY_MATRIX, effectiveStyle.fontSize, null,
       );
-      const selectionColor = !cut.truncated && selectionRecord && selectionRecord.color
+      const selectionColor = selectionRecord && selectionRecord.color
         ? selectionRecord.color
         : null;
       const paintedGlyphs = [];
