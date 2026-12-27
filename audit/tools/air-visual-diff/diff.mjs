@@ -448,3 +448,79 @@ export function encodeImagePng(image) {
   const normalized = normalizeImageInput(image, 'image');
   return encodePng(normalized);
 }
+
+/**
+ * Count hotspot tiles (tiles with any unmasked diff) in a `computeVisualDiff`
+ * result. Non-array `tiles` counts as 0; malformed tile entries are skipped
+ * rather than throwing, so report builders can use this on untrusted shapes.
+ */
+export function countHotspotTiles(diff) {
+  const tiles = isObjectLike(diff) && Array.isArray(diff.tiles) ? diff.tiles : [];
+  let count = 0;
+  for (const tile of tiles) {
+    if (isObjectLike(tile) && typeof tile.diffPixels === 'number' && tile.diffPixels > 0) count += 1;
+  }
+  return count;
+}
+
+/**
+ * Aggregate top regions across cells/reports into one deterministic ranking.
+ * Each input is `{ gameId, label, topRegions }` with regions carrying
+ * `{ index, x, y, width, height, diffPixels, diffRatio, maxChannelDiff, inkMass }`.
+ * Entries are re-emitted with their cell identity and sorted by diffPixels
+ * desc, maxChannelDiff desc, inkMass desc, then (gameId, label, row, column,
+ * index) asc when present — ties never fall back to input order. At most
+ * `limit` entries are returned (default 100; `0` returns none).
+ */
+export function aggregateTopRegions(cells = [], limit = 100) {
+  const list = Array.isArray(cells) ? cells : [];
+  const cap = Number.isInteger(limit) && limit >= 0 ? limit : 100;
+  if (cap === 0) return [];
+  const rows = [];
+  for (const cell of list) {
+    if (!isObjectLike(cell) || !Array.isArray(cell.topRegions)) continue;
+    const gameId = typeof cell.gameId === 'string' && cell.gameId ? cell.gameId : null;
+    const label = typeof cell.label === 'string' && cell.label ? cell.label : null;
+    for (const region of cell.topRegions) {
+      if (!isObjectLike(region)) continue;
+      rows.push({
+        gameId,
+        label,
+        index: typeof region.index === 'number' && Number.isFinite(region.index) ? region.index : null,
+        row: typeof region.row === 'number' && Number.isFinite(region.row) ? region.row : null,
+        column: typeof region.column === 'number' && Number.isFinite(region.column) ? region.column : null,
+        x: typeof region.x === 'number' && Number.isFinite(region.x) ? region.x : null,
+        y: typeof region.y === 'number' && Number.isFinite(region.y) ? region.y : null,
+        width: typeof region.width === 'number' && Number.isFinite(region.width) ? region.width : null,
+        height: typeof region.height === 'number' && Number.isFinite(region.height) ? region.height : null,
+        diffPixels: typeof region.diffPixels === 'number' && Number.isFinite(region.diffPixels) ? region.diffPixels : 0,
+        diffRatio: typeof region.diffRatio === 'number' && Number.isFinite(region.diffRatio) ? region.diffRatio : null,
+        maxChannelDiff: typeof region.maxChannelDiff === 'number' && Number.isFinite(region.maxChannelDiff) ? region.maxChannelDiff : 0,
+        inkMass: typeof region.inkMass === 'number' && Number.isFinite(region.inkMass) ? region.inkMass : null,
+      });
+    }
+  }
+  rows.sort((a, b) => {
+    if (b.diffPixels !== a.diffPixels) return b.diffPixels - a.diffPixels;
+    if (b.maxChannelDiff !== a.maxChannelDiff) return b.maxChannelDiff - a.maxChannelDiff;
+    const inkA = a.inkMass === null ? -1 : a.inkMass;
+    const inkB = b.inkMass === null ? -1 : b.inkMass;
+    if (inkB !== inkA) return inkB - inkA;
+    const gameA = a.gameId || '';
+    const gameB = b.gameId || '';
+    if (gameA !== gameB) return gameA < gameB ? -1 : 1;
+    const labelA = a.label || '';
+    const labelB = b.label || '';
+    if (labelA !== labelB) return labelA < labelB ? -1 : 1;
+    const rowA = a.row === null ? Number.MAX_SAFE_INTEGER : a.row;
+    const rowB = b.row === null ? Number.MAX_SAFE_INTEGER : b.row;
+    if (rowA !== rowB) return rowA - rowB;
+    const colA = a.column === null ? Number.MAX_SAFE_INTEGER : a.column;
+    const colB = b.column === null ? Number.MAX_SAFE_INTEGER : b.column;
+    if (colA !== colB) return colA - colB;
+    const idxA = a.index === null ? Number.MAX_SAFE_INTEGER : a.index;
+    const idxB = b.index === null ? Number.MAX_SAFE_INTEGER : b.index;
+    return idxA - idxB;
+  });
+  return rows.slice(0, cap);
+}
