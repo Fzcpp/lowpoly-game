@@ -592,36 +592,75 @@ export function parseColor(text, currentColor = null, mixDepth = 0) {
   return null;
 }
 
-const LENGTH_RE = /^([+-]?(?:\d+\.?\d*|\.\d+))([a-zA-Z%]*)$/;
+// Scientific notation is accepted (`1e2px`, `1.5e-1rem`); the exponent group
+// requires digits after `e`, so unit-led tokens like `1em` still parse `em`
+// as the unit instead of a malformed exponent.
+const LENGTH_RE = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)([a-zA-Z%]*)$/;
 
 function isMathExpression(text) {
   const lower = text.toLowerCase();
   return lower.startsWith('calc(') || lower.startsWith('clamp(') || lower.startsWith('min(') || lower.startsWith('max(');
 }
 
-function probeMeasuredCh(ctx) {
-  if (!ctx || typeof ctx !== 'object') return null;
-  for (const key of ['chAdvancePx', 'chPx', 'chBase', 'zeroAdvancePx', 'glyphAdvancePx', 'characterAdvancePx']) {
-    const raw = ctx[key];
-    if (Number.isFinite(Number(raw)) && Number(raw) > 0) return Number(raw);
+function toFiniteNumberOrNull(raw) {
+  try {
+    const n = Number(raw);
+    return Number.isFinite(n) ? n : null;
+  } catch {
+    return null;
   }
-  if (typeof ctx.chAdvance === 'function' || typeof ctx.glyphAdvance === 'function' || typeof ctx.characterAdvance === 'function') {
-    for (const fnKey of ['chAdvance', 'glyphAdvance', 'characterAdvance']) {
+}
+
+function probeMeasuredCh(ctx) {
+  try {
+    if (!ctx || typeof ctx !== 'object') return null;
+    for (const key of ['chAdvancePx', 'chPx', 'chBase', 'zeroAdvancePx', 'glyphAdvancePx', 'characterAdvancePx']) {
+      let raw;
       try {
-        const v = ctx[fnKey]();
-        if (Number.isFinite(Number(v)) && Number(v) > 0) return Number(v);
+        raw = ctx[key];
+      } catch {
+        continue;
+      }
+      const n = toFiniteNumberOrNull(raw);
+      if (n !== null && n > 0) return n;
+    }
+    for (const fnKey of ['chAdvance', 'glyphAdvance', 'characterAdvance']) {
+      let fn;
+      try {
+        fn = ctx[fnKey];
+      } catch {
+        continue;
+      }
+      if (typeof fn !== 'function') continue;
+      try {
+        const n = toFiniteNumberOrNull(fn());
+        if (n !== null && n > 0) return n;
       } catch {
         // Fall through to the numeric fallback below.
       }
     }
-  }
-  if (ctx.font && typeof ctx.font === 'object') {
-    const fontBase = probeMeasuredCh(ctx.font);
-    if (fontBase !== null) return fontBase;
-  }
-  if (ctx.metrics && typeof ctx.metrics === 'object') {
-    const metricsBase = probeMeasuredCh(ctx.metrics);
-    if (metricsBase !== null) return metricsBase;
+    let font;
+    let metrics;
+    try {
+      font = ctx.font;
+    } catch {
+      font = null;
+    }
+    try {
+      metrics = ctx.metrics;
+    } catch {
+      metrics = null;
+    }
+    if (font && typeof font === 'object') {
+      const fontBase = probeMeasuredCh(font);
+      if (fontBase !== null) return fontBase;
+    }
+    if (metrics && typeof metrics === 'object') {
+      const metricsBase = probeMeasuredCh(metrics);
+      if (metricsBase !== null) return metricsBase;
+    }
+  } catch {
+    return null;
   }
   return null;
 }
@@ -629,8 +668,15 @@ function probeMeasuredCh(ctx) {
 function resolveChBase(ctx) {
   const measured = probeMeasuredCh(ctx);
   if (measured !== null) return measured;
-  const parentFontSize = ctx && Number.isFinite(Number(ctx.parentFontSize)) ? Number(ctx.parentFontSize) : 16;
-  return parentFontSize * 0.5;
+  let parentFontSize = 16;
+  try {
+    const n = toFiniteNumberOrNull(ctx && ctx.parentFontSize);
+    if (n !== null && n >= 0) parentFontSize = n;
+  } catch {
+    parentFontSize = 16;
+  }
+  const base = parentFontSize * 0.5;
+  return Number.isFinite(base) && base >= 0 ? base : 8;
 }
 
 /**
@@ -1176,7 +1222,7 @@ function checkMathExpression(expression) {
  * @returns {number|null}
  */
 export function lengthUnitToEnum(unit) {
-  switch (unit) {
+  switch (typeof unit === 'string' ? unit.toLowerCase() : unit) {
     case 'px': return UNIT.PX;
     case '%': return UNIT.PCT;
     case 'auto': return UNIT.AUTO;
@@ -1185,6 +1231,7 @@ export function lengthUnitToEnum(unit) {
     case 'vw': return UNIT.VW;
     case 'vh': return UNIT.VH;
     case 'none': return UNIT.NONE;
+    case 'ch': return null;
     default: return null;
   }
 }
@@ -1201,32 +1248,63 @@ export function lengthUnitToEnum(unit) {
  * @param {{parentFontSize?:number, rootFontSize?:number, percentBase?:number, viewport?:{width:number,height:number}, chAdvancePx?:number, chPx?:number, chBase?:number, zeroAdvancePx?:number, glyphAdvancePx?:number, characterAdvancePx?:number, chAdvance?:Function, glyphAdvance?:Function, characterAdvance?:Function, font?:object, metrics?:object}} [ctx]
  * @returns {number|null}
  */
+function safeCtxFiniteNumber(ctx, key, fallback) {
+  try {
+    const raw = ctx && typeof ctx === 'object' ? ctx[key] : undefined;
+    if (raw === undefined) return fallback;
+    const n = toFiniteNumberOrNull(raw);
+    return n !== null ? n : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
 export function resolveLength(len, ctx = {}) {
+  try {
+    return resolveLengthInner(len, ctx && typeof ctx === 'object' ? ctx : {});
+  } catch {
+    return null;
+  }
+}
+
+function resolveLengthInner(len, ctx = {}) {
   if (len && typeof len === 'object' && len.unit === 'calc' && typeof len.expression === 'string' && /(?:^|[^A-Za-z0-9_-])env\s*\(/i.test(len.expression)) {
     return resolveSafeAreaLengthPx(len.expression, ctx && ctx.viewport ? ctx.viewport : null, { evaluateMath: evaluateCalc, lengthCtx: ctx });
   }
   if (!len || typeof len !== 'object') return null;
-  const parentFontSize = ctx.parentFontSize === undefined ? 16 : ctx.parentFontSize;
-  const rootFontSize = ctx.rootFontSize === undefined ? 16 : ctx.rootFontSize;
-  const viewport = ctx.viewport || { width: 0, height: 0 };
-  switch (len.unit) {
-    case 'px': return len.value;
-    case 'em': return len.value * parentFontSize;
-    case 'rem': return len.value * rootFontSize;
-    case 'ch': return len.value * resolveChBase(ctx);
-    case '%': {
-      const base = ctx.percentBase === undefined ? viewport.width : ctx.percentBase;
-      return (len.value / 100) * base;
+  const lenValue = toFiniteNumberOrNull(len.value);
+  if (lenValue === null && len.unit !== 'calc') return null;
+  const parentFontSize = safeCtxFiniteNumber(ctx, 'parentFontSize', 16);
+  const rootFontSize = safeCtxFiniteNumber(ctx, 'rootFontSize', 16);
+  let viewport = { width: 0, height: 0 };
+  try {
+    const vp = ctx.viewport;
+    if (vp && typeof vp === 'object') {
+      const w = toFiniteNumberOrNull(vp.width);
+      const h = toFiniteNumberOrNull(vp.height);
+      viewport = { width: w !== null ? w : 0, height: h !== null ? h : 0 };
     }
-    case 'vw': return (len.value / 100) * viewport.width;
-    case 'vh': return (len.value / 100) * viewport.height;
+  } catch {
+    viewport = { width: 0, height: 0 };
+  }
+  switch (len.unit) {
+    case 'px': return lenValue;
+    case 'em': return lenValue * parentFontSize;
+    case 'rem': return lenValue * rootFontSize;
+    case 'ch': return lenValue * resolveChBase(ctx);
+    case '%': {
+      const base = safeCtxFiniteNumber(ctx, 'percentBase', viewport.width);
+      return (lenValue / 100) * base;
+    }
+    case 'vw': return (lenValue / 100) * viewport.width;
+    case 'vh': return (lenValue / 100) * viewport.height;
     case 'calc': {
       const res = evaluateCalc(len.expression, {
         ...ctx,
         parentFontSize,
         rootFontSize,
         viewport,
-        percentBase: ctx.percentBase === undefined ? viewport.width : ctx.percentBase,
+        percentBase: safeCtxFiniteNumber(ctx, 'percentBase', viewport.width),
       });
       return res && res.unit === 'px' ? res.value : null;
     }
@@ -3797,15 +3875,22 @@ function evaluateFilterMathArgument(tok, lengthCtx, wantUnit) {
  *   `{ type: 'drop-shadow', offsetX, offsetY, blur, color: {r,g,b,a} }` (px)
  *   `{ type: 'url', url }`
  * Omitted arguments use the CSS defaults (1 for the adjustment functions,
- * 0 for blur/hue-rotate). Length units other than px require `opts.lengthCtx`
- * (same shape as `resolveLength`). Non-px `drop-shadow`/`blur` lengths are
- * resolved to px through `resolveLength`. `calc()`/`clamp()`/`min()`/`max()`
- * arguments are evaluated for the adjustment functions (unitless or percent
- * results; percent results through `evaluateCalc` are lengths, so a percent
- * literal remains the way to write them) and for `hue-rotate()` angle
- * results. `blur()`/`drop-shadow()` lengths already accept math expressions
- * whenever a length context is supplied. Negative values, percentages for
- * lengths, malformed functions and unknown functions yield null.
+ * 0 for blur/hue-rotate). Font-relative lengths (`rem`/`em`/`ch`) resolve
+ * through `resolveLength` with `opts.lengthCtx` when supplied, and with the
+ * same 16px defaults `resolveLength`/`evaluateCalc` use otherwise, so a
+ * missing `lengthCtx` never invalidates the whole filter for those units.
+ * Viewport (`vw`/`vh`) lengths and `calc()` expressions containing
+ * viewport/percent terms still require a usable `lengthCtx` viewport and
+ * fail closed (null) without one. `color-mix(...)` in the `drop-shadow`
+ * color slot resolves through `parseColor` to concrete rgba. Non-px
+ * `drop-shadow`/`blur` lengths are resolved to px through `resolveLength`.
+ * `calc()`/`clamp()`/`min()`/`max()` arguments are evaluated for the
+ * adjustment functions (unitless or percent results; percent results through
+ * `evaluateCalc` are lengths, so a percent literal remains the way to write
+ * them) and for `hue-rotate()` angle results. `blur()`/`drop-shadow()`
+ * lengths already accept math expressions whenever a length context is
+ * supplied. Negative values, percentages for lengths, malformed functions
+ * and unknown functions yield null.
  *
  * @param {string} text
  * @param {{currentColor?:{r:number,g:number,b:number,a:number}, lengthCtx?:object}} [opts]
@@ -3819,12 +3904,81 @@ export function parseFilterList(text, opts = {}) {
   const tokens = splitFilterFunctionTokens(trimmed);
   if (!tokens || tokens.length === 0) return null;
   const options = opts && typeof opts === 'object' ? opts : {};
-  const lengthCtx = options.lengthCtx || null;
-  const fallbackColor = options.currentColor || { r: 0, g: 0, b: 0, a: 1 };
+  let lengthCtx = null;
+  try {
+    lengthCtx = options.lengthCtx || null;
+  } catch {
+    lengthCtx = null;
+  }
+  let fallbackColor = { r: 0, g: 0, b: 0, a: 1 };
+  try {
+    fallbackColor = options.currentColor || fallbackColor;
+  } catch {
+    fallbackColor = { r: 0, g: 0, b: 0, a: 1 };
+  }
+  if (!fallbackColor || typeof fallbackColor !== 'object') fallbackColor = { r: 0, g: 0, b: 0, a: 1 };
+  fallbackColor = (() => {
+    const safe = (v, dflt) => {
+      try {
+        const n = toFiniteNumberOrNull(v);
+        return n !== null ? n : dflt;
+      } catch {
+        return dflt;
+      }
+    };
+    let r; let g; let b; let a;
+    try { r = fallbackColor.r; } catch { r = undefined; }
+    try { g = fallbackColor.g; } catch { g = undefined; }
+    try { b = fallbackColor.b; } catch { b = undefined; }
+    try { a = fallbackColor.a; } catch { a = undefined; }
+    return { r: safe(r, 0), g: safe(g, 0), b: safe(b, 0), a: safe(a, 1) };
+  })();
+  const copyFallbackColor = () => ({ r: fallbackColor.r, g: fallbackColor.g, b: fallbackColor.b, a: fallbackColor.a });
+  const rootFontSize = (() => {
+    let raw;
+    try {
+      raw = lengthCtx && typeof lengthCtx === 'object' ? lengthCtx.rootFontSize : undefined;
+    } catch {
+      raw = undefined;
+    }
+    const n = toFiniteNumberOrNull(raw);
+    return n !== null && n >= 0 ? n : 16;
+  })();
+  const hasUsableViewport = (() => {
+    try {
+      const vp = lengthCtx && typeof lengthCtx === 'object' ? lengthCtx.viewport : null;
+      if (!vp || typeof vp !== 'object') return false;
+      return toFiniteNumberOrNull(vp.width) !== null && toFiniteNumberOrNull(vp.height) !== null;
+    } catch {
+      return false;
+    }
+  })();
+  // Without a caller-supplied lengthCtx, font-relative units still resolve
+  // (rem/em/ch with the same 16px / 0.5em defaults as resolveLength and
+  // evaluateCalc) instead of invalidating the whole filter. Viewport and
+  // percent units genuinely need a context and stay fail-closed (null).
   const resolveFilterLength = (len, allowNegative) => {
     let px;
     if (len.unit === 'px') px = len.value;
-    else {
+    else if (len.unit === 'rem' || len.unit === 'em' || len.unit === 'ch') {
+      px = resolveLength(len, lengthCtx && typeof lengthCtx === 'object'
+        ? lengthCtx
+        : { rootFontSize, parentFontSize: rootFontSize });
+    } else if (len.unit === 'calc') {
+      if (!lengthCtx) {
+        // Font-only calc() resolves with the 16px defaults; any viewport or
+        // percent term genuinely needs the caller's context (fail closed).
+        const expr = typeof len.expression === 'string' ? len.expression : '';
+        if (/(?:vw|vh|%|env\s*\()/i.test(expr)) return null;
+        px = resolveLength(len, { rootFontSize, parentFontSize: rootFontSize });
+        if (px === null) return null;
+      } else {
+        px = resolveLength(len, lengthCtx);
+      }
+    } else if (len.unit === 'vw' || len.unit === 'vh') {
+      if (!lengthCtx || !hasUsableViewport) return null;
+      px = resolveLength(len, lengthCtx);
+    } else {
       if (!lengthCtx) return null;
       px = resolveLength(len, lengthCtx);
     }
@@ -3860,15 +4014,25 @@ export function parseFilterList(text, opts = {}) {
         if (low === 'inset') return null;
         if (low === 'currentcolor') {
           if (color !== null) return null;
-          color = { r: fallbackColor.r, g: fallbackColor.g, b: fallbackColor.b, a: fallbackColor.a };
+          color = copyFallbackColor();
           continue;
         }
-        const c = parseColor(tok, fallbackColor);
+        let c = null;
+        try {
+          c = parseColor(tok, fallbackColor);
+        } catch {
+          c = null;
+        }
         if (c) {
           if (color !== null) return null;
           color = c;
           continue;
         }
+        // color-mix(...) in the color slot: parseColor already resolves valid
+        // mixes to concrete rgba. A color-mix-looking token that failed to
+        // parse is malformed input, never a length, so fail closed here
+        // instead of falling through to parseLength.
+        if (/^color-mix\s*\(/i.test(tok)) return null;
         const len = parseLength(tok);
         if (!len || len.unit === '%' || len.unit === 'auto' || len.unit === 'none') return null;
         const px = resolveFilterLength(len, lengths.length < 2);
@@ -3881,7 +4045,7 @@ export function parseFilterList(text, opts = {}) {
         offsetX: lengths[0],
         offsetY: lengths[1],
         blur: lengths.length === 3 ? lengths[2] : 0,
-        color: color || { r: fallbackColor.r, g: fallbackColor.g, b: fallbackColor.b, a: fallbackColor.a },
+        color: color || copyFallbackColor(),
       });
       continue;
     }
