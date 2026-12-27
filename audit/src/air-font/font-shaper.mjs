@@ -479,12 +479,20 @@ function fallbackFamilyKeys(target) {
   return keys;
 }
 
+// Per-face metrics cache bound: distinct font sizes are caller-driven
+// (e.g. per-frame zoom sizes), so the cache must not grow without limit.
+// Default 64 sizes per face (LRU by Map insertion order); 0 means unbounded.
+export const DEFAULT_METRICS_CACHE_LIMIT = 64;
+
 export class AirFontShaper {
-  constructor(exportsObj) {
+  constructor(exportsObj, options = {}) {
     const check = validateFontShaperExports(exportsObj);
     if (!check.ok) {
       throw new FontShaperError(`font shaper wasm missing required exports: ${check.missing.join(', ')}`, FONT_SHAPER_ERROR.MISSING_EXPORT, { missing: check.missing });
     }
+    const opts = options && typeof options === 'object' ? options : {};
+    const limitRaw = opts.metricsCacheLimit === undefined ? DEFAULT_METRICS_CACHE_LIMIT : Number(opts.metricsCacheLimit);
+    this.metricsCacheLimit = Number.isInteger(limitRaw) && limitRaw >= 0 ? limitRaw : DEFAULT_METRICS_CACHE_LIMIT;
     this.exports = exportsObj;
     this.memory = exportsObj.memory;
     this.face = null;
@@ -523,7 +531,12 @@ export class AirFontShaper {
     const owner = `font:${faceRec.id}`;
     if (state.loaded && state.faceId === faceRec.id && state.sizePx === sizePx && state.inputOwner === owner) {
       const cached = faceRec.metricsBySize.get(sizePx);
-      if (cached) return cached;
+      if (cached) {
+        // LRU touch: reinsert so the bound below evicts the least-recent size.
+        faceRec.metricsBySize.delete(sizePx);
+        faceRec.metricsBySize.set(sizePx, cached);
+        return cached;
+      }
     }
     if (state.inputOwner !== owner) {
       this._writeBytesToInput(faceRec.bytes);
@@ -574,7 +587,16 @@ export class AirFontShaper {
       lineGapUnits: scale ? Math.round(lineGap * scale) : 0,
       faceIndex: faceRec.faceIndex,
     };
+    faceRec.metricsBySize.delete(sizePx);
     faceRec.metricsBySize.set(sizePx, metrics);
+    const cacheLimit = this.metricsCacheLimit;
+    if (cacheLimit > 0) {
+      while (faceRec.metricsBySize.size > cacheLimit) {
+        const oldest = faceRec.metricsBySize.keys().next().value;
+        if (oldest === undefined) break;
+        faceRec.metricsBySize.delete(oldest);
+      }
+    }
     state.faceId = faceRec.id;
     state.sizePx = sizePx;
     state.inputOwner = owner;
