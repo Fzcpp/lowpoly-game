@@ -1161,10 +1161,12 @@ function installSelectSurface(el) {
       configurable: true, enumerable: false,
       get() { return selectOptionList(this).length; },
       set(v) {
-        // select.length setter（M673）：数值 > 现有长度时追加空 option；
-        // 小于时持续移除末尾 option（规范 select.length setter）。
+        // select.length setter（M673）/HTMLOptionsCollection.length（M723）：
+        // 规范要求 >100000 的值被忽略；小于现有长度时截断末尾，大于时
+        // 追加空 option（上限亦为 100000，见下）。M723 R2 在此统一加守卫，
+        // 避免 options.length=200000 经转发命中无界 pad 循环挂起。
         const n = Number(v);
-        if (!Number.isFinite(n) || n < 0) return;
+        if (!Number.isFinite(n) || n < 0 || n > 100000) return;
         const want = Math.trunc(n);
         let opts = selectOptionList(this);
         if (want > opts.length) {
@@ -2209,8 +2211,8 @@ export function formElementsOf(formEl) {
  *  DOM 增删、form/id/name 属性变化对已持引用立即可见）；indexed/length
  *  写为只读空操作。namedItem 按 HTMLFormControlsCollection 规则（M723)：
  *  唯一 id/name 匹配返回元素本身；多于一个匹配返回稳定的 RadioNodeList
- *  视图（长度/索引/item 实时，value 派生当前 checked 成员值、无选中取
- *  首成员值、setter 只选中值匹配成员）；无匹配返回 null。 */
+ *  视图（长度/索引/item 实时，value 见 createRadioNodeList 头注）；
+ *  无匹配返回 null。 */
 function createLiveFormElements(formEl) {
   const read = () => formElementsOf(formEl);
   const target = [];
@@ -2283,19 +2285,31 @@ function createLiveFormElements(formEl) {
     },
   });
 }
-/** RadioNodeList 成员当前值（M723)：首个 checked 成员的 value（经
- *  input.value 净化口径）；无 checked 取首成员值；空列表取 ''。 */
+/** RadioNodeList 成员值（M723/R2)：HTML 规范下 radio input 的 value 是其
+ *  value 内容属性，无属性时 IDL 值（经 input.value 净化，本 vnode 返回 ''）
+ *  不能代替缺失——缺失时按规范缺省 'on'。成员值口径（仅 radio 成员）：
+ *  `value` 内容属性存在则取属性串，否则 'on'。
+ *  注：当 radio 无 value 属性但 `_valueDirty` 为真（JS `el.value = ...`），
+ *  浏览器 IDL value 亦会返回该 JS 值而 RadioNodeList 仍按内容属性走 'on'；
+ *  本 vnode 不单独建模 RadioNodeList 与 IDL value 在该情形下的分歧，
+ *  以内容属性为准，与规范步骤一致。 */
 function radioMemberValue(member) {
-  const v = member && member.value;
-  return v === undefined || v === null ? '' : String(v);
+  if (!member || member._tagLower !== 'input' || inputEffectiveType(member) !== 'radio') return '';
+  const attr = member._attrs.get('value');
+  return attr === undefined ? 'on' : String(attr);
 }
 /** RadioNodeList 视图（M723)：name 匹配的多成员组稳定身份视图；length/
- *  索引/item 每次读取重算，value 派生见 radioMemberValue，value setter
- *  只选中（checked=true）值匹配的成员、其余成员 checked=false（仅 input
- *  成员有 checked 面，fieldset 等无 checked 面成员保持选中态不变）。 */
+ *  索引/item 每次读取重算（成员集合按 id/name 匹配）。value 按 WHATWG
+ *  HTML §2.6.4.2 RadioNodeList/value 步骤：getter 只认 radio input 成员，
+ *  返回首个 checked radio 的值（无则 ''）；setter 只把值匹配的第一个
+ *  radio 设 checked=true，其余成员（含非 radio）选中态不变。成员值见
+ *  radioMemberValue（无 value 属性的 radio 为 'on'）。 */
 function createRadioNodeList(formEl, name) {
   const read = () => formElementsOf(formEl).filter(
     (el) => el._attrs.get('id') === name || (el._attrs.get('name') ?? null) === name,
+  );
+  const readRadios = () => read().filter(
+    (el) => el._tagLower === 'input' && inputEffectiveType(el) === 'radio',
   );
   const target = [];
   // Array `length` is non-configurable on the target; the proxy get trap
@@ -2304,15 +2318,13 @@ function createRadioNodeList(formEl, name) {
     value: {
       configurable: true, enumerable: false,
       get() {
-        const list = read();
-        for (const m of list) if (m._tagLower === 'input' && m.checked) return radioMemberValue(m);
-        return list.length ? radioMemberValue(list[0]) : '';
+        for (const m of readRadios()) if (m.checked) return radioMemberValue(m);
+        return '';
       },
       set(v) {
         const want = v == null ? '' : String(v);
-        for (const m of read()) {
-          if (m._tagLower !== 'input') continue;
-          m.checked = radioMemberValue(m) === want;
+        for (const m of readRadios()) {
+          if (radioMemberValue(m) === want) { m.checked = true; break; }
         }
       },
     },

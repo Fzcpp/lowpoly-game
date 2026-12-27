@@ -4,11 +4,16 @@
  *   form.elements), mirroring the M697 options shape; held references reflect
  *   DOM/form=/id/name changes. namedItem follows HTMLFormControlsCollection:
  *   a unique match returns the element, multiple same-name matches return a
- *   stable RadioNodeList view (live length/index/item; value derives from
- *   the currently checked member, setter selects the value-matching member).
+ *   stable RadioNodeList view (live length/index/item; value semantics in
+ *   the dedicated test below).
  * - HTMLOptionsCollection mutators: options.add/remove delegate to the
  *   select surface; options.length forwards to select.length (selectedOptions
- *   stays read-only).
+ *   stays read-only); select/options.length writes above 100000 are ignored
+ *   (spec cap, prevents unbounded pad loop).
+ * - RadioNodeList value follows WHATWG HTML 2.6.4.2: getter returns the
+ *   first checked radio's value or '' (a checked radio with no value
+ *   attribute reads 'on'); setter checks only the first matching radio
+ *   and leaves every other member unchanged.
  * - duplicate-id form resolution: form= binds to the first <form> with that
  *   id in tree order, consistently for .form, form.elements and validation.
  * - week sanitization accepts W53 only for ISO years with 53 weeks.
@@ -111,15 +116,18 @@ test('form.elements namedItem returns RadioNodeList for same-name groups', () =>
   r1.checked = true;
   assert.equal(grp.value, '1');
   assert.equal(r2.checked, true); // vnode does not enforce radio exclusivity
-  // value setter checks only the value-matching member.
+  // value setter checks only the first value-matching radio and leaves
+  // every other member's checked state unchanged (WHATWG 2.6.4.2).
   grp.value = '3';
-  assert.equal(r1.checked, false);
-  assert.equal(r2.checked, false);
+  assert.equal(r1.checked, true);
+  assert.equal(r2.checked, true);
   assert.equal(r3.checked, true);
-  assert.equal(grp.value, '3');
-  // No member checked: value falls back to the first member (spec).
-  r3.checked = false;
   assert.equal(grp.value, '1');
+  // No member checked: getter returns the empty string (spec).
+  r1.checked = false;
+  r2.checked = false;
+  r3.checked = false;
+  assert.equal(grp.value, '');
   // DOM membership changes are live on the held view.
   const r4 = doc.createElement('input');
   r4.setAttribute('type', 'radio');
@@ -133,6 +141,46 @@ test('form.elements namedItem returns RadioNodeList for same-name groups', () =>
   // indexed writes are read-only no-ops.
   grp[0] = null;
   assert.equal(grp[0], r1);
+});
+
+test('RadioNodeList value: on-default, radio-only, setter leaves others unchanged', () => {
+  const doc = createVirtualDocument();
+  // grp: two valueless radios; txt: two checked text inputs same name.
+  doc.body.innerHTML = '<form id="f">'
+    + '<input id="n1" type="radio" name="grp">'
+    + '<input id="n2" type="radio" name="grp">'
+    + '<input id="t1" name="txt" value="a" checked>'
+    + '<input id="t2" name="txt" value="b" checked>'
+    + '</form>';
+  const f = doc.getElementById('f');
+  const grp = f.elements.namedItem('grp');
+  const txt = f.elements.namedItem('txt');
+  const n1 = doc.getElementById('n1');
+  const n2 = doc.getElementById('n2');
+  const t1 = doc.getElementById('t1');
+  const t2 = doc.getElementById('t2');
+  // Nothing checked: spec empty string, not first member value.
+  assert.equal(grp.value, '');
+  // Checked valueless radio reads 'on' (content attribute missing).
+  n2.checked = true;
+  assert.equal(n2.value, '');
+  assert.equal(grp.value, 'on');
+  // Setter matching 'on' checks the FIRST matching radio only; others untouched.
+  n1.checked = false;
+  n2.checked = true;
+  grp.value = 'on';
+  assert.equal(n1.checked, true);
+  assert.equal(n2.checked, true);
+  // Setter with no match leaves every member unchanged.
+  grp.value = 'nope';
+  assert.equal(n1.checked, true);
+  assert.equal(n2.checked, true);
+  // Non-radio group: getter never reads text inputs; setter is a no-op.
+  assert.equal(txt.value, '');
+  txt.value = 'a';
+  assert.equal(t1.checked, true);
+  assert.equal(t2.checked, true);
+  assert.equal(txt.value, '');
 });
 
 test('HTMLOptionsCollection add/remove/length mutators delegate to the select', () => {
@@ -180,6 +228,18 @@ test('HTMLOptionsCollection add/remove/length mutators delegate to the select', 
   assert.equal(opts.length, 4);
   assert.equal(s.length, 4);
   assert.deepEqual(opts.map((o) => o.value), ['a', 'b', '', '']);
+  // Spec cap: values > 100000 are ignored on both options.length and
+  // select.length (no unbounded pad loop). Padding to exactly 100000 is
+  // legal but O(n^2) in this vnode (appendChild rescans), so cap boundary
+  // is asserted via rejection only.
+  opts.length = 100001;
+  assert.equal(opts.length, 4);
+  assert.equal(s.length, 4);
+  s.length = 200000;
+  assert.equal(s.length, 4);
+  assert.equal(opts.length, 4);
+  opts.length = Infinity;
+  assert.equal(opts.length, 4);
   // selectedOptions stays read-only: add/remove/length are no-ops.
   const doc2 = createVirtualDocument();
   doc2.body.innerHTML = '<select id="m" multiple><option value="a" selected>A</option><option value="b">B</option></select>';
