@@ -257,6 +257,65 @@ test('M747 origin: removing the animation clears the origin; re-adding starts fr
   h.runtime.stop();
 });
 
+test('M747 paused-at-first-sight late element resumes its held fade instead of jumping to the end', () => {
+  // Review round-1 p2 (C4/C6): an element first sighted late already `paused`
+  // froze at its local start; on resume it must continue from that held position
+  // (opacity 0 -> fade restarts), not sample the animation end. CSS semantics: a
+  // paused animation resumes from its held position (0 for never-run), so the
+  // 280ms overlay-in fade runs from the resume instant. The pause track seeded
+  // at first sight (frozenElapsed 0, wasPaused true) must survive the
+  // paused->running signature flip so `resumeOffsetMs = 0 - localElapsed` maps
+  // the resume frame back to local 0; dropping the track on the creation frame
+  // re-seeded it as already-running with offset 0 and jumped to the end.
+  const h = makeRuntimeHarness({});
+  h.runtime.init({ root: h.root });
+  h.runtime.renderFrame(0);
+  h.runtime.renderFrame(5000);
+  close(h.opacity(), 1, 1e-6, 'static before being shown');
+
+  // Created already-paused (shorthand keyword) at t=5000: holds the first keyframe.
+  h.style.animation = 'overlay-in .28s linear both paused';
+  h.runtime.handleDirty(h.root);
+  h.runtime.renderFrame(5000);
+  close(h.opacity(), 0, 1e-6, 'paused at first sight holds local 0');
+
+  // Resume 2s later: restarts the fade from 0, half-way 140ms on, done at 280ms.
+  h.style.animation = 'overlay-in .28s linear both running';
+  h.runtime.handleDirty(h.root);
+  h.runtime.renderFrame(7000);
+  close(h.opacity(), 0, 1e-6, 'resume continues from the held position (never-run = start)');
+  h.runtime.renderFrame(7140);
+  close(h.opacity(), 0.5, 1e-6, 'half-way 140ms after resume');
+  h.runtime.renderFrame(7280);
+  close(h.opacity(), 1, 1e-6, 'fade completes 280ms after resume');
+  h.runtime.stop();
+});
+
+test('M747 paused-at-first-sight late element via animationPlayState resumes its held fade', () => {
+  // Same C4 shape through the `animationPlayState` longhand (reviewer probe C6):
+  // covered by a separate test so both playState spellings stay pinned.
+  const h = makeRuntimeHarness({});
+  h.runtime.init({ root: h.root });
+  h.runtime.renderFrame(0);
+  h.runtime.renderFrame(5000);
+
+  h.style.animation = 'overlay-in .28s linear both';
+  h.style.animationPlayState = 'paused';
+  h.runtime.handleDirty(h.root);
+  h.runtime.renderFrame(5000);
+  close(h.opacity(), 0, 1e-6, 'paused at first sight holds local 0');
+
+  h.style.animationPlayState = 'running';
+  h.runtime.handleDirty(h.root);
+  h.runtime.renderFrame(7000);
+  close(h.opacity(), 0, 1e-6, 'resume continues from the held position');
+  h.runtime.renderFrame(7140);
+  close(h.opacity(), 0.5, 1e-6, 'half-way 140ms after resume');
+  h.runtime.renderFrame(7280);
+  close(h.opacity(), 1, 1e-6, 'fade completes 280ms after resume');
+  h.runtime.stop();
+});
+
 test('M747 delay+fill on a late element: backwards fill holds first keyframe during its own delay', () => {
   const h = makeRuntimeHarness({});
   h.runtime.init({ root: h.root });

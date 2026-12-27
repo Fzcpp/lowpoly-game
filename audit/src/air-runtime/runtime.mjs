@@ -598,14 +598,14 @@ export function createAirRuntime(deps) {
       // Signature change after the first built frame = CSS restart: re-pin at now.
       // During the first build the boot origin applies (creation 0), exactly as
       // pre-M747, so a tree first rendered at t=500 still reads 500ms elapsed.
+      // The pause track is NOT dropped here: a fresh track is seeded from the
+      // new local origin below (frozen at local 0 when paused), which is exactly
+      // what a never-seen element needs — dropping it made `advancePauseStateFor`
+      // re-seed an already-running track on the *next* frame, losing the resume
+      // offset a paused-at-first-sight element froze at its start on resume.
       const createdAt = animState.hasBuiltAnimationFrame ? elapsedNowMs : 0;
       perOrigin.set(pseudoKey, createdAt);
       if (createdAt === 0) return elapsedNowMs;
-      const paused = animState.pauseByNode.get(originNode);
-      if (paused) {
-        paused.delete(pseudoKey);
-        if (paused.size === 0) animState.pauseByNode.delete(originNode);
-      }
       return 0;
     }
     const existing = perOrigin.get(pseudoKey);
