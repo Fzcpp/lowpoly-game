@@ -110,6 +110,15 @@
 //   entry remembers the backing canvas plus every element identity that resolved to it
 //   (`entry.elements`), so markDirty(element|canvas) and dispose(element|canvas) match either
 //   identity. Explicit opts.key still selects its own `key:*` entry.
+// - Readback/dirty/dispose selectors (M719): getTextureHandle/getTextureId, markDirty and
+//   per-entry dispose all resolve the same selector shapes — (a) no argument -> primary
+//   entry, (b) an element or backing-canvas identity (`entry.elements` / `entry.canvas`,
+//   unwrapping `{ __raw }` canvas spellings where the upload path does), (c) a live entry
+//   object or `{ id }` / `{ key }` entry-like, (d) a string/number `key:*` key, (e) a live
+//   texture handle or texId (getTexture* only). An unmatched selector resolves to null /
+//   false — it never falls back to the primary texture. `dispose(element|canvas)` releases
+//   every entry that identity resolves to (a keyed and an unkeyed entry can share one
+//   element), while `dispose()` with no target still disposes the whole presenter.
 // - When a supplied backend rejects every resolution path with ERR_AIR_CANVAS_DISPOSED, the
 //   presenter falls back to the last-known backing canvas it resolved for that element (a
 //   WeakMap recorded on each successful upload) and uploads it with the always-upload fallback
@@ -1254,11 +1263,49 @@ export function createCanvasTexturePresenter(options = {}) {
           if (entry.id === keyOrEntry.id) return entry;
         }
       }
+      // Late-binding guard: a live entry object also carries `element`/`canvas`
+      // identities, but those spellings must not shadow an explicit id/key miss.
+      if (entries.get(keyOrEntry.key) === undefined && keyOrEntry.id === undefined && keyOrEntry.key === undefined) {
+        const byIdentity = lookupEntryByElement(keyOrEntry) || lookupEntryByCanvas(keyOrEntry);
+        if (byIdentity) return byIdentity;
+        const raw = keyOrEntry.__raw;
+        if (isObjectLike(raw) && raw !== keyOrEntry) {
+          return lookupEntryByCanvas(raw) || lookupEntryByElement(raw);
+        }
+      }
       return null;
     }
     const strKey = `key:${typeof keyOrEntry}:${String(keyOrEntry)}`;
     if (entries.has(strKey)) return entries.get(strKey);
     return null;
+  }
+
+  // Every entry a selector resolves to (M719): element/canvas identities can
+  // name more than one entry (keyed + unkeyed sharing one element), while
+  // id/key/handle selectors name at most one. Used by dispose(target) so a
+  // single identity-targeted call never leaves a sibling entry behind.
+  function resolveEntriesFromArg(selector) {
+    if (!isObjectLike(selector)) {
+      const single = resolveEntryFromArg(selector);
+      return single ? [single] : [];
+    }
+    if (entries.get(selector.key) === selector) return [selector];
+    const hasIdOrKey = selector.id !== undefined && selector.id !== null
+      || selector.key !== undefined && selector.key !== null;
+    if (hasIdOrKey) {
+      const single = resolveEntryFromArg(selector);
+      return single ? [single] : [];
+    }
+    const matched = [];
+    for (const entry of entries.values()) {
+      if (entryMatchesTarget(entry, selector)) matched.push(entry);
+    }
+    if (matched.length === 0 && isObjectLike(selector.__raw) && selector.__raw !== selector) {
+      for (const entry of entries.values()) {
+        if (entryMatchesTarget(entry, selector.__raw)) matched.push(entry);
+      }
+    }
+    return matched;
   }
 
   function getTextureId(keyOrEntry) {
@@ -1269,6 +1316,8 @@ export function createCanvasTexturePresenter(options = {}) {
       for (const entry of entries.values()) {
         if (entry.texId === keyOrEntry || entry.handle === keyOrEntry) return getLiveTexIdForEntry(entry);
       }
+      // Explicit selector that matches nothing: null, never the primary texture.
+      return null;
     }
     const entry = resolvePrimaryEntry();
     return entry ? getLiveTexIdForEntry(entry) : null;
@@ -1279,6 +1328,11 @@ export function createCanvasTexturePresenter(options = {}) {
     if (keyOrEntry !== undefined && keyOrEntry !== null) {
       const resolved = resolveEntryFromArg(keyOrEntry);
       if (resolved) return getHandleForEntry(resolved, true);
+      for (const entry of entries.values()) {
+        if (entry.texId === keyOrEntry || entry.handle === keyOrEntry) return getHandleForEntry(entry, true);
+      }
+      // Explicit selector that matches nothing: null, never the primary texture.
+      return null;
     }
     const entry = resolvePrimaryEntry();
     return entry ? getHandleForEntry(entry, true) : null;
@@ -2127,23 +2181,19 @@ export function createCanvasTexturePresenter(options = {}) {
 
   function markDirty(target) {
     assertNotDisposed('markDirty');
-    if (isObjectLike(target) && entries.get(target.key) === target) {
-      target.forceNextUpload = true;
-      return true;
-    }
-    let matched = false;
-    for (const entry of entries.values()) {
-      if (entryMatchesTarget(entry, target)) {
-        entry.forceNextUpload = true;
-        matched = true;
+    if (target === undefined) {
+      if (primaryEntry) {
+        primaryEntry.forceNextUpload = true;
+        return true;
       }
+      return false;
     }
-    if (matched) return true;
-    if (target === undefined && primaryEntry) {
-      primaryEntry.forceNextUpload = true;
-      return true;
-    }
-    return false;
+    // Same selector vocabulary as getTextureHandle/getTextureId/dispose (M719):
+    // live entry, { id } / { key } entry-like, key:* string, element/canvas identity.
+    const matched = resolveEntriesFromArg(target);
+    if (matched.length === 0) return false;
+    for (const entry of matched) entry.forceNextUpload = true;
+    return true;
   }
 
   function disposeEntry(entry) {
@@ -2158,14 +2208,24 @@ export function createCanvasTexturePresenter(options = {}) {
   function dispose(target) {
     if (disposed) return false;
     if (target !== undefined && target !== null) {
-      for (const entry of Array.from(entries.values())) {
-        if (entryMatchesTarget(entry, target) || (isObjectLike(target) && entries.get(target.key) === entry)) {
-          return disposeEntry(entry);
+      // Release every entry the selector resolves to (M719): an element/canvas
+      // identity shared by a keyed + unkeyed entry must not leave a sibling
+      // texture behind after one dispose(element) call. id/key/handle
+      // selectors resolve to at most one entry.
+      const matched = resolveEntriesFromArg(target);
+      if (matched.length === 0) {
+        for (const entry of entries.values()) {
+          if (entry.texId === target || entry.handle === target) {
+            return disposeEntry(entry);
+          }
         }
+        return false;
       }
-      const strKey = `key:${typeof target}:${String(target)}`;
-      if (entries.has(strKey)) return disposeEntry(entries.get(strKey));
-      return false;
+      let released = false;
+      for (const entry of matched) {
+        if (disposeEntry(entry)) released = true;
+      }
+      return released;
     }
 
     for (const entry of Array.from(entries.values())) {
