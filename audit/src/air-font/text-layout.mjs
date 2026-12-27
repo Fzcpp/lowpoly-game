@@ -26,8 +26,12 @@
  * 坐标、步进与空白约定：
  * - 每个可见字形（含行内空格 / pre 制表符）的步进 advancePx = advance + kern(prev, cur) + letterSpacing + wordExtra，
  *   首字 kern 为 0，与仓内 L1 advance-cache（step + letterSpacing 统一叠加）约定一致。
- *   letterSpacing 按 CSS 语义叠加在每个字符（含 CJK 与空格）之后；wordSpacing 只叠加在 U+0020 空格 item
- *   （折叠空格与 pre / pre-wrap 保留空格）上，pre / pre-wrap 原样保留的制表符是 char item，不叠加 wordSpacing。
+ *   letterSpacing 按 CSS Text 3 §6.1 语义叠加在每个字素簇（grapheme cluster）之后：
+ *   簇内码点（基字 + 组合记号、ZWJ 序列、变体选择符、emoji 肤色修饰、成对的区域指示符、
+ *   Hangul Jamo 音节内组合）不单独加间距，只在簇的最后一个码点之后加一次（含行内空格 / pre 制表符的单码点簇）；
+ *   wordSpacing 只叠加在 U+0020 空格 item（折叠空格与 pre / pre-wrap 保留空格）上，
+ *   pre / pre-wrap 原样保留的制表符是 char item，不叠加 wordSpacing。
+ *   若断行恰好落在簇中间（强制溢断），该簇的 letterSpacing 仍只出现在簇尾码点之后一次（总量不变、可能落到续行），续行首码点 kern 仍为 0。
  * - 行内 glyph.x 从该行对齐偏移 xOffset 起按 advancePx 累加，因此 glyph.x 已是文本块内相对 x（可直接加 originX 绘制），
  *   且满足 x[i+1] = x[i] + advancePx[i]、line.width = sum(glyphs.advancePx)。
  * - whiteSpace 取值支持 StyleRecord 的 WHITE_SPACE 枚举（0..4）与字符串：
@@ -232,8 +236,20 @@ function normalizeWhiteSpaceText(rawText, mode) {
  * - hard-break：硬换行（\n \r \u2028 \u2029），不占字形；
  * - space：U+0020 空格 item（normal/nowrap/pre-line 下是可折叠空格；pre/pre-wrap 下保留空格，但制表符按字符原样保留）；
  * - char：普通字符（pre/pre-wrap 下制表符也是 char，char '\t'、codePoint 9）。
- * 所有非 hard-break item 的步进统一为 baseAdvance + kern + letterSpacing，space item 再叠加 wordSpacing。
+ * 所有非 hard-break item 的步进统一为 baseAdvance + kern + (spacingAfter ? letterSpacing : 0)，
+ * space item 再叠加 wordSpacing；spacingAfter 仅在字素簇最后一个码点上为 true（见 joinsPreviousCluster）。
  */
+// 字素簇内连接判定（与 canBreakAtBoundary 的禁折谓词同口径）：right 与 left 属同一簇时为 true。
+// riRunOdd 表示 left 之前（含 left）连续区域指示符个数为奇数——成对 RI 的前一个与后一个同簇。
+function joinsPreviousCluster(leftCp, rightCp, riRunOdd) {
+  if (isCombiningOrJoiner(rightCp)) return true;
+  if (isEmojiModifier(rightCp)) return true;
+  if (leftCp === 0x200d) return true;
+  if (isRegionalIndicator(leftCp) && isRegionalIndicator(rightCp)) return riRunOdd;
+  if (isHangulSyllableInternal(leftCp, rightCp)) return true;
+  return false;
+}
+
 function buildItems(normalizedText, reader, letterSpacing, wordSpacing, kerning, preserveSpaces) {
   const items = [];
   const str = normalizedText;
@@ -247,15 +263,29 @@ function buildItems(normalizedText, reader, letterSpacing, wordSpacing, kerning,
       items.push({ kind: 'hard-break', cp, char: ch, baseAdvance: 0, kern: 0, advancePx: 0 });
     } else if (cp === 0x20) {
       const baseAdvance = reader.getAdvance(0x20);
-      items.push({ kind: 'space', cp: 0x20, char: ' ', baseAdvance, kern: 0, advancePx: baseAdvance + letterSpacing + wordSpacing });
+      items.push({ kind: 'space', cp: 0x20, char: ' ', baseAdvance, kern: 0, advancePx: baseAdvance + wordSpacing });
     } else if (cp === 0x09 && !preserveSpaces) {
       // 非 pre / pre-wrap 时 tab 已在 normalizeWhiteSpaceText 折叠为空格；此分支仅作防御
       const baseAdvance = reader.getAdvance(0x20);
-      items.push({ kind: 'space', cp: 0x20, char: ' ', baseAdvance, kern: 0, advancePx: baseAdvance + letterSpacing + wordSpacing });
+      items.push({ kind: 'space', cp: 0x20, char: ' ', baseAdvance, kern: 0, advancePx: baseAdvance + wordSpacing });
     } else {
       const baseAdvance = reader.getAdvance(cp);
-      items.push({ kind: 'char', cp, char: ch, baseAdvance, kern: 0, advancePx: baseAdvance + letterSpacing });
+      items.push({ kind: 'char', cp, char: ch, baseAdvance, kern: 0, advancePx: baseAdvance });
     }
+  }
+  // letterSpacing 只加在字素簇最后一个码点之后（CSS Text 3 §6.1）：预计算每 item 是否簇尾。
+  // 簇尾随簇走：断行若落在簇中间，该簇的间距仍只出现在簇尾码点之后（可能在续行），总量不变。
+  let riRun = 0;
+  for (let i = 0; i < items.length; i += 1) {
+    const it = items[i];
+    if (isRegionalIndicator(it.cp)) riRun += 1;
+    else riRun = 0;
+    const next = items[i + 1];
+    if (!next || next.kind === 'hard-break' || it.kind === 'hard-break') {
+      it.spacingAfter = true;
+      continue;
+    }
+    it.spacingAfter = !joinsPreviousCluster(it.cp, next.cp, riRun % 2 === 1);
   }
   for (let i = 0; i < items.length; i += 1) {
     const it = items[i];
@@ -264,7 +294,7 @@ function buildItems(normalizedText, reader, letterSpacing, wordSpacing, kerning,
       const k = Number(reader.getKern(items[i - 1].cp, it.cp));
       it.kern = Number.isFinite(k) ? k : 0;
     }
-    it.advancePx = it.baseAdvance + it.kern + letterSpacing + (it.kind === 'space' ? wordSpacing : 0);
+    it.advancePx = it.baseAdvance + it.kern + (it.spacingAfter ? letterSpacing : 0) + (it.kind === 'space' ? wordSpacing : 0);
   }
   return items;
 }
@@ -493,7 +523,7 @@ export function layoutText(options = {}) {
     return end;
   };
 
-  // 行内从 start 起逐 item 累加（首字 kern 为 0，不含跨行 kern）；空格 / 制表符同样叠加 letterSpacing，
+  // 行内从 start 起逐 item 累加（首字 kern 为 0，不含跨行 kern）；空格 / 制表符是单码点簇、同样叠加 letterSpacing（簇内码点不加），
   // U+0020 空格 item 另外叠加 wordSpacing。
   // prefixWidth[k] = items[start..k) 的行内宽度和，累加顺序与逐 item 求和一致（浮点结果逐位相同），
   // 让断行扫描里每个候选断点 O(1) 取宽度。
@@ -502,7 +532,7 @@ export function layoutText(options = {}) {
   for (let i = 0; i < n; i += 1) {
     const it = items[i];
     if (it.kind === 'hard-break') continue;
-    const extraSpacing = letterSpacing + (it.kind === 'space' ? wordSpacing : 0);
+    const extraSpacing = (it.spacingAfter ? letterSpacing : 0) + (it.kind === 'space' ? wordSpacing : 0);
     if (it.baseAdvance + extraSpacing < 0 || it.baseAdvance + it.kern + extraSpacing < 0) {
       allStepsNonNegative = false;
       break;
@@ -613,7 +643,7 @@ export function layoutText(options = {}) {
           break;
         }
         prefixWidth[i + 1] = prefixWidth[i] + items[i].baseAdvance + (i > start ? items[i].kern : 0)
-          + letterSpacing + (items[i].kind === 'space' ? wordSpacing : 0);
+          + (items[i].spacingAfter ? letterSpacing : 0) + (items[i].kind === 'space' ? wordSpacing : 0);
         const isLastItem = i === n - 1;
         if (!isLastItem && !canBreakAtBoundary(items, i, preserveSpaces, nextNonSpaceFrom)) continue;
         const rawEnd = isLastItem ? n : i + 1;
@@ -778,7 +808,7 @@ function buildRawLine(items, start, contentEnd, letterSpacing, wordSpacing) {
     const it = items[i];
     if (it.kind === 'hard-break') break;
     const kern = i > start ? it.kern : 0;
-    const advancePx = it.baseAdvance + kern + letterSpacing + (it.kind === 'space' ? wordSpacing : 0);
+    const advancePx = it.baseAdvance + kern + (it.spacingAfter ? letterSpacing : 0) + (it.kind === 'space' ? wordSpacing : 0);
     glyphs.push({
       codePoint: it.cp,
       char: it.char,
