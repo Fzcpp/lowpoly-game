@@ -118,6 +118,41 @@
  * `layoutBoxes()` returns a fresh Map of node -> box (subtree walk, or the adopted layout result Map). Both
  * return fresh copies, never throw on a failing `layoutOf`, and stay unchanged across render-only frames.
  *
+ * Sticky side-band scroll integration (M874): the layout pass emits sticky
+ * side-band metadata (M845 `result.sticky`); the two-sided sticky math lives in
+ * the scroll layer (M846 `ScrollModel` / `ScrollCoordinator`). The runtime wires
+ * both into the paint pass WITHOUT mutating base layout boxes: when a layout
+ * result (or `deps.stickyOf` / `deps.getSticky`) carries sticky metadata and a
+ * scroll offset feed is configured, each frame computes per-sticky-node paint
+ * displacements (stuck offset relative to the unscrolled flow position) for the
+ * current scroll offsets and applies them paint-only — the `layoutOf` handed
+ * to `buildRenderPlan` returns shifted copies for sticky subtrees while the
+ * adopted boxes / `getLayoutBox` stay unscrolled, so a scroll-only frame never
+ * re-runs layout (paint-only scroll discipline). Nested sticky boxes compose
+ * outer-first (each inner box's displacement is relative to its own static
+ * position, then the already-displaced ancestor offset is added). Scroll
+ * feed, in priority order: `deps.scrollOffsetsOf(node, ctx)` /
+ * `deps.getScrollOffsets` (per-node `{ scrollX?, scrollTop?, scrollLeft? }` or
+ * `[left, top]`), `deps.scrollModel` / `deps.scrollCoordinator` /
+ * `deps.scrollController` (a scroll-controller model/coordinator exposing
+ * `scrollLeft`/`scrollTop`, optionally with a `readChildRect(key)` /
+ * `getChildPosition` sticky readback keyed by node object or `nodeId`), and
+ * `deps.scrollViewportOf(node)` (per-node scroller viewport rect). Without a
+ * feed the sticky math reduces to the frame-viewport scroll
+ * (`viewport.scrollX/scrollY`, scroller = the sticky node's containing-block
+ * parent content box). `runtime.setScrollOffsets({ scrollX?, scrollY?, scrollLeft?,
+ * scrollTop?, node?, scrollerId? })` / `runtime.handleScroll(...)` is the host
+ * scroll offset feed: it stores the offsets, marks a render-only frame, and
+ * schedules it (never a layout dirty). Hosts that own scroll state in a
+ * scroll-controller instead can pass that controller as `deps.scrollController`
+ * and drive `setScroll` on it; the runtime then reads its offsets (and its
+ * sticky readback when present) per frame. BOOT FOLLOW-UP REQUIRED: boot/host
+ * code must feed scroll positions into one of these channels (viewport
+ * `scrollX/scrollY` via `platform.getViewport`, `deps.scrollController`, or
+ * `runtime.setScrollOffsets` on host scroll events / element `scrollTop`
+ * writes); until then sticky boxes paint at their static flow position times
+ * the frame-viewport scroll only.
+ *
  * Frame flow: viewport -> style resolve (full/incremental) -> layoutTree -> text layout -> buildRenderPlan ->
  * createDrawRenderPlan/packRenderPlan -> texture upload -> renderer beginFrame/drawPlan/endFrame -> composite
  * -> diagnostics. M765: with a `snapshot`-capable composite hook and backdrop-blur items, the draw runs in
@@ -150,6 +185,148 @@ import {
   resolveFontFamilyCss,
 } from './render-plan.mjs';
 import { createFrameScheduler } from './scheduler.mjs';
+
+// M874: sticky side-band scroll integration helpers (M845 metadata x M846 math).
+// Pure helpers are module-scope so RC2 tests can pin them directly; the runtime
+// wires them into the render pass without mutating base layout boxes.
+function stickyFinite(value) {
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
+function stickyNormZero(value) {
+  return value === 0 ? 0 : value;
+}
+
+function stickyRectOf(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  if (Array.isArray(raw) || ArrayBuffer.isView(raw)) {
+    if (raw.length < 4) return null;
+    const x = stickyFinite(Number(raw[0]));
+    const y = stickyFinite(Number(raw[1]));
+    const w = stickyFinite(Number(raw[2]));
+    const h = stickyFinite(Number(raw[3]));
+    if (x === null || y === null || w === null || h === null) return null;
+    return { x, y, w: Math.max(0, w), h: Math.max(0, h) };
+  }
+  const x = stickyFinite(Number(raw.x !== undefined ? raw.x : raw.left));
+  const y = stickyFinite(Number(raw.y !== undefined ? raw.y : raw.top));
+  const wRaw = raw.w !== undefined ? raw.w : raw.width;
+  const hRaw = raw.h !== undefined ? raw.h : raw.height;
+  const w = stickyFinite(Number(wRaw));
+  const h = stickyFinite(Number(hRaw));
+  if (x === null || y === null || w === null || h === null) return null;
+  return { x, y, w: Math.max(0, w), h: Math.max(0, h) };
+}
+
+
+
+// Normalizes one M845 `result.sticky` entry into the displacement-model shape:
+// static border box, resolved px insets (null = auto), margins (border-box
+// stick offsets are inset-relative; margin-box edges = box -/+ margins), and
+// the clamp CB (parent content box) in the same unscrolled layout space.
+// Returns null for malformed entries (no static box) so one bad record can
+// never abort a frame.
+export function normalizeStickyMeta(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const box = stickyRectOf(raw.box || raw);
+  if (!box) return null;
+  const insetsRaw = raw.insets && typeof raw.insets === 'object' ? raw.insets : raw;
+  const marginsRaw = raw.margins && typeof raw.margins === 'object' ? raw.margins : null;
+  const cbContentBox = stickyRectOf(raw.cbContentBox || raw.clampCb || raw.cb || null);
+  const insetNum = (value) => {
+    if (value === undefined || value === null || value === false) return null;
+    return stickyFinite(Number(value));
+  };
+  return {
+    box,
+    marginBox: stickyRectOf(raw.marginBox) || box,
+    margins: {
+      top: marginsRaw ? (stickyFinite(Number(marginsRaw.top)) ?? 0) : 0,
+      right: marginsRaw ? (stickyFinite(Number(marginsRaw.right)) ?? 0) : 0,
+      bottom: marginsRaw ? (stickyFinite(Number(marginsRaw.bottom)) ?? 0) : 0,
+      left: marginsRaw ? (stickyFinite(Number(marginsRaw.left)) ?? 0) : 0,
+    },
+    insets: {
+      top: insetNum(insetsRaw.top),
+      right: insetNum(insetsRaw.right),
+      bottom: insetNum(insetsRaw.bottom),
+      left: insetNum(insetsRaw.left),
+    },
+    cbContentBox,
+    parentNode: raw.parentNode !== undefined ? raw.parentNode : null,
+    node: raw.node !== undefined ? raw.node : null,
+  };
+}
+
+// M846 two-sided sticky math in layout space. `scroll` is the scroller's
+// current offset on each axis; `viewportSize` is the scroller viewport
+// (padding-box) size used by the far-side bottom/right stick lines. Order per
+// axis mirrors scroll-model `_computePositionForRecord`: flow -> lead stick ->
+// far stick (lead wins when the band is narrower than the box) -> CB clamp
+// (an empty CB range cancels sticking on that axis). Returns the stuck
+// border-box origin in layout space; the displacement is stuck - static box.
+export function computeStickyDisplacement(meta, scroll = {}, viewportSize = {}) {
+  const m = meta && typeof meta === 'object' && meta.box ? meta : normalizeStickyMeta(meta);
+  if (!m) return { dx: 0, dy: 0, stuckX: null, stuckY: null };
+  const scrollX = stickyFinite(Number(scroll.scrollX !== undefined ? scroll.scrollX : scroll.scrollLeft)) ?? 0;
+  const scrollY = stickyFinite(Number(scroll.scrollY !== undefined ? scroll.scrollY : scroll.scrollTop)) ?? 0;
+  const vw = stickyFinite(Number(viewportSize.w !== undefined ? viewportSize.w : viewportSize.width)) ?? 0;
+  const vh = stickyFinite(Number(viewportSize.h !== undefined ? viewportSize.h : viewportSize.height)) ?? 0;
+  const box = m.box;
+  const margins = m.margins || { top: 0, right: 0, bottom: 0, left: 0 };
+  const insets = m.insets || { top: null, right: null, bottom: null, left: null };
+  const hasX = insets.left !== null || insets.right !== null;
+  const hasY = insets.top !== null || insets.bottom !== null;
+  // Margin-box formulation (CSS Position 3): the sticky inset positions the
+  // MARGIN box against the scroller padding box, so the border-box stick line
+  // is inset + lead margin. The CB clamp bounds the margin box inside the
+  // parent content box. `hasX/hasY` gate an axis entirely: an axis with no
+  // definite inset never sticks (its displacement stays 0).
+  let stuckX = box.x;
+  let stuckY = box.y;
+  if (hasX) {
+    const flowX = box.x - scrollX;
+    let viewX = flowX;
+    if (insets.left !== null) viewX = Math.max(viewX, insets.left + margins.left);
+    if (insets.right !== null) {
+      const rightLine = vw - insets.right - margins.right - box.w;
+      viewX = Math.min(viewX, rightLine);
+      if (insets.left !== null && viewX < insets.left + margins.left) viewX = Math.max(flowX, insets.left + margins.left);
+    }
+    const cb = m.cbContentBox;
+    if (cb) {
+      const cbMinX = cb.x - scrollX + margins.left;
+      const cbMaxX = cb.x + cb.w - scrollX - margins.right - box.w;
+      if (cbMinX > cbMaxX) viewX = flowX;
+      else viewX = Math.min(Math.max(viewX, cbMinX), cbMaxX);
+    }
+    stuckX = viewX + scrollX;
+  }
+  if (hasY) {
+    const flowY = box.y - scrollY;
+    let viewY = flowY;
+    if (insets.top !== null) viewY = Math.max(viewY, insets.top + margins.top);
+    if (insets.bottom !== null) {
+      const bottomLine = vh - insets.bottom - margins.bottom - box.h;
+      viewY = Math.min(viewY, bottomLine);
+      if (insets.top !== null && viewY < insets.top + margins.top) viewY = Math.max(flowY, insets.top + margins.top);
+    }
+    const cb = m.cbContentBox;
+    if (cb) {
+      const cbMinY = cb.y - scrollY + margins.top;
+      const cbMaxY = cb.y + cb.h - scrollY - margins.bottom - box.h;
+      if (cbMinY > cbMaxY) viewY = flowY;
+      else viewY = Math.min(Math.max(viewY, cbMinY), cbMaxY);
+    }
+    stuckY = viewY + scrollY;
+  }
+  return {
+    dx: stickyNormZero(stuckX - box.x),
+    dy: stickyNormZero(stuckY - box.y),
+    stuckX: stickyNormZero(stuckX),
+    stuckY: stickyNormZero(stuckY),
+  };
+}
 
 // Host shim option key (`doc` + `ument`) assembled from parts so source scans for ambient DOM globals stay clean.
 const HOST_DOC_OPTION_KEY = 'doc' + 'ument';
@@ -1232,6 +1409,342 @@ export function createAirRuntime(deps) {
     return normalizeLayoutBox(raw);
   }
 
+  // M874: adopt sticky side-band metadata from a layout result (or a host
+  // `deps.stickyOf`/`getSticky` provider keyed by node). Malformed entries are
+  // dropped (normalizeStickyMeta -> null); a Map-shaped side band is the M845
+  // contract, plain objects keyed by nodeId are tolerated for fake hosts.
+  function adoptStickyMeta(result) {
+    let rawMap = null;
+    if (result && typeof result === 'object' && result.sticky instanceof Map) rawMap = result.sticky;
+    else if (typeof deps.stickyOf === 'function' || typeof deps.getSticky === 'function') {
+      rawMap = null; // per-node provider consulted during displacement compute
+    }
+    if (!rawMap) return;
+    const adopted = new Map();
+    for (const [node, rawMeta] of rawMap) {
+      if (!node || typeof node !== 'object') continue;
+      const meta = normalizeStickyMeta(rawMeta);
+      if (!meta) continue;
+      if (!meta.node) meta.node = node;
+      adopted.set(node, meta);
+    }
+    stickyMetaMap = adopted.size > 0 ? adopted : null;
+  }
+
+  function stickyMetaOf(node) {
+    if (!node || typeof node !== 'object') return null;
+    if (stickyMetaMap && stickyMetaMap.has(node)) return stickyMetaMap.get(node);
+    const provider = typeof deps.stickyOf === 'function'
+      ? deps.stickyOf
+      : (typeof deps.getSticky === 'function' ? deps.getSticky : null);
+    if (!provider) return null;
+    try {
+      const rawMeta = provider(node);
+      const meta = normalizeStickyMeta(rawMeta);
+      if (!meta) return null;
+      if (!meta.node) meta.node = node;
+      return meta;
+    } catch (_stickyProviderError) {
+      return null;
+    }
+  }
+
+  function stickyScrollController() {
+    const candidates = [deps.scrollController, deps.scrollCoordinator, deps.scrollModel, deps.scrollContainer];
+    for (const candidate of candidates) {
+      if (candidate && typeof candidate === 'object') return candidate;
+    }
+    return null;
+  }
+
+  function stickyNodeIdOf(node) {
+    if (!node || typeof node !== 'object') return null;
+    if (Number.isInteger(node.nodeId)) return node.nodeId;
+    if (Number.isInteger(node.id)) return node.id;
+    return null;
+  }
+
+  // Resolves `{ scrollX, scrollY }` for one sticky node from the configured
+  // feeds (header priority order). Returns null when no feed applies (the
+  // caller then falls back to the frame viewport scroll).
+  function resolveStickyScroll(node, viewport, meta) {
+    const feed = stickyScrollFeed;
+    // 1. Host `setScrollOffsets` payloads (per-node entry wins over global).
+    if (feed && typeof feed === 'object') {
+      let entry = null;
+      if (feed.byNodeMap && typeof feed.byNodeMap.get === 'function' && node) entry = feed.byNodeMap.get(node);
+      if (!entry && feed.byNode && typeof feed.byNode === 'object') {
+        const id = stickyNodeIdOf(node);
+        if (id !== null && Object.prototype.hasOwnProperty.call(feed.byNode, String(id))) entry = feed.byNode[String(id)];
+      }
+      const resolved = stickyOffsetsFromRaw(entry);
+      if (resolved) return resolved;
+      const global = stickyOffsetsFromRaw(feed.global);
+      if (global) return global;
+    }
+    // 2. Per-node provider.
+    const provider = typeof deps.scrollOffsetsOf === 'function'
+      ? deps.scrollOffsetsOf
+      : (typeof deps.getScrollOffsets === 'function' ? deps.getScrollOffsets : null);
+    if (provider) {
+      try {
+        const resolved = stickyOffsetsFromRaw(provider(node, { viewport, meta, root }));
+        if (resolved) return resolved;
+      } catch (_scrollOffsetsError) {
+        // Best-effort feed; fall through to the controller / viewport channels.
+      }
+    }
+    // 4. Scroll-controller model/coordinator offsets + sticky readback.
+    const controller = stickyScrollController();
+    if (controller) {
+      const readback = stickyControllerReadback(controller, node);
+      if (readback) return readback;
+      const left = stickyFinite(Number(controller.scrollLeft !== undefined ? controller.scrollLeft : controller.scrollX));
+      const top = stickyFinite(Number(controller.scrollTop !== undefined ? controller.scrollTop : controller.scrollY));
+      if (left !== null || top !== null) {
+        return { scrollX: left !== null ? left : 0, scrollY: top !== null ? top : 0 };
+      }
+      if (controller.model && typeof controller.model === 'object') {
+        const mLeft = stickyFinite(Number(controller.model.scrollLeft));
+        const mTop = stickyFinite(Number(controller.model.scrollTop));
+        if (mLeft !== null || mTop !== null) {
+          return { scrollX: mLeft !== null ? mLeft : 0, scrollY: mTop !== null ? mTop : 0 };
+        }
+      }
+    }
+    return null;
+  }
+
+  function stickyOffsetsFromRaw(raw) {
+    if (raw === null || raw === undefined) return null;
+    if (Array.isArray(raw) || ArrayBuffer.isView(raw)) {
+      const x = stickyFinite(Number(raw[0]));
+      const y = stickyFinite(Number(raw[1]));
+      if (x === null && y === null) return null;
+      return { scrollX: x !== null ? x : 0, scrollY: y !== null ? y : 0 };
+    }
+    if (typeof raw !== 'object') return null;
+    const xRaw = raw.scrollX !== undefined ? raw.scrollX : (raw.scrollLeft !== undefined ? raw.scrollLeft : (raw.left !== undefined ? raw.left : raw.x));
+    const yRaw = raw.scrollY !== undefined ? raw.scrollY : (raw.scrollTop !== undefined ? raw.scrollTop : (raw.top !== undefined ? raw.top : raw.y));
+    const x = stickyFinite(Number(xRaw));
+    const y = stickyFinite(Number(yRaw));
+    if (x === null && y === null) return null;
+    return { scrollX: x !== null ? x : 0, scrollY: y !== null ? y : 0 };
+  }
+
+  function stickyControllerReadback(controller, node) {
+    if (!node || typeof node !== 'object') return null;
+    const id = stickyNodeIdOf(node);
+    const keys = [node, id, id !== null ? String(id) : null].filter((k) => k !== null && k !== undefined);
+    const tries = [];
+    if (typeof controller.readChildRect === 'function') tries.push((key) => controller.readChildRect(key));
+    if (typeof controller.getChildPosition === 'function') tries.push((key) => controller.getChildPosition(key));
+    if (typeof controller.getChildRect === 'function') tries.push((key) => controller.getChildRect(key));
+    if (controller.model && typeof controller.model === 'object') {
+      if (typeof controller.model.readChildRect === 'function') tries.push((key) => controller.model.readChildRect(key));
+      if (typeof controller.model.getChildPosition === 'function') tries.push((key) => controller.model.getChildPosition(key));
+    }
+    for (const attempt of tries) {
+      for (const key of keys) {
+        try {
+          const rect = attempt(key);
+          const resolved = stickyOffsetsFromReadback(rect, node);
+          if (resolved) return resolved;
+        } catch (_readbackError) {
+          // Unknown child key etc.: try the next key/channel.
+        }
+      }
+    }
+    return null;
+  }
+
+  function stickyOffsetsFromReadback(rect, node) {
+    if (!rect || typeof rect !== 'object') return null;
+    const meta = node ? stickyMetaOf(node) : null;
+    const staticBox = meta ? meta.box : null;
+    // M846 readChildRect reports screen/view origins: originX/originY is the
+    // displacement from local (static) coords, viewX/viewY the viewport-rel
+    // position. Recover the scroll offset: scroll = static - viewX (flow) is
+    // only exact unstuck; the controller's own scrollLeft/scrollTop getters
+    // (step 4) carry the authoritative offset, so a readback is accepted only
+    // when it also exposes absolute scroll fields, or when origin offsets can
+    // be combined with the static box: stuckView = static + origin - scroll
+    // is underdetermined alone — prefer controller scalar offsets. We accept
+    // rects that carry explicit scroll fields here.
+    const direct = stickyOffsetsFromRaw(rect);
+    if (direct && (rect.scrollX !== undefined || rect.scrollLeft !== undefined || rect.scrollY !== undefined || rect.scrollTop !== undefined)) return direct;
+    void staticBox;
+    return null;
+  }
+
+  function resolveStickyViewportSize(node, viewport, meta) {
+    const provider = typeof deps.scrollViewportOf === 'function'
+      ? deps.scrollViewportOf
+      : (typeof deps.getScrollViewport === 'function' ? deps.getScrollViewport : null);
+    if (provider) {
+      try {
+        const rect = stickyRectOf(provider(node, { viewport, meta, root }));
+        if (rect) return rect;
+      } catch (_scrollViewportError) {
+        // Fall through to the CB / frame-viewport sizes below.
+      }
+    }
+    const cb = meta && meta.cbContentBox ? meta.cbContentBox : null;
+    if (cb && Number.isFinite(cb.w) && Number.isFinite(cb.h)) {
+      return { x: cb.x, y: cb.y, w: cb.w, h: cb.h };
+    }
+    return { x: 0, y: 0, w: viewport.width || 0, h: viewport.height || 0 };
+  }
+
+  // M874: per-frame displacement table (node -> {dx, dy}) for every adopted
+  // sticky node plus paint-time provider-discovered nodes. Ancestor sticky
+  // displacements compose outer-first: a node's own displacement is relative
+  // to its static position, then any displaced ancestor's offset is added so
+  // nested sticky subtrees ride together. Returns null when nothing sticks
+  // (legacy byte-identical frames).
+  function computeStickyDisplacements(viewport) {
+    const discovered = new Map();
+    if (stickyMetaMap) {
+      for (const [node, meta] of stickyMetaMap) discovered.set(node, meta);
+    }
+    // Provider-only hosts (no layout side band): discover sticky nodes by
+    // walking the subtree looking for provider metadata. Bounded by the same
+    // subtree walk layoutBoxes uses elsewhere; only runs when a provider is
+    // configured and the side band was empty.
+    const hasProvider = typeof deps.stickyOf === 'function' || typeof deps.getSticky === 'function';
+    if (hasProvider && discovered.size === 0 && root && typeof root === 'object') {
+      const stack = [root];
+      const seen = new Set();
+      let guard = 0;
+      while (stack.length > 0 && guard <= 200000) {
+        guard += 1;
+        const node = stack.pop();
+        if (!node || typeof node !== 'object' || seen.has(node)) continue;
+        seen.add(node);
+        const meta = stickyMetaOf(node);
+        if (meta) discovered.set(node, meta);
+        const children = childNodesOf(node);
+        if (children) {
+          for (let i = children.length - 1; i >= 0; i--) stack.push(children[i]);
+        }
+      }
+    }
+    if (discovered.size === 0) return null;
+    const displacements = new Map();
+    for (const [node, meta] of discovered) {
+      try {
+        const scroll = resolveStickyScroll(node, viewport, meta)
+          || { scrollX: viewport.scrollX || 0, scrollY: viewport.scrollY || 0 };
+        const vpSize = resolveStickyViewportSize(node, viewport, meta);
+        const own = computeStickyDisplacement(meta, scroll, vpSize);
+        // Store only this node's own displacement (relative to its static
+        // position). `stickyPaintLayoutOf` sums the sticky ancestor-or-self
+        // chain outer-first at paint time, so nested sticky subtrees ride
+        // together without double-counting an ancestor's offset here.
+        if (own.dx !== 0 || own.dy !== 0) {
+          displacements.set(node, { dx: stickyNormZero(own.dx), dy: stickyNormZero(own.dy) });
+        }
+      } catch (_stickyComputeError) {
+        // One malformed sticky record never aborts the frame.
+      }
+    }
+    return displacements.size > 0 ? displacements : null;
+  }
+
+  // Paint-time `layoutOf`: shifted copies for sticky subtrees, base boxes
+  // everywhere else. Never mutates the adopted layout result.
+  function stickyPaintLayoutOf(displacements) {
+    if (!displacements || typeof layoutOfFn !== 'function') return layoutOfFn;
+    const baseLayoutOf = layoutOfFn;
+    return function paintLayoutOf(node) {
+      let raw;
+      try {
+        raw = baseLayoutOf(node);
+      } catch (_layoutError) {
+        return null;
+      }
+      if (!node || typeof node !== 'object') return raw === undefined ? null : raw;
+      // Accumulate every sticky ancestor (including self): the node's paint
+      // box = base box + sum of displacements of sticky ancestors-or-self.
+      let dx = 0;
+      let dy = 0;
+      let cur = node;
+      let hops = 0;
+      while (cur && typeof cur === 'object' && hops <= 200000) {
+        hops += 1;
+        const disp = displacements.get(cur);
+        if (disp) {
+          dx += disp.dx;
+          dy += disp.dy;
+        }
+        cur = cur.parentNode && typeof cur.parentNode === 'object' ? cur.parentNode : null;
+      }
+      if (dx === 0 && dy === 0) return raw === undefined ? null : raw;
+      const normalized = normalizeLayoutBox(raw);
+      if (!normalized) return raw === undefined ? null : raw;
+      // Preserve any extra fields on the raw box (contentX/clipRect/lines...):
+      // shift the geometry-bearing fields by the same displacement.
+      const shifted = { ...(raw && typeof raw === 'object' && !Array.isArray(raw) && !ArrayBuffer.isView(raw) ? raw : {}), ...normalized };
+      shifted.x = stickyNormZero(normalized.x + dx);
+      shifted.y = stickyNormZero(normalized.y + dy);
+      if (Number.isFinite(shifted.contentX)) shifted.contentX = stickyNormZero(shifted.contentX + dx);
+      if (Number.isFinite(shifted.contentY)) shifted.contentY = stickyNormZero(shifted.contentY + dy);
+      if (Array.isArray(raw && raw.clipRect) && raw.clipRect.length >= 4) {
+        shifted.clipRect = [shifted.clipRect[0] + dx, shifted.clipRect[1] + dy, shifted.clipRect[2], shifted.clipRect[3]];
+      }
+      if (Array.isArray(raw && raw.lines)) {
+        shifted.lines = raw.lines.map((line) => (
+          line && typeof line === 'object'
+            ? { ...line, x: stickyFinite(Number(line.x)) !== null ? line.x + dx : line.x, y: stickyFinite(Number(line.y)) !== null ? line.y + dy : line.y }
+            : line
+        ));
+      }
+      return shifted;
+    };
+  }
+
+  function setScrollOffsets(input) {
+    if (!mounted || !root) return { accepted: false, scheduled: false, renderOnly: true };
+    const raw = input && typeof input === 'object' ? input : {};
+    const node = raw.node && typeof raw.node === 'object' ? raw.node : null;
+    const global = stickyOffsetsFromRaw(raw);
+    const scrollerId = raw.scrollerId !== undefined ? raw.scrollerId : (raw.containerId !== undefined ? raw.containerId : null);
+    if (!stickyScrollFeed) stickyScrollFeed = { global: null, byNode: {}, byNodeMap: new Map() };
+    let stored = false;
+    if (node || scrollerId !== null) {
+      const idKey = node ? stickyNodeIdOf(node) : null;
+      if (node && typeof stickyScrollFeed.byNodeMap.set === 'function') stickyScrollFeed.byNodeMap.set(node, global);
+      if (idKey !== null && global) stickyScrollFeed.byNode[String(idKey)] = global;
+      if (scrollerId !== null && global) stickyScrollFeed.byNode[String(scrollerId)] = global;
+      stored = global !== null;
+    }
+    if (global && !node && scrollerId === null) {
+      stickyScrollFeed.global = global;
+      stored = true;
+    }
+    if (!stored) {
+      // Malformed/empty payload: still record the intent as a render-only
+      // request so hosts calling with {} get a frame (offsets unchanged).
+      stickyScrollRequests += 1;
+      renderOnlyDirty = true;
+      renderOnlyGeneration += 1;
+      const scheduled = scheduler.markDirty('scroll');
+      return { accepted: true, scheduled: Boolean(scheduled), renderOnly: true, offsets: null };
+    }
+    stickyScrollRequests += 1;
+    renderOnlyDirty = true;
+    renderOnlyGeneration += 1;
+    const scheduled = scheduler.markDirty('scroll');
+    return { accepted: true, scheduled: Boolean(scheduled), renderOnly: true, offsets: global, scrollerId };
+  }
+
+  function getStickyDisplacements() {
+    if (!stickyModelSnapshot) return null;
+    const out = new Map();
+    for (const [node, disp] of stickyModelSnapshot) out.set(node, { ...disp });
+    return out.size > 0 ? out : null;
+  }
+
   // Public normalized lookup backed by the same `layoutOf` source the render plan reads; fresh copy per call.
   function getLayoutBox(node) {
     return readLayoutBoxOf(node);
@@ -1796,6 +2309,15 @@ export function createAirRuntime(deps) {
   const dirtyNodes = new Map();
   let layoutOfFn = typeof deps.layoutOf === 'function' ? deps.layoutOf : null;
   let layoutMap = null;
+  // M874: adopted sticky side-band (node -> normalized meta) from the latest
+  // layout pass, plus the host scroll feed. `stickyScrollOffsets` holds the
+  // last `setScrollOffsets` payload (global or per-node); `stickyModelSnapshot`
+  // caches the last frame's per-node displacements for stats/diagnostics.
+  let stickyMetaMap = null;
+  let stickyScrollFeed = null;
+  let stickyModelSnapshot = null;
+  let stickyScrollRequests = 0;
+  let stickyFramesApplied = 0;
   let initStartTime = null;
   let hasRenderedOnce = false;
   let lastPlan = null;
@@ -1826,6 +2348,9 @@ export function createAirRuntime(deps) {
     markRenderOnlyDirty,
     invalidateRenderOnly: markRenderOnlyDirty,
     invalidateKeyframes,
+    setScrollOffsets,
+    handleScroll: setScrollOffsets,
+    getStickyDisplacements,
     renderFrame,
     getLayoutBox,
     layoutBoxes,
@@ -2102,6 +2627,12 @@ export function createAirRuntime(deps) {
             ? adoptedPseudos
             : null;
         }
+        // M874: adopt this pass's sticky side band (empty side band clears a
+        // previous pass so stale displacements never survive a relayout).
+        adoptStickyMeta(layoutResult);
+        if (layoutResult && typeof layoutResult === 'object' && layoutResult.sticky instanceof Map && layoutResult.sticky.size === 0) {
+          stickyMetaMap = null;
+        }
       }
 
       if (layoutNeeded) {
@@ -2122,11 +2653,24 @@ export function createAirRuntime(deps) {
       frameTracking.elapsedMs = planTimeMs !== null ? planTimeMs - animOriginMs : 0;
       frameTracking.runningCount = 0;
       animState.forceNextRebuild = false;
+      // M874: sticky paint displacements for this frame. Paint-only: the base
+      // layoutOfFn / adopted boxes stay unscrolled; only the layoutOf handed
+      // to buildRenderPlan shifts. A scroll-only frame therefore never
+      // re-runs layout (render-only path above already gates that).
+      let stickyDisplacements = null;
+      try {
+        stickyDisplacements = computeStickyDisplacements(viewport);
+      } catch (_stickyError) {
+        stickyDisplacements = null;
+      }
+      stickyModelSnapshot = stickyDisplacements;
+      if (stickyDisplacements && stickyDisplacements.size > 0) stickyFramesApplied += 1;
+      const paintLayoutOf = stickyPaintLayoutOf(stickyDisplacements);
       const buildT0 = readNow();
       const plan = buildRenderPlan({
         root,
         styleOf,
-        layoutOf: (node) => (layoutOfFn ? layoutOfFn(node) : null),
+        layoutOf: (node) => (paintLayoutOf ? paintLayoutOf(node) : null),
         textRunsProvider: textRunsProvider || undefined,
         resourceMap: deps.resourceMap,
         sideTables: currentSideTables(),
@@ -2572,6 +3116,9 @@ export function createAirRuntime(deps) {
       renderOnlyDirty,
       renderOnlyRequests,
       renderOnlyFrames,
+      stickyScrollRequests,
+      stickyFramesApplied,
+      stickyDisplacedNodes: stickyModelSnapshot ? stickyModelSnapshot.size : 0,
       lastInstanceCount: lastPacked ? lastPacked.instanceCount : 0,
       lastFrame: snap.lastFrame,
       timing: snap.timing,
@@ -2610,6 +3157,11 @@ export function createAirRuntime(deps) {
     layoutDirty = false;
     renderOnlyDirty = false;
     dirtyNodes.clear();
+    // M874: clear sticky side-band / scroll feed on unmount so a re-init
+    // starts from a clean static paint.
+    stickyMetaMap = null;
+    stickyScrollFeed = null;
+    stickyModelSnapshot = null;
     return true;
   }
 
@@ -2620,4 +3172,6 @@ export const RUNTIME_EXPORTS = Object.freeze({
   createAirRuntime,
   planBackdropDrawSegments,
   createSegmentDrawPlan,
+  normalizeStickyMeta,
+  computeStickyDisplacement,
 });
