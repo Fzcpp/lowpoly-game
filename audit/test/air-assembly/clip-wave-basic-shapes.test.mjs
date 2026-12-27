@@ -207,20 +207,44 @@ test('M915 inset round radii expand 1-4 values per group', () => {
 // rect() / xywh() parsing + resolution
 // ---------------------------------------------------------------------------
 
-test('M915 rect() resolves right/bottom as offsets from the far edges', () => {
-  const parsed = parseBasicClipPath('rect(10px 20px 25px 30px)');
+test('M915 rect() right/bottom are distances from the top/left edges', () => {
+  const parsed = parseBasicClipPath('rect(10px 90px 30px 10px)');
   assert.ok(parsed);
   assert.equal(parsed.type, 'rect');
   const resolved = resolveClipPathForBox(parsed, BOX, CTX);
   assert.ok(resolved);
   assert.equal(resolved.type, 'inset');
-  // left=30 -> x=40, top=10 -> y=30, w=100-30-20=50, h=40-10-25=5
-  assert.deepEqual(resolved.rect, { x: 40, y: 30, w: 50, h: 5 });
+  // top=10, left=10, right-dist=90 -> w=80, bottom-dist=30 -> h=20
+  assert.deepEqual(resolved.rect, { x: 20, y: 30, w: 80, h: 20 });
 
-  const pct = resolveClipPathString('rect(10% 10% 10% 10%)', BOX, CTX);
+  const full = resolveClipPathString('rect(0px 100% 100% 0px)', { x: 0, y: 0, w: 100, h: 40 }, CTX);
+  assert.ok(full);
+  assert.deepEqual(full.rect, { x: 0, y: 0, w: 100, h: 40 }, 'rect(0 100% 100% 0) is the full box');
+
+  const pct = resolveClipPathString('rect(10% 90% 90% 10%)', BOX, CTX);
   assert.ok(pct);
-  // top/bottom resolve against height (4px), left/right against width (10px)
+  // top 10% of h=4, bottom-dist 90% of h=36 -> h=32; left 10% of w=10,
+  // right-dist 90% of w=90 -> w=80
   assert.deepEqual(pct.rect, { x: 20, y: 24, w: 80, h: 32 });
+});
+
+test('M915 rect() edge-crossing clamps and auto edges resolve', () => {
+  const crossed = resolveClipPathString('rect(10px 0 0 20px)', { x: 0, y: 0, w: 100, h: 40 }, CTX);
+  assert.ok(crossed);
+  assert.deepEqual(crossed.rect, { x: 20, y: 10, w: 0, h: 0 }, 'right < left and bottom < top clamp to zero size');
+
+  const autoAll = resolveClipPathString('rect(auto auto auto auto)', { x: 0, y: 0, w: 100, h: 40 }, CTX);
+  assert.ok(autoAll);
+  assert.deepEqual(autoAll.rect, { x: 0, y: 0, w: 100, h: 40 }, 'auto top/left = 0, auto right/bottom = 100%');
+
+  const autoMixed = resolveClipPathString('rect(10px auto 30px auto)', { x: 0, y: 0, w: 100, h: 40 }, CTX);
+  assert.ok(autoMixed);
+  assert.deepEqual(autoMixed.rect, { x: 0, y: 10, w: 100, h: 20 });
+
+  const rounded = resolveClipPathString('rect(10px 90px 30px 10px round 5px)', { x: 0, y: 0, w: 100, h: 40 }, CTX);
+  assert.ok(rounded);
+  assert.deepEqual(rounded.rect, { x: 10, y: 10, w: 80, h: 20 });
+  assert.deepEqual(rounded.round, { horizontal: [5, 5, 5, 5], vertical: null });
 });
 
 test('M915 xywh() resolves an explicit-size rect with mixed units', () => {
@@ -236,6 +260,22 @@ test('M915 xywh() resolves an explicit-size rect with mixed units', () => {
   const negativeOrigin = resolveClipPathString('xywh(-5px -5px 20px 20px)', BOX, CTX);
   assert.ok(negativeOrigin, 'negative x/y are valid xywh origins');
   assert.deepEqual(negativeOrigin.rect, { x: 5, y: 15, w: 20, h: 20 });
+});
+
+test('M915 xywh() unitless-zero and calc() tokens resolve (review P2-2 spellings)', () => {
+  const box = { x: 0, y: 0, w: 100, h: 40 };
+  const spellings = [
+    ['xywh(0 0 50% 50%)', { x: 0, y: 0, w: 50, h: 20 }],
+    ['xywh(0 0 50px 20px)', { x: 0, y: 0, w: 50, h: 20 }],
+    ['xywh(10px 0 50% 20px)', { x: 10, y: 0, w: 50, h: 20 }],
+    ['xywh(0 0 calc(100% - 10px) 20px)', { x: 0, y: 0, w: 90, h: 20 }],
+    ['xywh(10px 0 calc(50%) 20px)', { x: 10, y: 0, w: 50, h: 20 }],
+  ];
+  for (const [decl, rect] of spellings) {
+    const resolved = resolveClipPathString(decl, box, CTX);
+    assert.ok(resolved, decl);
+    assert.deepEqual(resolved.rect, rect, decl);
+  }
 });
 
 test('M915 rect()/xywh() malformed declarations parse to null', () => {
@@ -470,6 +510,22 @@ test('M915 clipShapeBounds returns exact rects and nulls empty shapes', () => {
   const hostile = {};
   Object.defineProperty(hostile, 'type', { get() { throw new Error('boom'); } });
   assert.equal(clipShapeBounds(hostile), null);
+
+  // Finite-but-huge hand-built shapes: bounds must stay finite or null
+  // (never { w: Infinity }, which serializes to null fields in JSON).
+  assert.equal(
+    clipShapeBounds({ type: 'circle', center: { x: 0, y: 0 }, radius: 1e308 }),
+    null,
+    '2*radius overflows to Infinity',
+  );
+  assert.equal(
+    clipShapeBounds({ type: 'ellipse', center: { x: 1e308, y: -1e308 }, radiusX: 1e308, radiusY: 1e308 }),
+    null,
+    'center +/- radius overflows',
+  );
+  const finiteHuge = clipShapeBounds({ type: 'circle', center: { x: 0, y: 0 }, radius: 1e150 });
+  assert.ok(finiteHuge);
+  assert.ok(Number.isFinite(finiteHuge.w) && Number.isFinite(finiteHuge.x));
 });
 
 test('M915 clipShapeContainsPoint honors fill rules, corners and boundaries', () => {
@@ -515,6 +571,18 @@ test('M915 clipShapeContainsPoint honors fill rules, corners and boundaries', ()
   assert.equal(clipShapeContainsPoint(null, 0, 0), false);
   assert.equal(clipShapeContainsPoint({ type: 'bogus' }, 0, 0), false);
   assert.equal(clipShapeContainsPoint(circle, Infinity, 0), false);
+
+  // Overflow-safe containment: squared distances overflow to Infinity for
+  // huge radii, which must never read as Infinity <= Infinity (true).
+  const hugeCircle = { type: 'circle', center: { x: 0, y: 0 }, radius: 1e308 };
+  assert.equal(clipShapeContainsPoint(hugeCircle, 2e308, 0), false, 'point beyond the radius is outside');
+  assert.equal(clipShapeContainsPoint(hugeCircle, 0, 0), true, 'center is inside');
+  assert.equal(clipShapeContainsPoint(hugeCircle, 5e307, 0), true);
+
+  const hugeEllipse = { type: 'ellipse', center: { x: 0, y: 0 }, radiusX: 1e308, radiusY: 1e308 };
+  assert.equal(clipShapeContainsPoint(hugeEllipse, 2e308, 2e308), false);
+  assert.equal(clipShapeContainsPoint(hugeEllipse, 0, 0), true);
+  assert.equal(clipShapeContainsPoint(hugeEllipse, 5e307, 0), true);
 });
 
 // ---------------------------------------------------------------------------
@@ -535,13 +603,13 @@ test('M915 inline xywh() declaration resolves onto the plan item', async () => {
   assert.deepEqual(item.clipBox, { x: 0, y: 0, w: 100, h: 40 });
 });
 
-test('M915 inline rect() declaration resolves right/bottom from the far edges', async () => {
+test('M915 inline rect() declaration resolves right/bottom from the top-left edges', async () => {
   const item = await renderFirstItem({
-    html: '<div style="width:100px;height:40px;background:#ff0000;clip-path:rect(5px 10px 35px 15px)"></div>',
+    html: '<div style="width:100px;height:40px;background:#ff0000;clip-path:rect(5px 95px 35px 15px)"></div>',
   });
   assert.ok(item);
   assert.equal(item.clipPath.type, 'rect');
-  assert.deepEqual(item.resolvedClipPath.rect, { x: 15, y: 5, w: 75, h: 0 });
+  assert.deepEqual(item.resolvedClipPath.rect, { x: 15, y: 5, w: 80, h: 30 });
 });
 
 test('M915 inline geometry-box prefix resolves against the padding box', async () => {
@@ -580,7 +648,9 @@ test('M915 pseudo-element rect() from a stylesheet resolves against the pseudo b
     const pseudo = plans[0].items.find((entry) => entry.pseudo === '::before');
     assert.ok(pseudo, 'pseudo item emitted');
     assert.equal(pseudo.clipPath.type, 'rect');
-    assert.deepEqual(pseudo.resolvedClipPath.rect, { x: 15, y: 5, w: 75, h: 5 });
+    // rect(5px 10px 20px 15px) on the 100x30 pseudo box: right-dist 10 < left 15
+    // clamps width to 0; bottom-dist 20 from top 5 gives height 15.
+    assert.deepEqual(pseudo.resolvedClipPath.rect, { x: 15, y: 5, w: 0, h: 15 });
     assert.deepEqual(pseudo.clipBox, { x: 0, y: 0, w: 100, h: 30 });
   } finally {
     closeHandle(handle);

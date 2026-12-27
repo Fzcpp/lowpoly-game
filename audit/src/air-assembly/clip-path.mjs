@@ -46,10 +46,13 @@
  *     `null` or `{ horizontal: [px x4], vertical: [px x4] | null }` in CSS
  *     corner order, resolved against width/height respectively.
  *   - `rect` / `xywh` (parser records from `parseBasicClipPath`) resolve to
- *     the same canonical `inset` output: `rect(top right bottom left)` takes
- *     right/bottom as offsets from the reference box's left/top edges, and
- *     `xywh(x y w h)` positions an explicit-size rect. Both accept the same
- *     `round <border-radius>` tail as `inset()`.
+ *     the same canonical `inset` output: `rect(top right bottom left)` values
+ *     are distances from the reference box's top/left edges (`right`/`bottom`
+ *     measure from the left/top edge, then clamp right >= left and
+ *     bottom >= top; `auto` edges mean 0 for top/left and 100% for
+ *     right/bottom), and `xywh(x y w h)` positions an explicit-size rect
+ *     resolved arithmetically from its normalized length records. Both
+ *     accept the same `round <border-radius>` tail as `inset()`.
  *   - `circle` -> `{ type: 'circle', center: { x, y }, radius }` (px;
  *     `radius < 0` after resolution fails closed to `null`).
  *   - `ellipse` -> `{ type: 'ellipse', center: { x, y }, radiusX, radiusY }`.
@@ -560,6 +563,15 @@ function resolveInset(clipPath, box, ctx) {
     if (px === null) return null;
     offsets[side] = px;
   }
+  const kindRes = safeGet(clipPath, 'type');
+  if (kindRes.ok && kindRes.value === 'rect') {
+    // rect() right/bottom are distances from the box's left/top edges, so a
+    // right edge before the left edge (or bottom before top) clamps to zero
+    // extent instead of passing negative size downstream (CSS Shapes rect():
+    // right computed value is max(right, left), bottom is max(bottom, top)).
+    if (offsets.right > box.w - offsets.left) offsets.right = box.w - offsets.left;
+    if (offsets.bottom > box.h - offsets.top) offsets.bottom = box.h - offsets.top;
+  }
   const roundRaw = safeGet(clipPath, 'round');
   if (!roundRaw.ok) return null;
   let round = null;
@@ -823,6 +835,43 @@ function splitRoundTail(tokens) {
   return { head: tokens.slice(0, roundIdx), round: { horizontal, vertical }, ok: true };
 }
 
+// Normalized calc term for a parsed length record, with an explicit unit so
+// synthesized expressions never embed a bare unitless token (`calc(100% -
+// (0) - ...)` is rejected by evaluateCalc). `calc(...)` records unwrap their
+// outer wrapper so they nest inside the synthesized expression.
+function lengthToCalcTerm(length) {
+  if (!length || typeof length !== 'object') return null;
+  if (length.unit === 'calc') {
+    const expr = typeof length.expression === 'string' ? length.expression.trim() : '';
+    if (!expr) return null;
+    const fn = parseFunctionToken(expr);
+    if (fn && fn.name === 'calc') return `(${fn.inner})`;
+    return `(${expr})`;
+  }
+  const value = Number(length.value);
+  if (!Number.isFinite(value) || typeof length.unit !== 'string' || !length.unit) return null;
+  return `(${Object.is(value, -0) ? 0 : value}${length.unit})`;
+}
+
+function edgeLengthCalc(...parts) {
+  const terms = parts.filter((part) => part !== null && part !== undefined);
+  const text = terms.map((part) => lengthToCalcTerm(part));
+  if (text.some((part) => part === null)) return null;
+  return { type: 'length', value: 0, unit: 'calc', expression: `calc(100% - ${text.join(' - ')})` };
+}
+
+// rect() edge token: `auto` means the reference edge itself (0 for top/left,
+// 100% for right/bottom); anything else is a normal length.
+function parseRectEdgeToken(text, isFarEdge) {
+  if (typeof text !== 'string') return null;
+  if (text.trim().toLowerCase() === 'auto') {
+    return isFarEdge
+      ? { type: 'length', value: 100, unit: '%' }
+      : { type: 'length', value: 0, unit: 'px' };
+  }
+  return parseClipLengthToken(text, false);
+}
+
 function parseRectLike(name, inner) {
   if (typeof inner !== 'string' || !inner.trim()) return null;
   const slashParts = splitTopLevel(inner, '/').map((p) => p.trim());
@@ -860,8 +909,17 @@ function parseRectLike(name, inner) {
   }
   if (name === 'rect') {
     if (tokens.length !== 4) return null;
-    const [top, right, bottom, left] = tokens.map((t) => parseClipLengthToken(t, false));
-    if (!top || !right || !bottom || !left) return null;
+    const top = parseRectEdgeToken(tokens[0], false);
+    const rightDist = parseRectEdgeToken(tokens[1], true);
+    const bottomDist = parseRectEdgeToken(tokens[2], true);
+    const left = parseRectEdgeToken(tokens[3], false);
+    if (!top || !rightDist || !bottomDist || !left) return null;
+    // Canonical inset offsets: right/bottom edges are distances from the
+    // reference box's left/top edges, so the inset-side offsets are
+    // `100% - distance` (built from normalized terms — see lengthToCalcTerm).
+    const right = edgeLengthCalc(rightDist, null);
+    const bottom = edgeLengthCalc(bottomDist, null);
+    if (right === null || bottom === null) return null;
     return { type: 'rect', top, right, bottom, left, round };
   }
   // xywh(x y w h): x/y may be negative; w/h must be non-negative literals.
@@ -871,13 +929,14 @@ function parseRectLike(name, inner) {
   const wLen = parseClipLengthToken(tokens[2], true);
   const hLen = parseClipLengthToken(tokens[3], true);
   if (!x || !y || !wLen || !hLen) return null;
-  // Canonical inset form: offsets from the reference edges.
-  const zero = () => ({ type: 'length', value: 0, unit: 'px' });
+  // Canonical inset form: offsets from the reference edges, built from the
+  // normalized records (unitless-zero / calc width tokens stay valid).
+  const right = edgeLengthCalc(x, wLen);
+  const bottom = edgeLengthCalc(y, hLen);
+  if (right === null || bottom === null) return null;
   return {
     type: 'xywh', x, y, w: wLen, h: hLen,
-    top: y, left: x,
-    right: { type: 'length', value: 0, unit: 'calc', expression: `calc(100% - (${tokens[0]}) - (${tokens[2]}))` },
-    bottom: { type: 'length', value: 0, unit: 'calc', expression: `calc(100% - (${tokens[1]}) - (${tokens[3]}))` },
+    top: y, left: x, right, bottom,
     round,
   };
 }
@@ -1055,6 +1114,8 @@ export function clipShapeBounds(shape) {
       if (!rectRes.ok) return null;
       const rect = readResolvedRect(rectRes.value);
       if (rect === null || !(rect.w > 0) || !(rect.h > 0)) return null;
+      if (!Number.isFinite(rect.x) || !Number.isFinite(rect.y)
+        || !Number.isFinite(rect.w) || !Number.isFinite(rect.h)) return null;
       return rect;
     }
     if (typeRes.value === 'circle') {
@@ -1064,7 +1125,10 @@ export function clipShapeBounds(shape) {
       const center = readFinitePoint(centerRes.value);
       const radius = finiteNumber(radiusRes.value);
       if (center === null || radius === null || !(radius > 0)) return null;
-      return { x: center.x - radius, y: center.y - radius, w: radius * 2, h: radius * 2 };
+      const bounds = { x: center.x - radius, y: center.y - radius, w: radius * 2, h: radius * 2 };
+      if (!Number.isFinite(bounds.x) || !Number.isFinite(bounds.y)
+        || !Number.isFinite(bounds.w) || !Number.isFinite(bounds.h)) return null;
+      return bounds;
     }
     if (typeRes.value === 'ellipse') {
       const centerRes = safeGet(shape, 'center');
@@ -1075,7 +1139,10 @@ export function clipShapeBounds(shape) {
       const rx = finiteNumber(rxRes.value);
       const ry = finiteNumber(ryRes.value);
       if (center === null || rx === null || ry === null || !(rx > 0) || !(ry > 0)) return null;
-      return { x: center.x - rx, y: center.y - ry, w: rx * 2, h: ry * 2 };
+      const bounds = { x: center.x - rx, y: center.y - ry, w: rx * 2, h: ry * 2 };
+      if (!Number.isFinite(bounds.x) || !Number.isFinite(bounds.y)
+        || !Number.isFinite(bounds.w) || !Number.isFinite(bounds.h)) return null;
+      return bounds;
     }
     return null;
   } catch {
@@ -1206,9 +1273,10 @@ export function clipShapeContainsPoint(shape, x, y) {
       const center = readFinitePoint(centerRes.value);
       const radius = finiteNumber(radiusRes.value);
       if (center === null || radius === null || !(radius > 0)) return false;
-      const dx = px - center.x;
-      const dy = py - center.y;
-      return dx * dx + dy * dy <= radius * radius;
+      // hypot avoids dx*dx overflow (Infinity <= Infinity) for huge
+      // hand-built shapes; a non-finite distance fails closed.
+      const dist = Math.hypot(px - center.x, py - center.y);
+      return Number.isFinite(dist) && dist <= radius;
     }
     if (typeRes.value === 'ellipse') {
       const centerRes = safeGet(shape, 'center');
@@ -1219,9 +1287,13 @@ export function clipShapeContainsPoint(shape, x, y) {
       const rx = finiteNumber(rxRes.value);
       const ry = finiteNumber(ryRes.value);
       if (center === null || rx === null || ry === null || !(rx > 0) || !(ry > 0)) return false;
-      const dx = (px - center.x) / rx;
-      const dy = (py - center.y) / ry;
-      return dx * dx + dy * dy <= 1;
+      // Scaled comparison: normalize ex/Ey into [-1, 1] without squaring
+      // huge distances; hypot keeps the sum finite-checkable.
+      const ex = (px - center.x) / rx;
+      const ey = (py - center.y) / ry;
+      if (!Number.isFinite(ex) || !Number.isFinite(ey)) return false;
+      const norm = Math.hypot(ex, ey);
+      return Number.isFinite(norm) && norm <= 1;
     }
     return false;
   } catch {
