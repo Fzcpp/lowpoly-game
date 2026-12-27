@@ -1170,6 +1170,12 @@ uniform int u_backdropPremult;
 // snapshot window larger than the element content rect (blur/shadow reach margin):
 // localPos is window-local minus the content offset; both default to the legacy
 // full-layer behaviour (offset 0, quad = content) when not uploaded.
+//
+// CUSTOM-PROGRAM CONTRACT (M872 P2-4): hosts compiling this fragment MUST
+// upload u_filterAlpha = 1 for identity (WebGL default is 0.0, which blanks
+// the group); there is no 0-as-1 sentinel because opacity(0) is valid. The
+// built-in paths in group-layer.mjs and filter-exec.mjs upload it; external
+// custom programs own the same upload. See blur.mjs module docs.
 uniform int u_filterStepCount;
 uniform float u_filterAlpha;
 uniform float u_filterMatrixData[72];

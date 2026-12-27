@@ -526,6 +526,16 @@ export function normalizeGroupFilter(filter) {
 // defaults (stepCount 0, alpha 1, zero content offset, legacy quad size) so a
 // stale value from a previous filtered draw on the same program can never
 // tint an unfiltered group.
+//
+// CUSTOM-PROGRAM CONTRACT (M872 P2-4): hosts passing `options.program`
+// compiled from `shaderSources.groupLayerFragment` MUST upload
+// `u_filterAlpha` themselves on every composite (1 for identity) — WebGL
+// defaults it to 0.0, which blanks the group, and `opacity(0)` being valid
+// forbids a 0-as-1 sentinel. This helper uploads it on the built-in path
+// (and for custom programs too, when the uniform is declared on the bound
+// program); hosts that bypass the compositor's upload entirely (own draw
+// loop) own the `u_filterAlpha = 1` identity upload. See the contract note
+// above `GROUP_LAYER_FRAGMENT` in `blur.mjs`.
 function uploadGroupFilterUniforms(gl, getLocation, filter, contentOffsetPx, quadSizePx) {
   const stepCountLoc = getLocation('u_filterStepCount');
   if (stepCountLoc !== null && stepCountLoc !== undefined && typeof gl.uniform1i === 'function') {

@@ -9,6 +9,7 @@ const {
   createElementFilterPass,
   ELEMENT_FILTER_ERROR_CODES,
   ELEMENT_FILTER_PASS_ORDER,
+  ELEMENT_FILTER_SKIP_REASONS,
   computeElementFilterRegion,
   collectFilterItems,
   isElementFilterItem,
@@ -658,4 +659,252 @@ test('m872: scrolled plan viewport shifts nothing for filter items (screen coord
   assert.deepEqual(res.filterResult.items[0].region, [100, 50, 100, 50], 'no double scroll shift');
   assert.deepEqual(env.errors, []);
   assert.equal(pool.getStats().inUse, 0);
+});
+
+// ---------------------------------------------------------------------------
+// M872 review round-1 P2 hardening (fix-then-merge follow-ups).
+// ---------------------------------------------------------------------------
+
+test('m872-p2-1: blur position in chain does not change execution (fixed pass order pin)', () => {
+  const { env, pool } = setup();
+  const pass = createElementFilterPass({ gl: env.gl, fboPool: pool });
+  const before = makeFilterItem({ state: buildFilterState('blur(3px) brightness(2)'), blur: 3, extra: [3, 0, 0, 0] });
+  const after = makeFilterItem({ state: buildFilterState('brightness(2) blur(3px)'), blur: 3, extra: [3, 0, 0, 0] });
+  const resBefore = pass.composite({ viewport: { width: 320, height: 240, dpr: 1 }, plan: { items: [before] } });
+  const resAfter = pass.composite({ viewport: { width: 320, height: 240, dpr: 1 }, plan: { items: [after] } });
+  assert.equal(resBefore.ok, true);
+  assert.equal(resAfter.ok, true);
+  assert.equal(resBefore.appliedCount, 1);
+  assert.equal(resAfter.appliedCount, 1);
+  assert.equal(
+    resBefore.passCount,
+    resAfter.passCount,
+    'blur(3px) brightness(2) === brightness(2) blur(3px): fixed shadows -> blur -> colour order',
+  );
+  const drawBefore = lastDraw(env);
+  assert.equal(drawBefore.uniforms.u_filterStepCount, 1);
+  assert.deepEqual(drawBefore.uniforms.u_layerSizePx, [80, 40]);
+  assert.deepEqual(env.errors, []);
+  assert.equal(pool.getStats().inUse, 0);
+});
+
+test('m872-p2-1: multiple blur() functions collapse into one summed blur stage (pin)', () => {
+  const { env, pool } = setup();
+  const state = buildFilterState('blur(2px) blur(3px) brightness(1.5)');
+  assert.equal(state.blurPx, 5, 'filters.mjs sums blur() radii (G-E composition)');
+  const item = makeFilterItem({ state, blur: 5, extra: [5, 0, 0, 0] });
+  const geo = computeElementFilterRegion(item, { viewport: [0, 0, 320, 240] });
+  assert.equal(geo.blurPx, 5, 'geometry exposes the single summed radius');
+  const pass = createElementFilterPass({ gl: env.gl, fboPool: pool });
+  const res = pass.composite({ viewport: { width: 320, height: 240, dpr: 1 }, plan: { items: [item] } });
+  assert.equal(res.ok, true);
+  assert.equal(res.items[0].result.blurPx, 5);
+  assert.deepEqual(env.errors, []);
+  assert.equal(pool.getStats().inUse, 0);
+});
+
+test('m872-p2-1: drop-shadow + blur + brightness all precede colour composite (pin)', () => {
+  const { env, pool } = setup();
+  const state = buildFilterState(
+    'brightness(1.5) blur(2px) drop-shadow(2px 3px 4px rgba(0,0,0,0.5))',
+  );
+  const item = makeFilterItem({ state, blur: 2, extra: [2, 0, 0, 0], opacity: 1 });
+  const pass = createElementFilterPass({ gl: env.gl, fboPool: pool });
+  const res = pass.composite({ viewport: { width: 320, height: 240, dpr: 1 }, plan: { items: [item] } });
+  assert.equal(res.ok, true);
+  assert.equal(res.items[0].shadowsApplied, 1);
+  const shadowDrawIdx = env.state.drawHistory.findIndex((d) => d.uniforms.u_shadowColor !== undefined);
+  const finalIdx = env.state.drawHistory.length - 1;
+  assert.ok(shadowDrawIdx >= 0 && shadowDrawIdx < finalIdx, 'shadow composite precedes the colour composite');
+  assert.equal(lastDraw(env).uniforms.u_filterStepCount, 1, 'brightness step in the final composite');
+  assert.deepEqual([...ELEMENT_FILTER_PASS_ORDER], [
+    'snapshot-element-region', 'drop-shadow-composite', 'blur-chain', 'filter-color-composite',
+  ]);
+  assert.deepEqual(env.errors, []);
+  assert.equal(pool.getStats().inUse, 0);
+});
+
+test('m872-p2-2: url() filter fails closed (skipped, never composited)', () => {
+  const { env, pool } = setup();
+  const state = buildFilterState('url(#f) brightness(2)');
+  assert.equal(state.supported, false);
+  assert.ok(state.unsupported.includes('url'));
+  const item = makeFilterItem({ state });
+  const geo = computeElementFilterRegion(item, { viewport: [0, 0, 320, 240] });
+  assert.equal(geo.skipped, true);
+  assert.equal(geo.reason, ELEMENT_FILTER_SKIP_REASONS.UNSUPPORTED_FILTER);
+  assert.equal(geo.blocked, true);
+  const pass = createElementFilterPass({ gl: env.gl, fboPool: pool });
+  const drawsBefore = env.state.drawHistory.length;
+  const res = pass.composite({ viewport: { width: 320, height: 240, dpr: 1 }, plan: { items: [item] } });
+  assert.equal(res.ok, true, 'per-item skip is not a pass failure');
+  assert.equal(res.appliedCount, 0, 'surviving brightness step must NOT run');
+  assert.equal(res.skippedCount, 1);
+  assert.equal(res.items[0].reason, ELEMENT_FILTER_SKIP_REASONS.UNSUPPORTED_FILTER);
+  assert.equal(res.items[0].unsupportedFilter, true);
+  assert.deepEqual(res.items[0].unsupported, state.unsupported);
+  assert.equal(env.state.drawHistory.length, drawsBefore, 'no snapshot/composite draw ran');
+  assert.deepEqual(env.errors, []);
+  assert.equal(pool.getStats().inUse, 0);
+
+  // A stream mixing one url() item with one good item applies only the good one.
+  const good = makeFilterItem({ nodeId: 8 });
+  const mixed = pass.composite({
+    viewport: { width: 320, height: 240, dpr: 1 },
+    plan: { items: [item, good] },
+  });
+  assert.equal(mixed.ok, true);
+  assert.equal(mixed.appliedCount, 1);
+  assert.equal(mixed.skippedCount, 1);
+  assert.equal(pool.getStats().inUse, 0);
+});
+
+test('m872-p2-2: supported:false without drop-shadow-only unsupported also fails closed', () => {
+  const { env, pool } = setup();
+  const state = buildFilterState('brightness(1.5)');
+  state.supported = false;
+  state.unsupported = ['frobnicate'];
+  const item = makeFilterItem({ state });
+  const geo = computeElementFilterRegion(item, { viewport: [0, 0, 320, 240] });
+  assert.equal(geo.skipped, true);
+  assert.equal(geo.reason, ELEMENT_FILTER_SKIP_REASONS.UNSUPPORTED_FILTER);
+  const pass = createElementFilterPass({ gl: env.gl, fboPool: pool });
+  const res = pass.composite({ viewport: { width: 320, height: 240, dpr: 1 }, plan: { items: [item] } });
+  assert.equal(res.ok, true);
+  assert.equal(res.appliedCount, 0);
+  assert.equal(res.skippedCount, 1);
+  assert.deepEqual(env.errors, []);
+  assert.equal(pool.getStats().inUse, 0);
+});
+
+test('m872-p2-2: drop-shadow-only unsupported still executes (documented exception)', () => {
+  const { env, pool } = setup();
+  const state = buildFilterState('drop-shadow(2px 5px 6px rgba(0,0,0,0.35)) brightness(1.2)');
+  assert.equal(state.supported, false, 'filters.mjs reports drop-shadow unsupported');
+  assert.deepEqual(state.unsupported, ['drop-shadow']);
+  const item = makeFilterItem({ state, opacity: 1 });
+  const geo = computeElementFilterRegion(item, { viewport: [0, 0, 320, 240] });
+  assert.equal(geo.supported, false, 'descriptor-level supported stays false');
+  assert.equal(geo.skipped, false, 'executor still runs the drop-shadow exception');
+  const pass = createElementFilterPass({ gl: env.gl, fboPool: pool });
+  const res = pass.composite({ viewport: { width: 320, height: 240, dpr: 1 }, plan: { items: [item] } });
+  assert.equal(res.ok, true);
+  assert.equal(res.appliedCount, 1);
+  assert.equal(res.items[0].shadowsApplied, 1);
+  assert.deepEqual(res.items[0].unsupported, ['drop-shadow']);
+  assert.deepEqual(env.errors, []);
+  assert.equal(pool.getStats().inUse, 0);
+});
+
+test('m872-p2-2: colour chain longer than 8 steps fails closed (truncated steps never run)', () => {
+  const { env, pool } = setup();
+  const chain = Array.from({ length: 9 }, () => 'brightness(1.1)').join(' ');
+  const state = buildFilterState(chain);
+  assert.equal(state.truncated, true);
+  assert.equal(state.supported, false);
+  assert.ok(state.unsupported.includes('chain>8'));
+  assert.equal(state.steps.length, 8, 'builder caps at FILTER_MAX_OPS');
+  const item = makeFilterItem({ state });
+  const geo = computeElementFilterRegion(item, { viewport: [0, 0, 320, 240] });
+  assert.equal(geo.skipped, true);
+  assert.equal(geo.reason, ELEMENT_FILTER_SKIP_REASONS.FILTER_CHAIN_TOO_LONG);
+  assert.equal(geo.chainTooLong, true);
+  const pass = createElementFilterPass({ gl: env.gl, fboPool: pool });
+  const drawsBefore = env.state.drawHistory.length;
+  const res = pass.composite({ viewport: { width: 320, height: 240, dpr: 1 }, plan: { items: [item] } });
+  assert.equal(res.ok, true);
+  assert.equal(res.appliedCount, 0, 'first-8 truncated steps must not silently execute');
+  assert.equal(res.skippedCount, 1);
+  assert.equal(res.items[0].reason, ELEMENT_FILTER_SKIP_REASONS.FILTER_CHAIN_TOO_LONG);
+  assert.equal(env.state.drawHistory.length, drawsBefore);
+  assert.deepEqual(env.errors, []);
+  assert.equal(pool.getStats().inUse, 0);
+});
+
+test('m872-p2-2: exactly 8 colour steps still execute', () => {
+  const { env, pool } = setup();
+  const chain = Array.from({ length: 8 }, () => 'brightness(1.1)').join(' ');
+  const state = buildFilterState(chain);
+  assert.equal(state.truncated, false);
+  assert.equal(state.supported, true);
+  assert.equal(state.stepCount, 8);
+  const item = makeFilterItem({ state });
+  const pass = createElementFilterPass({ gl: env.gl, fboPool: pool });
+  const res = pass.composite({ viewport: { width: 320, height: 240, dpr: 1 }, plan: { items: [item] } });
+  assert.equal(res.ok, true);
+  assert.equal(res.appliedCount, 1);
+  assert.equal(lastDraw(env).uniforms.u_filterStepCount, 8);
+  assert.deepEqual(env.errors, []);
+  assert.equal(pool.getStats().inUse, 0);
+});
+
+test('m872-p2-4: group-layer fragment documents the u_filterAlpha custom-program contract', () => {
+  const src = shaderSources.groupLayerFragment;
+  assert.ok(src.includes('uniform float u_filterAlpha'), 'shader declares u_filterAlpha');
+  assert.ok(src.includes('CUSTOM-PROGRAM CONTRACT'), 'contract note present in shader source');
+  assert.ok(src.includes('MUST'), 'hosts told to upload identity 1');
+  assert.ok(src.includes('u_filterAlpha = 1'), 'identity upload value named');
+  assert.ok(src.includes('0.0'), 'zero-default hazard documented');
+});
+
+test('m872-p2-4: custom options.program compiled from groupLayerFragment receives u_filterAlpha upload', async () => {
+  const { env, pool } = setup();
+  const { createCompositePrograms } = await import(srcModuleUrl('blur.mjs'));
+  const programs = createCompositePrograms(env.gl);
+  assert.ok(programs.groupLayer, 'default groupLayer program compiles under mock GL');
+  // Host supplies its OWN program built from the same shader sources — the
+  // compositor must still upload u_filterAlpha (identity 1 when unfiltered,
+  // folded opacity() when filtered) or the group would blank at the GLSL
+  // 0.0 uniform default.
+  const comp = createLayerCompositor({ gl: env.gl, fboPool: pool, program: programs.groupLayer });
+  const plain = comp.beginGroup({ opacity: 1, bounds: [0, 0, 40, 40] });
+  comp.endGroup(plain);
+  assert.equal(lastDraw(env).uniforms.u_filterAlpha, 1, 'identity upload for unfiltered custom program');
+  assert.equal(lastDraw(env).uniforms.u_filterStepCount, 0);
+  const filtered = comp.beginGroup({
+    opacity: 1,
+    bounds: [10, 10, 40, 40],
+    filter: 'brightness(1.5) opacity(0.5)',
+  });
+  comp.endGroup(filtered);
+  assert.equal(lastDraw(env).uniforms.u_filterAlpha, 0.5, 'folded opacity() uploaded to custom program');
+  assert.equal(lastDraw(env).uniforms.u_filterStepCount, 1);
+  assert.deepEqual(env.errors, []);
+  assert.equal(pool.getStats().inUse, 0);
+});
+
+test('m872-p2-5: two drop-shadows composite in order with no pool leak', () => {
+  const { env, pool } = setup();
+  const state = buildFilterState(
+    'drop-shadow(2px 3px 4px rgba(255,0,0,0.6)) drop-shadow(-3px 5px 2px rgba(0,0,255,0.4)) brightness(1.1)',
+  );
+  const item = makeFilterItem({ state, opacity: 1 });
+  const pass = createElementFilterPass({ gl: env.gl, fboPool: pool });
+  const res = pass.composite({ viewport: { width: 320, height: 240, dpr: 1 }, plan: { items: [item] } });
+  assert.equal(res.ok, true);
+  assert.equal(res.items[0].shadowsApplied, 2, 'both shadows painted');
+  const shadowDraws = env.state.drawHistory.filter((d) => d.uniforms.u_shadowColor !== undefined);
+  assert.equal(shadowDraws.length, 2, 'one silhouette draw per shadow');
+  assert.deepEqual(shadowDraws[0].uniforms.u_shadowColor, [1, 0, 0, 0.6], 'first-listed shadow paints first');
+  assert.deepEqual(shadowDraws[1].uniforms.u_shadowColor, [0, 0, 1, 0.4], 'second shadow paints second');
+  assert.equal(lastDraw(env).uniforms.u_filterStepCount, 1, 'content composite runs last');
+  assert.deepEqual(env.errors, []);
+  assert.equal(pool.getStats().inUse, 0, 'prior shadow handle released explicitly, no leak');
+});
+
+test('m872-p2-5: two-shadow chain stays leak-free on the blur-chain path', () => {
+  const { env, pool } = setup();
+  const state = buildFilterState({
+    functions: [
+      { name: 'drop-shadow', value: { type: 'drop-shadow', offsetX: 4, offsetY: 6, blur: 8, color: { r: 0, g: 0, b: 0, a: 0.5 } } },
+      { name: 'drop-shadow', value: { type: 'drop-shadow', offsetX: -4, offsetY: 2, blur: 3, color: { r: 10, g: 20, b: 30, a: 0.25 } } },
+    ],
+  });
+  const item = makeFilterItem({ state, opacity: 1 });
+  const pass = createElementFilterPass({ gl: env.gl, fboPool: pool });
+  const res = pass.composite({ viewport: { width: 320, height: 240, dpr: 1 }, plan: { items: [item] } });
+  assert.equal(res.ok, true);
+  assert.equal(res.items[0].shadowsApplied, 2);
+  assert.deepEqual(env.errors, []);
+  assert.equal(pool.getStats().inUse, 0, 'intermediate shadow blur handles released, main snapshot released in finally');
 });

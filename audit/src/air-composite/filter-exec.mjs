@@ -23,6 +23,37 @@
  * Element opacity (`item.opacity`) and filter alpha multiply exactly once
  * each (`u_opacity` x `u_filterAlpha` in the shader).
  *
+ * PASS ORDER vs CSS chain order (M872 P2-1, pinned — read before relying on
+ * positional semantics): colour-matrix steps (`brightness` / `contrast` /
+ * `saturate` / `sepia` / `hue-rotate` / `invert` / `grayscale`, plus
+ * `opacity()` folded once into `filterAlpha`) run in `functions[]` order
+ * inside the composite shader. The remaining stages run in the FIXED order
+ * `ELEMENT_FILTER_PASS_ORDER` = snapshot -> drop-shadows -> content blur ->
+ * colour composite, regardless of where `blur()` / `drop-shadow()` sit in
+ * the chain. Two deviations from strict CSS ordering follow, both pinned
+ * by tests so M851/M871 can rely on the exact behaviour today:
+ * (a) `blur(Npx) brightness(2)` and `brightness(2) blur(Npx)` execute
+ * identically (shadows, then blur, then colour); the second `blur()` after
+ * a colour step is NOT applied after it. (b) Multiple `blur()` functions
+ * collapse into the single `blurPx` sum from `filters.mjs` and run as one
+ * blur stage (sum composition, not CSS variance composition — see the
+ * M872 REPORT gap G-E for M871). Executing blur/shadow stages at their
+ * `functions[]` positions would require re-snapshotting between stages;
+ * that is deliberately deferred until M871 needs positional fidelity.
+ *
+ * Fail-closed policies pinned alongside (M872 P2-2): an item whose
+ * descriptor reports `supported: false` (including any `url()` function or
+ * any other unsupported function name) is skipped with reason
+ * `'unsupported-filter'` BEFORE any FBO work and never composited with its
+ * surviving steps. One deliberate exception: `drop-shadow` is reported
+ * unsupported by `filters.mjs` (`parseCssFilter` cannot execute it) but IS
+ * executed here from its structured/CSS geometry, so a state whose only
+ * unsupported entries are `drop-shadow` still runs (and still records
+ * `unsupportedFilter` / `unsupported` on the item result). A colour chain
+ * longer than `FILTER_MAX_OPS` (8 steps) is likewise skipped with reason
+ * `'filter-chain-too-long'` — the truncated first-8 steps are never
+ * silently executed as if they were the whole chain.
+ *
  * Item shape (M851 emission, `air-runtime/render-plan.mjs`): `kind =
  * RENDER_KIND.LAYER_QUAD (9)`, `role: 'filter'`, `bounds`/`rect` = element
  * screen rect, `radius`, `matrix` = element local affine, `clipRect`,
@@ -122,12 +153,25 @@ export const ELEMENT_FILTER_ERROR_CODES = Object.freeze({
   DISPOSED: 'ERR_AIR_ELEMENT_FILTER_DISPOSED',
 });
 
+// M872 P2-1: FIXED stage order, independent of the position of `blur()` /
+// `drop-shadow()` inside the CSS chain (colour steps keep `functions`
+// order inside the final composite). See the module header for the two
+// pinned deviations and the positional pinning tests in
+// `test/air-composite/m872-filter-exec.test.mjs`.
 export const ELEMENT_FILTER_PASS_ORDER = Object.freeze([
   'snapshot-element-region',
   'drop-shadow-composite',
   'blur-chain',
   'filter-color-composite',
 ]);
+
+// M872 P2-2: per-item skip reasons for fail-closed unsupported chains.
+// Kept as exported constants so pipeline/hosts can switch on them without
+// string matching against prose.
+export const ELEMENT_FILTER_SKIP_REASONS = Object.freeze({
+  UNSUPPORTED_FILTER: 'unsupported-filter',
+  FILTER_CHAIN_TOO_LONG: 'filter-chain-too-long',
+});
 
 function enumOf(gl, key) {
   const value = gl ? gl[key] : undefined;
@@ -1096,6 +1140,24 @@ function resolveItemFilter(item, label) {
   const effectiveBlurPx = groupFilter && groupFilter.blurPx > 0 ? groupFilter.blurPx : blurPx;
   const hasColorSteps = Boolean(groupFilter && groupFilter.stepCount > 0);
   const unsupportedFilter = unsupported.includes('url');
+  // M872 P2-2: fail-closed classification. `supported` from filters.mjs is
+  // false for `url()`, unknown functions AND for `drop-shadow` (which this
+  // pass DOES execute from geometry — see module header). The executor must
+  // therefore distinguish: block when the descriptor says unsupported for
+  // anything other than drop-shadow, or when `url()` is present; allow the
+  // drop-shadow-only case through. Chains past the 8-step shader bound are
+  // classified separately so the truncated steps never run silently.
+  const onlyDropShadowUnsupported = unsupported.length > 0
+    && unsupported.every((entry) => entry === 'drop-shadow');
+  const hasBlockingUnsupported = unsupported.some((entry) => entry !== 'drop-shadow');
+  const chainTooLong = Boolean(
+    (groupFilter && groupFilter.truncated)
+    || unsupported.includes(`chain>${FILTER_MAX_OPS}`),
+  );
+  const blocked = hasBlockingUnsupported
+    || unsupportedFilter
+    || (supported === false && !onlyDropShadowUnsupported)
+    || chainTooLong;
   return {
     groupFilter,
     functions,
@@ -1106,6 +1168,8 @@ function resolveItemFilter(item, label) {
     unsupportedFilter,
     supported: supported && !unsupportedFilter,
     unsupported,
+    chainTooLong,
+    blocked: Boolean(blocked || chainTooLong),
   };
 }
 
@@ -1218,6 +1282,13 @@ function computeFilterRegion(item, context) {
     reason = 'empty-bounds';
   } else if (clipIntersected && (region[2] <= 0 || region[3] <= 0)) {
     reason = 'clipped-out';
+  } else if (filter.blocked) {
+    // M872 P2-2: fail-closed skip BEFORE any FBO/snapshot work. Chain-length
+    // truncation is distinguished so hosts can tell "never runs truncated
+    // steps" apart from a genuinely unsupported function (url() etc.).
+    reason = filter.chainTooLong
+      ? ELEMENT_FILTER_SKIP_REASONS.FILTER_CHAIN_TOO_LONG
+      : ELEMENT_FILTER_SKIP_REASONS.UNSUPPORTED_FILTER;
   }
 
   const viewportBox = viewport || (viewportWidth > 0 && viewportHeight > 0 ? [0, 0, viewportWidth, viewportHeight] : null);
@@ -1265,6 +1336,8 @@ function computeFilterRegion(item, context) {
     unsupportedFilter: filter.unsupportedFilter,
     supported: filter.supported,
     unsupported: filter.unsupported,
+    chainTooLong: filter.chainTooLong,
+    blocked: filter.blocked,
     algorithm: normalizeAlgorithm(item.algorithm !== undefined ? item.algorithm : algorithm),
     levels: normalizeLevels(item.levels !== undefined ? item.levels : levels),
     skipped,
@@ -1340,6 +1413,9 @@ export function computeElementFilterRegion(item, options = {}) {
     shadows: geo.shadows.map((s) => ({ dx: s.dx, dy: s.dy, blur: s.blur, color: s.color.slice() })),
     unsupportedFilter: geo.unsupportedFilter,
     supported: geo.supported,
+    unsupported: geo.unsupported ? geo.unsupported.slice() : [],
+    chainTooLong: Boolean(geo.chainTooLong),
+    blocked: Boolean(geo.blocked),
   };
 }
 
@@ -1548,6 +1624,8 @@ function makeSkippedItemResult(item, itemIndex, order, geo) {
     drawCalls: 0,
     shadowsApplied: 0,
     unsupportedFilter: geo.unsupportedFilter,
+    supported: geo.supported,
+    unsupported: geo.unsupported ? geo.unsupported.slice() : [],
   };
 }
 
@@ -1885,6 +1963,8 @@ export function createElementFilterPass(options = {}) {
           drawCalls: 0,
           shadowsApplied: 0,
           unsupportedFilter: geo.unsupportedFilter,
+          supported: geo.supported,
+          unsupported: geo.unsupported ? geo.unsupported.slice() : [],
           liveCanvas: sourceTexture === undefined || sourceTexture === null,
           snapshotFlushed: false,
           snapshotSource: sourceTexture !== undefined && sourceTexture !== null ? 'sourceTexture' : 'live-canvas',
@@ -2083,7 +2163,19 @@ export function createElementFilterPass(options = {}) {
             gl.blendFunc(enumOf(gl, 'ONE'), enumOf(gl, 'ONE_MINUS_SRC_ALPHA'));
           }
 
+          // M872 P2-5: the previous shadow's blurred handle is released
+          // explicitly at the top of each iteration (before the next
+          // `shadowWorking` is computed/reassigned), and the final shadow's
+          // handle right after the loop. The main content `working.handle`
+          // is never released here — the colour composite below still
+          // samples it; blur-chain intermediates stay tracked and are
+          // released by the per-item `finally`.
+          let priorShadowHandle = null;
           for (const shadow of geo.shadows) {
+            if (priorShadowHandle && priorShadowHandle !== working.handle) {
+              releaseTracked(priorShadowHandle);
+              priorShadowHandle = null;
+            }
             const blurPxShadow = shadow.blur * scales.blurScale;
             let shadowWorking = { ...working, uvRect: working.uvRect.slice() };
             shadowWorking.handle = working.handle;
@@ -2129,12 +2221,16 @@ export function createElementFilterPass(options = {}) {
             state.drawCalls += 1;
             itemPassCount += 1;
             shadowsApplied += 1;
+            // Defer release to the next iteration's prologue (or the
+            // post-loop release below): the blurred silhouette handle is
+            // pinned as `priorShadowHandle`, never the shared snapshot.
             if (shadowWorking.handle && shadowWorking.handle !== working.handle) {
-              for (const handle of Array.from(acquiredHandles)) {
-                if (handle !== working.handle && handle !== shadowWorking.handle) releaseTracked(handle);
-                else if (handle === shadowWorking.handle) releaseTracked(handle);
-              }
+              priorShadowHandle = shadowWorking.handle;
             }
+          }
+          if (priorShadowHandle && priorShadowHandle !== working.handle) {
+            releaseTracked(priorShadowHandle);
+            priorShadowHandle = null;
           }
           bindTarget();
 

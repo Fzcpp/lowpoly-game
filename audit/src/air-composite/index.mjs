@@ -75,6 +75,7 @@ export {
   createElementFilterPassError,
   ELEMENT_FILTER_ERROR_CODES,
   ELEMENT_FILTER_PASS_ORDER,
+  ELEMENT_FILTER_SKIP_REASONS,
   collectFilterItems,
   computeElementFilterRegion,
   extractFilterSegmentItems,
