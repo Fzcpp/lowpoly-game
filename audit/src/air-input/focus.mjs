@@ -20,14 +20,22 @@
  *   optgroup/option/fieldset，与 air-vnode 选择器的 DISABLEABLE_TAGS 同口径）：非表单元素
  *   （如 `div[disabled][tabindex="0"]`）的 disabled 属性无语义，仍可聚焦（M662）；
  * - `details` 内的 `summary` 仅第一个可聚焦（其余 summary 子元素按规范不可聚焦，
- *   与 details 是否 open 无关）；非 details 子元素的孤立 summary 保持可聚焦（向后兼容）（M662）。
+ *   与 details 是否 open 无关）；非 details 子元素的孤立 summary 保持可聚焦（向后兼容）（M662）；
+ * - `input[type=checkbox]`、`input[type=radio]` 可被 Enter/Space 激活（M671；浏览器原生行为），
+ *   `isActivatableElement` 覆盖 button/submit/reset/image/checkbox/radio；
+ * - radio 的 `form=` 属性按字面值精确匹配 `<form>` 的 id（不 trim）：非空 `form=` 无匹配时
+ *   form owner 为 null（不回退祖先 `<form>`，对齐 HTML reset-the-form-owner 规范，M671）；
+ *   `collectTabOrder` 内 `form=` 映射表每次调用最多构建一次（O(N) 线性，防 N 个 radio 各全树扫一遍）；
+ * - `collectRadioGroupMembers(el)` 返回同组 radio 的 DOM 前序成员（`name` 缺失/空串仅返回 `[el]`）；
+ *   `isLabelableElement(el)` 判定 label 可关联元素（button/input 非 hidden/meter/output/progress/select/textarea）；
+ *   `isDisabledForInteraction(el)` 判定是否因自身 disabled、inert 或 disabled fieldset（非首 legend 内）被禁交互。
  *
  * Tab 顺序：正值 `tabindex` 升序优先，其后默认（天然 0 或 `tabindex="0"`）按 DOM 前序；负值不参与。
  * 当前焦点为 `tabindex="-1"` 等列表外可聚焦元素时，按 DOM 序（含正值段位置）推出相邻停靠点。
  */
 
 const FOCUSABLE_TAGS = new Set(['BUTTON', 'SELECT', 'TEXTAREA', 'SUMMARY']);
-const ACTIVATABLE_INPUT_TYPES = new Set(['button', 'submit', 'reset', 'image']);
+const ACTIVATABLE_INPUT_TYPES = new Set(['button', 'submit', 'reset', 'image', 'checkbox', 'radio']);
 
 function tagNameOf(el) {
   const raw = el && (el.tagName || el.nodeName) ? String(el.tagName || el.nodeName) : '';
@@ -157,34 +165,42 @@ function inputTypeOf(el) {
   return String(readAttr(el, 'type') || el.type || 'text').trim().toLowerCase();
 }
 
+function buildFormByIdIfNeeded(root, positives, zeros) {
+  const hasFormAttr = (entry) => readAttr(entry.node, 'form') !== null && !entry.node.form;
+  for (let i = 0; i < positives.length; i += 1) {
+    if (inputTypeOf(positives[i].node) === 'radio' && hasFormAttr(positives[i])) return buildFormById(root);
+  }
+  for (let i = 0; i < zeros.length; i += 1) {
+    if (inputTypeOf(zeros[i].node) === 'radio' && hasFormAttr(zeros[i])) return buildFormById(root);
+  }
+  return null;
+}
+
 function radioGroupName(el) {
   if (inputTypeOf(el) !== 'radio') return null;
   const name = readAttr(el, 'name');
   return name === null || name === '' ? null : name;
 }
 
-// radio 表单所有者（组边界，M662）：优先节点既有 `form` 属性（宿主/桥接实现提供时为
-// 已关联的 form 元素）；否则按规范顺序解析：① `form=` 属性指向文档内同 id 的 form
-// 元素（跳出祖先链）；② 最近祖先 form；③ 文档级单组（null）。
-// 同名 radio 跨不同表单所有者各自成组，每组保留一个 Tab 停靠点。
-// 注：air-vnode 节点不提供 form 关系（实测 i.form 为 undefined），故用祖先链/`form=`
-// 属性近似；无法关联时按 null 组统一处理（与旧行为一致）。
-function radioFormOwner(el) {
+// radio 表单所有者（组边界，M662 初版，M671 对齐 HTML reset-the-form-owner）：
+// ① 宿主节点自有 `form` 属性对象；② 存在 `form=` 内容属性（含空串）时按其字面值精确
+// 匹配同树首个 id 相同的 `<form>`，无匹配则为无所有者（null，不回退祖先 form——规范
+// source reset the form owner 步骤 3/4）；③ 无 `form` 属性时取最近祖先 `<form>`；④ null。
+function radioFormOwner(el, formById, nearestAncestorForm) {
   if (!el || typeof el !== 'object') return null;
-  // 仅当宿主在节点上显式定义了 form 属性（own 或原型访问器）时采信；
-  // air-vnode 的 HTMLInputElement 无 form 定义（实测 undefined），不得把
-  // undefined/null 当作已关联所有者（会把所有 radio 误并入同一 null 组——M662）。
   let direct;
   try { direct = el.form; } catch { direct = undefined; }
   if (direct && typeof direct === 'object' && direct.nodeType === 1) return direct;
   const formId = readAttr(el, 'form');
-  if (formId !== null && formId.trim() !== '') {
+  if (formId !== null) {
+    if (formId === '') return null;
+    if (formById) return formById.get(formId) || null;
     let root = el;
     let guard = 0;
     while (root && root.parentNode && guard < 100000) { root = root.parentNode; guard += 1; }
-    const match = findFormById(root, formId.trim());
-    if (match) return match;
+    return findFormById(root, formId);
   }
+  if (nearestAncestorForm !== undefined) return nearestAncestorForm || null;
   let cur = el.parentNode;
   let guard = 0;
   while (cur && typeof cur === 'object' && cur.nodeType === 1 && guard < 100000) {
@@ -193,6 +209,27 @@ function radioFormOwner(el) {
     guard += 1;
   }
   return null;
+}
+
+// 单次前序遍历构建 id -> 首个 <form> 映射（线性 O(N)，首个同名 id 生效与 HTML 树序一致）；
+// 避免对每个带 `form=` 属性的 radio 重复全树扫描（M671：6000 个 radio 从 ~3.8s 降为线性）。
+function buildFormById(root) {
+  const map = new Map();
+  if (!root || typeof root !== 'object') return map;
+  const stack = [root];
+  let guard = 0;
+  while (stack.length && guard < 200000) {
+    const node = stack.pop();
+    guard += 1;
+    if (!node || typeof node !== 'object') continue;
+    if (node.nodeType === 1 && tagNameOf(node) === 'FORM') {
+      const id = readAttr(node, 'id');
+      if (id !== null && id !== '' && !map.has(id)) map.set(id, node);
+    }
+    const kids = Array.isArray(node.childNodes) ? node.childNodes : [];
+    for (let i = kids.length - 1; i >= 0; i -= 1) stack.push(kids[i]);
+  }
+  return map;
 }
 
 function findFormById(root, id) {
@@ -215,14 +252,14 @@ function findFormById(root, id) {
 }
 
 // 组键（字符串）：表单所有者以 WeakMap 分配的递增 id 为键（同表单元素同组）、
-// name 为次级键；无所有者时 owner id=0（文档级单组，与旧行为一致）。
-// 每次调用返回新字符串而非新对象——Map 按值命中，避免「同组两次新建键不相等」（M662）。
+// name 为次级键；无所有者时 owner id=0（文档级单组）。组内不要求 name 非空的条件
+// 只在 name 非 null 时进入（name 缺失/空串不属于任何组——保持旧行为与规范一致）。
 const radioOwnerIds = new WeakMap();
 let radioOwnerSeq = 0;
-function radioGroupKey(el) {
+function radioGroupKey(el, formById, nearestAncestorForm) {
   const name = radioGroupName(el);
   if (name === null) return null;
-  const owner = radioFormOwner(el);
+  const owner = radioFormOwner(el, formById, nearestAncestorForm);
   if (!owner) return `0|${name}`;
   let id = radioOwnerIds.get(owner);
   if (id === undefined) {
@@ -231,6 +268,101 @@ function radioGroupKey(el) {
     radioOwnerIds.set(owner, id);
   }
   return `${id}|${name}`;
+}
+
+/**
+ * 收集与 `el` 同一 radio button group 的元素（同树、同 form owner、同名非空 `name`，DOM 前序）。
+ * `name` 缺失/为空或非 radio 时：若 `el` 是 radio 返回 `[el]`（单元素组），否则返回 `[]`。
+ * 一次 `buildFormById` + 单次前序遍历，per-node O(1)，不随组内成员数平方增长（M671）。
+ * @param {object} el
+ * @returns {object[]}
+ */
+export function collectRadioGroupMembers(el) {
+  if (!el || typeof el !== 'object' || inputTypeOf(el) !== 'radio') return [];
+  const name = radioGroupName(el);
+  if (name === null) return [el];
+  let root = el;
+  let guard = 0;
+  let cur = el.parentNode;
+  let g2 = 0;
+  while (cur && typeof cur === 'object' && cur.nodeType === 1 && g2 < 100000) {
+    if (tagNameOf(cur) === 'FORM') break;
+    cur = cur.parentNode;
+    g2 += 1;
+  }
+  const nearestFormOfEl = cur && tagNameOf(cur) === 'FORM' ? cur : null;
+  while (root && root.parentNode && guard < 100000) { root = root.parentNode; guard += 1; }
+  const formById = buildFormById(root);
+  const targetKey = radioGroupKey(el, formById, nearestFormOfEl);
+  const out = [];
+  let seen = 0;
+  function walk(node, nearestForm) {
+    if (!node || typeof node !== 'object' || seen >= 200000) return;
+    let nextNearestForm = nearestForm;
+    if (node.nodeType === 1) {
+      seen += 1;
+      if (tagNameOf(node) === 'FORM') nextNearestForm = node;
+      if (node !== el && inputTypeOf(node) === 'radio' && radioGroupName(node) === name
+        && radioGroupKey(node, formById, nextNearestForm) === targetKey) {
+        out.push(node);
+      }
+    }
+    const kids = Array.isArray(node.childNodes) ? node.childNodes : [];
+    for (let i = 0; i < kids.length; i += 1) walk(kids[i], nextNearestForm);
+  }
+  out.push(el);
+  walk(root, null);
+  if (out.length <= 1) return out;
+  // 保持 DOM 前序（el 若不在最前则重排一次：仅组内成员排序，长度 = 组大小）。
+  out.sort((a, b) => (a === b ? 0 : compareDocumentOrder(a, b)));
+  return out;
+}
+
+function compareDocumentOrder(a, b) {
+  if (a === b) return 0;
+  const chainA = [];
+  const chainB = [];
+  let cur = a;
+  let guard = 0;
+  while (cur && guard < 100000) { chainA.push(cur); cur = cur.parentNode; guard += 1; }
+  cur = b;
+  guard = 0;
+  while (cur && guard < 100000) { chainB.push(cur); cur = cur.parentNode; guard += 1; }
+  let i = chainA.length - 1;
+  let j = chainB.length - 1;
+  while (i >= 0 && j >= 0 && chainA[i] === chainB[j]) { i -= 1; j -= 1; }
+  if (i < 0) return -1;
+  if (j < 0) return 1;
+  const parent = chainA[i + 1];
+  const kids = Array.isArray(parent.childNodes) ? parent.childNodes : [];
+  return kids.indexOf(chainA[i]) - kids.indexOf(chainB[j]);
+}
+
+/**
+ * 元素是否可被 `<label>` 关联（HTML labelable elements）：button、非 hidden 的 input、
+ * meter、output、progress、select、textarea（自定义表单元素不在简化模型内）。
+ * @param {object} el
+ * @returns {boolean}
+ */
+export function isLabelableElement(el) {
+  if (!el || typeof el !== 'object' || el.nodeType !== 1) return false;
+  const tag = tagNameOf(el);
+  if (tag === 'INPUT') return inputTypeOf(el) !== 'hidden';
+  return tag === 'BUTTON' || tag === 'METER' || tag === 'OUTPUT'
+    || tag === 'PROGRESS' || tag === 'SELECT' || tag === 'TEXTAREA';
+}
+
+/**
+ * 元素是否因 disabled（自身或 disabled fieldset 非首 legend 子树）或 inert 而不可被用户交互激活。
+ * 与 `isFocusableElement` 的区别：不看 `tabindex`/`hidden`/`display:none`（label 激活视觉隐藏
+ * 的 checkbox 在浏览器合法；`disabled`/`inert` 才阻断用户激活）。
+ * @param {object} el
+ * @returns {boolean}
+ */
+export function isDisabledForInteraction(el) {
+  if (!el || typeof el !== 'object' || el.nodeType !== 1) return false;
+  if (isDisabledElement(el) || isInsideInert(el)) return true;
+  return isFormControlTag(el) && isDisabledFieldsetDescendant(el);
 }
 
 function isRadioChecked(el) {
@@ -433,14 +565,22 @@ export function collectTabOrder(root, options = {}) {
   // 组键为（表单所有者, name）（M662）：同名 radio 跨表单各保留一个停靠点，
   // 无所有者者归文档级单组（与旧行为一致）。radioGroupKey 每成员仅解析一次（线性）。
   const keyOfEntry = new Map();
+  let sharedFormById = null;
+  const keyOfNode = (node) => {
+    if (sharedFormById === null) {
+      // 任一候选带非空 form= 属性才构建一次 id->form 表（无 form= 候选时保持零额外遍历）。
+      sharedFormById = buildFormByIdIfNeeded(root, positives, zeros) || false;
+    }
+    return radioGroupKey(node, sharedFormById || undefined);
+  };
   for (let i = 0; i < positives.length; i += 1) {
     const entry = positives[i];
-    const key = radioGroupKey(entry.node);
+    const key = keyOfNode(entry.node);
     if (key !== null) { keyOfEntry.set(entry, key); radioEntries.push({ key, entry }); }
   }
   for (let i = 0; i < zeros.length; i += 1) {
     const entry = zeros[i];
-    const key = radioGroupKey(entry.node);
+    const key = keyOfNode(entry.node);
     if (key !== null) { keyOfEntry.set(entry, key); radioEntries.push({ key, entry }); }
   }
   const radioStopByGroup = new Map();
