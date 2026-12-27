@@ -7,7 +7,8 @@
  *   - getMetrics(face) -> { unitsPerEm, ascent, descent, lineGap, ... }（px，ascent/descent 均为正幅值）
  *
  * face 参数可以是 openFace 返回的 face 句柄、{ family, sizePx, weight, style } 字体描述，或省略（用当前默认 face）。
- * 同 family 多 face 时按「样式偏好序（italic/oblique 互为次选、normal 最后）+ 字重距离」选最近的 face
+ * 同 family 多 face 时按「样式偏好序（italic/oblique 互为次选、normal 最后）+ CSS Fonts 4 字重回退桶
+ *（目标 400–500 取 [target,500] 最小字重优先等，与 air-font-stack weightPreferenceRank 同口径）」选最近的 face
  *（未指定 weight/style 时不参与排序、保持注册序）；字体描述还可带 fallbackFamilies / fallbacks / fallbackFamily
  * 回退链，主 family 未注册时依次尝试回退 family，全部未注册才抛 FACE_NOT_FOUND。
  * codePoint 参数只接受整数 codePoint 或恰好单个 code point 的字符串；多字符字符串（如 'AV'）抛 INVALID_CODE_POINT。
@@ -418,18 +419,43 @@ function stylePreferenceRank(recStyle, wantStyle) {
   return idx >= 0 ? idx : order.length;
 }
 
-// 在同 family 候选 face 中选样式最近、字重距离最小者；未指定项不参与排序、平局保持注册序。
+// CSS Fonts 4 字重回退桶（与 air-font-stack index.mjs weightPreferenceRank 同口径，本地实现避免反向依赖）：
+// 目标 400..500：先取 [target,500] 内最小字重，再取 target 以下最大字重，最后取 >500 最小字重；
+// 目标 <400：先取 <=target 最大字重，再取 >target 最小字重；目标 >500：先取 >=target 最小字重，再取 <target 最大字重。
+function weightPreferenceRank(weight, target) {
+  if (target >= 400 && target <= 500) {
+    if (weight >= target && weight <= 500) return [0, weight];
+    if (weight < target) return [1, -weight];
+    return [2, weight];
+  }
+  if (target < 400) {
+    if (weight <= target) return [0, -weight];
+    return [1, weight];
+  }
+  if (weight >= target) return [0, weight];
+  return [1, -weight];
+}
+
+function compareWeightRank(a, b) {
+  if (a[0] !== b[0]) return a[0] - b[0];
+  return a[1] - b[1];
+}
+
+// 在同 family 候选 face 中选样式最近、CSS Fonts 4 字重桶最优者；未指定项不参与排序、平局保持注册序。
 function pickBestFace(candidates, wantWeight, wantStyle) {
   let best = null;
   let bestStyleRank = Infinity;
-  let bestWeightDist = Infinity;
+  let bestWeightRank = null;
   for (const rec of candidates) {
     const styleRank = wantStyle === undefined ? 0 : stylePreferenceRank(rec.style, wantStyle);
-    const weightDist = wantWeight === undefined ? 0 : Math.abs((Number(rec.weight) || 400) - wantWeight);
-    if (styleRank < bestStyleRank || (styleRank === bestStyleRank && weightDist < bestWeightDist)) {
+    const weightRank = wantWeight === undefined
+      ? [0, 0]
+      : weightPreferenceRank(Number(rec.weight) || 400, wantWeight);
+    if (best === null || styleRank < bestStyleRank
+      || (styleRank === bestStyleRank && compareWeightRank(weightRank, bestWeightRank) < 0)) {
       best = rec;
       bestStyleRank = styleRank;
-      bestWeightDist = weightDist;
+      bestWeightRank = weightRank;
     }
   }
   return best;
@@ -921,13 +947,15 @@ export class AirFontShaper {
 
   /**
    * 导出纯 FontMetricsProvider 接口，直接传给 layoutText({ metricsProvider })。
-   * defaults 可带 fallbackFamilies / fallbacks 回退链：主 family 未注册时按链依次回退（见 _resolveFace）。
+   * defaults 可带 fallbackFamilies / fallbacks / fallbackFamily 回退链：主 family 未注册时按链依次回退（见 _resolveFace）。
    */
   toMetricsProvider(defaults = {}) {
     const shaper = this;
     const defaultFamily = defaults.family;
     const defaultSizePx = defaults.sizePx !== undefined ? defaults.sizePx : defaults.fontSizePx;
-    const defaultFallbacks = defaults.fallbackFamilies !== undefined ? defaults.fallbackFamilies : defaults.fallbacks;
+    const defaultFallbacks = defaults.fallbackFamilies !== undefined
+      ? defaults.fallbackFamilies
+      : (defaults.fallbacks !== undefined ? defaults.fallbacks : defaults.fallbackFamily);
     const resolveTarget = (face) => {
       if (face !== undefined && face !== null) {
         if (defaultFallbacks !== undefined
