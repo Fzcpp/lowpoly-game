@@ -29,7 +29,10 @@
  *   每段单独解析/绑定纹理；`splitBatches` 统计页切换次数。batch 自带显式 texture 句柄
  *   或 texturePage 时不拆分（调用方已声明统一绑定）。未混合页帧的绘制序列不变，
  *   `splitBatches` 为 0。同批含 BACKDROP_BLUR（默认 program 跳过）时同样按页拆分：
- *   backdrop 实例终止当前段并被跳过，后续段重新解析纹理。
+ *   backdrop 实例终止当前段并被跳过，后续段重新解析纹理。外来 program 批中
+ *   backdrop 页不同于纹理页（或跨两个 backdrop 页）时同样拆分（M643 R1）：
+ *   尾部纯 backdrop 段按自身页解析/绑定（缺失页 fail-closed/skip 计数），
+ *   首部 backdrop 仍并入其后纹理段（M629 B1 钉住语义不变）。
  * - 外来 program（M598 G5）：非默认 program 同样获得标准四 uniform
  *   （uViewport/uDpr/uTexture/uGradTable；location 按 program 对象缓存于 WeakMap，
  *   缺失或不可解析时逐项跳过，绝不抛错），在 program 切换与 resize 后重应用；
@@ -387,7 +390,7 @@ export class WebGL2InstancedRenderer {
       result: this._fallbackResult,
       gradientTableBuilder: undefined,
     };
-    this._scanResult = { needGrad: false, hasTextured: false, texturedPage: -1, mixedPages: false, backdropCount: 0, backdropPage: -1 };
+    this._scanResult = { needGrad: false, hasTextured: false, texturedPage: -1, mixedPages: false, backdropCount: 0, backdropPage: -1, mixedBackdropPages: false };
     this._texResult = { handle: null, page: 0, missing: false };
     this._fallbackGradBuilder = new GradientTableBuilder();
     this._repackBuffer = null;
@@ -929,12 +932,15 @@ export class WebGL2InstancedRenderer {
     out.mixedPages = false;
     out.backdropCount = 0;
     out.backdropPage = -1;
+    out.mixedBackdropPages = false;
     for (let i = first; i < first + n; i += 1) {
       const base = i * INSTANCE_STRIDE_FLOATS;
       const kind = Math.round(instances[base + PARAMS_OFFSET]);
       if (kind === RENDER_KIND.BACKDROP_BLUR) {
         out.backdropCount += 1;
-        if (out.backdropPage < 0) out.backdropPage = Math.round(instances[base + PARAMS_OFFSET + 1]);
+        const backdropPage = Math.round(instances[base + PARAMS_OFFSET + 1]);
+        if (out.backdropPage < 0) out.backdropPage = backdropPage;
+        else if (out.backdropPage !== backdropPage) out.mixedBackdropPages = true;
       }
       if (kind === RENDER_KIND.LINEAR_GRAD || kind === RENDER_KIND.RADIAL_GRAD) out.needGrad = true;
       if (isTexturedRenderKind(kind) && kind !== RENDER_KIND.BACKDROP_BLUR) {
@@ -1253,19 +1259,39 @@ export class WebGL2InstancedRenderer {
       // contiguous single-page runs (paint order preserved); each run
       // resolves its own page texture below. An explicit batch texture or
       // texturePage declares a unified binding and opts out of splitting.
-      const splitMixedPages = scan.mixedPages
+      // M643 R1: foreign-program batches whose backdrop instances carry a
+      // page different from the textured page (or span two backdrop pages)
+      // also split, so a trailing backdrop-only run resolves its own page
+      // instead of sampling the previous run's texture. The scan's
+      // mixedPages ignores backdrop pages because default-program batches
+      // skip them entirely; !skipBackdrop keeps those batches unsplit here.
+      const backdropPageDiffers = !skipBackdrop && scan.backdropCount > 0 && scan.hasTextured
+        && scan.backdropPage >= 0 && scan.texturedPage >= 0 && scan.backdropPage !== scan.texturedPage;
+      const splitMixedPages = (scan.mixedPages || backdropPageDiffers || (!skipBackdrop && scan.mixedBackdropPages))
         && !(b.texture !== undefined && b.texture !== null)
         && !(b.texturePage !== undefined && b.texturePage >= 0);
       if (splitMixedPages) {
+        // Count pass mirrors the run breaks below. Textured transitions
+        // count; the first textured instance adopts its page without
+        // counting (a leading backdrop set prevPage but joined this run,
+        // M629 B1 pin). Drawn (foreign) backdrop transitions count once a
+        // textured instance was seen, or always in pure-backdrop batches.
+        // Non-textured kinds never reset prevPage.
         let prevPage = null;
         let runCount = 0;
+        let seenTextured = false;
         for (let i = 0; i < n; i += 1) {
           const instBase = (first + i) * INSTANCE_STRIDE_FLOATS;
           const instKind = Math.round(uploadData[instBase + PARAMS_OFFSET]);
-          if (!isTexturedRenderKind(instKind) || instKind === RENDER_KIND.BACKDROP_BLUR) continue;
           const page = Math.round(uploadData[instBase + PARAMS_OFFSET + 1]);
-          if (prevPage !== null && page !== prevPage) runCount += 1;
-          prevPage = page;
+          if (instKind !== RENDER_KIND.BACKDROP_BLUR && isTexturedRenderKind(instKind)) {
+            if (seenTextured && prevPage !== null && page !== prevPage) runCount += 1;
+            prevPage = page;
+            seenTextured = true;
+          } else if (!skipBackdrop && instKind === RENDER_KIND.BACKDROP_BLUR) {
+            if ((seenTextured || !scan.hasTextured) && prevPage !== null && page !== prevPage) runCount += 1;
+            prevPage = page;
+          }
         }
         if (runCount > 0) this._stats.splitBatches += runCount;
       }
@@ -1325,6 +1351,21 @@ export class WebGL2InstancedRenderer {
         // backdrop-skip path is also active, a backdrop instance ends the
         // current run and is skipped between runs (counted at the top of the
         // batch loop), so every drawn run re-resolves its own page below.
+        // Last non-backdrop textured index in this batch: foreign backdrop
+        // instances after it form a trailing backdrop-only tail that tracks
+        // its own pages (M643 R1). Leading/middle backdrops keep the M629
+        // B1 semantics: they never set the run page while a textured instance
+        // follows in this run, and break only against an established page.
+        let lastTexturedIdx = -1;
+        if (!skipBackdrop) {
+          for (let t = n - 1; t >= 0; t -= 1) {
+            const tKind = Math.round(uploadData[(first + t) * INSTANCE_STRIDE_FLOATS + PARAMS_OFFSET]);
+            if (tKind !== RENDER_KIND.BACKDROP_BLUR && isTexturedRenderKind(tKind)) {
+              lastTexturedIdx = t;
+              break;
+            }
+          }
+        }
         let i = 0;
         while (i < n) {
           let runPage = -1;
@@ -1333,13 +1374,18 @@ export class WebGL2InstancedRenderer {
             const jBase = (first + j) * INSTANCE_STRIDE_FLOATS;
             const jKind = Math.round(uploadData[jBase + PARAMS_OFFSET]);
             if (skipBackdrop && jKind === RENDER_KIND.BACKDROP_BLUR) break;
-            // Foreign-program split batches draw backdrop instances: a backdrop
-            // page different from the run page also breaks the run so the
-            // runScan resolution sees a single page.
-            if (!skipBackdrop && jKind === RENDER_KIND.BACKDROP_BLUR && runPage >= 0) {
-              const jPage = Math.round(uploadData[jBase + PARAMS_OFFSET + 1]);
-              if (jPage !== runPage) break;
-              runPage = jPage;
+            if (!skipBackdrop && jKind === RENDER_KIND.BACKDROP_BLUR) {
+              // Trailing tail only (past the last textured instance): the
+              // backdrop page sets/breaks the run so it resolves its own
+              // page instead of sampling the previous run's texture.
+              if (j > lastTexturedIdx) {
+                const jPage = Math.round(uploadData[jBase + PARAMS_OFFSET + 1]);
+                if (runPage >= 0 && jPage !== runPage) break;
+                runPage = jPage;
+              } else if (runPage >= 0) {
+                const jPage = Math.round(uploadData[jBase + PARAMS_OFFSET + 1]);
+                if (jPage !== runPage) break;
+              }
             } else if (isTexturedRenderKind(jKind) && jKind !== RENDER_KIND.BACKDROP_BLUR) {
               const jPage = Math.round(uploadData[jBase + PARAMS_OFFSET + 1]);
               if (runPage >= 0 && jPage !== runPage) break;
@@ -1354,6 +1400,11 @@ export class WebGL2InstancedRenderer {
             continue;
           }
           const runLen = j - i;
+          // A run whose page was established only by foreign backdrop
+          // instances (no textured kind) still needs its page resolved:
+          // runScan reports no textured page, so _resolveBatchTexture falls
+          // back to the backdrop page. Default-program runs never reach here
+          // with a backdrop-only page (skipBackdrop breaks runs instead).
           if (runPage >= 0) {
             const runScan = this._scanBatchInstances(uploadData, first + i, runLen);
             const runInfo = this._resolveBatchTexture(b, runScan, textures, !skipBackdrop && runScan.backdropCount > 0);
