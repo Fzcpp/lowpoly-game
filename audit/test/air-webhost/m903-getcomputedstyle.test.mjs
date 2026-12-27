@@ -284,3 +284,86 @@ test('M903: service-direct API, setCssTexts rebuild and snapshot enumeration sur
   assert.equal(first.animationName, 'one', 'prior snapshot unchanged by rule rebuild');
   service.dispose();
 });
+
+test('M903 P2-b: lone animation-name none serializes shorthand as empty string', () => {
+  const doc = docWith(
+    '<html><head><style>'
+    + ':root { --Foo: 7px; }'
+    + '.spin { animation: spin 1s; }'
+    + '</style></head><body>'
+    + '<div id="noneInline" style="animation-name: none"></div>'
+    + '<div id="noneList" style="animation-name: none, none"></div>'
+    + '<div id="iterOnly" style="animation-name: none; animation-iteration-count: 2"></div>'
+    + '<div id="transAll" style="transition-property: all; transition-duration: 0s"></div>'
+    + '<div id="transNone" style="transition-property: none"></div>'
+    + '<div class="spin" id="restart"></div>'
+    + '</body></html>',
+  );
+  const host = createAirWebHost({ doc, viewport: VIEWPORT });
+  const win = host.window;
+
+  const noneInline = win.getComputedStyle(doc.getElementById('noneInline'));
+  assert.equal(noneInline.animationName, 'none');
+  assert.equal(noneInline.animation, '');
+
+  const noneList = win.getComputedStyle(doc.getElementById('noneList'));
+  assert.equal(noneList.animationName, 'none, none');
+  assert.equal(noneList.animation, '');
+
+  const iterOnly = win.getComputedStyle(doc.getElementById('iterOnly'));
+  assert.equal(iterOnly.animationName, 'none');
+  assert.equal(iterOnly.animationIterationCount, '2');
+  assert.notEqual(iterOnly.animation, '');
+
+  const transAll = win.getComputedStyle(doc.getElementById('transAll'));
+  assert.equal(transAll.transitionProperty, 'all');
+  assert.equal(transAll.transition, '');
+
+  const transNone = win.getComputedStyle(doc.getElementById('transNone'));
+  assert.equal(transNone.transitionProperty, 'none');
+  assert.equal(transNone.transition, 'none');
+
+  const restartEl = doc.getElementById('restart');
+  const running = win.getComputedStyle(restartEl);
+  assert.equal(running.animationName, 'spin');
+  assert.notEqual(running.animation, '');
+  restartEl.style.animationName = 'none';
+  restartEl.style.animationDuration = '0s';
+  const stopped = win.getComputedStyle(restartEl);
+  assert.equal(stopped.animationName, 'none');
+  assert.equal(stopped.animation, '');
+  restartEl.style.animationName = 'spin';
+  restartEl.style.animationDuration = '1s';
+  const resumed = win.getComputedStyle(restartEl);
+  assert.equal(resumed.animationName, 'spin');
+  assert.notEqual(resumed.animation, '');
+  host.dispose();
+});
+
+test('M903 P2-c: all-caps property tokens resolve while custom properties stay case-sensitive', () => {
+  const doc = docWith(
+    '<html><head><style>'
+    + ':root { --Foo: 7px; }'
+    + '.spin { animation: spin 1s; }'
+    + '</style></head><body><div class="spin" id="x"></div></body></html>',
+  );
+  const host = createAirWebHost({ doc, viewport: VIEWPORT });
+  const win = host.window;
+  const s = win.getComputedStyle(doc.getElementById('x'));
+
+  assert.equal(s.getPropertyValue('ANIMATIONNAME'), 'spin');
+  assert.equal(s.getPropertyValue('AnimationName'), 'spin');
+  assert.equal(s.getPropertyValue('Animation-Name'), 'spin');
+  assert.equal(s.getPropertyValue('BACKGROUND_COLOR'), s.getPropertyValue('background-color'));
+  assert.equal(s.getPropertyValue('BACKGROUND-COLOR'), s.getPropertyValue('background-color'));
+  assert.equal(s.getPropertyValue('Z_INDEX'), s.getPropertyValue('z-index'));
+  assert.equal(s.getPropertyValue('Z-INDEX'), s.getPropertyValue('z-index'));
+  assert.equal(s.getPropertyValue('COLOR'), s.getPropertyValue('color'));
+  assert.equal(s.ANIMATIONNAME, undefined, 'direct all-caps IDL read stays undefined');
+  assert.equal('ANIMATIONNAME' in s, false);
+
+  assert.equal(s.getPropertyValue('--Foo'), '7px');
+  assert.equal(s.getPropertyValue('--foo'), '');
+  assert.equal(s.getPropertyValue('--FOO'), '');
+  host.dispose();
+});

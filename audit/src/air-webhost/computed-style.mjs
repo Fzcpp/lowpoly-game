@@ -435,6 +435,23 @@ function fmtColor(color) {
   return `rgba(${r}, ${g}, ${b}, ${fmtNum(Math.max(0, alpha))})`;
 }
 
+function isDefaultAnimationRecord(rec) {
+  return rec && (rec.name === null || rec.name === undefined || (typeof rec.name === 'string' && rec.name.toLowerCase() === 'none'))
+    && rec.duration === 0 && rec.delay === 0
+    && rec.timingFunction === 'ease' && rec.iterationCount === 1
+    && rec.direction === 'normal' && rec.fillMode === 'none' && rec.playState === 'running';
+}
+
+function isDefaultTransitionRecord(rec) {
+  return rec && rec.property === 'all' && rec.duration === 0 && rec.delay === 0
+    && rec.timingFunction === 'ease';
+}
+
+function recordsAllDefault(records, isDefault) {
+  const list = Array.isArray(records) ? records : [records];
+  return list.length > 0 && list.every((rec) => isDefault(rec));
+}
+
 function normalizePropName(input) {
   const text = String(input == null ? '' : input).trim();
   if (!text) return '';
@@ -443,6 +460,13 @@ function normalizePropName(input) {
   let kebab;
   if (text.includes('-')) {
     kebab = text.toLowerCase();
+  } else if (/^[A-Z0-9_]+$/.test(text) && /[A-Z]/.test(text)) {
+    const lowered = text.toLowerCase().replace(/_/g, '-');
+    kebab = lowered;
+    if (!lowered.includes('-')) {
+      const known = COMPUTED_STYLE_PROPERTIES.find((p) => p.replace(/-/g, '') === lowered);
+      if (known) kebab = known;
+    }
   } else {
     kebab = text
       .replace(/([a-z0-9])([A-Z])/g, '$1-$2')
@@ -1087,12 +1111,20 @@ function buildSnapshotValues(input) {
     transitionText = transShorthandRaw;
   }
   if (animationText === null && animations !== null) {
-    const serialized = serializeAnimationShorthand(animations);
-    animationText = serialized || '';
+    if (recordsAllDefault(animations, isDefaultAnimationRecord)) {
+      animationText = '';
+    } else {
+      const serialized = serializeAnimationShorthand(animations);
+      animationText = serialized || '';
+    }
   }
   if (transitionText === null && transitions !== null) {
-    const serialized = serializeTransitionShorthand(transitions);
-    transitionText = serialized || '';
+    if (recordsAllDefault(transitions, isDefaultTransitionRecord)) {
+      transitionText = '';
+    } else {
+      const serialized = serializeTransitionShorthand(transitions);
+      transitionText = serialized || '';
+    }
   }
   if (animations === null && animations === undefined) {
     const shorthandText = animShorthandRaw || styleDeclValues('animation');
@@ -1100,7 +1132,9 @@ function buildSnapshotValues(input) {
       const parsed = parseAnimationShorthand(shorthandText);
       if (parsed) {
         animations = parsed;
-        if (animationText === null) animationText = shorthandText;
+        if (animationText === null) {
+          animationText = recordsAllDefault(parsed, isDefaultAnimationRecord) ? '' : shorthandText;
+        }
       }
     }
   }
@@ -1110,9 +1144,19 @@ function buildSnapshotValues(input) {
       const parsed = parseTransitionShorthand(shorthandText);
       if (parsed) {
         transitions = parsed;
-        if (transitionText === null) transitionText = shorthandText;
+        if (transitionText === null) {
+          transitionText = recordsAllDefault(parsed, isDefaultTransitionRecord) ? '' : shorthandText;
+        }
       }
     }
+  }
+  if (animations !== null && animations !== undefined
+    && recordsAllDefault(animations, isDefaultAnimationRecord)) {
+    animationText = '';
+  }
+  if (transitions !== null && transitions !== undefined
+    && recordsAllDefault(transitions, isDefaultTransitionRecord)) {
+    transitionText = '';
   }
 
   if (animations !== null && animations !== undefined) {
