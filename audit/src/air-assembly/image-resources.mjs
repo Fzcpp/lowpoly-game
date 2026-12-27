@@ -907,10 +907,17 @@ export function createImageElementLike(options) {
       loadError = enc;
       const toSettle = pend && !pend.settled ? pend : null;
       if (toSettle) toSettle.settled = true;
-      fire('error', enc);
+      // Defense-in-depth (M1050): settle this generation's decode() waiter
+      // BEFORE dispatching, so a handler that reassigns `src` (list
+      // recycling) can never retroactively reject this load's settled
+      // outcome as superseded. The invariant already held on the base code
+      // via startLoad's `status === 'pending'` guard (status is set to
+      // 'broken' above before dispatch), so the reorder is behavioral
+      // defense-in-depth rather than a fix for an observable rejection.
       if (toSettle) {
         try { toSettle.reject(enc); } catch (_rejectError) { /* advisory */ }
       }
+      fire('error', enc);
     } catch (_ignored) {
       // Never-throws discipline: load settlement must not leak into callers.
     }
@@ -947,10 +954,14 @@ export function createImageElementLike(options) {
       decodedImage = { image, width, height, src: currentSrc };
       const toSettle = pend && !pend.settled ? pend : null;
       if (toSettle) toSettle.settled = true;
-      fire('load');
+      // Defense-in-depth (see finishError): settle before dispatch so a
+      // load handler swapping `src` can never retroactively reject this
+      // successful load's decode() waiter (already guaranteed on base by
+      // the status==='pending' supersede guard; kept as belt-and-braces).
       if (toSettle) {
         try { toSettle.resolve(undefined); } catch (_resolveError) { /* advisory */ }
       }
+      fire('load');
     } catch (err) {
       try { finishError(gen, pend, err); } catch (_ignored) { /* never-throws */ }
     }
