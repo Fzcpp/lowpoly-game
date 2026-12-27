@@ -60,7 +60,8 @@
  *   连字符/斜杠/竖线等 BA/HY/SY 码点（U+002D/U+002F/U+007C/U+00AD/U+2010/U+2012–2013 等核心集）
  *   之后允许断行；减号后接数字（负号/日期）与斜杠连缀（URL 协议前缀）不创造断点；
  *   EM DASH U+2014 与 TWO/THREE-EM DASH U+2E3A–3B（UAX #14 B2）两侧各留一个断行机会
- *   （LB17：× B2 / B2 ×），如 "word—word" 可在破折号前后各折一次；
+ *   （LB17：× B2 / B2 ×，且 B2 SP* × B2 禁止在两个破折号之间断行），
+ *   如 "word—word" 可在破折号前后各折一次；
  *   软连字符 U+00AD 行内不可见零宽，恰在软折行行尾时替换为可见连字符（advance 取 U+002D 度量）。
  *   pre / pre-wrap 保留制表符的 advance 按 tab-stop 语义计算（CSS Text 3 §4.2）：步进到下一个
  *   制表位（options.tabSize，缺省 8 个空格宽），与 options 行首 x 无关、不取 provider 对制表符的
@@ -546,7 +547,7 @@ function isNoBreakAroundCodePoint(cp) {
  * 均在 layoutText 中 O(n) 预计算，单次判定 O(1)，绝无逐断点回溯扫描（长国旗串 O(n^2) 已消除）。
  */
 function canBreakAtBoundary(items, i, preserveSpaces, tables) {
-  const { sameCluster, nextNonSpaceFrom } = tables;
+  const { sameCluster, nextNonSpaceFrom, prevNonSpaceBefore } = tables;
   const left = items[i];
   const right = items[i + 1];
   if (!left || left.kind === 'hard-break') return false;
@@ -568,6 +569,11 @@ function canBreakAtBoundary(items, i, preserveSpaces, tables) {
   // 把它替换为可见连字符字形；其余零宽格式符附着于前簇，不在其后制造折行。
   if (left.hidden && left.cp !== 0x00ad) return false;
   if (isSpaceLikeItem(left)) {
+    // LB17 B2 SP* × B2（空格/制表符是唯一间隔时）：前一个非空白字符也是 B2 时禁折。
+    if (isBreakBothCodePoint(right.cp)) {
+      const pj = prevNonSpaceBefore ? prevNonSpaceBefore[i] : -1;
+      if (pj >= 0 && isBreakBothCodePoint(items[pj].cp)) return false;
+    }
     if (!preserveSpaces) return true; // 空格后允许断行（含折行时裁掉空格）
     // pre / pre-wrap：保留空格也必须跳过后续连续空白看首个有效字符，禁止下一行以空白 + 行首禁则标点开头；
     const j = nextNonSpaceFrom[i + 1];
@@ -586,8 +592,12 @@ function canBreakAtBoundary(items, i, preserveSpaces, tables) {
     return isCjkBreakCodePoint(left.cp) || isCjkBreakCodePoint(right.cp)
       || isEmojiCodePoint(left.cp) || isEmojiCodePoint(right.cp);
   }
-  // UAX #14 LB17 B2（EM DASH 等）：× B2 与 B2 × 两侧各允许断行（破折号前/后均可折）。
-  if (isBreakBothCodePoint(left.cp) || isBreakBothCodePoint(right.cp)) return true;
+  // UAX #14 LB17 B2（EM DASH 等）：× B2 与 B2 × 两侧各允许断行（破折号前/后均可折），
+  // 但 B2 SP* × B2：两个破折号之间（含仅空格间隔）不得断开。
+  if (isBreakBothCodePoint(left.cp) || isBreakBothCodePoint(right.cp)) {
+    if (isBreakBothCodePoint(left.cp) && isBreakBothCodePoint(right.cp)) return false;
+    return true;
+  }
   if (isCjkBreakCodePoint(left.cp) || isCjkBreakCodePoint(right.cp)) return true;
   if (isEmojiCodePoint(left.cp) || isEmojiCodePoint(right.cp)) return true;
   // UAX #14 BA/HY/SY：连字符/斜杠/竖线后可断（LB15/LB18 类），但减号后接数字是负号而非断点
@@ -859,7 +869,7 @@ export function layoutText(options = {}) {
   for (let k = n - 1; k >= 0; k -= 1) {
     nextNonSpaceFrom[k] = isSpaceLikeItem(items[k]) ? nextNonSpaceFrom[k + 1] : k;
   }
-  const breakTables = { sameCluster, nextNonSpaceFrom };
+  const breakTables = { sameCluster, nextNonSpaceFrom, prevNonSpaceBefore };
 
   const rawLines = [];
   // endKind 记录本行收尾方式供 justify 判定段落末行（CSS Text 3 §7.3）：

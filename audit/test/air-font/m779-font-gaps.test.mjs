@@ -204,6 +204,64 @@ test('M779: justify does not expand preserved trailing spaces at pre-wrap line e
   assertInvariants(mixed, 'justify trailing mixed');
 });
 
+test('M779-r2: LB17 B2 SP* x B2 — consecutive em-dashes never split between the dashes', () => {
+  const EM = '\u2014';
+  // Direct pair, after-pair opportunity fits (60 <= 65): greedy picks it; the
+  // forbidden between-dashes opportunity (50) must never win first.
+  const direct = layout(`aaaa${EM}${EM}bbbb`, { maxWidth: 65 });
+  assert.deepEqual(direct.lines.map((l) => l.text), [`aaaa${EM}${EM}`, 'bbbb']);
+  assertInvariants(direct, 'lb17 direct pair fits');
+
+  // Direct pair, only before-dash fits (40 <= 45 < 60): the pair stays whole on line 2
+  // (overflow-tolerant first-opportunity on line 2), never split between dashes.
+  const pairWhole = layout(`aaaa${EM}${EM}bbbb`, { maxWidth: 45 });
+  assert.deepEqual(pairWhole.lines.map((l) => l.text), ['aaaa', `${EM}${EM}`, 'bbbb']);
+  assertInvariants(pairWhole, 'lb17 direct pair whole');
+
+  // Mixed B2 code points pair the same way (EM DASH x TWO-EM DASH).
+  const mixed = layout(`aaaa${EM}\u2e3abbbb`, { maxWidth: 45 });
+  assert.deepEqual(mixed.lines.map((l) => l.text), ['aaaa', `${EM}\u2e3a`, 'bbbb']);
+  assertInvariants(mixed, 'lb17 mixed pair');
+
+  // Triple dash: still one unbreakable run — break before the run or after it.
+  const triple = layout(`aaaa${EM}${EM}${EM}bbbb`, { maxWidth: 55 });
+  assert.deepEqual(triple.lines.map((l) => l.text), ['aaaa', `${EM}${EM}${EM}`, 'bbbb']);
+  assertInvariants(triple, 'lb17 triple');
+});
+
+test('M779-r2: LB17 B2 SP* x B2 — spaces (and tabs) between dashes also forbid the break', () => {
+  const EM = '\u2014';
+  // pre-wrap preserves the spaces: 'aaaa'(40) EM(50) ' '(54) EM(64) — the only
+  // sub-64 opportunities are before-dash (already passed) and after-space
+  // (LB17-forbidden). Greedy must therefore wrap at before-dash and keep
+  // the whole '— —' run on line 2 (emergency first-opportunity overflow).
+  const spaced = layout(`aaaa${EM} ${EM}bbbb`, { whiteSpace: 'pre-wrap', maxWidth: 55 });
+  assert.deepEqual(spaced.lines.map((l) => l.text), ['aaaa', `${EM} ${EM}`, 'bbbb']);
+  assertInvariants(spaced, 'lb17 spaced pre-wrap');
+
+  // normal mode folds to the same text shape; the after-space break is forbidden too,
+  // so the pair lands whole on line 2 (interior space preserved, line trimmed of edges).
+  const folded = layout(`aaaa${EM} ${EM}bbbb`, { maxWidth: 55 });
+  assert.deepEqual(folded.lines.map((l) => l.text), ['aaaa', `${EM} ${EM}`, 'bbbb']);
+  assertInvariants(folded, 'lb17 spaced normal');
+
+  // Tab gap only (pre-wrap, tabSize off so advances stay 10px): B2 SP* × B2 covers tabs.
+  const tabbed = layout(`aaaa${EM}\t${EM}bbbb`, { whiteSpace: 'pre-wrap', maxWidth: 55, tabSize: 0 });
+  assert.deepEqual(tabbed.lines.map((l) => l.text), ['aaaa', `${EM}\t${EM}`, 'bbbb']);
+  assertInvariants(tabbed, 'lb17 tabbed pre-wrap');
+
+  // Negative control: spaces between a dash and a NON-dash still break after the space
+  // (LB17 B2 × allows '— b' to wrap right after the dash-space).
+  const control = layout(`aaaa${EM} bbbb`, { whiteSpace: 'pre-wrap', maxWidth: 55 });
+  assert.deepEqual(control.lines.map((l) => l.text), [`aaaa${EM} `, 'bbbb']);
+  assertInvariants(control, 'lb17 negative control');
+
+  // Negative control 2: two normal words still break between them at the same widths.
+  const words = layout('aaaa bbbb cccc', { maxWidth: 55 });
+  assert.deepEqual(words.lines.map((l) => l.text), ['aaaa', 'bbbb', 'cccc']);
+  assertInvariants(words, 'lb17 words control');
+});
+
 test('M779: justify in normal mode is unaffected by trailing-space handling (trimmed)', () => {
   // Regression pin: normal mode trims the break space, so M748 stretch still applies.
   const r = layout('aa bb cc dd ee', { maxWidth: 60, textAlign: 'justify' });
