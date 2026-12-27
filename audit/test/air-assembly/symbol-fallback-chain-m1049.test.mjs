@@ -16,9 +16,15 @@ const GEAR = 0x2699; // ⚙
 const BLACK_HEART = 0x2665; // ♥
 const WHITE_HEART = 0x2661; // ♡
 const BLACK_SQUARE = 0x25a0; // ■
-const EMOJI_PLANE = 0x1f600; // 😀 (outside any BMP cmap format-4 fixture; coverage negative)
-const LATIN_A = 65;
-const CJK_DIAN = 0x70b9; // 点
+const EMOJI_GRIN = 0x1f600; // 😀
+const EMOJI_PLANE_MIN = 0x1f000; // lower edge of the emoji rescue range
+const EMOJI_PLANE_MAX = 0x1faff; // upper edge of the emoji rescue range
+const EMOJI_BELOW_MIN = 0x1efff; // synthetic cmap entry just below the gate
+const EMOJI_ABOVE_MAX = 0x1fb00; // synthetic cmap entry just above the gate
+const LATIN_A = 65; // A (covered by PrimarySans)
+const LATIN_B = 66; // B (absent from PrimarySans, present in greedy symbol face)
+const CJK_DIAN = 0x70b9; // 点 (covered by CjkFace)
+const CJK_ZHONG = 0x4e2d; // 中 (absent from chain faces, present in greedy symbol face)
 
 // Minimal sfnt builder whose cmap is a single format-12 subtable (platform 3, encoding 10),
 // so astral code points (>0xFFFF) are genuinely encodable — unlike the format-4 buildTestTtf
@@ -35,7 +41,6 @@ function buildTestTtfFormat12({ codePoints = [0x1f600], unitsPerEm = 1000 } = {}
   const glyphs = [...codePoints].sort((a, b) => a - b);
   const glyphCount = glyphs.length;
   const subtableLength = 16 + glyphCount * 12;
-  const cmapLength = 12 + subtableLength;
 
   const cmap = bytesOf((b) => {
     pushU16(b, 0); pushU16(b, 1);
@@ -114,21 +119,34 @@ function buildTestTtfFormat12({ codePoints = [0x1f600], unitsPerEm = 1000 } = {}
   return out;
 }
 
-// Primary covers Latin only, NOT CJK and NOT the music/symbol code points, so the CJK chain face
-// genuinely owns the Chinese characters (a primary that also covered CJK would win by chain order,
-// as in the M979 fixture shape). Note the format-4 fixture cmap cannot encode astral code points
-// (>0xFFFF round-trips as a negative glyph id), so the emoji plane is exercised only as a negative.
+// Primary covers Latin A (and U+4E00) only — NOT CJK_DIAN, CJK_ZHONG, LATIN_B or the music/symbol
+// code points — so the CJK chain face genuinely owns CJK_DIAN (a primary that also covered CJK_DIAN
+// would win by chain order, as in the M979 fixture shape). BMP fixtures use format-4 cmap; emoji
+// and boundary fixtures use format-12 cmap so astral code points map to real glyph ids.
 const PRIMARY_BYTES = buildTestTtf({
   codePoints: [LATIN_A, 0x4e00],
   advances: [600, 1000],
 });
+const CJK_FACE_BYTES = buildTestTtf({ codePoints: [CJK_DIAN, 0x4e00], advances: [1000, 1000] });
 const SYMBOL_BYTES = buildTestTtf({
   codePoints: [MUSIC_NOTE, BEAMED_NOTES, GEAR, BLACK_HEART, WHITE_HEART, BLACK_SQUARE],
   advances: [800, 800, 800, 800, 800, 800],
 });
-const EMOJI_BYTES = buildTestTtf({
-  codePoints: [MUSIC_NOTE, GEAR, BLACK_SQUARE],
-  advances: [900, 900, 900],
+// Symbol-named decoy cmap: covers Latin/U+4E00 but NOT the music/symbol/emoji code points.
+const NON_COVERING_SYMBOL_BYTES = buildTestTtf({
+  codePoints: [LATIN_A, 0x4e00],
+  advances: [700, 700],
+});
+// Emoji family face covering both BMP music/symbol code points and astral emoji (format-12 cmap).
+const EMOJI_BYTES = buildTestTtfFormat12({
+  codePoints: [MUSIC_NOTE, GEAR, BLACK_SQUARE, EMOJI_GRIN],
+  advances: [900, 900, 900, 900],
+});
+// Format-12 emoji face that also covers synthetic code points immediately outside the rescue gate
+// bounds, so gate-bound tests fail if the gate widens rather than being masked by cmap absence.
+const EMOJI_PLANE_BYTES = buildTestTtfFormat12({
+  codePoints: [EMOJI_BELOW_MIN, EMOJI_PLANE_MIN, EMOJI_GRIN, EMOJI_PLANE_MAX, EMOJI_ABOVE_MAX],
+  advances: [700, 700, 700, 700, 700],
 });
 
 function stubShaper() {
@@ -142,11 +160,12 @@ function stubShaper() {
         CjkFace: 22,
         'Segoe UI Symbol': 33,
         'Segoe UI Emoji': 44,
-        SEGOE_UI_SYMBOL_LOWER: 55,
-        'IconCoverFace': 66,
+        'segoe ui symbol': 55,
+        'sEgOe Ui SyMbOl': 56,
+        'segoe ui emoji': 54,
+        IconCoverFace: 66,
       };
       const family = face && face.family;
-      if (family === 'segoe ui symbol') return 55;
       return byFamily[family] ?? 5;
     },
     getKern() {
@@ -163,7 +182,7 @@ function createMusicEngine(extraFaces = []) {
     shaper: stubShaper(),
     fontFaces: [
       { family: 'PrimarySans', bytes: PRIMARY_BYTES },
-      { family: 'CjkFace', bytes: buildTestTtf({ codePoints: [CJK_DIAN, 0x4e00], advances: [1000, 1000] }) },
+      { family: 'CjkFace', bytes: CJK_FACE_BYTES },
       { family: 'Segoe UI Symbol', bytes: SYMBOL_BYTES },
       ...extraFaces,
     ],
@@ -178,6 +197,10 @@ test('M1049 fixtures genuinely cover the music/symbol code points (non-vacuous)'
   assert.equal(fontHasCodePoint(PRIMARY_BYTES, BLACK_HEART), false);
   assert.equal(fontHasCodePoint(PRIMARY_BYTES, LATIN_A), true);
   assert.equal(fontHasCodePoint(PRIMARY_BYTES, CJK_DIAN), false, 'primary lacks the CJK char too (CjkFace owns it)');
+  assert.equal(fontHasCodePoint(PRIMARY_BYTES, CJK_ZHONG), false, 'primary lacks CJK_ZHONG');
+  assert.equal(fontHasCodePoint(PRIMARY_BYTES, LATIN_B), false, 'primary lacks LATIN_B');
+  assert.equal(fontHasCodePoint(CJK_FACE_BYTES, CJK_DIAN), true, 'CjkFace covers CJK_DIAN');
+  assert.equal(fontHasCodePoint(CJK_FACE_BYTES, CJK_ZHONG), false, 'CjkFace lacks CJK_ZHONG');
   assert.equal(fontHasCodePoint(SYMBOL_BYTES, MUSIC_NOTE), true, 'symbol face covers U+266A');
   assert.equal(fontHasCodePoint(SYMBOL_BYTES, BEAMED_NOTES), true);
   assert.equal(fontHasCodePoint(SYMBOL_BYTES, GEAR), true);
@@ -185,7 +208,15 @@ test('M1049 fixtures genuinely cover the music/symbol code points (non-vacuous)'
   assert.equal(fontHasCodePoint(SYMBOL_BYTES, BLACK_SQUARE), true);
   assert.equal(fontHasCodePoint(SYMBOL_BYTES, LATIN_A), false, 'symbol face must not cover Latin A');
   assert.equal(fontHasCodePoint(SYMBOL_BYTES, CJK_DIAN), false, 'symbol face must not cover CJK');
-  assert.equal(fontHasCodePoint(PRIMARY_BYTES, EMOJI_PLANE), false);
+  assert.equal(fontHasCodePoint(NON_COVERING_SYMBOL_BYTES, MUSIC_NOTE), false, 'decoy lacks U+266A');
+  assert.equal(fontHasCodePoint(NON_COVERING_SYMBOL_BYTES, GEAR), false, 'decoy lacks U+2699');
+  assert.equal(fontHasCodePoint(NON_COVERING_SYMBOL_BYTES, EMOJI_GRIN), false, 'decoy lacks emoji');
+  assert.equal(fontHasCodePoint(EMOJI_BYTES, MUSIC_NOTE), true, 'emoji fixture covers U+266A');
+  assert.equal(fontHasCodePoint(EMOJI_BYTES, EMOJI_GRIN), true, 'format-12 emoji fixture covers U+1F600');
+  for (const cp of [EMOJI_BELOW_MIN, EMOJI_PLANE_MIN, EMOJI_GRIN, EMOJI_PLANE_MAX, EMOJI_ABOVE_MAX]) {
+    assert.equal(fontHasCodePoint(EMOJI_PLANE_BYTES, cp), true, `emoji plane fixture covers U+${cp.toString(16).toUpperCase()}`);
+    assert.equal(fontHasCodePoint(PRIMARY_BYTES, cp), false, `primary lacks U+${cp.toString(16).toUpperCase()}`);
+  }
 });
 
 test('M1049 U+266A selects the Segoe UI Symbol face while Latin and CJK keep their faces', () => {
@@ -250,10 +281,36 @@ test('M1049 symbol face already inside the configured chain is the chain pick (n
   }
 });
 
-test('M1049 loaded symbol face family matches ASCII case-insensitively (manifest wiring)', () => {
-  // The M1042 manifest may register the family in any case; a lowercase registration must still
-  // be found as the symbol face and its weight-400 normal face selected.
-  const engine = createAssemblyFontEngine({
+test('M1049 loaded symbol face family matches ASCII case-insensitively against other symbol-named faces', () => {
+  // Isolate normalization from the generic symbol-name regex: both candidates match
+  // SYMBOL_FACE_NAME_RE ('symbol') and have equal style and weight, and the competing symbol-named
+  // face is declared FIRST. Only ASCII case-insensitive normalization into preferredSymbolRank
+  // lets the later-declared 'SeGoE Ui SyMbOl' outrank the earlier 'SymbolA'.
+  const mixedCase = createAssemblyFontEngine({
+    shaper: stubShaper(),
+    fontFaces: [
+      { family: 'PrimarySans', bytes: PRIMARY_BYTES },
+      { family: 'SymbolA', bytes: SYMBOL_BYTES, weight: 400, style: 'normal' },
+      { family: 'SeGoE Ui SyMbOl', bytes: SYMBOL_BYTES, weight: 400, style: 'normal' },
+    ],
+    fontFamilies: ['PrimarySans'],
+  });
+  try {
+    const style = { family: 'PrimarySans', sizePx: 20 };
+    const picked = mixedCase.metricsProvider.getAdvanceForCodePoint(style, MUSIC_NOTE);
+    assert.equal(picked.face, 'SeGoE Ui SyMbOl', 'mixed-case Segoe UI Symbol beats earlier-declared SymbolA');
+    assert.equal(picked.covered, true);
+    assert.equal(
+      mixedCase.resolveRasterFont({ family: 'PrimarySans', weight: 400, style: 'normal', sizePx: 20 }, MUSIC_NOTE).family,
+      'SeGoE Ui SyMbOl',
+    );
+    assert.equal(mixedCase.metricsProvider.getAdvance(style, LATIN_A), 11, 'Latin A stays primary');
+  } finally {
+    mixedCase.dispose();
+  }
+
+  // Lowercase manifest registration still wires up end-to-end when no other coverer competes.
+  const lowerOnly = createAssemblyFontEngine({
     shaper: stubShaper(),
     fontFaces: [
       { family: 'PrimarySans', bytes: PRIMARY_BYTES },
@@ -263,25 +320,47 @@ test('M1049 loaded symbol face family matches ASCII case-insensitively (manifest
   });
   try {
     const style = { family: 'PrimarySans', sizePx: 20 };
-    const picked = engine.metricsProvider.getAdvanceForCodePoint(style, MUSIC_NOTE);
+    const picked = lowerOnly.metricsProvider.getAdvanceForCodePoint(style, MUSIC_NOTE);
     assert.equal(picked.face, 'segoe ui symbol');
     assert.equal(picked.covered, true);
     assert.equal(picked.advance, 55);
+    assert.equal(picked.fontId, 'segoe ui symbol|400|normal|0');
     assert.equal(
-      engine.metricsProvider.getFontId(style, MUSIC_NOTE),
-      'segoe ui symbol|400|normal|0',
-    );
-    assert.equal(
-      engine.resolveRasterFont({ family: 'PrimarySans', weight: 400, style: 'normal', sizePx: 20 }, MUSIC_NOTE).family,
+      lowerOnly.resolveRasterFont({ family: 'PrimarySans', weight: 400, style: 'normal', sizePx: 20 }, MUSIC_NOTE).family,
       'segoe ui symbol',
     );
-    assert.equal(engine.metricsProvider.getAdvance(style, LATIN_A), 11, 'Latin A stays primary');
   } finally {
-    engine.dispose();
+    lowerOnly.dispose();
   }
 });
 
 test('M1049 Segoe UI Symbol beats later-declared emoji/icon coverers; emoji wins when Symbol absent', () => {
+  // Standalone engine where 'Segoe UI Symbol' is declared AFTER 'Segoe UI Emoji' and
+  // 'IconCoverFace' (all three cover U+266A and all three match the symbol-name regex).
+  // Declaration order and the symbol-name tier both favor the earlier faces; ONLY the
+  // preferred-family rank lets 'Segoe UI Symbol' win.
+  const symbolLast = createAssemblyFontEngine({
+    shaper: stubShaper(),
+    fontFaces: [
+      { family: 'PrimarySans', bytes: PRIMARY_BYTES },
+      { family: 'Segoe UI Emoji', bytes: EMOJI_BYTES, weight: 400, style: 'normal' },
+      { family: 'IconCoverFace', bytes: SYMBOL_BYTES, weight: 400, style: 'normal' },
+      { family: 'Segoe UI Symbol', bytes: SYMBOL_BYTES, weight: 400, style: 'normal' },
+    ],
+    fontFamilies: ['PrimarySans'],
+  });
+  try {
+    const style = { family: 'PrimarySans', sizePx: 20 };
+    assert.equal(
+      symbolLast.metricsProvider.getAdvanceForCodePoint(style, MUSIC_NOTE).face,
+      'Segoe UI Symbol',
+      'well-known symbol family outranks earlier-declared emoji/icon coverers via rank',
+    );
+    assert.equal(symbolLast.metricsProvider.getAdvance(style, MUSIC_NOTE), 33);
+  } finally {
+    symbolLast.dispose();
+  }
+
   const withBoth = createMusicEngine([
     { family: 'Segoe UI Emoji', bytes: EMOJI_BYTES },
     { family: 'IconCoverFace', bytes: EMOJI_BYTES },
@@ -291,7 +370,6 @@ test('M1049 Segoe UI Symbol beats later-declared emoji/icon coverers; emoji wins
     assert.equal(
       withBoth.metricsProvider.getAdvanceForCodePoint(style, MUSIC_NOTE).face,
       'Segoe UI Symbol',
-      'well-known symbol family preferred over emoji/icon coverers',
     );
     assert.equal(withBoth.metricsProvider.getAdvance(style, MUSIC_NOTE), 33);
   } finally {
@@ -342,54 +420,136 @@ test('M1049 normal-style symbol face beats an italic one for a normal request (s
   }
 });
 
-test('M1049 uncovered symbol code point keeps the chain head with covered=false', () => {
-  const engine = createAssemblyFontEngine({
+test('M1049 symbol-named faces that lack cmap coverage never rescue a symbol code point', () => {
+  // Case 1: only a non-covering symbol face is registered — it must not report covered=true.
+  const decoyOnly = createAssemblyFontEngine({
     shaper: stubShaper(),
     fontFaces: [
       { family: 'PrimarySans', bytes: PRIMARY_BYTES },
-      { family: 'CjkFace', bytes: buildTestTtf({ codePoints: [CJK_DIAN], advances: [1000] }) },
+      { family: 'CjkFace', bytes: CJK_FACE_BYTES },
+      { family: 'Segoe UI Symbol', bytes: NON_COVERING_SYMBOL_BYTES },
+      { family: 'Dingbats Icon Cover', bytes: NON_COVERING_SYMBOL_BYTES },
     ],
     fontFamilies: ['PrimarySans', 'CjkFace'],
   });
   try {
     const style = { family: 'PrimarySans', sizePx: 20 };
-    const picked = engine.metricsProvider.getAdvanceForCodePoint(style, MUSIC_NOTE);
-    assert.equal(picked.face, 'PrimarySans');
-    assert.equal(picked.covered, false);
-    assert.equal(engine.metricsProvider.getAdvance(style, MUSIC_NOTE), 11, 'legacy chain-head behavior');
-    // Astral emoji-plane code points are outside the rescue gate's BMP fixture coverage and must
-    // not crash or spuriously claim coverage.
-    assert.equal(engine.metricsProvider.getAdvanceForCodePoint(style, EMOJI_PLANE).covered, false);
+    for (const cp of [MUSIC_NOTE, GEAR]) {
+      const picked = decoyOnly.metricsProvider.getAdvanceForCodePoint(style, cp);
+      assert.equal(picked.face, 'PrimarySans', 'non-covering symbol faces never replace chain head');
+      assert.equal(picked.covered, false, 'covered stays false when no face cmap covers the glyph');
+      assert.equal(picked.fontId, 'PrimarySans|400|normal|0');
+    }
+    assert.equal(decoyOnly.metricsProvider.getAdvance(style, MUSIC_NOTE), 11);
+    assert.equal(decoyOnly.resolveRasterFont(style, MUSIC_NOTE).family, 'PrimarySans');
+    assert.equal(decoyOnly.metricsProvider.getAdvanceForCodePoint(style, EMOJI_GRIN).covered, false);
+  } finally {
+    decoyOnly.dispose();
+  }
+
+  // Case 2: non-covering preferred family registered BEFORE the real coverer — the cmap gate
+  // must skip it so the covering Segoe UI Emoji face (declared later) still rescues U+266A.
+  const decoyThenCoverer = createAssemblyFontEngine({
+    shaper: stubShaper(),
+    fontFaces: [
+      { family: 'PrimarySans', bytes: PRIMARY_BYTES },
+      { family: 'Segoe UI Symbol', bytes: NON_COVERING_SYMBOL_BYTES },
+      { family: 'SymbolDecoyTwo', bytes: NON_COVERING_SYMBOL_BYTES },
+      { family: 'Segoe UI Emoji', bytes: EMOJI_BYTES },
+    ],
+    fontFamilies: ['PrimarySans'],
+  });
+  try {
+    const style = { family: 'PrimarySans', sizePx: 20 };
+    const picked = decoyThenCoverer.metricsProvider.getAdvanceForCodePoint(style, MUSIC_NOTE);
+    assert.equal(picked.face, 'Segoe UI Emoji', 'non-covering Symbol decoys are skipped for real coverer');
+    assert.equal(picked.covered, true);
+    assert.equal(picked.advance, 44);
+  } finally {
+    decoyThenCoverer.dispose();
+  }
+});
+
+test('M1049 astral emoji plane (U+1F000..U+1FAFF) rescues to Segoe UI Emoji with exact range bounds', () => {
+  const engine = createAssemblyFontEngine({
+    shaper: stubShaper(),
+    fontFaces: [
+      { family: 'PrimarySans', bytes: PRIMARY_BYTES },
+      { family: 'CjkFace', bytes: CJK_FACE_BYTES },
+      // Register Segoe UI Symbol (non-covering) and Segoe UI Emoji (format-12 coverer).
+      { family: 'Segoe UI Symbol', bytes: SYMBOL_BYTES },
+      { family: 'Segoe UI Emoji', bytes: EMOJI_PLANE_BYTES },
+    ],
+    fontFamilies: ['PrimarySans', 'CjkFace'],
+  });
+  try {
+    const style = { family: 'PrimarySans', sizePx: 20 };
+    for (const cp of [EMOJI_PLANE_MIN, EMOJI_GRIN, EMOJI_PLANE_MAX]) {
+      const picked = engine.metricsProvider.getAdvanceForCodePoint(style, cp);
+      assert.equal(picked.face, 'Segoe UI Emoji', `U+${cp.toString(16).toUpperCase()} routes to Segoe UI Emoji`);
+      assert.equal(picked.covered, true);
+      assert.equal(picked.advance, 44);
+      assert.equal(engine.resolveRasterFont(style, cp).family, 'Segoe UI Emoji');
+    }
+    // Outside the gate bounds the rescue must NOT fire, even though EMOJI_PLANE_BYTES covers both
+    // points in its cmap (guards against widening the gate range silently).
+    for (const cp of [EMOJI_BELOW_MIN, EMOJI_ABOVE_MAX]) {
+      const picked = engine.metricsProvider.getAdvanceForCodePoint(style, cp);
+      assert.equal(picked.face, 'PrimarySans', `U+${cp.toString(16).toUpperCase()} outside gate stays on chain head`);
+      assert.equal(picked.covered, false);
+    }
+    assert.equal(engine.metricsProvider.getAdvance(style, LATIN_A), 11);
+    assert.equal(engine.metricsProvider.getAdvance(style, CJK_DIAN), 22);
   } finally {
     engine.dispose();
   }
 });
 
-test('M1049 CJK ideographs never route to the symbol face even when it incidentally covers one', () => {
-  // A symbol face that (hypothetically) covers a CJK code point must still lose to the chain CJK
-  // face: the rescue gate excludes CJK ranges and the chain pick runs first.
+test('M1049 rescue gate excludes Latin, CJK and kana code points even when symbol face covers them', () => {
+  // Isolate isSymbolRescueCodePoint from chain-first priority: no chain face covers these code
+  // points, while the registered symbol face's cmap DOES cover them. Without the gate exclusion
+  // the rescue would route them away from the chain head (chain-head metrics contract for text).
   const greedySymbol = buildTestTtf({
-    codePoints: [CJK_DIAN, MUSIC_NOTE],
-    advances: [800, 800],
+    codePoints: [CJK_DIAN, CJK_ZHONG, LATIN_B, 0x3042, MUSIC_NOTE],
+    advances: [800, 800, 800, 800, 800],
   });
-  assert.equal(fontHasCodePoint(greedySymbol, CJK_DIAN), true, 'fixture genuinely covers the CJK char');
+  for (const cp of [CJK_DIAN, CJK_ZHONG, LATIN_B, 0x3042, MUSIC_NOTE]) {
+    assert.equal(fontHasCodePoint(greedySymbol, cp), true, `greedy symbol face covers U+${cp.toString(16)}`);
+  }
+  assert.equal(fontHasCodePoint(PRIMARY_BYTES, CJK_ZHONG), false);
+  assert.equal(fontHasCodePoint(PRIMARY_BYTES, LATIN_B), false);
+  assert.equal(fontHasCodePoint(CJK_FACE_BYTES, CJK_ZHONG), false);
+  assert.equal(fontHasCodePoint(CJK_FACE_BYTES, LATIN_B), false);
+
   const engine = createAssemblyFontEngine({
     shaper: stubShaper(),
     fontFaces: [
       { family: 'PrimarySans', bytes: PRIMARY_BYTES },
-      { family: 'CjkFace', bytes: buildTestTtf({ codePoints: [CJK_DIAN], advances: [1000] }) },
+      { family: 'CjkFace', bytes: CJK_FACE_BYTES },
       { family: 'Segoe UI Symbol', bytes: greedySymbol },
     ],
     fontFamilies: ['PrimarySans', 'CjkFace'],
   });
   try {
     const style = { family: 'PrimarySans', sizePx: 20 };
-    assert.equal(engine.metricsProvider.getAdvance(style, CJK_DIAN), 22, 'CJK char stays on the CJK face');
+    // Chain-covered CJK stays on CjkFace.
+    assert.equal(engine.metricsProvider.getAdvance(style, CJK_DIAN), 22);
     assert.equal(engine.metricsProvider.getAdvanceForCodePoint(style, CJK_DIAN).face, 'CjkFace');
-    assert.equal(
-      engine.resolveRasterFont({ family: 'PrimarySans', weight: 400, style: 'normal', sizePx: 20 }, CJK_DIAN).family,
-      'CjkFace',
-    );
+    assert.equal(engine.resolveRasterFont(style, CJK_DIAN).family, 'CjkFace');
+    // Uncovered CJK ideographs and kana are NOT in the symbol rescue gate: chain head + covered=false.
+    for (const cp of [CJK_ZHONG, 0x3042]) {
+      const picked = engine.metricsProvider.getAdvanceForCodePoint(style, cp);
+      assert.equal(picked.face, 'PrimarySans', `uncovered U+${cp.toString(16)} is outside symbol gate`);
+      assert.equal(picked.covered, false);
+      assert.equal(engine.resolveRasterFont(style, cp).family, 'PrimarySans');
+    }
+    // Uncovered Latin letter is outside the gate too (never stolen by a symbol face).
+    const latinB = engine.metricsProvider.getAdvanceForCodePoint(style, LATIN_B);
+    assert.equal(latinB.face, 'PrimarySans', 'uncovered Latin B never routes to symbol face');
+    assert.equal(latinB.covered, false);
+    assert.equal(engine.resolveRasterFont(style, LATIN_B).family, 'PrimarySans');
+    // Chain-covered Latin A stays primary; symbol code point still rescues.
+    assert.equal(engine.metricsProvider.getAdvance(style, LATIN_A), 11);
     assert.equal(engine.metricsProvider.getAdvance(style, MUSIC_NOTE), 33, 'music note still rescues');
   } finally {
     engine.dispose();
