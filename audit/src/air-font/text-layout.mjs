@@ -726,14 +726,14 @@ export function parseFontVariantNumericKeywords(value) {
   if (typeof value === 'string') {
     if (value.indexOf(',') >= 0) return null;
     rawTokens = value.trim().split(/\s+/).filter(Boolean);
-  } else if (Array.isArray(value)) {
+  } else {
+    const items = safeArrayItems(value);
+    if (items === null) return null;
     rawTokens = [];
-    for (const item of value) {
+    for (const item of items) {
       if (typeof item !== 'string' || item.indexOf(',') >= 0) return null;
       for (const token of item.trim().split(/\s+/).filter(Boolean)) rawTokens.push(token);
     }
-  } else {
-    return null;
   }
   if (rawTokens.length === 0) return null;
   const tokens = [];
@@ -781,8 +781,64 @@ export function fontVariantNumericFeatureSettings(value) {
 }
 
 function finiteNonNegativeNumber(value) {
-  const n = Number(value);
+  const n = safeFiniteNumber(value);
   return Number.isFinite(n) && n >= 0 ? n : 0;
+}
+
+// Number(value) throws for Symbols and valueOf-hostile objects; degrade to
+// NaN (callers treat non-finite as unusable) instead of propagating.
+function safeFiniteNumber(value) {
+  try {
+    return Number(value);
+  } catch (_e) {
+    return Number.NaN;
+  }
+}
+
+// Array items via index reads (safeGet): a throwing index getter or a
+// revoked proxy degrades to null instead of propagating out of the parser.
+function safeArrayItems(value) {
+  try {
+    if (!Array.isArray(value)) return null;
+    const len = value.length;
+    if (!Number.isInteger(len) || len < 0 || len > 4096) return null;
+    const out = [];
+    for (let i = 0; i < len; i += 1) out.push(safeGet(value, i));
+    return out;
+  } catch (_e) {
+    return null;
+  }
+}
+
+// String(token) throws for null-prototype objects; degrade to '' so the
+// tabular fallback still forwards the remaining declared keywords.
+function safeTokenString(token) {
+  try {
+    return String(token);
+  } catch (_e) {
+    return '';
+  }
+}
+
+// Shallow face copy that never invokes a throwing getter's exception:
+// enumerable getters that throw are skipped (value reads as undefined,
+// which makeMetricReader treats as absent), unlike `{ ...face }`.
+function safeCopyFace(faceSpec, overrides) {
+  const out = {};
+  let keys = [];
+  try {
+    keys = Object.keys(faceSpec);
+  } catch (_e) {
+    keys = [];
+  }
+  for (const key of keys) {
+    const value = safeGet(faceSpec, key);
+    if (value !== undefined) out[key] = value;
+  }
+  if (overrides) {
+    for (const key of Object.keys(overrides)) out[key] = overrides[key];
+  }
+  return out;
 }
 
 // Hostile-input safe read (side-records M804 safeGet convention): a throwing
@@ -860,7 +916,7 @@ export function chUnitAdvancePx(providerOrMetrics, face) {
   const faceSpec = face && typeof face === 'object' ? face : {};
   const sizePx = faceSizePx(faceSpec);
   try {
-    const reader = makeMetricReader(providerOrMetrics, { ...faceSpec, sizePx: Number.isFinite(sizePx) && sizePx > 0 ? sizePx : 16 });
+    const reader = makeMetricReader(providerOrMetrics, safeCopyFace(faceSpec, { sizePx: Number.isFinite(sizePx) && sizePx > 0 ? sizePx : 16 }));
     return advanceOfReader(reader, 0x30);
   } catch (_e) {
     return 0;
@@ -876,10 +932,13 @@ export function chUnitAdvancePx(providerOrMetrics, face) {
  */
 export function tabularNumericAdvancePx(providerOrMetrics, face) {
   if (!providerOrMetrics || (typeof providerOrMetrics !== 'object' && typeof providerOrMetrics !== 'number')) return 0;
+  // Bare number: plain ch advance, the face is never read (a hostile face
+  // must not be touched on a path chUnitAdvancePx would short-circuit).
+  if (typeof providerOrMetrics === 'number') return finiteNonNegativeNumber(providerOrMetrics);
   const faceSpec = face && typeof face === 'object' ? face : {};
   const declared = safeGet(faceSpec, 'fontVariantNumeric');
   const normalized = parseFontVariantNumericKeywords(declared);
-  const tabularFace = { ...faceSpec };
+  const tabularFace = safeCopyFace(faceSpec);
   if (normalized !== null) {
     // Normalized path: declared keywords (string form, 'pnum'/'tnum' aliases,
     // combined strings, case variants) become the canonical lowercase array
@@ -901,8 +960,9 @@ export function tabularNumericAdvancePx(providerOrMetrics, face) {
     // append 'tabular-nums' to the raw array so the provider still sees the
     // caller's declaration, or fall back to the plain ch advance for
     // non-array shapes.
-    if (Array.isArray(declared)) {
-      tabularFace.fontVariantNumeric = [...declared.map((t) => String(t)), 'tabular-nums'];
+    const rawItems = safeArrayItems(declared);
+    if (rawItems !== null) {
+      tabularFace.fontVariantNumeric = [...rawItems.map(safeTokenString), 'tabular-nums'];
     } else {
       return chUnitAdvancePx(providerOrMetrics, faceSpec);
     }
@@ -914,7 +974,7 @@ export function tabularNumericAdvancePx(providerOrMetrics, face) {
   }
   const sizePx = faceSizePx(tabularFace);
   try {
-    const reader = makeMetricReader(providerOrMetrics, { ...tabularFace, sizePx: Number.isFinite(sizePx) && sizePx > 0 ? sizePx : 16 });
+    const reader = makeMetricReader(providerOrMetrics, safeCopyFace(tabularFace, { sizePx: Number.isFinite(sizePx) && sizePx > 0 ? sizePx : 16 }));
     let max = 0;
     for (let d = 0; d <= 9; d += 1) {
       const adv = advanceOfReader(reader, 0x30 + d);
@@ -932,7 +992,7 @@ export function tabularNumericAdvancePx(providerOrMetrics, face) {
  * invalid value — unlike chUnitAdvancePx this never invents a 0 fallback.
  */
 export function chLengthToPx(value, chUnitPx) {
-  const unitPx = Number(chUnitPx);
+  const unitPx = safeFiniteNumber(chUnitPx);
   if (!Number.isFinite(unitPx)) return null;
   if (typeof value === 'number') {
     return Number.isFinite(value) ? value * unitPx : null;

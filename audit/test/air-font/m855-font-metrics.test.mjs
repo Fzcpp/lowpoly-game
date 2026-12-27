@@ -294,6 +294,52 @@ test('M855 (rev-m855-r1 P2-2): helpers never throw on hostile throwing getters',
   assert.equal(tabularNumericAdvancePx(makeProvider(), hostileSize), 8);
 });
 
+test('M855 (rev-m855-rtp6 P2): enumerable throwing getters, hostile arrays and Symbol units never throw', () => {
+  const boom = () => { throw new Error('boom'); };
+  // Object-literal getters are enumerable — `{ ...face }` invokes them, which
+  // is exactly how the round-1 tabular spread copies propagated (rev probe).
+  const p = makeProvider();
+  assert.equal(tabularNumericAdvancePx(p, { get fontVariantNumeric() { boom(); }, sizePx: 16 }), 8);
+  assert.equal(tabularNumericAdvancePx(makeProvider(), { get fontSize() { boom(); }, sizePx: 16 }), 8);
+  assert.equal(tabularNumericAdvancePx(makeProvider(), { get family() { boom(); }, sizePx: 16 }), 8);
+  assert.equal(tabularNumericAdvancePx(7, { get family() { boom(); }, sizePx: 16 }), 7, 'bare number never touches the face');
+  assert.equal(chUnitAdvancePx(makeProvider(), { get family() { boom(); }, sizePx: 16 }), 8);
+  assert.equal(chUnitAdvancePx(makeProvider(), { get fontFamily() { boom(); }, sizePx: 16 }), 8);
+  // Revoked-proxy face: key enumeration throws; degrades to the default face.
+  const revoked = Proxy.revocable({}, {});
+  revoked.revoke();
+  assert.equal(tabularNumericAdvancePx(makeProvider(), revoked.proxy), 8);
+  assert.equal(chUnitAdvancePx(makeProvider(), revoked.proxy), 8);
+
+  // Hostile array index getter in parse / isTabularNumeric / tabular.
+  const hostileArray = ['tnum'];
+  Object.defineProperty(hostileArray, '0', { get() { throw new Error('idx'); } });
+  assert.equal(parseFontVariantNumericKeywords(hostileArray), null);
+  assert.equal(isTabularNumeric(hostileArray), false);
+  assert.equal(tabularNumericAdvancePx(makeProvider(), { sizePx: 16, fontVariantNumeric: hostileArray }), 8);
+  const revokedArray = Proxy.revocable([], {});
+  revokedArray.revoke();
+  assert.equal(parseFontVariantNumericKeywords(revokedArray.proxy), null);
+  assert.equal(isTabularNumeric(revokedArray.proxy), false);
+
+  // Null-prototype unparseable token: String(token) throws; degrade to '' and
+  // still append 'tabular-nums' in the provider-visible face.
+  const nullProto = makeProvider();
+  assert.equal(tabularNumericAdvancePx(nullProto, { sizePx: 16, fontVariantNumeric: [Object.create(null)] }), 8);
+  for (const seen of nullProto.faces) {
+    assert.deepEqual(seen.fontVariantNumeric, ['', 'tabular-nums']);
+  }
+
+  // Symbol / throwing valueOf / null-prototype numeric conversions.
+  assert.equal(chLengthToPx('4ch', Symbol('u')), null);
+  assert.equal(chLengthToPx('4ch', { valueOf() { boom(); } }), null);
+  assert.equal(chLengthToPx('4ch', Object.create(null)), null);
+  assert.equal(chLengthToPx(Symbol('v'), 8), null);
+  assert.equal(chUnitAdvancePx({ chWidth: Symbol('w') }), 0);
+  assert.equal(chUnitAdvancePx({ chWidth: Object.create(null) }), 0);
+  assert.equal(chUnitAdvancePx(makeProvider(), { sizePx: Symbol('s') }), 8);
+});
+
 test('M855: chUnitAdvancePx honours the fontSize alias like layoutText does', () => {
   const sizes = [];
   const scaled = {
