@@ -773,14 +773,22 @@ function isFocusSentinel(node, doc) {
 
 function isConnectedToDocRoot(el, doc) {
   // 从 el 上溯确认可达 doc/root；无 doc 时仅当上溯到文档节点或 body 链顶判已接入。
+  // doc.documentElement/doc.body 经安全助手预读一次（宿主 getter 抛错收敛为
+  // null），上溯过程的 nodeType/parentNode 读取同样逐个收敛，保证全程不抛错。
+  const rootEl = doc ? documentElementOf(doc) : null;
+  const bodyEl = doc ? bodyOf(doc) : null;
   let cur = el;
   let guard = 0;
   while (cur && typeof cur === 'object' && guard < 100000) {
-    if (cur.nodeType === 9) return true;
+    let nodeType = null;
+    try { nodeType = cur.nodeType; } catch { return false; }
+    if (nodeType === 9) return true;
     if (doc && cur === doc) return true;
-    if (doc && doc.documentElement && cur === doc.documentElement) return true;
-    if (doc && doc.body && cur === doc.body) return true;
-    cur = cur.parentNode;
+    if (rootEl && cur === rootEl) return true;
+    if (bodyEl && cur === bodyEl) return true;
+    let parent = null;
+    try { parent = cur.parentNode; } catch { return false; }
+    cur = parent;
     guard += 1;
   }
   return false;
@@ -837,6 +845,11 @@ function dispatchFocusStep(step) {
  * 目标已是当前焦点、无可聚焦目标或未接入文档时不派发任何事件并返回 false；
  * `next` 为 null 时只失焦当前元素。判定或派发异常一律收敛（不抛错），返回焦点是否改变。
  * 本助手不写 `_pseudo` 焦点伪类——伪类对账仍在 bridge/vnode 的既有通道。
+ *
+ * 重入改焦（与 bridge.mjs `dispatchFocusEvent` 同口径）：成对步骤派发前
+ * 重读 `doc.activeElement`，处理器已把它改到第三个真实元素时，过期成对
+ * 事件（focusout/focusin）被抑制且计划内后续步骤跳过，既成焦点不被
+ * 预置写入覆盖；回落 body 哨兵（非接管）不抑制，序列照常推进。
  * @param {object} doc
  * @param {object|null} next 目标元素；null 表示失焦
  * @param {{ isExcluded?: (node: object) => boolean }} [options] 透传 isFocusableElement
@@ -864,17 +877,34 @@ export function moveFocus(doc, next, options = {}) {
   if (oldEl && target && oldEl === target) return false;
   const steps = focusSequenceEvents(oldEl, target, doc);
   const fallback = bodyOf(doc) || documentElementOf(doc);
+  // 重入守卫（与 bridge.mjs dispatchFocusEvent 同口径）：处理器把焦点改到
+  // 第三个真实元素时，过期成对事件（focusout/focusin）抑制且计划内后续
+  // 步骤跳过，既成焦点不被预置写入覆盖。回落 body 哨兵、仍留在旧元素
+  // （我们自己的写入被宿主 setter 抛错收敛）都不视为接管，序列照常推进。
+  let expectedActive = oldEl;
   for (let i = 0; i < steps.length; i += 1) {
     const step = steps[i];
-    if (step.type === 'blur' || step.type === 'focusout') {
+    const isBlurPair = step.type === 'blur' || step.type === 'focusout';
+    if (step.type === 'focusout' || step.type === 'focusin') {
+      const ownerNow = readActiveElement(doc);
+      const ownerEl = ownerNow && !isFocusSentinel(ownerNow, doc) ? ownerNow : null;
+      const expectedOwner = step.type === 'focusout' ? oldEl : target;
+      if (ownerEl && ownerEl !== expectedOwner && ownerEl !== fallback) break;
+    }
+    if (isBlurPair) {
       // 失焦阶段：activeElement 先落回 body（与 bridge/vnode blur() 口径一致）。
-      writeActiveElement(doc, fallback);
+      if (expectedActive === oldEl) writeActiveElement(doc, fallback);
+      expectedActive = fallback;
     } else {
       // 聚焦阶段：focus/focusin 处理器内 activeElement 已是新目标。
-      writeActiveElement(doc, target);
+      if (expectedActive !== target) writeActiveElement(doc, target);
+      expectedActive = target;
     }
     dispatchFocusStep(step);
   }
-  if (!target) writeActiveElement(doc, fallback);
+  if (!target) {
+    // 失焦收尾：焦点仍是我们写入的哨兵时落定；已被处理器改到别处则尊重它。
+    if (readActiveElement(doc) === expectedActive) writeActiveElement(doc, fallback);
+  }
   return steps.length > 0;
 }

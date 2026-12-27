@@ -278,3 +278,146 @@ test('M977 moveFocus: hostile activeElement getter/setter and throwing dispatchE
   }
   assert.deepEqual(yLog, []);
 });
+
+test('M977 moveFocus: hostile doc.documentElement/body getter on doc does not throw (P2-1)', () => {
+  const doc = fixture();
+  const a = doc.getElementById('a');
+  const b = doc.getElementById('b');
+  const bodyEl = doc.body;
+  const log = [];
+  observe(doc, a, log);
+  observe(doc, b, log);
+  // doc.documentElement 抛错 getter：isConnectedToDocRoot 须经安全助手预读
+  // 收敛（修复前直接读 doc.documentElement 抛错穿透 moveFocus）。收敛后
+  // body 链仍可达，聚焦照常成功——契约是「不抛错」，不是拒绝。
+  const origDesc = Object.getOwnPropertyDescriptor(doc, 'documentElement');
+  Object.defineProperty(doc, 'documentElement', {
+    configurable: true,
+    get() { throw new Error('docElement boom'); },
+  });
+  try {
+    assert.equal(moveFocus(doc, b), true);
+    assert.deepEqual(tuples(log), [
+      ['b', 'focus', false, null],
+      ['b', 'focusin', true, null],
+    ]);
+    assert.equal(doc.activeElement, b);
+    assert.equal(bodyEl, doc.body);
+  } finally {
+    if (origDesc) Object.defineProperty(doc, 'documentElement', origDesc);
+    else delete doc.documentElement;
+  }
+  // doc.body 同理：安全助手收敛后经 documentElement 链仍可达、序列完成。
+  // 专用监听只记类型（observe 回调会读 doc.body，在 hostile getter 下抛错）。
+  const aTypes = [];
+  a.addEventListener('focus', (e) => aTypes.push(e.type));
+  a.addEventListener('focusin', (e) => aTypes.push(e.type));
+  const origBodyDesc = Object.getOwnPropertyDescriptor(doc, 'body');
+  Object.defineProperty(doc, 'body', {
+    configurable: true,
+    get() { throw new Error('body boom'); },
+  });
+  try {
+    assert.equal(moveFocus(doc, a), true);
+    assert.deepEqual(aTypes, ['focus', 'focusin']);
+    assert.equal(doc.activeElement, a);
+  } finally {
+    if (origBodyDesc) Object.defineProperty(doc, 'body', origBodyDesc);
+    else delete doc.body;
+  }
+  // doc 已恢复：聚焦仍可用（无残留状态）。
+  assert.equal(moveFocus(doc, b), true);
+  assert.equal(doc.activeElement, b);
+});
+
+test('M977 moveFocus: hostile parentNode getter on target chain does not throw (P2-1 explicit path)', () => {
+  const doc = fixture();
+  const a = doc.getElementById('a');
+  const b = doc.getElementById('b');
+  const log = [];
+  observe(doc, a, log);
+  observe(doc, b, log);
+  // 在 b 上定义抛错 parentNode getter：isConnectedToDocRoot 的上溯读取须收敛。
+  const origDesc = Object.getOwnPropertyDescriptor(b, 'parentNode');
+  Object.defineProperty(b, 'parentNode', {
+    configurable: true,
+    get() { throw new Error('parent boom'); },
+  });
+  try {
+    assert.equal(moveFocus(doc, b), false);
+    assert.deepEqual(log, []);
+    assert.equal(doc.activeElement, doc.body);
+  } finally {
+    if (origDesc) Object.defineProperty(b, 'parentNode', origDesc);
+    else delete b.parentNode;
+  }
+  assert.equal(moveFocus(doc, b), true);
+  assert.equal(doc.activeElement, b);
+});
+
+test('M977 moveFocus: re-entrant activeElement change inside blur handler is not clobbered (P2-2a)', () => {
+  const doc = fixture();
+  const a = doc.getElementById('a');
+  const b = doc.getElementById('b');
+  const c = doc.getElementById('c');
+  const log = [];
+  observe(doc, a, log);
+  observe(doc, b, log);
+  observe(doc, c, log);
+  assert.equal(moveFocus(doc, a), true);
+  log.length = 0;
+  // blur 处理器内直接把 activeElement 改到 c（重入改焦）：计划内 focusout/
+  // focus/focusin 不应再写入 b，最终焦点留在 c，且不发针对 b 的过期事件。
+  a.addEventListener('blur', () => { doc.activeElement = c; });
+  assert.equal(moveFocus(doc, b), true);
+  assert.deepEqual(tuples(log), [
+    ['a', 'blur', false, 'b'],
+  ]);
+  assert.equal(doc.activeElement, c);
+});
+
+test('M977 moveFocus: re-entrant activeElement change inside focus handler suppresses stale focusin (P2-2b)', () => {
+  const doc = fixture();
+  const a = doc.getElementById('a');
+  const b = doc.getElementById('b');
+  const c = doc.getElementById('c');
+  const log = [];
+  observe(doc, a, log);
+  observe(doc, b, log);
+  observe(doc, c, log);
+  assert.equal(moveFocus(doc, a), true);
+  log.length = 0;
+  // focus 处理器内把焦点改到 c：focusin(b) 应被抑制，最终焦点为 c，
+  // 不出现针对 b 的过期 focusin、对 c 的任何事件。
+  b.addEventListener('focus', () => { doc.activeElement = c; });
+  assert.equal(moveFocus(doc, b), true);
+  assert.deepEqual(tuples(log), [
+    ['a', 'blur', false, 'b'],
+    ['a', 'focusout', true, 'b'],
+    ['b', 'focus', false, 'a'],
+  ]);
+  assert.equal(doc.activeElement, c);
+});
+
+test('M977 moveFocus: handler resetting to body during blur does not derail the sequence', () => {
+  const doc = fixture();
+  const a = doc.getElementById('a');
+  const b = doc.getElementById('b');
+  const log = [];
+  observe(doc, a, log);
+  observe(doc, b, log);
+  assert.equal(moveFocus(doc, a), true);
+  log.length = 0;
+  // blur 处理器仅把 activeElement 写回 body（哨兵，非第三方元素接管）：
+  // 与 bridge 口径一致（active≠a 时仍补发 focusout），完整四事件序列照常
+  // 派发并落定 b——哨兵回落不抑制成对事件、不中断序列。
+  a.addEventListener('blur', () => { doc.activeElement = doc.body; });
+  assert.equal(moveFocus(doc, b), true);
+  assert.deepEqual(tuples(log), [
+    ['a', 'blur', false, 'b'],
+    ['a', 'focusout', true, 'b'],
+    ['b', 'focus', false, 'a'],
+    ['b', 'focusin', true, 'a'],
+  ]);
+  assert.equal(doc.activeElement, b);
+});
