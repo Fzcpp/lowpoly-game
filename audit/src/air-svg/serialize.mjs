@@ -187,6 +187,18 @@ const RESOLVED_KEYWORD_PROPS = Object.freeze([
   'dominant-baseline', 'alignment-baseline', 'baseline-shift',
   'mix-blend-mode', 'display', 'overflow',
 ]);
+// M830: non-paint numeric/length presentation props whose standalone
+// presentation-attribute / emitted-override form cannot carry a `var()`
+// token (browsers drop it), so a resolvable token — defined name or
+// literal fallback — substitutes strictly, like the opacity family
+// (M742-r2). Paint props (`fill`/`stroke`/`stop-color`/… in BAKE_PROPS)
+// keep the P2-2 authored-token contract instead.
+const STRICT_VAR_PROPS = new Set([
+  'stroke-width', 'stroke-dasharray', 'stroke-dashoffset',
+  'stroke-linecap', 'stroke-linejoin', 'stroke-miterlimit',
+  'font-size', 'letter-spacing', 'word-spacing',
+]);
+
 // M720: URL-valued reference props. Only local fragment / safe data:image
 // url(...) targets survive the paint sanitizer (external targets fail
 // closed, keeping the authored attribute); unlike fill/stroke there is no
@@ -1344,6 +1356,152 @@ function sanitizeResolvedPresentationValue(prop, raw) {
   return sanitizeCssPaintValue(raw);
 }
 
+// M830: substitute concretely-resolvable `var()` tokens inside
+// `<style>` rule declarations. The pass is deliberately narrow: only
+// tokens that resolve to var-free text (defined name, or a nested-var
+// fallback that itself resolves — the non-strict `resolveVarTokens`
+// contract) are rewritten, and only in declarations for paint/text
+// presentation props plus the opacity/numeric sets. Literal fallbacks
+// (`var(--x, #f00)`) keep their authored token: standalone CSS resolves
+// those itself. This covers scopes that exist only via
+// `options.customProps` (never emitted into the standalone markup),
+// which previously left `<style>` rules dangling `var(--x)` with no
+// definition anywhere in the output. Rewritten values must still pass
+// the paint sanitizer, so a scope value carrying a URL can never smuggle
+// one into a paint declaration; the `<style>` safety gates run after.
+const STYLE_VAR_PROPS = new Set([
+  'fill', 'stroke', 'color', 'stop-color', 'flood-color', 'lighting-color',
+  'opacity', 'fill-opacity', 'stroke-opacity', 'stop-opacity', 'flood-opacity',
+  ...STRICT_VAR_PROPS,
+  'font-family', 'font-weight', 'font-style', 'text-anchor', 'visibility',
+]);
+
+function rewriteStyleVarTokens(text, scope) {
+  const s = String(text ?? '');
+  if (!scope || typeof scope.get !== 'function' || scope.size === 0) return s;
+  if (!/var\(/i.test(s)) return s;
+  // Reuse the paint-fallback declaration walk: it already finds
+  // `prop: value` spans inside rule bodies (strings/comments aware).
+  // Here we only need the span list; collect it with the same scan.
+  const len = s.length;
+  const spans = [];
+  let i = 0;
+  let braceDepth = 0;
+  let parenDepth = 0;
+  let atDeclStart = false;
+  while (i < len) {
+    const ch = s[i];
+    if (ch === '/' && s[i + 1] === '*') {
+      const end = s.indexOf('*/', i + 2);
+      i = end < 0 ? len : end + 2;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      const q = ch;
+      i += 1;
+      while (i < len) {
+        const c = s[i];
+        if (c === '\\' && i + 1 < len) { i += 2; continue; }
+        i += 1;
+        if (c === q) break;
+      }
+      i += 1;
+      atDeclStart = false;
+      continue;
+    }
+    if (ch === '{') { braceDepth += 1; parenDepth = 0; atDeclStart = true; i += 1; continue; }
+    if (ch === '}') { braceDepth = Math.max(0, braceDepth - 1); atDeclStart = false; i += 1; continue; }
+    if (ch === ';' && parenDepth === 0) { atDeclStart = true; i += 1; continue; }
+    if (ch === '(') { parenDepth += 1; i += 1; continue; }
+    if (ch === ')') { parenDepth = Math.max(0, parenDepth - 1); i += 1; continue; }
+    if (/\s/.test(ch)) { i += 1; continue; }
+    if (atDeclStart && braceDepth > 0 && parenDepth === 0) {
+      atDeclStart = false;
+      const nameStart = i;
+      while (i < len && /[A-Za-z-]/.test(s[i])) i += 1;
+      const propLower = s.slice(nameStart, i).toLowerCase();
+      let colonPos = i;
+      while (colonPos < len && /\s/.test(s[colonPos])) colonPos += 1;
+      if (STYLE_VAR_PROPS.has(propLower) && s[colonPos] === ':') {
+        const valStart = colonPos + 1;
+        let j = valStart;
+        let depth = 0;
+        let valueEnd = -1;
+        while (j < len) {
+          const cj = s[j];
+          if (cj === '/' && s[j + 1] === '*') {
+            const end = s.indexOf('*/', j + 2);
+            j = end < 0 ? len : end + 2;
+            continue;
+          }
+          if (cj === '"' || cj === "'") {
+            const q = cj;
+            j += 1;
+            while (j < len) {
+              const c = s[j];
+              if (c === '\\' && j + 1 < len) { j += 2; continue; }
+              j += 1;
+              if (c === q) break;
+            }
+            j += 1;
+            continue;
+          }
+          if (cj === '(') { depth += 1; j += 1; continue; }
+          if (cj === ')') {
+            if (depth === 0) { valueEnd = j; break; }
+            depth -= 1;
+            j += 1;
+            continue;
+          }
+          if (depth === 0 && (cj === ';' || cj === '}')) { valueEnd = j; break; }
+          j += 1;
+        }
+        if (valueEnd < 0) valueEnd = len;
+        spans.push({ start: valStart, end: valueEnd, prop: propLower });
+        i = valueEnd;
+        atDeclStart = s[valueEnd] === ';';
+        continue;
+      }
+      i = nameStart + 1;
+      continue;
+    }
+    atDeclStart = false;
+    i += 1;
+  }
+  if (spans.length === 0) return s;
+  let out = '';
+  let last = 0;
+  let changed = false;
+  for (const span of spans) {
+    const rawVal = s.slice(span.start, span.end);
+    if (!/var\(/i.test(rawVal)) continue;
+    let impSuffix = '';
+    let core = rawVal;
+    const impMatch = /\s*!\s*important\s*$/i.exec(rawVal);
+    if (impMatch) {
+      impSuffix = ' !important';
+      core = rawVal.slice(0, impMatch.index);
+    }
+    const sub = resolveVarTokens(core.trim(), scope);
+    if (sub === core.trim() || /var\(/i.test(sub)) continue;
+    const check = span.prop === 'font-family'
+      ? sanitizeFontFamilyValue(sub)
+      : sanitizeCssPaintValue(sub);
+    if (check === null) continue;
+    const before = span.start > 0 ? s[span.start - 1] : '';
+    const after = span.end < len ? s[span.end] : '';
+    const lead = /\s/.test(before) ? '' : ' ';
+    const tail = !after || after === ';' || /\s/.test(after) ? '' : ' ';
+    out += s.slice(last, span.start);
+    out += `${lead}${check}${impSuffix}${tail}`;
+    last = span.end;
+    changed = true;
+  }
+  if (!changed) return s;
+  out += s.slice(last);
+  return out;
+}
+
 function rewriteStylePaintFallbacks(text) {
   const s = String(text ?? '');
   const len = s.length;
@@ -2348,7 +2506,18 @@ function serializeStyleElement(node, ctx, tag) {
   for (const child of childrenOf(node)) {
     if (child && child.nodeType === 3) rawText += textDataOf(child);
   }
-  const text = rewriteStylePaintFallbacks(xmlSafeText(rawText));
+  // M830: substitute concretely-resolvable var() tokens against the
+  // scope in effect at this <style> element (boot scope above the svg
+  // root + ancestors' custom props down to here + this element's own
+  // inline customs — the same scope element serialization would use).
+  // Layering with the paint-fallback rewrite: var substitution runs
+  // first (a substituted paint value is then fallback-checked), and the
+  // external-url fallback recovery still applies to anything left.
+  const styleScope = new Map(ctx.varScope || undefined);
+  for (const d of sanitizeStyleDecls(collectInlineDecls(node))) {
+    if (d.prop.startsWith('--')) styleScope.set(d.prop, d.value);
+  }
+  const text = rewriteStylePaintFallbacks(rewriteStyleVarTokens(xmlSafeText(rawText), styleScope));
   const decoded = decodeCssForScan(text);
   if (/@import\b/i.test(decoded)
     || /expression\s*\(/i.test(decoded)
@@ -2525,7 +2694,10 @@ function serializeElement(node, ctx, inheritedColor, depth, ancestors, isRoot) {
       }
       if (v === null || v === undefined) continue;
       if (OPACITY_PROPS.has(prop)) {
-        const n = parseOpacityValue(resolveVarsIn(v));
+        // M830: strict substitution (literal fallbacks consumed), mirroring
+        // the authored-attribute/inline opacity paths — the non-strict
+        // resolver parse dropped `var(--o, 0.7)` entirely.
+        const n = parseOpacityValue(resolveOpacityVarsIn(v));
         if (n === null) continue;
         if (prop === 'opacity'
           && resolved[RECORD_NORMALIZED]
@@ -2535,7 +2707,13 @@ function serializeElement(node, ctx, inheritedColor, depth, ancestors, isRoot) {
         }
         v = fmtNum(n);
       } else {
-        const safe = sanitizeResolvedPresentationValue(prop, resolveVarsIn(v));
+        // M830: numeric/length props substitute strictly (literal
+        // fallbacks consumed) for the same standalone reason as opacity;
+        // paint props keep the non-strict P2-2 authored-token contract.
+        const safe = sanitizeResolvedPresentationValue(
+          prop,
+          STRICT_VAR_PROPS.has(prop) ? resolveOpacityVarsIn(v) : resolveVarsIn(v),
+        );
         if (safe === null) continue;
         if (prop === 'color' && inheritedOnlyColor) continue;
         // M720: an inherited-only cascade value must not clobber an
@@ -2597,6 +2775,20 @@ function serializeElement(node, ctx, inheritedColor, depth, ancestors, isRoot) {
       }
       return null;
     }
+    // M830: inline declarations for numeric/length presentation props
+    // (`stroke-width: var(--w)`, `font-size: var(--fs, 14px)`) get the
+    // opacity-family treatment — strict substitution so a scope that
+    // only exists via `options.customProps`/resolver rawCustom still
+    // bakes concretely; an unresolvable token keeps its authored form
+    // (it sanitizes) instead of dropping the declaration.
+    if (STRICT_VAR_PROPS.has(propLower) && /var\(/i.test(d.value)) {
+      const sub = resolveOpacityVarsIn(d.value);
+      if (sub !== d.value && sanitizeCssDeclarationValue(sub) !== null) {
+        return { prop: d.prop, value: sub.trim(), important: d.important };
+      }
+      if (sanitizeCssDeclarationValue(sub) === null) return null;
+      return { prop: d.prop, value: sub, important: d.important };
+    }
     return d;
   }).filter((d) => d !== null);
 
@@ -2626,6 +2818,24 @@ function serializeElement(node, ctx, inheritedColor, depth, ancestors, isRoot) {
     if (n !== null) {
       entry.value = fmtNum(n);
     } else if (!/var\(/i.test(sub) || sanitizeCssPaintValue(sub) === null) {
+      attrs.delete(propName);
+    } else {
+      entry.value = sub;
+    }
+  }
+  // M830: the same strict substitution for authored numeric/length
+  // presentation attributes (`stroke-width="var(--w)"` and friends).
+  // A substitution that no longer sanitizes drops the attribute (the
+  // opacity loop's fail-closed shape); an unresolvable token keeps its
+  // authored form.
+  for (const propName of STRICT_VAR_PROPS) {
+    const entry = attrs.get(propName);
+    if (!entry || overrides.has(propName)) continue;
+    if (!/var\(/i.test(entry.value)) continue;
+    const sub = resolveOpacityVarsIn(entry.value);
+    if (sub !== entry.value && sanitizeCssPaintValue(sub) !== null) {
+      entry.value = sub.trim();
+    } else if (sanitizeCssPaintValue(sub) === null) {
       attrs.delete(propName);
     } else {
       entry.value = sub;
