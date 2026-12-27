@@ -4233,7 +4233,11 @@ function intersectRect(a, b) {
 function rectIntersectsClip(screenRect, clip) {
   if (!clip) return true;
   if (screenRect[2] <= 0 || screenRect[3] <= 0) return false;
-  if (clip[2] <= 0 || clip[3] <= 0) return false;
+  // M710: a degenerate (zero-area) clip is the root-height regression shape —
+  // it must not cull descendants that carry real rects. Only a clip that is
+  // collapsed on BOTH axes counts as genuinely empty.
+  if (clip[2] <= 0 && clip[3] <= 0) return false;
+  if (clip[2] <= 0 || clip[3] <= 0) return true;
   return screenRect[0] < clip[0] + clip[2] && screenRect[0] + screenRect[2] > clip[0]
     && screenRect[1] < clip[1] + clip[3] && screenRect[1] + screenRect[3] > clip[1];
 }
@@ -4288,16 +4292,54 @@ function contentBoxRect(rect, style) {
   return { x: rect.x + insetX, y: rect.y + insetY, w, h };
 }
 
-function contentClipRect(rect, style, parentClip) {
+function subtreeExtentRect(node, getRect) {
+  if (!node || typeof node !== 'object') return null;
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  const stack = [node];
+  let guard = 0;
+  while (stack.length > 0 && guard <= 200000) {
+    guard += 1;
+    const cur = stack.pop();
+    if (!cur || typeof cur !== 'object') continue;
+    const r = getRect(cur);
+    if (r && r.w > 0 && r.h > 0) {
+      if (r.x < minX) minX = r.x;
+      if (r.y < minY) minY = r.y;
+      if (r.x + r.w > maxX) maxX = r.x + r.w;
+      if (r.y + r.h > maxY) maxY = r.y + r.h;
+    }
+    const kids = childrenOf(cur);
+    for (let i = kids.length - 1; i >= 0; i--) stack.push(kids[i]);
+  }
+  if (!(maxX > minX && maxY > minY)) return null;
+  return { x: minX, y: minY, w: maxX - minX, h: maxY - minY };
+}
+
+function contentClipRect(rect, style, parentClip, subtreeExtent) {
   const clips = style.overflowX !== OVERFLOW.VISIBLE || style.overflowY !== OVERFLOW.VISIBLE;
   if (!clips) return parentClip;
   const [top, right, bottom, left] = style.borderWidths;
-  const own = {
+  let own = {
     x: rect.x + left,
     y: rect.y + top,
     w: Math.max(0, rect.w - left - right),
     h: Math.max(0, rect.h - top - bottom),
   };
+  // M710: a degenerate clip (zero width or zero height padding box) must not
+  // cull the whole subtree when descendants carry real rects — e.g. a legacy
+  // layout snapshot whose root/body height resolved to 0 while fixed
+  // descendants span the viewport. Union the clip with the descendant extent
+  // so descendants stay paintable; a genuinely empty subtree still culls.
+  if ((own.w <= 0 || own.h <= 0) && subtreeExtent && subtreeExtent.w > 0 && subtreeExtent.h > 0) {
+    const minX = Math.min(own.x, subtreeExtent.x);
+    const minY = Math.min(own.y, subtreeExtent.y);
+    const maxX = Math.max(own.x + own.w, subtreeExtent.x + subtreeExtent.w);
+    const maxY = Math.max(own.y + own.h, subtreeExtent.y + subtreeExtent.h);
+    own = { x: minX, y: minY, w: maxX - minX, h: maxY - minY };
+  }
   return parentClip ? intersectRect(own, parentClip) : own;
 }
 
@@ -6538,7 +6580,10 @@ export function buildRenderPlan(input = {}) {
     let childClip = ctx.clip;
     let childClipScreen = ctx.clipScreen;
     if (rect) {
-      const ownClip = contentClipRect(rect, style, ctx.clip);
+      // M710: degenerate-clip rescue applies only near the root (root + body
+      // layer); deeper zero-size overflow clippers keep culling as before.
+      const subtreeExtent = ctx.depth <= 1 ? subtreeExtentRect(node, getLayoutRect) : null;
+      const ownClip = contentClipRect(rect, style, ctx.clip, subtreeExtent);
       if (ownClip !== ctx.clip) {
         childClip = ownClip;
         childClipScreen = [ownClip.x - viewport.scrollX, ownClip.y - viewport.scrollY, ownClip.w, ownClip.h];
