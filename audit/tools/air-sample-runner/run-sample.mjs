@@ -22,7 +22,15 @@
  *     bridge (`__airSampleBoot.inputBridge.handleInput`, virtual CSS px) and CDP —
  *     `wait` / `click` (selector centre in the virtual document) / `pointer` / `key` /
  *     `wheel` / `screenshot` (PNG checkpoint + metrics snapshot under
- *     `<outDir>/checkpoints/`) / `eval` (runner-page context) / `preset` (storage seeded
+ *     `<outDir>/checkpoints/`; M978 fast settle — no stage-stability wait on
+ *     animated canvases, optional wall settle via per-step `settleMs` /
+ *     `--step-screenshot-settle-ms`, recorded as additive `stepSettleMs`) /
+ *     `eval` (M978 game-document binding: evaluated with
+ *     `(boot, document, gameWindow, window)` args where `document` is the
+ *     game's virtual document `boot.window.document` — host `window` stays
+ *     bound unchanged so `__airSample` host reads keep working; element
+ *     results serialize to a `{tagName,id,textContent,className}` summary,
+ *     never `'{}'`) / `preset` (storage seeded
  *     before navigation + before game scripts). Step failures never throw the run: they
  *     are recorded per-step and surfaced as the additive `report.steps` /
  *     `report.checkpoints` / `report.stepsPass` fields (`null` when no steps were
@@ -62,6 +70,7 @@
  *     [--min-game-age-ms <ms>] [--settle-ms <ms>]
  *     [--script-errors throw|record] [--keep-profile] [--ignore-browser-locks]
  *     [--steps-file <steps.json>|--steps-json <json>] [--steps-timeout-ms <ms>]
+ *     [--step-screenshot-settle-ms <ms>]
  *
  * Environment:
  *   CHROME   path to Chrome executable (fallback when --chrome omitted)
@@ -72,7 +81,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { startSampleServer, validateGameId, resolveGameSiteDir, AUDIT_ROOT } from './serve-sample.mjs';
-import { captureSampleScreenshot } from './screenshot.mjs';
+import {
+  captureSampleScreenshot,
+  sanitizeStepSettleMs,
+  DEFAULT_STEP_SCREENSHOT_SETTLE_MS as IMPORTED_DEFAULT_STEP_SCREENSHOT_SETTLE_MS,
+  STEP_SCREENSHOT_SETTLE_MAX_MS as IMPORTED_STEP_SCREENSHOT_SETTLE_MAX_MS,
+} from './screenshot.mjs';
 import { resolveCdpWebSocketCtor } from './ws-client.mjs';
 import {
   resolveChromePath,
@@ -288,6 +302,14 @@ export const STEP_EVAL_RESULT_CAP = 2000;
 export const CHECKPOINT_NAME_PATTERN = /^[A-Za-z0-9_-]+$/;
 export const CHECKPOINTS_DIR_NAME = 'checkpoints';
 
+// M978: step screenshot fast settle. Per-step `settleMs` (bounded
+// [0, 10000]) overrides the runner-wide `--step-screenshot-settle-ms`
+// default (50ms); both feed `captureSampleScreenshot`'s `stepSettleMs`
+// wall sleep on the fast path only. The main initial/final captures keep
+// the legacy streak settle + `--settle-ms` untouched.
+export const STEP_SCREENSHOT_SETTLE_MAX_MS = IMPORTED_STEP_SCREENSHOT_SETTLE_MAX_MS;
+export const DEFAULT_STEP_SCREENSHOT_SETTLE_MS = IMPORTED_DEFAULT_STEP_SCREENSHOT_SETTLE_MS;
+
 function safeStepField(obj, key) {
   try {
     return obj != null ? obj[key] : undefined;
@@ -476,6 +498,20 @@ export function sanitizeStep(raw, index) {
   } else if (type === 'screenshot') {
     step.name = sanitizeCheckpointName(safeStepField(raw, 'name'));
     step.rawName = safeStepField(raw, 'name');
+    // M978: optional per-step fast-settle wall ms: finite values clamp to
+    // [0, 10000] (same clamp doctrine as wait/click settles); absent/junk
+    // -> null meaning "use the runner-wide --step-screenshot-settle-ms".
+    const rawShotSettle = safeStepField(raw, 'settleMs');
+    let shotSettle = null;
+    if (rawShotSettle !== null && rawShotSettle !== undefined) {
+      try {
+        const n = typeof rawShotSettle === 'number' ? rawShotSettle : Number(rawShotSettle);
+        shotSettle = Number.isFinite(n)
+          ? Math.min(Math.max(Math.trunc(n), 0), STEP_SCREENSHOT_SETTLE_MAX_MS)
+          : null;
+      } catch { shotSettle = null; }
+    }
+    step.settleMs = shotSettle;
   } else if (type === 'eval') {
     const expr = safeStepField(raw, 'expr');
     step.expr = typeof expr === 'string' ? expr.slice(0, STEP_EVAL_MAX_CHARS) : '';
@@ -558,13 +594,50 @@ export function extractStoragePreset(sanitizedSteps) {
 }
 
 /**
- * Bounded serialisation of an `eval` step result (M921): strings truncate,
- * everything else JSON-stringifies (falls back to String) and truncates.
- * Never throws.
+ * Is this (page-side summarised or Node-side stub) value element-like?
+ * DOM/VNode elements JSON-stringify to `'{}'` (no enumerable own props), so
+ * the eval wrapper summarises them in-page; this Node-side guard mirrors it
+ * for direct stub values passed through `boundStepEvalResult`.
+ */
+export function isElementLikeStepResult(value) {
+  if (!value || typeof value !== 'object') return false;
+  const tag = value.tagName;
+  const nodeType = value.nodeType;
+  return (typeof tag === 'string' && tag.length > 0)
+    || nodeType === 1
+    || (typeof value.textContent === 'string' && typeof value.className === 'string');
+}
+
+/**
+ * Bounded serialisation of an `eval` step result (M921; M978 element safety):
+ * strings truncate; element-like values (DOM/VNode) become a concise
+ * `{tagName, id, textContent, className}` summary — never `'{}'`; everything
+ * else JSON-stringifies (falls back to String) and truncates. In-page
+ * already-summarised objects (own `__airElementSummary: true`) pass through
+ * as their summary fields. Never throws.
  */
 export function boundStepEvalResult(value) {
   if (typeof value === 'string') return value.slice(0, STEP_EVAL_RESULT_CAP);
   if (value === undefined) return null;
+  if (value !== null && typeof value === 'object') {
+    const isSummary = value.__airElementSummary === true;
+    if (isSummary || isElementLikeStepResult(value)) {
+      try {
+        const summary = {
+          tagName: typeof value.tagName === 'string' ? value.tagName : null,
+          id: typeof value.id === 'string' ? value.id : (value.id == null ? null : String(value.id)),
+          textContent: typeof value.textContent === 'string' ? value.textContent.slice(0, STEP_EVAL_RESULT_CAP) : null,
+          className: typeof value.className === 'string'
+            ? value.className.slice(0, 500)
+            : (value.className && typeof value.className.baseVal === 'string' ? value.className.baseVal.slice(0, 500) : null),
+        };
+        if (isSummary) return JSON.stringify(summary).slice(0, STEP_EVAL_RESULT_CAP);
+        return JSON.stringify({ element: summary }).slice(0, STEP_EVAL_RESULT_CAP);
+      } catch {
+        try { return String(value).slice(0, STEP_EVAL_RESULT_CAP); } catch { return '[unserialisable]'; }
+      }
+    }
+  }
   let text;
   try {
     text = JSON.stringify(value);
@@ -597,6 +670,10 @@ export function shapeStepResult(entry = {}) {
   if (typeof e.byteLength === 'number' && Number.isFinite(e.byteLength)) out.byteLength = e.byteLength;
   if (typeof e.via === 'string') out.via = e.via;
   if (typeof e.handled === 'boolean') out.handled = e.handled;
+  // M978 additive: effective fast-settle wall ms for screenshot steps.
+  if (typeof e.stepSettleMs === 'number' && Number.isFinite(e.stepSettleMs) && e.stepSettleMs >= 0) {
+    out.stepSettleMs = Math.round(e.stepSettleMs);
+  }
   return out;
 }
 
@@ -712,6 +789,17 @@ export function parseSettleMsArg(raw) {
   return n;
 }
 
+// M978: `--step-screenshot-settle-ms` — bounded [0, 10000] wall settle for
+// step screenshot checkpoints only (default 50ms). Junk refuses as a usage
+// error (exit 2), never silently snaps. Mirrors the screenshot.mjs bound.
+export function parseStepScreenshotSettleMsArg(raw) {
+  const n = typeof raw === 'string' && raw.trim() === '' ? Number.NaN : Number(raw);
+  if (!Number.isFinite(n) || n < 0 || n > STEP_SCREENSHOT_SETTLE_MAX_MS) {
+    throw new Error(`--step-screenshot-settle-ms must be a finite non-negative number of ms (<= ${STEP_SCREENSHOT_SETTLE_MAX_MS}), got ${JSON.stringify(raw)}`);
+  }
+  return n;
+}
+
 export function sanitizeMinGameAgeMs(value) {
   if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > MIN_GAME_AGE_MAX_MS) return null;
   return value;
@@ -804,6 +892,7 @@ export function parseSampleArgs(argv = process.argv.slice(2)) {
       case '--steps-file': options.stepsFile = next(); break;
       case '--steps-json': options.stepsJson = next(); break;
       case '--steps-timeout-ms': options.stepsTimeoutMs = requirePositiveIntArg(arg, next()); break;
+      case '--step-screenshot-settle-ms': options.stepScreenshotSettleMs = parseStepScreenshotSettleMsArg(next()); break;
       case '--help':
       case '-h': options.help = true; break;
       default:
@@ -852,6 +941,7 @@ export function formatSampleHelp() {
     '  --steps-file <file.json> Scripted steps JSON array executed after __airSample.ready, sequentially (M921; file wins over --steps-json)',
     '  --steps-json <json>      Scripted steps as an inline JSON array (M921; alternative to --steps-file)',
     '  --steps-timeout-ms <ms>  Overall scripted-steps wall budget (default: 120000; per-step waits clamp to [0,120000])',
+    '  --step-screenshot-settle-ms <ms> Wall settle before step screenshot checkpoints, fast path only (M978; default: 50; per-step settleMs overrides, bounded [0,10000])',
     '                           Step health is reported additively as report.steps / report.checkpoints / report.stepsPass (null when no steps ran); report.pass still reflects capture health only',
     'Exit codes: 0 = sample ready, 1 = FAIL (fail-closed), 2 = usage/config refusal.',
   ].join('\n');
@@ -2052,6 +2142,72 @@ export const STEP_SELECTOR_EXPRESSION = [
   '})())',
 ].join('\n');
 
+// M978: game-document eval wrapper (one generated Function-free expression).
+// Binding: `document` = game's virtual document (boot.window.document,
+// falling back to webhost documents then host document — same ladder as the
+// selector probe); `window` stays the HOST globalThis so existing
+// expressions reading `__airSample` on the host keep working; the game's
+// virtual window is bound as BOTH `gameWindow` and `win` aliases, and the
+// boot object as `boot`. The user expression runs inside `new Function`
+// with the four names as parameters, so `document.getElementById('tutorial')`
+// queries the game document. Results are summarised in-page BEFORE
+// returnByValue crosses back: element-like values (tagName/nodeType === 1)
+// become `{__airElementSummary:true, tagName, id, textContent, className}` —
+// never `'{}'`; promises/thenables are awaited (the call uses
+// awaitPromise); page throws become `{__airEvalError:true, error}` records,
+// never an exceptionDetails crash of the steps loop. JSON-serializable
+// values pass through unchanged. The expression source is staged on
+// `window.__airSampleStepEvalExpr` so the generated function text carries
+// only fixed wrapper code (quote-safe for arbitrary user expressions).
+export const STEP_EVAL_WRAPPER_EXPRESSION = [
+  // No outer JSON.stringify: the IIFE is async, so stringifying would
+  // serialise the Promise itself to '{}'. CDP awaitPromise resolves the
+  // promise and returnByValue carries the plain result object back.
+  '(async () => {',
+  '  const boot = window.__airSampleBoot || null;',
+  '  const gameWindow = boot && boot.window && typeof boot.window === "object" ? boot.window : null;',
+  '  let doc = null;',
+  '  if (gameWindow && gameWindow.document) doc = gameWindow.document;',
+  '  if (!doc && boot && boot.webhost && boot.webhost.document) doc = boot.webhost.document;',
+  '  if (!doc && boot && boot.webhost && boot.webhost.window && boot.webhost.window.document) doc = boot.webhost.window.document;',
+  '  if (!doc) doc = window.document;',
+  '  const win = gameWindow;',
+  '  function summarizeElement(el) {',
+  '    try {',
+  '      const cn = el.className;',
+  '      return {',
+  '        __airElementSummary: true,',
+  '        tagName: typeof el.tagName === "string" ? el.tagName : null,',
+  '        id: typeof el.id === "string" ? el.id : (el.id == null ? null : String(el.id)),',
+  '        textContent: typeof el.textContent === "string" ? el.textContent.slice(0, 2000) : null,',
+  '        className: typeof cn === "string" ? cn.slice(0, 500) : (cn && typeof cn.baseVal === "string" ? cn.baseVal.slice(0, 500) : null),',
+  '      };',
+  '    } catch (e) { return { __airElementSummary: true, tagName: null, id: null, textContent: null, className: null }; }',
+  '  }',
+  '  function isElementLike(v) {',
+  '    if (!v || typeof v !== "object") return false;',
+  '    try { return (typeof v.tagName === "string" && v.tagName.length > 0) || v.nodeType === 1; } catch (e) { return false; }',
+  '  }',
+  '  try {',
+  '    const fn = new Function("boot", "document", "gameWindow", "win", "return (" + window.__airSampleStepEvalExpr + "\\n);");',
+  '    let value = fn(boot, doc, gameWindow, win);',
+  '    if (value && (typeof value === "object" || typeof value === "function") && typeof value.then === "function") {',
+  '      value = await value;',
+  '    }',
+  '    if (isElementLike(value)) return summarizeElement(value);',
+  '    if (Array.isArray(value)) {',
+  '      const els = [];',
+  '      for (let i = 0; i < value.length && i < 50; i += 1) { if (isElementLike(value[i])) els.push(summarizeElement(value[i])); }',
+  '      if (els.length > 0) return { __airElementArray: true, elements: els };',
+  '      return value;',
+  '    }',
+  '    return value === undefined ? null : value;',
+  '  } catch (e) {',
+  '    return { __airEvalError: true, error: String(e && e.message ? e.message : e), name: e && e.name ? String(e.name) : null };',
+  '  }',
+  '})()',
+].join('\n');
+
 // M921: per-checkpoint metrics snapshot. Reads the live `__airSample`
 // record (polled shape: frameCount/mode/runtimeErrorCount + diagnostics
 // assembly counters), never fabricating absent values (null).
@@ -2132,6 +2288,12 @@ function stepButtonsFor(actionType, button, explicitButtons) {
  * seeded pre-navigation; there is nothing to dispatch post-ready).
  * `captureSampleScreenshot` failures record `ok:false` with the capture
  * error detail instead of fabricating a checkpoint.
+ *
+ * M978: screenshot steps take the fast settle path (`.stepSettleMs` precedence:
+ * per-step `settleMs` → `ctx.stepScreenshotSettleMs` →
+ * `DEFAULT_STEP_SCREENSHOT_SETTLE_MS` 50). `eval` steps run through
+ * `STEP_EVAL_WRAPPER_EXPRESSION` (game-document binding, element-result
+ * summaries, page throws as `ok:false` records).
  */
 export async function executeRunnerSteps(ctx = {}, sanitizedSteps = [], startedAt) {
   const c = isObjectLike(ctx) ? ctx : {};
@@ -2146,6 +2308,15 @@ export async function executeRunnerSteps(ctx = {}, sanitizedSteps = [], startedA
     height: positiveInt(c.height, DEFAULT_RUNNER_VIEWPORT.height),
   };
   const budgetMs = positiveInt(c.stepsTimeoutMs, STEPS_DEFAULT_MAX_WAIT_MS);
+  // M978: runner-wide step screenshot wall settle (bounded [0, 10000]);
+  // junk/out-of-range sanitises to the 50ms default. Per-step settleMs wins.
+  let ctxStepSettleMs = DEFAULT_STEP_SCREENSHOT_SETTLE_MS;
+  {
+    let rawCtxSettle = Number.NaN;
+    try { rawCtxSettle = Number(c.stepScreenshotSettleMs); } catch { rawCtxSettle = Number.NaN; }
+    const cleanCtxSettle = sanitizeStepSettleMs(rawCtxSettle);
+    if (cleanCtxSettle !== null) ctxStepSettleMs = cleanCtxSettle;
+  }
   const start = typeof startedAt === 'number' && Number.isFinite(startedAt) ? startedAt : now();
   const steps = [];
   const checkpoints = [];
@@ -2294,8 +2465,13 @@ export async function executeRunnerSteps(ctx = {}, sanitizedSteps = [], startedA
         let shotError = null;
         try {
           shot = await captureSampleScreenshot(cdp, sessionId, {
-            settleStableReads: c.settleStableReads,
-            settleMaxPolls: c.settleMaxPolls,
+            // M978 fast step settle: bypass the stage-stability streak poll
+            // (never ~60s on an animated canvas); per-step settleMs overrides
+            // the runner-wide --step-screenshot-settle-ms (default 50).
+            stepFastSettle: true,
+            stepSettleMs: typeof step.settleMs === 'number' && Number.isFinite(step.settleMs)
+              ? step.settleMs
+              : ctxStepSettleMs,
             settleMs: c.settleMs,
             sleep: c.sleep,
           });
@@ -2316,6 +2492,12 @@ export async function executeRunnerSteps(ctx = {}, sanitizedSteps = [], startedA
           metrics = null;
         }
         if (metrics === null || metrics.present !== true) metrics = { present: false };
+        // M978: effective fast-settle wall ms for this checkpoint (per-step
+        // settleMs wins over the runner-wide flag/default).
+        const effectiveStepSettleMs = step.settleMs !== null && step.settleMs !== undefined
+          && typeof step.settleMs === 'number' && Number.isFinite(step.settleMs)
+          ? step.settleMs
+          : ctxStepSettleMs;
         let writeError = null;
         try {
           mkdir(path.dirname(targetPath), { recursive: true });
@@ -2341,6 +2523,7 @@ export async function executeRunnerSteps(ctx = {}, sanitizedSteps = [], startedA
           checkpointPath: targetPath,
           byteLength: bytes.byteLength,
           via: checkpoint.via,
+          stepSettleMs: effectiveStepSettleMs,
           elapsedMs: elapsed(),
         });
       } else if (step.type === 'eval') {
@@ -2351,7 +2534,19 @@ export async function executeRunnerSteps(ctx = {}, sanitizedSteps = [], startedA
         let evalRes = null;
         let evalError = null;
         try {
-          evalRes = await cdp.send('Runtime.evaluate', { expression: step.expr, returnByValue: true }, sessionId);
+          // M978: stage the user expression, then run the game-document
+          // wrapper (document = boot virtual doc; window stays host).
+          // Page throws surface as __airEvalError records in the value, and
+          // any CDP exceptionDetails are still honoured as ok:false.
+          await cdp.send('Runtime.evaluate', {
+            expression: `window.__airSampleStepEvalExpr = ${JSON.stringify(step.expr)};`,
+            returnByValue: true,
+          }, sessionId);
+          evalRes = await cdp.send('Runtime.evaluate', {
+            expression: STEP_EVAL_WRAPPER_EXPRESSION,
+            awaitPromise: true,
+            returnByValue: true,
+          }, sessionId);
         } catch (err) {
           evalError = err;
         }
@@ -2367,6 +2562,10 @@ export async function executeRunnerSteps(ctx = {}, sanitizedSteps = [], startedA
           continue;
         }
         const value = evalRes && evalRes.result ? evalRes.result.value : null;
+        if (value && typeof value === 'object' && value.__airEvalError === true) {
+          finishStep(index, 'eval', false, { error: String(value.error || 'page exception').slice(0, 500), elapsedMs: elapsed() });
+          continue;
+        }
         finishStep(index, 'eval', true, { result: boundStepEvalResult(value), elapsedMs: elapsed() });
       } else {
         finishStep(index, step.type, false, { error: `unsupported step type ${step.type}`, elapsedMs: elapsed() });
@@ -2637,6 +2836,7 @@ export async function captureSampleInChrome(options, deps = {}) {
           settleStableReads: options.settleStableReads,
           settleMaxPolls: options.settleMaxPolls,
           settleMs: options.settleMs,
+          stepScreenshotSettleMs: options.stepScreenshotSettleMs,
         }, stepsInput, Date.now());
       } catch (err) {
         stepsResult = {
