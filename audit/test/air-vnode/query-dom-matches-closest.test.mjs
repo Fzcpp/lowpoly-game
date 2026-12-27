@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
-import { SelectorSyntaxError } from '../../src/air-vnode/query.mjs';
+import { SelectorSyntaxError, closestMatch } from '../../src/air-vnode/query.mjs';
 
 function buildTree() {
   const d = createVirtualDocument();
@@ -74,12 +74,57 @@ test('closest on the root element stops at the root (never the Document node)', 
   assert.equal(d.documentElement.closest('.nope'), null);
 });
 
-test('closest :scope binds to the candidate element, not the start element', () => {
+test('closest :scope binds to the call start element for the whole ancestor walk (WHATWG scoping root this)', () => {
   const d = buildTree();
   const liA = d.querySelector('#a');
+  const deepSpan = d.querySelector('#deep-span');
+  // :scope is the element closest() was called on, fixed for every candidate:
+  // only the start element itself can match `:scope`; ancestors never do.
   assert.equal(liA.closest(':scope'), liA);
-  assert.equal(d.querySelector('#deep-span').closest(':scope > span'), null);
-  assert.equal(d.querySelector('#deep-span').closest(':scope'), d.querySelector('#deep-span'));
+  assert.equal(deepSpan.closest(':scope'), deepSpan);
+  assert.equal(deepSpan.closest(':scope > span'), null);
+  // Discriminating shapes (M1023 review P2-1, resolved per WHATWG DOM):
+  // the closest steps evaluate each candidate "using selector, element, and
+  // scoping root this", so `:not(:scope)` is true for every ancestor candidate
+  // (candidate !== this) and the FIRST ancestor (parent `ul`) wins. A
+  // per-candidate binding (candidate as its own :scope, i.e. matches()
+  // semantics) would return null here — these assertions fail under that
+  // binding, pinning the spec binding. (The m583 suite pins the same binding
+  // from the other side: `s.closest('div:scope') === null`.)
+  assert.equal(liA.closest(':not(:scope)').getAttribute('id'), 'list');
+  assert.equal(deepSpan.closest(':not(:scope)').getAttribute('id'), 'deep');
+  // Compound shape: only the start element is :scope, so `div:scope` matches
+  // no candidate when called from a span inside divs.
+  assert.equal(deepSpan.closest('div:scope'), null);
+  // matches() contrast: there the tested element IS the scoping root, so
+  // `:not(:scope)` is false for every element.
+  assert.equal(liA.matches(':not(:scope)'), false);
+  assert.equal(d.querySelector('#list').matches(':not(:scope)'), false);
+});
+
+test('closestMatch helper uses the start-bound :scope and agrees with closest()', () => {
+  const d = buildTree();
+  const liA = d.querySelector('#a');
+  const deepSpan = d.querySelector('#deep-span');
+  const cases = [
+    // Start-bound :scope (spec): first ancestor matches :not(:scope).
+    [liA, ':not(:scope)', d.querySelector('#list')],
+    [deepSpan, ':not(:scope)', d.querySelector('#deep')],
+    [liA, ':scope', liA],
+    [deepSpan, ':scope > span', null],
+    [deepSpan, 'div:scope', null],
+    [liA, '.item', liA],
+    [d.querySelector('#b'), '.item', d.querySelector('#root')],
+    [liA, 'ul li', liA],
+    [liA, '#list > li', liA],
+    [deepSpan, 'div', d.querySelector('#deep')],
+    [d.querySelector('#b'), '#b, #a', d.querySelector('#b')],
+  ];
+  for (const [start, sel, expected] of cases) {
+    assert.equal(closestMatch(start, sel), expected, `closestMatch(${sel})`);
+    assert.equal(start.closest(sel), expected, `closest(${sel})`);
+  }
+  assert.throws(() => closestMatch(liA, '>>'), (e) => e instanceof SelectorSyntaxError);
 });
 
 test('invalid selectors throw SelectorSyntaxError from matches/closest/query*', () => {

@@ -1100,13 +1100,10 @@ export function queryOne(root, selector, includeRoot) {
   if (compiled.idList && compiled.idList.length === 1 && isDocumentScope(root, includeRoot)) {
     return queryDocumentById(root, compiled.idList[0]);
   }
-  if (compiled.idList && compiled.idList.length > 1) {
-    // 文档级 id 列表的 querySelector 取树序首个命中（不得按选择器列表序走 id 索引）。
-    for (const el of collectElements(root, includeRoot)) {
-      if (compiled.idList.includes(readAttr(el, 'id'))) return el;
-    }
-    return null;
-  }
+  // Multi-#id lists (e.g. "#note, #a") have no single-id fast path and fall
+  // through to the tree-order scan below: matchesAnyGroup checks each element
+  // in depth-first pre-order, so the result is the tree-order first match —
+  // never list-order or reverse order (M1023 review P2-2: no dedicated branch).
   const groups = compiled.groups;
   for (const el of collectElements(root, includeRoot)) {
     if (matchesAnyGroup(el, groups, root)) return el;
@@ -1126,17 +1123,19 @@ export function matchesElement(el, selector, scopeRoot = el) {
   }
   return matchesAnyGroup(el, compiled.groups, scopeRoot);
 }
-/** closest 助手（nodes.mjs 调用）：自 el 起沿祖先链逐个以元素自身为作用域求值
- *  matches —— 规范的 :scope 指向被测元素而非调用起点（el.closest(':scope') 命中起点自身，
- *  祖先候选的 :scope 亦为该祖先）；选择器预编译一次，无效语法在遍历前抛错，
- *  与 Element.matches 对同一选择器的抛错口径一致。 */
+/** closest 助手（nodes.mjs 调用）：自 el 起沿祖先链逐个求值。WHATWG DOM
+ *  Element.closest 步骤以「scoping root this」对每个候选求值——:scope 在整条
+ *  祖先链上恒绑定调用起点 el（el.closest(':scope') 命中起点自身；祖先候选
+ *  永不等于 :scope，除非候选即 el 本身）。选择器预编译一次，无效语法在遍历前
+ *  抛错，与 Element.matches 对同一选择器的抛错口径一致。逐候选以候选自身为
+ *  :scope 的求值是 Element.matches 的语义（候选即 this 时两者一致）。 */
 export function closestMatch(el, selector) {
   const compiled = compileSelector(selector);
   let cur = el;
   while (cur && cur.nodeType === 1) {
     if (compiled.idList) {
       if (compiled.idList.includes(readAttr(cur, 'id'))) return cur;
-    } else if (matchesAnyGroup(cur, compiled.groups, cur)) {
+    } else if (matchesAnyGroup(cur, compiled.groups, el)) {
       return cur;
     }
     cur = cur.parentNode;

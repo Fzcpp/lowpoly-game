@@ -55,6 +55,15 @@ test('comma list querySelector still returns tree-order first, not list-order fi
   assert.equal(d.querySelector('#c, #a').getAttribute('id'), 'a');
   assert.deepEqual(ids(d.querySelectorAll('#note, #a')), ['a', 'note']);
   assert.equal(d.querySelector('#missing, #b').getAttribute('id'), 'b');
+  // Element scope: multi-#id lists fall through to the tree-order scan (no
+  // dedicated branch, M1023 review P2-2) — still tree-order first, not
+  // list-order first, and never the context element itself.
+  const root = d.querySelector('#root');
+  assert.equal(root.querySelector('#note, #a').getAttribute('id'), 'a');
+  assert.equal(root.querySelector('#c, #b').getAttribute('id'), 'b');
+  assert.deepEqual(ids(root.querySelectorAll('#note, #a')), ['a', 'note']);
+  assert.equal(d.querySelector('#list').querySelector('#c, #a').getAttribute('id'), 'a');
+  assert.equal(d.querySelector('#deep').querySelector('#note, #deep-span').getAttribute('id'), 'deep-span');
 });
 
 test('document getElementById and single-#id querySelector agree in tree order', () => {
