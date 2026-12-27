@@ -63,6 +63,58 @@ test('M719 getTextureHandle accepts live handle / texId selectors for non-primar
   assert.equal(presenter.getTextureId(rB.texId), rB.texId);
 });
 
+test('M719 r2 markDirty accepts live handle / texId selectors (non-primary) like dispose does', () => {
+  const { presenter, backend, elB, rA, rB } = setupTwo();
+  assert.equal(presenter.markDirty(rB.handle), true, 'markDirty(handleB) must dirty the non-primary entry');
+  assert.equal(presenter.upload(elB, { backend, frameId: 1 }).reason, 'uploaded', 'handle markDirty forces re-upload');
+  assert.equal(presenter.markDirty(rB.texId), true, 'markDirty(texIdB) matches the entry that owns the texId');
+  assert.equal(presenter.upload(elB, { backend, frameId: 1 }).reason, 'uploaded', 'texId markDirty forces re-upload');
+  assert.equal(presenter.getTextureHandle(elB), rB.handle, 'entry is still live after handle/texId markDirty');
+});
+
+test('M719 r2 textureManager numeric texId / handle selectors dirty their own entry in markDirty', async () => {
+  const { createTextureManager } = await import('../../src/air-texture/texture-manager.mjs');
+  const { createFakeHostCanvas } = await import('./helpers.mjs');
+  const gl = createMockGL();
+  const tm = createTextureManager({ gl });
+  const presenter = createCanvasTexturePresenter({ gl, textureManager: tm });
+  const host = createFakeHostCanvas(30, 30);
+  const rPlain = presenter.upload(host, { frameId: 1 });
+  const rKeyed = presenter.upload(host, { frameId: 1, key: 'x' });
+  assert.equal(typeof rKeyed.texId, 'number', 'manager path mints numeric texIds distinct from handles');
+  assert.notEqual(rKeyed.texId, rKeyed.handle);
+  assert.notEqual(rPlain.texId, rKeyed.texId);
+
+  assert.equal(presenter.markDirty(rKeyed.texId), true, 'markDirty(numeric texId) hits the owning entry');
+  assert.equal(presenter.upload(host, { frameId: 1, key: 'x' }).reason, 'uploaded', 'numeric texId markDirty forces re-upload');
+  assert.equal(presenter.markDirty(rKeyed.handle), true, 'markDirty(manager handle) hits the owning entry');
+  assert.equal(presenter.upload(host, { frameId: 1, key: 'x' }).reason, 'uploaded');
+  assert.equal(presenter.markDirty(999999), false, 'stale numeric texId must not dirty anything');
+});
+
+test('M719 r2 null id/key hybrids and plain {element}/{canvas} wrappers resolve by identity; explicit-id miss stays guarded', () => {
+  const { presenter, backend, elB, hostB, rB } = setupTwo();
+
+  // Reviewer P2 probe shape: { id: null, element: elB } must resolve to B.
+  assert.equal(presenter.getTextureHandle({ id: null, element: elB }), rB.handle, '{id:null, element} resolves by element identity');
+  assert.equal(presenter.markDirty({ id: null, element: elB }), true);
+  assert.equal(presenter.upload(elB, { backend, frameId: 1 }).reason, 'uploaded', '{id:null} hybrid markDirty forces re-upload');
+  assert.equal(presenter.getTextureId({ id: null, element: elB }), rB.texId);
+  assert.equal(presenter.getTextureHandle({ key: null, canvas: hostB }), rB.handle, '{key:null, canvas} resolves by backing identity');
+  assert.equal(presenter.markDirty({ key: null, canvas: hostB }), true);
+  assert.equal(presenter.getTextureHandle({ element: elB }), rB.handle, 'plain {element} wrapper resolves by identity');
+  assert.equal(presenter.markDirty({ element: elB }), true);
+  assert.equal(presenter.getTextureHandle({ canvas: hostB }), rB.handle, 'plain {canvas} wrapper resolves by backing identity');
+  assert.equal(presenter.markDirty({ canvas: hostB }), true);
+
+  // Explicit non-null id miss must still never fall through to identity.
+  assert.equal(presenter.getTextureHandle({ id: 99999, element: elB }), null, 'explicit {id:99999} miss must not degrade to identity');
+  assert.equal(presenter.markDirty({ id: 99999, element: elB }), false);
+  assert.equal(presenter.dispose({ id: 99999, element: elB }), false);
+  assert.equal(rB.handle.deleted, false, 'explicit-id miss must not delete the identity-matched entry');
+  assert.equal(presenter.getTextureHandle(elB), rB.handle, 'B is still live after guarded misses');
+});
+
 test('M719 markDirty/dispose accept { id } and { key } entry-likes like getTextureHandle does', () => {
   const gl = createMockGL();
   const factory = createFakeHostCanvasFactory();

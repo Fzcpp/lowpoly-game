@@ -2,11 +2,13 @@
 
 Branch `feat/air-canvas-host-remaining-follow-ups-fro` (worktree `wt-719`, base
 `tower-base-20261224`). Scope touched: `audit/src/air-canvas-host/texture-presenter.mjs`,
-`audit/test/air-canvas-host/m719-selector-canonicalization.test.mjs` (new, 8 tests), and
-this report. `canvas-backend.mjs` / `errors.mjs` / `index.mjs` are byte-identical to base
-(audited below). Evidence is pure Node (no Chrome, no cargo, no npm install) from the
-worktree `audit/` dir; line refs are post-edit lines on this branch. Follows up the M694
-report (K1–K6) and M707 report (F2/F3 closed there, F1 left open).
+`audit/test/air-canvas-host/m719-selector-canonicalization.test.mjs` (new in round 1,
+11 tests after round 2), and this report. `canvas-backend.mjs` / `errors.mjs` /
+`index.mjs` are byte-identical to base (audited below). Evidence is pure Node (no
+Chrome, no cargo, no npm install) from the worktree `audit/` dir; line refs are
+post-edit lines on this branch. Follows up the M694 report (K1–K6) and M707 report
+(F2/F3 closed there, F1 left open). Round 2 (below) closes the round-1 review P2-1
+by aligning behavior to the header contract (option b).
 
 ## What M707 left open (re-read of the latest module reports)
 
@@ -74,6 +76,60 @@ zero-size canonical round-trip through the host spelling. The mock-GL `GL_REQUIR
 seen while probing built-in `draw({ canvasEl: host })` was test-double incompleteness
 (the shared mock lacks shader methods), not a presenter defect.
 
+## Round 2: review P2-1 (header overclaimed selector unification) — closed by aligning behavior (option b)
+
+Round-1 review (`rev-m719-r1`, verdict fix-then-merge, P2-1) found the header
+contract overstated unification in two places, both re-probed before editing:
+
+1. `markDirty(handleB)` / `markDirty(texIdB)` returned `false` for a live
+   non-primary entry while `dispose(handleB)` and `getTextureHandle(handleB)`
+   resolved it — the same vocabulary-drift class this mission exists to close,
+   surviving on the markDirty surface. 【代码实证】
+2. `getTextureHandle({ id: null, element: elB })` returned `null` and
+   `markDirty({ id: null, element: elB })` returned `false` even though the
+   element identity names a live entry: the identity fallback was gated on
+   `id === undefined && key === undefined`, so an explicit null suppressed
+   identity matching. The same held for `{ key: null, canvas }`. 【代码实证】
+
+Fix (option b — align code to the documented contract, preserving the
+explicit-miss guard the reviewer verified):
+
+- New `hasExplicitIdOrKey` helper: a null/undefined `id`/`key` counts as
+  absent, as does an empty-string `id` (real elements carry `id === ''` with
+  no id; entry ids are numbers >= 1, so `''` can never name an entry). Only a
+  non-null, non-empty-string explicit `id`/`key` shadows identity matching.
+  `resolveEntryFromArg`'s late-binding guard now uses it, and the identity
+  fallback also unwraps a carried `element`/`canvas` (so plain
+  `{ element }` / `{ canvas }` wrappers and `{ id: null, element }` /
+  `{ key: null, canvas }` hybrids resolve by the identity they carry; wrappers
+  carrying their own explicit id/key are still guarded).
+- `resolveEntriesFromArg` (used by both `markDirty` and `dispose`) now also
+  resolves a live handle/texId selector — non-object selectors via the same
+  per-entry loop `getTextureHandle`/`dispose` already had, object selectors
+  via a final fallback loop. `markDirty(handle)` / `markDirty(texId)` return
+  `true` and force re-upload of the owning entry (built-in GL path, where
+  texId === handle, and textureManager path, where texId is a distinct
+  number; a stale texId still returns `false`).
+- Header contract (`:113-125`) rewritten to state the now-true contract
+  explicitly: handle/texId selectors apply to readback, markDirty and dispose
+  alike; null/undefined `id`/`key` counts as absent while a non-null explicit
+  miss never falls through. 【代码实证】
+
+Explicit-id-miss protection preserved and pinned in the new test:
+`getTextureHandle({ id: 99999, element: elB }) === null`,
+`markDirty({ id: 99999, element: elB }) === false`,
+`dispose({ id: 99999, element: elB }) === false` with B's handle not deleted.
+
+One probe nuance recorded honestly: a spread copy `{ ...el, id: '' }` does
+*not* resolve by identity in this implementation (`getHandle` returns null),
+because spreading the virtual element drops its getter-based properties and
+the copy is a different object identity — that is correct identity semantics,
+not a selector miss. The empty-string-`id` rule above therefore only matters
+for objects that *are* the registered element, and real elements register by
+identity. No test pins the spread-copy shape; the pinned contract is the
+reviewer's `{ id: null, element }` / `{ key: null, canvas }` hybrid and the
+plain `{ element }` / `{ canvas }` wrappers.
+
 ## Cross-scope items (documented, not fixed here)
 
 - **F1 recheck — closed upstream, no in-scope action.** `audit/src/platform/wx/wx-env.mjs`
@@ -97,9 +153,14 @@ seen while probing built-in `draw({ canvasEl: host })` was test-double incomplet
 
 - Baseline before edits: `node --test test/air-canvas-host/*.test.mjs` -> **240 pass /
   0 fail, exit 0**.
-- After edits: `node --test test/air-canvas-host/*.test.mjs` -> **248 pass / 0 fail,
-  exit 0** (240 baseline + 8 new in `m719-selector-canonicalization.test.mjs`); focused
-  file standalone 8/8 exit 0.
+- After edits (round 1): `node --test test/air-canvas-host/*.test.mjs` -> **248 pass /
+  0 fail, exit 0** (240 baseline + 8 new in `m719-selector-canonicalization.test.mjs`).
+- After round-2 P2-1 fix: directed suite -> **251 pass / 0 fail, exit 0** (240
+  baseline + 11 focused tests); focused file standalone 11/11 exit 0. The three
+  round-2 tests pin: markDirty live handle/texId on the built-in GL path,
+  markDirty numeric texId/handle on the textureManager path (plus stale-texId
+  `false`), and null-hybrid / plain-wrapper identity resolution with the
+  explicit-`{id:99999}` guard intact.
 - Caller regression: `node --test test/air-web-boot/canvas-input.test.mjs
   test/air-web-boot/real-assembly.test.mjs test/air-web-boot/hygiene.test.mjs` ->
   **18 pass / 0 fail, exit 0**.
@@ -111,6 +172,17 @@ seen while probing built-in `draw({ canvasEl: host })` was test-double incomplet
     release-every-entry tests turn red (6 pass / 2 fail), exit 1.
   - C (markDirty identity-only, dropping id/key resolution): the `{ id }`/`{ key }`
     markDirty test turns red (7 pass / 1 fail), exit 1.
+  - D (round 2 — remove the handle/texId fallback loops from
+    `resolveEntriesFromArg`): both round-2 markDirty handle/texId tests turn red
+    (9 pass / 2 fail), exit 1; restored byte-identical via `cmp`, focused file
+    green again (11/11).
+  - F (round 2 — restore the original `id === undefined && key === undefined`
+    late-binding guard): the null-hybrid test turns red (10 pass / 1 fail),
+    exit 1; restored byte-identical, directed suite green (251/251).
+  - Note: an intermediate mutation E (requiring `key !== ''` in addition to
+    null-absent) stayed green (11/11) — it weakens a case no caller shape
+    exercises (empty-string key), so it was discarded as not load-bearing;
+    mutations D and F above are the teeth for the load-bearing behavior.
 - Hygiene: `git diff --check` clean; LF only (0 CR) in touched files; zero `node:`
   imports in `src/air-canvas-host/`; diff confined to mission scope plus this report
   (probe scripts under `audit/out/m719-air-canvas-host/` are not committed).

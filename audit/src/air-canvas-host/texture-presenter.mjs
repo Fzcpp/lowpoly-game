@@ -115,10 +115,14 @@
 //   entry, (b) an element or backing-canvas identity (`entry.elements` / `entry.canvas`,
 //   unwrapping `{ __raw }` canvas spellings where the upload path does), (c) a live entry
 //   object or `{ id }` / `{ key }` entry-like, (d) a string/number `key:*` key, (e) a live
-//   texture handle or texId (getTexture* only). An unmatched selector resolves to null /
-//   false — it never falls back to the primary texture. `dispose(element|canvas)` releases
-//   every entry that identity resolves to (a keyed and an unkeyed entry can share one
-//   element), while `dispose()` with no target still disposes the whole presenter.
+//   texture handle or texId. A null/undefined `id`/`key` counts as absent, so
+//   `{ id: null, element }` / `{ key: null, canvas }` hybrids (and plain `{ element }` /
+//   `{ canvas }` wrappers) still resolve by the identity they carry, while a non-null
+//   explicit `id`/`key` miss never falls through to identity matching. An unmatched
+//   selector resolves to null / false — it never falls back to the primary texture.
+//   `dispose(element|canvas)` releases every entry that identity resolves to (a keyed
+//   and an unkeyed entry can share one element), while `dispose()` with no target
+//   still disposes the whole presenter.
 // - When a supplied backend rejects every resolution path with ERR_AIR_CANVAS_DISPOSED, the
 //   presenter falls back to the last-known backing canvas it resolved for that element (a
 //   WeakMap recorded on each successful upload) and uploads it with the always-upload fallback
@@ -1251,6 +1255,17 @@ export function createCanvasTexturePresenter(options = {}) {
     return handle ? entry.texId : null;
   }
 
+  // A null/undefined `id`/`key` counts as absent, as does an empty-string
+  // `id` (real element objects carry `id === ''` when they have no id, and
+  // entry ids are numbers >= 1, so '' can never name an entry): synthetic
+  // hybrids such as `{ id: null, element }` must still resolve by the
+  // identity they carry. Only a non-null, non-empty-string explicit
+  // `id`/`key` can shadow identity matching (the explicit-id-miss guard below).
+  function hasExplicitIdOrKey(value) {
+    return (value.id !== undefined && value.id !== null && value.id !== '')
+      || (value.key !== undefined && value.key !== null);
+  }
+
   function resolveEntryFromArg(keyOrEntry) {
     if (isObjectLike(keyOrEntry)) {
       if (entries.get(keyOrEntry.key) === keyOrEntry) return keyOrEntry;
@@ -1265,12 +1280,27 @@ export function createCanvasTexturePresenter(options = {}) {
       }
       // Late-binding guard: a live entry object also carries `element`/`canvas`
       // identities, but those spellings must not shadow an explicit id/key miss.
-      if (entries.get(keyOrEntry.key) === undefined && keyOrEntry.id === undefined && keyOrEntry.key === undefined) {
+      // Null id/key counts as absent (see hasExplicitIdOrKey), so hybrids like
+      // `{ id: null, element }` still resolve by identity.
+      if (entries.get(keyOrEntry.key) === undefined && !hasExplicitIdOrKey(keyOrEntry)) {
         const byIdentity = lookupEntryByElement(keyOrEntry) || lookupEntryByCanvas(keyOrEntry);
         if (byIdentity) return byIdentity;
+        const wrapper = isObjectLike(keyOrEntry.element) ? keyOrEntry.element
+          : isObjectLike(keyOrEntry.canvas) ? keyOrEntry.canvas
+          : null;
+        if (wrapper && !hasExplicitIdOrKey(wrapper)) {
+          const byWrapper = lookupEntryByElement(wrapper) || lookupEntryByCanvas(wrapper);
+          if (byWrapper) return byWrapper;
+        }
         const raw = keyOrEntry.__raw;
         if (isObjectLike(raw) && raw !== keyOrEntry) {
-          return lookupEntryByCanvas(raw) || lookupEntryByElement(raw);
+          const byRaw = lookupEntryByCanvas(raw) || lookupEntryByElement(raw);
+          if (byRaw) return byRaw;
+          if (isObjectLike(raw.element) || isObjectLike(raw.canvas)) {
+            const rawWrapper = isObjectLike(raw.element) ? raw.element : raw.canvas;
+            const byRawWrapper = lookupEntryByElement(rawWrapper) || lookupEntryByCanvas(rawWrapper);
+            if (byRawWrapper) return byRawWrapper;
+          }
         }
       }
       return null;
@@ -1282,17 +1312,20 @@ export function createCanvasTexturePresenter(options = {}) {
 
   // Every entry a selector resolves to (M719): element/canvas identities can
   // name more than one entry (keyed + unkeyed sharing one element), while
-  // id/key/handle selectors name at most one. Used by dispose(target) so a
+  // id/key/handle selectors name at most one. Used by markDirty/dispose so a
   // single identity-targeted call never leaves a sibling entry behind.
+  // Also accepts a live handle/texId selector (mirrors dispose's loop).
   function resolveEntriesFromArg(selector) {
     if (!isObjectLike(selector)) {
       const single = resolveEntryFromArg(selector);
-      return single ? [single] : [];
+      if (single) return [single];
+      for (const entry of entries.values()) {
+        if (entry.texId === selector || entry.handle === selector) return [entry];
+      }
+      return [];
     }
     if (entries.get(selector.key) === selector) return [selector];
-    const hasIdOrKey = selector.id !== undefined && selector.id !== null
-      || selector.key !== undefined && selector.key !== null;
-    if (hasIdOrKey) {
+    if (hasExplicitIdOrKey(selector)) {
       const single = resolveEntryFromArg(selector);
       return single ? [single] : [];
     }
@@ -1300,9 +1333,22 @@ export function createCanvasTexturePresenter(options = {}) {
     for (const entry of entries.values()) {
       if (entryMatchesTarget(entry, selector)) matched.push(entry);
     }
-    if (matched.length === 0 && isObjectLike(selector.__raw) && selector.__raw !== selector) {
+    if (matched.length === 0) {
+      const wrappers = [];
+      if (isObjectLike(selector.element) && !hasExplicitIdOrKey(selector.element)) wrappers.push(selector.element);
+      if (isObjectLike(selector.canvas) && !hasExplicitIdOrKey(selector.canvas)) wrappers.push(selector.canvas);
+      if (isObjectLike(selector.__raw) && selector.__raw !== selector) {
+        if (!hasExplicitIdOrKey(selector.__raw)) wrappers.push(selector.__raw);
+        if (isObjectLike(selector.__raw.element) && !hasExplicitIdOrKey(selector.__raw.element)) wrappers.push(selector.__raw.element);
+        if (isObjectLike(selector.__raw.canvas) && !hasExplicitIdOrKey(selector.__raw.canvas)) wrappers.push(selector.__raw.canvas);
+      }
       for (const entry of entries.values()) {
-        if (entryMatchesTarget(entry, selector.__raw)) matched.push(entry);
+        if (wrappers.some((w) => entryMatchesTarget(entry, w))) matched.push(entry);
+      }
+    }
+    if (matched.length === 0) {
+      for (const entry of entries.values()) {
+        if (entry.texId === selector || entry.handle === selector) matched.push(entry);
       }
     }
     return matched;
@@ -2189,7 +2235,8 @@ export function createCanvasTexturePresenter(options = {}) {
       return false;
     }
     // Same selector vocabulary as getTextureHandle/getTextureId/dispose (M719):
-    // live entry, { id } / { key } entry-like, key:* string, element/canvas identity.
+    // live entry, { id } / { key } entry-like, key:* string, element/canvas
+    // identity, and live handle/texId (handle acceptance added in r2).
     const matched = resolveEntriesFromArg(target);
     if (matched.length === 0) return false;
     for (const entry of matched) entry.forceNextUpload = true;
