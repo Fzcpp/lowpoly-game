@@ -95,18 +95,24 @@
  *   下一词（`hello. world` 仍可在空格处合法断行）。`measureTextMinContent`
  *   与回退折行共用同一分词结果。
  * - `text-overflow: ellipsis` is declared by the host via
- *   `options.getTextOverflow(node)` / `options.textOverflow` / node `style`
- *   fields (`textOverflow` / `text-overflow`, incl. cssText and
- *   `getPropertyValue`); `clip` is the default (the 80-word record has no
- *   slot for it). Only when the text style chain (the node itself or any
- *   ancestor via `parentNode`) declares ellipsis, the line box is single-line
- *   (`white-space: nowrap` with a single-line host measurement), the
- *   available width is finite and the text overflows, the engine truncates
- *   the line to the longest fitting prefix plus U+2026 and flags
- *   `LayoutBox.ellipsis=true` with the line width equal to the available
- *   width; fitting text, non-clipping overflow, multi-line and soft-wrap
- *   flows stay intact. `getTextOverflow` may delegate to an `air-style`
- *   side-table parser (`clip` / `ellipsis`).
+ *   `options.getTextOverflow(node)` / `options.textOverflow` / style snapshot
+ *   `textOverflow` / node or style-record fields (`textOverflow` /
+ *   `text-overflow`, incl. cssText and `getPropertyValue`), accepting
+ *   `'clip'`/`'ellipsis'` strings (via air-style `parseTextOverflow`) and
+ *   numeric enums `TEXT_OVERFLOW_CLIP` (0) / `TEXT_OVERFLOW_ELLIPSIS` (1);
+ *   `clip` is the default (the 80-word record has no slot for it). Only when
+ *   the text style chain (the node itself, an ancestor via `parentNode`, or
+ *   the containing block element) declares ellipsis, the text style allows
+ *   no soft wrap (`!allowsSoftWrap`, measured on the same snapshot),
+ *   `overflow` clips (`hidden`/`clip`/`scroll`/`auto`, never `visible`), and
+ *   the untrimmed single-line text width exceeds the available content width,
+ *   the engine truncates to the longest grapheme-cluster prefix plus U+2026
+ *   whose measured width fits inside the available width, flags
+ *   `LayoutBox.ellipsis=true`, sets `LayoutBox.ellipsisText` (and non-
+ *   enumerable `lines[0].text`) to `prefix + '…'`, and keeps laid-out width
+ *   `<= availableWidth`. Fitting text (`<= width + 1e-3`), `clip` or
+ *   non-nowrap text, `overflow: visible`, multi-line and soft-wrap flows
+ *   stay intact without `…`. Non-finite widths never throw.
  * - display：支持 block / inline / inline-block / none / flex / inline-flex；display:grid / inline-grid
  *   在 `options.getGridStyle(node)` 返回声明对象时走下方 CSS Grid 近似实现；未提供回调或回调返回
  *   null/非对象时，GRID 按块流、INLINE_GRID 按行内块降级（与旧行为一致）。
@@ -291,6 +297,13 @@ import {
   readStyleU32,
 } from '../air-contracts/style-contract.mjs';
 import { resolveTransformPercentMatrix } from '../air-style/resolver.mjs';
+import {
+  TEXT_OVERFLOW_CLIP,
+  TEXT_OVERFLOW_ELLIPSIS,
+  parseTextOverflow,
+  textOverflowFromEnum,
+} from '../air-style/values.mjs';
+import { createGraphemeTracker } from '../air-font/grapheme-break.mjs';
 
 export const LAYOUT_ENGINE_SOURCE = 'js';
 export const LAYOUT_EPS = 1e-6;
@@ -320,7 +333,7 @@ export const LAYOUT_SPEC = Object.freeze({
   pseudoElementsVia: 'options.getPseudoStyle|options.getPseudoBox|options.getPseudoContent',
   pseudoBoxesKeying: 'Map<originNode, Map<"::before"|"::after", LayoutBox>>',
   emptyInlineDeclaredSize: 'M740: empty non-replaced inline with definite width/height keeps declared size in inline runs and intrinsic sizing; non-empty inline keeps M579 ignore rule',
-  textOverflowVia: 'options.getTextOverflow|options.textOverflow|node.style textOverflow/text-overflow string fields (clip default; ellipsis truncates single nowrap line to longest prefix + U+2026 when the text-style chain declares it and the box clips overflow)',
+  textOverflowVia: 'options.getTextOverflow|options.textOverflow|style snapshot textOverflow|node/record/style textOverflow or text-overflow fields (string via parseTextOverflow or numeric TEXT_OVERFLOW_CLIP=0 / TEXT_OVERFLOW_ELLIPSIS=1; clip default; ellipsis truncates single nowrap line in clipping boxes to longest grapheme-cluster prefix + U+2026 exposed as ellipsisText and lines[0].text, width <= content width)',
   textAlignVia: 'block | ctx.textAlign | first inline item style TEXT_ALIGN (M817/R2; center/right/end offset per physical line frame on untrimmed extents, justify stretches non-last lines incl. single-node line frames; host-aligned line boxes pass through)',
   styleRecordVia: 'options.getStyleRecord|options.styleOf (getStyleRecord wins; M794) | default node fields styleRecord>record>style (real StyleRecord shape only)',
   aspectRatioVia: 'options.getAspectRatio|style-record/node.style aspectRatio|aspect-ratio string fields (M813; bare ratio or auto && ratio; applies when width or height is auto, on the content box, then min/max clamps; declared aspect-ratio wins over replaced intrinsic ratio)',
@@ -344,7 +357,12 @@ function nonNegFinite(value) {
 }
 
 function isClippingOverflow(v) {
-  return v === OVERFLOW.HIDDEN || v === OVERFLOW.SCROLL || v === OVERFLOW.AUTO || v === OVERFLOW.CLIP;
+  if (v === OVERFLOW.HIDDEN || v === OVERFLOW.SCROLL || v === OVERFLOW.AUTO || v === OVERFLOW.CLIP) return true;
+  if (typeof v === 'string') {
+    const s = v.trim().toLowerCase();
+    return s === 'hidden' || s === 'scroll' || s === 'auto' || s === 'clip';
+  }
+  return false;
 }
 
 function isBlockLevelDisplay(d) {
@@ -1054,6 +1072,7 @@ function readStyleSnapshot(rec) {
     fontWeight: f('FONT_WEIGHT'),
     textAlign: u('TEXT_ALIGN'),
     whiteSpace: u('WHITE_SPACE'),
+    textOverflow: textOverflowFromStyleFields(rec),
     textTransform: u('TEXT_TRANSFORM'),
     visibility: u('VISIBILITY'),
     opacity: f('OPACITY'),
@@ -2126,160 +2145,276 @@ function measureTextMinContent(env, node, styleOverride) {
 }
 
 // ---------------------------------------------------------------------------
-// M740: text-overflow: ellipsis（旁路声明，80 字记录无该槽位）
-// CSS Text 3 §5.2：ellipsis 只在单行（nowrap）溢出且容器 overflow 非 visible 时截断；
-// 字形替换（`…` U+2026 进 measureTextRun）属宿主度量层，布局只截断行框并标注
-// `LayoutBox.ellipsis`，不改写宿主返回的完整文本度量。
+// M740 / M963: text-overflow: ellipsis（旁路声明，80 字记录无该槽位）
+// CSS Text 3 §5.2：ellipsis 只在 nowrap 单行溢出且容器 overflow 非 visible 时截断。
+// M963：消费者接线——支持 M945 values.mjs 数值枚举（clip=0 / ellipsis=1）、
+// parseTextOverflow 字符串与样式快照 s.textOverflow；用与 measureText 同一文本样式
+// 快照判定 nowrap；按扩展字素簇二分最长可容纳前缀 + U+2026（measureRunRaw 实测宽
+// <= 可用宽才入选），行框宽取可用宽并输出 `ellipsisText`（非枚举 `lines[0].text`
+// 同步暴露渲染文本），盒宽/行宽恒 <= 可用内容宽。
 // ---------------------------------------------------------------------------
 
 const ELLIPSIS_CHAR = '…';
+const ELLIPSIS_FIT_EPS = 1e-3;
+const TEXT_OVERFLOW_MAX_SOURCE_LEN = 65536;
+const TEXT_OVERFLOW_MAX_DEPTH = 8;
 
-function normalizeTextOverflowValue(raw) {
-  if (raw == null) return null;
-  if (typeof raw === 'string') {
-    // M771: a trailing !important is declaration-wide, not part of the value.
-    const v = raw.trim().toLowerCase().replace(/\s*!important\s*$/, '');
-    return v === 'ellipsis' ? 'ellipsis' : (v === 'clip' ? 'clip' : null);
+function safeGet(obj, key) {
+  try {
+    if (obj == null) return undefined;
+    return obj[key];
+  } catch (_getError) {
+    return undefined;
   }
-  if (typeof raw === 'object') {
-    const inner = raw.textOverflow !== undefined ? raw.textOverflow
-      : (raw['text-overflow'] !== undefined ? raw['text-overflow'] : (raw.value !== undefined ? raw.value : raw.text));
-    return normalizeTextOverflowValue(inner);
+}
+
+function normalizeTextOverflowValue(raw, depth = 0) {
+  try {
+    if (raw === null || raw === undefined || depth > TEXT_OVERFLOW_MAX_DEPTH) return null;
+    if (typeof raw === 'number') {
+      if (raw === TEXT_OVERFLOW_CLIP) return 'clip';
+      if (raw === TEXT_OVERFLOW_ELLIPSIS) return 'ellipsis';
+      return textOverflowFromEnum(raw);
+    }
+    if (typeof raw === 'string') {
+      if (raw.length > TEXT_OVERFLOW_MAX_SOURCE_LEN) return null;
+      const parsed = parseTextOverflow(raw);
+      if (parsed) return parsed;
+      if (raw.indexOf(':') >= 0 || raw.indexOf(';') >= 0) return textOverflowFromDeclarations(raw);
+      return null;
+    }
+    if (typeof raw === 'object') {
+      const keys = ['textOverflow', 'text-overflow', 'value', 'text', 'keyword'];
+      for (let i = 0; i < keys.length; i++) {
+        const inner = safeGet(raw, keys[i]);
+        if (inner !== undefined && inner !== raw) {
+          const norm = normalizeTextOverflowValue(inner, depth + 1);
+          if (norm) return norm;
+        }
+      }
+      const css = safeGet(raw, 'cssText');
+      if (typeof css === 'string') {
+        const fromCss = textOverflowFromDeclarations(css);
+        if (fromCss) return fromCss;
+      }
+      const getProp = safeGet(raw, 'getPropertyValue');
+      if (typeof getProp === 'function') {
+        const v = getProp.call(raw, 'text-overflow');
+        const norm = normalizeTextOverflowValue(v, depth + 1);
+        if (norm) return norm;
+      }
+    }
+  } catch (_normError) {
+    return null;
   }
   return null;
 }
 
 function textOverflowFromDeclarations(text) {
-  let found = null;
-  const decls = String(text).split(';');
-  for (let i = 0; i < decls.length; i++) {
-    const decl = decls[i];
-    const idx = decl.indexOf(':');
-    if (idx < 0) continue;
-    if (decl.slice(0, idx).trim().toLowerCase() !== 'text-overflow') continue;
-    const val = decl.slice(idx + 1).trim().replace(/!important\s*$/i, '').trim();
-    const norm = normalizeTextOverflowValue(val);
-    if (norm) found = norm;
+  try {
+    if (typeof text !== 'string' || text.length > TEXT_OVERFLOW_MAX_SOURCE_LEN) return null;
+    let found = null;
+    const decls = text.split(';');
+    for (let i = 0; i < decls.length; i++) {
+      const decl = decls[i];
+      const idx = decl.indexOf(':');
+      if (idx < 0) continue;
+      if (decl.slice(0, idx).trim().toLowerCase() !== 'text-overflow') continue;
+      const norm = normalizeTextOverflowValue(decl.slice(idx + 1));
+      if (norm) found = norm;
+    }
+    return found;
+  } catch (_declError) {
+    return null;
   }
-  return found;
 }
 
 function textOverflowFromStyleFields(source) {
   if (source == null) return null;
-  if (typeof source === 'string') return textOverflowFromDeclarations(source);
+  if (typeof source === 'string') {
+    const bare = normalizeTextOverflowValue(source);
+    return bare || textOverflowFromDeclarations(source);
+  }
   if (typeof source !== 'object') return null;
-  try {
-    const direct = normalizeTextOverflowValue(
-      source.textOverflow !== undefined ? source.textOverflow : source['text-overflow']
-    );
+  const keys = ['textOverflow', 'text-overflow'];
+  for (let i = 0; i < keys.length; i++) {
+    const direct = normalizeTextOverflowValue(safeGet(source, keys[i]));
     if (direct) return direct;
-  } catch (_directError) { /* fall through */ }
-  try {
-    const css = source.cssText;
-    if (typeof css === 'string') {
-      const fromCss = textOverflowFromDeclarations(css);
-      if (fromCss) return fromCss;
-    }
-  } catch (_cssError) { /* ignore */ }
-  try {
-    const getProp = source.getPropertyValue;
-    if (typeof getProp === 'function') {
-      const v = getProp.call(source, 'text-overflow');
-      const norm = normalizeTextOverflowValue(v);
+  }
+  const css = safeGet(source, 'cssText');
+  if (typeof css === 'string') {
+    const fromCss = textOverflowFromDeclarations(css);
+    if (fromCss) return fromCss;
+  }
+  const getProp = safeGet(source, 'getPropertyValue');
+  if (typeof getProp === 'function') {
+    try {
+      const norm = normalizeTextOverflowValue(getProp.call(source, 'text-overflow'));
       if (norm) return norm;
-    }
-  } catch (_getError) { /* ignore */ }
+    } catch (_getError) { /* ignore */ }
+  }
   return null;
 }
 
-function textOverflowOfNode(env, node) {
+function textOverflowExplicitOfNode(env, node) {
   if (!node || typeof node !== 'object') return null;
   const cache = env.textOverflowCache || (env.textOverflowCache = new Map());
-  if (cache.has(node)) return cache.get(node);
+  try {
+    if (cache.has(node)) return cache.get(node);
+  } catch (_cacheError) { /* ignore */ }
   let value = null;
   try {
     const record = env.getStyle ? env.getStyle(node) : null;
     if (record != null) value = textOverflowFromStyleFields(record);
   } catch (_recordError) { value = null; }
+  if (value == null) value = textOverflowFromStyleFields(safeGet(node, 'styleRecord'));
+  if (value == null) value = textOverflowFromStyleFields(safeGet(node, 'record'));
+  if (value == null) value = textOverflowFromStyleFields(safeGet(node, 'style'));
   if (value == null) {
-    try { value = textOverflowFromStyleFields(node.style); } catch (_styleError) { value = null; }
+    value = normalizeTextOverflowValue(safeGet(node, 'textOverflow'));
+    if (value == null) value = normalizeTextOverflowValue(safeGet(node, 'text-overflow'));
   }
   if (value == null && typeof env.getTextOverflow === 'function') {
     try { value = normalizeTextOverflowValue(env.getTextOverflow(node)); } catch (_hookError) { value = null; }
   }
-  if (value == null && env.textOverflowDefault != null) {
-    value = env.textOverflowDefault;
-  }
-  cache.set(node, value);
+  try { cache.set(node, value); } catch (_cacheSetError) { /* ignore */ }
   return value;
 }
 
-function textOverflowDeclaredInChain(env, node) {
-  let cur = node;
-  const seen = new Set();
-  while (cur && typeof cur === 'object' && !seen.has(cur)) {
+function textOverflowChainLookup(env, startNode, seen) {
+  let cur = startNode;
+  let hops = 0;
+  while (cur && typeof cur === 'object' && hops < 1024) {
+    if (seen.has(cur)) return null;
     seen.add(cur);
-    const v = textOverflowOfNode(env, cur);
-    if (v != null) return v === 'ellipsis';
-    cur = cur.parentNode && typeof cur.parentNode === 'object' ? cur.parentNode : null;
+    const v = textOverflowExplicitOfNode(env, cur);
+    if (v != null) return v;
+    const parent = safeGet(cur, 'parentNode');
+    cur = parent && typeof parent === 'object' ? parent : null;
+    hops++;
   }
-  return false;
+  return null;
 }
 
-function widestPrefixFitting(env, text, style, record, budget) {
-  const chars = Array.from(typeof text === 'string' ? text : '');
+function textOverflowDeclaredInChain(env, node, containerNode = null) {
+  const seen = new Set();
+  let v = textOverflowChainLookup(env, node, seen);
+  if (v == null && containerNode && typeof containerNode === 'object' && !seen.has(containerNode)) {
+    v = textOverflowChainLookup(env, containerNode, seen);
+  }
+  if (v != null) return v === 'ellipsis';
+  return env.textOverflowDefault === 'ellipsis';
+}
+
+function textOverflowAllowsEllipsis(env, node, styleOverride, containerNode = null) {
+  if (styleOverride && typeof styleOverride === 'object') {
+    const snapVal = normalizeTextOverflowValue(safeGet(styleOverride, 'textOverflow'));
+    if (snapVal != null) return snapVal === 'ellipsis';
+    const kebabVal = normalizeTextOverflowValue(safeGet(styleOverride, 'text-overflow'));
+    if (kebabVal != null) return kebabVal === 'ellipsis';
+  }
+  return textOverflowDeclaredInChain(env, node, containerNode);
+}
+
+function splitGraphemeClusters(text) {
+  const src = typeof text === 'string' ? text : '';
+  if (!src) return [];
+  let feed;
+  try { feed = createGraphemeTracker(); } catch (_trackerError) { feed = null; }
+  if (typeof feed !== 'function') return Array.from(src);
+  const clusters = [];
+  let start = 0;
+  let offset = 0;
+  let first = true;
+  for (const ch of src) {
+    if (!first) {
+      let join = false;
+      try { join = feed(ch.codePointAt(0)); } catch (_feedError) { join = false; }
+      if (!join) {
+        clusters.push(src.slice(start, offset));
+        start = offset;
+      }
+      offset += ch.length;
+    } else {
+      try { feed(ch.codePointAt(0)); } catch (_feedError) { /* ignore */ }
+      first = false;
+      offset += ch.length;
+    }
+  }
+  if (start < src.length) clusters.push(src.slice(start));
+  return clusters;
+}
+
+function widestEllipsisCandidate(env, clusters, style, record, budget) {
+  const maxIdx = clusters.length - 1;
+  if (maxIdx < 0) return null;
   let lo = 0;
-  let hi = chars.length;
-  let best = 0;
+  let hi = maxIdx;
+  let best = -1;
   while (lo <= hi) {
     const mid = (lo + hi) >> 1;
-    const candidate = chars.slice(0, mid).join('') + ELLIPSIS_CHAR;
+    const candidate = clusters.slice(0, mid).join('') + ELLIPSIS_CHAR;
     const m = measureRunRaw(env, candidate, style, record, null);
-    if (m.width <= budget + LAYOUT_EPS) {
+    if (m && Number.isFinite(m.width) && m.width <= budget + ELLIPSIS_FIT_EPS) {
       best = mid;
       lo = mid + 1;
     } else {
       hi = mid - 1;
     }
   }
-  return best;
+  if (best < 0) return null;
+  return clusters.slice(0, best).join('') + ELLIPSIS_CHAR;
 }
 
-function createTextBox(env, node, x, y, measured, clipOwner, lineAnchorX, wrappedLineShiftY = 0, availableWidth = null) {
-  // M740: ellipsis truncation. Conditions (CSS Text 3 §5.2 + engine model):
-  // single line, nowrap text style, finite available width smaller than the
-  // measured text, clipping overflow on the nearest clipping ancestor (or a
-  // clipping container passed via availableWidth context), and an explicit
-  // ellipsis declaration on the text node or an ancestor (text-overflow is
-  // not inherited in CSS; the fruit-ninja `.mode-copy small` case declares it
-  // on the <small> itself, whose text child inherits the computed record in
-  // the real resolver — the ancestor walk covers host harnesses that put the
-  // declaration on the element instead). Truncation replaces the box's line
-  // with the longest fitting prefix + U+2026 measured through the host
-  // measurer; glyph painting of the ellipsis itself stays host-side.
+function createTextBox(env, node, x, y, measured, clipOwner, lineAnchorX, wrappedLineShiftY = 0, availableWidth = null, styleOverride = null, containerNode = null) {
+  // M740/M963 ellipsis truncation. Conditions (CSS Text 3 §5.2): single-line
+  // nowrap text style (the SAME snapshot item.S that measureText used, so a
+  // text node without its own StyleRecord does not fall back to DEFAULT_RECORD
+  // normal wrapping), finite non-negative available width, untrimmed measured
+  // width exceeding it by more than ELLIPSIS_FIT_EPS (1e-3), clipping overflow
+  // on the containing block (only clipping containers pass availableWidth;
+  // overflow: visible never truncates), and an explicit ellipsis declaration
+  // on the style snapshot or ancestor/container chain. Non-finite budgets
+  // (NaN/Infinity) and budgets narrower than U+2026 leave text untruncated.
   let ellipsisApplied = false;
+  let ellipsisText = null;
   let effectiveMeasured = measured;
-  if (availableWidth != null && Number.isFinite(availableWidth) && availableWidth >= 0
-    && measured.lines.length <= 1 && measured.width > availableWidth + LAYOUT_EPS) {
-    const style = getSnapshot(env, env.getStyle ? env.getStyle(node) : null);
-    const nowrap = !allowsSoftWrap(style.whiteSpace);
-    if (nowrap && textOverflowDeclaredInChain(env, node)) {
-      const record = env.getStyle ? env.getStyle(node) : null;
-      const fullText = getNodeText(node);
-      const ellipsisM = measureRunRaw(env, ELLIPSIS_CHAR, style, record == null ? null : record, null);
-      if (ellipsisM.width <= availableWidth + LAYOUT_EPS) {
-        const prefixLen = widestPrefixFitting(env, fullText, style, record == null ? null : record, availableWidth);
-        const prefix = Array.from(typeof fullText === 'string' ? fullText : '').slice(0, prefixLen).join('');
-        const truncated = measureRunRaw(env, prefix + ELLIPSIS_CHAR, style, record == null ? null : record, null);
-        const lineH = truncated.height > 0 ? truncated.height : measured.height;
-        effectiveMeasured = {
-          width: availableWidth,
-          height: lineH,
-          lines: [{ x: 0, y: 0, w: availableWidth, h: lineH }],
-          trailingTrim: 0,
-        };
-        ellipsisApplied = true;
+  if (typeof availableWidth === 'number' && Number.isFinite(availableWidth) && availableWidth >= 0
+    && measured && Array.isArray(measured.lines) && measured.lines.length <= 1
+    && Number.isFinite(measured.width) && measured.width > availableWidth + ELLIPSIS_FIT_EPS) {
+    let record = null;
+    try { record = env.getStyle ? env.getStyle(node) : null; } catch (_styleErr) { record = null; }
+    const style = styleOverride && typeof styleOverride === 'object'
+      ? styleOverride
+      : getSnapshot(env, record == null ? null : record);
+    const nowrap = !allowsSoftWrap(safeGet(style, 'whiteSpace'));
+    try {
+      if (nowrap && textOverflowAllowsEllipsis(env, node, style, containerNode)) {
+        const ellipsisM = measureRunRaw(env, ELLIPSIS_CHAR, style, record == null ? null : record, null);
+        if (ellipsisM && Number.isFinite(ellipsisM.width) && ellipsisM.width <= availableWidth + ELLIPSIS_FIT_EPS) {
+          const clusters = splitGraphemeClusters(getNodeText(node));
+          const pickedText = widestEllipsisCandidate(env, clusters, style, record == null ? null : record, availableWidth);
+          if (pickedText != null) {
+            const truncated = measureRunRaw(env, pickedText, style, record == null ? null : record, null);
+            const lineW = availableWidth;
+            const lineH = truncated && Number.isFinite(truncated.height) && truncated.height > 0
+              ? truncated.height
+              : (measured.height > 0 ? measured.height : estimateLineHeight(style));
+            effectiveMeasured = {
+              width: lineW,
+              height: lineH,
+              lines: [{ x: 0, y: 0, w: lineW, h: lineH }],
+              trailingTrim: truncated && Number.isFinite(truncated.trailingTrim) ? truncated.trailingTrim : 0,
+            };
+            ellipsisApplied = true;
+            ellipsisText = pickedText;
+          }
+        }
       }
+    } catch (_ellipsisError) {
+      effectiveMeasured = measured;
+      ellipsisApplied = false;
+      ellipsisText = null;
     }
   }
   measured = effectiveMeasured;
@@ -2289,6 +2424,13 @@ function createTextBox(env, node, x, y, measured, clipOwner, lineAnchorX, wrappe
     w: l.w,
     h: l.h,
   }));
+  if (ellipsisApplied && lines.length > 0) {
+    try {
+      Object.defineProperty(lines[0], 'text', {
+        value: ellipsisText, enumerable: false, writable: true, configurable: true,
+      });
+    } catch (_textDefineError) { /* ignore */ }
+  }
   const boxH = measured.height + (measured.lines.length > 1 ? wrappedLineShiftY : 0);
   const box = {
     node,
@@ -2308,7 +2450,10 @@ function createTextBox(env, node, x, y, measured, clipOwner, lineAnchorX, wrappe
     scrollWidth: undefined,
     selfClip: null,
   };
-  if (ellipsisApplied) box.ellipsis = true;
+  if (ellipsisApplied) {
+    box.ellipsis = true;
+    box.ellipsisText = ellipsisText;
+  }
   // M940: informational folded trailing letter-spacing (never consumed by
   // widths or alignment extents, so host-aligned and unaligned boxes agree).
   if (typeof measured.trailingTrim === 'number' && Number.isFinite(measured.trailingTrim) && measured.trailingTrim !== 0) {
@@ -3170,9 +3315,9 @@ function layoutInlineRun(env, items, ctx) {
     // below its preceding inline siblings. Soft-wrap text keeps the wrap.
     const isEllipsisCandidate = item.kind === 'text' && clipsOverflow
       && containerWidth != null && Number.isFinite(containerWidth)
-      && textOverflowDeclaredInChain(env, item.node)
-      && !allowsSoftWrap((item.S || getSnapshot(env, env.getStyle ? env.getStyle(item.node) : null)).whiteSpace)
-      && measured.lines.length <= 1;
+      && !allowsSoftWrap(safeGet(item.S || getSnapshot(env, env.getStyle ? env.getStyle(item.node) : null), 'whiteSpace'))
+      && measured.lines.length <= 1
+      && textOverflowAllowsEllipsis(env, item.node, item.S || null, ctx.blockNode || null);
     if (inLine && wrapW > 0 && cursorX + wrapW > ctx.width + LAYOUT_EPS && !isEllipsisCandidate) {
       finishLine();
       itemBaseY = lineBottom;
@@ -3204,7 +3349,7 @@ function layoutInlineRun(env, items, ctx) {
       const ellipsisAvail = clipsOverflow && Number.isFinite(ctx.width)
         ? Math.max(0, ctx.width - startCursorX)
         : null;
-      const box = createTextBox(env, item.node, x, y, measured, ctx.clipOwner, ctx.left, wrappedShiftY, ellipsisAvail);
+      const box = createTextBox(env, item.node, x, y, measured, ctx.clipOwner, ctx.left, wrappedShiftY, ellipsisAvail, item.S || null, ctx.blockNode || null);
       const lastLine = measured.lines.length ? measured.lines[measured.lines.length - 1] : null;
       const placedLast = box.lines.length ? box.lines[box.lines.length - 1] : null;
       const textBottom = y + Math.max(box.h, placedLast ? placedLast.y - y + placedLast.h : 0);
@@ -3213,16 +3358,19 @@ function layoutInlineRun(env, items, ctx) {
         kind: 'text',
         startIdx,
         endIdx: env.records.length,
-        top: measured.lines.length > 1 && placedLast ? placedLast.y : y,
+        top: !box.ellipsis && measured.lines.length > 1 && placedLast ? placedLast.y : y,
         firstTop: box.lines.length ? box.lines[0].y : y,
         marginBottom: textBottom,
         lineTop: itemBaseY,
-        multiLine: measured.lines.length > 1,
+        multiLine: box.ellipsis ? false : measured.lines.length > 1,
         collapsedSpace: !!item.collapsed,
-        hostAligned: measured.lines.length > 0 && Math.abs(measured.lines[0].x) > LAYOUT_EPS,
+        hostAligned: !box.ellipsis && measured.lines.length > 0 && Math.abs(measured.lines[0].x) > LAYOUT_EPS,
         verticalAlign: items.length > 1 ? verticalAlignOf(env, item.node, item.S && env.getStyle(item.node)) : null,
       });
-      if (lastLine) {
+      if (box.ellipsis) {
+        cursorX = startCursorX + box.w;
+        itemBaseY = placedLast ? placedLast.y : y;
+      } else if (lastLine) {
         cursorX = box.lines.length && measured.lines.length > 1
           ? (box.lines[box.lines.length - 1].x - ctx.left) + lastLine.w
           : startCursorX + lastLine.x + lastLine.w;
@@ -3291,6 +3439,7 @@ function layoutBlock(env, node, S, box, frame, contentX, contentY, contentW, def
       clipOwner: frame.clipOwner,
       clipsOverflow: box.clipsSelf === true,
       textAlign: S.textAlign,
+      blockNode: node,
     });
     inlineItems = [];
     pendingRunBottom = null;
@@ -3343,6 +3492,7 @@ function layoutBlock(env, node, S, box, frame, contentX, contentY, contentW, def
               clipOwner: frame.clipOwner,
               clipsOverflow: box.clipsSelf === true,
               textAlign: S.textAlign,
+              blockNode: node,
             }));
             pendingRunCount = inlineItems.length;
           }
@@ -4781,6 +4931,7 @@ function layoutFlex(env, node, S, box, frame, contentX, contentY, contentW, defi
       prepared.push({
         kind: 'text',
         node: kid,
+        S: tS,
         measured: m,
         base: mainSize,
         minMain: 0,
@@ -5184,7 +5335,7 @@ function layoutFlex(env, node, S, box, frame, contentX, contentY, contentW, defi
         const flexAvail = box.clipsSelf === true && Number.isFinite(contentW)
           ? Math.max(0, contentW - (physX - contentX))
           : null;
-        createTextBox(env, it.node, physX, physY, it.measured, clipOwner, null, 0, flexAvail);
+        createTextBox(env, it.node, physX, physY, it.measured, clipOwner, null, 0, flexAvail, it.S || null, node);
       } else {
         layoutElement(env, it.node, it.S, {
           mode: 'placed',
@@ -6595,7 +6746,7 @@ function layoutGrid(env, node, S, box, frame, gs, contentX, contentY, contentW, 
       // M740: grid text items truncate against their area width only when
       // the grid container clips overflow.
       const gridAvail = box.clipsSelf === true ? Math.max(0, areaW) : null;
-      createTextBox(env, it.node, tx, ty, m, clipOwner, null, 0, gridAvail);
+      createTextBox(env, it.node, tx, ty, m, clipOwner, null, 0, gridAvail, it.S || null, node);
       continue;
     }
     const kS = it.S;
@@ -7211,7 +7362,19 @@ function finalizeRecords(env) {
       clipRect: clipRect ? [clipRect[0], clipRect[1], clipRect[2], clipRect[3]] : null,
     };
     if (rec.scrollWidth !== undefined) out.scrollWidth = rec.scrollWidth;
-    if (rec.ellipsis) out.ellipsis = true;
+    if (rec.ellipsis) {
+      out.ellipsis = true;
+      if (typeof rec.ellipsisText === 'string') {
+        out.ellipsisText = rec.ellipsisText;
+        if (out.lines.length > 0) {
+          try {
+            Object.defineProperty(out.lines[0], 'text', {
+              value: rec.ellipsisText, enumerable: false, writable: true, configurable: true,
+            });
+          } catch (_textDefineError) { /* ignore */ }
+        }
+      }
+    }
     if (rec.resolvedTransform) out.resolvedTransform = rec.resolvedTransform.slice();
     // M940: informational trailing letter-spacing, surfaced like ellipsis
     // so hosts/tests can observe it without it affecting widths/positions.
@@ -7239,7 +7402,10 @@ function finalizeRecords(env) {
     };
     if (rec.scrollWidth !== undefined) box.scrollWidth = rec.scrollWidth;
     if (rec.trailingTrim !== undefined) box.trailingTrim = rec.trailingTrim;
-    if (textRec && textRec.ellipsis) box.ellipsis = true;
+    if (textRec && textRec.ellipsis) {
+      box.ellipsis = true;
+      if (typeof textRec.ellipsisText === 'string') box.ellipsisText = textRec.ellipsisText;
+    }
     let byPseudo = pseudos.get(origin);
     if (!byPseudo) {
       byPseudo = new Map();
