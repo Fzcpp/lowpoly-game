@@ -163,7 +163,7 @@ export function createWasmLayoutAdapter(options = {}) {
  * Map 且节点布局与旧行为一致。`measureTextRun`、`getMarginAuto`、`getVerticalAlign`、`getPseudoStyle`、`getPseudoBox`、
  * `getPseudoContent` 均可作为引擎级默认，被单次 `layoutTree` 调用参数覆盖。
  * `getVerticalAlign(node)` 返回 `baseline|top|middle|bottom|text-top|text-bottom`
- * 字符串（M658 旁路通道，未声明按 baseline），也可由 style 字符串字段给出（见 js-layout.mjs）。
+ * 字符串（M658 旁路通道，未声明/空串偏移为 0，显式 `baseline` 对齐行基线），也可由 style 字符串字段给出（见 js-layout.mjs）。
  */
 export function createLayoutEngine(options = {}) {
   const opts = options && typeof options === 'object' ? options : {};
