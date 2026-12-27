@@ -553,6 +553,10 @@ export function createLiveSvgStyleBridge(options = {}) {
   }
 
   const entryCache = new LiveResolverEntryCache();
+  // Cache safety: keyed by the resolver's `_rules` array identity. Safe because
+  // StyleResolver.setRules replaces `_rules` with a fresh array (nothing mutates it in place),
+  // and the length check guards a same-identity append. A mutated-in-place array with unchanged
+  // length would serve stale filtered rules until the resolver replaces the array.
   const filteredRulesCache = new WeakMap();
 
   function relevantRules(resolver) {

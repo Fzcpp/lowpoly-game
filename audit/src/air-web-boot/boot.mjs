@@ -106,13 +106,15 @@
  *     Existing `<img src>` elements parsed before the loader was attached are re-primed so
  *     their loads start; vnode's `load` / `error` events, `naturalWidth` / `naturalHeight` and
  *     `doc._imageCache` behave as with a native document.
- *   - The resolved document base URL is cached and invalidated when a flushed dirty record can
- *     change which `<base>` is first in document order (base element records or any structural
- *     `CHILD_LIST` / `REMOVE` / `SUBTREE` record on an element, so nested `<base>` removals and
- *     moves dirty the parent and still invalidate), after scripts run, and at boot setup.
- *     Pending unflushed records are inspected without walking the DOM: only base-relevant
- *     pending records trigger a resolve and an unchanged pending signature reuses the cached
- *     value, so clean frames and `img.src` bursts never re-walk the document.
+ *   - The resolved document base URL is cached together with an anchor (the first
+ *     `<base href>` element, its href text and ancestor chain). A later call reuses the cache
+ *     only when the anchor still validates in O(1): same element, still connected with the same
+ *     ancestors, unchanged href attribute, and no pending record that could introduce an earlier
+ *     `<base>` (a `<base>` record itself, a document/fragment record, or a structural record on a
+ *     subtree containing one). This catches same-turn `<base href>` rewrites that a
+ *     `(node, mask)` pending signature cannot order, while clean frames, `img.src` bursts and
+ *     `<base>`-free pages never re-walk the document. Flushed records that can change which
+ *     `<base>` is first still invalidate outright, as do boot setup and post-script points.
  *   - Boot creates the air-svg resource registry over the live document with a `decodeImage`
  *     adapter (`env.createImageBitmap` over data-URL bytes, then `platform.decodeImage`, then
  *     `env.decodeImage`) and a lazy `resolveStyle` bridge that maps each live SVG node through
@@ -603,6 +605,14 @@ export function createAirGameBoot(input = {}) {
   let cachedMediaBaseDoc = null;
   let cachedMediaBaseUrlValue = null;
   let cachedMediaBasePending = null;
+  // Anchor of the cached base: the first <base href> element found by the last full walk plus
+  // its href text and ancestor chain. Validating the anchor (O(1) href read, connectivity and
+  // ancestor identity) detects same-turn <base href> rewrites that a (node, mask) pending
+  // signature cannot distinguish, and lets timer ticks skip the full-DOM re-walk entirely.
+  let cachedMediaBaseElement = null;
+  let cachedMediaBaseHref = null;
+  let cachedMediaBaseAncestors = null;
+  let lastMediaViewportKey = null;
   let mediaBaseUrlResolves = 0;
   let lastMediaPending = false;
   let mediaReadyDirty = false;
@@ -1035,6 +1045,34 @@ export function createAirGameBoot(input = {}) {
     cachedMediaBaseDoc = null;
     cachedMediaBaseUrlValue = null;
     cachedMediaBasePending = null;
+    cachedMediaBaseElement = null;
+    cachedMediaBaseHref = null;
+    cachedMediaBaseAncestors = null;
+  }
+
+  // Flushed records invalidate the cached base only when they can actually change the first
+  // <base href>: a record on a <base> element, a document/fragment record, or a structural
+  // record whose subtree contains a <base> (removal/move dirties the parent). Ordinary
+  // structural ticks (e.g. timer textContent writes enqueue TEXT|CHILD_LIST) keep the anchor,
+  // and mediaBaseUrl() then re-validates it in O(1) instead of re-walking the whole DOM. When
+  // the document is known to have no <base href> anchor, any structural record may have
+  // introduced one, so those still invalidate.
+  function flushedRecordsMayChangeMediaBase(records) {
+    for (let i = 0; i < records.length; i += 1) {
+      const record = records[i];
+      const node = record && record.node ? record.node : null;
+      if (!node || typeof node !== 'object') continue;
+      if (node.nodeType === 9 || node.nodeType === 11) return true;
+      if (node.nodeType !== 1) continue;
+      if (tagLowerOf(node) === 'base') return true;
+      const mask = typeof record.mask === 'number' && Number.isFinite(record.mask) ? record.mask : 0;
+      if ((mask & MEDIA_STRUCTURAL_MASK) === 0) continue;
+      // Insertion dirties the parent, whose live subtree now contains the new <base>; a tick
+      // whose subtree holds no <base> cannot have introduced one (removals/moves of the anchor
+      // itself are caught by the connectivity/ancestor checks in cachedMediaBaseStillValid).
+      if (subtreeContainsBase(node)) return true;
+    }
+    return false;
   }
 
   function recordMayChangeMediaBase(record) {
@@ -1046,6 +1084,99 @@ export function createAirGameBoot(input = {}) {
       return tagLowerOf(node) === 'base';
     }
     if (node.nodeType === 9 || node.nodeType === 11) return (mask & MEDIA_STRUCTURAL_MASK) !== 0;
+    return false;
+  }
+
+  function ancestorChainOf(node) {
+    const chain = [];
+    let cur = node && typeof node === 'object' ? node.parentNode : null;
+    let guard = 0;
+    while (cur && guard < 10000) {
+      chain.push(cur);
+      cur = cur.parentNode;
+      guard += 1;
+    }
+    return chain;
+  }
+
+  function sameNodeChain(a, b) {
+    if (a === b) return true;
+    if (!a || !b || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i += 1) {
+      if (a[i] !== b[i]) return false;
+    }
+    return true;
+  }
+
+  // Walk the document once to learn the first <base href> (anchor element + href text) and its
+  // resolved URL. The anchor is what later O(1) validations read; resolveDocumentBaseUrl below
+  // stays the single source of truth for the resolved value.
+  function scanFirstBaseElement() {
+    let found = null;
+    if (doc) {
+      const stack = [doc];
+      while (stack.length > 0) {
+        const node = stack.pop();
+        if (!node || typeof node !== 'object') continue;
+        if (node.nodeType === 1 && tagLowerOf(node) === 'base') {
+          const href = attrOf(node, 'href');
+          if (href !== null && href.trim() !== '') {
+            found = { element: node, href: href.trim() };
+            break;
+          }
+        }
+        const kids = node.childNodes;
+        if (kids && typeof kids.length === 'number') {
+          for (let i = kids.length - 1; i >= 0; i -= 1) stack.push(kids[i]);
+        }
+      }
+    }
+    return found;
+  }
+
+  // True only when the cached anchor still describes the live document: same first <base href>
+  // element, still connected to the doc with the same ancestor chain, and an unchanged href
+  // attribute. Any same-turn rewrite of that href (or a structural record that could introduce
+  // an earlier <base>) fails validation and forces exactly one fresh walk.
+  function cachedMediaBaseStillValid(pending) {
+    if (!cachedMediaBaseReady || cachedMediaBaseDoc !== doc) return false;
+    if (cachedMediaBaseElement) {
+      const node = cachedMediaBaseElement;
+      if (!isNodeConnected(node, doc)) return false;
+      const href = attrOf(node, 'href');
+      if (href === null || href.trim() !== cachedMediaBaseHref) return false;
+      if (!sameNodeChain(ancestorChainOf(node), cachedMediaBaseAncestors)) return false;
+    }
+    if (pending && pending.length > 0) {
+      for (let i = 0; i < pending.length; i += 2) {
+        const node = pending[i];
+        const mask = typeof pending[i + 1] === 'number' ? pending[i + 1] : 0;
+        if (!node || typeof node !== 'object') continue;
+        const nodeTag = node.nodeType === 1 ? tagLowerOf(node) : '';
+        if (nodeTag === 'base') return false;
+        if (node.nodeType === 9 || node.nodeType === 11) return false;
+        if (node === cachedMediaBaseElement) return false;
+        if (!cachedMediaBaseElement && (mask & MEDIA_STRUCTURAL_MASK) !== 0) return false;
+        if ((mask & MEDIA_STRUCTURAL_MASK) !== 0 && subtreeContainsBase(node)) return false;
+      }
+    }
+    return true;
+  }
+
+  function subtreeContainsBase(root) {
+    if (!root || typeof root !== 'object') return false;
+    const stack = [root];
+    let guard = 0;
+    while (stack.length > 0 && guard < 20000) {
+      const node = stack.pop();
+      guard += 1;
+      if (!node || typeof node !== 'object') continue;
+      if (node.nodeType === 1 && tagLowerOf(node) === 'base') return true;
+      const kids = node.childNodes;
+      if (kids && typeof kids.length === 'number') {
+        for (let i = 0; i < kids.length; i += 1) stack.push(kids[i]);
+      }
+    }
     return false;
   }
 
@@ -1083,7 +1214,7 @@ export function createAirGameBoot(input = {}) {
     } catch {
       pending = null;
     }
-    if (cachedMediaBaseReady && cachedMediaBaseDoc === doc && sameMediaBasePending(pending, cachedMediaBasePending)) {
+    if (cachedMediaBaseReady && cachedMediaBaseDoc === doc && cachedMediaBaseStillValid(pending)) {
       return cachedMediaBaseUrlValue;
     }
     mediaBaseUrlResolves += 1;
@@ -1096,6 +1227,10 @@ export function createAirGameBoot(input = {}) {
     cachedMediaBaseDoc = doc || null;
     cachedMediaBaseUrlValue = typeof value === 'string' ? value : baseUrlResolved;
     cachedMediaBasePending = pending ? pending.slice() : null;
+    const anchor = scanFirstBaseElement();
+    cachedMediaBaseElement = anchor ? anchor.element : null;
+    cachedMediaBaseHref = anchor ? anchor.href : null;
+    cachedMediaBaseAncestors = anchor ? ancestorChainOf(anchor.element) : null;
     cachedMediaBaseReady = true;
     return cachedMediaBaseUrlValue;
   }
@@ -1295,10 +1430,18 @@ export function createAirGameBoot(input = {}) {
     const owned = ownedKind !== undefined;
     if (resourceTargetHas(target, key)) {
       // Caller/assembly entries win unless boot owns the key; a key owned by one kind (svg vs
-      // document image) is not reclaimed by the other.
+      // document image) is not reclaimed by the other. The two document-image kinds ('doc' and
+      // 'doc-alias') share ownership: a <base href> change can move an <img src> into or out of
+      // a descriptor's resolved URL, and the key must follow that transition (same or different
+      // resource object) instead of keeping the stale binding.
       if (!owned) return false;
-      if (ownedKind !== kind) return false;
-      if (syncedResources.get(key) === resource) return false;
+      const ownedIsDoc = ownedKind === 'doc' || ownedKind === 'doc-alias';
+      const nextIsDoc = kind === 'doc' || kind === 'doc-alias';
+      if (ownedKind !== kind && !(ownedIsDoc && nextIsDoc)) return false;
+      if (syncedResources.get(key) === resource) {
+        ownedResourceKinds.set(key, kind);
+        return false;
+      }
       resourceTargetDelete(target, key);
     }
     if (!resourceTargetSetIfAbsent(target, key, resource)) return false;
@@ -1540,6 +1683,11 @@ export function createAirGameBoot(input = {}) {
       const resolved = base ? resolveDocumentImageUrl(src, base) : '';
       const effectiveResolved = resolved || src;
       const resolvedKey = effectiveResolved && effectiveResolved !== src ? effectiveResolved : '';
+      // The render plan binds document images by their verbatim DOM `src` (air-runtime
+      // render-plan.mjs resource lookup). A document image is therefore only bindable under the
+      // raw `src` key here; the resolved-URL key is published solely as a lookup alias for
+      // resources the render plan can actually reach through some spelling.
+      //
       // A descriptor whose decode URL (resolved against baseUrlResolved, matching assembly
       // decodeInputOf) equals this image's URL covers it: reuse the descriptor's runtime
       // resource (no second texture upload) but still publish alias entries under the DOM src
@@ -1552,6 +1700,16 @@ export function createAirGameBoot(input = {}) {
           if (insertOwnedResource(target, src, descriptorEntry, 'doc-alias')) resourceStats.aliasedDoc += 1;
           if (resolvedKey && insertOwnedResource(target, resolvedKey, descriptorEntry, 'doc-alias')) resourceStats.aliasedDoc += 1;
         }
+        continue;
+      }
+      // air-vnode keys doc.imageCache by the raw `src` and never reloads on <base> change, so a
+      // base change that re-points this raw src at a descriptor-covered URL is handled by the
+      // branch above; when the raw key is descriptor-owned (options.images publishes it) but
+      // this document image resolves elsewhere, the raw-key descriptor entry is what the render
+      // plan binds, so uploading a resolvedKey-only alias would allocate a texture page no quad
+      // can ever bind. Keep the descriptor binding and skip the unbindable upload.
+      if (descriptorRawKeys.has(src)) {
+        keepDoc.add(src);
         continue;
       }
       if (!cache) continue;
@@ -1654,8 +1812,41 @@ export function createAirGameBoot(input = {}) {
     };
   }
 
+  // Viewport-only cascade changes (@media rules) enqueue no DOM dirty records, so the flushed
+  // records gate in syncLiveDocument can never observe them; compare the viewport on every
+  // media refresh (render frames and the post-resize refresh both pass through here) and force
+  // an SVG registry refresh + resolver-cache invalidation when width/height/dpr actually moved.
+  function noteMediaViewportChanged() {
+    let vp = null;
+    try {
+      vp = currentAssemblyViewport();
+    } catch {
+      vp = null;
+    }
+    if (!vp) vp = { width: viewport.width, height: viewport.height, dpr: viewport.dpr };
+    const key = `${vp.width}x${vp.height}@${vp.dpr}`;
+    if (lastMediaViewportKey === null) {
+      lastMediaViewportKey = key;
+      return;
+    }
+    if (key === lastMediaViewportKey) return;
+    lastMediaViewportKey = key;
+    svgRefreshNeeded = true;
+    const resolver = handle && handle.styleResolver && typeof handle.styleResolver === 'object'
+      ? handle.styleResolver
+      : null;
+    if (resolver && typeof resolver.invalidateAll === 'function') {
+      try {
+        resolver.invalidateAll();
+      } catch {
+        // Best-effort: the registry refresh below still recomputes signatures.
+      }
+    }
+  }
+
   function refreshMediaResources(refreshOptions) {
     if (mediaDisposed) return lastMediaSnapshot;
+    noteMediaViewportChanged();
     refreshSvgResources(Boolean(refreshOptions && refreshOptions.forceSvg === true));
     syncMediaResourceMap();
     const pending = currentMediaPending();
@@ -1680,7 +1871,7 @@ export function createAirGameBoot(input = {}) {
       markAssemblyDirtyRecords(result.records);
       if (recordsAffectSvgResources(result.records)) svgRefreshNeeded = true;
       if (recordsTouchDocImages(result.records)) liveDocImageScanNeeded = true;
-      if (recordsMayChangeMediaBase(result.records)) invalidateMediaBaseUrlCache();
+      if (flushedRecordsMayChangeMediaBase(result.records)) invalidateMediaBaseUrlCache();
     }
     return result;
   }

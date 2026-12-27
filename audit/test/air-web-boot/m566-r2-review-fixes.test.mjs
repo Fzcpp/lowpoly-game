@@ -184,15 +184,20 @@ test('m566 r2 P2-1: descriptors resolve against baseUrlResolved while document i
     assert.ok(descriptor, 'descriptor raw key published');
     assert.equal(descriptor.page, IMAGE_PAGE_BASE, 'descriptor decoded against baseUrlResolved');
     assert.equal(descriptor.image, undefined);
+    // m566 r3 Finding 1(b): the render plan binds document images by their verbatim DOM src
+    // ('hero.png'), which is descriptor-owned here, so the quad binds the descriptor texture.
+    // Boot must not upload a second document texture under the <base>-resolved URL: no quad can
+    // ever bind that key for this spelling, so the resolved alias is not published. (air-vnode
+    // also keys doc.imageCache by raw src and never reloads on <base> change, so the skipped
+    // upload would have wrapped the same cached bytes anyway.)
     const cdnEntry = resourceEntry(boot.runtimeHandle.resourceMap, 'https://cdn.example.com/assets/hero.png');
-    assert.ok(cdnEntry, 'document-base resolved alias published');
-    assert.notEqual(cdnEntry, descriptor, 'base-divergent document image keeps its own decoded resource');
-    assert.equal(cdnEntry.image.id, 'doc-cdn');
-    assert.equal(cdnEntry.page >= IMAGE_PAGE_BASE + 0x10000, true);
+    assert.equal(cdnEntry, undefined, 'no unbindable resolved-alias upload when the raw src key is descriptor-owned');
     assert.equal(boot.resourceMap.has('https://games.test/game/hero.png'), false, 'descriptor was not reserved against the document <base>');
     const diag = boot.getDiagnostics().imageResources;
-    assert.equal(diag.textures.uploaded, 1, 'distinct URL gets its own texture');
-    assert.equal(planForBoot(boot).images.length, 1);
+    assert.equal(diag.textures.uploaded, 0, 'no second texture uploaded for the unbindable alias');
+    const plan = planForBoot(boot);
+    assert.equal(plan.images.length, 1, 'img still emits exactly one image quad');
+    assert.equal(plan.images[0].textureRef, IMAGE_PAGE_BASE, 'quad binds the descriptor texture via the verbatim src key');
   } finally {
     boot.dispose();
   }
