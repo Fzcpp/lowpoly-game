@@ -13,6 +13,7 @@
  */
 
 import { createJsLayout, LAYOUT_ENGINE_SOURCE } from './js-layout.mjs';
+import { AUX_NONE, STYLE_U32, readStyleF32 } from '../air-contracts/style-contract.mjs';
 
 export const LAYOUT_ENGINE_NAME = 'air-layout';
 
@@ -151,8 +152,11 @@ export function createWasmLayoutAdapter(options = {}) {
  *     → `{ nodes: Map<node, LayoutBox>, pseudos: Map<originNode, Map<'::before'|'::after', LayoutBox>>, sticky: Map<node, StickyMeta>, source: 'js'|'wasm', stats }`（`sticky` 为 M845 Phase A 旁带元数据：sticky 盒按流内静态位置布局、inset 不平移 `LayoutBox`，元数据含静态边框盒 / margin 盒 / 解析后 inset（px 或 null）/ 父 content-box 钳制 CB / inset 解析 CB / 子树 `[start,end)` 记录区间；滚动期位移由宿主 scroll 层计算）
  *   - `layoutPseudos(rootNode, options)` → 仅返回本次布局的 `pseudos` Map（等价于 `layoutTree(...).pseudos`）
  *   - `layoutSticky(rootNode, options)` → 仅返回本次布局的 `sticky` Map（等价于 `layoutTree(...).sticky`，M845）
- *   - `getStats()` → `{ nodeCount, measuredTextNodes, layoutPasses }`
- *   - `resetStats()`
+ *   - `getLayoutBox(node)` / `layoutOf(node)` → 最近一次成功布局的盒（identity 或整数 `nodeId` 命中，未布局返回 `null`）；`layoutBoxes()` → 新鲜 `Map<node, LayoutBox>` 快照（与 `getLayoutBox` 同源）。所有查找经同一规范化（`nodeId` 优先、对象身份次之），已布局的连通节点永不 miss。
+ *   - `invalidateCache()`：清缓存并回退到「未布局」状态（`getLayoutBox` 返回 `null`、`layoutBoxes()` 为空 Map），下次 `layoutTree` 必定重跑。
+ *   - 结果缓存（M1044）：同根、同 viewport 尺寸、同 effective hooks/measurer、同 rootFontSize/textOverflow 默认值且全部节点指纹（StyleRecord 80 字 + 字体/字距 + 文本内容 + style 字符串字段 + 固有尺寸/属性 + TRANSFORM_REF 侧表条目）未变时，`layoutTree` 直接返回缓存结果（同一 `nodes` Map 身份稳定，`js` 的 `layoutPasses` 不增长，引擎统计以 `cacheHits` 计数）。宽度/高度等样式写回、文本变更（`text`/`textContent`/`data`/`nodeValue`）、viewport 变化、hook/measurer 身份变化、非空 `dirtyNodes` 提示或 `invalidateCache()` 均使缓存失效并重跑。注意：同一 measurer 函数内部状态变化（闭包计数器）无法被指纹感知——宿主应更换函数身份或传 `dirtyNodes` 强制失效。
+ *   - `getStats()` → `{ nodeCount, measuredTextNodes, layoutPasses, cacheHits, cacheMisses, dirtyForced }`（`layoutPasses` 为底层 JS 引擎真实布局趟数，缓存命中不增长）
+ *   - `resetStats()`（清零统计计数，不清布局缓存；`invalidateCache()` 才清缓存）
  *   - `getCapabilities()` → `{ engine, source, wasm: probeResult, gaps }`
  *   - `source`（'js'）
  *
@@ -213,23 +217,541 @@ export function createLayoutEngine(options = {}) {
     gaps: WASM_MIGRATION_GAPS,
   };
 
-  function layoutTree(rootNode, callOptions = {}) {
-    const res = js.layoutTree(rootNode, callOptions);
-    return {
+  // -- M1044: result cache + canonical box lookup ---------------------------
+  let cache = null;
+  let lastResult = null;
+  let lastRoot = null;
+  let lastRootWasText = false;
+  let lastStats = null;
+  let cacheHits = 0;
+  let cacheMisses = 0;
+  let dirtyForced = 0;
+  const keyByNode = new WeakMap();
+  const nodeByKey = new Map();
+  const NO_KEY = { sentinel: 'no-key' };
+  let nextKey = 1;
+
+  function safeGet(obj, key) {
+    try { return obj ? obj[key] : undefined; } catch (_e) { return undefined; }
+  }
+  function isTextLike(node) {
+    if (!node || typeof node !== 'object') return false;
+    if (typeof node.nodeType === 'number') return node.nodeType === 3;
+    if (node.type === 'text' || node.type === '#text') return true;
+    if (typeof node.text === 'string') {
+      const kids = node.childNodes !== undefined ? node.childNodes : node.children;
+      return !(kids && typeof kids.length === 'number' && kids.length > 0);
+    }
+    return false;
+  }
+  function childListOf(node) {
+    if (!node || typeof node !== 'object') return null;
+    const list = node.childNodes !== undefined ? node.childNodes : node.children;
+    return list && typeof list.length === 'number' ? list : null;
+  }
+  function nodeTextOf(node) {
+    if (!node || typeof node !== 'object') return null;
+    if (typeof node.text === 'string') return node.text;
+    if (typeof node.textContent === 'string') return node.textContent;
+    if (typeof node.data === 'string') return node.data;
+    if (typeof node.nodeValue === 'string') return node.nodeValue;
+    return null;
+  }
+  function collectNodes(root) {
+    const out = [];
+    const seen = new Set();
+    const stack = [root];
+    let guard = 0;
+    while (stack.length > 0 && guard <= 200000) {
+      guard += 1;
+      const node = stack.pop();
+      if (!node || typeof node !== 'object' || seen.has(node)) continue;
+      seen.add(node);
+      out.push(node);
+      if (isTextLike(node)) continue;
+      const kids = childListOf(node);
+      if (kids) for (let i = kids.length - 1; i >= 0; i--) stack.push(kids[i]);
+    }
+    return out;
+  }
+  function isStyleRecordLike(value) {
+    if (!value || typeof value !== 'object') return false;
+    if (value instanceof ArrayBuffer || Object.prototype.toString.call(value) === '[object ArrayBuffer]') return true;
+    if (ArrayBuffer.isView(value)) return true;
+    const bufIsAB = value.buffer instanceof ArrayBuffer
+      || Object.prototype.toString.call(value.buffer) === '[object ArrayBuffer]';
+    if (bufIsAB && (!value.u32 || !value.f32)) return true;
+    return !!value.f32 && !!value.u32 && ArrayBuffer.isView(value.f32) && ArrayBuffer.isView(value.u32);
+  }
+  function recordWords(record) {
+    if (record == null) return null;
+    try {
+      const f32Len = ArrayBuffer.isView(record) ? record.length : (record.f32 ? record.f32.length : 0);
+      const u32Len = ArrayBuffer.isView(record) ? record.length : (record.u32 ? record.u32.length : 0);
+      const len = Math.min(80, f32Len || 0, u32Len || 0);
+      if (!(len > 0)) return null;
+      const u32 = ArrayBuffer.isView(record) ? record : record.u32;
+      const f32 = ArrayBuffer.isView(record) ? record : record.f32;
+      const words = new Array(len);
+      for (let i = 0; i < len; i++) words[i] = u32[i];
+      return { words, f32 };
+    } catch (_e) { return null; }
+  }
+  function recordFingerprint(record, text, styleFields) {
+    const rw = recordWords(record);
+    if (!rw) return null;
+    const u32 = rw.words;
+    const f32 = rw.f32;
+    const parts = [];
+    for (let i = 0; i < u32.length; i++) parts.push(u32[i]);
+    let fontSize = NaN;
+    let ls = NaN;
+    try { fontSize = readStyleF32(record, STYLE_U32.FONT_SIZE); } catch (_e) { /* keep NaN */ }
+    try { ls = readStyleF32(record, STYLE_U32.LETTER_SPACING); } catch (_e) { /* keep NaN */ }
+    parts.push(fontSize, ls, text === null ? '' : text, styleFields);
+    return parts;
+  }
+  function partsEqual(a, b) {
+    if (a === b) return true;
+    if (!a || !b || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+      const x = a[i];
+      const y = b[i];
+      if (x === y) continue;
+      if (typeof x === 'number' && typeof y === 'number' && Number.isNaN(x) && Number.isNaN(y)) continue;
+      if (x instanceof Float32Array && y instanceof Float32Array) {
+        let same = x.length === y.length;
+        if (same) for (let j = 0; j < x.length; j++) { const p = x[j]; const q = y[j]; if (!(p === q || (Number.isNaN(p) && Number.isNaN(q)))) { same = false; break; } }
+        if (same) continue;
+      }
+      return false;
+    }
+    return true;
+  }
+  const STYLE_FIELD_PROPS = [
+    'aspect-ratio', 'vertical-align', 'text-overflow', 'align-self', 'align-content', 'order',
+    'table-layout', 'border-collapse', 'border-spacing', 'caption-side', 'empty-cells',
+    'margin', 'margin-top', 'margin-right', 'margin-bottom', 'margin-left',
+  ];
+  function propNameOf(s) {
+    return String(s).trim().toLowerCase().replace(/!important\s*$/, '').trim();
+  }
+  function styleFieldsHash(source, depth) {
+    if (source == null || depth > 4) return '';
+    if (typeof source === 'string') {
+      if (!source) return '';
+      const decls = source.split(';');
+      let out = '';
+      for (let i = 0; i < decls.length; i++) {
+        const idx = decls[i].indexOf(':');
+        if (idx < 0) continue;
+        const prop = propNameOf(decls[i].slice(0, idx));
+        if (STYLE_FIELD_PROPS.indexOf(prop) < 0) continue;
+        const val = decls[i].slice(idx + 1).trim();
+        if (val) out += prop + '=' + val + ';';
+      }
+      return out;
+    }
+    if (typeof source !== 'object') {
+      if (typeof source === 'number' || typeof source === 'boolean') return String(source);
+      return '';
+    }
+    let out = '';
+    const directKeys = [
+      'aspectRatio', 'aspect-ratio', 'verticalAlign', 'vertical-align', 'pseudoVerticalAlign',
+      'textOverflow', 'text-overflow', 'alignSelf', 'align-self', 'alignContent', 'align-content',
+      'order', 'tableLayout', 'table-layout', 'borderCollapse', 'border-collapse', 'borderSpacing',
+      'border-spacing', 'captionSide', 'caption-side', 'emptyCells', 'empty-cells',
+    ];
+    for (let i = 0; i < directKeys.length; i++) {
+      const key = directKeys[i];
+      const v = safeGet(source, key);
+      if (v !== undefined && v !== null && v !== '') out += key + '=' + styleFieldsHash(v, depth + 1) + ';';
+    }
+    for (let i = 0; i < STYLE_FIELD_PROPS.length; i++) {
+      const gp = safeGet(source, 'getPropertyValue');
+      if (typeof gp === 'function') {
+        try {
+          const v = gp.call(source, STYLE_FIELD_PROPS[i]);
+          if (typeof v === 'string' && v.trim()) out += STYLE_FIELD_PROPS[i] + '=' + v + ';';
+        } catch (_e) { /* ignore */ }
+      }
+    }
+    const css = safeGet(source, 'cssText');
+    if (typeof css === 'string' && css) out += styleFieldsHash(css, depth + 1);
+    return out;
+  }
+  function styleFieldsOfNode(node, record, nodes) {
+    const srcs = [record, safeGet(node, 'style'), safeGet(node, 'styleRecord'), safeGet(node, 'record')];
+    let out = '';
+    for (let i = 0; i < srcs.length; i++) {
+      const s = srcs[i];
+      if (s === record && isStyleRecordLike(s)) {
+        out += styleFieldsHash(s, 0);
+      } else if (s != null) {
+        out += styleFieldsHash(s, 0);
+      }
+    }
+    const extraKeys = [
+      'pseudoAspectRatio', 'aspectRatio', 'pseudoVerticalAlign', 'verticalAlign',
+      'alignSelf', 'alignContent', 'order', 'tableStyle',
+      'naturalWidth', 'naturalHeight',
+    ];
+    for (let i = 0; i < extraKeys.length; i++) {
+      const k = extraKeys[i];
+      const v = safeGet(node, k);
+      if (v !== undefined && v !== null && v !== '') out += k + '=' + styleFieldsHash(v, 1) + ';';
+    }
+    if (node && typeof safeGet(node, 'getAttribute') === 'function') {
+      const names = ['viewbox', 'width', 'height', 'colspan', 'rowspan', 'colSpan', 'rowSpan'];
+      for (let i = 0; i < names.length; i++) {
+        try {
+          const v = node.getAttribute(names[i]);
+          if (v !== null && v !== undefined && v !== '') out += 'attr:' + names[i] + '=' + String(v) + ';';
+        } catch (_e) { /* ignore */ }
+      }
+    }
+    if (nodes) {
+      const maps = [safeGet(node, '_attrs'), safeGet(node, 'attributes')];
+      for (let m = 0; m < maps.length; m++) {
+        const map = maps[m];
+        if (!map || typeof map !== 'object') continue;
+        const keys = safeGet(map, 'keys');
+        if (typeof keys === 'function') {
+          try {
+            for (const k of keys.call(map)) {
+              const lk = String(k).toLowerCase();
+              if (lk === 'viewbox' || lk === 'width' || lk === 'height' || lk === 'colspan' || lk === 'rowspan') {
+                out += 'attrmap:' + lk + '=' + String(map.get(k)) + ';';
+              }
+            }
+          } catch (_e) { /* ignore */ }
+        }
+      }
+    }
+    return out;
+  }
+  function styleGetterOf(callOptions) {
+    const co = callOptions && typeof callOptions === 'object' ? callOptions : {};
+    if (typeof co.getStyleRecord === 'function') return co.getStyleRecord;
+    if (typeof co.styleOf === 'function') return co.styleOf;
+    if (typeof opts.getStyleRecord === 'function') return opts.getStyleRecord;
+    if (typeof opts.styleOf === 'function') return opts.styleOf;
+    return null;
+  }
+  function defaultRecordOf(node) {
+    const keys = ['styleRecord', 'record', 'style'];
+    for (let i = 0; i < keys.length; i++) {
+      const cand = safeGet(node, keys[i]);
+      if (isStyleRecordLike(cand)) return cand;
+    }
+    return null;
+  }
+  function recordFor(node, getter) {
+    if (getter) {
+      try { return getter(node); } catch (_e) { return undefined; }
+    }
+    return defaultRecordOf(node);
+  }
+  const HOOK_NAMES = [
+    'getFlexBasis', 'getGridStyle', 'getMarginAuto', 'getVerticalAlign', 'getAspectRatio',
+    'getIntrinsicSize', 'getFlexStyle', 'getAlignSelf', 'getAlignContent', 'getFlexOrder',
+    'getTableStyle', 'getTableSpan', 'getTextOverflow', 'getPseudoStyle', 'getPseudoBox',
+    'getPseudoContent', 'getRootFontSize',
+  ];
+  function effectiveHook(callOptions, name) {
+    const co = callOptions && typeof callOptions === 'object' ? callOptions : {};
+    const v = safeGet(co, name);
+    return typeof v === 'function' ? v : null;
+  }
+  function viewportOf(callOptions) {
+    const co = callOptions && typeof callOptions === 'object' ? callOptions : {};
+    const vp = safeGet(co, 'viewport');
+    if (!vp || typeof vp !== 'object') return null;
+    return { width: Number(vp.width), height: Number(vp.height), scrollX: Number(vp.scrollX), scrollY: Number(vp.scrollY) };
+  }
+  function rootFontSizeOf(callOptions) {
+    const co = callOptions && typeof callOptions === 'object' ? callOptions : {};
+    const v = safeGet(co, 'rootFontSize');
+    if (v !== undefined && v !== null) {
+      const n = Number(v);
+      return n;
+    }
+    return undefined;
+  }
+  function textOverflowDefaultOf(callOptions) {
+    const co = callOptions && typeof callOptions === 'object' ? callOptions : {};
+    return safeGet(co, 'textOverflow');
+  }
+  function sideTablesKey(callOptions) {
+    const co = callOptions && typeof callOptions === 'object' ? callOptions : {};
+    const getFn = safeGet(co, 'getSideTables');
+    const direct = safeGet(co, 'sideTables');
+    const eGet = typeof getFn === 'function' ? getFn : (typeof opts.getSideTables === 'function' ? opts.getSideTables : null);
+    const eDirect = direct !== undefined ? direct : (opts.sideTables !== undefined ? opts.sideTables : null);
+    let holder = null;
+    if (eGet) {
+      try { holder = eGet(); } catch (_e) { return { holder: null, desc: 'err' }; }
+    } else if (eDirect !== undefined) {
+      holder = eDirect;
+    }
+    if (holder && typeof holder === 'object') {
+      try { holder = holder.transforms !== undefined ? holder.transforms : holder.transform; } catch (_e) { holder = null; }
+    }
+    if (holder && typeof holder === 'function') {
+      try { holder = holder(); } catch (_e) { return { holder: null, desc: 'err' }; }
+    }
+    return { holder: holder != null ? holder : null, desc: '' };
+  }
+  function refsUsedBy(refs, cachedRefs) {
+    const used = new Set();
+    for (let i = 0; i < refs.length; i++) {
+      const r = refs[i];
+      if (typeof r === 'number' && Number.isFinite(r) && r >= 0 && r !== AUX_NONE) used.add(r);
+    }
+    for (let i = 0; i < cachedRefs.length; i++) {
+      const r = cachedRefs[i];
+      if (typeof r === 'number' && Number.isFinite(r) && r >= 0 && r !== AUX_NONE) used.add(r);
+    }
+    return Array.from(used).sort((a, b) => a - b);
+  }
+  function transformEntryDesc(holder, ref) {
+    if (!holder || typeof holder !== 'object') return '';
+    let entry;
+    try {
+      if (Array.isArray(holder) || ArrayBuffer.isView(holder)) entry = holder[ref];
+      else if (typeof holder.get === 'function') entry = holder.get(ref);
+      else if (Object.prototype.hasOwnProperty.call(holder, ref)) entry = holder[ref];
+      else return 'missing';
+    } catch (_e) { return 'err'; }
+    if (!entry || typeof entry !== 'object') return 'none';
+    const num = (v) => (typeof v === 'number' ? v : Number(v));
+    let matrixKey = '';
+    try {
+      const m = entry.matrix !== undefined ? entry.matrix : entry;
+      if (Array.isArray(m) || ArrayBuffer.isView(m)) {
+        matrixKey = '';
+        for (let i = 0; i < 6; i++) matrixKey += num(m[i]) + ',';
+      } else {
+        matrixKey = 'obj';
+      }
+    } catch (_e) { return 'err'; }
+    const pair = (v) => {
+      if (!v || typeof v !== 'object') return '';
+      try { return num(v[0]) + ',' + num(v[1]); } catch (_e2) { return 'err'; }
+    };
+    let extra = '';
+    try {
+      extra = String(num(entry.pctX)) + ',' + String(num(entry.pctY));
+    } catch (_e) { extra = 'err'; }
+    return matrixKey + '|' + pair(safeGet(entry, 'pctW')) + '|' + pair(safeGet(entry, 'pctH')) + '|' + extra;
+  }
+  function cacheKeyParts(rootNode, callOptions, nodes, getter) {
+    const co = callOptions && typeof callOptions === 'object' ? callOptions : {};
+    const vp = viewportOf(co);
+    const hooks = {};
+    for (let i = 0; i < HOOK_NAMES.length; i++) hooks[HOOK_NAMES[i]] = effectiveHook(co, HOOK_NAMES[i]);
+    const meas = typeof safeGet(co, 'measureTextRun') === 'function' ? co.measureTextRun : (typeof opts.measureTextRun === 'function' ? opts.measureTextRun : null);
+    const rfs = rootFontSizeOf(co);
+    const tod = textOverflowDefaultOf(co);
+    const st = sideTablesKey(co);
+    const fps = [];
+    for (let i = 0; i < nodes.length; i++) {
+      const node = nodes[i];
+      const rec = recordFor(node, getter);
+      const text = isTextLike(node) ? nodeTextOf(node) : null;
+      const fields = styleFieldsOfNode(node, rec, true);
+      fps.push({ node, rec, fp: recordFingerprint(rec, text, fields) });
+    }
+    return { vp, hooks, meas, rfs, tod, st, fps };
+  }
+  function dirtyHinted(callOptions) {
+    const co = callOptions && typeof callOptions === 'object' ? callOptions : {};
+    const d = safeGet(co, 'dirtyNodes');
+    return !!(d && typeof d.length === 'number' && d.length > 0);
+  }
+  function canReuse(cached, fresh) {
+    if (!cached || !fresh || !cached.vp || !fresh.vp) return false;
+    const numEq = (a, b) => a === b || (Number.isNaN(a) && Number.isNaN(b));
+    if (!numEq(cached.vp.width, fresh.vp.width)) return false;
+    if (!numEq(cached.vp.height, fresh.vp.height)) return false;
+    if (!numEq(cached.vp.scrollX, fresh.vp.scrollX)) return false;
+    if (!numEq(cached.vp.scrollY, fresh.vp.scrollY)) return false;
+    if (cached.meas !== fresh.meas) return false;
+    if (cached.rfs !== fresh.rfs) return false;
+    if (cached.tod !== fresh.tod) return false;
+    for (let i = 0; i < HOOK_NAMES.length; i++) {
+      if (cached.hooks[HOOK_NAMES[i]] !== fresh.hooks[HOOK_NAMES[i]]) return false;
+    }
+    if (cached.fps.length !== fresh.fps.length) return false;
+    for (let i = 0; i < cached.fps.length; i++) {
+      if (cached.fps[i].node !== fresh.fps[i].node) return false;
+    }
+    const refs = refsUsedBy(
+      cached.fps.map((f) => { try { return f.fp ? f.fp[STYLE_U32.TRANSFORM_REF] : null; } catch (_e) { return null; } }),
+      fresh.fps.map((f) => { try { return f.fp ? f.fp[STYLE_U32.TRANSFORM_REF] : null; } catch (_e) { return null; } })
+    );
+    for (let i = 0; i < refs.length; i++) {
+      const ref = refs[i];
+      const a = transformEntryDesc(cached.st.holder, ref);
+      const b = transformEntryDesc(fresh.st.holder, ref);
+      if (a !== b) return false;
+    }
+    for (let i = 0; i < cached.fps.length; i++) {
+      if (!partsEqual(cached.fps[i].fp, fresh.fps[i].fp)) return false;
+    }
+    return true;
+  }
+  function canonicalKeyOf(node) {
+    if (!node || typeof node !== 'object') return null;
+    let k = keyByNode.get(node);
+    if (k !== undefined) return k;
+    const id = safeGet(node, 'nodeId');
+    if (typeof id === 'number' && Number.isInteger(id)) {
+      k = 'id:' + id;
+    } else {
+      k = 'ref:' + (nextKey++);
+    }
+    keyByNode.set(node, k);
+    if (!nodeByKey.has(k)) nodeByKey.set(k, node);
+    return k;
+  }
+  function boxKeyOf(node, map) {
+    if (!node || typeof node !== 'object') return null;
+    if (map && typeof map.has === 'function' && map.has(node)) return canonicalKeyOf(node);
+    const id = safeGet(node, 'nodeId');
+    if (typeof id === 'number' && Number.isInteger(id)) return 'id:' + id;
+    return canonicalKeyOf(node);
+  }
+  function findBoxBy(map, lookupNode) {
+    if (!map || typeof map.get !== 'function') return null;
+    if (lookupNode && typeof lookupNode === 'object') {
+      if (typeof map.has === 'function' && map.has(lookupNode)) return map.get(lookupNode);
+      const id = safeGet(lookupNode, 'nodeId');
+      if (typeof id === 'number' && Number.isInteger(id)) {
+        for (const [n, box] of map) {
+          if (safeGet(n, 'nodeId') === id) return box;
+        }
+      }
+    }
+    return null;
+  }
+  function buildLookupIndex(result) {
+    const byKey = new Map();
+    if (result && result.nodes && typeof result.nodes.forEach === 'function') {
+      result.nodes.forEach((box, node) => {
+        if (!node || typeof node !== 'object') return;
+        const k = boxKeyOf(node, result.nodes);
+        byKey.set(k, box);
+      });
+    }
+    const byId = new Map();
+    if (result && result.nodes) {
+      for (const node of result.nodes.keys()) {
+        const id = safeGet(node, 'nodeId');
+        if (typeof id === 'number' && Number.isInteger(id) && !byId.has(id)) byId.set(id, node);
+      }
+    }
+    return { byKey, byId };
+  }
+  function resolveCanonical(node) {
+    if (!node || typeof node !== 'object') return null;
+    const id = safeGet(node, 'nodeId');
+    if (typeof id === 'number' && Number.isInteger(id)) {
+      const hit = nodeByKey.get('id:' + id);
+      if (hit) return hit;
+    }
+    const k = keyByNode.get(node);
+    if (k) {
+      const hit = nodeByKey.get(k);
+      if (hit) return hit;
+    }
+    return node;
+  }
+  function getLayoutBox(node) {
+    if (!lastResult || !node || typeof node !== 'object') return null;
+    const target = resolveCanonical(node);
+    const idx = cache && cache.index;
+    if (idx) {
+      const direct = idx.byKey.get(boxKeyOf(target, lastResult.nodes));
+      if (direct !== undefined) return direct;
+      const id = safeGet(target, 'nodeId');
+      if (typeof id === 'number' && Number.isInteger(id)) {
+        const mapped = idx.byId.get(id);
+        if (mapped && lastResult.nodes.has(mapped)) return lastResult.nodes.get(mapped);
+      }
+    }
+    return findBoxBy(lastResult.nodes, target);
+  }
+  function layoutBoxes() {
+    const out = new Map();
+    if (!lastResult || !lastResult.nodes) return out;
+    for (const [node, box] of lastResult.nodes) {
+      if (!node || typeof node !== 'object') continue;
+      const canonical = resolveCanonical(node) || node;
+      out.set(canonical, box);
+      out.set(node, box);
+      const id = safeGet(node, 'nodeId');
+      if (typeof id === 'number' && Number.isInteger(id)) {
+        const prior = nodeByKey.get('id:' + id);
+        if (prior) out.set(prior, box);
+      }
+    }
+    return out;
+  }
+  function invalidateCache() {
+    cache = null;
+    lastResult = null;
+    lastRoot = null;
+    lastRootWasText = false;
+    lastStats = null;
+  }
+  function runLayout(rootNode, callOptions) {
+    const co = callOptions && typeof callOptions === 'object' ? callOptions : {};
+    const getter = styleGetterOf(co);
+    if (!rootNode || typeof rootNode !== 'object') {
+      const res = js.layoutTree(rootNode, co);
+      lastResult = null;
+      cache = null;
+      return res;
+    }
+    const textRoot = isTextLike(rootNode);
+    const nodes = collectNodes(rootNode);
+    const fresh = cacheKeyParts(rootNode, co, nodes, getter);
+    const forced = dirtyHinted(co);
+    if (cache && cache.root === rootNode && !forced && canReuse(cache.parts, fresh)) {
+      cacheHits += 1;
+      return { res: cache.result, hit: true };
+    }
+    if (forced) dirtyForced += 1;
+    cacheMisses += 1;
+    const res = js.layoutTree(rootNode, co);
+    const wrapped = {
       nodes: res.nodes,
       pseudos: res.pseudos,
       sticky: res.sticky,
       source: LAYOUT_ENGINE_SOURCE,
       stats: res.stats,
     };
+    const index = buildLookupIndex(wrapped);
+    cache = { root: rootNode, parts: fresh, result: wrapped, index };
+    lastResult = wrapped;
+    lastRoot = rootNode;
+    lastRootWasText = textRoot;
+    lastStats = res.stats;
+    return { res: wrapped, hit: false };
+  }
+  function layoutTree(rootNode, callOptions = {}) {
+    const r = runLayout(rootNode, callOptions);
+    return r && r.res !== undefined ? r.res : r;
   }
 
   function layoutPseudos(rootNode, callOptions = {}) {
-    return js.layoutTree(rootNode, callOptions).pseudos;
+    return layoutTree(rootNode, callOptions).pseudos;
   }
 
   function layoutSticky(rootNode, callOptions = {}) {
-    return js.layoutTree(rootNode, callOptions).sticky;
+    return layoutTree(rootNode, callOptions).sticky;
   }
 
   return {
@@ -238,11 +760,26 @@ export function createLayoutEngine(options = {}) {
     layoutTree,
     layoutPseudos,
     layoutSticky,
+    getLayoutBox,
+    layoutBoxes,
+    layoutOf: getLayoutBox,
+    invalidateCache,
     getStats() {
-      return js.getStats();
+      const s = js.getStats();
+      return {
+        nodeCount: s.nodeCount,
+        measuredTextNodes: s.measuredTextNodes,
+        layoutPasses: s.layoutPasses,
+        cacheHits,
+        cacheMisses,
+        dirtyForced,
+      };
     },
     resetStats() {
       js.resetStats();
+      cacheHits = 0;
+      cacheMisses = 0;
+      dirtyForced = 0;
     },
     getCapabilities() {
       return {
