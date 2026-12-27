@@ -392,6 +392,115 @@ test('M868 table dispatch never calls options.getGridStyle', () => {
   assertRect(res, td1, [0, 0, 200, 10]);
 });
 
+test('M868 r3 (P2-1): overflow:hidden row scrollWidth ignores later wider rows', () => {
+  const wide = el({ width: 500, height: 10 });
+  const td2 = el({ display: 'table-cell', width: 200 }, [wide]);
+  const row2 = el({ display: 'table-row' }, [td2]);
+  const inner1 = el({ width: 10, height: 10 });
+  const td1 = el({ display: 'table-cell', width: 200 }, [inner1]);
+  const row1 = el({ display: 'table-row', overflow: 'hidden' }, [td1]);
+  const table = el({ display: 'table', width: 200 }, [row1, row2]);
+  const root = el({ width: 300 }, [table]);
+  const res = layout(root);
+  assertRect(res, wide, [0, 10, 500, 10], 'second-row child overflows the 200px table');
+  assert.equal(res.nodes.get(row1).scrollWidth, 200, 'first row keeps its own (fitting) scrollWidth');
+  assert.deepEqual(res.nodes.get(td1).clipRect, [0, 0, 200, 10], 'cell clip stays at the row padding box');
+  // Positive control: a row whose own content is wide still reports its overflow.
+  const ownWide = el({ width: 500, height: 10 });
+  const wtd = el({ display: 'table-cell', width: 200 }, [ownWide]);
+  const wrow = el({ display: 'table-row', overflow: 'hidden' }, [wtd]);
+  const wtable = el({ display: 'table', width: 200 }, [wrow]);
+  const wroot = el({ width: 300 }, [wtable]);
+  const wres = layout(wroot);
+  assert.equal(wres.nodes.get(wrow).scrollWidth, 500, 'own wide content still drives scrollWidth');
+});
+
+test('M868 r3 (P2-1): overflow:hidden thead scrollWidth ignores a wider tbody', () => {
+  const head = el({ width: 10, height: 10 });
+  const htd = el({ display: 'table-cell', width: 200 }, [head]);
+  const thead = el({ display: 'table-header-group', overflow: 'hidden' }, [el({ display: 'table-row' }, [htd])]);
+  const wideBody = el({ width: 500, height: 10 });
+  const btd = el({ display: 'table-cell', width: 200 }, [wideBody]);
+  const tbody = el({ display: 'table-row-group' }, [el({ display: 'table-row' }, [btd])]);
+  const table = el({ display: 'table', width: 200 }, [thead, tbody]);
+  const root = el({ width: 300 }, [table]);
+  const res = layout(root);
+  assertRect(res, wideBody, [0, 10, 500, 10], 'tbody child overflows the 200px table');
+  assert.equal(res.nodes.get(thead).scrollWidth, 200, 'thead keeps its own (fitting) scrollWidth');
+  assert.deepEqual(res.nodes.get(htd).clipRect, [0, 0, 200, 10], 'header cell inherits the group padding-box clip');
+});
+
+test('M868 r3 (P2-2 KEEP): engine-level M844 flex hooks forwarded by createLayoutEngine', () => {
+  // getAlignSelf: engine-level flex-end moves the item to the cross end;
+  // a default engine (no hooks) leaves it at flex-start.
+  {
+    const a = el({ width: 50, height: 20 });
+    const b = el({ width: 50, height: 20 });
+    const root = el({ display: 'flex', width: 200, height: 80, alignItems: 'flex-start' }, [a, b]);
+    const engine = createLayoutEngine({ getAlignSelf: (n) => (n === b ? 'flex-end' : undefined) });
+    const res = engine.layoutTree(root, { getStyleRecord, viewport: { width: 800, height: 600 } });
+    assertRect(res, a, [0, 0, 50, 20]);
+    assertRect(res, b, [50, 60, 50, 20], 'engine-level getAlignSelf flex-end moves the item');
+  }
+  {
+    const a = el({ width: 50, height: 20 });
+    const b = el({ width: 50, height: 20 });
+    const root = el({ display: 'flex', width: 200, height: 80, alignItems: 'flex-start' }, [a, b]);
+    const engine = createLayoutEngine();
+    const res = engine.layoutTree(root, { getStyleRecord, viewport: { width: 800, height: 600 } });
+    assertRect(res, b, [50, 0, 50, 20], 'default engine keeps flex-start (no hooks forwarded means no change)');
+  }
+  // getFlexStyle: engine-level alignSelf stretch stretches an auto-height item.
+  {
+    const a = el({ width: 50 }, [el({ height: 20 })]);
+    const b = el({ width: 50, height: 20 });
+    const root = el({ display: 'flex', width: 200, height: 80, alignItems: 'flex-start' }, [a, b]);
+    const engine = createLayoutEngine({
+      getFlexStyle: (n) => (n === a ? { alignSelf: 'stretch' } : null),
+    });
+    const res = engine.layoutTree(root, { getStyleRecord, viewport: { width: 800, height: 600 } });
+    assertRect(res, a, [0, 0, 50, 80], 'engine-level getFlexStyle stretch applies');
+    assertRect(res, b, [50, 0, 50, 20]);
+  }
+  // getAlignContent: engine-level flex-end packs wrapped lines at the cross end.
+  {
+    const a = el({ width: 60, height: 20 });
+    const b = el({ width: 60, height: 20 });
+    const root = el({
+      display: 'flex', flexWrap: 'wrap', width: 100, height: 100, alignItems: 'flex-start',
+    }, [a, b]);
+    const engine = createLayoutEngine({
+      getAlignContent: (n) => (n === root ? 'flex-end' : undefined),
+    });
+    const res = engine.layoutTree(root, { getStyleRecord, viewport: { width: 800, height: 600 } });
+    assertRect(res, a, [0, 60, 60, 20], 'engine-level getAlignContent applies');
+    assertRect(res, b, [0, 80, 60, 20]);
+  }
+  // getFlexOrder: engine-level order reorders the main axis.
+  {
+    const a = el({ width: 50, height: 10 });
+    const b = el({ width: 50, height: 10 });
+    const root = el({ display: 'flex', width: 300, alignItems: 'flex-start' }, [a, b]);
+    const engine = createLayoutEngine({ getFlexOrder: (n) => (n === a ? 1 : 0) });
+    const res = engine.layoutTree(root, { getStyleRecord, viewport: { width: 800, height: 600 } });
+    assertRect(res, a, [50, 0, 50, 10], 'engine-level getFlexOrder applies');
+    assertRect(res, b, [0, 0, 50, 10]);
+  }
+  // Per-call getAlignSelf still wins over the engine-level default.
+  {
+    const a = el({ width: 50, height: 20 });
+    const b = el({ width: 50, height: 20 });
+    const root = el({ display: 'flex', width: 200, height: 80, alignItems: 'flex-start' }, [a, b]);
+    const engine = createLayoutEngine({ getAlignSelf: () => 'flex-end' });
+    const res = engine.layoutTree(root, {
+      getStyleRecord,
+      viewport: { width: 800, height: 600 },
+      getAlignSelf: () => undefined,
+    });
+    assertRect(res, b, [50, 0, 50, 20], 'per-call hook overrides the engine-level default');
+  }
+});
+
 test('M868 layoutTree standalone export honors table hooks', () => {
   const td1 = el({ display: 'table-cell', width: 100, height: 10 }, [el({ width: 10, height: 10 })]);
   const td2 = el({ display: 'table-cell', width: 80, height: 15 }, [el({ width: 10, height: 15 })]);

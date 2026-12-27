@@ -3995,7 +3995,28 @@ function makeTableBox(env, node, S) {
 // boxes are final at creation. Cell/caption layout (and any descendant
 // pendingAbs promotion) happens afterwards; clip/scroll targets derive from
 // record order (cells push into the table frame), tracked via startIndex.
+// M868 r3 (P2-1): each entry's scan is bounded to its own record span — a row
+// ends at the next entry box in record order (cells of the following rows
+// must not inflate an earlier row's scroll geometry), a group ends at its
+// last row's end. Entry endIdx values are filled in declaration order below
+// (a group's last row is the entry declared last within that group).
 function completeTableBoxes(env, entries) {
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    entry.endIdx = i + 1 < entries.length ? entries[i + 1].startIdx : env.records.length;
+  }
+  // Groups wrap their rows: a group entry is declared immediately before its
+  // rows, so its span ends where its last consecutive row ends.
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    if (entry.kind !== 'group') continue;
+    let last = i;
+    for (let k = i + 1; k < entries.length; k++) {
+      if (entries[k].kind !== 'row' || entries[k].group !== entry.group) break;
+      last = k;
+    }
+    if (last > i) entry.endIdx = entries[last].endIdx;
+  }
   for (let i = 0; i < entries.length; i++) {
     const entry = entries[i];
     const box = entry.box;
@@ -4004,7 +4025,8 @@ function completeTableBoxes(env, entries) {
     const pbH = Math.max(0, box.h - E.borT - E.borB);
     box.paddingBox = [box.x + E.borL, box.y + E.borT, pbW, pbH];
     let childMax = -Infinity;
-    for (let j = entry.startIdx + 1; j < env.records.length; j++) {
+    const scanEnd = entry.endIdx === undefined ? env.records.length : entry.endIdx;
+    for (let j = entry.startIdx + 1; j < scanEnd; j++) {
       const r = env.records[j];
       const contrib = r.clipsSelf ? r.x + r.w : r.scrollRight;
       if (contrib > childMax) childMax = contrib;
@@ -4205,7 +4227,7 @@ function layoutTableContent(env, containerNode, containerS, contentX, contentY, 
     box.contentW = Math.max(0, contentW - E.padH - E.borH);
     box.contentH = Math.max(0, box.h - E.padV - E.borV);
     groupBoxes.set(g, box);
-    tableBoxEntries.push({ box, edges: E, startIdx: env.records.indexOf(box) });
+    tableBoxEntries.push({ box, edges: E, kind: 'group', group: g, startIdx: env.records.indexOf(box) });
     return box;
   };
   const ensureRowBox = (placement) => {
@@ -4224,7 +4246,7 @@ function layoutTableContent(env, containerNode, containerS, contentX, contentY, 
     box.contentW = Math.max(0, contentW - E.padH - E.borH);
     box.contentH = Math.max(0, box.h - E.padV - E.borV);
     rowBoxes.set(r, box);
-    tableBoxEntries.push({ box, edges: E, startIdx: env.records.indexOf(box) });
+    tableBoxEntries.push({ box, edges: E, kind: 'row', group: placement.group, startIdx: env.records.indexOf(box) });
     return box;
   };
   const rowBaselines = new Map();
