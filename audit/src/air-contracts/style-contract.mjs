@@ -75,7 +75,9 @@ export const BORDER_STYLE = Object.freeze({
  * transform-origin 的旁路语义枚举（shape 契约见 ./side-records.mjs）。
  * 0 表示未声明，回退 CSS 默认 50% 50% 盒中心；它不是 top-left 的表达。
  * 单关键字条目（TOP_LEFT 等 1..9）对应 keywords 对的一种写法，LENGTH_PAIR
- * 对应 lengths 对；整数值只为二进制侧表预留编号，当前 JS 侧表用字符串 kind。
+ * 对应 lengths 对；整数值只为二进制侧表预留编号。JS 侧契约与 air-input
+ * resolveTransformOrigin 的实际输出形对齐，是已解析的盒内像素 `{ x, y }`
+ * （有限数），而不是这些枚举整数。
  */
 export const TRANSFORM_ORIGIN = Object.freeze({
   DEFAULT_CENTER: 0,
@@ -103,10 +105,11 @@ export const GRID_AUTO_FLOW = Object.freeze({
 });
 
 /**
- * Grid 轨道类型的旁路枚举：键 ↔ air-style values.mjs parseSingleTrack 的
- * type 字符串逐一对应（length/fr/auto/min-content/max-content/minmax/
- * fit-content/repeat/line-names）。JS 侧表记录仍用 type 字符串，本枚举只为
- * 二进制侧表预留整数编号。
+ * Grid 轨道类型的旁路枚举：键 ↔ air-style values.mjs parseSingleTrack /
+ * parseGridTrackList 的 type 字符串逐一对应（length/fr/auto/min-content/
+ * max-content/minmax/fit-content/repeat/line-names）。JS 侧表记录仍用 type
+ * 字符串，本枚举只为二进制侧表预留整数编号；side-records 导出
+ * GRID_TRACK_KIND_NAMES 并由 validateAllContracts 校验与本枚举 1:1 对应。
  */
 export const GRID_TRACK_KIND = Object.freeze({
   LENGTH: 0,

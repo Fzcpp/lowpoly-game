@@ -40,15 +40,20 @@ import {
   ANIMATION_FIELDS,
   BOX_EXTRAS_FIELDS,
   GRID_STYLE_FIELDS,
+  GRID_TRACK_KIND_NAMES,
   TEXT_STROKE_COLOR_FIELDS,
+  TEXT_STROKE_DEFAULT,
   TEXT_STROKE_FIELDS,
   TRANSFORM_ORIGIN_BOX_EXTRAS_FIELD,
   TRANSFORM_ORIGIN_FIELDS,
+  TRANSITION_DEFAULT,
+  TRANSITION_FIELDS,
   validateAnimationRecord,
   validateBoxExtrasRecord,
   validateGridStyleRecord,
   validateTextStrokeRecord,
   validateTransformOriginRecord,
+  validateTransitionRecord,
 } from './side-records.mjs';
 import { INSTANCE_ATTRIBS, INSTANCE_STRIDE_BYTES, INSTANCE_STRIDE_FLOATS, QUAD_ATTRIB, RENDER_KIND } from './instance-layout.mjs';
 import { PLATFORM_METHODS } from './platform-contract.mjs';
@@ -93,6 +98,118 @@ function checkBitmask(obj, label, errors) {
   }
 }
 
+/**
+ * 校验旁路侧表契约自身的自洽性（字段表、枚举映射、规范形接受度）。
+ * 默认使用模块实际导出的常量；可选 overrides 仅供契约测试注入变异以覆盖
+ * 负分支（生产路径 validateAllContracts 不传参数）。
+ *
+ * @param {{
+ *   fields?: Record<string, readonly string[]>,
+ *   boxExtrasFields?: readonly string[],
+ *   transformOriginSlot?: string,
+ *   trackKindNames?: Record<string, number>,
+ *   validators?: Record<string, Function>,
+ * }} [overrides]
+ * @returns {{ ok: boolean, errors: string[] }}
+ */
+export function validateSideRecordContracts(overrides) {
+  const opts = overrides && typeof overrides === 'object' ? overrides : {};
+  const fields = opts.fields && typeof opts.fields === 'object' ? opts.fields : {};
+  const fieldLists = {
+    TEXT_STROKE_FIELDS: fields.TEXT_STROKE_FIELDS !== undefined ? fields.TEXT_STROKE_FIELDS : TEXT_STROKE_FIELDS,
+    TEXT_STROKE_COLOR_FIELDS: fields.TEXT_STROKE_COLOR_FIELDS !== undefined ? fields.TEXT_STROKE_COLOR_FIELDS : TEXT_STROKE_COLOR_FIELDS,
+    ANIMATION_FIELDS: fields.ANIMATION_FIELDS !== undefined ? fields.ANIMATION_FIELDS : ANIMATION_FIELDS,
+    TRANSITION_FIELDS: fields.TRANSITION_FIELDS !== undefined ? fields.TRANSITION_FIELDS : TRANSITION_FIELDS,
+    TRANSFORM_ORIGIN_FIELDS: fields.TRANSFORM_ORIGIN_FIELDS !== undefined ? fields.TRANSFORM_ORIGIN_FIELDS : TRANSFORM_ORIGIN_FIELDS,
+    GRID_STYLE_FIELDS: fields.GRID_STYLE_FIELDS !== undefined ? fields.GRID_STYLE_FIELDS : GRID_STYLE_FIELDS,
+  };
+  const boxExtrasFields = opts.boxExtrasFields !== undefined ? opts.boxExtrasFields : BOX_EXTRAS_FIELDS;
+  const transformOriginSlot = opts.transformOriginSlot !== undefined ? opts.transformOriginSlot : TRANSFORM_ORIGIN_BOX_EXTRAS_FIELD;
+  const trackKindNames = opts.trackKindNames !== undefined ? opts.trackKindNames : GRID_TRACK_KIND_NAMES;
+  const injected = opts.validators && typeof opts.validators === 'object' ? opts.validators : {};
+  const validators = {
+    validateTextStrokeRecord,
+    validateAnimationRecord,
+    validateTransitionRecord,
+    validateTransformOriginRecord,
+    validateGridStyleRecord,
+    validateBoxExtrasRecord,
+    ...injected,
+  };
+  const errors = [];
+
+  for (const [name, list] of Object.entries(fieldLists)) {
+    if (!Array.isArray(list)) {
+      errors.push(`${name} must be an array`);
+      continue;
+    }
+    if (new Set(list).size !== list.length) errors.push(`${name} has duplicate field names`);
+    for (const field of list) {
+      if (typeof field !== 'string' || field === '') errors.push(`${name} has a non-string or empty field name`);
+    }
+  }
+  const boxList = Array.isArray(boxExtrasFields) ? boxExtrasFields : [];
+  for (const required of ['textStroke', 'animation', 'transition']) {
+    if (!boxList.includes(required)) errors.push(`BOX_EXTRAS_FIELDS must declare ${required}`);
+  }
+  if (transformOriginSlot !== 'transformOrigin' || boxList.includes(transformOriginSlot)) {
+    errors.push('TRANSFORM_ORIGIN_BOX_EXTRAS_FIELD must be the additive transformOrigin slot outside BOX_EXTRAS_FIELDS');
+  }
+  if (Array.isArray(fieldLists.TRANSITION_FIELDS) && Array.isArray(fieldLists.ANIMATION_FIELDS)) {
+    if (!fieldLists.TRANSITION_FIELDS.includes('property')) errors.push('TRANSITION_FIELDS must include property');
+    for (const field of fieldLists.TRANSITION_FIELDS) {
+      if (field !== 'property' && !fieldLists.ANIMATION_FIELDS.includes(field)) {
+        errors.push(`TRANSITION_FIELDS.${String(field)} must be shared with ANIMATION_FIELDS`);
+      }
+    }
+  }
+  const kindEntries = trackKindNames && typeof trackKindNames === 'object' ? Object.entries(trackKindNames) : [];
+  const enumEntries = Object.entries(GRID_TRACK_KIND);
+  const enumValues = new Set(Object.values(GRID_TRACK_KIND));
+  if (kindEntries.length !== enumEntries.length) {
+    errors.push('GRID_TRACK_KIND_NAMES must map GRID_TRACK_KIND 1:1');
+  } else {
+    const seenNames = new Set();
+    const seenValues = new Set();
+    for (const [enumKey, enumValue] of enumEntries) {
+      const expectedName = enumKey.toLowerCase().replace(/_/g, '-');
+      if (!Object.prototype.hasOwnProperty.call(trackKindNames, expectedName)) {
+        errors.push(`GRID_TRACK_KIND_NAMES missing ${expectedName} for GRID_TRACK_KIND.${enumKey}`);
+        continue;
+      }
+      seenNames.add(expectedName);
+      if (trackKindNames[expectedName] !== enumValue) {
+        errors.push(`GRID_TRACK_KIND_NAMES.${expectedName} does not match GRID_TRACK_KIND.${enumKey}`);
+      }
+      seenValues.add(trackKindNames[expectedName]);
+    }
+    if (seenValues.size !== enumValues.size) {
+      errors.push('GRID_TRACK_KIND_NAMES must cover every GRID_TRACK_KIND value exactly once');
+    }
+    for (const key of Object.keys(trackKindNames)) {
+      if (!seenNames.has(key)) errors.push(`GRID_TRACK_KIND_NAMES has unexpected entry ${key}`);
+    }
+  }
+  const canonicalChecks = [
+    ['validateTextStrokeRecord', 'rejects its canonical shape', () => validators.validateTextStrokeRecord(TEXT_STROKE_DEFAULT, { strict: true })],
+    ['validateAnimationRecord', 'rejects its canonical shape', () => validators.validateAnimationRecord({ name: 'fade', duration: 1 }, { strict: true })],
+    ['validateTransitionRecord', 'rejects TRANSITION_DEFAULT in strict mode', () => validators.validateTransitionRecord(TRANSITION_DEFAULT, { strict: true })],
+    ['validateTransformOriginRecord', 'rejects its canonical { x, y } pair', () => validators.validateTransformOriginRecord({ x: 0, y: 0 }, { strict: true })],
+    ['validateGridStyleRecord', 'rejects its canonical shape', () => validators.validateGridStyleRecord({ templateColumns: [{ type: 'length', unit: 'px', value: 100 }] }, { strict: true })],
+    ['validateBoxExtrasRecord', 'rejects its canonical verbatim-string shape', () => validators.validateBoxExtrasRecord({ animation: 'fade 1s', transition: 'opacity .2s' }, { strict: true })],
+  ];
+  for (const [fnName, message, run] of canonicalChecks) {
+    let result;
+    try {
+      result = run();
+    } catch {
+      result = { ok: false };
+    }
+    if (!result || result.ok !== true) errors.push(`${fnName} ${message}`);
+  }
+  return { ok: errors.length === 0, errors };
+}
+
 export function validateAllContracts() {
   const errors = [];
 
@@ -115,28 +232,10 @@ export function validateAllContracts() {
     checkEnumFromZero(en, name, errors);
   }
 
-  // 旁路侧表 shape 契约（text-stroke / animation / transform-origin / grid）：
-  // 只校验字段集自洽与四个校验器对各自默认形的接受度，真实记录仍由调用方校验。
-  for (const [name, fields] of Object.entries({
-    TEXT_STROKE_FIELDS, TEXT_STROKE_COLOR_FIELDS, ANIMATION_FIELDS,
-    TRANSFORM_ORIGIN_FIELDS, GRID_STYLE_FIELDS,
-  })) {
-    if (new Set(fields).size !== fields.length) errors.push(`${name} has duplicate field names`);
-    for (const field of fields) {
-      if (typeof field !== 'string' || field === '') errors.push(`${name} has a non-string or empty field name`);
-    }
-  }
-  if (!BOX_EXTRAS_FIELDS.includes('textStroke') || !BOX_EXTRAS_FIELDS.includes('animation')) {
-    errors.push('BOX_EXTRAS_FIELDS must declare textStroke and animation');
-  }
-  if (TRANSFORM_ORIGIN_BOX_EXTRAS_FIELD !== 'transformOrigin' || BOX_EXTRAS_FIELDS.includes(TRANSFORM_ORIGIN_BOX_EXTRAS_FIELD)) {
-    errors.push('TRANSFORM_ORIGIN_BOX_EXTRAS_FIELD must be the additive transformOrigin slot outside BOX_EXTRAS_FIELDS');
-  }
-  if (!validateTextStrokeRecord({ width: 1, color: { r: 0, g: 0, b: 0, a: 1 } }).ok) errors.push('validateTextStrokeRecord rejects its canonical shape');
-  if (!validateAnimationRecord({ name: 'fade', duration: 1 }).ok) errors.push('validateAnimationRecord rejects its canonical shape');
-  if (!validateTransformOriginRecord({ kind: 'center' }).ok) errors.push('validateTransformOriginRecord rejects kind center');
-  if (!validateGridStyleRecord({ templateColumns: [{ type: 'length', unit: 'px', value: 100 }] }).ok) errors.push('validateGridStyleRecord rejects its canonical shape');
-  if (!validateBoxExtrasRecord({ animation: 'fade 1s' }).ok) errors.push('validateBoxExtrasRecord rejects the verbatim animation string form');
+  // 旁路侧表 shape 契约（text-stroke / animation / transition / transform-origin /
+  // grid）：字段表、枚举映射与规范形接受度自检；真实记录仍由调用方校验。
+  const side = validateSideRecordContracts();
+  for (const e of side.errors) errors.push(e);
 
   const styleIndices = Object.values(STYLE_U32);
   if (styleIndices.length !== STYLE_STRIDE_U32) {

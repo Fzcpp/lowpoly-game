@@ -1,36 +1,59 @@
 /**
- * 旁路侧表 shape 契约（text-stroke / animation / transform-origin / grid）。
+ * 旁路侧表 shape 契约（text-stroke / animation / transition / transform-origin / grid）。
  *
- * StyleRecord 的 80 word / 320B 是冻结 ABI（STYLE_STRIDE_U32===80 由
- * contracts.test.mjs 锁死），没有 transform-origin、text-stroke、animation
- * 或 grid 槽位。这四类语义长期以旁路记录传递，字段集、默认值与格式此前只写在
- * 生产方（air-style）与消费方（air-runtime / air-layout / air-input / air-assembly）
- * 各自的注释里，生产方之间也没有共享的校验。本契约把四个已在用的旁路 shape
- * 钉成可机检的字段集与默认值，四个校验函数只读不写、不做拷贝，返回结构化
- * `{ ok, errors }` 而非抛错（与 diagnostics-contract 的 validateDiagnosticsSnapshot
- * 同型）；未知附加字段不报错，仅当 `options.strict === true` 时才报错。
+ * StyleRecord 的 80 word / 320B 是冻结 ABI（STYLE_STRIDE_U32 由
+ * test/air-contracts/contracts.test.mjs 与多份 air-style 测试锁死），没有
+ * transform-origin、text-stroke、animation 或 grid 槽位。这些语义长期以旁路
+ * 记录传递，字段集、默认值与格式此前只写在生产方（air-style）与消费方
+ * （air-runtime / air-layout / air-input / air-assembly）各自的注释里，生产方之间
+ * 也没有共享校验。本契约把已在用的旁路 shape 钉成可机检的字段集与默认值；校验
+ * 函数只读不写、不做拷贝，返回结构化 `{ ok, errors }` 而非抛错（与
+ * diagnostics-contract 的 validateDiagnosticsSnapshot 同型）；未知附加字段不
+ * 报错，仅当 `options.strict === true` 时才报错。
  *
- * 四个 shape 与生产方的对应关系（本契约不改这些模块，只描述其现行输出）：
+ * 各 shape 与真实生产方的对应关系（本契约不改这些模块，只描述其现行输出）：
  * - textStroke：air-style resolver 的 buildTextStroke 产物，经
  *   StyleResolver#getBoxExtras 暴露为 BoxExtras.textStroke（仅在声明或继承
  *   生效时出现），当前无运行时消费者；颜色 fallback 为元素自身颜色。
- * - animation：同上 BoxExtras.animation / BoxExtras.transition —— 仅是
- *   winning 声明的原文字符串，animation 与 transition 一律以字符串原样交付，
- *   本契约不解释这两个字符串的内部语义。
- * - transformOrigin：air-input 的 normalizeTransformOrigin 输出
- *   `{ kind: 'center'|'keywords'|'lengths', keywords, x, y }`；StyleRecord 只存
- *   TRANSFORM_REF 矩阵句柄，原点不入记录（STYLE_U32 无 origin 槽），走旁路。
+ * - animation / transition（BoxExtras 字段）：resolver getBoxExtras 交付 winning
+ *   声明的原文字符串或 null；air-runtime normalizeBoxExtras 只保留
+ *   `typeof === 'string'` 的值（对象一律归一化为 null）。本契约在 BoxExtras 中
+ *   只接受「字符串或 null」，与生产/消费两端一致。
+ * - animation / transition（结构化记录）：现行生产方不产出结构化记录；本契约
+ *   用 validateAnimationRecord / validateTransitionRecord 固化两份结构化默认形
+ *   （ANIMATION_DEFAULT / TRANSITION_DEFAULT）供后续加性槽位使用，不把结构化
+ *   对象当作 BoxExtras 值。
+ * - transformOrigin：air-input 的 resolveTransformOrigin(raw, box) 把原始
+ *   CSS origin（字符串 / 数组 / {x,y} / null）解析为盒内局部像素
+ *   `{ x, y }`（两个有限数，允许负值/超出盒尺寸）；StyleRecord 只存
+ *   TRANSFORM_REF 矩阵句柄，原点不入记录。本契约校验 resolveTransformOrigin
+ *   的解析结果 `{ x, y }`，不把原始输入形当记录。BoxExtras.transformOrigin 是
+ *   本契约预留的加性槽位名（无现行生产方产出），出现时按 `{ x, y }` 校验。
  * - grid：air-style resolver 的 buildGridStyle 产物，经 getGridStyle 暴露；
  *   air-layout 消费的是 air-assembly adaptGridStyleRecord 转序列化后的原始
- *   CSS 声明形，两形以本契约的的结构化形为准，串形由适配器负责。
+ *   CSS 声明形，本契约只管结构化形，串形由适配器负责。轨道语法逐条镜像
+ *   values.mjs 的 parseSingleTrack / parseGridTrackList / buildGridStyle：
+ *   templateColumns/templateRows 允许 repeat() 与 [line-names]，autoRows/
+ *   autoColumns（kind:'auto'）拒绝二者；行名遵循 GRID_IDENT_RE 并排除
+ *   auto/span 与保留字；auto-fill/auto-fit 重复体与相邻轨道服从固定尺寸规则；
+ *   calc 表达式校验语法合法且非 provablyNegative（本模块不能反向依赖 air-style，
+ *   故内置等价解析器）；对齐字段按属性各自的允许关键字校验；四条 grid line
+ *   校验 normalizeGridLine 的规范输出；autoFlow 只接受解析器规范输出短语。
  *
  * 诚实缺口（本任务不做，后续任务另立）：
  * - @keyframes 规则目前在 air-assembly css-text 的提取阶段被跳过并计数，
  *   本契约不新增 keyframes 字段，animation 只交付引用它的原文字符串。
  * - text-stroke 在 air-runtime 的 normalizeBoxExtras 中被丢弃（无字段），
  *   补消费者需改 air-runtime（不在 M588 scope）。
- * - 记录层加槽（stride 80→N）会打破冻结 ABI 与五处锁死断言，本契约只做旁路，
+ * - 记录层加槽（stride 80→N）会打破冻结 ABI 与多处锁死断言，本契约只做旁路，
  *   不动 STYLE_U32 / STYLE_U32_KIND / writeStyleDefaults。
+ * - 结构化 animation/transition 尚无生产方；它们与 BoxExtras 字符串形之间的
+ *   转换规则不在本契约范围。
+ *
+ * 健壮性保证：所有校验函数为纯函数，对任意输入都不抛错；只把
+ * Object.prototype 或 null 原型对象视为记录（Map / Date / Set / class 实例
+ * 一律拒绝，Object.create(null) 接受）；属性读取与键枚举均捕获宿主 getter /
+ * Proxy 异常并转为结构化错误；轨道递归带循环引用检测与深度上限，避免栈溢出。
  */
 
 import { GRID_AUTO_FLOW, GRID_TRACK_KIND, TRANSFORM_ORIGIN } from './style-contract.mjs';
@@ -38,10 +61,10 @@ import { GRID_AUTO_FLOW, GRID_TRACK_KIND, TRANSFORM_ORIGIN } from './style-contr
 export const TEXT_STROKE_FIELDS = Object.freeze(['width', 'color']);
 export const TEXT_STROKE_COLOR_FIELDS = Object.freeze(['r', 'g', 'b', 'a']);
 export const ANIMATION_FIELDS = Object.freeze(['name', 'duration', 'delay', 'timingFunction', 'iterationCount', 'direction', 'fillMode', 'playState']);
+export const TRANSITION_FIELDS = Object.freeze(['property', 'duration', 'delay', 'timingFunction']);
 export const BOX_EXTRAS_FIELDS = Object.freeze(['objectFit', 'objectPosition', 'clipPath', 'filter', 'backdropFilter', 'fontVariantNumeric', 'animation', 'transition', 'textStroke']);
 export const TRANSFORM_ORIGIN_BOX_EXTRAS_FIELD = 'transformOrigin';
-export const TRANSFORM_ORIGIN_FIELDS = Object.freeze(['kind', 'keywords', 'x', 'y']);
-export const TRANSFORM_ORIGIN_KEYWORDS_FIELD = 'keywords';
+export const TRANSFORM_ORIGIN_FIELDS = Object.freeze(['x', 'y']);
 
 export const TEXT_STROKE_DEFAULT = Object.freeze({ width: 0, color: Object.freeze({ r: 0, g: 0, b: 0, a: 1 }) });
 export const TEXT_STROKE_ABSENT = null;
@@ -62,329 +85,6 @@ export const TRANSITION_DEFAULT = Object.freeze({
   delay: null,
   timingFunction: null,
 });
-
-const TRACK_LENGTH_UNITS = ['px', '%', 'em', 'rem', 'vw', 'vh', 'calc'];
-const TRACK_KINDS = new Set(['length', 'fr', 'auto', 'min-content', 'max-content', 'minmax', 'fit-content', 'repeat', 'line-names']);
-const LINE_NAME_RE = /^[A-Za-z_][A-Za-z0-9_-]*$/;
-
-function isPlainRecord(value) {
-  return value !== null && typeof value === 'object' && !Array.isArray(value);
-}
-
-function isFiniteNumber(value) {
-  return typeof value === 'number' && Number.isFinite(value);
-}
-
-function checkUnknownFields(record, allowed, label, strict, errors) {
-  if (strict !== true) return;
-  for (const key of Object.keys(record)) {
-    if (!allowed.includes(key)) errors.push(`${label}.${key} is not a declared field`);
-  }
-}
-
-function validateColorChannel(value, label, errors) {
-  if (!isFiniteNumber(value) || value < 0 || value > 1) {
-    errors.push(`${label} must be a finite number in [0, 1], got ${String(value)}`);
-  }
-}
-
-/**
- * 校验 text-stroke 旁路记录 `{ width, color: { r, g, b, a } }`。
- * null / undefined 表示无 text-stroke（BoxExtras 中该字段缺席），校验通过。
- * width 为有限非负数（px）；color 四通道均为 0..1 有限数。
- * 严格模式下 color 必须四通道齐全；非严格模式缺失通道按元素颜色回退，
- * 合同上视为合法（与 resolver 的 currentColor 回退同型）。
- *
- * @param {*} record
- * @param {{ strict?: boolean }} [options]
- * @returns {{ ok: boolean, errors: string[] }}
- */
-export function validateTextStrokeRecord(record, options) {
-  const errors = [];
-  const strict = options && typeof options === 'object' ? options.strict === true : false;
-  if (record === null || record === undefined) return { ok: true, errors };
-  if (!isPlainRecord(record)) {
-    errors.push(`textStroke must be an object, null, or undefined, got ${typeof record}`);
-    return { ok: false, errors };
-  }
-  checkUnknownFields(record, TEXT_STROKE_FIELDS, 'textStroke', strict, errors);
-  if (!isFiniteNumber(record.width) || record.width < 0) {
-    errors.push(`textStroke.width must be a finite non-negative number (px), got ${String(record.width)}`);
-  }
-  if (!isPlainRecord(record.color)) {
-    errors.push('textStroke.color must be an object { r, g, b, a }');
-  } else {
-    checkUnknownFields(record.color, TEXT_STROKE_COLOR_FIELDS, 'textStroke.color', strict, errors);
-    for (const ch of TEXT_STROKE_COLOR_FIELDS) {
-      if (!(ch in record.color)) {
-        if (strict) errors.push(`textStroke.color.${ch} is required in strict mode`);
-      } else {
-        validateColorChannel(record.color[ch], `textStroke.color.${ch}`, errors);
-      }
-    }
-  }
-  return { ok: errors.length === 0, errors };
-}
-
-/**
- * 校验 animation / transition 旁路记录 `{ name, duration, delay,
- * timingFunction, iterationCount, direction, fillMode, playState }`。
- * null / undefined 表示未声明（BoxExtras.animation 的未声明形就是 null）。
- * duration / delay 为以秒计的秒数：duration 必须为有限非负数，delay 可为负
- * （CSS 允许负延迟）；其余字段为字符串或 null。
- * animation 与 transition 同一校验器：transition 的字段子集
- * （property/duration/delay/timingFunction）见 TRANSITION_DEFAULT，
- * 多余的 animation 专属字段在非严格模式下容忍。
- *
- * @param {*} record
- * @param {{ strict?: boolean }} [options]
- * @returns {{ ok: boolean, errors: string[] }}
- */
-export function validateAnimationRecord(record, options) {
-  const errors = [];
-  const strict = options && typeof options === 'object' ? options.strict === true : false;
-  if (record === null || record === undefined) return { ok: true, errors };
-  if (!isPlainRecord(record)) {
-    errors.push(`animation must be an object, null, or undefined, got ${typeof record}`);
-    return { ok: false, errors };
-  }
-  checkUnknownFields(record, ANIMATION_FIELDS, 'animation', strict, errors);
-  for (const field of ['name', 'timingFunction', 'direction', 'fillMode', 'playState']) {
-    const value = record[field];
-    if (value !== undefined && value !== null && typeof value !== 'string') {
-      errors.push(`animation.${field} must be a string or null, got ${typeof value}`);
-    }
-  }
-  if (record.duration !== undefined && record.duration !== null) {
-    if (!isFiniteNumber(record.duration) || record.duration < 0) {
-      errors.push(`animation.duration must be a finite non-negative number (seconds), got ${String(record.duration)}`);
-    }
-  }
-  if (record.delay !== undefined && record.delay !== null) {
-    if (!isFiniteNumber(record.delay)) {
-      errors.push(`animation.delay must be a finite number (seconds, may be negative), got ${String(record.delay)}`);
-    }
-  }
-  if (record.iterationCount !== undefined && record.iterationCount !== null) {
-    const value = record.iterationCount;
-    const okNumber = isFiniteNumber(value) && value > 0;
-    if (!okNumber && value !== 'infinite') {
-      errors.push(`animation.iterationCount must be a positive finite number or 'infinite', got ${String(value)}`);
-    }
-  }
-  return { ok: errors.length === 0, errors };
-}
-
-function validateOriginLength(value, label, errors) {
-  if (value === undefined || value === null) return { kind: 'absent' };
-  if (typeof value === 'string') {
-    const trimmed = value.trim().toLowerCase();
-    if (trimmed === 'auto') return { kind: 'auto' };
-    if (/^[+-]?(?:\d+\.?\d*|\.\d+)(px|em|rem|vw|vh|%)?$/.test(trimmed)) return { kind: 'length' };
-    return { kind: 'invalid' };
-  }
-  if (isFiniteNumber(value)) return { kind: 'length' };
-  return { kind: 'invalid' };
-}
-
-/**
- * 校验 transform-origin 旁路记录（air-input 的 normalizeTransformOrigin 输出）。
- * 规范形为 `{ kind: 'center'|'keywords'|'lengths', keywords?, x?, y? }`。
- * null / undefined 表示未声明，回退默认中心 50% 50%（CSS 默认值，见
- * TRANSFORM_ORIGIN.DEFAULT_CENTER = 0），与记录 absence 同处理。
- * kind 缺省时由 keywords / x / y 推断，与 air-input 内部归一化同序。
- *
- * @param {*} record
- * @param {{ strict?: boolean }} [options]
- * @returns {{ ok: boolean, errors: string[] }}
- */
-export function validateTransformOriginRecord(record, options) {
-  const errors = [];
-  const strict = options && typeof options === 'object' ? options.strict === true : false;
-  if (record === null || record === undefined) return { ok: true, errors };
-  if (!isPlainRecord(record)) {
-    errors.push(`transformOrigin must be an object, null, or undefined, got ${typeof record}`);
-    return { ok: false, errors };
-  }
-  checkUnknownFields(record, TRANSFORM_ORIGIN_FIELDS, 'transformOrigin', strict, errors);
-  const kind = record.kind;
-  if (kind === 'center') {
-    return { ok: errors.length === 0, errors };
-  }
-  if (kind === 'keywords') {
-    const keywords = record.keywords;
-    if (!Array.isArray(keywords) || keywords.length < 1 || keywords.length > 2 || !keywords.every((k) => typeof k === 'string')) {
-      errors.push('transformOrigin.keywords must be an array of 1 or 2 strings for kind "keywords"');
-    } else if (strict) {
-      const seen = new Set();
-      for (const keyword of keywords) {
-        const low = keyword.trim().toLowerCase();
-        if (!['left', 'right', 'top', 'bottom', 'center'].includes(low)) {
-          errors.push(`transformOrigin.keywords value ${JSON.stringify(keyword)} is not a CSS origin keyword`);
-        }
-        if (seen.has(low)) errors.push(`transformOrigin.keywords duplicates ${low}`);
-        seen.add(low);
-      }
-    }
-    return { ok: errors.length === 0, errors };
-  }
-  if (kind === 'lengths') {
-    const x = validateOriginLength(record.x, 'transformOrigin.x', errors);
-    const y = validateOriginLength(record.y, 'transformOrigin.y', errors);
-    if (x.kind === 'invalid') errors.push(`transformOrigin.x is not a valid length or 'auto', got ${String(record.x)}`);
-    if (y.kind === 'invalid') errors.push(`transformOrigin.y is not a valid length or 'auto', got ${String(record.y)}`);
-    if (x.kind === 'absent' && y.kind === 'absent') {
-      errors.push('transformOrigin with kind "lengths" requires at least one of x / y');
-    }
-    return { ok: errors.length === 0, errors };
-  }
-  if (kind !== undefined && kind !== null) {
-    errors.push(`transformOrigin.kind must be "center", "keywords", or "lengths", got ${String(kind)}`);
-    return { ok: false, errors };
-  }
-  const hasKeywords = record.keywords !== undefined && record.keywords !== null;
-  const hasLengths = record.x !== undefined || record.y !== undefined;
-  if (hasKeywords && hasLengths) {
-    errors.push('transformOrigin without kind must not carry both keywords and x/y');
-  } else if (hasKeywords) {
-    return validateTransformOriginRecord({ kind: 'keywords', keywords: record.keywords }, options);
-  } else if (hasLengths) {
-    return validateTransformOriginRecord({ kind: 'lengths', x: record.x, y: record.y }, options);
-  } else if (Object.keys(record).length === 0) {
-    return { ok: true, errors };
-  }
-  return { ok: false, errors: errors.length > 0 ? errors : ['transformOrigin record has no recognized shape'] };
-}
-
-function validateTrack(track, label, errors, allowRepeat) {
-  if (!isPlainRecord(track)) {
-    errors.push(`${label} must be a track object, got ${typeof track}`);
-    return;
-  }
-  const type = track.type;
-  if (typeof type !== 'string' || !TRACK_KINDS.has(type) || !(type in GRID_TRACK_KIND_NAMES)) {
-    errors.push(`${label}.type must be one of ${[...TRACK_KINDS].join('|')}, got ${String(type)}`);
-    return;
-  }
-  if (type === 'length') {
-    if (typeof track.unit !== 'string' || !TRACK_LENGTH_UNITS.includes(track.unit)) {
-      errors.push(`${label}.unit must be one of ${TRACK_LENGTH_UNITS.join('|')}, got ${String(track.unit)}`);
-    }
-    if (!isFiniteNumber(track.value) || track.value < 0) {
-      errors.push(`${label}.value must be a finite non-negative number, got ${String(track.value)}`);
-    }
-    if (track.unit === 'calc' && typeof track.expression !== 'string') {
-      errors.push(`${label}.expression must be a string for calc tracks`);
-    }
-  } else if (type === 'fr') {
-    if (!isFiniteNumber(track.value) || track.value < 0) {
-      errors.push(`${label}.value must be a finite non-negative number for fr tracks, got ${String(track.value)}`);
-    }
-  } else if (type === 'minmax') {
-    if (!isPlainRecord(track.min) || !isPlainRecord(track.max)) {
-      errors.push(`${label} minmax form requires { min, max } track objects`);
-    } else {
-      if (track.min.type === 'minmax' || track.min.type === 'fit-content') errors.push(`${label}.min must not be minmax/fit-content`);
-      if (track.max.type === 'minmax' || track.max.type === 'fit-content') errors.push(`${label}.max must not be minmax/fit-content`);
-      if (track.min.type === 'fr') errors.push(`${label}.min must not be an fr track`);
-      validateTrack(track.min, `${label}.min`, errors, false);
-      validateTrack(track.max, `${label}.max`, errors, false);
-    }
-  } else if (type === 'fit-content') {
-    const value = track.value;
-    if (!isPlainRecord(value) || value.type !== 'length') {
-      errors.push(`${label}.value must be a length track for fit-content`);
-    } else {
-      validateTrack(value, `${label}.value`, errors, false);
-    }
-  } else if (type === 'repeat') {
-    if (!allowRepeat) errors.push(`${label} nested repeat() is not allowed`);
-    const count = track.count;
-    const okCount = count === 'auto-fill' || count === 'auto-fit' || (Number.isInteger(count) && count >= 1);
-    if (!okCount) errors.push(`${label}.count must be an integer >= 1, 'auto-fill', or 'auto-fit', got ${String(count)}`);
-    if (!Array.isArray(track.tracks) || track.tracks.length === 0) {
-      errors.push(`${label}.tracks must be a non-empty track array`);
-    } else {
-      track.tracks.forEach((child, i) => validateTrack(child, `${label}.tracks[${i}]`, errors, false));
-    }
-  } else if (type === 'line-names') {
-    if (!Array.isArray(track.names) || !track.names.every((n) => typeof n === 'string' && LINE_NAME_RE.test(n))) {
-      errors.push(`${label}.names must be an array of valid grid line names`);
-    }
-  }
-}
-
-const GRID_TRACK_KIND_NAMES = Object.freeze(Object.fromEntries(
-  Object.entries(GRID_TRACK_KIND).map(([name, value]) => [name.toLowerCase().replace(/_/g, '-'), value]),
-));
-
-function validateTrackList(list, label, errors) {
-  if (!Array.isArray(list)) {
-    errors.push(`${label} must be a track array, got ${typeof list}`);
-    return;
-  }
-  list.forEach((track, i) => validateTrack(track, `${label}[${i}]`, errors, true));
-}
-
-const GRID_AUTO_FLOW_KEYWORDS = Object.freeze(['row', 'row dense', 'column', 'column dense']);
-
-/**
- * 校验 grid 旁路记录（air-style resolver buildGridStyle 的输出形）。
- * null / undefined 表示无 grid 相关声明（getGridStyle 返回 null），通过。
- * templateColumns / templateRows 缺省为 []（`none`），autoRows / autoColumns
- * 缺省为 [{ type: 'auto' }]，与 resolver 的 fallbackFactory 一致。
- * columnGap / rowGap 为已解析的非负 px 数；justifyItems / alignItems /
- * alignSelf / justifySelf 为对齐关键字字符串；columnStart 等四线为
- * normalizeGridLine 归一化后的行字符串（'auto' / 整数 / 'span N' / 自定义名）。
- *
- * @param {*} record
- * @param {{ strict?: boolean }} [options]
- * @returns {{ ok: boolean, errors: string[] }}
- */
-export function validateGridStyleRecord(record, options) {
-  const errors = [];
-  const strict = options && typeof options === 'object' ? options.strict === true : false;
-  if (record === null || record === undefined) return { ok: true, errors };
-  if (!isPlainRecord(record)) {
-    errors.push(`gridStyle must be an object, null, or undefined, got ${typeof record}`);
-    return { ok: false, errors };
-  }
-  checkUnknownFields(record, [
-    'templateColumns', 'templateRows', 'autoRows', 'autoColumns', 'autoFlow',
-    'columnGap', 'rowGap', 'justifyItems', 'alignItems', 'alignSelf', 'justifySelf',
-    'columnStart', 'columnEnd', 'rowStart', 'rowEnd',
-  ], 'gridStyle', strict, errors);
-
-  if (record.templateColumns !== undefined && record.templateColumns !== null) validateTrackList(record.templateColumns, 'gridStyle.templateColumns', errors);
-  if (record.templateRows !== undefined && record.templateRows !== null) validateTrackList(record.templateRows, 'gridStyle.templateRows', errors);
-  if (record.autoRows !== undefined && record.autoRows !== null) validateTrackList(record.autoRows, 'gridStyle.autoRows', errors);
-  if (record.autoColumns !== undefined && record.autoColumns !== null) validateTrackList(record.autoColumns, 'gridStyle.autoColumns', errors);
-
-  if (record.autoFlow !== undefined && record.autoFlow !== null) {
-    if (typeof record.autoFlow !== 'string' || !GRID_AUTO_FLOW_KEYWORDS.includes(record.autoFlow.trim().toLowerCase().replace(/\s+/g, ' '))) {
-      errors.push(`gridStyle.autoFlow must be one of row|row dense|column|column dense, got ${String(record.autoFlow)}`);
-    }
-  }
-  for (const field of ['columnGap', 'rowGap']) {
-    const value = record[field];
-    if (value !== undefined && value !== null && (!isFiniteNumber(value) || value < 0)) {
-      errors.push(`gridStyle.${field} must be a finite non-negative number (px), got ${String(value)}`);
-    }
-  }
-  for (const field of ['justifyItems', 'alignItems', 'alignSelf', 'justifySelf']) {
-    const value = record[field];
-    if (value !== undefined && value !== null && typeof value !== 'string') {
-      errors.push(`gridStyle.${field} must be a string, got ${typeof value}`);
-    }
-  }
-  for (const field of ['columnStart', 'columnEnd', 'rowStart', 'rowEnd']) {
-    const value = record[field];
-    if (value !== undefined && value !== null && (typeof value !== 'string' || value.trim() === '')) {
-      errors.push(`gridStyle.${field} must be a non-empty grid line string, got ${String(value)}`);
-    }
-  }
-  return { ok: errors.length === 0, errors };
-}
 
 export const GRID_STYLE_FIELDS = Object.freeze([
   'templateColumns', 'templateRows', 'autoRows', 'autoColumns', 'autoFlow',
@@ -409,56 +109,1129 @@ export const GRID_STYLE_DEFAULT = Object.freeze({
   rowEnd: 'auto',
 });
 
+export const TIMING_FUNCTION_KEYWORDS = Object.freeze(['linear', 'ease', 'ease-in', 'ease-out', 'ease-in-out', 'step-start', 'step-end']);
+export const ANIMATION_DIRECTION_KEYWORDS = Object.freeze(['normal', 'reverse', 'alternate', 'alternate-reverse']);
+export const ANIMATION_FILL_MODE_KEYWORDS = Object.freeze(['none', 'forwards', 'backwards', 'both']);
+export const ANIMATION_PLAY_STATE_KEYWORDS = Object.freeze(['running', 'paused']);
+
+const ANIMATION_ACCEPTED_FIELDS = Object.freeze([...ANIMATION_FIELDS, 'property']);
+const CSS_PROPERTY_NAME_RE = /^(?:--[A-Za-z0-9_-]+|-?[A-Za-z][A-Za-z0-9-]*)$/;
+const NUMBER_TEXT_RE = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i;
+
+export const GRID_TRACK_KIND_NAMES = Object.freeze(Object.fromEntries(
+  Object.entries(GRID_TRACK_KIND).map(([name, value]) => [name.toLowerCase().replace(/_/g, '-'), value]),
+));
+const TRACK_KINDS = Object.freeze(Object.keys(GRID_TRACK_KIND_NAMES));
+const TRACK_LENGTH_UNITS = Object.freeze(['px', '%', 'em', 'rem', 'vw', 'vh', 'calc']);
+const TRACK_FIELDS_BY_TYPE = Object.freeze({
+  length: Object.freeze(['type', 'unit', 'value', 'expression']),
+  fr: Object.freeze(['type', 'value']),
+  auto: Object.freeze(['type']),
+  'min-content': Object.freeze(['type']),
+  'max-content': Object.freeze(['type']),
+  minmax: Object.freeze(['type', 'min', 'max']),
+  'fit-content': Object.freeze(['type', 'value']),
+  repeat: Object.freeze(['type', 'count', 'tracks']),
+  'line-names': Object.freeze(['type', 'names']),
+});
+const GRID_LINE_NAME_RE = /^-?[A-Za-z_][A-Za-z0-9_-]*$/;
+const GRID_RESERVED_LINE_NAMES = new Set(['none', 'inherit', 'initial', 'unset', 'revert', 'revert-layer', 'default']);
+const GRID_AUTO_FLOW_KEYWORDS = Object.freeze(['row', 'row dense', 'column', 'column dense']);
+const ALIGN_ITEMS_KEYWORDS = Object.freeze([
+  'normal', 'stretch', 'center', 'start', 'end', 'flex-start', 'flex-end',
+  'self-start', 'self-end', 'baseline', 'first baseline', 'last baseline',
+]);
+const JUSTIFY_ITEMS_KEYWORDS = Object.freeze([...ALIGN_ITEMS_KEYWORDS, 'left', 'right']);
+const ALIGN_SELF_KEYWORDS = Object.freeze(['auto', ...ALIGN_ITEMS_KEYWORDS]);
+const JUSTIFY_SELF_KEYWORDS = Object.freeze(['auto', ...JUSTIFY_ITEMS_KEYWORDS]);
+const GRID_ALIGNMENT_KEYWORDS = Object.freeze({
+  justifyItems: JUSTIFY_ITEMS_KEYWORDS,
+  alignItems: ALIGN_ITEMS_KEYWORDS,
+  alignSelf: ALIGN_SELF_KEYWORDS,
+  justifySelf: JUSTIFY_SELF_KEYWORDS,
+});
+const GRID_LINE_FIELDS = Object.freeze(['columnStart', 'columnEnd', 'rowStart', 'rowEnd']);
+const MAX_TRACK_DEPTH = 8;
+const MAX_TRACK_LIST_LENGTH = 4096;
+const MAX_CALC_EXPRESSION_LENGTH = 4096;
+const MAX_CALC_DEPTH = 64;
+const READ_FAILED = Symbol('read-failed');
+const OBJECT_PROTO = Object.prototype;
+
+function isPlainRecord(value) {
+  if (value === null || typeof value !== 'object') return false;
+  try {
+    const proto = Object.getPrototypeOf(value);
+    return proto === OBJECT_PROTO || proto === null;
+  } catch {
+    return false;
+  }
+}
+
+function safeIsArray(value) {
+  try {
+    return Array.isArray(value);
+  } catch {
+    return false;
+  }
+}
+
+function safeGet(obj, key) {
+  try {
+    return { ok: true, value: obj[key] };
+  } catch {
+    return { ok: false, value: undefined };
+  }
+}
+
+function safeOwnKeys(obj) {
+  try {
+    return Object.keys(obj);
+  } catch {
+    return null;
+  }
+}
+
+function readStrict(options) {
+  if (options === null || typeof options !== 'object') return false;
+  const r = safeGet(options, 'strict');
+  return r.ok && r.value === true;
+}
+
+function isFiniteNumber(value) {
+  return typeof value === 'number' && Number.isFinite(value);
+}
+
+function isNonNegativeFinite(value) {
+  return isFiniteNumber(value) && value >= 0;
+}
+
+function describeValue(value) {
+  if (value === null) return 'null';
+  const type = typeof value;
+  if (type === 'undefined' || type === 'boolean' || type === 'number' || type === 'bigint') return String(value);
+  if (type === 'string') {
+    const clipped = value.length > 48 ? `${value.slice(0, 48)}...` : value;
+    return JSON.stringify(clipped);
+  }
+  if (type === 'symbol') return 'symbol';
+  if (type === 'function') return 'function';
+  if (safeIsArray(value)) return 'array';
+  return 'object';
+}
+
+function checkUnknownFields(record, allowed, label, strict, errors) {
+  if (strict !== true) return;
+  const keys = safeOwnKeys(record);
+  if (keys === null) {
+    errors.push(`${label} fields could not be inspected`);
+    return;
+  }
+  for (const key of keys) {
+    if (!allowed.includes(key)) errors.push(`${label}.${key} is not a declared field`);
+  }
+}
+
+function readOptionalField(record, field, label, errors) {
+  const r = safeGet(record, field);
+  if (!r.ok) {
+    errors.push(`${label}.${field} could not be read`);
+    return { ok: false, present: false, value: undefined };
+  }
+  return { ok: true, present: r.value !== undefined && r.value !== null, value: r.value };
+}
+
+function checkOptionalStringField(record, field, label, errors) {
+  const r = readOptionalField(record, field, label, errors);
+  if (!r.ok || !r.present) return r;
+  if (typeof r.value !== 'string') {
+    errors.push(`${label}.${field} must be a string or null, got ${describeValue(r.value)}`);
+    r.ok = false;
+  }
+  return r;
+}
+
+function validateTextStrokeInner(record, strict) {
+  const errors = [];
+  if (record === null || record === undefined) return { ok: true, errors };
+  if (!isPlainRecord(record)) {
+    errors.push(`textStroke must be a plain object, null, or undefined, got ${describeValue(record)}`);
+    return { ok: false, errors };
+  }
+  checkUnknownFields(record, TEXT_STROKE_FIELDS, 'textStroke', strict, errors);
+  const width = safeGet(record, 'width');
+  if (!width.ok) {
+    errors.push('textStroke.width could not be read');
+  } else if (!isNonNegativeFinite(width.value)) {
+    errors.push(`textStroke.width must be a finite non-negative number (px), got ${describeValue(width.value)}`);
+  }
+  const color = safeGet(record, 'color');
+  if (!color.ok) {
+    errors.push('textStroke.color could not be read');
+  } else if (!isPlainRecord(color.value)) {
+    errors.push(`textStroke.color must be a plain object { r, g, b, a }, got ${describeValue(color.value)}`);
+  } else {
+    checkUnknownFields(color.value, TEXT_STROKE_COLOR_FIELDS, 'textStroke.color', strict, errors);
+    const keys = safeOwnKeys(color.value);
+    if (keys === null) errors.push('textStroke.color fields could not be inspected');
+    for (const channel of TEXT_STROKE_COLOR_FIELDS) {
+      const present = keys === null ? true : keys.includes(channel);
+      if (!present) {
+        if (strict) errors.push(`textStroke.color.${channel} is required in strict mode`);
+        continue;
+      }
+      const r = safeGet(color.value, channel);
+      if (!r.ok) {
+        errors.push(`textStroke.color.${channel} could not be read`);
+        continue;
+      }
+      if (!isFiniteNumber(r.value) || r.value < 0 || r.value > 1) {
+        errors.push(`textStroke.color.${channel} must be a finite number in [0, 1], got ${describeValue(r.value)}`);
+      }
+    }
+  }
+  return { ok: errors.length === 0, errors };
+}
+
 /**
- * 校验 BoxExtras 旁路记录（resolver getBoxExtras 的输出形加可选旁路字段）。
- * BoxExtras 是 textStroke 与 animation 的实际容器：textStroke 仅在声明
- * 或继承生效时出现，animation / transition 缺席时为 null。本校验只管
- * 这两字段的 shape，其余八字段（objectFit 等）由 air-runtime 的
- * normalizeBoxExtras 自行归一化，本契约不重复校验。transformOrigin 是
- * 本契约新增的可选旁路字段（TRANSFORM_ORIGIN_BOX_EXTRAS_FIELD），
- * 现行生产方不产出该字段，出现时按 transform-origin 契约校验。
+ * 校验 text-stroke 旁路记录 `{ width, color: { r, g, b, a } }`。
+ * null / undefined 表示无 text-stroke（BoxExtras 中该字段缺席），校验通过。
+ * width 为有限非负数（px）；color 四通道均为 0..1 有限数。
+ * 严格模式下 color 必须四通道齐全；非严格模式缺失通道按元素颜色回退，
+ * 合同上视为合法（与 resolver 的 currentColor 回退同型）。
+ * 只接受普通对象或 null 原型对象；任意恶意输入都不抛错。
+ *
+ * @param {*} record
+ * @param {{ strict?: boolean }} [options]
+ * @returns {{ ok: boolean, errors: string[] }}
+ */
+export function validateTextStrokeRecord(record, options) {
+  try {
+    return validateTextStrokeInner(record, readStrict(options));
+  } catch {
+    return { ok: false, errors: ['textStroke: hostile input could not be validated'] };
+  }
+}
+
+function isValidTimingFunction(value) {
+  if (typeof value !== 'string') return false;
+  const trimmed = value.trim();
+  if (trimmed === '') return false;
+  const low = trimmed.toLowerCase();
+  if (TIMING_FUNCTION_KEYWORDS.includes(low)) return true;
+  if (low.startsWith('cubic-bezier(') && low.endsWith(')')) {
+    const inner = trimmed.slice(trimmed.indexOf('(') + 1, -1);
+    const parts = inner.split(',').map((part) => part.trim());
+    if (parts.length !== 4) return false;
+    const nums = parts.map((part) => (NUMBER_TEXT_RE.test(part) ? Number(part) : NaN));
+    if (nums.some((n) => !Number.isFinite(n))) return false;
+    return nums[0] >= 0 && nums[0] <= 1 && nums[2] >= 0 && nums[2] <= 1;
+  }
+  if (low.startsWith('steps(') && low.endsWith(')')) {
+    const inner = trimmed.slice(trimmed.indexOf('(') + 1, -1);
+    const parts = inner.split(',').map((part) => part.trim());
+    if (parts.length < 1 || parts.length > 2) return false;
+    if (!/^[+]?\d+$/.test(parts[0])) return false;
+    const count = Number(parts[0]);
+    if (!Number.isInteger(count) || count < 1) return false;
+    if (parts.length === 2) {
+      const position = parts[1].toLowerCase();
+      if (!['jump-start', 'jump-end', 'jump-none', 'jump-both', 'start', 'end'].includes(position)) return false;
+      if (position === 'jump-none' && count < 2) return false;
+    }
+    return true;
+  }
+  if (low.startsWith('linear(') && low.endsWith(')')) {
+    const inner = trimmed.slice(trimmed.indexOf('(') + 1, -1).trim();
+    if (inner === '') return false;
+    let depth = 0;
+    for (const ch of inner) {
+      if (ch === '(') depth += 1;
+      else if (ch === ')') {
+        depth -= 1;
+        if (depth < 0) return false;
+      }
+    }
+    return depth === 0;
+  }
+  return false;
+}
+
+function validateAnimationLikeInner(record, strict, kind) {
+  const isTransition = kind === 'transition';
+  const label = isTransition ? 'transition' : 'animation';
+  const errors = [];
+  if (record === null || record === undefined) return { ok: true, errors };
+  if (!isPlainRecord(record)) {
+    errors.push(`${label} must be a plain object, null, or undefined, got ${describeValue(record)}`);
+    return { ok: false, errors };
+  }
+  const allowed = isTransition ? TRANSITION_FIELDS : ANIMATION_ACCEPTED_FIELDS;
+  checkUnknownFields(record, allowed, label, strict, errors);
+
+  const property = checkOptionalStringField(record, 'property', label, errors);
+  if (property.ok && property.present && !CSS_PROPERTY_NAME_RE.test(property.value)) {
+    errors.push(`${label}.property must be a CSS property name, 'all', or 'none', got ${describeValue(property.value)}`);
+  }
+  const duration = readOptionalField(record, 'duration', label, errors);
+  if (duration.ok && duration.present && !isNonNegativeFinite(duration.value)) {
+    errors.push(`${label}.duration must be a finite non-negative number (seconds), got ${describeValue(duration.value)}`);
+  }
+  const delay = readOptionalField(record, 'delay', label, errors);
+  if (delay.ok && delay.present && !isFiniteNumber(delay.value)) {
+    errors.push(`${label}.delay must be a finite number (seconds, may be negative), got ${describeValue(delay.value)}`);
+  }
+  const timing = checkOptionalStringField(record, 'timingFunction', label, errors);
+  if (timing.ok && timing.present && !isValidTimingFunction(timing.value)) {
+    errors.push(`${label}.timingFunction is not a CSS easing function or keyword, got ${describeValue(timing.value)}`);
+  }
+  if (isTransition) return { ok: errors.length === 0, errors };
+
+  checkOptionalStringField(record, 'name', label, errors);
+  const direction = checkOptionalStringField(record, 'direction', label, errors);
+  if (direction.ok && direction.present && !ANIMATION_DIRECTION_KEYWORDS.includes(direction.value.toLowerCase())) {
+    errors.push(`${label}.direction must be one of ${ANIMATION_DIRECTION_KEYWORDS.join('|')}, got ${describeValue(direction.value)}`);
+  }
+  const fillMode = checkOptionalStringField(record, 'fillMode', label, errors);
+  if (fillMode.ok && fillMode.present && !ANIMATION_FILL_MODE_KEYWORDS.includes(fillMode.value.toLowerCase())) {
+    errors.push(`${label}.fillMode must be one of ${ANIMATION_FILL_MODE_KEYWORDS.join('|')}, got ${describeValue(fillMode.value)}`);
+  }
+  const playState = checkOptionalStringField(record, 'playState', label, errors);
+  if (playState.ok && playState.present && !ANIMATION_PLAY_STATE_KEYWORDS.includes(playState.value.toLowerCase())) {
+    errors.push(`${label}.playState must be one of ${ANIMATION_PLAY_STATE_KEYWORDS.join('|')}, got ${describeValue(playState.value)}`);
+  }
+  const iterationCount = readOptionalField(record, 'iterationCount', label, errors);
+  if (iterationCount.ok && iterationCount.present) {
+    const okNumber = isFiniteNumber(iterationCount.value) && iterationCount.value > 0;
+    if (!okNumber && iterationCount.value !== 'infinite') {
+      errors.push(`${label}.iterationCount must be a positive finite number or 'infinite', got ${describeValue(iterationCount.value)}`);
+    }
+  }
+  return { ok: errors.length === 0, errors };
+}
+
+/**
+ * 校验结构化 animation 记录 `{ name, duration, delay, timingFunction,
+ * iterationCount, direction, fillMode, playState }`（默认形 ANIMATION_DEFAULT）。
+ * 现行 BoxExtras 不携带结构化 animation；本校验器供后续加性槽位/解析结果使用。
+ * null / undefined 表示未声明。duration 为秒数（有限非负），delay 可为负有限数，
+ * iterationCount 为有限正数或 'infinite'。direction / fillMode / playState 按
+ * CSS 枚举值域校验，timingFunction 接受关键字或 cubic-bezier()/steps()/linear()。
+ * 同时接受并类型校验 transition 的 `property` 字段（与 validateTransitionRecord
+ * 共用核验规则）；strict 模式下未知字段报错，非 strict 容忍。
+ *
+ * @param {*} record
+ * @param {{ strict?: boolean }} [options]
+ * @returns {{ ok: boolean, errors: string[] }}
+ */
+export function validateAnimationRecord(record, options) {
+  try {
+    return validateAnimationLikeInner(record, readStrict(options), 'animation');
+  } catch {
+    return { ok: false, errors: ['animation: hostile input could not be validated'] };
+  }
+}
+
+/**
+ * 校验结构化 transition 记录 `{ property, duration, delay, timingFunction }`
+ * （默认形 TRANSITION_DEFAULT，strict 模式下必须通过）。null / undefined 表示
+ * 未声明。property 为 CSS 属性名 / 'all' / 'none' / 自定义属性 `--x` 或 null；
+ * 其余时间字段规则与 animation 相同。transition 专属字段集见 TRANSITION_FIELDS；
+ * strict 模式下出现 animation 专属字段（如 name/direction）视为未知字段报错。
+ * 现行 BoxExtras 不携带结构化 transition（见 validateBoxExtrasRecord）。
+ *
+ * @param {*} record
+ * @param {{ strict?: boolean }} [options]
+ * @returns {{ ok: boolean, errors: string[] }}
+ */
+export function validateTransitionRecord(record, options) {
+  try {
+    return validateAnimationLikeInner(record, readStrict(options), 'transition');
+  } catch {
+    return { ok: false, errors: ['transition: hostile input could not be validated'] };
+  }
+}
+
+function validateTransformOriginInner(record, strict) {
+  const errors = [];
+  if (record === null || record === undefined) return { ok: true, errors };
+  if (!isPlainRecord(record)) {
+    errors.push(`transformOrigin must be a resolved { x, y } plain object, null, or undefined, got ${describeValue(record)}`);
+    return { ok: false, errors };
+  }
+  checkUnknownFields(record, TRANSFORM_ORIGIN_FIELDS, 'transformOrigin', strict, errors);
+  for (const axis of TRANSFORM_ORIGIN_FIELDS) {
+    const r = safeGet(record, axis);
+    if (!r.ok) {
+      errors.push(`transformOrigin.${axis} could not be read`);
+      continue;
+    }
+    if (!isFiniteNumber(r.value)) {
+      errors.push(`transformOrigin.${axis} must be a finite pixel number (resolveTransformOrigin output), got ${describeValue(r.value)}`);
+    }
+  }
+  return { ok: errors.length === 0, errors };
+}
+
+/**
+ * 校验 transform-origin 旁路记录：air-input 的 resolveTransformOrigin(raw, box)
+ * 输出形 `{ x, y }`（盒内局部像素，两个有限数，可为负或超出盒尺寸）。
+ * null / undefined 表示未声明（调用方回退盒中心，与 resolveTransformOrigin 的
+ * 默认 50% 50% 一致）。原始 CSS 输入（字符串 / 数组 / 关键字）不是本契约的输出
+ * 形，应先经 resolveTransformOrigin 解析。只接受 `{ x, y }`，旧的
+ * kind/keywords 形态不再属于契约。
+ *
+ * @param {*} record
+ * @param {{ strict?: boolean }} [options]
+ * @returns {{ ok: boolean, errors: string[] }}
+ */
+export function validateTransformOriginRecord(record, options) {
+  try {
+    return validateTransformOriginInner(record, readStrict(options));
+  } catch {
+    return { ok: false, errors: ['transformOrigin: hostile input could not be validated'] };
+  }
+}
+
+function isGridLineName(value) {
+  if (typeof value !== 'string' || !GRID_LINE_NAME_RE.test(value)) return false;
+  const low = value.toLowerCase();
+  return low !== 'auto' && low !== 'span' && !GRID_RESERVED_LINE_NAMES.has(low);
+}
+
+function isValidNormalizedGridLine(value) {
+  if (typeof value !== 'string') return false;
+  if (value === 'auto') return true;
+  if (/^-?[1-9]\d*$/.test(value)) return true;
+  const parts = value.split(' ');
+  if (parts.length === 1) return isGridLineName(parts[0]);
+  if (parts.length === 2) {
+    if (parts[0] === 'span') return isGridLineName(parts[1]) || /^[1-9]\d*$/.test(parts[1]);
+    return isGridLineName(parts[0]) && /^-?[1-9]\d*$/.test(parts[1]);
+  }
+  if (parts.length === 3) {
+    return parts[0] === 'span' && /^[1-9]\d*$/.test(parts[1]) && isGridLineName(parts[2]);
+  }
+  return false;
+}
+
+/**
+ * 镜像 air-style values.mjs 的 checkMathExpression（零基准 evaluateCalc 合法性 +
+ * isProvablyNegativeMathExpression 区间符号），供 air-contracts 在不反向依赖
+ * air-style 的前提下校验 calc 轨道表达式。返回 `{ valid, provablyNegative }`。
+ */
+function checkMathExpressionLocal(expression) {
+  if (typeof expression !== 'string') return { valid: false, provablyNegative: false };
+  const source = expression.trim();
+  if (!source || source.length > MAX_CALC_EXPRESSION_LENGTH) return { valid: false, provablyNegative: false };
+  const n = source.length;
+  let pos = 0;
+  let failed = false;
+  const fail = () => {
+    failed = true;
+    return null;
+  };
+  const exactInterval = (v) => ({ lo: v, hi: v });
+  const zeroInterval = exactInterval(0);
+  const wholeInterval = () => ({ lo: -Infinity, hi: Infinity });
+  const tidy = (lo, hi) => (Number.isNaN(lo) || Number.isNaN(hi) ? wholeInterval() : { lo, hi });
+  const baseInterval = (coefficient) => {
+    if (coefficient === 0) return zeroInterval;
+    return coefficient > 0 ? { lo: 0, hi: Infinity } : { lo: -Infinity, hi: 0 };
+  };
+  const addInterval = (a, b) => tidy(a.lo + b.lo, a.hi + b.hi);
+  const subInterval = (a, b) => tidy(a.lo - b.hi, a.hi - b.lo);
+  const isZeroInterval = (a) => a.lo === 0 && a.hi === 0;
+  const scaleInterval = (a, factor) => {
+    if (factor === 0 || isZeroInterval(a)) return zeroInterval;
+    return factor > 0 ? tidy(a.lo * factor, a.hi * factor) : tidy(a.hi * factor, a.lo * factor);
+  };
+  const mulInterval = (a, b) => {
+    if (isZeroInterval(a) || isZeroInterval(b)) return zeroInterval;
+    const products = [a.lo * b.lo, a.lo * b.hi, a.hi * b.lo, a.hi * b.hi];
+    let lo = Infinity;
+    let hi = -Infinity;
+    for (const p of products) {
+      if (Number.isNaN(p)) return wholeInterval();
+      if (p < lo) lo = p;
+      if (p > hi) hi = p;
+    }
+    return { lo, hi };
+  };
+  const divInterval = (a, b) => {
+    if (b.lo === 0 && b.hi === 0) return null;
+    if (isZeroInterval(a)) return zeroInterval;
+    if (b.lo === b.hi) return scaleInterval(a, 1 / b.hi);
+    return wholeInterval();
+  };
+  const minInterval = (a, b) => ({ lo: Math.min(a.lo, b.lo), hi: Math.min(a.hi, b.hi) });
+  const maxInterval = (a, b) => ({ lo: Math.max(a.lo, b.lo), hi: Math.max(a.hi, b.hi) });
+
+  const skipWs = () => {
+    while (pos < n && /\s/.test(source[pos])) pos += 1;
+  };
+  const isDigit = (ch) => ch >= '0' && ch <= '9';
+  const isAlpha = (ch) => (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z');
+
+  function parseNumber() {
+    const start = pos;
+    let sawDigit = false;
+    while (pos < n && isDigit(source[pos])) {
+      pos += 1;
+      sawDigit = true;
+    }
+    if (source[pos] === '.') {
+      pos += 1;
+      while (pos < n && isDigit(source[pos])) {
+        pos += 1;
+        sawDigit = true;
+      }
+    }
+    if (!sawDigit) {
+      pos = start;
+      return null;
+    }
+    if (source[pos] === 'e' || source[pos] === 'E') {
+      const expStart = pos;
+      pos += 1;
+      if (source[pos] === '+' || source[pos] === '-') pos += 1;
+      if (pos < n && isDigit(source[pos])) {
+        while (pos < n && isDigit(source[pos])) pos += 1;
+      } else {
+        pos = expStart;
+      }
+    }
+    const value = Number(source.slice(start, pos));
+    return Number.isFinite(value) ? value : null;
+  }
+
+  function parseNumberWithUnit(sign) {
+    if (pos >= n) return fail();
+    const num = parseNumber();
+    if (num === null) return fail();
+    const signed = sign * num;
+    let unit = '';
+    if (source[pos] === '%') {
+      unit = '%';
+      pos += 1;
+    } else {
+      const uStart = pos;
+      while (pos < n && isAlpha(source[pos])) pos += 1;
+      unit = source.slice(uStart, pos).toLowerCase();
+    }
+    switch (unit) {
+      case '': return { kind: 'num', exact: signed, ...exactInterval(signed) };
+      case 'px': return { kind: 'len', exact: signed, ...exactInterval(signed) };
+      case 'em':
+      case 'rem':
+      case 'vw':
+      case 'vh':
+      case '%': return { kind: 'len', exact: 0, ...baseInterval(signed) };
+      default: return fail();
+    }
+  }
+
+  function parseFunction(depth) {
+    const nameStart = pos;
+    while (pos < n && (isAlpha(source[pos]) || isDigit(source[pos]) || source[pos] === '_' || source[pos] === '-')) pos += 1;
+    const name = source.slice(nameStart, pos).toLowerCase();
+    if (!name || source[pos] !== '(') return fail();
+    if (name !== 'calc' && name !== 'clamp' && name !== 'min' && name !== 'max') return fail();
+    pos += 1;
+    skipWs();
+    if (pos >= n || source[pos] === ')') return fail();
+    const args = [];
+    for (;;) {
+      const arg = parseSum(depth + 1);
+      if (!arg) return fail();
+      args.push(arg);
+      skipWs();
+      if (source[pos] === ',') {
+        pos += 1;
+        skipWs();
+        continue;
+      }
+      if (source[pos] === ')') {
+        pos += 1;
+        break;
+      }
+      return fail();
+    }
+    if (name === 'calc') return args.length === 1 ? args[0] : fail();
+    const kind = args[0].kind;
+    for (let i = 1; i < args.length; i += 1) {
+      if (args[i].kind !== kind) return fail();
+    }
+    if (name === 'clamp') {
+      if (args.length !== 3) return fail();
+      const exact = Math.max(args[0].exact, Math.min(args[1].exact, args[2].exact));
+      if (!Number.isFinite(exact)) return fail();
+      const iv = maxInterval(args[0], minInterval(args[1], args[2]));
+      return { kind, exact, lo: iv.lo, hi: iv.hi };
+    }
+    let exact = args[0].exact;
+    let iv = args[0];
+    for (let i = 1; i < args.length; i += 1) {
+      exact = name === 'min' ? Math.min(exact, args[i].exact) : Math.max(exact, args[i].exact);
+      iv = name === 'min' ? minInterval(iv, args[i]) : maxInterval(iv, args[i]);
+    }
+    if (!Number.isFinite(exact)) return fail();
+    return { kind, exact, lo: iv.lo, hi: iv.hi };
+  }
+
+  function parseValue(depth) {
+    if (depth > MAX_CALC_DEPTH) return fail();
+    skipWs();
+    if (pos >= n) return fail();
+    const ch = source[pos];
+    if (ch === '(') {
+      pos += 1;
+      const inner = parseSum(depth + 1);
+      if (!inner) return fail();
+      skipWs();
+      if (source[pos] !== ')') return fail();
+      pos += 1;
+      return inner;
+    }
+    if (ch === '+' || ch === '-') {
+      pos += 1;
+      return parseNumberWithUnit(ch === '-' ? -1 : 1);
+    }
+    if (isDigit(ch) || ch === '.') return parseNumberWithUnit(1);
+    if (isAlpha(ch) || ch === '_' || ch === '-') return parseFunction(depth);
+    return fail();
+  }
+
+  function parseProduct(depth) {
+    let left = parseValue(depth);
+    if (!left) return fail();
+    for (;;) {
+      skipWs();
+      const ch = source[pos];
+      if (ch !== '*' && ch !== '/') break;
+      pos += 1;
+      const right = parseValue(depth);
+      if (!right) return fail();
+      if (ch === '*') {
+        if (left.kind === 'len' && right.kind === 'len') return fail();
+        const kind = left.kind === 'len' || right.kind === 'len' ? 'len' : 'num';
+        const exact = left.exact * right.exact;
+        if (!Number.isFinite(exact)) return fail();
+        const iv = mulInterval(left, right);
+        left = { kind, exact, lo: iv.lo, hi: iv.hi };
+      } else {
+        if (right.kind !== 'num' || right.exact === 0) return fail();
+        const exact = left.exact / right.exact;
+        if (!Number.isFinite(exact)) return fail();
+        const iv = divInterval(left, right);
+        if (!iv) return fail();
+        left = { kind: left.kind, exact, lo: iv.lo, hi: iv.hi };
+      }
+    }
+    return left;
+  }
+
+  function parseSum(depth) {
+    let left = parseProduct(depth);
+    if (!left) return fail();
+    for (;;) {
+      skipWs();
+      const ch = source[pos];
+      if (ch !== '+' && ch !== '-') break;
+      pos += 1;
+      const right = parseProduct(depth);
+      if (!right) return fail();
+      if (left.kind !== right.kind) return fail();
+      const exact = ch === '+' ? left.exact + right.exact : left.exact - right.exact;
+      if (!Number.isFinite(exact)) return fail();
+      const iv = ch === '+' ? addInterval(left, right) : subInterval(left, right);
+      left = { kind: left.kind, exact, lo: iv.lo, hi: iv.hi };
+    }
+    return left;
+  }
+
+  const result = parseSum(0);
+  if (!result || failed) return { valid: false, provablyNegative: false };
+  skipWs();
+  if (pos !== n) return { valid: false, provablyNegative: false };
+  if (result.kind !== 'len' || !Number.isFinite(result.exact)) return { valid: false, provablyNegative: false };
+  return { valid: true, provablyNegative: result.hi < 0 };
+}
+
+function safeField(record, key) {
+  if (!isPlainRecord(record)) return undefined;
+  const r = safeGet(record, key);
+  return r.ok ? r.value : undefined;
+}
+
+function trackTypeOf(track) {
+  const type = safeField(track, 'type');
+  return typeof type === 'string' ? type : null;
+}
+
+function safeArrayLength(value) {
+  const r = safeGet(value, 'length');
+  return r.ok && Number.isInteger(r.value) && r.value >= 0 ? r.value : -1;
+}
+
+function readArrayItems(list, label, errors) {
+  const length = safeArrayLength(list);
+  if (length < 0) {
+    errors.push(`${label} must be an array`);
+    return null;
+  }
+  if (length > MAX_TRACK_LIST_LENGTH) {
+    errors.push(`${label} has ${length} entries, exceeding the supported limit ${MAX_TRACK_LIST_LENGTH}`);
+    return null;
+  }
+  const items = [];
+  for (let i = 0; i < length; i += 1) {
+    const r = safeGet(list, i);
+    if (!r.ok) {
+      errors.push(`${label}[${i}] could not be read`);
+      items.push(READ_FAILED);
+      continue;
+    }
+    items.push(r.value);
+  }
+  return items;
+}
+
+function isFixedBreadthTrack(track) {
+  return trackTypeOf(track) === 'length';
+}
+
+function isInflexibleBreadthTrack(track) {
+  const type = trackTypeOf(track);
+  return type === 'length' || type === 'auto' || type === 'min-content' || type === 'max-content';
+}
+
+function isTrackBreadthTrack(track) {
+  return isInflexibleBreadthTrack(track) || trackTypeOf(track) === 'fr';
+}
+
+function isFixedSizeTrack(track) {
+  if (!isPlainRecord(track)) return false;
+  if (isFixedBreadthTrack(track)) return true;
+  if (trackTypeOf(track) === 'minmax') {
+    const min = safeField(track, 'min');
+    const max = safeField(track, 'max');
+    return (isFixedBreadthTrack(min) && isTrackBreadthTrack(max))
+      || (isInflexibleBreadthTrack(min) && isFixedBreadthTrack(max));
+  }
+  return false;
+}
+
+function isFixedRepeatTrack(track) {
+  if (trackTypeOf(track) !== 'repeat') return false;
+  const count = safeField(track, 'count');
+  if (count === 'auto-fill' || count === 'auto-fit') return false;
+  if (!Number.isInteger(count) || count < 1) return false;
+  const tracks = safeField(track, 'tracks');
+  if (!safeIsArray(tracks)) return false;
+  const length = safeArrayLength(tracks);
+  if (length < 0 || length > MAX_TRACK_LIST_LENGTH) return false;
+  let fixedTracks = 0;
+  for (let i = 0; i < length; i += 1) {
+    const r = safeGet(tracks, i);
+    if (!r.ok) return false;
+    if (trackTypeOf(r.value) === 'line-names') continue;
+    fixedTracks += 1;
+    if (!isFixedSizeTrack(r.value)) return false;
+  }
+  return fixedTracks > 0;
+}
+
+function validateTrack(track, label, errors, opts) {
+  if (opts.depth > MAX_TRACK_DEPTH) {
+    errors.push(`${label} exceeds maximum track nesting depth ${MAX_TRACK_DEPTH}`);
+    return;
+  }
+  if (!isPlainRecord(track)) {
+    errors.push(`${label} must be a plain track object, got ${describeValue(track)}`);
+    return;
+  }
+  if (opts.ancestors.has(track)) {
+    errors.push(`${label} is a cyclic track reference`);
+    return;
+  }
+  opts.ancestors.add(track);
+  try {
+    const typeRes = safeGet(track, 'type');
+    if (!typeRes.ok) {
+      errors.push(`${label}.type could not be read`);
+      return;
+    }
+    const type = typeRes.value;
+    if (typeof type !== 'string' || !Object.prototype.hasOwnProperty.call(GRID_TRACK_KIND_NAMES, type)) {
+      errors.push(`${label}.type must be one of ${TRACK_KINDS.join('|')}, got ${describeValue(type)}`);
+      return;
+    }
+    checkUnknownFields(track, TRACK_FIELDS_BY_TYPE[type], label, opts.strict, errors);
+    if (type === 'repeat' && !opts.allowRepeat) {
+      const place = opts.kind === 'auto' ? 'in grid-auto-rows/grid-auto-columns' : 'inside minmax()/fit-content()/repeat()';
+      errors.push(`${label} repeat() is not allowed ${place}`);
+      return;
+    }
+    if (type === 'line-names' && !opts.allowLineNames) {
+      const place = opts.kind === 'auto' ? 'in grid-auto-rows/grid-auto-columns' : 'here';
+      errors.push(`${label} line-names are not allowed ${place}`);
+      return;
+    }
+    if (type === 'length') {
+      const unitRes = safeGet(track, 'unit');
+      const unit = unitRes.ok ? unitRes.value : undefined;
+      if (!unitRes.ok) errors.push(`${label}.unit could not be read`);
+      else if (typeof unit !== 'string' || !TRACK_LENGTH_UNITS.includes(unit)) {
+        errors.push(`${label}.unit must be one of ${TRACK_LENGTH_UNITS.join('|')}, got ${describeValue(unit)}`);
+      }
+      const valueRes = safeGet(track, 'value');
+      if (!valueRes.ok) errors.push(`${label}.value could not be read`);
+      else if (!isNonNegativeFinite(valueRes.value)) {
+        errors.push(`${label}.value must be a finite non-negative number, got ${describeValue(valueRes.value)}`);
+      } else if (unit === 'calc' && valueRes.value !== 0) {
+        errors.push(`${label}.value must be 0 for calc tracks (producer always emits 0), got ${describeValue(valueRes.value)}`);
+      }
+      if (opts.strict && unit !== 'calc') {
+        const keys = safeOwnKeys(track);
+        if (keys !== null && keys.includes('expression')) errors.push(`${label}.expression is only allowed for calc tracks`);
+      }
+      if (unit === 'calc') {
+        const exprRes = safeGet(track, 'expression');
+        if (!exprRes.ok) errors.push(`${label}.expression could not be read`);
+        else if (typeof exprRes.value !== 'string') {
+          errors.push(`${label}.expression must be a string for calc tracks, got ${describeValue(exprRes.value)}`);
+        } else {
+          const check = checkMathExpressionLocal(exprRes.value);
+          if (!check.valid) errors.push(`${label}.expression is not a valid CSS math expression: ${describeValue(exprRes.value)}`);
+          else if (check.provablyNegative) errors.push(`${label}.expression is provably negative: ${describeValue(exprRes.value)}`);
+        }
+      }
+      return;
+    }
+    if (type === 'fr') {
+      const valueRes = safeGet(track, 'value');
+      if (!valueRes.ok) errors.push(`${label}.value could not be read`);
+      else if (!isNonNegativeFinite(valueRes.value)) {
+        errors.push(`${label}.value must be a finite non-negative number for fr tracks, got ${describeValue(valueRes.value)}`);
+      }
+      return;
+    }
+    if (type === 'minmax') {
+      const minRes = safeGet(track, 'min');
+      const maxRes = safeGet(track, 'max');
+      if (!minRes.ok) errors.push(`${label}.min could not be read`);
+      else if (!isPlainRecord(minRes.value)) errors.push(`${label}.min must be a plain track object, got ${describeValue(minRes.value)}`);
+      else {
+        const minType = trackTypeOf(minRes.value);
+        if (minType === 'minmax' || minType === 'fit-content' || minType === 'repeat' || minType === 'line-names') {
+          errors.push(`${label}.min must not be a ${minType} track`);
+        }
+        if (minType === 'fr') errors.push(`${label}.min must not be an fr track`);
+        validateTrack(minRes.value, `${label}.min`, errors, {
+          kind: opts.kind, allowRepeat: false, allowLineNames: false, depth: opts.depth + 1, ancestors: opts.ancestors, strict: opts.strict,
+        });
+      }
+      if (!maxRes.ok) errors.push(`${label}.max could not be read`);
+      else if (!isPlainRecord(maxRes.value)) errors.push(`${label}.max must be a plain track object, got ${describeValue(maxRes.value)}`);
+      else {
+        const maxType = trackTypeOf(maxRes.value);
+        if (maxType === 'minmax' || maxType === 'fit-content' || maxType === 'repeat' || maxType === 'line-names') {
+          errors.push(`${label}.max must not be a ${maxType} track`);
+        }
+        validateTrack(maxRes.value, `${label}.max`, errors, {
+          kind: opts.kind, allowRepeat: false, allowLineNames: false, depth: opts.depth + 1, ancestors: opts.ancestors, strict: opts.strict,
+        });
+      }
+      return;
+    }
+    if (type === 'fit-content') {
+      const valueRes = safeGet(track, 'value');
+      if (!valueRes.ok) errors.push(`${label}.value could not be read`);
+      else if (!isPlainRecord(valueRes.value) || trackTypeOf(valueRes.value) !== 'length') {
+        errors.push(`${label}.value must be a length track for fit-content, got ${describeValue(valueRes.value)}`);
+      } else {
+        validateTrack(valueRes.value, `${label}.value`, errors, {
+          kind: opts.kind, allowRepeat: false, allowLineNames: false, depth: opts.depth + 1, ancestors: opts.ancestors, strict: opts.strict,
+        });
+      }
+      return;
+    }
+    if (type === 'repeat') {
+      const countRes = safeGet(track, 'count');
+      const count = countRes.ok ? countRes.value : undefined;
+      const autoRepeat = count === 'auto-fill' || count === 'auto-fit';
+      if (!countRes.ok) errors.push(`${label}.count could not be read`);
+      else if (!(autoRepeat || (Number.isInteger(count) && count >= 1))) {
+        errors.push(`${label}.count must be an integer >= 1, 'auto-fill', or 'auto-fit', got ${describeValue(count)}`);
+      }
+      const tracksRes = safeGet(track, 'tracks');
+      if (!tracksRes.ok) errors.push(`${label}.tracks could not be read`);
+      else if (!safeIsArray(tracksRes.value)) errors.push(`${label}.tracks must be a track array, got ${describeValue(tracksRes.value)}`);
+      else {
+        const childItems = readArrayItems(tracksRes.value, `${label}.tracks`, errors);
+        if (childItems) {
+          if (childItems.length === 0) {
+            errors.push(`${label}.tracks must be a non-empty track array`);
+          } else {
+            if (autoRepeat) {
+              for (let i = 0; i < childItems.length; i += 1) {
+                const child = childItems[i];
+                if (child === READ_FAILED) continue;
+                const childType = trackTypeOf(child);
+                if (childType === 'line-names') continue;
+                if (childType === 'fr') errors.push(`${label}.tracks[${i}] fr tracks are not allowed inside an auto-fill/auto-fit repeat`);
+                else if (!isFixedSizeTrack(child)) errors.push(`${label}.tracks[${i}] must be a fixed-size track inside an auto-fill/auto-fit repeat`);
+              }
+            }
+            validateTrackItems(childItems, `${label}.tracks`, errors, {
+              kind: 'template', allowRepeat: false, allowLineNames: true, allowEmpty: false,
+              depth: opts.depth + 1, ancestors: opts.ancestors, strict: opts.strict,
+            });
+          }
+        }
+      }
+      return;
+    }
+    if (type === 'line-names') {
+      const namesRes = safeGet(track, 'names');
+      if (!namesRes.ok) errors.push(`${label}.names could not be read`);
+      else if (!safeIsArray(namesRes.value)) errors.push(`${label}.names must be an array of valid grid line names, got ${describeValue(namesRes.value)}`);
+      else {
+        const items = readArrayItems(namesRes.value, `${label}.names`, errors);
+        if (items) {
+          if (items.length === 0) errors.push(`${label}.names must be a non-empty array of grid line names`);
+          for (let i = 0; i < items.length; i += 1) {
+            if (items[i] === READ_FAILED) continue;
+            if (!isGridLineName(items[i])) errors.push(`${label}.names[${i}] is not a valid grid line name: ${describeValue(items[i])}`);
+          }
+        }
+      }
+    }
+  } finally {
+    opts.ancestors.delete(track);
+  }
+}
+
+function validateTrackItems(items, label, errors, opts) {
+  if (items.length === 0) {
+    if (!opts.allowEmpty) errors.push(`${label} must contain at least one track`);
+    return;
+  }
+  let trackCount = 0;
+  let prevLineNames = false;
+  const autoRepeatIndexes = [];
+  for (let i = 0; i < items.length; i += 1) {
+    const item = items[i];
+    if (item === READ_FAILED) {
+      prevLineNames = false;
+      continue;
+    }
+    const type = trackTypeOf(item);
+    if (type === 'line-names') {
+      if (opts.allowLineNames) {
+        if (prevLineNames) errors.push(`${label}[${i}] line-names must not directly follow another line-names`);
+        prevLineNames = true;
+      } else {
+        prevLineNames = false;
+      }
+      continue;
+    }
+    prevLineNames = false;
+    trackCount += 1;
+    if (type === 'repeat') {
+      const count = safeField(item, 'count');
+      if (count === 'auto-fill' || count === 'auto-fit') autoRepeatIndexes.push(i);
+    }
+  }
+  if (trackCount === 0) errors.push(`${label} must contain at least one non-line-names track`);
+  if (autoRepeatIndexes.length > 1) errors.push(`${label} may contain at most one auto-fill/auto-fit repeat()`);
+  if (autoRepeatIndexes.length > 0) {
+    const autoIndex = autoRepeatIndexes[0];
+    for (let i = 0; i < items.length; i += 1) {
+      if (i === autoIndex || items[i] === READ_FAILED) continue;
+      const item = items[i];
+      const type = trackTypeOf(item);
+      if (type === 'line-names') continue;
+      if (type === 'repeat') {
+        if (!isFixedRepeatTrack(item)) errors.push(`${label}[${i}] repeat() alongside an auto-repeat must be a fixed-size repeat`);
+      } else if (!isFixedSizeTrack(item)) {
+        errors.push(`${label}[${i}] must be a fixed-size track alongside an auto-repeat`);
+      }
+    }
+  }
+  for (let i = 0; i < items.length; i += 1) {
+    const item = items[i];
+    if (item === READ_FAILED) continue;
+    validateTrack(item, `${label}[${i}]`, errors, {
+      kind: opts.kind, allowRepeat: opts.allowRepeat, allowLineNames: opts.allowLineNames,
+      depth: opts.depth, ancestors: opts.ancestors, strict: opts.strict,
+    });
+  }
+}
+
+function validateGridStyleInner(record, strict) {
+  const errors = [];
+  if (record === null || record === undefined) return { ok: true, errors };
+  if (!isPlainRecord(record)) {
+    errors.push(`gridStyle must be a plain object, null, or undefined, got ${describeValue(record)}`);
+    return { ok: false, errors };
+  }
+  checkUnknownFields(record, GRID_STYLE_FIELDS, 'gridStyle', strict, errors);
+  const trackFields = [
+    ['templateColumns', 'template', true, true, true],
+    ['templateRows', 'template', true, true, true],
+    ['autoRows', 'auto', false, false, false],
+    ['autoColumns', 'auto', false, false, false],
+  ];
+  for (const [field, kind, allowRepeat, allowLineNames, allowEmpty] of trackFields) {
+    const r = safeGet(record, field);
+    if (!r.ok) {
+      errors.push(`gridStyle.${field} could not be read`);
+      continue;
+    }
+    if (r.value === undefined || r.value === null) continue;
+    const label = `gridStyle.${field}`;
+    if (!safeIsArray(r.value)) {
+      errors.push(`${label} must be a track array, got ${describeValue(r.value)}`);
+      continue;
+    }
+    const items = readArrayItems(r.value, label, errors);
+    if (!items) continue;
+    validateTrackItems(items, label, errors, {
+      kind, allowRepeat, allowLineNames, allowEmpty, depth: 1, ancestors: new Set(), strict,
+    });
+  }
+  const flow = safeGet(record, 'autoFlow');
+  if (!flow.ok) errors.push('gridStyle.autoFlow could not be read');
+  else if (flow.value !== undefined && flow.value !== null) {
+    if (typeof flow.value !== 'string' || !GRID_AUTO_FLOW_KEYWORDS.includes(flow.value)) {
+      errors.push(`gridStyle.autoFlow must be one of ${GRID_AUTO_FLOW_KEYWORDS.join('|')} (resolver-normalized), got ${describeValue(flow.value)}`);
+    }
+  }
+  for (const field of ['columnGap', 'rowGap']) {
+    const r = safeGet(record, field);
+    if (!r.ok) {
+      errors.push(`gridStyle.${field} could not be read`);
+      continue;
+    }
+    if (r.value !== undefined && r.value !== null && !isNonNegativeFinite(r.value)) {
+      errors.push(`gridStyle.${field} must be a finite non-negative number (px), got ${describeValue(r.value)}`);
+    }
+  }
+  for (const [field, allowed] of Object.entries(GRID_ALIGNMENT_KEYWORDS)) {
+    const r = safeGet(record, field);
+    if (!r.ok) {
+      errors.push(`gridStyle.${field} could not be read`);
+      continue;
+    }
+    if (r.value === undefined || r.value === null) continue;
+    if (typeof r.value !== 'string' || !allowed.includes(r.value)) {
+      errors.push(`gridStyle.${field} must be one of ${allowed.join('|')}, got ${describeValue(r.value)}`);
+    }
+  }
+  for (const field of GRID_LINE_FIELDS) {
+    const r = safeGet(record, field);
+    if (!r.ok) {
+      errors.push(`gridStyle.${field} could not be read`);
+      continue;
+    }
+    if (r.value === undefined || r.value === null) continue;
+    if (!isValidNormalizedGridLine(r.value)) {
+      errors.push(`gridStyle.${field} must be a normalizeGridLine-normalized grid line, got ${describeValue(r.value)}`);
+    }
+  }
+  return { ok: errors.length === 0, errors };
+}
+
+/**
+ * 校验 grid 旁路记录（air-style resolver buildGridStyle 的输出形）。
+ * null / undefined 表示无 grid 相关声明（getGridStyle 返回 null），通过。
+ * templateColumns / templateRows 缺省为 []（`none`），autoRows / autoColumns
+ * 缺省为 [{ type: 'auto' }]，与 resolver 的 fallbackFactory 一致。
+ * templateColumns / templateRows 允许 repeat() 与 [line-names]；
+ * autoRows / autoColumns 按 parseGridTrackList({ kind:'auto' }) 拒绝二者且非空。
+ * 轨道语法（含 minmax 限制、fit-content 只包 length、auto-fill/auto-fit 固定
+ * 尺寸体与相邻轨道规则、行名正则与保留字、calc 合法且非 provablyNegative）
+ * 逐条镜像生产方。columnGap / rowGap 为有限非负 px 数；justifyItems /
+ * alignItems / alignSelf / justifySelf 必须为对应属性 allowlist 的规范关键字；
+ * columnStart / columnEnd / rowStart / rowEnd 必须为 normalizeGridLine 可输出
+ * 的规范串（'auto' / 非零整数 / 'span [N] [name]' / 'name [N]'）。
+ * 轨道递归带循环引用检测与深度/长度上限；任意恶意输入都不抛错。
+ *
+ * @param {*} record
+ * @param {{ strict?: boolean }} [options]
+ * @returns {{ ok: boolean, errors: string[] }}
+ */
+export function validateGridStyleRecord(record, options) {
+  try {
+    return validateGridStyleInner(record, readStrict(options));
+  } catch {
+    return { ok: false, errors: ['gridStyle: hostile input could not be validated'] };
+  }
+}
+
+function validateBoxExtrasInner(record, strict) {
+  const errors = [];
+  if (record === null || record === undefined) return { ok: true, errors };
+  if (!isPlainRecord(record)) {
+    errors.push(`boxExtras must be a plain object, null, or undefined, got ${describeValue(record)}`);
+    return { ok: false, errors };
+  }
+  checkUnknownFields(record, [...BOX_EXTRAS_FIELDS, TRANSFORM_ORIGIN_BOX_EXTRAS_FIELD], 'boxExtras', strict, errors);
+  const textStroke = safeGet(record, 'textStroke');
+  if (!textStroke.ok) {
+    errors.push('boxExtras.textStroke could not be read');
+  } else if (textStroke.value !== undefined) {
+    const result = validateTextStrokeInner(textStroke.value, strict);
+    for (const e of result.errors) errors.push(e);
+  }
+  const verbatimFields = [
+    ['animation', 'validateAnimationRecord'],
+    ['transition', 'validateTransitionRecord'],
+  ];
+  for (const [field, recordValidator] of verbatimFields) {
+    const r = safeGet(record, field);
+    if (!r.ok) {
+      errors.push(`boxExtras.${field} could not be read`);
+      continue;
+    }
+    if (r.value === undefined || r.value === null) continue;
+    if (typeof r.value !== 'string') {
+      errors.push(`boxExtras.${field} must be a verbatim CSS string or null (current BoxExtras/normalizeBoxExtras shape; structured records use ${recordValidator}), got ${describeValue(r.value)}`);
+    }
+  }
+  const transformOrigin = safeGet(record, 'transformOrigin');
+  if (!transformOrigin.ok) {
+    errors.push('boxExtras.transformOrigin could not be read');
+  } else if (transformOrigin.value !== undefined) {
+    const result = validateTransformOriginInner(transformOrigin.value, strict);
+    for (const e of result.errors) errors.push(e);
+  }
+  return { ok: errors.length === 0, errors };
+}
+
+/**
+ * 校验 BoxExtras 旁路记录（resolver getBoxExtras 的输出形加可选加性字段）。
+ * BoxExtras 是 textStroke 与 animation / transition 的实际容器：textStroke
+ * 仅在声明或继承生效时出现，按 textStroke 契约校验；animation / transition
+ * 现行一律为 winning 声明的原文字符串或 null（resolver getBoxExtras 与
+ * air-runtime normalizeBoxExtras 都只保留字符串），结构化对象不是合法
+ * BoxExtras 值——结构化 animation / transition 分别用 validateAnimationRecord /
+ * validateTransitionRecord 校验。其余八个字段（objectFit 等）由 air-runtime
+ * normalizeBoxExtras 自行归一化，本契约不重复校验。transformOrigin 是本契约
+ * 预留的加性槽位名（无现行生产方产出），出现时按 `{ x, y }` 像素契约校验。
+ * strict 模式下未知字段（含与 BOX_EXTRAS_FIELDS 分离的 transformOrigin 槽）
+ * 按声明表检查。
  *
  * @param {*} record
  * @param {{ strict?: boolean }} [options]
  * @returns {{ ok: boolean, errors: string[] }}
  */
 export function validateBoxExtrasRecord(record, options) {
-  const errors = [];
-  const strict = options && typeof options === 'object' ? options.strict === true : false;
-  if (record === null || record === undefined) return { ok: true, errors };
-  if (!isPlainRecord(record)) {
-    errors.push(`boxExtras must be an object, null, or undefined, got ${typeof record}`);
-    return { ok: false, errors };
+  try {
+    return validateBoxExtrasInner(record, readStrict(options));
+  } catch {
+    return { ok: false, errors: ['boxExtras: hostile input could not be validated'] };
   }
-  checkUnknownFields(record, [...BOX_EXTRAS_FIELDS, TRANSFORM_ORIGIN_BOX_EXTRAS_FIELD], 'boxExtras', strict, errors);
-  if (record.textStroke !== undefined) {
-    const stroke = validateTextStrokeRecord(record.textStroke, options);
-    for (const e of stroke.errors) errors.push(e);
-  }
-  if (record.animation !== undefined && record.animation !== null) {
-    if (typeof record.animation === 'string') {
-      // 现行 BoxExtras.animation 是 winning 声明原文字符串：合法交付形，
-      // 本契约不解析其内部语义（见模块头诚实缺口）。
-    } else if (isPlainRecord(record.animation)) {
-      const anim = validateAnimationRecord(record.animation, options);
-      for (const e of anim.errors) errors.push(e);
-    } else {
-      errors.push(`boxExtras.animation must be a string, an object, or null, got ${typeof record.animation}`);
-    }
-  }
-  if (record.transition !== undefined && record.transition !== null) {
-    if (typeof record.transition === 'string') {
-      // 同 animation：原文字符串交付。
-    } else if (isPlainRecord(record.transition)) {
-      const trans = validateAnimationRecord(record.transition, options);
-      for (const e of trans.errors) errors.push(e);
-    } else {
-      errors.push(`boxExtras.transition must be a string, an object, or null, got ${typeof record.transition}`);
-    }
-  }
-  if (record.transformOrigin !== undefined) {
-    const origin = validateTransformOriginRecord(record.transformOrigin, options);
-    for (const e of origin.errors) errors.push(e);
-  }
-  return { ok: errors.length === 0, errors };
 }
