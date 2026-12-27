@@ -84,7 +84,7 @@ function allocateFaceId() {
 function getSharedWasmState(exportsObj) {
   let state = SHARED_WASM_STATE.get(exportsObj);
   if (!state) {
-    state = { faceId: null, sizePx: null, inputOwner: null, loaded: false };
+    state = { faceId: null, sizePx: null, inputOwner: null, inputByteLength: 0, loaded: false };
     SHARED_WASM_STATE.set(exportsObj, state);
   }
   return state;
@@ -553,6 +553,20 @@ function fallbackFamilyKeys(target) {
 // Default 64 sizes per face (LRU by Map insertion order); 0 means unbounded.
 export const DEFAULT_METRICS_CACHE_LIMIT = 64;
 
+// Per-face advance/kern result cache bound: entries are keyed by exact sizePx and code point
+// (pure functions of the face's private bytes, faceIndex and sizePx once parsed). Bounded FIFO
+// eviction keeps memory flat under adversarial code-point/size streams.
+const ADVANCE_QUERY_CACHE_LIMIT = 32768;
+const KERN_QUERY_CACHE_LIMIT = 32768;
+
+function boundedCachePut(map, key, value, limit) {
+  if (!map.has(key) && map.size >= limit) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+  map.set(key, value);
+}
+
 export class AirFontShaper {
   constructor(exportsObj, options = {}) {
     const check = validateFontShaperExports(exportsObj);
@@ -589,44 +603,73 @@ export class AirFontShaper {
     if (n > 0) {
       new Uint8Array(this.memory.buffer, ptr, n).set(bytes);
     }
+    this._shared.inputByteLength = n;
   }
 
   _ensureFaceSize(faceRec, sizePx) {
     if (!Number.isFinite(sizePx) || sizePx <= 0) {
       throw new FontShaperError(`fontSizePx must be a positive finite number, got ${String(sizePx)}`, FONT_SHAPER_ERROR.INVALID_FONT_SIZE);
     }
-    // 加载状态挂在共享 exports（wasm engine 实例）上：同一 instance 的多个包装互相可见，绝不各自以为「已解析」
+    // 加载状态挂在共享 exports（wasm engine 实例）上：同一 instance 的多个包装互相可见，绝不各自以为「已解析」。
+    // Rust FaceMetrics 在 fs_parse_face 时私有拷贝了 font_bytes，fs_advance_of/fs_kern_of/fs_fill_advances/fs_check_shaping
+    // 只读这份私有 metrics、不读 input 缓冲：因此 getAdvances/checkShaping 覆写 input 码点区不影响已解析的 metrics，
+    // 缓存命中只看 loaded + faceId + sizePx（外加 fs_font_hash 校验防止外部裸 exports 调用篡改 metrics）。
     const state = this._shared;
     const owner = `font:${faceRec.id}`;
-    if (state.loaded && state.faceId === faceRec.id && state.sizePx === sizePx && state.inputOwner === owner) {
+    if (state.loaded && state.faceId === faceRec.id && state.sizePx === sizePx) {
       const cached = faceRec.metricsBySize.get(sizePx);
       if (cached) {
-        // LRU touch: reinsert so the bound below evicts the least-recent size.
-        faceRec.metricsBySize.delete(sizePx);
-        faceRec.metricsBySize.set(sizePx, cached);
-        return cached;
+        if ((this.exports.fs_font_hash() >>> 0) === cached.fontHash) {
+          // LRU touch: reinsert so the bound below evicts the least-recent size.
+          faceRec.metricsBySize.delete(sizePx);
+          faceRec.metricsBySize.set(sizePx, cached);
+          return cached;
+        }
+        // metrics 被桥外调用方替换：强制重写 input 字节后再解析
+        state.loaded = false;
+        state.inputOwner = null;
+        state.inputByteLength = 0;
       }
     }
-    if (state.inputOwner !== owner) {
+    const byteLength = faceRec.bytes.byteLength;
+    // 仅当 input 仍完整保留本 face 的字节（owner 匹配、长度未截断）才跳过 19.7MB 拷贝；
+    // 解析后用 wasm 对实际 input 算出的 fnv1a(fontHash) 与首次解析记录的 hash 比对，绝不读陈旧字节。
+    const canSkipCopy = state.inputOwner === owner
+      && state.inputByteLength === byteLength
+      && (this.exports.fs_input_capacity() >>> 0) === byteLength;
+    if (!canSkipCopy) {
       this._writeBytesToInput(faceRec.bytes);
       state.inputOwner = owner;
     }
     state.loaded = false;
-    const rc = this.exports.fs_parse_face(faceRec.faceIndex >>> 0, sizePx);
+    let rc = this.exports.fs_parse_face(faceRec.faceIndex >>> 0, sizePx);
     this.lastErrorCode = rc;
+    let fontHash = rc === 0 ? (this.exports.fs_font_hash() >>> 0) : 0;
+    const hashMismatch = rc === 0 && faceRec.fontHash !== undefined && fontHash !== faceRec.fontHash;
+    if (canSkipCopy && (rc !== 0 || hashMismatch)) {
+      // 跳过重写的前提是 input 字节仍是本 face 的字节；若外部裸调用方动过 input，parse 可能报 UnknownMagic
+      // 或解析到别的字节导致 fontHash 不符——此时必须重写精确字节并重试一次，绝不返回错误字体的度量。
+      this._writeBytesToInput(faceRec.bytes);
+      state.inputOwner = owner;
+      state.loaded = false;
+      rc = this.exports.fs_parse_face(faceRec.faceIndex >>> 0, sizePx);
+      this.lastErrorCode = rc;
+      fontHash = rc === 0 ? (this.exports.fs_font_hash() >>> 0) : 0;
+    }
     if (rc !== 0) {
       state.loaded = false;
       state.faceId = null;
       state.sizePx = null;
       state.inputOwner = null;
+      state.inputByteLength = 0;
       throw new FontShaperError(`fs_parse_face failed with native error code ${rc}`, FONT_SHAPER_ERROR.FACE_PARSE_FAILED, {
         nativeCode: rc,
         parseErrorCode: rc,
       });
     }
+    faceRec.fontHash = fontHash;
 
     const unitsPerEm = this.exports.fs_units_per_em() >>> 0;
-    const fontHash = this.exports.fs_font_hash() >>> 0;
     const ascPx = this.exports.fs_ascender_px();
     const descSignedPx = this.exports.fs_descender_px();
     const lineHeightPx = this.exports.fs_line_height_px();
@@ -872,7 +915,14 @@ export class AirFontShaper {
   getMetrics(faceOrSpec) {
     this._assertAlive();
     const { faceRec, sizePx } = this._resolveFace(faceOrSpec);
-    const metrics = this._ensureFaceSize(faceRec, sizePx);
+    // metricsBySize 已是该 (faceRec, sizePx) 解析结果的不可变快照；命中时无需触碰 wasm 当前 metrics
+    let metrics = faceRec.metricsBySize.get(sizePx);
+    if (metrics) {
+      faceRec.metricsBySize.delete(sizePx);
+      faceRec.metricsBySize.set(sizePx, metrics);
+    } else {
+      metrics = this._ensureFaceSize(faceRec, sizePx);
+    }
     const handle = faceOrSpec && typeof faceOrSpec === 'object' && !faceOrSpec[FACE_REC] ? faceOrSpec : null;
     return {
       ...metrics,
@@ -910,8 +960,16 @@ export class AirFontShaper {
       throw new FontShaperError(`invalid codePoint ${String(cpInput)}`, FONT_SHAPER_ERROR.INVALID_CODE_POINT);
     }
     const { faceRec, sizePx } = this._resolveFace(faceTarget);
+    // wasm 只有一个全局 metrics 槽，跨 face/字号交替查询若每次都切回会重跑整份字体解析；
+    // fs_advance_of 对给定 (bytes, faceIndex, sizePx, cp) 是纯函数，缓存其精确 f32 返回值逐位一致。
+    const cache = faceRec.advanceCache || (faceRec.advanceCache = new Map());
+    const key = `${sizePx}|${cp}`;
+    const hit = cache.get(key);
+    if (hit !== undefined) return hit;
     this._ensureFaceSize(faceRec, sizePx);
-    return this.exports.fs_advance_of(cp >>> 0);
+    const value = this.exports.fs_advance_of(cp >>> 0);
+    boundedCachePut(cache, key, value, ADVANCE_QUERY_CACHE_LIMIT);
+    return value;
   }
 
   glyphAdvance(faceOrCodePoint, maybeCodePoint) {
@@ -954,14 +1012,17 @@ export class AirFontShaper {
 
     const count = cps.length;
     const byteCount = count * 4;
-    this.exports.fs_input_ensure_capacity(byteCount >>> 0);
-    const ptr = this.exports.fs_input_ptr() >>> 0;
+    // fs_fill_advances 固定从 input[0..count*4] 读码点且绝不改写 wasm 的已解析 metrics：
+    // 只需在覆写了字节时把 inputOwner 标为 'cps'（下次真正 fs_parse_face 前会重写 face 字节），
+    // 绝不清 loaded/faceId/sizePx——下一次同 face+size 的单字 getAdvance/getKern 直接命中驻留 face。
     if (byteCount > 0) {
+      this.exports.fs_input_ensure_capacity(byteCount >>> 0);
+      const ptr = this.exports.fs_input_ptr() >>> 0;
       const dv = new DataView(this.memory.buffer, ptr, byteCount);
       for (let i = 0; i < count; i += 1) dv.setUint32(i * 4, cps[i] >>> 0, true);
+      this._shared.inputOwner = 'cps';
+      this._shared.inputByteLength = 0;
     }
-    this._shared.inputOwner = 'cps';
-    this._shared.loaded = false;
 
     const writtenRaw = this.exports.fs_fill_advances(count >>> 0) >>> 0;
     const written = Math.min(writtenRaw, count);
@@ -972,6 +1033,13 @@ export class AirFontShaper {
     }
     if (written > 0) {
       result.set(new Float32Array(this.memory.buffer, outPtr, written), 0);
+    }
+    if (written > 0) {
+      const cache = faceRec.advanceCache || (faceRec.advanceCache = new Map());
+      for (let i = 0; i < written; i += 1) {
+        const key = `${sizePx}|${cps[i]}`;
+        if (!cache.has(key)) boundedCachePut(cache, key, result[i], ADVANCE_QUERY_CACHE_LIMIT);
+      }
     }
     return result;
   }
@@ -996,8 +1064,14 @@ export class AirFontShaper {
       throw new FontShaperError(`invalid kerning code points: ${String(leftInput)}, ${String(rightInput)}`, FONT_SHAPER_ERROR.INVALID_CODE_POINT);
     }
     const { faceRec, sizePx } = this._resolveFace(faceTarget);
+    const cache = faceRec.kernCache || (faceRec.kernCache = new Map());
+    const key = `${sizePx}|${left}|${right}`;
+    const hit = cache.get(key);
+    if (hit !== undefined) return hit;
     this._ensureFaceSize(faceRec, sizePx);
-    return this.exports.fs_kern_of(left >>> 0, right >>> 0);
+    const value = this.exports.fs_kern_of(left >>> 0, right >>> 0);
+    boundedCachePut(cache, key, value, KERN_QUERY_CACHE_LIMIT);
+    return value;
   }
 
   kern(faceOrLeft, aOrRight, maybeRight) {
@@ -1028,14 +1102,15 @@ export class AirFontShaper {
     if (typeof fn !== 'function') return { code: 0, ok: true, reason: 'ok' };
 
     const byteCount = cps.length * 4;
-    this.exports.fs_input_ensure_capacity(byteCount >>> 0);
-    const ptr = this.exports.fs_input_ptr() >>> 0;
     if (byteCount > 0) {
+      this.exports.fs_input_ensure_capacity(byteCount >>> 0);
+      const ptr = this.exports.fs_input_ptr() >>> 0;
       const dv = new DataView(this.memory.buffer, ptr, byteCount);
       for (let i = 0; i < cps.length; i += 1) dv.setUint32(i * 4, cps[i] >>> 0, true);
+      this._shared.inputOwner = 'cps';
+      this._shared.inputByteLength = 0;
     }
-    this._shared.inputOwner = 'cps';
-    this._shared.loaded = false;
+    // fs_check_shaping 在 Rust 中是 &self 只读调用，不改写已解析 metrics，无需失效 loaded
     const code = fn.call(this.exports, cps.length >>> 0);
     return { code, ok: code === SHAPING_OK, reason: shapingReasonForCode(code) };
   }
