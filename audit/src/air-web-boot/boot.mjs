@@ -4972,8 +4972,17 @@ export function createAirGameBoot(input = {}) {
           originals[name] = resolver[name];
         }
         if (wrapOk) {
-          const injectEnv = (args) => {
-            const opts = args[1] && typeof args[1] === 'object' ? args[1] : {};
+          // Per-method options index (mirrors doc-sync RESOLVER_METHODS):
+          // resolvePseudo(node, pseudoElement, options) carries options at
+          // args[2]; injecting at args[1] would clobber the pseudo name.
+          const optionsIndexByName = {
+            resolveTree: 1,
+            resolveNode: 1,
+            resolveDirty: 1,
+            resolvePseudo: 2,
+          };
+          const injectEnv = (args, optionsIndex) => {
+            const opts = args[optionsIndex] && typeof args[optionsIndex] === 'object' ? args[optionsIndex] : {};
             // The resolver reads safe-area insets from the VIEWPORT object
             // (`getSafeAreaInsets(viewport)` in normalizeViewport) — the
             // top-level resolve-options `env` only feeds pointer/hover
@@ -5008,13 +5017,14 @@ export function createAirGameBoot(input = {}) {
               viewport: withVp,
               env: { ...live.env, ...(opts.env && typeof opts.env === 'object' ? opts.env : {}) },
             };
-            args[1] = withEnv;
+            args[optionsIndex] = withEnv;
             return args;
           };
           for (const name of wrappedNames) {
             const original = originals[name];
+            const optionsIndex = optionsIndexByName[name] ?? 1;
             const wrapped = function wrappedResolverCall(...callArgs) {
-              return original.apply(this, injectEnv(callArgs.slice()));
+              return original.apply(this, injectEnv(callArgs.slice(), optionsIndex));
             };
             try {
               resolver[name] = wrapped;

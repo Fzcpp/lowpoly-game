@@ -26,6 +26,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { createAirGameBoot } from '../../src/air-web-boot/index.mjs';
+import { lookupPseudoBox } from '../../src/air-layout/js-layout.mjs';
 import {
   createFakeEnv,
   createFakeHost,
@@ -480,6 +481,72 @@ test('m897 real: wx-style safeArea rect derives the bottom inset against the win
     const box = boot.runtimeHandle.runtime.getLayoutBox(asmNode);
     assert.ok(box, 'pad laid out');
     close(box.h, 74, 1e-6, 'wx safeArea rect bottom inset (844-810=34) feeds env(): border-box height 40+34');
+  } finally {
+    boot.dispose();
+  }
+});
+
+// ---------- real assembly: pseudo-element env() injection (P1-2 regression) ----------
+
+const PSEUDO_SAFE_AREA_HTML = '<html><head><style>'
+  + '.card { width: 100px; height: 40px; background: #111111; }'
+  + ' .card::before { content: ""; display: block; width: 10px; height: 10px; background: #ff0000; padding-bottom: env(safe-area-inset-bottom); }'
+  + '</style></head><body><div class="card"></div></body></html>';
+
+test('m897 real: env(safe-area-inset-bottom) inside ::before resolves through the boot resolver wrapper (P1-2)', async () => {
+  const { boot } = await realBoot({
+    html: PSEUDO_SAFE_AREA_HTML,
+    viewportOption: {
+      width: 390,
+      height: 844,
+      dpr: 1,
+      safeAreaInsets: { top: 47, right: 0, bottom: 34, left: 0 },
+    },
+  });
+  try {
+    assert.deepEqual(boot.getDiagnostics().viewportEnv.safeAreaInsets, { top: 47, right: 0, bottom: 34, left: 0 });
+    boot.render(16);
+    const handle = boot.runtimeHandle;
+    const asmNode = [...handle.doc.querySelectorAll('.card')][0];
+    assert.ok(asmNode, 'card node present in the assembly document');
+    // Direct resolver call through the boot wrapper (doc-sync outermost):
+    // a clobbered pseudo argument would return null here.
+    const record = handle.styleResolver.resolvePseudo(asmNode, '::before', {});
+    assert.ok(record, 'resolvePseudo returns a record (pseudo name not clobbered)');
+    // The pseudo box itself carries the grown height: content 10 + inset 34.
+    const viewport = { width: 390, height: 844, dpr: 1 };
+    const ctx = {
+      viewport,
+      getStyleRecord: (n) => handle.styleResolver.resolveNode(n, { viewport }),
+    };
+    const laid = handle.layoutEngine.layoutTree(handle.root, ctx);
+    const pseudoBox = lookupPseudoBox(laid.pseudos, asmNode, '::before');
+    assert.ok(pseudoBox, '::before pseudo box laid out');
+    close(pseudoBox.h, 44, 1e-6, '::before height = 10px content + 34px safe-area padding-bottom');
+  } finally {
+    boot.dispose();
+  }
+});
+
+test('m897 real: ::before env() resolves 0 with no inset source (desktop default)', async () => {
+  const { boot } = await realBoot({ html: PSEUDO_SAFE_AREA_HTML });
+  try {
+    assert.deepEqual(boot.getDiagnostics().viewportEnv.safeAreaInsets, { top: 0, right: 0, bottom: 0, left: 0 });
+    boot.render(16);
+    const handle = boot.runtimeHandle;
+    const asmNode = [...handle.doc.querySelectorAll('.card')][0];
+    assert.ok(asmNode, 'card node present in the assembly document');
+    const record = handle.styleResolver.resolvePseudo(asmNode, '::before', {});
+    assert.ok(record, 'resolvePseudo returns a record');
+    const viewport = { width: 390, height: 844, dpr: 1 };
+    const ctx = {
+      viewport,
+      getStyleRecord: (n) => handle.styleResolver.resolveNode(n, { viewport }),
+    };
+    const laid = handle.layoutEngine.layoutTree(handle.root, ctx);
+    const pseudoBox = lookupPseudoBox(laid.pseudos, asmNode, '::before');
+    assert.ok(pseudoBox, '::before pseudo box laid out');
+    close(pseudoBox.h, 10, 1e-6, 'no insets: ::before padding-bottom reads 0, height stays 10px');
   } finally {
     boot.dispose();
   }
