@@ -849,7 +849,9 @@ export function createDocumentSync(options = {}) {
       notePendingAffected(asmNode);
       const parent = asmType_isText(asmNode) ? parentElementOf(asmNode) : asmNode;
       if (parent) {
-        markDirty(dirtyMap, parent, DIRTY.TEXT | DIRTY.SUBTREE);
+        // STYLE-only mask recomputes the parent's own entry (e.g. :empty) without
+        // invalidating every sibling subtree; children only follow if inheritance changed.
+        markDirty(dirtyMap, parent, DIRTY.STYLE);
         markStyleDirty(parent);
         notePendingAffected(parent);
       }
@@ -1151,7 +1153,7 @@ export function createDocumentSync(options = {}) {
           notePendingAffected(asmNode);
           const parent = asmType_isText(asmNode) ? parentElementOf(asmNode) : asmNode;
           if (parent) {
-            markDirty(dirty, parent, DIRTY.TEXT | DIRTY.SUBTREE);
+            markDirty(dirty, parent, DIRTY.STYLE);
             markStyleDirty(parent);
             notePendingAffected(parent);
           }
