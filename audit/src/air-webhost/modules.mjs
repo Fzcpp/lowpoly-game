@@ -6,8 +6,11 @@
  * nested template expressions), regular expression literals and bracket nesting
  * so module syntax is only recognized in real code positions. Parenthesis and
  * brace context is tracked so a regex literal after `if (...)`, `while (...)`,
- * `for (...)`, `with (...)`, `switch (...)`, `catch (...)` conditions or after
- * a block `}` is lexed as a regex, not as division.
+ * `for (...)`, `with (...)`, `switch (...)`, `catch (...)` conditions, after a
+ * statement block `}` (including class declarations, labelled blocks, `case`
+ * clauses, `catch {}` and `static {}` blocks) is lexed as a regex, not as
+ * division; after an object literal or class expression `}` the `/` stays a
+ * division operator.
  *
  * Supported static module syntax, rewritten into a strict wrapper function that
  * the injected evaluator runs as a classic script:
@@ -33,9 +36,13 @@
  * - MODULE_IMPORT_UNRESOLVED for bare, empty or otherwise unresolvable specifiers
  * - MODULE_SYNTAX_ERROR for malformed import/export declarations, duplicate
  *   export names, duplicate declarations (import bindings colliding with
- *   top-level lexical/var/function/class declarations or each other),
+ *   module-scope lexical/var/function/class declarations or each other),
  *   `export { name }` references that do not resolve to a module-scope binding
- *   and unsupported import attributes; all reported before any module executes
+ *   and unsupported import attributes; all reported before any module executes.
+ *   `var` declarations nested in blocks, loops, switch clauses, try/catch and
+ *   labelled blocks are module-hoisted and count as module-scope bindings, while
+ *   block-scoped `let`/`const`/`function`/`class` and `var` inside function,
+ *   arrow, method or static-block bodies are not.
  *
  * Specifiers resolve through the existing pure JS resolveUrl() against the
  * importing module URL (inline modules use the document base URL). Relative
@@ -181,15 +188,45 @@ function isDigitCode(code) {
 function isBlockBraceOpener(prev) {
   if (!prev) return true;
   if (prev.type === 'punct') {
+    if (prev.value === ':') return prev.statementColon === true;
     return prev.value === ')' || prev.value === '}' || prev.value === ';' || prev.value === '{' || prev.value === '=>';
   }
   if (prev.type === 'ident') {
-    return prev.value === 'else' || prev.value === 'do' || prev.value === 'try' || prev.value === 'finally';
+    return prev.value === 'else' || prev.value === 'do' || prev.value === 'try'
+      || prev.value === 'finally' || prev.value === 'catch' || prev.value === 'static';
   }
   return false;
 }
 
 const CONTROL_HEADER_KEYWORDS = new Set(['if', 'while', 'for', 'with', 'switch', 'catch']);
+
+function startsStatement(tok, before, before2) {
+  if (!before) return true;
+  if (before.type === 'punct') {
+    if (before.value === ';') return true;
+    if (before.value === '}') return before.blockBrace === true || tok.lineBreakBefore === true;
+    if (before.value === '{') return true;
+    if (before.value === ')') return before.controlParen === true || tok.lineBreakBefore === true;
+    if (before.value === ']') return tok.lineBreakBefore === true;
+    if (before.value === ':') return before.statementColon === true;
+    return tok.lineBreakBefore === true && !CONTINUATION_PRECEDER_PUNCT.has(before.value);
+  }
+  if (before.type === 'ident') {
+    if (before.value === 'else' || before.value === 'do' || before.value === 'export') return true;
+    if (before.value === 'default' && before2 && before2.type === 'ident' && before2.value === 'export') return true;
+    if (tok.lineBreakBefore) {
+      if (before.value === 'return' || before.value === 'throw'
+        || before.value === 'break' || before.value === 'continue') return true;
+      if (before.value === 'extends' || CONTINUATION_PRECEDER_KEYWORDS.has(before.value)) return false;
+      return true;
+    }
+    return false;
+  }
+  if (before.type === 'number' || before.type === 'string' || before.type === 'template' || before.type === 'regex') {
+    return tok.lineBreakBefore === true;
+  }
+  return false;
+}
 
 function regexAllowed(prev) {
   if (!prev) return true;
@@ -334,12 +371,82 @@ function tokenizeModuleSource(source) {
     let sawBreak = false;
     let prev = null;
     let prev2 = null;
+    let prev3 = null;
     const parenStack = [];
-    const braceStack = [];
+    const delimStack = [];
+    const pendingClass = [];
+    const pendingQuestion = [];
+    const pendingCase = [];
+
     function setPrev(token) {
+      prev3 = prev2;
       prev2 = prev;
       prev = token;
     }
+
+    function isStatementContext() {
+      if (delimStack.length === 0) return templateId === 0;
+      const top = delimStack[delimStack.length - 1];
+      return top.type === 'brace' && top.block === true && top.classBody !== true;
+    }
+
+    function closeDelim(type) {
+      if (delimStack.length === 0) return null;
+      const top = delimStack[delimStack.length - 1];
+      if (top.type === type) return delimStack.pop();
+      for (let d = delimStack.length - 1; d >= 0; d -= 1) {
+        if (delimStack[d].type === type) return delimStack.splice(d, 1)[0];
+      }
+      return null;
+    }
+
+    function updatePendingClass(tok) {
+      if (tok.type === 'ident' && tok.value === 'class'
+        && !(prev && prev.type === 'punct' && (prev.value === '.' || prev.value === '?.'))) {
+        const declaration = isStatementContext() && startsStatement(tok, prev, prev2);
+        pendingClass.push({ depth: nest, phase: 'start', declaration });
+        return;
+      }
+      if (tok.type === 'punct' && tok.value === '{') return;
+      while (pendingClass.length > 0) {
+        const frame = pendingClass[pendingClass.length - 1];
+        if (frame.depth < nest) return;
+        if (frame.depth > nest) { pendingClass.pop(); continue; }
+        if (tok.type === 'ident') {
+          if (frame.phase === 'start') {
+            frame.phase = tok.value === 'extends' ? 'extends' : 'name';
+            return;
+          }
+          if (frame.phase === 'name' && tok.value === 'extends') {
+            frame.phase = 'extends';
+            return;
+          }
+          if (frame.phase === 'extends') return;
+          pendingClass.pop();
+          continue;
+        }
+        if (tok.type === 'punct') {
+          if (tok.value === ';' || tok.value === ',' || tok.value === '='
+            || tok.value === ':' || tok.value === ')' || tok.value === ']' || tok.value === '}') {
+            pendingClass.pop();
+            continue;
+          }
+          if (frame.phase === 'extends') return;
+          pendingClass.pop();
+          continue;
+        }
+        if (frame.phase === 'extends') return;
+        pendingClass.pop();
+        continue;
+      }
+    }
+
+    function finishToken(token) {
+      updatePendingClass(token);
+      tokens.push(token);
+      setPrev(token);
+    }
+
     while (i < n) {
       const ch = s[i];
       const code = s.charCodeAt(i);
@@ -378,14 +485,15 @@ function tokenizeModuleSource(source) {
       if (closeExprBrace && ch === '}' && exprBrace === 0) return i + 1;
       if (ch === '`') {
         i = scanTemplate(i + 1);
-        setPrev({ type: 'template', value: '`' });
+        const templateTok = { type: 'template', value: '`' };
+        updatePendingClass(templateTok);
+        setPrev(templateTok);
         sawBreak = false;
         continue;
       }
       if (ch === "'" || ch === '"') {
         const token = readString(i, ch, templateId, sawBreak);
-        tokens.push(token);
-        setPrev(token);
+        finishToken(token);
         i = token.end;
         sawBreak = false;
         continue;
@@ -393,8 +501,7 @@ function tokenizeModuleSource(source) {
       if (ch === '/' && regexAllowed(prev)) {
         const token = readRegex(i, templateId, sawBreak);
         if (token) {
-          tokens.push(token);
-          setPrev(token);
+          finishToken(token);
           i = token.end;
           sawBreak = false;
           continue;
@@ -407,8 +514,12 @@ function tokenizeModuleSource(source) {
           type: 'ident', value: s.slice(i, j), start: i, end: j, line,
           lineBreakBefore: sawBreak, depth: nest, templateId,
         };
-        tokens.push(token);
-        setPrev(token);
+        if (token.value === 'case'
+          && !(prev && prev.type === 'punct' && (prev.value === '.' || prev.value === '?.'))) {
+          const top = delimStack.length > 0 ? delimStack[delimStack.length - 1] : null;
+          if (top && top.type === 'brace' && top.switchBlock === true) pendingCase.push(nest);
+        }
+        finishToken(token);
         i = j;
         sawBreak = false;
         continue;
@@ -431,8 +542,7 @@ function tokenizeModuleSource(source) {
           type: 'number', value: s.slice(i, j), start: i, end: j, line,
           lineBreakBefore: sawBreak, depth: nest, templateId,
         };
-        tokens.push(token);
-        setPrev(token);
+        finishToken(token);
         i = j;
         sawBreak = false;
         continue;
@@ -446,20 +556,79 @@ function tokenizeModuleSource(source) {
         lineBreakBefore: sawBreak, depth: nest, templateId,
       };
       if (punct === '(') {
-        const isControl = !!prev && prev.type === 'ident' && CONTROL_HEADER_KEYWORDS.has(prev.value)
-          && !(prev2 && prev2.type === 'punct' && (prev2.value === '.' || prev2.value === '?.'));
-        parenStack.push(isControl);
+        let controlKind = null;
+        if (prev && prev.type === 'ident' && CONTROL_HEADER_KEYWORDS.has(prev.value)
+          && !(prev2 && prev2.type === 'punct' && (prev2.value === '.' || prev2.value === '?.'))) {
+          controlKind = prev.value;
+        } else if (prev && prev.type === 'ident' && prev.value === 'await'
+          && prev2 && prev2.type === 'ident' && prev2.value === 'for') {
+          controlKind = 'for';
+        }
+        parenStack.push(controlKind);
+        delimStack.push({ type: 'paren', control: controlKind });
       } else if (punct === ')') {
-        const isControl = parenStack.length > 0 ? parenStack.pop() : false;
-        if (isControl) token.controlParen = true;
+        const controlKind = parenStack.length > 0 ? parenStack.pop() : null;
+        if (controlKind) {
+          token.controlParen = true;
+          token.controlKeyword = controlKind;
+        }
+        closeDelim('paren');
+      } else if (punct === '[') {
+        delimStack.push({ type: 'bracket' });
+      } else if (punct === ']') {
+        closeDelim('bracket');
       } else if (punct === '{') {
-        braceStack.push(isBlockBraceOpener(prev));
+        while (pendingClass.length > 0 && pendingClass[pendingClass.length - 1].depth > nest) {
+          pendingClass.pop();
+        }
+        let classFrame = null;
+        if (pendingClass.length > 0 && pendingClass[pendingClass.length - 1].depth === nest) {
+          classFrame = pendingClass.pop();
+        }
+        const parent = delimStack.length > 0 ? delimStack[delimStack.length - 1] : null;
+        const parentIsClassBody = !!parent && parent.type === 'brace' && parent.classBody === true;
+        const isStaticBlock = !classFrame && parentIsClassBody
+          && prev && prev.type === 'ident' && prev.value === 'static'
+          && !(prev2 && prev2.type === 'punct' && (prev2.value === '.' || prev2.value === '?.'));
+        const isSwitchBlock = !classFrame && !isStaticBlock
+          && prev && prev.type === 'punct' && prev.value === ')' && prev.controlKeyword === 'switch';
+        let isBlock;
+        if (classFrame) isBlock = classFrame.declaration === true;
+        else if (isStaticBlock) isBlock = true;
+        else isBlock = isBlockBraceOpener(prev);
+        let scopeKind;
+        if (classFrame) scopeKind = 'class';
+        else if (isStaticBlock) scopeKind = 'static';
+        else if (isSwitchBlock) scopeKind = 'switch';
+        else if (prev && prev.type === 'punct' && prev.value === '=>') scopeKind = 'function';
+        else if (prev && prev.type === 'punct' && prev.value === ')' && prev.controlParen !== true) scopeKind = 'function';
+        else if (isBlock) scopeKind = 'block';
+        else scopeKind = 'object';
+        const varScope = scopeKind === 'class' || scopeKind === 'static' || scopeKind === 'function';
+        token.scopeKind = scopeKind;
+        token.varScope = varScope;
+        delimStack.push({
+          type: 'brace', block: isBlock, classBody: !!classFrame,
+          switchBlock: isSwitchBlock, varScope,
+        });
       } else if (punct === '}') {
-        const isBlock = braceStack.length > 0 ? braceStack.pop() : false;
-        if (isBlock) token.blockBrace = true;
+        const entry = closeDelim('brace');
+        if (entry && entry.block === true) token.blockBrace = true;
+      } else if (punct === ':') {
+        if (pendingQuestion.length > 0 && pendingQuestion[pendingQuestion.length - 1] === nest) {
+          pendingQuestion.pop();
+        } else if (pendingCase.length > 0 && pendingCase[pendingCase.length - 1] === nest
+          && !(prev && prev.type === 'ident' && prev.value === 'case')) {
+          pendingCase.pop();
+          token.statementColon = true;
+        } else if (isStatementContext() && prev && prev.type === 'ident') {
+          if (prev.value === 'default') token.statementColon = true;
+          else if (startsStatement(prev, prev2, prev3)) token.statementColon = true;
+        }
+      } else if (punct === '?') {
+        pendingQuestion.push(nest);
       }
-      tokens.push(token);
-      setPrev(token);
+      finishToken(token);
       if (closeExprBrace) {
         if (punct === '{') exprBrace += 1;
         else if (punct === '}') exprBrace -= 1;
@@ -467,6 +636,15 @@ function tokenizeModuleSource(source) {
       if (punct === '{' || punct === '(' || punct === '[') nest += 1;
       else if (punct === '}' || punct === ')' || punct === ']') {
         if (nest > 0) nest -= 1;
+        while (pendingQuestion.length > 0 && pendingQuestion[pendingQuestion.length - 1] > nest) {
+          pendingQuestion.pop();
+        }
+        while (pendingCase.length > 0 && pendingCase[pendingCase.length - 1] > nest) {
+          pendingCase.pop();
+        }
+        while (pendingClass.length > 0 && pendingClass[pendingClass.length - 1].depth > nest) {
+          pendingClass.pop();
+        }
       }
       i += punct.length;
       sawBreak = false;
@@ -1300,6 +1478,7 @@ export function transformModuleSource(source, options) {
     }
     if (prevTok.type === 'ident') {
       if (prevTok.value === 'else' || prevTok.value === 'do') return true;
+      if (prevTok.value === 'extends') return false;
       return !!tok.lineBreakBefore && !CONTINUATION_PRECEDER_KEYWORDS.has(prevTok.value);
     }
     if (prevTok.type === 'number' || prevTok.type === 'string' || prevTok.type === 'template' || prevTok.type === 'regex') {
@@ -1308,48 +1487,74 @@ export function transformModuleSource(source, options) {
     return false;
   }
 
-  // Collect top-level binding names from non-exported declarations so `export { name }`
-  // references and duplicate import/local declarations are validated statically.
-  for (let i = 0; i < tokens.length; i += 1) {
-    if (consumedTokens[i]) continue;
-    const tok = tokens[i];
-    if (tok.type !== 'ident' || !isDeclarationToken(tok)) continue;
-    if (isAfterDot(tokens, i)) continue;
-    if (!isTopLevelDeclarationPosition(i)) continue;
-    const value = tok.value;
-    if (value === 'var' || value === 'let' || value === 'const') {
-      const baseDepth = tok.depth;
-      const declKind = value === 'var' ? 'var' : 'lexical';
-      let m = i + 1;
-      const declared = [];
-      try {
-        while (m < tokens.length) {
-          const startTok = tokens[m];
-          if (!startTok) break;
-          const names = [];
-          m = parseBindingPattern(m, names);
-          for (const name of names) declared.push({ name, tok: startTok });
-          if (isPunctToken(tokens[m], '=')) {
-            m += 1;
-            m = skipInitializer(m, baseDepth);
-          }
-          if (isPunctToken(tokens[m], ',')) { m += 1; continue; }
-          if (isPunctToken(tokens[m], ';')) { m += 1; break; }
-          if (m >= tokens.length) break;
-          if (startsNewStatement(tokens[m], tokens[m - 1], baseDepth)) break;
-          break;
+  // Collect module-scope binding names from non-exported declarations so
+  // `export { name }` references and duplicate import/local declarations are
+  // validated statically. `var` is hoisted to module scope from blocks, loops,
+  // switch clauses and try/catch/finally blocks, but not from class bodies,
+  // static blocks or function bodies; `let`/`const`/`class`/`function` are
+  // module-scoped only at the top level.
+  const scopeStack = [];
+  let varScopeOpen = 0;
+  function collectDeclaredNames(startIdx) {
+    const tok = tokens[startIdx];
+    const baseDepth = tok.depth;
+    const declared = [];
+    let m = startIdx + 1;
+    try {
+      while (m < tokens.length) {
+        const startTok = tokens[m];
+        if (!startTok) break;
+        const names = [];
+        m = parseBindingPattern(m, names);
+        for (const name of names) declared.push({ name, tok: startTok });
+        if (isPunctToken(tokens[m], '=')) {
+          m += 1;
+          m = skipInitializer(m, baseDepth);
         }
-      } catch (err) {
-        if (isAirModuleError(err) && err.code === MODULE_ERROR_CODES.SYNTAX) {
-          // Binding collection is best-effort for shapes the lightweight pattern
-          // parser does not understand; the evaluator still checks real syntax.
-          m = i + 1;
-        } else {
-          throw err;
-        }
+        if (isPunctToken(tokens[m], ',')) { m += 1; continue; }
+        break;
       }
-      for (const item of declared) registerDeclaration(item.name, declKind, item.tok);
-      i = Math.max(m, i + 1) - 1;
+    } catch (err) {
+      if (isAirModuleError(err) && err.code === MODULE_ERROR_CODES.SYNTAX) {
+        // Binding collection is best-effort for shapes the lightweight pattern
+        // parser does not understand; the evaluator still checks real syntax.
+        declared.length = 0;
+      } else {
+        throw err;
+      }
+    }
+    return declared;
+  }
+
+  for (let i = 0; i < tokens.length; i += 1) {
+    const tok = tokens[i];
+    if (tok.type === 'punct' && tok.templateId === 0) {
+      if (tok.value === '{') {
+        const isVarScope = tok.varScope === true;
+        scopeStack.push(isVarScope);
+        if (isVarScope) varScopeOpen += 1;
+        continue;
+      }
+      if (tok.value === '}') {
+        if (scopeStack.length > 0 && scopeStack.pop() === true) varScopeOpen -= 1;
+        continue;
+      }
+    }
+    if (consumedTokens[i]) continue;
+    if (tok.type !== 'ident' || tok.templateId !== 0) continue;
+    if (isAfterDot(tokens, i)) continue;
+    const value = tok.value;
+    if (value === 'var') {
+      if (varScopeOpen > 0) continue;
+      const declared = collectDeclaredNames(i);
+      for (const item of declared) registerDeclaration(item.name, 'var', item.tok);
+      continue;
+    }
+    if (tok.depth !== 0 || varScopeOpen > 0) continue;
+    if (!isTopLevelDeclarationPosition(i)) continue;
+    if (value === 'let' || value === 'const') {
+      const declared = collectDeclaredNames(i);
+      for (const item of declared) registerDeclaration(item.name, 'lexical', item.tok);
       continue;
     }
     if (value === 'class' || value === 'function'

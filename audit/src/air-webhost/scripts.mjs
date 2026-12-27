@@ -58,7 +58,10 @@
  *   throw keeps the classic phase 'evaluate' / SCRIPT_EVALUATION_ERROR behavior.
  *   A cached dependency failure is re-attributed to the entry currently reporting
  *   it (importerUrl / "imported by" reflect that entry, while moduleUrl/filename
- *   keep pointing at the failing dependency).
+ *   keep pointing at the failing dependency); a cached passthrough module that
+ *   failed earlier as its own entry shares this dependency attribution when later
+ *   imported (while repeated direct script entries keep the classic evaluate
+ *   phase).
  * - runScripts always returns a Promise. When every script/evaluator/loader is
  *   synchronous, classic scripts and lifecycle events complete before the call
  *   returns and the promise is already resolved; asynchronous steps continue via
@@ -791,6 +794,26 @@ export function createScriptRunner(context) {
       }
     }
 
+    function moduleDependencyFailure(dep, importerRecord) {
+      const importerUrl = importerRecord ? importerRecord.url : undefined;
+      if (!dep || !dep.failure) {
+        const target = dep && dep.url ? dep.url : '(unknown module)';
+        return createModuleError(
+          MODULE_ERROR_CODES.EVALUATE,
+          `Module ${target} imported by ${importerUrl || 'entry module'} failed to evaluate`,
+          { moduleUrl: dep && dep.url ? dep.url : undefined, importerUrl },
+        );
+      }
+      if (dep.failureKind === 'entry-evaluate') {
+        return createModuleError(
+          MODULE_ERROR_CODES.EVALUATE,
+          `Module ${dep.url} imported by ${importerUrl} failed to evaluate: ${errorText(dep.failure)}`,
+          { moduleUrl: dep.url, importerUrl, cause: dep.failure },
+        );
+      }
+      return dep.failure;
+    }
+
     async function prepareModuleRecord(record, importerInfo) {
       if (record.state === 'failed') throw record.failure;
       if (record.state !== 'new') return;
@@ -833,12 +856,12 @@ export function createScriptRunner(context) {
               index: entryIndex,
             });
           } else if (dep.state === 'failed') {
-            throw dep.failure;
+            throw moduleDependencyFailure(dep, record);
           }
           if (dep.visitState !== 'done' && dep.visitState !== 'visiting') {
             await visitModuleGraph(dep, entryIndex);
           }
-          if (dep.state === 'failed') throw dep.failure;
+          if (dep.state === 'failed') throw moduleDependencyFailure(dep, record);
         }
         record.visitState = 'done';
       } catch (err) {
@@ -894,6 +917,7 @@ export function createScriptRunner(context) {
                 },
               );
             }
+            if (dep.state === 'failed') throw moduleDependencyFailure(dep, record);
             await evaluateRecord(dep);
           }
           const importsMap = Object.create(null);
