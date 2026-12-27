@@ -26,10 +26,15 @@
 //   clamp is counted in the zeroClampedSyncs stat so 1x1 degeneration is observable.
 // - getDirtyVersion(element) syncs the tracked size before answering, so an
 //   attribute-only resize bumps the version exactly once even without an intervening
-//   getContext/toDataURL/syncElement call; repeated reads are idempotent.
+//   getContext/toDataURL/syncElement call; repeated reads are idempotent. WebGL2
+//   passthrough records are exempt: a version read never resizes their (possibly
+//   shared) GL canvas, whose drawing buffer WebGL owns.
 // - options.adoptHostCanvasElement === true lets a real host canvas passed as the
-//   element be adopted as its own backing (no factory mint, no FACTORY_MISSING).
-//   Default off: virtual elements keep the factory-minted backing.
+//   element be adopted as its own backing (browser HTMLCanvasElement and
+//   WeChat-style host canvases alike; no factory mint, no FACTORY_MISSING).
+//   Air-vnode VElement canvases are detected specifically (an `_attrs` Map or a
+//   VirtualDocument ownerDocument) and are never adopted; they keep the
+//   factory-minted backing. Default off: adoption never happens.
 // - options.wrapContexts === false returns the raw 2D context: mutations through it
 //   do not advance getDirtyVersion, so version-based presenters must keep wrapping.
 
@@ -168,6 +173,26 @@ function looksLikeCanvasElement(value) {
 
 function isHostCanvasLike(value) {
   return isObjectLike(value) && typeof value.getContext === 'function';
+}
+
+// Air-vnode VElement detection for the adoption branch only. Real host canvases
+// must NOT match: a browser HTMLCanvasElement carries ownerDocument +
+// getAttribute but its document has no `_canvasBackend` slot, and a WeChat-style
+// host canvas has neither ownerDocument nor getAttribute. A VElement always has
+// an `_attrs` Map (createVirtualCanvasElement mimics the same shape) and, once
+// attached to a VirtualDocument, an ownerDocument holding `_canvasBackend`.
+function isAirVnodeElementLike(value) {
+  if (!isObjectLike(value)) return false;
+  if (value.__airHostCanvas === true) return false;
+  if (value._attrs && typeof value._attrs.get === 'function') return true;
+  if (value.attributes && typeof value.attributes.get === 'function') return true;
+  let doc = null;
+  try {
+    doc = value.ownerDocument;
+  } catch {
+    return false;
+  }
+  return !!doc && typeof doc === 'object' && '_canvasBackend' in doc;
 }
 
 function isVirtualElementLike(value) {
@@ -377,7 +402,7 @@ export function createCanvasBackend(options = {}) {
       syncHostCanvasSize(rec, width, height, operation);
       return rec.hostCanvas;
     }
-    if (adoptHostCanvasElement && isHostCanvasLike(rec.element) && !isVirtualElementLike(rec.element)) {
+    if (adoptHostCanvasElement && isHostCanvasLike(rec.element) && !isAirVnodeElementLike(rec.element)) {
       rec.hostCanvas = rec.element;
       rec.directHostCanvas = true;
       hostCanvasesCreated += 1;
@@ -805,7 +830,9 @@ export function createCanvasBackend(options = {}) {
     if (!isObjectLike(canvasElOrInput)) return null;
     const rec = records.get(canvasElOrInput);
     if (rec) {
-      if (rec.hostCanvas) {
+      // WebGL2 passthrough records (same exclusion as the toDataURL webgl2 branch):
+      // never resize their possibly-shared GL canvas from a read-only version query.
+      if (rec.hostCanvas && !(rec.webgl2Context && !rec.context2d)) {
         syncHostCanvasSize(rec, readDimension(rec.element, 'width'), readDimension(rec.element, 'height'), 'getDirtyVersion');
       }
       return rec.dirtyVersion;

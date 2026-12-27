@@ -9,6 +9,7 @@ import {
   createFakeHostCanvasFactory,
   createVirtualCanvasElement,
 } from './helpers.mjs';
+import { VirtualDocument } from '../../src/air-vnode/document.mjs';
 
 // M582 G1: getDirtyVersion must observe attribute-only resizes (sync once, idempotent).
 test('M582 G1 getDirtyVersion bumps once on attribute resize without intervening getContext', () => {
@@ -119,6 +120,121 @@ test('M582 G2 adopted canvas toDataURL and dispose remain idempotent-safe', () =
   backend.dispose();
   backend.dispose();
   assert.equal(backend.getStats().disposed, true);
+});
+
+// M582 G2 (round 1): adoption must key on air-vnode VElement markers only, so the
+// two real host-canvas shapes are adopted while real VElements still use a factory.
+test('M582 G2 (a) browser-like canvas (ownerDocument + getAttribute + native getContext) is adopted without a factory', () => {
+  const backend = createCanvasBackend({ env: {}, adoptHostCanvasElement: true });
+  const attrs = new Map([['width', '200'], ['height', '100']]);
+  const ctx2d = { canvas: null, fillRect() {} };
+  const domCanvas = {
+    tagName: 'CANVAS',
+    width: 200,
+    height: 100,
+    // Real HTMLDocument shape: no `_canvasBackend` slot (that field is VirtualDocument-only).
+    ownerDocument: { nodeType: 9, createElement: () => null },
+    getAttribute(name) {
+      return attrs.has(name) ? attrs.get(name) : null;
+    },
+    setAttribute(name, value) {
+      attrs.set(name, String(value));
+    },
+    toDataURL() {
+      return 'data:image/png;base64,AAA';
+    },
+  };
+  ctx2d.canvas = domCanvas;
+  // Bound dispatcher: intrinsic toString reports [native code] (like a browser
+  // HTMLCanvasElement.getContext) while still returning the fake 2d context.
+  domCanvas.getContext = (function getContext(kind) {
+    return kind === '2d' ? ctx2d : null;
+  }).bind(null);
+  assert.ok(
+    Function.prototype.toString.call(domCanvas.getContext).includes('[native code]'),
+    'fixture really carries a native-looking getContext',
+  );
+  assert.equal('_canvasBackend' in domCanvas.ownerDocument, false);
+
+  const ctx = backend.getContext(domCanvas, '2d');
+  assert.ok(ctx, 'browser-like canvas adopted and yields its 2d context');
+  assert.equal(ctx.canvas, domCanvas);
+  assert.equal(backend.getHostCanvas(domCanvas), domCanvas);
+  assert.equal(backend.getStats().hostCanvasesCreated, 1);
+});
+
+test('M582 G2 (b) WeChat-like canvas (tagName CANVAS, no getAttribute/ownerDocument) is adopted without a factory', () => {
+  const backend = createCanvasBackend({ env: {}, adoptHostCanvasElement: true });
+  const wxCtx = { canvas: null, fillRect() {} };
+  const wxCanvas = {
+    tagName: 'CANVAS',
+    width: 240,
+    height: 120,
+    getContext(kind) {
+      return kind === '2d' ? wxCtx : null;
+    },
+    toDataURL() {
+      return 'data:image/png;base64,BBB';
+    },
+  };
+  wxCtx.canvas = wxCanvas;
+  assert.equal(typeof wxCanvas.getAttribute, 'undefined');
+  assert.equal(wxCanvas.ownerDocument, undefined);
+
+  const ctx = backend.getContext(wxCanvas, '2d');
+  assert.ok(ctx, 'WeChat-like canvas adopted and yields its 2d context');
+  assert.equal(ctx.canvas, wxCanvas);
+  assert.equal(backend.getHostCanvas(wxCanvas), wxCanvas);
+  assert.match(backend.toDataURL(wxCanvas), /^data:image\/png;base64,/);
+});
+
+test('M582 G2 (c) real air-vnode VElement canvas is NOT adopted (factory path preserved)', () => {
+  const factory = createFakeHostCanvasFactory();
+  const backend = createCanvasBackend({ createHostCanvas: factory, adoptHostCanvasElement: true });
+  const doc = new VirtualDocument(null, { canvasBackend: backend });
+  const el = doc.createElement('canvas');
+  el.setAttribute('width', '90');
+  el.setAttribute('height', '60');
+  // A VElement's own getContext delegates to the backend; call the backend directly,
+  // which is the same entry the VElement surface forwards to.
+  const ctx = backend.getContext(el, '2d');
+  assert.ok(ctx);
+  assert.equal(factory.created.length, 1, 'VElement canvas still mints via factory');
+  assert.notEqual(ctx.canvas, el);
+  assert.equal(backend.getHostCanvas(el), factory.created[0]);
+});
+
+test('M582 G2 (c2) real air-vnode VElement without a factory keeps FACTORY_MISSING under adoption', () => {
+  const backend = createCanvasBackend({ env: {}, adoptHostCanvasElement: true });
+  const el = createVirtualCanvasElement({ width: 30, height: 30 });
+  assert.throws(
+    () => backend.getContext(el, '2d'),
+    (err) => err.code === CODES.FACTORY_MISSING,
+  );
+});
+
+// M582 G1 (round 1): getDirtyVersion must never resize/clear a shared WebGL2 canvas.
+test('M582 G1 (r1) getDirtyVersion on a webgl2 passthrough record leaves gl.canvas size and version untouched', () => {
+  const sharedCanvas = createFakeHostCanvas(800, 600);
+  const sharedGl = { canvas: sharedCanvas, isGL: true };
+  const factory = createFakeHostCanvasFactory();
+  const backend = createCanvasBackend({
+    createHostCanvas: factory,
+    getWebGL2: () => sharedGl,
+  });
+  const el = createVirtualCanvasElement({ width: 300, height: 150 });
+  assert.equal(backend.getContext(el, 'webgl2'), sharedGl);
+  const before = backend.getDirtyVersion(el);
+  assert.equal(sharedCanvas.width, 800, 'shared GL canvas not resized by version read');
+  assert.equal(sharedCanvas.height, 600);
+  assert.equal(factory.created.length, 0, 'no 2d backing minted for webgl2 record');
+
+  el.setAttribute('width', '640');
+  el.setAttribute('height', '480');
+  const after = backend.getDirtyVersion(el);
+  assert.equal(after, before, 'webgl2 version read does not bump dirtyVersion');
+  assert.equal(sharedCanvas.width, 800);
+  assert.equal(sharedCanvas.height, 600);
 });
 
 // M582 G3: zero clamping is counted, sizes unchanged.
