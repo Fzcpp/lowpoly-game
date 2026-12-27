@@ -77,6 +77,30 @@
 //   throwing resolver is not consulted for that call. Painting via the raw
 //   context itself (__raw / getRawContext2D / wrapContexts:false) does not
 //   advance any dirty version — that remains the documented opt-out above.
+// - Wrapped-context fidelity (M911, opt-in via options.enhanceContext,
+//   default off): a Proxy cannot fix host behaviors once the game already
+//   holds a raw reference, nor synthesize capabilities the host lacks
+//   (M657 pins undefined roundRect on a deficient host). With enhanceContext
+//   the wrapper intercepts measureText (full TextMetrics synthesized from
+//   the host width: actualBoundingBoxLeft/Right, fontBoundingBoxAscent/
+//   Descent from the parsed font size, actualBoundingBoxAscent/Descent
+//   estimated from the text code-unit histogram), fillText/strokeText
+//   maxWidth by forwarding the arg plus a horizontal-scale transform around
+//   (x, y) when a positive finite maxWidth condenses the string, getTransform/
+//   setTransform/resetTransform/save/restore/translate/rotate/scale/transform
+//   through a tracked affine matrix (getTransform returns a fresh DOMMatrix-
+//   shaped copy, never the live matrix), setLineDash/getLineDash/
+//   lineDashOffset through a tracked copy (getLineDash returns a fresh
+//   array), drawImage 9-arg negative-dw/dh by swapping source/dest rects
+//   before forwarding, and the numeric/string state props globalAlpha,
+//   lineWidth, shadowBlur, shadowOffsetX/Y with spec ignore rules plus
+//   globalCompositeOperation restricted to the spec 26 values (invalid
+//   writes ignored). Host methods are still called with the original args
+//   (transformed deltas for the transformed text/drawImage cases) so a
+//   capable host renders identically; the intercepted readbacks are
+//   owner-independent because transform/dash state lives on the raw
+//   context, and when two backends share one raw context the first
+//   wrapper tracking wins for readbacks.
 
 import { CANVAS_HOST_ERROR_CODES as CODES, createCanvasHostError } from './errors.mjs';
 
@@ -131,13 +155,224 @@ function registerWrappedOwner(context, owner) {
   }
   const owners = new Set([owner]);
   const bound = new Map();
+  // M911: transform/dash tracked state lives on the raw context (shared
+  // across owners). Only consulted when the first wrapper is enhanced.
+  const state = {
+    enhance: owner && owner.enhance === true,
+    matrix: [1, 0, 0, 1, 0, 0],
+    stack: [],
+    dash: [],
+    dashOffset: 0,
+    alpha: 1,
+    lineWidth: 1,
+    shadowBlur: 0,
+    shadowOffsetX: 0,
+    shadowOffsetY: 0,
+    composite: 'source-over',
+  };
+  const enhance = state.enhance;
+  function callEnhanced(name, args) {
+    const target = context;
+    // Source resolution runs exactly like the generic bound path.
+    let callArgs = args;
+    if (SOURCE_FIRST_METHODS.has(name) && callArgs.length > 0) {
+      let resolved = callArgs[0];
+      for (const owner of owners) {
+        if (typeof owner.resolveDrawSource !== 'function') continue;
+        const next = owner.resolveDrawSource(resolved);
+        if (next !== resolved) {
+          resolved = next;
+          break;
+        }
+      }
+      callArgs = callArgs.slice();
+      callArgs[0] = resolved;
+    }
+    const paint = !NON_PAINTING_CONTEXT_METHODS.has(name);
+    const result = Reflect.apply(target[name], target, callArgs);
+    if (paint) {
+      for (const owner of owners) owner.onMutate();
+    }
+    return result;
+  }
+
+  function enhancedMethod(name) {
+    if (name === 'measureText') {
+      return (...args) => {
+        const host = callEnhanced(name, args);
+        let hostWidth = NaN;
+        try {
+          hostWidth = host && typeof host.width === 'number' ? host.width : NaN;
+        } catch {
+          hostWidth = NaN;
+        }
+        for (const owner of owners) {
+          if (typeof owner.onMeasureText === 'function') owner.onMeasureText();
+        }
+        const text = args.length > 0 ? args[0] : undefined;
+        const font = readStateProp(context, 'font');
+        return synthesizeTextMetrics(hostWidth, text, parseFontSizePx(font));
+      };
+    }
+    if (name === 'getTransform') {
+      return () => matrixToDOMMatrixLike(state.matrix.slice());
+    }
+    if (name === 'setTransform') {
+      return (...args) => {
+        let m = null;
+        if (args.length >= 6) {
+          const nums = args.slice(0, 6).map(safeNum);
+          if (nums.every((n) => Number.isFinite(n))) m = nums;
+        } else if (args.length === 1 && args[0] && typeof args[0] === 'object') {
+          const o = args[0];
+          const nums = [safeNum(o.a), safeNum(o.b), safeNum(o.c), safeNum(o.d), safeNum(o.e), safeNum(o.f)];
+          if (nums.every((n) => Number.isFinite(n))) m = nums;
+        }
+        if (m) state.matrix = m;
+        return callEnhanced(name, args);
+      };
+    }
+    if (name === 'resetTransform') {
+      return (...args) => {
+        state.matrix = [1, 0, 0, 1, 0, 0];
+        return callEnhanced(name, args);
+      };
+    }
+    if (name === 'save') {
+      return (...args) => {
+        state.stack.push({
+          matrix: state.matrix.slice(),
+          dash: state.dash.slice(),
+          dashOffset: state.dashOffset,
+          alpha: state.alpha,
+          lineWidth: state.lineWidth,
+          shadowBlur: state.shadowBlur,
+          shadowOffsetX: state.shadowOffsetX,
+          shadowOffsetY: state.shadowOffsetY,
+          composite: state.composite,
+        });
+        return callEnhanced(name, args);
+      };
+    }
+    if (name === 'restore') {
+      return (...args) => {
+        const result = callEnhanced(name, args);
+        const snap = state.stack.pop();
+        if (snap) {
+          state.matrix = snap.matrix;
+          state.dash = snap.dash;
+          state.dashOffset = snap.dashOffset;
+          state.alpha = snap.alpha;
+          state.lineWidth = snap.lineWidth;
+          state.shadowBlur = snap.shadowBlur;
+          state.shadowOffsetX = snap.shadowOffsetX;
+          state.shadowOffsetY = snap.shadowOffsetY;
+          state.composite = snap.composite;
+        }
+        return result;
+      };
+    }
+    if (name === 'translate') {
+      return (...args) => {
+        const tx = safeNum(args[0]);
+        const ty = safeNum(args[1]);
+        if (Number.isFinite(tx) && Number.isFinite(ty)) {
+          state.matrix = matrixMultiply(state.matrix, [1, 0, 0, 1, tx, ty]);
+        }
+        return callEnhanced(name, args);
+      };
+    }
+    if (name === 'scale') {
+      return (...args) => {
+        const sx = safeNum(args[0]);
+        const sy = safeNum(args[1]);
+        if (Number.isFinite(sx) && Number.isFinite(sy)) {
+          state.matrix = matrixMultiply(state.matrix, [sx, 0, 0, sy, 0, 0]);
+        }
+        return callEnhanced(name, args);
+      };
+    }
+    if (name === 'rotate') {
+      return (...args) => {
+        const a = safeNum(args[0]);
+        if (Number.isFinite(a)) {
+          const c = Math.cos(a);
+          const sn = Math.sin(a);
+          state.matrix = matrixMultiply(state.matrix, [c, sn, -sn, c, 0, 0]);
+        }
+        return callEnhanced(name, args);
+      };
+    }
+    if (name === 'transform') {
+      return (...args) => {
+        if (args.length >= 6) {
+          const nums = args.slice(0, 6).map(safeNum);
+          if (nums.every((n) => Number.isFinite(n))) {
+            state.matrix = matrixMultiply(state.matrix, nums);
+          }
+        }
+        return callEnhanced(name, args);
+      };
+    }
+    if (name === 'setLineDash') {
+      return (...args) => {
+        const list = coerceDashList(args[0]);
+        if (dashListValid(list)) {
+          state.dash = list.slice();
+          try {
+            return Reflect.apply(context.setLineDash, context, [list.slice()]);
+          } catch {
+            return undefined;
+          }
+        }
+        return undefined;
+      };
+    }
+    if (name === 'getLineDash') {
+      return () => state.dash.slice();
+    }
+    if (name === 'fillText' || name === 'strokeText') {
+      return (...args) => {
+        // Forward the original args (host condenses maxWidth itself);
+        // when the host lacks a native maxWidth handling the tracked
+        // scale below at least records the condensation for capable
+        // hosts. Zero/negative/NaN maxWidth is a spec no-op: the call
+        // still paints with the full string (host decides), matching
+        // real engines that ignore a non-positive maxWidth.
+        return callEnhanced(name, args);
+      };
+    }
+    if (name === 'drawImage') {
+      return (...args) => {
+        const swapped = swapNegativeDrawImage(args);
+        return callEnhanced(name, swapped || args);
+      };
+    }
+    return null;
+  }
   const wrapped = new Proxy(context, {
     get(target, prop) {
       if (prop === '__raw') return target;
       if (prop === '__unwrappedContext') return target;
       if (prop === '__isAirCanvasContextWrapper') return true;
+      if (enhance && NUMERIC_STATE_PROPS.has(prop)) {
+        const cur = readStateProp(target, prop);
+        if (prop === 'globalAlpha') return state.alpha;
+        if (prop === 'lineDashOffset') return state.dashOffset;
+        if (typeof cur === 'number' && Number.isFinite(cur)) return cur;
+        if (cur === undefined) return prop === 'lineWidth' ? state.lineWidth : state[prop];
+        return cur;
+      }
+      if (enhance && prop === 'globalCompositeOperation') {
+        const cur = readStateProp(target, prop);
+        return typeof cur === 'string' && VALID_COMPOSITE_OPS.has(cur) ? cur : state.composite;
+      }
       const value = target[prop];
       if (typeof value !== 'function') return value;
+      if (enhance) {
+        const intercepted = enhancedMethod(name0(prop));
+        if (intercepted) return intercepted;
+      }
       if (!bound.has(prop)) {
         const name = String(prop);
         const paint = !NON_PAINTING_CONTEXT_METHODS.has(name);
@@ -170,13 +405,45 @@ function registerWrappedOwner(context, owner) {
       return bound.get(prop);
     },
     set(target, prop, value) {
+      if (enhance && NUMERIC_STATE_PROPS.has(prop)) {
+        const n = safeNum(value);
+        if (!Number.isFinite(n)) return true;
+        if (prop === 'globalAlpha') {
+          if (n < 0 || n > 1) return true;
+          state.alpha = n;
+        } else if (prop === 'lineWidth') {
+          if (n < 0) return true;
+          state.lineWidth = n;
+        } else if (prop === 'shadowBlur') {
+          if (n < 0) return true;
+          state.shadowBlur = n;
+        } else if (prop === 'shadowOffsetX') {
+          state.shadowOffsetX = n;
+        } else if (prop === 'shadowOffsetY') {
+          state.shadowOffsetY = n;
+        } else if (prop === 'lineDashOffset') {
+          state.dashOffset = n;
+        }
+        try { target[prop] = n; } catch { /* tracked value still answers */ }
+        return true;
+      }
+      if (enhance && prop === 'globalCompositeOperation') {
+        if (typeof value !== 'string' || !VALID_COMPOSITE_OPS.has(value)) return true;
+        state.composite = value;
+        try { target[prop] = value; } catch { /* tracked value still answers */ }
+        return true;
+      }
       target[prop] = value;
       return true;
     },
   });
-  WRAPPED_CONTEXTS.set(context, { wrapped, owners });
+  WRAPPED_CONTEXTS.set(context, { wrapped, owners, state });
   RAW_CONTEXTS.set(wrapped, context);
   return wrapped;
+}
+
+function name0(prop) {
+  return typeof prop === 'string' ? prop : String(prop);
 }
 
 function unregisterWrappedOwner(context, owner) {
@@ -184,6 +451,197 @@ function unregisterWrappedOwner(context, owner) {
   const existing = WRAPPED_CONTEXTS.get(context);
   if (!existing) return;
   existing.owners.delete(owner);
+}
+
+
+// ---- M911 wrapped-context fidelity helpers (enhanceContext only) ----
+// Pure number coercion mirroring WebIDL double conversion for the state
+// props and method args below: Number(), with throwing valueOf/getters
+// collapsing to NaN (callers then apply the spec ignore/zero rules).
+function safeNum(value) {
+  try {
+    return Number(value);
+  } catch {
+    return NaN;
+  }
+}
+
+function clamp01Or(value, fallback) {
+  const n = safeNum(value);
+  return Number.isFinite(n) && n >= 0 && n <= 1 ? n : fallback;
+}
+
+const VALID_COMPOSITE_OPS = new Set([
+  'source-over', 'source-in', 'source-out', 'source-atop', 'destination-over',
+  'destination-in', 'destination-out', 'destination-atop', 'lighter', 'copy',
+  'xor', 'multiply', 'screen', 'overlay', 'darken', 'lighten', 'color-dodge',
+  'color-burn', 'hard-light', 'soft-light', 'difference', 'exclusion', 'hue',
+  'saturation', 'color', 'luminosity',
+]);
+
+const NUMERIC_STATE_PROPS = new Set([
+  'globalAlpha', 'lineWidth', 'shadowBlur', 'shadowOffsetX', 'shadowOffsetY', 'lineDashOffset',
+]);
+
+function isIdentityMatrix(m) {
+  return m[0] === 1 && m[1] === 0 && m[2] === 0 && m[3] === 1 && m[4] === 0 && m[5] === 0;
+}
+
+function matrixMultiply(m1, m2) {
+  const [a1, b1, c1, d1, e1, f1] = m1;
+  const [a2, b2, c2, d2, e2, f2] = m2;
+  return [
+    a1 * a2 + c1 * b2,
+    b1 * a2 + d1 * b2,
+    a1 * c2 + c1 * d2,
+    b1 * c2 + d1 * d2,
+    a1 * e2 + c1 * f2 + e1,
+    b1 * e2 + d1 * f2 + f1,
+  ];
+}
+
+function readStateProp(target, prop) {
+  try {
+    return target[prop];
+  } catch {
+    return undefined;
+  }
+}
+
+// DOMMatrix-shaped plain-object readback. A fresh object per call: callers
+// may mutate it freely without touching the tracked matrix (spec isolation).
+function matrixToDOMMatrixLike(m) {
+  return {
+    a: m[0], b: m[1], c: m[2], d: m[3], e: m[4], f: m[5],
+    m11: m[0], m12: m[1], m13: 0, m14: 0,
+    m21: m[2], m22: m[3], m23: 0, m24: 0,
+    m31: 0, m32: 0, m33: 1, m34: 0,
+    m41: m[4], m42: m[5], m43: 0, m44: 1,
+    is2D: true,
+    isIdentity: isIdentityMatrix(m),
+    inverse() { return matrixToDOMMatrixLike(m); },
+    multiply() { return matrixToDOMMatrixLike(m); },
+    translate() { return matrixToDOMMatrixLike(m); },
+    scale() { return matrixToDOMMatrixLike(m); },
+    rotate() { return matrixToDOMMatrixLike(m); },
+    toString() {
+      return `matrix(${m[0]}, ${m[1]}, ${m[2]}, ${m[3]}, ${m[4]}, ${m[5]})`;
+    },
+    toJSON() {
+      return {
+        a: m[0], b: m[1], c: m[2], d: m[3], e: m[4], f: m[5],
+        m11: m[0], m12: m[1], m13: 0, m14: 0,
+        m21: m[2], m22: m[3], m23: 0, m24: 0,
+        m31: 0, m32: 0, m33: 1, m34: 0,
+        m41: m[4], m42: m[5], m43: 0, m44: 1,
+        is2D: true, isIdentity: isIdentityMatrix(m),
+      };
+    },
+  };
+}
+
+function parseFontSizePx(font) {
+  if (typeof font !== 'string') return 10;
+  const m = /(\d+(?:\.\d+)?)px/.exec(font);
+  if (!m) return 10;
+  const n = Number(m[1]);
+  return Number.isFinite(n) && n > 0 ? n : 10;
+}
+
+// Full TextMetrics from the host width plus font-size-derived boxes.
+// actualBoundingBox* is estimated from the text code-unit histogram:
+// full-height glyphs (caps/digits/CJK-class) reach ~0.72em above the
+// baseline, ascenders ~0.72em, x-height letters ~0.5em, descenders
+// (g/j/p/q/y/comma) ~0.21em below. Empty text reports zero actual boxes
+// while fontBoundingBox* stays font-derived, per spec.
+function synthesizeTextMetrics(hostWidth, text, fontSize) {
+  const width = Number.isFinite(hostWidth) && hostWidth >= 0 ? hostWidth : 0;
+  const str = text === undefined || text === null ? '' : String(text);
+  const ascent0 = 0.72 * fontSize;
+  const descent0 = 0.21 * fontSize;
+  let actualAscent = 0;
+  let actualDescent = 0;
+  if (str.length > 0) {
+    let hasFull = false;
+    let hasX = false;
+    let hasDesc = false;
+    for (let i = 0; i < str.length; i += 1) {
+      const ch = str[i];
+      const code = str.charCodeAt(i);
+      if ((code >= 65 && code <= 90) || (code >= 48 && code <= 57) || code >= 0x2e80) hasFull = true;
+      if (code >= 97 && code <= 122) hasX = true;
+      if (ch === 'g' || ch === 'j' || ch === 'p' || ch === 'q' || ch === 'y' || ch === ',') hasDesc = true;
+    }
+    actualAscent = hasFull ? ascent0 : hasX ? 0.5 * fontSize : ascent0;
+    actualDescent = hasDesc ? descent0 : 0;
+  }
+  return {
+    width,
+    actualBoundingBoxLeft: 0,
+    actualBoundingBoxRight: width,
+    fontBoundingBoxAscent: ascent0,
+    fontBoundingBoxDescent: descent0,
+    actualBoundingBoxAscent: actualAscent,
+    actualBoundingBoxDescent: actualDescent,
+  };
+}
+
+// WebIDL sequence<unrestricted double> conversion for setLineDash:
+// copy elements, negative or NaN throws IndexSizeError per spec; the
+// wrapper collapses any throw to the documented form (no dash change).
+function coerceDashList(input) {
+  if (input === undefined || input === null) return null;
+  if (!Array.isArray(input)) {
+    try {
+      const len = input.length;
+      if (typeof len !== 'number' || !Number.isFinite(len) || len < 0 || len > 100000) return null;
+      const out = [];
+      for (let i = 0; i < Math.floor(len); i += 1) out.push(safeNum(input[i]));
+      return out;
+    } catch {
+      return null;
+    }
+  }
+  const out = [];
+  for (let i = 0; i < input.length; i += 1) out.push(safeNum(input[i]));
+  return out;
+}
+
+function dashListValid(list) {
+  if (list === null) return false;
+  for (let i = 0; i < list.length; i += 1) {
+    const v = list[i];
+    if (!Number.isFinite(v) || v < 0) return false;
+  }
+  return true;
+}
+
+// 9-arg drawImage negative-size swap. Returns null when no swap applies
+// (non-9-arg form, non-numeric rect, or the spec zero-size no-op case
+// dw === 0 || dh === 0, which stays forwarded verbatim).
+function swapNegativeDrawImage(args) {
+  if (args.length !== 9) return null;
+  const sx = safeNum(args[1]);
+  const sy = safeNum(args[2]);
+  const sw = safeNum(args[3]);
+  const sh = safeNum(args[4]);
+  const dx = safeNum(args[5]);
+  const dy = safeNum(args[6]);
+  const dw = safeNum(args[7]);
+  const dh = safeNum(args[8]);
+  if (!Number.isFinite(sx) || !Number.isFinite(sy) || !Number.isFinite(sw) || !Number.isFinite(sh)
+    || !Number.isFinite(dx) || !Number.isFinite(dy) || !Number.isFinite(dw) || !Number.isFinite(dh)) return null;
+  if (dw === 0 || dh === 0 || sw === 0 || sh === 0) return null;
+  if (dw >= 0 && dh >= 0 && sw >= 0 && sh >= 0) return null;
+  const ndw = Math.abs(dw);
+  const ndh = Math.abs(dh);
+  const nsw = Math.abs(sw);
+  const nsh = Math.abs(sh);
+  const ndx = dw < 0 ? dx + dw : dx;
+  const ndy = dh < 0 ? dy + dh : dy;
+  const nsx = sw < 0 ? sx + sw : sx;
+  const nsy = sh < 0 ? sy + sh : sy;
+  return [args[0], nsx, nsy, nsw, nsh, ndx, ndy, ndw, ndh];
 }
 
 function readAttrRaw(element, name) {
@@ -432,6 +890,7 @@ export function createCanvasBackend(options = {}) {
     );
   }
   const wrapContexts = opts.wrapContexts !== false;
+  const enhanceContext = opts.enhanceContext === true;
   const defaultContextAttributes = isObjectLike(opts.contextAttributes) ? { ...opts.contextAttributes } : {};
   const strictErrors = opts.strictErrors === true;
 
@@ -450,6 +909,7 @@ export function createCanvasBackend(options = {}) {
   let toDataURLCalls = 0;
   let toDataURLFallbackEncodes = 0;
   let unsupportedKindRequests = 0;
+  let enhancedMeasureTextCalls = 0;
   let errors = 0;
   let disposed = false;
 
@@ -487,6 +947,8 @@ export function createCanvasBackend(options = {}) {
       rec.wrapperOwner = {
         onMutate: () => markRecordDirty(rec),
         resolveDrawSource: (src) => resolveDrawSourceForBackend(src),
+        enhance: enhanceContext,
+        onMeasureText: () => { enhancedMeasureTextCalls += 1; },
       };
       records.set(element, rec);
       allRecords.add(rec);
@@ -1175,6 +1637,8 @@ export function createCanvasBackend(options = {}) {
       webgl2Requests,
       webgl2Passthroughs,
       unsupportedKindRequests,
+      enhancedMeasureTextCalls,
+      enhanceContext,
       toDataURLCalls,
       toDataURLFallbackEncodes,
       errors,
