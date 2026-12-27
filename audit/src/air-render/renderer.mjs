@@ -18,6 +18,9 @@
  *   colorMask/混合方程（RGB+Alpha）与因子（RGB+Alpha，blendFuncSeparate 还原）/caps/scissor 矩形；
  *   scissor 采用 GL 左下原点（top-left CSS y 转换为 pixelHeight-(y+h)*dpr）。
  * - 帧统计对象与 _lastClip 在构造函数分配并复用，lastFrame 双缓冲快照，稳态不新建统计对象。
+ * - BACKDROP_BLUR（kind 8）实例是 composite pass 输入：默认 program 下 drawPlan 跳过它们
+ *   （全 backdrop 批计 skippedBatches，混合批中的 backdrop 实例计 skippedInstances），
+ *   只有 batch 显式携带 program 时才按普通纹理 quad 路径绘制（调用方自担处理）。
  */
 
 import {
@@ -237,6 +240,7 @@ function makeEmptyFrameStats(frameIndex, instanceBufferBytes, timed) {
     frameIndex,
     missingTextures: 0,
     skippedBatches: 0,
+    skippedInstances: 0,
   };
 }
 
@@ -259,6 +263,7 @@ function resetFrameStats(stats, frameIndex, instanceBufferBytes, timed) {
   stats.frameIndex = frameIndex;
   stats.missingTextures = 0;
   stats.skippedBatches = 0;
+  stats.skippedInstances = 0;
   return stats;
 }
 
@@ -366,7 +371,7 @@ export class WebGL2InstancedRenderer {
       result: this._fallbackResult,
       gradientTableBuilder: undefined,
     };
-    this._scanResult = { needGrad: false, hasTextured: false, texturedPage: -1, mixedPages: false };
+    this._scanResult = { needGrad: false, hasTextured: false, texturedPage: -1, mixedPages: false, backdropCount: 0 };
     this._texResult = { handle: null, page: 0, missing: false };
     this._fallbackGradBuilder = new GradientTableBuilder();
     this._repackBuffer = null;
@@ -861,11 +866,13 @@ export class WebGL2InstancedRenderer {
     out.hasTextured = false;
     out.texturedPage = -1;
     out.mixedPages = false;
+    out.backdropCount = 0;
     for (let i = first; i < first + n; i += 1) {
       const base = i * INSTANCE_STRIDE_FLOATS;
       const kind = Math.round(instances[base + PARAMS_OFFSET]);
+      if (kind === RENDER_KIND.BACKDROP_BLUR) out.backdropCount += 1;
       if (kind === RENDER_KIND.LINEAR_GRAD || kind === RENDER_KIND.RADIAL_GRAD) out.needGrad = true;
-      if (isTexturedRenderKind(kind)) {
+      if (isTexturedRenderKind(kind) && kind !== RENDER_KIND.BACKDROP_BLUR) {
         out.hasTextured = true;
         const page = Math.round(instances[base + PARAMS_OFFSET + 1]);
         if (out.texturedPage < 0) out.texturedPage = page;
@@ -873,6 +880,13 @@ export class WebGL2InstancedRenderer {
       }
     }
     return out;
+  }
+
+  // Contiguous non-backdrop runs inside one batch range. Allocation-free by
+  // construction: run boundaries are recomputed inline in the draw loop from
+  // uploadData (stride walk), so no per-frame arrays are built here.
+  _isBackdropInstance(instances, index) {
+    return Math.round(instances[index * INSTANCE_STRIDE_FLOATS + PARAMS_OFFSET]) === RENDER_KIND.BACKDROP_BLUR;
   }
 
   _resolveBatchTexture(batch, scan, textures) {
@@ -1148,6 +1162,19 @@ export class WebGL2InstancedRenderer {
 
       const scan = this._scanBatchInstances(uploadData, first, n);
       const program = b.program == null ? this.program : b.program;
+      // BACKDROP_BLUR instances are composite-pass inputs (see G1): the runtime strips them
+      // via createDrawRenderPlan, but a direct drawPlan caller must not get them drawn as
+      // textured quads either. Under the default program, draw only the contiguous
+      // non-backdrop runs of this batch (paint order preserved); an explicit per-batch
+      // program opts into deliberate backdrop handling by the caller.
+      const skipBackdrop = scan.backdropCount > 0 && b.program == null;
+      if (skipBackdrop) {
+        this._stats.skippedInstances += scan.backdropCount;
+        if (scan.backdropCount === n) {
+          this._stats.skippedBatches += 1;
+          continue;
+        }
+      }
       this._useProgramTracked(program);
 
       const texInfo = this._resolveBatchTexture(b, scan, textures);
@@ -1177,12 +1204,29 @@ export class WebGL2InstancedRenderer {
       }
 
       this._applyBatchScissor(b.scissor);
-      this._trackInstanceClips(uploadData, first, n);
-      this._bindInstanceAttribOffsets(first);
-
-      gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, n);
-      this._stats.drawCalls += 1;
-      this._stats.instanceCount += n;
+      if (!skipBackdrop) {
+        this._trackInstanceClips(uploadData, first, n);
+        this._bindInstanceAttribOffsets(first);
+        gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, n);
+        this._stats.drawCalls += 1;
+        this._stats.instanceCount += n;
+      } else {
+        // One draw per non-backdrop run; clip tracking covers only drawn instances.
+        let runStart = -1;
+        for (let i = 0; i <= n; i += 1) {
+          const isBackdrop = i < n && this._isBackdropInstance(uploadData, first + i);
+          if (!isBackdrop && runStart < 0 && i < n) runStart = i;
+          if ((isBackdrop || i === n) && runStart >= 0) {
+            const runCount = i - runStart;
+            this._trackInstanceClips(uploadData, first + runStart, runCount);
+            this._bindInstanceAttribOffsets(first + runStart);
+            gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, runCount);
+            this._stats.drawCalls += 1;
+            this._stats.instanceCount += runCount;
+            runStart = -1;
+          }
+        }
+      }
     }
 
     if (this._scissorOn && gl.SCISSOR_TEST !== undefined) {
@@ -1217,6 +1261,7 @@ export class WebGL2InstancedRenderer {
     v.frameIndex = s.frameIndex;
     v.missingTextures = s.missingTextures;
     v.skippedBatches = s.skippedBatches;
+    v.skippedInstances = s.skippedInstances;
   }
 
   endFrame() {
