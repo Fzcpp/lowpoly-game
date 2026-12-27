@@ -1516,6 +1516,78 @@ function resolveStyleFor(node, resolveStyle) {
   return null;
 }
 
+/**
+ * Effective authored/resolved root color of an <svg> node, mirroring the
+ * color resolution serializeSvgNode applies at the root (StyleRecord and
+ * resolveStyle values included). Returns '' when the root declares no
+ * concrete color.
+ * @param {object} node
+ * @param {{resolveStyle?: *}} [options]
+ * @returns {string}
+ */
+export function rootEffectiveColor(node, options = {}) {
+  if (!node || typeof node !== 'object') return '';
+  const resolveStyle = options && options.resolveStyle !== undefined ? options.resolveStyle : null;
+  const ctx = {
+    resolveStyle,
+    width: null,
+    height: null,
+    color: null,
+    usesXlink: false,
+    derived: { width: null, height: null },
+  };
+  let resolved = null;
+  try { resolved = resolveStyleFor(node, resolveStyle); } catch { resolved = null; }
+  let inlineDecls = [];
+  try { inlineDecls = sanitizeStyleDecls(collectInlineDecls(node)); } catch { inlineDecls = []; }
+  let attrs;
+  try { attrs = buildAttrMap(node, ctx); } catch { attrs = new Map(); }
+  const inlineColor = declValue(inlineDecls, 'color');
+  const attrColor = attrs.has('color') ? attrs.get('color').value : null;
+  let ownColor = resolved && resolved.color !== undefined
+    ? normalizeColorCandidate(resolved.color)
+    : null;
+  if (ownColor === null) ownColor = normalizeColorCandidate(inlineColor);
+  if (ownColor === null) ownColor = normalizeColorCandidate(attrColor);
+  if (ownColor === null) return '';
+  if (ownColor === 'inherit' || ownColor === 'unset'
+    || ownColor === 'currentcolor' || ownColor === 'initial') return '';
+  return ownColor;
+}
+
+/**
+ * Deterministic signature of the resolved computed style serializeSvgNode
+ * would apply to one element, or '' when no resolveStyle is configured.
+ * @param {object} node
+ * @param {*} resolveStyle
+ * @returns {string}
+ */
+export function resolvedStyleSignature(node, resolveStyle) {
+  if (resolveStyle === null || resolveStyle === undefined) return '';
+  let resolved;
+  try {
+    resolved = resolveStyleFor(node, resolveStyle);
+  } catch (err) {
+    return `!err:${err && err.message ? err.message : String(err)}`;
+  }
+  if (!resolved) return '';
+  const parts = [];
+  for (const prop of PRESENTATION_PROPS) {
+    const value = resolved[prop];
+    if (value === null || value === undefined) continue;
+    parts.push(`${prop}=${typeof value === 'string' ? value : String(value)}`);
+  }
+  if (resolved[RECORD_NORMALIZED]) parts.push('#record');
+  if (resolved[RECORD_OPACITY_CASCADE]) parts.push('#opacity-cascade');
+  const resets = resolved[RESOLVED_RESETS];
+  if (resets && typeof resets === 'object') {
+    for (const key of Object.keys(resets).sort()) {
+      parts.push(`~${key}=${String(resets[key])}`);
+    }
+  }
+  return parts.join('\u0001');
+}
+
 function normalizeColorCandidate(v) {
   if (v === null || v === undefined) return null;
   const s = String(v).trim();
@@ -1635,12 +1707,19 @@ function serializeElement(node, ctx, inheritedColor, depth, ancestors, isRoot) {
 
   const inlineColor = declValue(inlineDecls, 'color');
   const attrColor = attrs.has('color') ? attrs.get('color').value : null;
-  let effectiveColor = inheritedColor;
-  let ownColor = resolved && resolved.color !== undefined
-    ? normalizeColorCandidate(resolved.color)
+  const rootOverride = isRoot && ctx.overrideColor !== null && ctx.overrideColor !== undefined
+    ? ctx.overrideColor
     : null;
-  if (ownColor === null) ownColor = normalizeColorCandidate(inlineColor);
-  if (ownColor === null) ownColor = normalizeColorCandidate(attrColor);
+  let effectiveColor = inheritedColor;
+  let ownColor = rootOverride !== null
+    ? normalizeColorCandidate(rootOverride)
+    : (resolved && resolved.color !== undefined
+      ? normalizeColorCandidate(resolved.color)
+      : null);
+  if (rootOverride === null) {
+    if (ownColor === null) ownColor = normalizeColorCandidate(inlineColor);
+    if (ownColor === null) ownColor = normalizeColorCandidate(attrColor);
+  }
   if (ownColor !== null) {
     if (ownColor === 'inherit' || ownColor === 'unset' || ownColor === 'currentcolor') {
       effectiveColor = inheritedColor;
@@ -1684,6 +1763,9 @@ function serializeElement(node, ctx, inheritedColor, depth, ancestors, isRoot) {
       if (v === '') continue;
       overrides.set(prop, v);
     }
+  }
+  if (rootOverride !== null) {
+    overrides.set('color', bakeCurrentColor(rootOverride, effectiveColor));
   }
   let finalInlineDecls = inlineDecls;
   if (overrides.size > 0) {
@@ -1780,11 +1862,14 @@ function deriveDims(node) {
  *
  * @param {object} svgNode element node whose tag is `svg`
  * @param {{width?:number|string, height?:number|string, color?:string,
+ *   overrideColor?:string,
  *   resolveStyle?:Function|Map|WeakMap|{resolveNode:Function}}} [options]
  *   width/height override the root size attributes (or derive from viewBox
  *   when absent everywhere); `color` seeds the inherited color used to bake
  *   currentColor and is emitted as a root `color` attribute when the root
- *   has no cascaded color of its own; `resolveStyle` supplies computed
+ *   has no cascaded color of its own; `overrideColor` forces the root's
+ *   effective color (and its emitted `color` attribute, replacing any
+ *   authored/resolved root color); `resolveStyle` supplies computed
  *   fill/stroke/color/opacity values per element.
  * @returns {string} standalone SVG markup (always carries xmlns)
  */
@@ -1818,6 +1903,23 @@ export function serializeSvgNode(svgNode, options = {}) {
     }
   }
 
+  let overrideColor = null;
+  if (opts.overrideColor !== null && opts.overrideColor !== undefined) {
+    if (typeof opts.overrideColor !== 'string') {
+      throw new TypeError('serializeSvgNode: overrideColor must be a string');
+    }
+    const t = opts.overrideColor.trim();
+    if (!t) throw new TypeError('serializeSvgNode: overrideColor must be a non-empty string');
+    if (isCurrentColorValue(t)) {
+      throw new TypeError('serializeSvgNode: overrideColor must be a concrete CSS color value');
+    }
+    const safeOverride = sanitizeCssPaintValue(t);
+    if (safeOverride === null) {
+      throw new TypeError('serializeSvgNode: overrideColor must be a safe CSS color value');
+    }
+    overrideColor = safeOverride;
+  }
+
   const resolveStyle = opts.resolveStyle ?? null;
   if (resolveStyle !== null
     && typeof resolveStyle !== 'function'
@@ -1832,6 +1934,7 @@ export function serializeSvgNode(svgNode, options = {}) {
     width,
     height,
     color,
+    overrideColor,
     usesXlink: false,
     derived: deriveDims(svgNode),
   };
