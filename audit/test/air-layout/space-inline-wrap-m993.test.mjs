@@ -107,9 +107,9 @@ test('M993: flippy title-en stays one line in 880px centered <p> (host-aligned b
 
 test('M993: right-aligned multi-run row packs by frame extent (no container-wide advance)', () => {
   // A right-aligned bounded host returns width==maxWidth with a right-flush
-  // frame for every run; packing must advance by the frame extent between
-  // siblings so the row does not consume the container at the first run.
-  // (The tail run keeps its host-aligned frame; the row stays flush right.)
+  // frame for every run; packing must advance by the frame extent w, never
+  // x + w, in both the wrap check and the cursor. The whole row then stays
+  // on one line and finishes flush right (M993 r2, review P2).
   const FS = { fontSize: 12, lineHeight: 18, letterSpacing: 5.04 };
   const t1 = text('FLIPPY KNIFE ', FS);
   const dot = text('·', FS);
@@ -118,10 +118,18 @@ test('M993: right-aligned multi-run row packs by frame extent (no container-wide
   const p = el({ width: 880, ...FS }, [t1, span, t2]);
   for (const n of [p, t1, dot, t2]) setAlign(n, 'right');
   const res = layout(p, { measureTextRun: fontEngineMeasurer, viewport: { width: 1000, height: 900 } });
+  const b1 = res.nodes.get(t1);
   const bd = res.nodes.get(dot);
-  assert.ok(bd);
-  assert.ok(approx(bd.x, 204.48), `middot packs after the lead frame extent, got ${bd.x}`);
+  const b2 = res.nodes.get(t2);
+  assert.ok(b1 && bd && b2, 'all three runs placed');
+  assert.equal(res.nodes.get(p).h, 18, 'tail run must stay on the first line (one-line height)');
+  assert.equal(b1.y, 0, 'lead run stays on the first row');
   assert.equal(bd.y, 0, 'middot stays on the first row');
+  assert.equal(b2.y, 0, 'tail run stays on the first row');
+  assert.ok(approx(b2.x + b2.w, 880), `row finishes flush right, got ${b2.x + b2.w}`);
+  assert.ok(approx(bd.x, b1.x + b1.w), `middot packs immediately after the lead run, got dot=${bd.x} lead=${b1.x}+${b1.w}`);
+  assert.ok(approx(b2.x, bd.x + bd.w), `tail packs immediately after the middot, got tail=${b2.x} dot=${bd.x}+${bd.w}`);
+  assert.ok(approx(b1.x, 880 - 289.68), `right-aligned lead, got ${b1.x}`);
 });
 
 test('M993: brick hud span 最高 <b>0</b> keeps trailing space advance (centered flex)', () => {

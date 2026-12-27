@@ -3335,8 +3335,11 @@ function layoutInlineRun(env, items, ctx) {
       // container-wide box and its host-aligned frame untouched.
       wrapW = firstLine ? Math.max(0, firstLine.x + firstLine.w) : outerW;
       if (items.length > 1 && measured.lines.length <= 1 && firstLine && Math.abs(firstLine.x) > LAYOUT_EPS
-        && Math.abs(measured.width - ctx.width) <= LAYOUT_EPS
-        && wrapW < measured.width - LAYOUT_EPS) {
+        && (Math.abs(measured.width - ctx.width) <= LAYOUT_EPS
+          || Math.max(0, firstLine.w) < measured.width - LAYOUT_EPS)) {
+        // M993 r2: normalization must also fire when the frame fills the
+        // alignment box exactly (right/end: x + w == width == ctx.width),
+        // where the packing extent is still only the frame width w.
         measured = {
           width: Math.max(0, firstLine.w),
           height: measured.height,
@@ -3345,6 +3348,10 @@ function layoutInlineRun(env, items, ctx) {
         };
         outerW = measured.width;
         wrapW = measured.width;
+      } else if (items.length > 1 && measured.lines.length <= 1 && firstLine && Math.abs(firstLine.x) > LAYOUT_EPS) {
+        // Host-aligned single whose box is not the container box: pack by
+        // the frame extent, never by x + w against the container width.
+        wrapW = Math.max(0, firstLine.w);
       }
     } else {
       const E = edgesFor(env, item.node, item.S);
