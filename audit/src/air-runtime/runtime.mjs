@@ -285,6 +285,11 @@ export function createSegmentDrawPlan(plan, segment, fullIndexToDrawIndex) {
   };
   delete view.batches;
   delete view.batchesInfo;
+  // Renderer grouping walks `meta` aligned to packed instances (see
+  // air-render/batch.mjs computeBatchesInto); segment-local mirrors above
+  // use slice-relative indices, but `meta` must be the segment items
+  // themselves so cumulative replays keep textures/gradients attached.
+  if (plan.meta !== undefined) view.meta = drawItems;
   return view;
 }
 
@@ -1829,7 +1834,7 @@ export function createAirRuntime(deps) {
   // `instanceCount`, `textures`, `gradTable`). Always supplies `textures` so a renderer never falls back
   // to the logical `texturePages` index list as a binding table.
   function buildDrawInput(drawPlan, packed, uploadStats) {
-    return {
+    const input = {
       ...drawPlan,
       instances: packed.buffer,
       count: packed.instanceCount,
@@ -1839,6 +1844,8 @@ export function createAirRuntime(deps) {
       textures: resolveTextureBindings(uploadStats),
       gradTable: drawPlan.gradTable || packed.gradTable || null,
     };
+    if (Array.isArray(drawPlan.items) && packed.instanceCount === drawPlan.items.length) input.meta = drawPlan.items;
+    return input;
   }
 
   function assertDrawResult(drawStats, packed) {
@@ -2218,7 +2225,16 @@ export function createAirRuntime(deps) {
             instanceCount: cumulativePacked.instanceCount,
             floatLength: cumulativePacked.instanceCount * INSTANCE_STRIDE_FLOATS,
             byteLength: cumulativePacked.instanceCount * INSTANCE_STRIDE_FLOATS * 4,
+            gradTable: segPlan.gradTable || cumulativePacked.gradTable || null,
           };
+          if (Array.isArray(segPlan.items)) {
+            // Cumulative replay: meta must align with the cumulative buffer
+            // (earlier segments + this one), not just this segment.
+            const priorItems = cumulativePacked._m765Items || [];
+            const allItems = priorItems.concat(segPlan.items);
+            cumulativePacked._m765Items = allItems;
+            view.meta = allItems;
+          }
           const result = { packed: view, instanceCount: view.instanceCount, offset: cumulativeOffset };
           cumulativeOffset += count;
           return result;
@@ -2266,7 +2282,12 @@ export function createAirRuntime(deps) {
             } else if (!wholeDraw) {
               segRebegin(segDrawPlan, segDrawPacked);
             }
-            drawSegmentPart(segDrawPlan, segDrawPacked, segDrawPacked.instanceCount, segIndex);
+            drawSegmentPart(
+              wholeDraw ? segDrawPlan : { ...segDrawPlan, items: drawPlan.items },
+              segDrawPacked,
+              segInstanceCount,
+              segIndex,
+            );
             if (seg.backdropItems.length > 0) {
               // Pre-draw snapshot: capture the framebuffer now (it holds only
               // content painted before this backdrop in plan order). The

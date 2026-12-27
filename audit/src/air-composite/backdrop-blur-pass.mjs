@@ -1234,6 +1234,7 @@ export function createBackdropBlurPass(options = {}) {
 
   let ownedPool = null;
   let disposed = false;
+  let segmentObserveDepth = 0;
   const stats = {
     runs: 0,
     applied: 0,
@@ -1371,7 +1372,7 @@ export function createBackdropBlurPass(options = {}) {
       result.count = matched.length;
 
       if (matched.length === 0) {
-        stats.runs += 1;
+        if (segmentObserveDepth === 0) stats.runs += 1;
         return result;
       }
 
@@ -1461,13 +1462,13 @@ export function createBackdropBlurPass(options = {}) {
 
       if (prepared.every((entry) => entry.geo.skipped)) {
         for (const { item, itemIndex, geo } of prepared) {
-          stats.skipped += 1;
+          if (segmentObserveDepth === 0) stats.skipped += 1;
           const itemResult = makeSkippedItemResult(item, itemIndex, result.items.length, geo);
           result.skippedCount += 1;
           result.results.push(itemResult);
           result.items.push(itemResult);
         }
-        stats.runs += 1;
+        if (segmentObserveDepth === 0) stats.runs += 1;
         return result;
       }
 
@@ -1500,7 +1501,7 @@ export function createBackdropBlurPass(options = {}) {
       for (let order = 0; order < prepared.length; order += 1) {
         const { item, itemIndex, geo } = prepared[order];
         currentItemIndex = itemIndex;
-        stats.itemsSeen += 1;
+        if (segmentObserveDepth === 0) stats.itemsSeen += 1;
 
         const itemResult = {
           order,
@@ -1531,7 +1532,7 @@ export function createBackdropBlurPass(options = {}) {
 
         if (geo.skipped) {
           result.skippedCount += 1;
-          stats.skipped += 1;
+          if (segmentObserveDepth === 0) stats.skipped += 1;
           result.results.push(itemResult);
           result.items.push(itemResult);
           continue;
@@ -1597,7 +1598,7 @@ export function createBackdropBlurPass(options = {}) {
         const itemSaved = snapshotGLState(gl);
         let blurResult;
         try {
-          stats.blurCalls += 1;
+          if (segmentObserveDepth === 0) stats.blurCalls += 1;
           blurResult = invokeBlur(executor, passOpts);
           if (blurResult && (typeof blurResult === 'object' || typeof blurResult === 'function') && typeof blurResult.then === 'function') {
             // Observe a rejecting thenable before failing closed so it never escapes unhandled.
@@ -1646,12 +1647,12 @@ export function createBackdropBlurPass(options = {}) {
         result.passCount += passes;
         result.drawCalls += draws;
         result.appliedCount += 1;
-        stats.applied += 1;
+        if (segmentObserveDepth === 0) stats.applied += 1;
         result.results.push(itemResult);
         result.items.push(itemResult);
       }
 
-      stats.runs += 1;
+      if (segmentObserveDepth === 0) stats.runs += 1;
       return result;
     } catch (err) {
       const wrapped = isBackdropPassError(err)
@@ -1660,7 +1661,7 @@ export function createBackdropBlurPass(options = {}) {
           itemIndex: currentItemIndex,
           appliedCount: result.appliedCount,
         });
-      stats.failures += 1;
+      if (segmentObserveDepth === 0) stats.failures += 1;
       stats.lastError = wrapped;
       result.ok = false;
       result.applied = false;
@@ -1862,11 +1863,12 @@ export function createBackdropBlurPass(options = {}) {
           ? Boolean(presentCallOpts.throwOnError)
           : (presentCallOpts.errorMode === 'return' ? false : options.throwOnError !== false && options.errorMode !== 'return');
         const segmentCtx = presentCtx && typeof presentCtx === 'object' ? presentCtx : ctxOrPlan;
-        const statsBefore = { ...stats };
         let observed;
+        segmentObserveDepth += 1;
         try {
           observed = current.call(handle, segmentCtx);
         } catch (err) {
+          segmentObserveDepth -= 1;
           if (!wrappedThrow) {
             return {
               ok: false,
@@ -1883,20 +1885,11 @@ export function createBackdropBlurPass(options = {}) {
           }
           throw err;
         }
+        segmentObserveDepth -= 1;
         if (observed && typeof observed === 'object' && observed.ok === false) {
           if (wrappedThrow) throw (observed.error || observed);
           return observed;
         }
-        // The wrapper already re-ran apply(); don't double-count its stats.
-        for (const key of Object.keys(stats)) {
-          if (key === 'lastError') continue;
-          if (typeof stats[key] === 'number' && typeof statsBefore[key] === 'number') {
-            stats[key] = statsBefore[key];
-          } else if (statsBefore[key] !== undefined) {
-            stats[key] = statsBefore[key];
-          }
-        }
-        if (statsBefore.lastError !== undefined) stats.lastError = statsBefore.lastError;
         return result;
       };
       return snap;
