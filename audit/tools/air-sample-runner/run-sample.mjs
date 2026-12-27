@@ -13,7 +13,10 @@
  *     runtimeErrors / runtimeErrorCount / webhostErrorCount)
  *   - live page DOM probe (`window.__airSampleProbe()`)
  *   - CDP `Runtime.consoleAPICalled` errors + `Runtime.exceptionThrown` page errors
- *   - `Page.captureScreenshot` PNG bytes
+ *   - `Page.captureScreenshot` PNG bytes (M566: captured on a presented frame, retried after
+ *     another rAF when empty/throwing, then falling back to the AIR screen canvas
+ *     `toDataURL('image/png')`; the runner URL requests `preserve-drawing-buffer=1` so the
+ *     boot WebGL2 context keeps its last frame readable for webgl2-3d games)
  * The runner viewport `--width/--height/--dpr` is applied to Chrome itself
  * (`--force-device-scale-factor=<dpr>` + `Emulation.setDeviceMetricsOverride`) as well as to the
  * page config. Evidence fails closed: missing / failed game scripts (`diagnostics.scripts.failed`
@@ -49,6 +52,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { startSampleServer, validateGameId, resolveGameSiteDir, AUDIT_ROOT } from './serve-sample.mjs';
+import { captureSampleScreenshot } from './screenshot.mjs';
 import { resolveCdpWebSocketCtor } from './ws-client.mjs';
 import {
   resolveChromePath,
@@ -873,16 +877,11 @@ export async function captureSampleInChrome(options, deps = {}) {
     }
     partial.probe = probe;
 
-    // Screenshot after a compositor-presented frame.
+    // Screenshot after a compositor-presented frame (retry + canvas toDataURL fallback).
     let screenshotBytes = null;
     try {
-      await cdp.send('Runtime.evaluate', {
-        expression: 'new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))',
-        awaitPromise: true,
-        returnByValue: true,
-      }, sessionId);
-      const shotRes = await cdp.send('Page.captureScreenshot', { format: 'png', fromSurface: true }, sessionId);
-      screenshotBytes = shotRes && shotRes.data ? new Uint8Array(Buffer.from(shotRes.data, 'base64')) : null;
+      const shot = await captureSampleScreenshot(cdp, sessionId);
+      screenshotBytes = shot && shot.bytes instanceof Uint8Array && shot.bytes.byteLength > 0 ? shot.bytes : null;
     } catch {
       screenshotBytes = null;
     }
@@ -949,7 +948,7 @@ export async function captureSampleInChrome(options, deps = {}) {
   }
 }
 
-function buildRunnerUrl(serverUrl, options) {
+export function buildRunnerUrl(serverUrl, options) {
   const params = new URLSearchParams();
   if (options.gameId) params.set('game', options.gameId);
   params.set('width', String(positiveInt(options.width, DEFAULT_RUNNER_VIEWPORT.width)));
@@ -958,6 +957,7 @@ function buildRunnerUrl(serverUrl, options) {
   params.set('min-frames', String(positiveInt(options.minFrames, DEFAULT_MIN_FRAMES)));
   params.set('timeout-ms', String(positiveInt(options.timeoutMs, DEFAULT_RUNNER_TIMEOUT_MS)));
   params.set('script-errors', options.scriptErrors === 'record' ? 'record' : 'throw');
+  params.set('preserve-drawing-buffer', options.preserveDrawingBuffer === false ? '0' : '1');
   return `${serverUrl.replace(/\/+$/, '')}/runner?${params.toString()}`;
 }
 

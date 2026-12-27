@@ -38,10 +38,11 @@
  *      the live document's serialized HTML (script mutations included, `<style>` elements
  *      removed because their texts are passed in order via `cssTexts`), plus fonts/shaper and a
  *      composite hook. Font/image/layout options (`fontFaces`, `fontFamilies`, `fontBytes`,
- *      `fontFamily`, `images`, `decodeImage`, `layoutOptions`, `resourceMap`, ...) are validated
- *      by the factory and forwarded verbatim; explicit host options (`contextAttributes`,
- *      `canvas`, `gl`) are validated and forwarded to host creation. For `canvas2d` also create
- *      the air-canvas-host texture presenter.
+ *      `fontFamily`, `images`, `decodeImage`, `layoutOptions`, ...) are validated
+ *      by the factory and forwarded verbatim; `resourceMap` caller entries seed the live
+ *      boot resource map passed on as `options.resourceMap` (see the image/SVG wiring below).
+ *      Explicit host options (`contextAttributes`, `canvas`, `gl`) are validated and forwarded
+ *      to host creation. For `canvas2d` also create the air-canvas-host texture presenter.
  *  10b. Optional WebAudio shim: `options.audio` / `options.installAudio` (boolean or shim options
  *      object, `false`/`enabled:false` opts out) creates `air-audio` `createAudioShim()` and
  *      installs its `AudioContext` / `webkitAudioContext` globals on the webhost virtual window
@@ -96,6 +97,44 @@
  * the runtime provides it, falling back to the per-pass layout result snapshot paired
  * structurally with the assembly document.
  *
+ * Document images and inline SVG resources (M566):
+ *   - Right after the live VirtualDocument is built (before scripts run), boot attaches a
+ *     document image loader through `doc.setImageLoader(loader)`. The loader resolves relative
+ *     `src` values against the live document base URL (`<base href>` aware), reads `data:` URLs
+ *     inline, fetches other URLs as bytes through `env.fetch` and decodes through
+ *     `platform.decodeImage` (falling back to `env.decodeImage` / `env.createImageBitmap`).
+ *     Existing `<img src>` elements parsed before the loader was attached are re-primed so
+ *     their loads start; vnode's `load` / `error` events, `naturalWidth` / `naturalHeight` and
+ *     `doc._imageCache` behave as with a native document.
+ *   - Boot creates the air-svg resource registry over the live document with a `decodeImage`
+ *     adapter (`env.createImageBitmap` over data-URL bytes, then `platform.decodeImage`, then
+ *     `env.decodeImage`). The registry is refreshed when the live document flushes dirty
+ *     records (and after scripts run); every registered pending `<svg>` entry is ensured so
+ *     decoded entries appear in `registry.resourceMap` and the registry's dirty invalidation
+ *     bumps versions / drops stale keys. `dispose()` disposes the registry and clears the doc
+ *     loader.
+ *   - Resource map merge: the assembly reads `deps.resourceMap` live on every frame (captured
+ *     once at creation), so boot passes its own live `Map` as `options.resourceMap`: seeded
+ *     with caller entries (a Map is copied, never adopted; caller entries always win) and
+ *     skipping keys reserved by `options.images` descriptors so decoded descriptor textures
+ *     are not shadowed. When the assembly returns a different effective map (for example the
+ *     merged container it creates when `options.images` descriptors exist), boot syncs the
+ *     decoded document-image (`doc._imageCache`) and SVG registry resources into
+ *     `handle.resourceMap` after assembly creation/ready and on every media settle / frame.
+ *     Owned stale `svg:` keys are removed when the registry drops them. When the assembly
+ *     exposes its texture pipeline (`handle.textureManager.createImageTexture`), each synced
+ *     resource is uploaded there as an RGBA8 image texture on an allocated page id above the
+ *     descriptor range and its `textureRef` / `page` are stamped onto the resource (and the
+ *     SVG registry entry via `ensure(node, { textureRef, page })`), so render-plan image items
+ *     bind the uploaded texture; an upload failure records the error and skips that resource
+ *     instead of leaving a page-0 quad that fails the renderer closed.
+ *   - Frame gating: while any document image load or SVG ensure is in flight, `render()`
+ *     returns `{ rendered: false, pending: true, reason: 'images-pending' }` without calling
+ *     the assembly (matching the assembly's own pending-resource gate); once settled it marks
+ *     a media-ready overlay dirty and renders with the resource map populated. Failures are
+ *     counted in diagnostics (`imageResources.docImages.failed` / `imageResources.svg.error`)
+ *     without failing the page.
+ *
  * Viewport and resize: explicit plain-object viewports are passed to the assembly as a live
  * getter so runtime, renderer and layout track `boot.viewport`; on host resize the screen
  * canvas is resized, stale layout boxes are invalidated, and one synchronous assembly layout
@@ -140,8 +179,20 @@ import { createCanvasBackend } from '../air-canvas-host/canvas-backend.mjs';
 import { createCanvasTexturePresenter } from '../air-canvas-host/texture-presenter.mjs';
 import { createAirInputBridge } from '../air-input/bridge.mjs';
 import { createAir1RuntimeAssembly } from '../air-assembly/assembly.mjs';
-import { normalizeImageDescriptors } from '../air-assembly/image-resources.mjs';
+import { normalizeImageDescriptors, IMAGE_PAGE_BASE } from '../air-assembly/image-resources.mjs';
 import { createAudioShim } from '../air-audio/index.mjs';
+import { createSvgResourceRegistry } from '../air-svg/index.mjs';
+import {
+  createDocumentImageLoader,
+  createSvgImageDecoder,
+  documentImageResource,
+  resolveDocumentImageUrl,
+  resourceTargetDelete,
+  resourceTargetHas,
+  resourceTargetSetIfAbsent,
+  resourceTargetSize,
+  seedBootResourceMap,
+} from './images.mjs';
 import {
   AIR_WEB_BOOT_VERSION,
   AIR_WEB_BOOT_ERROR as CODES,
@@ -158,6 +209,7 @@ import {
   findMainCanvas,
   isNodeConnected,
   isObjectLike,
+  resolveDocumentBaseUrl,
 } from './resources.mjs';
 import { createLayoutFeedback } from './layout.mjs';
 import { createDocumentSync } from './doc-sync.mjs';
@@ -497,6 +549,35 @@ export function createAirGameBoot(input = {}) {
   let teardownErrors = [];
   let hostDisposed = false;
 
+  // M566 document image loader + inline SVG resource registry wiring
+  let docImageLoader = null;
+  let svgRegistry = null;
+  let svgDecoder = null;
+  let svgScanRoot = null;
+  let svgEnsurePromises = new Map();
+  const svgEnsureRejected = new Set();
+  let svgRefreshNeeded = false;
+  let mediaDisposed = false;
+  let bootResourceMap = null;
+  let runtimeResourceMap = null;
+  let reservedDescriptorKeys = new Set();
+  const docImageResourceCache = new Map();
+  const ownedResourceKeys = new Set();
+  const syncedResources = new Map();
+  let lastMediaPending = false;
+  let mediaReadyDirty = false;
+  let lastMediaSnapshot = null;
+  let svgDecodedTotal = 0;
+  let svgFailedTotal = 0;
+  let lastSvgError = null;
+  const resourceStats = { syncedSvg: 0, syncedDoc: 0, replaced: 0, removed: 0 };
+  let bootTexturePageNext = 0;
+  const bootTexturePages = new Set();
+  const textureFailedResources = new WeakSet();
+  let textureUploadsTotal = 0;
+  let textureFailuresTotal = 0;
+  let lastTextureError = null;
+
   let renderCalls = 0;
   let renderedFrames = 0;
   const stats = {
@@ -509,6 +590,7 @@ export function createAirGameBoot(input = {}) {
     compositeCalls: 0,
     loopTicks: 0,
     modeSwitches: 0,
+    mediaGatedFrames: 0,
   };
 
   const boot = {
@@ -552,6 +634,10 @@ export function createAirGameBoot(input = {}) {
     gl: null,
     glSourceUnwrap: null,
     initialLayout: null,
+    resourceMap: null,
+    svgRegistry: null,
+    docImageLoader: null,
+    imageResources: null,
   };
 
   function pushError(entry) {
@@ -895,6 +981,385 @@ export function createAirGameBoot(input = {}) {
     return { renderOnly: false, result: null };
   }
 
+  // ---- M566 document image loader + inline SVG resource registry wiring ----
+
+  function mediaBaseUrl() {
+    try {
+      return resolveDocumentBaseUrl(doc, baseUrlResolved);
+    } catch {
+      return baseUrlResolved;
+    }
+  }
+
+  function primeDocumentImages() {
+    if (!doc) return 0;
+    let primed = 0;
+    const stack = [doc];
+    while (stack.length > 0) {
+      const node = stack.pop();
+      if (!node || typeof node !== 'object') continue;
+      if (node.nodeType === 1 && typeof node.getAttribute === 'function' && typeof node.setAttribute === 'function') {
+        const tag = typeof node._tagLower === 'string' ? node._tagLower : String(node.tagName || '').toLowerCase();
+        if (tag === 'img') {
+          const src = node.getAttribute('src');
+          if (typeof src === 'string' && src.trim() !== '') {
+            try {
+              node.setAttribute('src', src);
+              primed += 1;
+            } catch {
+              // Ignore priming failures on exotic nodes.
+            }
+          }
+        }
+      }
+      const kids = node.childNodes;
+      if (kids && typeof kids.length === 'number') {
+        for (let i = 0; i < kids.length; i += 1) stack.push(kids[i]);
+      }
+    }
+    return primed;
+  }
+
+  function setupMediaResources() {
+    if (!doc || typeof doc !== 'object') return;
+    docImageLoader = createDocumentImageLoader({
+      env,
+      platform: host,
+      getBaseUrl: () => mediaBaseUrl(),
+    });
+    boot.docImageLoader = docImageLoader;
+    if (typeof doc.setImageLoader === 'function') doc.setImageLoader(docImageLoader);
+    else doc._imageLoader = docImageLoader;
+    primeDocumentImages();
+    svgDecoder = createSvgImageDecoder({ env, platform: host });
+    try {
+      // Scan-root wrapper: exposes the live documentElement/childNodes without onDirtyBatch or
+      // ownerDocument, so the registry does not subscribe to the live document's dirty queue
+      // (a subscription would schedule notify delivery through the webhost frame queue, where
+      // boot's drain() would consume records before doc-sync flushes them to the runtime).
+      // Boot refreshes the registry explicitly whenever doc-sync flushes records.
+      svgScanRoot = {
+        nodeType: 9,
+        get documentElement() { return doc ? doc.documentElement : null; },
+        get childNodes() { return doc ? doc.childNodes : []; },
+      };
+      svgRegistry = createSvgResourceRegistry({ doc: svgScanRoot, decodeImage: svgDecoder });
+      boot.svgRegistry = svgRegistry;
+    } catch (err) {
+      svgRegistry = null;
+      boot.svgRegistry = null;
+      pushError({ phase: 'svg-registry', message: errorMessage(err) });
+    }
+    svgRefreshNeeded = true;
+  }
+
+  function prepareBootResourceMap() {
+    bootResourceMap = seedBootResourceMap(options.resourceMap);
+    reservedDescriptorKeys = new Set();
+    if (options.images !== undefined && options.images !== null) {
+      try {
+        for (const descriptor of normalizeImageDescriptors(options.images)) {
+          if (typeof descriptor.src === 'string' && descriptor.src !== '') reservedDescriptorKeys.add(descriptor.src);
+          const aliases = Array.isArray(descriptor.aliases) ? descriptor.aliases : [];
+          for (const alias of aliases) {
+            if (typeof alias === 'string' && alias !== '') reservedDescriptorKeys.add(alias);
+          }
+        }
+      } catch {
+        reservedDescriptorKeys = new Set();
+      }
+    }
+    boot.resourceMap = bootResourceMap;
+    return bootResourceMap;
+  }
+
+  function attachRuntimeResourceMap() {
+    let target = bootResourceMap;
+    if (handle && handle.resourceMap !== undefined && handle.resourceMap !== null
+      && (typeof handle.resourceMap === 'object' || typeof handle.resourceMap === 'function')) {
+      target = handle.resourceMap;
+    }
+    runtimeResourceMap = target || null;
+    boot.resourceMap = runtimeResourceMap;
+    return runtimeResourceMap;
+  }
+
+  function ensureSvgResources() {
+    if (!svgRegistry || mediaDisposed || svgRegistry.disposed === true) return;
+    for (const [key, entry] of svgRegistry.entries) {
+      if (!entry || entry.status !== 'pending') continue;
+      if (svgEnsurePromises.has(key) || svgEnsureRejected.has(key)) continue;
+      let raw;
+      try {
+        raw = svgRegistry.ensure(entry.node);
+      } catch (err) {
+        raw = Promise.reject(err);
+      }
+      const tracked = Promise.resolve(raw).then(
+        () => {
+          svgEnsurePromises.delete(key);
+          svgDecodedTotal += 1;
+          if (!mediaDisposed) ensureSvgResources();
+        },
+        (err) => {
+          svgEnsurePromises.delete(key);
+          const still = svgRegistry && svgRegistry.disposed !== true ? svgRegistry.entries.get(key) : null;
+          lastSvgError = errorMessage(err);
+          if (still && still.status === 'error') svgFailedTotal += 1;
+          else svgEnsureRejected.add(key);
+          if (!mediaDisposed) ensureSvgResources();
+        },
+      );
+      svgEnsurePromises.set(key, tracked);
+    }
+  }
+
+  function refreshSvgResources(force) {
+    if (!svgRegistry || mediaDisposed || svgRegistry.disposed === true) return;
+    const rootChanged = Boolean(svgScanRoot && svgRegistry.doc !== svgScanRoot);
+    if (force === true || svgRefreshNeeded || rootChanged) {
+      svgRefreshNeeded = false;
+      try {
+        svgRegistry.refresh(svgScanRoot);
+      } catch (err) {
+        pushError({ phase: 'svg-registry', message: errorMessage(err) });
+      }
+      for (const key of [...svgEnsureRejected]) {
+        if (!svgRegistry.entries.has(key)) svgEnsureRejected.delete(key);
+      }
+    }
+    ensureSvgResources();
+  }
+
+  function docResourceFor(cacheKey, key, entry) {
+    const cached = docImageResourceCache.get(cacheKey);
+    if (cached && cached.entry === entry) return cached.resource;
+    const resource = documentImageResource(key, entry);
+    if (!resource) return null;
+    docImageResourceCache.set(cacheKey, { entry, resource });
+    return resource;
+  }
+
+  function insertOwnedResource(target, key, resource) {
+    if (!target || typeof key !== 'string' || key === '' || !resource) return false;
+    const owned = ownedResourceKeys.has(key);
+    if (resourceTargetHas(target, key)) {
+      if (!owned) return false;
+      if (syncedResources.get(key) === resource) return false;
+      resourceTargetDelete(target, key);
+    }
+    if (!resourceTargetSetIfAbsent(target, key, resource)) return false;
+    const replaced = owned && syncedResources.get(key) !== resource;
+    ownedResourceKeys.add(key);
+    syncedResources.set(key, resource);
+    if (replaced) resourceStats.replaced += 1;
+    return true;
+  }
+
+  function allocateBootTexturePage() {
+    const pipeline = handle && handle.textureManager ? handle.textureManager : null;
+    if (bootTexturePageNext === 0) bootTexturePageNext = IMAGE_PAGE_BASE + 0x10000;
+    for (let guard = 0; guard < 0x10000; guard += 1) {
+      const page = bootTexturePageNext;
+      bootTexturePageNext += 1;
+      if (bootTexturePages.has(page)) continue;
+      let inUse = false;
+      if (pipeline && typeof pipeline.getTexture === 'function') {
+        try {
+          const existing = pipeline.getTexture(page);
+          inUse = existing !== null && existing !== undefined;
+        } catch {
+          inUse = false;
+        }
+      }
+      if (!inUse) return page;
+    }
+    return 0;
+  }
+
+  // Upload a decoded resource as a texture on an allocated page and stamp textureRef/page so
+  // render-plan emits a bindable texture quad. Stub assemblies without a texture pipeline keep
+  // the raw resource visible (render-plan is not exercised there); upload failures skip the
+  // resource rather than leaving a page-0 quad that fails the renderer closed.
+  function prepareResourceForRuntime(resource, key) {
+    if (!resource || typeof resource !== 'object') return false;
+    if (resource.textureRef !== undefined && resource.textureRef !== null) return true;
+    if (resource.page !== undefined && resource.page !== null) return true;
+    const pipeline = handle && handle.textureManager ? handle.textureManager : null;
+    if (!pipeline || typeof pipeline.createImageTexture !== 'function') return true;
+    if (textureFailedResources.has(resource)) return false;
+    const wRaw = resource.naturalWidth !== undefined && resource.naturalWidth !== null
+      ? resource.naturalWidth
+      : resource.width;
+    const hRaw = resource.naturalHeight !== undefined && resource.naturalHeight !== null
+      ? resource.naturalHeight
+      : resource.height;
+    const width = Math.round(Number(wRaw));
+    const height = Math.round(Number(hRaw));
+    if (!Number.isFinite(width) || width <= 0 || !Number.isFinite(height) || height <= 0) {
+      textureFailedResources.add(resource);
+      textureFailuresTotal += 1;
+      lastTextureError = 'invalid image dimensions for texture upload';
+      return false;
+    }
+    const page = allocateBootTexturePage();
+    if (!page) {
+      textureFailedResources.add(resource);
+      textureFailuresTotal += 1;
+      lastTextureError = 'no free boot image texture page';
+      return false;
+    }
+    try {
+      pipeline.createImageTexture({
+        page,
+        width,
+        height,
+        source: resource.image,
+        src: typeof resource.src === 'string' ? resource.src : key,
+        filter: 'linear',
+        wrap: 'clamp',
+      });
+    } catch (err) {
+      textureFailedResources.add(resource);
+      textureFailuresTotal += 1;
+      lastTextureError = errorMessage(err);
+      return false;
+    }
+    resource.textureRef = page;
+    resource.page = page;
+    bootTexturePages.add(page);
+    textureUploadsTotal += 1;
+    return true;
+  }
+
+  function syncSvgEntryTexture(key, resource) {
+    if (!svgRegistry || svgRegistry.disposed === true) return;
+    const entry = svgRegistry.entries.get(key);
+    if (!entry || entry.status !== 'ready' || entry.resource !== resource) return;
+    if (entry.textureRef === resource.textureRef && entry.page === resource.page) return;
+    try {
+      const pending = svgRegistry.ensure(entry.node, { textureRef: resource.textureRef, page: resource.page });
+      if (pending && typeof pending.catch === 'function') pending.catch(() => {});
+    } catch {
+      // Entry bookkeeping is best-effort; the resource already carries textureRef/page.
+    }
+  }
+
+  function syncMediaResourceMap() {
+    if (mediaDisposed || !runtimeResourceMap) return;
+    const target = runtimeResourceMap;
+    if (svgRegistry && svgRegistry.disposed !== true) {
+      for (const [key, resource] of svgRegistry.resourceMap) {
+        if (typeof key !== 'string' || key === '' || !resource) continue;
+        if (reservedDescriptorKeys.has(key)) continue;
+        if (!prepareResourceForRuntime(resource, key)) continue;
+        if (insertOwnedResource(target, key, resource)) resourceStats.syncedSvg += 1;
+        if (resourceTargetHas(target, key)) syncSvgEntryTexture(key, resource);
+      }
+      for (const key of [...ownedResourceKeys]) {
+        if (!key.startsWith('svg:')) continue;
+        if (svgRegistry.resourceMap.has(key)) continue;
+        if (resourceTargetDelete(target, key)) resourceStats.removed += 1;
+        ownedResourceKeys.delete(key);
+        syncedResources.delete(key);
+      }
+    }
+    const cache = doc && doc.imageCache instanceof Map
+      ? doc.imageCache
+      : (doc && doc._imageCache instanceof Map ? doc._imageCache : null);
+    if (cache) {
+      const base = mediaBaseUrl();
+      for (const [key, entry] of cache) {
+        if (typeof key !== 'string' || key === '' || !entry) continue;
+        if (reservedDescriptorKeys.has(key)) continue;
+        const resource = docResourceFor(key, key, entry);
+        if (!resource) continue;
+        if (!prepareResourceForRuntime(resource, key)) continue;
+        if (insertOwnedResource(target, key, resource)) resourceStats.syncedDoc += 1;
+        const resolved = resolveDocumentImageUrl(key, base);
+        if (resolved && resolved !== key && !reservedDescriptorKeys.has(resolved)) {
+          if (insertOwnedResource(target, resolved, resource)) resourceStats.syncedDoc += 1;
+        }
+      }
+    }
+  }
+
+  function currentMediaPending() {
+    const docPending = docImageLoader && typeof docImageLoader.getPending === 'function'
+      ? docImageLoader.getPending()
+      : 0;
+    return docPending + svgEnsurePromises.size;
+  }
+
+  function buildMediaSnapshot() {
+    const loaderStats = docImageLoader && typeof docImageLoader.getStats === 'function'
+      ? docImageLoader.getStats()
+      : { loadCalls: 0, decoded: 0, failed: 0, pending: 0, fetchCalls: 0, decodeCalls: 0, dataUrlCalls: 0 };
+    let svgEntries = 0;
+    let svgReady = 0;
+    let svgPending = 0;
+    let svgError = 0;
+    if (svgRegistry && svgRegistry.disposed !== true) {
+      for (const entry of svgRegistry.entries.values()) {
+        svgEntries += 1;
+        if (entry.status === 'ready') svgReady += 1;
+        else if (entry.status === 'error') svgError += 1;
+        else svgPending += 1;
+      }
+    }
+    const pending = currentMediaPending();
+    return {
+      state: pending > 0 ? 'pending' : 'ready',
+      pending,
+      docImages: {
+        loadCalls: loaderStats.loadCalls,
+        decoded: loaderStats.decoded,
+        failed: loaderStats.failed,
+        pending: loaderStats.pending,
+        fetchCalls: loaderStats.fetchCalls,
+        decodeCalls: loaderStats.decodeCalls,
+        dataUrlCalls: loaderStats.dataUrlCalls,
+      },
+      svg: {
+        entries: svgEntries,
+        pending: svgPending,
+        ready: svgReady,
+        error: svgError,
+        decodeInFlight: svgEnsurePromises.size,
+        decodedTotal: svgDecodedTotal,
+        failedTotal: svgFailedTotal,
+        lastError: lastSvgError,
+      },
+      gatedFrames: stats.mediaGatedFrames,
+      resourceMap: {
+        size: resourceTargetSize(runtimeResourceMap),
+        syncedSvg: resourceStats.syncedSvg,
+        syncedDoc: resourceStats.syncedDoc,
+        replaced: resourceStats.replaced,
+        removed: resourceStats.removed,
+      },
+      textures: {
+        uploaded: textureUploadsTotal,
+        failed: textureFailuresTotal,
+        lastError: lastTextureError,
+        pages: bootTexturePages.size,
+      },
+    };
+  }
+
+  function refreshMediaResources(refreshOptions) {
+    if (mediaDisposed) return lastMediaSnapshot;
+    refreshSvgResources(Boolean(refreshOptions && refreshOptions.forceSvg === true));
+    syncMediaResourceMap();
+    const pending = currentMediaPending();
+    if (lastMediaPending && pending === 0) mediaReadyDirty = true;
+    lastMediaPending = pending > 0;
+    const snapshot = buildMediaSnapshot();
+    lastMediaSnapshot = snapshot;
+    boot.imageResources = snapshot;
+    return snapshot;
+  }
+
   function syncLiveDocument() {
     if (!docSync || disposed) return null;
     let result = null;
@@ -904,7 +1369,10 @@ export function createAirGameBoot(input = {}) {
       pushError({ phase: 'doc-sync', message: errorMessage(err) });
       return null;
     }
-    if (result && result.records && result.records.length > 0) markAssemblyDirtyRecords(result.records);
+    if (result && result.records && result.records.length > 0) {
+      markAssemblyDirtyRecords(result.records);
+      svgRefreshNeeded = true;
+    }
     return result;
   }
 
@@ -1422,6 +1890,31 @@ export function createAirGameBoot(input = {}) {
     try {
       syncLiveDocument();
       if (cfg.mode === 'auto') syncAutoMode();
+      refreshMediaResources();
+      if (currentMediaPending() > 0) {
+        stats.mediaGatedFrames += 1;
+        lastMediaSnapshot = buildMediaSnapshot();
+        boot.imageResources = lastMediaSnapshot;
+        const gated = {
+          rendered: false,
+          pending: true,
+          reason: 'images-pending',
+          frameIndex,
+          timestamp: ts,
+          mode: resolvedMode,
+          drainedCallbacks: drain.invoked,
+          uploaded: false,
+          upload: null,
+          assembly: null,
+          media: lastMediaSnapshot,
+        };
+        boot.lastFrame = gated;
+        return gated;
+      }
+      if (mediaReadyDirty) {
+        mediaReadyDirty = false;
+        markOverlayDirty('media-ready');
+      }
       if (resolvedMode === 'canvas2d') uploadResult = uploadMainCanvas();
       const uploaded = !!(uploadResult && uploadResult.uploaded === true);
       const gameRan = drain.invoked > 0;
@@ -1560,6 +2053,35 @@ export function createAirGameBoot(input = {}) {
       docSync = null;
       attempt('documentSync', () => { if (typeof ds.dispose === 'function') ds.dispose(); });
     }
+    if (docImageLoader) {
+      lastMediaSnapshot = buildMediaSnapshot();
+      boot.imageResources = lastMediaSnapshot;
+    }
+    mediaDisposed = true;
+    svgEnsurePromises = new Map();
+    svgEnsureRejected.clear();
+    svgScanRoot = null;
+    bootTexturePageNext = 0;
+    bootTexturePages.clear();
+    if (docImageLoader) {
+      const loader = docImageLoader;
+      docImageLoader = null;
+      boot.docImageLoader = null;
+      if (doc && typeof doc.setImageLoader === 'function') {
+        try {
+          doc.setImageLoader(null);
+        } catch (err) {
+          errors.push({ label: 'imageLoader', message: errorMessage(err) });
+        }
+      }
+      attempt('imageLoader', () => { if (typeof loader.dispose === 'function') loader.dispose(); });
+    }
+    if (svgRegistry) {
+      const registry = svgRegistry;
+      svgRegistry = null;
+      boot.svgRegistry = null;
+      attempt('svgRegistry', () => { if (typeof registry.dispose === 'function') registry.dispose(); });
+    }
     if (handle) {
       const h = handle;
       handle = null;
@@ -1652,6 +2174,7 @@ export function createAirGameBoot(input = {}) {
     // 4. VirtualDocument + canvas backend
     doc = buildDocumentFromHtml(htmlText);
     boot.doc = doc;
+    setupMediaResources();
 
     const backendOptions = { env };
     const createHostCanvasFn = typeof options.createHostCanvas === 'function'
@@ -1864,6 +2387,7 @@ export function createAirGameBoot(input = {}) {
     boot.cssSources = cssSources.map((s) => ({ ...s }));
     boot.cssTexts = cssTexts.slice();
     boot.scriptElements = collectScriptEntries(doc);
+    refreshSvgResources(true);
 
     // 10. Mode resolution
     detectedMode = detectCanvasMode(doc, backend);
@@ -1962,6 +2486,10 @@ export function createAirGameBoot(input = {}) {
       if (options[key] !== undefined) assemblyOptions[key] = options[key];
     }
     if (typeof options.now === 'function') assemblyOptions.now = options.now;
+    // M566: boot owns the live resourceMap passed to the assembly (seeded from caller entries,
+    // caller entries win); decoded document images and inline SVG registry entries are merged
+    // into the runtime-visible map after assembly creation / on every media refresh.
+    assemblyOptions.resourceMap = prepareBootResourceMap();
     let created;
     try {
       created = await createAssemblyFn(assemblyOptions);
@@ -2013,6 +2541,8 @@ export function createAirGameBoot(input = {}) {
         throw airWebBootError(CODES.ASSEMBLY_FAILED, `air-web-boot: assembly failed to become ready: ${reason}`, { cause: readyResult.error || null });
       }
     }
+    attachRuntimeResourceMap();
+    refreshMediaResources({ forceSvg: true });
 
     // 13. Presenter (canvas2d) and shared context exposure
     if (resolvedMode === 'canvas2d') {
@@ -2097,6 +2627,7 @@ export function createAirGameBoot(input = {}) {
       }
     }
 
+    refreshMediaResources();
     checkDisposed('final');
     state = 'ready';
     boot.state = state;
@@ -2321,6 +2852,7 @@ export function createAirGameBoot(input = {}) {
         methods: Array.isArray(glSourceUnwrap.methods) ? glSourceUnwrap.methods.slice() : [],
         stats: glSourceUnwrap.stats ? { ...glSourceUnwrap.stats } : null,
       } : null,
+      imageResources: mediaDisposed && lastMediaSnapshot ? lastMediaSnapshot : buildMediaSnapshot(),
       lastFrame: boot.lastFrame ? { ...boot.lastFrame } : null,
     };
   }
