@@ -808,6 +808,110 @@ test('browser-boot: real page window error and unhandledrejection fail closed an
   assert.equal(windowObj.__airSample.runtimeErrors.length, 0);
 });
 
+test('browser-boot: throwing handleEvent object listener on DOMContentLoaded fails closed', async () => {
+  const scheduler = createFakeWebhostScheduler();
+  const { globals, drainRaf } = createFakePageGlobals();
+  const html = '<!doctype html><html><body><canvas id="c"></canvas><script>'
+    + 'document.addEventListener("DOMContentLoaded", { handleEvent: function () { window.__ran = true; throw new Error("DOC_HANDLE_DCL_BOOM"); } });'
+    + '</script></body></html>';
+  let caught = null;
+  try {
+    await driveBootToSettlement(bootSampleInPage({
+      globals,
+      baseUrl: 'http://127.0.0.1:9/game/brick-breaker/',
+      createBoot: createRealWebhostBootFactory(html, scheduler),
+      shaperWasmBytes: new Uint8Array([1]),
+      minFrames: 3,
+      timeoutMs: 5000,
+    }), { drainRaf, onIteration: () => scheduler.runFrames() });
+  } catch (err) {
+    caught = err;
+  }
+  assert.ok(caught, 'expected boot to reject on a throwing handleEvent DOMContentLoaded listener');
+  assert.equal(caught.code, 'SAMPLE_SCRIPT_FAILED');
+  assert.match(caught.message, /DOC_HANDLE_DCL_BOOM/);
+
+  const sample = globals.window.__airSample;
+  assert.equal(sample.ready, false);
+  assert.equal(sample.webhostErrorCount, 0);
+  const dclError = sample.runtimeErrors.find((e) => /DOC_HANDLE_DCL_BOOM/.test(e.message || ''));
+  assert.ok(dclError, JSON.stringify(sample.runtimeErrors));
+  assert.equal(dclError.source, 'virtual-document');
+  assert.equal(dclError.phase, 'DOMContentLoaded');
+
+  const report = reportForSample(sample);
+  assert.equal(report.pass, false);
+  assert.ok(report.failedChecks.includes('runtime-errors'));
+  const result = await runSampleWithCapturedSample(sample);
+  assert.equal(result.exitCode, 1);
+  assert.equal(result.report.pass, false);
+});
+
+test('browser-boot: throwing handleEvent object listener on post-boot custom document event fails closed', async () => {
+  const scheduler = createFakeWebhostScheduler();
+  const { globals, drainRaf } = createFakePageGlobals();
+  const html = '<!doctype html><html><body><canvas id="c"></canvas><script>'
+    + 'document.addEventListener("gameinit", { handleEvent: function () { window.__ran = true; throw new Error("GAMEINIT_HANDLE_BOOM"); } });'
+    + 'requestAnimationFrame(function () { document.dispatchEvent(new Event("gameinit")); });'
+    + '</script></body></html>';
+  let caught = null;
+  try {
+    await driveBootToSettlement(bootSampleInPage({
+      globals,
+      baseUrl: 'http://127.0.0.1:9/game/brick-breaker/',
+      createBoot: createRealWebhostBootFactory(html, scheduler),
+      shaperWasmBytes: new Uint8Array([1]),
+      minFrames: 3,
+      timeoutMs: 5000,
+    }), { drainRaf, onIteration: () => scheduler.runFrames() });
+  } catch (err) {
+    caught = err;
+  }
+  assert.ok(caught, 'expected boot to reject on a throwing handleEvent custom document listener');
+  assert.equal(caught.code, 'SAMPLE_SCRIPT_FAILED');
+  assert.match(caught.message, /GAMEINIT_HANDLE_BOOM/);
+
+  const sample = globals.window.__airSample;
+  assert.equal(sample.ready, false);
+  const initError = sample.runtimeErrors.find((e) => /GAMEINIT_HANDLE_BOOM/.test(e.message || ''));
+  assert.ok(initError, JSON.stringify(sample.runtimeErrors));
+  assert.equal(initError.source, 'virtual-document');
+  assert.equal(initError.phase, 'gameinit');
+
+  const report = reportForSample(sample);
+  assert.equal(report.pass, false);
+  assert.ok(report.failedChecks.includes('runtime-errors'));
+  const result = await runSampleWithCapturedSample(sample);
+  assert.equal(result.exitCode, 1);
+  assert.equal(result.report.pass, false);
+});
+
+test('browser-boot: non-throwing handleEvent object listener still runs and passes', async () => {
+  const scheduler = createFakeWebhostScheduler();
+  const { globals, drainRaf } = createFakePageGlobals();
+  const html = '<!doctype html><html><body><canvas id="c"></canvas><script>'
+    + 'var handler = { handleEvent: function () {'
+    + ' window.__ran = true;'
+    + ' window.__thisIsListener = (this === handler);'
+    + ' window.__eventType = window.__seenType;'
+    + ' } };'
+    + 'document.addEventListener("DOMContentLoaded", handler);'
+    + '</script></body></html>';
+  const { sample, boot } = await driveBootToSettlement(bootSampleInPage({
+    globals,
+    baseUrl: 'http://127.0.0.1:9/game/brick-breaker/',
+    createBoot: createRealWebhostBootFactory(html, scheduler),
+    shaperWasmBytes: new Uint8Array([1]),
+    minFrames: 3,
+    timeoutMs: 5000,
+  }), { drainRaf, onIteration: () => scheduler.runFrames() });
+  assert.equal(sample.ready, true);
+  assert.equal(sample.runtimeErrorCount, 0);
+  assert.equal(boot.window.__ran, true);
+  assert.equal(boot.window.__thisIsListener, true);
+  assert.equal(reportForSample(sample).pass, true);
+});
+
 test('browser-boot: sampleFailureFromDiagnostics rejects runtime error records and sample objects', () => {
   assert.equal(sampleFailureFromDiagnostics({ scripts: { failed: 0 }, errors: [] }, []), null);
   const withRuntime = sampleFailureFromDiagnostics(

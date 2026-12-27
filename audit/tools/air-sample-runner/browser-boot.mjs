@@ -632,7 +632,11 @@ export async function bootSampleInPage(options = {}) {
     const originalRemove = typeof target.removeEventListener === 'function' ? target.removeEventListener : null;
     try {
       target.addEventListener = function airSampleWrappedAdd(type, listener, opts) {
-        if (typeof listener !== 'function') return originalAdd.call(this, type, listener, opts);
+        const isFunctionListener = typeof listener === 'function';
+        const isObjectListener = !isFunctionListener
+          && isObjectLike(listener)
+          && typeof listener.handleEvent === 'function';
+        if (!isFunctionListener && !isObjectListener) return originalAdd.call(this, type, listener, opts);
         const key = keyOf(type, opts);
         let bucket = cache.get(key);
         if (!bucket) {
@@ -643,7 +647,8 @@ export async function bootSampleInPage(options = {}) {
         if (!wrapped) {
           wrapped = function airSampleWrappedListener(event) {
             try {
-              return listener.call(this, event);
+              if (isFunctionListener) return listener.call(this, event);
+              return listener.handleEvent.call(listener, event);
             } catch (err) {
               recordRuntimeError(label, String(type), err);
               throw err;
