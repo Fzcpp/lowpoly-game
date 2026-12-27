@@ -3193,7 +3193,11 @@ const TRANSITION_DEFAULTS = Object.freeze({
  * token is the duration, the second is the delay; a negative duration, a
  * second timing/direction/fill/play-state token, an unknown token, or a
  * second name yields null (CSS invalid-declaration semantics). `none` as
- * the only non-time token yields a record with `name: null`.
+ * the only non-time token yields a record with `name: null`. `none` and the
+ * other fill-mode keywords are ambiguous between fill-mode and name: the
+ * first such token fills the fill-mode slot and a second one becomes the
+ * name (matching Chrome), unless a name is already set, in which case a
+ * second fill keyword invalidates the declaration.
  *
  * @param {string} text
  * @returns {object|object[]|null}
@@ -3254,9 +3258,14 @@ export function parseAnimationShorthand(text) {
         continue;
       }
       if (ANIMATION_FILL_MODE_KEYWORDS.has(low)) {
-        if (seenFill) return null;
+        if (seenFill) {
+          if (seenName) return null;
+          seenName = true;
+          rec.name = tok;
+          continue;
+        }
         seenFill = true;
-        rec.fillMode = low === 'none' && seenName ? low : low;
+        rec.fillMode = low;
         continue;
       }
       if (ANIMATION_PLAY_STATE_KEYWORDS.has(low)) {

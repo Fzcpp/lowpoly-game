@@ -59,6 +59,38 @@ test('m612 animation shorthand rejects malformed values', () => {
   assert.equal(parseAnimationShorthand('x 1s cubic-bezier(2,0,0,1)'), null, 'bezier x out of range');
 });
 
+test('m612 animation shorthand none/fill keyword collision matches Chrome', () => {
+  const a = parseAnimationShorthand('none 1s forwards');
+  assert.deepEqual(a, {
+    name: 'forwards', duration: 1, delay: 0, timingFunction: 'ease',
+    iterationCount: 1, direction: 'normal', fillMode: 'none', playState: 'running',
+  });
+  assert.equal(validateAnimationRecord(a).ok, true);
+
+  const b = parseAnimationShorthand('none 1s both');
+  assert.equal(b.name, 'both');
+  assert.equal(b.fillMode, 'none');
+  assert.equal(validateAnimationRecord(b).ok, true);
+
+  const c = parseAnimationShorthand('none 1s none');
+  assert.equal(c.name, 'none');
+  assert.equal(c.fillMode, 'none');
+  assert.equal(validateAnimationRecord(c).ok, true);
+
+  const d = parseAnimationShorthand('forwards 1s none');
+  assert.equal(d.name, 'none');
+  assert.equal(d.fillMode, 'forwards');
+  assert.equal(validateAnimationRecord(d).ok, true);
+
+  const e = parseAnimationShorthand('1s forwards forwards');
+  assert.equal(e.name, 'forwards');
+  assert.equal(e.fillMode, 'forwards');
+  assert.equal(validateAnimationRecord(e).ok, true);
+
+  assert.equal(parseAnimationShorthand('x 1s forwards forwards'), null, 'second fill keyword with name set');
+  assert.equal(parseAnimationShorthand('none 1s none none'), null, 'third fill keyword');
+});
+
 test('m612 transition shorthand parses lists and delays', () => {
   const tr = parseTransitionShorthand('transform .2s ease, opacity 1s');
   assert.equal(tr.length, 2);
