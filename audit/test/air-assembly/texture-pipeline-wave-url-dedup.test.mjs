@@ -3,6 +3,11 @@ import assert from 'node:assert/strict';
 
 import { createAssemblyTexturePipeline } from '../../src/air-assembly/texture-pipeline.mjs';
 import { IMAGE_PAGE_BASE } from '../../src/air-assembly/image-resources.mjs';
+import { createMockGL2 } from './mock-gl.mjs';
+
+function countGlCalls(gl, name) {
+  return gl.calls.filter((c) => c.method === name).length;
+}
 
 function createDeferred() {
   let resolve;
@@ -146,7 +151,7 @@ test('canonical URL normalization merges query/host/case-equivalent URLs when ba
   assert.notEqual(pipeline.getTexture(p1), pipeline.getTexture(p3));
 });
 
-test('differing content-affecting options (premultiply, flipY, filter, wrap, colorSpace, atlas) produce distinct handles while tint does not', () => {
+test('differing content-affecting options (premultiply, flipY, filter, wrap, atlas) produce distinct handles while tint does not', () => {
   const { pipeline, backend } = createPipelineWithFakeBackend();
   const src = { id: 'shared-bitmap' };
   const base = { width: 32, height: 32, src: 'card.png', source: src };
@@ -162,13 +167,16 @@ test('differing content-affecting options (premultiply, flipY, filter, wrap, col
   const tintHandle = next({ tint: '#ff00aa', opacity: 0.4, nodeId: 'other-node' });
   assert.equal(tintHandle, baseHandle, 'tint/opacity/nodeId are vertex/draw properties, not texture content');
 
+  // Opaque-source premultiply/flipY variants cannot be applied by the
+  // texture manager (it pins UNPACK_FLIP_Y/PREMULTIPLY off), so they must
+  // NOT allocate duplicate textures for identical uploaded pixels (P1-4).
   const premultHandle = next({ premultiply: true });
   const premultAlphaHandle = next({ premultiplyAlpha: true });
-  assert.equal(premultAlphaHandle, premultHandle, 'premultiply and premultiplyAlpha aliases canonicalize');
-  assert.notEqual(premultHandle, baseHandle, 'premultiply=true changes texture content');
+  assert.equal(premultHandle, baseHandle, 'opaque-source premultiply keys as the applied (unpremultiplied) state');
+  assert.equal(premultAlphaHandle, baseHandle, 'premultiply and premultiplyAlpha aliases canonicalize');
 
   const flipHandle = next({ flipY: true });
-  assert.notEqual(flipHandle, baseHandle, 'flipY=true must not merge with flipY=false');
+  assert.equal(flipHandle, baseHandle, 'opaque-source flipY keys as the applied (unflipped) state');
 
   const nearestHandle = next({ filter: 'nearest' });
   assert.notEqual(nearestHandle, baseHandle, 'nearest sampler differs from linear');
@@ -182,16 +190,48 @@ test('differing content-affecting options (premultiply, flipY, filter, wrap, col
   assert.notEqual(repeatHandle, baseHandle, 'wrap mode affects texture sampler state');
 
   const p3Handle = next({ colorSpace: 'display-p3' });
-  assert.notEqual(p3Handle, baseHandle, 'colorSpace affects texture content');
+  assert.equal(p3Handle, baseHandle, 'colorSpace has no manager upload support and keys as the applied srgb state');
 
   const atlasHandle = next({ atlas: 'deck-atlas', uvRect: [0, 0, 0.5, 0.5] });
   assert.notEqual(atlasHandle, baseHandle, 'atlas region options stay distinct');
   const sameAtlasReordered = next({ uvRect: [0, 0, 0.5, 0.5], atlas: 'deck-atlas' });
   assert.equal(sameAtlasReordered, atlasHandle, 'identical atlas variant shares regardless of key order');
 
-  const distinctCount = new Set([baseHandle, premultHandle, flipHandle, nearestHandle, repeatHandle, p3Handle, atlasHandle]).size;
-  assert.equal(distinctCount, 7);
-  assert.equal(backend.createCalls.length, 7, 'exactly 7 distinct content variants uploaded');
+  const distinctCount = new Set([baseHandle, nearestHandle, repeatHandle, atlasHandle]).size;
+  assert.equal(distinctCount, 4);
+  assert.equal(backend.createCalls.length, 4, 'exactly 4 distinct content variants uploaded');
+});
+
+test('readable pixel payloads apply premultiply/flipY transforms in-process and key distinctly (P1-4)', () => {
+  const { pipeline, backend } = createPipelineWithFakeBackend();
+  const pixels = new Uint8Array([
+    200, 100, 50, 128, // top-left
+    10, 20, 30, 255, // top-right
+    64, 128, 192, 64, // bottom-left
+    0, 0, 0, 0, // bottom-right
+  ]);
+  const base = { width: 2, height: 2, src: 'pixels.png' };
+  let page = IMAGE_PAGE_BASE + 320;
+  const nextWithPixels = (extra) => {
+    const current = page;
+    page += 1;
+    pipeline.createImageTexture({ ...base, ...extra, page: current, data: pixels });
+    return pipeline.getTexture(current);
+  };
+
+  const plainHandle = nextWithPixels({});
+  const premultHandle = nextWithPixels({ premultiply: true });
+  assert.notEqual(premultHandle, plainHandle, 'premultiplied pixel payload is a distinct texture');
+  const premultCall = backend.createCalls.find((c) => c.data && c.data[0] === 100);
+  assert.ok(premultCall, 'premultiplied upload exists with scaled RGB (200*128/255=100)');
+  assert.deepEqual(Array.from(backend.createCalls[1].data), [100, 50, 25, 128, 10, 20, 30, 255, 16, 32, 48, 64, 0, 0, 0, 0]);
+
+  const flipHandle = nextWithPixels({ flipY: true });
+  assert.notEqual(flipHandle, plainHandle, 'flipped pixel payload is a distinct texture');
+  assert.deepEqual(Array.from(backend.createCalls[2].data), [64, 128, 192, 64, 0, 0, 0, 0, 200, 100, 50, 128, 10, 20, 30, 255], 'flipY swaps pixel rows');
+
+  // The caller's buffer is never mutated by the transforms.
+  assert.deepEqual(Array.from(pixels), [200, 100, 50, 128, 10, 20, 30, 255, 64, 128, 192, 64, 0, 0, 0, 0]);
 });
 
 test('same source handle with different descriptor wrapper objects shares one texture when content options match', () => {
@@ -246,7 +286,7 @@ test('async concurrent in-flight requests for the same URL trigger one decode an
   assert.equal(backend.createCalls.length, 1, 'subsequent ready hit does not re-upload');
 });
 
-test('different sampler/premultiply variants requested concurrently in-flight upload separately and never merge', async () => {
+test('different sampler variants requested concurrently in-flight upload separately and never merge', async () => {
   const gate = createDeferred();
   let decodeCalls = 0;
   const { pipeline, backend } = createPipelineWithFakeBackend({
@@ -255,9 +295,9 @@ test('different sampler/premultiply variants requested concurrently in-flight up
       return gate.promise.then(() => ({ image: { id: 'shared' }, width: 8, height: 8 }));
     },
   });
-  const a = pipeline.loadImageTexture({ page: IMAGE_PAGE_BASE + 600, src: 'icon.png', premultiply: false });
-  const b = pipeline.loadImageTexture({ page: IMAGE_PAGE_BASE + 601, src: 'icon.png', premultiply: true });
-  const a2 = pipeline.loadImageTexture({ page: IMAGE_PAGE_BASE + 602, src: 'icon.png', premultiply: false });
+  const a = pipeline.loadImageTexture({ page: IMAGE_PAGE_BASE + 600, src: 'icon.png', filter: 'linear' });
+  const b = pipeline.loadImageTexture({ page: IMAGE_PAGE_BASE + 601, src: 'icon.png', filter: 'nearest' });
+  const a2 = pipeline.loadImageTexture({ page: IMAGE_PAGE_BASE + 602, src: 'icon.png', filter: 'linear' });
   gate.resolve();
   await Promise.all([a, b, a2]);
   assert.equal(decodeCalls, 2, 'content-distinct variants have separate in-flight keys');
@@ -333,7 +373,9 @@ test('version bump reloads once, releases old texture via manager.release, and r
   assert.equal(backend.textures.size, 1);
   const v1Handle = pipeline.getTexture(pages[0]);
 
-  // Bump version to 2 from multiple concurrent callers.
+  // Bump version to 2 from multiple concurrent callers: every page
+  // requested v2, so v1's last alias drops during the rebinds and its GPU
+  // texture is released (zero orphans).
   await Promise.all(pages.map((page) => pipeline.loadImageTexture({ page, src: 'hero.png', version: 2 })));
   assert.equal(decodeCount, 2, 'version bump decoded once more, not per page');
   assert.equal(backend.createCalls.length, 2, 'version bump uploaded once more');
@@ -348,6 +390,33 @@ test('version bump reloads once, releases old texture via manager.release, and r
   await Promise.all(pages.map((page) => pipeline.loadImageTexture({ page, src: 'hero.png', version: 2 })));
   assert.equal(backend.createCalls.length, 2);
   assert.equal(backend.textures.size, 1);
+
+  // P1-2 regression: a version bump requested on ONE page must not unbind
+  // or free the old-version texture pages that still bind it.
+  carousel:
+  {
+    const p3 = createPipelineWithFakeBackend({
+      decodeImage: (input) => ({ image: { url: input, marker: Math.random() }, width: 20, height: 20 }),
+    });
+    const pa = IMAGE_PAGE_BASE + 810;
+    const pb = IMAGE_PAGE_BASE + 811;
+    const pc = IMAGE_PAGE_BASE + 812;
+    await Promise.all([pa, pb, pc].map((page) => p3.pipeline.loadImageTexture({ page, src: 'hero2.png', version: 1 })));
+    const siblingHandle = p3.pipeline.getTexture(pb);
+    assert.ok(siblingHandle);
+    await p3.pipeline.loadImageTexture({ page: pa, src: 'hero2.png', version: 2 });
+    assert.equal(p3.pipeline.getTexture(pb), siblingHandle, 'sibling page keeps its v1 texture after pa bumps to v2');
+    assert.equal(p3.pipeline.getTexture(pc), siblingHandle, 'third page keeps its v1 texture after pa bumps to v2');
+    assert.notEqual(p3.pipeline.getTexture(pa), siblingHandle, 'requesting page binds v2');
+    assert.equal(p3.backend.textures.size, 2, 'v1 survives while siblings bind it; no orphan either');
+    assert.equal(p3.backend.releaseCalls.length, 0, 'v1 is not released while siblings still use it');
+    // Once every alias unbinds, v1 is freed exactly once.
+    p3.pipeline.releaseImageTexture(pb);
+    p3.pipeline.releaseImageTexture(pc);
+    assert.equal(p3.backend.textures.size, 1, 'v1 freed when its last alias releases');
+    assert.equal(p3.backend.releaseCalls.length, 1);
+    break carousel;
+  }
 
   // invalidateImageTexture by URL drops cache and reloads once for concurrent callers.
   pipeline.invalidateImageTexture('hero.png');

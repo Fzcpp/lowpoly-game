@@ -27,14 +27,25 @@
  *     created eagerly by the assembly image loader rather than on `sync`; they are never mixed
  *     with glyph page entries and are released on `destroyAll()` / `dispose()`. Page aliases bind
  *     to shared canonical image records so identical canonical resource identity (normalized URL
- *     or source handle, plus width/height/filter/wrap/premultiply/flipY/colorSpace/atlas content
- *     options) uploads one GPU texture; `releaseImageTexture(page)` / `releasePage(page)` unbinds
- *     one page alias and frees the GPU texture only once its last live page alias lets go;
+ *     or source handle, plus the upload-affecting options the texture manager actually applies:
+ *     effective filter, effective single-mode wrap, atlas identity, format, and — for readable
+ *     pixel payloads — flipY/premultiply transforms applied in-process before upload) uploads
+ *     one GPU texture. Texture-key identity is dimension-independent (the resource key never
+ *     embeds width/height, so a decode-by-URL request that omits dims pre-decode keys identically
+ *     to one that specifies them); dimensions are matched against the cached record instead.
+ *     Draw-time state (tint/color/opacity/nodeId/frameIndex and UV windows such as `uvRect`)
+ *     is never texture identity. `releaseImageTexture(page)` / `releasePage(page)` unbinds one
+ *     page alias and frees the GPU texture only once its last live page alias lets go; a version
+ *     bump on one page never unbinds or frees a record other pages still bind;
  *   - async image requests (`loadImageTexture` / `uploadImageTexture` / `getOrCreateImageTextureAsync`)
- *     dedupe concurrent loads/uploads per canonical key and clean in-flight entries on rejection;
- *     version/revision/src bumps or `invalidateImageTexture` retire old records via the manager
- *     release hook and guard async completion with epoch tokens so stale uploads never overwrite
- *     a newer texture;
+ *     dedupe concurrent loads/uploads per canonical key (identical concurrent calls for the same
+ *     page return the identical in-flight promise) and clean in-flight entries on rejection;
+ *     completion is guarded by per-page binding generations (bumped on every bind/rebind/release)
+ *     plus resource-epoch / URL-epoch / latest-version tokens keyed by the dimension-independent
+ *     resource key, so a stale slow resolution never uploads over, binds over, or retires a newer
+ *     texture. The texture manager pins UNPACK flip/premultiply off and has no colorSpace support,
+ *     so opaque-source requests are keyed by the applied (untransformed, srgb) state rather than
+ *     pretending unsupported variants change texture content;
  *   - `plan` is inspected only for accounting; GL textures for gradients are owned by air-render.
  *
  * Pure JS: GL context and optional external handles are injected; no host globals are touched.
@@ -180,6 +191,18 @@ function normalizeWrapOption(spec) {
   return `${norm(wrapS, base)}/${norm(wrapT, base)}`;
 }
 
+// The texture manager accepts exactly one wrap mode ('clamp' | 'repeat') and
+// applies it to BOTH WRAP_S and WRAP_T. Collapse a requested (wrapS, wrapT)
+// pair to that single applied mode so the cache key always reflects the GL
+// state actually issued: 'repeat' only when BOTH axes repeat, else 'clamp'
+// (the previous "either axis repeat" rule silently uploaded REPEAT on the
+// clamp axis). 'mirrored-repeat' has no manager support and maps to the same
+// applied 'clamp' state as an explicit clamp, so both share one texture.
+function effectiveWrapMode(wrapKey) {
+  const parts = typeof wrapKey === 'string' ? wrapKey.split('/') : ['clamp', 'clamp'];
+  return parts[0] === 'repeat' && parts[1] === 'repeat' ? 'repeat' : 'clamp';
+}
+
 function normalizeBooleanVariant(spec, names, defaultValue = false) {
   for (const name of names) {
     const v = safeGet(spec, name);
@@ -218,29 +241,48 @@ function normalizeAtlasVariant(spec) {
     const aid = safeGet(atlas, 'id');
     if (aid !== undefined && aid !== null && aid !== IMAGES_UNREADABLE) parts.push(`id=${safeString(aid)}`);
   }
-  for (const key of ['atlasKey', 'atlasId', 'atlasPage', 'pageIndex', 'subRect', 'uvRect', 'atlasRect', 'region']) {
+  // Only atlas-identity fields are texture identity. Draw-time UV windows
+  // (uvRect / atlasRect / subRect / region) select a sub-range of an already
+  // uploaded full texture at draw time; keying them multiplied GPU uploads
+  // for different crops of the same image. Every read below is guarded so a
+  // hostile array (throwing .map) or options Proxy (throwing ownKeys) can
+  // never throw synchronously out of key derivation (never-throws contract).
+  for (const key of ['atlasKey', 'atlasId', 'atlasPage', 'pageIndex']) {
     const v = safeGet(spec, key);
     if (v === undefined || v === null || v === IMAGES_UNREADABLE) continue;
     if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') {
       parts.push(`${key}=${safeString(v)}`);
-    } else if (typeof v === 'object' && Array.isArray(v)) {
-      parts.push(`${key}=[${v.map((item) => safeString(item)).join(',')}]`);
     } else if (typeof v === 'object') {
-      const keys = ['x', 'y', 'width', 'height', 'w', 'h', 'u0', 'v0', 'u1', 'v1']
-        .map((k) => [k, safeGet(v, k)])
-        .filter(([, val]) => val !== undefined && val !== IMAGES_UNREADABLE)
-        .map(([k, val]) => `${k}:${safeString(val)}`);
-      if (keys.length) parts.push(`${key}={${keys.join(',')}}`);
+      try {
+        if (Array.isArray(v)) {
+          parts.push(`${key}=[${v.map((item) => safeString(item)).join(',')}]`);
+        } else {
+          const keys = ['x', 'y', 'width', 'height', 'w', 'h', 'u0', 'v0', 'u1', 'v1']
+            .map((k) => [k, safeGet(v, k)])
+            .filter(([, val]) => val !== undefined && val !== IMAGES_UNREADABLE)
+            .map(([k, val]) => `${k}:${safeString(val)}`);
+          if (keys.length) parts.push(`${key}={${keys.join(',')}}`);
+        }
+      } catch (_hostileAtlasValue) {
+        // Unreadable identity value: skip the field rather than throw.
+      }
     }
   }
   const atlasOpts = safeGet(spec, 'atlasOptions');
   if (atlasOpts && typeof atlasOpts === 'object' && !Array.isArray(atlasOpts)) {
-    const keys = Object.keys(atlasOpts).sort();
-    for (const k of keys) {
-      const v = safeGet(atlasOpts, k);
-      if (v === undefined || v === IMAGES_UNREADABLE) continue;
-      if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') {
-        parts.push(`atlas.${k}=${safeString(v)}`);
+    let sortedKeys;
+    try {
+      sortedKeys = Object.keys(atlasOpts).sort();
+    } catch (_hostileOwnKeys) {
+      sortedKeys = null;
+    }
+    if (sortedKeys !== null) {
+      for (const k of sortedKeys) {
+        const v = safeGet(atlasOpts, k);
+        if (v === undefined || v === IMAGES_UNREADABLE) continue;
+        if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') {
+          parts.push(`atlas.${k}=${safeString(v)}`);
+        }
       }
     }
   }
@@ -375,6 +417,7 @@ export function createAssemblyTexturePipeline(options = {}) {
 
   const entries = new Map();
   const imageRecords = new Map();
+  const imageRecordsByKey = new Map();
   const imageSourceIndex = new Map();
   const imagePages = new Map();
   const pageEpochs = new Map();
@@ -435,6 +478,10 @@ export function createAssemblyTexturePipeline(options = {}) {
     }
     record.pages.clear();
     if (imageRecords.get(record.key) === record) imageRecords.delete(record.key);
+    // The records map is keyed by version; remove only THIS record's entry
+    // so a same-contentKey sibling version stays findable (and bound pages
+    // on it are untouched).
+    if (record.key && imageRecordsByKey.get(record.key) === record) imageRecordsByKey.delete(record.key);
     if (record.sourceIndexKey) {
       const srcSet = imageSourceIndex.get(record.sourceIndexKey);
       if (srcSet) {
@@ -442,14 +489,22 @@ export function createAssemblyTexturePipeline(options = {}) {
         if (srcSet.size === 0) imageSourceIndex.delete(record.sourceIndexKey);
       }
     }
+    // Bump only this versioned key's epoch: a last-alias release or orphan
+    // cleanup must not stale-out unrelated in-flight loads for the same
+    // resource. Whole-resource invalidation bumps the contentKey epoch
+    // explicitly before retiring.
     imageEpochs.set(record.key, (imageEpochs.get(record.key) || 0) + 1);
     destroyOrReleaseImageTexture(record.texId);
     imageReleases += 1;
   }
 
   function imageSourceIndexKeyOf(desc) {
+    // Source-handle reuse is only valid when BOTH specs identify the same
+    // canonical URL (or both omit a URL). Two explicit, different URLs must
+    // never merge via a shared mutable source wrapper.
     if (!desc.sourceHandle) return null;
-    return `h:${desc.sourceHandleId}|${desc.optionsSuffix}|v=${encodeURIComponent(desc.version)}`;
+    const urlPart = desc.url !== null && desc.url !== undefined ? `url:${desc.url}` : 'nourl';
+    return `${urlPart}|h:${desc.sourceHandleId}|${desc.optionsSuffix}|v=${encodeURIComponent(desc.version)}`;
   }
 
   function registerImageSourceIndex(record, desc) {
@@ -464,9 +519,27 @@ export function createAssemblyTexturePipeline(options = {}) {
     set.add(record);
   }
 
+  function recordMatchesDims(record, width, height) {
+    if (!record) return false;
+    if (width === null || width === undefined || height === null || height === undefined) return true;
+    return record.width === width && record.height === height;
+  }
+
+  function findCurrentRecordForContent(contentKey) {
+    if (!contentKey) return null;
+    const latestVersion = latestContentVersionToken(contentKey);
+    let fallback = null;
+    for (const record of imageRecords.values()) {
+      if (record.retired || record.contentKey !== contentKey) continue;
+      if (latestVersion !== '' && record.version === latestVersion) return record;
+      if (!fallback) fallback = record;
+    }
+    return fallback;
+  }
+
   function findReusableRecord(desc, width, height) {
     const exact = imageRecords.get(desc.key);
-    if (exact && !exact.retired && exact.width === width && exact.height === height) {
+    if (exact && !exact.retired && recordMatchesDims(exact, width, height)) {
       return exact;
     }
     const idxKey = imageSourceIndexKeyOf(desc);
@@ -474,39 +547,60 @@ export function createAssemblyTexturePipeline(options = {}) {
       const set = imageSourceIndex.get(idxKey);
       if (set) {
         for (const candidate of set) {
-          if (!candidate.retired && candidate.width === width && candidate.height === height
+          if (!candidate.retired && recordMatchesDims(candidate, width, height)
             && candidate.version === desc.version) {
             return candidate;
           }
         }
       }
     }
+    // Version-agnostic content lookup, used when the request omitted dims
+    // (decode-by-URL) or the version: prefer the latest noted version's
+    // record so a post-decode upload dedups against the already-live
+    // texture instead of uploading a duplicate. An explicit version pins
+    // the lookup to that version, never to the newest noted one.
+    if (desc.version === '') {
+      const contentHit = findCurrentRecordForContent(desc.contentKey);
+      if (contentHit && recordMatchesDims(contentHit, width, height)) {
+        return contentHit;
+      }
+    }
     return null;
   }
 
-  function retireSupersededVersions(desc) {
-    if (desc.version === '') return;
-    for (const record of Array.from(imageRecords.values())) {
-      if (!record.retired && record.contentKey === desc.contentKey && record.version !== desc.version) {
-        for (const page of Array.from(record.pages)) {
-          const binding = imagePages.get(page);
-          if (binding && binding.record === record) imagePages.delete(page);
+  function noteSupersededVersion(contentKey, epochKey) {
+    const versionedSet = imageRecordsByKey.get(contentKey);
+    if (versionedSet) {
+      for (const record of Array.from(versionedSet)) {
+        if (record.retired) continue;
+        if (record.pages.size > 0) {
+          // Pages on OTHER pages still bind this record (and a page bound to
+          // it necessarily requested this version). Keep it alive until its
+          // last alias unbinds via releaseImageTexture/invalidation.
+          record.superseded = true;
+          continue;
         }
-        record.pages.clear();
-        imageEpochs.set(record.key, (imageEpochs.get(record.key) || 0) + 1);
-        if (imageRecords.get(record.key) === record) imageRecords.delete(record.key);
-        if (record.sourceIndexKey) {
-          const srcSet = imageSourceIndex.get(record.sourceIndexKey);
-          if (srcSet) {
-            srcSet.delete(record);
-            if (srcSet.size === 0) imageSourceIndex.delete(record.sourceIndexKey);
-          }
-        }
-        record.retired = true;
-        destroyOrReleaseImageTexture(record.texId);
-        imageReleases += 1;
+        retireImageRecord(record);
       }
     }
+    if (epochKey) imageEpochs.set(epochKey, (imageEpochs.get(epochKey) || 0) + 1);
+  }
+
+  function retireSupersededVersions(desc) {
+    // Deliberately NOT called from createSharedImageRecord: registering a
+    // newer version must not unbind/free records other pages still use.
+    // Supersession is recorded via noteSupersededVersion at the points where
+    // a version is known-superseded (explicit invalidate / dispose paths).
+    void desc;
+  }
+
+  function trackRecordByKey(record) {
+    let set = imageRecordsByKey.get(record.contentKey);
+    if (!set) {
+      set = new Set();
+      imageRecordsByKey.set(record.contentKey, set);
+    }
+    set.add(record);
   }
 
   function currentImageEpoch(key) {
@@ -593,16 +687,24 @@ export function createAssemblyTexturePipeline(options = {}) {
     const rawData = safeGet(spec, 'data');
     const payload = extractImagePayload(spec);
     const filter = normalizeFilterOption(spec);
-    const wrap = normalizeWrapOption(spec);
-    const premultiply = normalizeBooleanVariant(spec, ['premultiply', 'premultiplyAlpha', 'premultipliedAlpha'], false);
-    const flipY = normalizeBooleanVariant(spec, ['flipY', 'flipYWebGL'], false);
-    const colorSpace = normalizeColorSpaceOption(spec);
+    const wrapKey = normalizeWrapOption(spec);
+    const wrap = effectiveWrapMode(wrapKey);
+    const requestedPremultiply = normalizeBooleanVariant(spec, ['premultiply', 'premultiplyAlpha', 'premultipliedAlpha'], false);
+    const requestedFlipY = normalizeBooleanVariant(spec, ['flipY', 'flipYWebGL'], false);
+    const requestedColorSpace = normalizeColorSpaceOption(spec);
     const atlasVariant = normalizeAtlasVariant(spec);
     const version = readVersionOf(spec);
     const format = 'rgba8';
+    // Per-spec base URL (P2-6): scroll-time re-registration callers may
+    // carry the loader base URL on each descriptor; the
+    // pipeline-construction baseUrl wins when present.
+    const specBaseUrlRaw = safeGet(spec, 'baseUrl');
+    const specBaseUrl = typeof specBaseUrlRaw === 'string' && specBaseUrlRaw.trim() !== '' ? specBaseUrlRaw : null;
+    const effectiveBaseUrl = baseUrl || specBaseUrl;
+    const canonicalUrl = url !== null ? normalizeCanonicalUrl(url, effectiveBaseUrl) : null;
     let identityPart;
     if (url !== null) {
-      identityPart = `url:${JSON.stringify(normalizeCanonicalUrl(url, baseUrl))}`;
+      identityPart = `url:${JSON.stringify(canonicalUrl)}`;
     } else if (payload.source !== null) {
       identityPart = `src:${identityOf(canonicalizeSourceHandle(payload.source))}`;
     } else if (payload.data !== null) {
@@ -613,17 +715,30 @@ export function createAssemblyTexturePipeline(options = {}) {
       identityPart = `obj:${identityOf(spec)}`;
     }
     const dims = resolveSpecDims(spec, payload.source);
+    // Upload-applied transforms only: flipY/premultiply are applied below
+    // for readable pixel payloads; for opaque sources the manager pins the
+    // unpack flags off, so they key as the applied (false) state. The
+    // manager has no colorSpace support (always sRGB upload), so non-sRGB
+    // requests key as the applied srgb state too — keys never claim
+    // variants the upload does not produce.
+    const readablePixels = payload.data !== null && (payload.data instanceof ArrayBuffer || ArrayBuffer.isView(payload.data) || Array.isArray(payload.data));
+    const appliedPremultiply = readablePixels ? requestedPremultiply : false;
+    const appliedFlipY = readablePixels ? requestedFlipY : false;
+    const appliedColorSpace = 'srgb';
+    // Dimension-independent resource key: never embed size=. The record's
+    // own width/height are matched in findReusableRecord, so a pre-decode
+    // request without dims and a sync request with dims resolve to the
+    // same contentKey (and the same epoch/version tracking).
     const baseContent = [
       identityPart,
       `fmt=${format}`,
       `filter=${filter}`,
       `wrap=${wrap}`,
-      `premultiply=${premultiply ? 1 : 0}`,
-      `flipY=${flipY ? 1 : 0}`,
-      `colorSpace=${encodeURIComponent(colorSpace)}`,
+      `premultiply=${appliedPremultiply ? 1 : 0}`,
+      `flipY=${appliedFlipY ? 1 : 0}`,
+      `colorSpace=${encodeURIComponent(appliedColorSpace)}`,
     ];
     if (atlasVariant !== '') baseContent.push(`atlas=${encodeURIComponent(atlasVariant)}`);
-    if (dims.width && dims.height) baseContent.push(`size=${dims.width}x${dims.height}`);
     const contentKey = baseContent.join(';');
     const versionedKey = version !== '' ? `${contentKey};v=${encodeURIComponent(version)}` : contentKey;
     const optionsSuffix = contentKey.slice(identityPart.length);
@@ -635,12 +750,16 @@ export function createAssemblyTexturePipeline(options = {}) {
       sourceHandle: sourceHandle && (typeof sourceHandle === 'object' || typeof sourceHandle === 'function') ? sourceHandle : null,
       sourceHandleId: sourceHandle ? identityOf(sourceHandle) : 0,
       version,
-      url: url !== null ? normalizeCanonicalUrl(url, baseUrl) : null,
+      url: canonicalUrl,
       filter,
       wrap,
-      premultiply,
-      flipY,
-      colorSpace,
+      wrapKey,
+      premultiply: appliedPremultiply,
+      flipY: appliedFlipY,
+      requestedPremultiply,
+      requestedFlipY,
+      colorSpace: appliedColorSpace,
+      requestedColorSpace,
       atlasVariant,
       format,
       dims,
@@ -650,8 +769,14 @@ export function createAssemblyTexturePipeline(options = {}) {
 
   function publicImageEntry(record, page, spec) {
     if (!record) return null;
-    if (record.entry) return record.entry;
     const entryPage = Number.isInteger(page) ? page : record.page;
+    // Per-page wrapper cached on the record: every page sharing one record
+    // gets its own entry object whose `.page` is that page (the previous
+    // worker cached one shared entry, so all pages reported the first
+    // caller's page). The underlying texId/record are shared.
+    if (!record.pageEntries) record.pageEntries = new Map();
+    const cached = record.pageEntries.get(entryPage);
+    if (cached) return cached;
     const entry = {
       texId: record.texId,
       page: entryPage,
@@ -677,7 +802,8 @@ export function createAssemblyTexturePipeline(options = {}) {
     } catch (_defineError) {
       // Non-fatal convenience field.
     }
-    record.entry = entry;
+    record.pageEntries.set(entryPage, entry);
+    if (record.page === null || record.page === undefined) record.page = entryPage;
     return entry;
   }
 
@@ -696,6 +822,39 @@ export function createAssemblyTexturePipeline(options = {}) {
     return null;
   }
 
+  function applyPixelTransforms(data, width, height, flipY, premultiply) {
+    if (!flipY && !premultiply) return data;
+    let bytes = null;
+    if (data instanceof ArrayBuffer) bytes = new Uint8Array(data);
+    else if (ArrayBuffer.isView(data)) bytes = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+    else if (Array.isArray(data)) bytes = Uint8Array.from(data);
+    else return data;
+    const out = new Uint8Array(bytes);
+    if (premultiply) {
+      for (let i = 0; i + 3 < out.length; i += 4) {
+        const a = out[i + 3];
+        if (a === 255) continue;
+        out[i] = Math.round((out[i] * a) / 255);
+        out[i + 1] = Math.round((out[i + 1] * a) / 255);
+        out[i + 2] = Math.round((out[i + 2] * a) / 255);
+      }
+    }
+    if (flipY) {
+      const rowBytes = width * 4;
+      if (rowBytes > 0 && out.length >= rowBytes * height) {
+        const tmp = new Uint8Array(rowBytes);
+        for (let y = 0; y < Math.floor(height / 2); y += 1) {
+          const top = y * rowBytes;
+          const bottom = (height - 1 - y) * rowBytes;
+          tmp.set(out.subarray(top, top + rowBytes));
+          out.set(out.subarray(bottom, bottom + rowBytes), top);
+          out.set(tmp, bottom);
+        }
+      }
+    }
+    return out;
+  }
+
   function createSharedImageRecord(spec, desc, createOpts, explicitDims) {
     const width = createOpts.width;
     const height = createOpts.height;
@@ -710,32 +869,45 @@ export function createAssemblyTexturePipeline(options = {}) {
       );
     }
     const wrapPublic = createOpts.wrap;
+    const originalData = desc.payload.data !== null ? desc.payload.data : (createOpts.data !== undefined ? createOpts.data : null);
     const record = {
       texId,
       key: desc.key,
       contentKey: desc.contentKey,
       page: Number.isInteger(safeGet(spec, 'page')) ? safeGet(spec, 'page') : null,
+      pageEntries: new Map(),
       width,
       height,
       filter: desc.filter,
       wrap: wrapPublic,
-      wrapKey: desc.wrap,
+      wrapKey: desc.wrapKey || desc.wrap,
       src: desc.url || (typeof safeGet(spec, 'src') === 'string' ? safeGet(spec, 'src') : null),
       url: desc.url,
       premultiply: desc.premultiply,
       flipY: desc.flipY,
       colorSpace: desc.colorSpace,
+      requestedPremultiply: desc.requestedPremultiply,
+      requestedFlipY: desc.requestedFlipY,
+      requestedColorSpace: desc.requestedColorSpace,
       format: desc.format,
       version: desc.version,
       versionToken: readVersionOf(spec),
       sourceRef: createOpts.source !== undefined ? createOpts.source : null,
-      dataRef: createOpts.data !== undefined ? createOpts.data : null,
+      dataRef: createOpts.data !== undefined ? createOpts.data : originalData,
+      dataToken: originalData !== null && originalData !== undefined ? dataContentToken(originalData) : '',
+      sourceToken: createOpts.source !== undefined && createOpts.source !== null
+        ? identityOf(canonicalizeSourceHandle(createOpts.source))
+        : 0,
+      atlasVariant: desc.atlasVariant,
       dimsExplicit: explicitDims,
       pages: new Set(),
       retired: false,
+      superseded: false,
     };
-    retireSupersededVersions(desc);
+    // No retireSupersededVersions here (see P1-2): registering this record
+    // must never unbind or free same-contentKey records other pages bind.
     imageRecords.set(desc.key, record);
+    trackRecordByKey(record);
     registerImageSourceIndex(record, desc);
     imageUploads += 1;
     return record;
@@ -743,8 +915,7 @@ export function createAssemblyTexturePipeline(options = {}) {
 
   function buildCreateOptions(spec, desc, dims) {
     const filter = desc.filter;
-    const wrapParts = desc.wrap.split('/');
-    const wrap = wrapParts[0] === 'repeat' || wrapParts[1] === 'repeat' ? 'repeat' : 'clamp';
+    const wrap = desc.wrap === 'repeat' ? 'repeat' : 'clamp';
     const createOpts = {
       width: dims.width,
       height: dims.height,
@@ -752,8 +923,11 @@ export function createAssemblyTexturePipeline(options = {}) {
       filter: filter === 'nearest' ? 'nearest' : 'linear',
       wrap,
     };
-    if (desc.payload.data !== null) createOpts.data = desc.payload.data;
-    else if (desc.payload.source !== null) createOpts.source = desc.payload.source;
+    if (desc.payload.data !== null) {
+      createOpts.data = applyPixelTransforms(desc.payload.data, dims.width, dims.height, desc.flipY, desc.premultiply);
+    } else if (desc.payload.source !== null) {
+      createOpts.source = desc.payload.source;
+    }
     return createOpts;
   }
 
@@ -764,6 +938,7 @@ export function createAssemblyTexturePipeline(options = {}) {
     }
     imagePages.set(page, { record });
     record.pages.add(page);
+    bumpPageEpoch(page);
   }
 
   function retirePageBinding(page, opts = undefined) {
@@ -1023,27 +1198,74 @@ export function createAssemblyTexturePipeline(options = {}) {
 
     const desc = describeImageKey(spec);
     noteContentRequest(desc.contentKey, desc.version);
+    // Per-spec baseUrl for the rebind comparison (P2-6); pipeline option wins.
+    const specBaseUrlRaw = safeGet(spec, 'baseUrl');
+    const effectiveBaseUrl = baseUrl || (typeof specBaseUrlRaw === 'string' && specBaseUrlRaw.trim() !== '' ? specBaseUrlRaw : null);
     const existing = imagePages.get(page);
     if (existing && !existing.record.retired) {
       const forceReload = safeGet(spec, 'reload') === true || safeGet(spec, 'force') === true || safeGet(spec, 'invalidate') === true;
       const explicitVersionBump = desc.version !== '' && desc.version !== existing.record.version;
-      const explicitSrcUrl = extractUrlCandidate(spec) !== null ? normalizeCanonicalUrl(extractUrlCandidate(spec), baseUrl) : null;
-      const srcChanged = explicitSrcUrl !== null && existing.record.url !== null
-        ? explicitSrcUrl !== existing.record.url
-        : (explicitSrcUrl !== null && existing.record.src !== null
-          ? explicitSrcUrl !== normalizeCanonicalUrl(existing.record.src, baseUrl)
+      // A URL-less repeat on the same page is the established per-page
+      // idempotent hit (the base contract returned the existing entry for
+      // the page regardless of the repeat's options; pool re-stamps omit
+      // src and pass fresh wrapper objects). Only an explicit version
+      // bump, reload flag, or a different pixel payload rebinds — the
+      // pixel-token check preserves P2-1 for bare-data updates.
+      if (!forceReload && !explicitVersionBump && extractUrlCandidate(spec) === null) {
+        const differentPixels = desc.payload.data !== null
+          && existing.record.dataToken !== ''
+          && existing.record.dataToken !== dataContentToken(desc.payload.data);
+        const differentSource = desc.payload.source !== null
+          && existing.record.sourceToken !== 0
+          && desc.sourceHandleId !== 0
+          && desc.sourceHandleId !== existing.record.sourceToken
+          && existing.record.url === null;
+        // Payload-kind switch (pixels over a source-bound page, or a source
+        // over a pixels-bound page) is a genuine rebind even without src.
+        const kindChanged = (desc.payload.data !== null && existing.record.dataRef === null && existing.record.dataToken === '')
+          || (desc.payload.source !== null && existing.record.sourceRef === null && existing.record.dataRef !== null);
+        if (!differentPixels && !differentSource && !kindChanged) {
+          imageDedupeHits += 1;
+          return publicImageEntry(existing.record, page, spec);
+        }
+      }
+      const explicitSrcUrl = desc.url;
+      // A URL-less repeat on the same page (same source handle / pixels,
+      // e.g. a pool re-stamp that omits src) is the established per-page
+      // idempotent hit; a URL-less request changes identity only when it
+      // carries a different payload (payloadChanged below) or the bound
+      // record's options no longer match (optionsChanged below). Keying
+      // srcChanged on "record has a URL" re-uploaded an identical repeat.
+      const srcChanged = explicitSrcUrl !== null
+        ? (existing.record.url !== null
+          ? explicitSrcUrl !== existing.record.url
+          : (existing.record.src !== null
+            ? explicitSrcUrl !== normalizeCanonicalUrl(existing.record.src, effectiveBaseUrl)
+            : true))
+        : false;
+      // Payload identity matters for bare (URL-less) re-uploads: rebinding a
+      // URL-bound page with new pixels/a new source handle must upload, not
+      // silently return the old URL entry (P2-1). With an explicit URL the
+      // URL is the identity; a fresh decode of it is the same content
+      // unless version/reload says otherwise.
+      const payloadChanged = explicitSrcUrl === null && desc.payload.data !== null
+        ? existing.record.dataToken !== dataContentToken(desc.payload.data)
+        : (explicitSrcUrl === null && desc.payload.source !== null
+          ? desc.sourceHandleId === 0 || desc.sourceHandleId !== existing.record.sourceToken
           : false);
-      const contentOptionsChanged = desc.filter !== existing.record.filter
-        || desc.wrap !== (existing.record.wrapKey || desc.wrap)
+      const optionsChanged = desc.filter !== existing.record.filter
+        || desc.wrap !== existing.record.wrap
         || desc.premultiply !== existing.record.premultiply
         || desc.flipY !== existing.record.flipY
         || desc.colorSpace !== existing.record.colorSpace
+        || (explicitSrcUrl !== null && desc.contentKey !== existing.record.contentKey)
         || (widthNum !== existing.record.width || heightNum !== existing.record.height);
-      if (!forceReload && !explicitVersionBump && !srcChanged && !contentOptionsChanged) {
+      if (!forceReload && !explicitVersionBump && !srcChanged && !payloadChanged && !optionsChanged) {
         imageDedupeHits += 1;
         return publicImageEntry(existing.record, page, spec);
       }
       retirePageBinding(page);
+      bumpPageEpoch(page);
     }
 
     let record = findReusableRecord(desc, widthNum, heightNum);
@@ -1138,271 +1360,343 @@ export function createAssemblyTexturePipeline(options = {}) {
   }
 
   function loadImageTexture(spec = {}, extraOptions = undefined) {
-    if (disposed) {
-      return Promise.reject(airAssemblyError(AIR_ASSEMBLY_ERROR.INVALID_OPTIONS, 'createAssemblyTexturePipeline: pipeline has been disposed'));
-    }
-    const extra = extraOptions && typeof extraOptions === 'object' ? extraOptions : {};
-    const normalized = typeof spec === 'string'
-      ? { src: spec, ...extra }
-      : (spec && typeof spec === 'object' && !Array.isArray(spec)
-        ? (Object.keys(extra).length ? { ...spec, ...extra } : spec)
-        : { ...extra });
-    const desc = describeImageKey(normalized);
-    const pageRaw = safeGet(normalized, 'page');
-    const page = Number.isInteger(pageRaw) && pageRaw >= 0 ? pageRaw : null;
-    if (page !== null && entries.has(page)) {
-      return Promise.reject(airAssemblyError(
-        AIR_ASSEMBLY_ERROR.INVALID_OPTIONS,
-        `createAssemblyTexturePipeline: image page ${page} collides with a glyph atlas page`,
-      ));
-    }
-
-    const rawSpecObject = spec && typeof spec === 'object' ? spec : normalized;
-    const capturedVersionToken = readVersionOf(rawSpecObject);
-    const capturedSrcRef = safeGet(rawSpecObject, 'src');
-    const startEpoch = currentImageEpoch(desc.contentKey);
-    const startUrlEpoch = desc.url !== null ? (urlEpochs.get(desc.url) || 0) : 0;
-    const startPageEpoch = page !== null ? (pageEpochs.get(page) || 0) : 0;
-    const versionSeq = noteContentRequest(desc.contentKey, desc.version);
-
-    const isStillCurrent = () => {
-      if (disposed) return false;
-      if (currentImageEpoch(desc.contentKey) !== startEpoch) return false;
-      if (desc.version !== '' && desc.version !== latestContentVersionToken(desc.contentKey)) return false;
-      if (desc.url !== null && (urlEpochs.get(desc.url) || 0) !== startUrlEpoch) return false;
-      if (readVersionOf(rawSpecObject) !== capturedVersionToken) return false;
-      if (safeGet(rawSpecObject, 'src') !== capturedSrcRef) return false;
-      return true;
-    };
-
-    const bindResolved = (record, targetPage, checkPageEpoch = true, expectedPageEpoch = startPageEpoch) => {
-      if (!record || record.retired) {
-        if (page !== null) {
-          const boundAfterDrop = imagePages.get(page);
-          if (boundAfterDrop && !boundAfterDrop.record.retired) {
-            return publicImageEntry(boundAfterDrop.record, page, normalized);
-          }
-        }
-        if (page !== null && (pageEpochs.get(page) || 0) !== expectedPageEpoch) return null;
-        for (const candidate of imageRecords.values()) {
-          if (!candidate.retired && candidate.contentKey === desc.contentKey) {
-            return targetPage === null ? publicImageEntry(candidate, candidate.page, normalized) : bindResolved(candidate, targetPage, checkPageEpoch, expectedPageEpoch);
-          }
-        }
-        return null;
-      }
-      const tp = Number.isInteger(targetPage) && targetPage >= 0 ? targetPage : null;
-      const scheduleUnreferencedCleanup = () => {
-        Promise.resolve().then(() => {
-          if (!record.retired && record.pages.size === 0) retireImageRecord(record);
-        });
-      };
-      if (tp !== null) {
-        if (entries.has(tp)) {
-          scheduleUnreferencedCleanup();
-          return null;
-        }
-        if (checkPageEpoch && (pageEpochs.get(tp) || 0) !== expectedPageEpoch) {
-          scheduleUnreferencedCleanup();
-          return null;
-        }
-        if (!isStillCurrent() && (pageEpochs.get(tp) || 0) !== expectedPageEpoch) {
-          scheduleUnreferencedCleanup();
-          return null;
-        }
-        bindPageToRecord(tp, record);
-        return publicImageEntry(record, tp, normalized);
-      }
-      return publicImageEntry(record, record.page, normalized);
-    };
-
-    const wReady = desc.dims.width;
-    const hReady = desc.dims.height;
-    const ready = wReady && hReady
-      ? findReusableRecord(desc, wReady, hReady)
-      : (imageRecords.get(desc.key) || null);
-    if (ready && !ready.retired) {
-      const dimsMatch = (!wReady || !hReady) || (ready.width === wReady && ready.height === hReady);
-      const bound = page !== null ? imagePages.get(page) : null;
-        const pageFreeForReady = page === null || !bound || bound.record === ready || bound.record.retired
-        || bound.record.contentKey !== desc.contentKey || bound.record.url !== ready.url;
-      if (dimsMatch && pageFreeForReady) {
-        imageDedupeHits += 1;
-        return Promise.resolve(bindResolved(ready, page, true));
-      }
-    }
-
-    const flightKey = `load|${desc.key}@e${startEpoch}:u${startUrlEpoch}`;
-    const existingFlight = imageInflight.get(flightKey);
-    if (existingFlight) {
-      imageInFlightDedupeHits += 1;
-      return existingFlight.promise.then((record) => bindResolved(record, page, true, startPageEpoch));
-    }
-
-    const token = nextImageToken;
-    nextImageToken += 1;
-
-    const runPromise = (async () => {
+    // Fast path (synchronous, guarded): normalization + key derivation run
+    // inside try/catch so a hostile spec rejects cleanly via the returned
+    // promise instead of throwing synchronously (P2-5), while concurrent
+    // identical same-tick calls can still share the in-flight promise
+    // (P2-4). Anything that throws here becomes an immediate rejection
+    // with no in-flight entry to leak.
+    let normalized;
+    let desc;
+    let page;
+    try {
+      const extra = extraOptions && typeof extraOptions === 'object' ? extraOptions : {};
+      normalized = typeof spec === 'string'
+        ? { src: spec, ...extra }
+        : (spec && typeof spec === 'object' && !Array.isArray(spec)
+          ? (Object.keys(extra).length ? { ...spec, ...extra } : spec)
+          : { ...extra });
       if (disposed) {
-        throw airAssemblyError(AIR_ASSEMBLY_ERROR.INVALID_OPTIONS, 'createAssemblyTexturePipeline: pipeline has been disposed');
+        return Promise.reject(airAssemblyError(AIR_ASSEMBLY_ERROR.INVALID_OPTIONS, 'createAssemblyTexturePipeline: pipeline has been disposed'));
       }
-      const failedFlag = safeGet(rawSpecObject, 'failed');
-      const statusFlag = safeGet(rawSpecObject, 'status');
-      const errorField = safeGet(rawSpecObject, 'error');
-      if (failedFlag === true || statusFlag === 'error' || statusFlag === 'failed' || (errorField && errorField !== IMAGES_UNREADABLE)) {
-        const cause = errorField && errorField !== IMAGES_UNREADABLE ? errorField : undefined;
-        throw airAssemblyError(
-          AIR_ASSEMBLY_ERROR.IMAGE_DECODE_FAILED,
-          `createAssemblyTexturePipeline: failed image record${desc.url ? ` (${desc.url})` : ''}${cause ? `: ${errorMessage(cause)}` : ''}`,
-          cause ? { cause } : undefined,
-        );
+      desc = describeImageKey(normalized);
+      const pageRaw = safeGet(normalized, 'page');
+      page = Number.isInteger(pageRaw) && pageRaw >= 0 ? pageRaw : null;
+      if (page !== null && entries.has(page)) {
+        return Promise.reject(airAssemblyError(
+          AIR_ASSEMBLY_ERROR.INVALID_OPTIONS,
+          `createAssemblyTexturePipeline: image page ${page} collides with a glyph atlas page`,
+        ));
+      }
+    } catch (err) {
+      return Promise.reject(err instanceof Error ? err : new Error(errorMessage(err)));
+    }
+    const rawSpecObject = spec && typeof spec === 'object' ? spec : normalized;
+      const capturedVersionToken = readVersionOf(rawSpecObject);
+      const capturedSrcRef = safeGet(rawSpecObject, 'src');
+      const startEpoch = currentImageEpoch(desc.contentKey);
+      const startUrlEpoch = desc.url !== null ? (urlEpochs.get(desc.url) || 0) : 0;
+      const startPageEpoch = page !== null ? (pageEpochs.get(page) || 0) : 0;
+      const versionSeq = noteContentRequest(desc.contentKey, desc.version);
+      void versionSeq;
+
+      // The version/epoch check keys on the dimension-independent
+      // contentKey captured at request time; decodedDesc.contentKey is
+      // identical for the same resource whether or not dims were known.
+      const isStillCurrent = () => {
+        if (disposed) return false;
+        if (currentImageEpoch(desc.contentKey) !== startEpoch) return false;
+        if (desc.version !== '' && desc.version !== latestContentVersionToken(desc.contentKey)) return false;
+        if (desc.url !== null && (urlEpochs.get(desc.url) || 0) !== startUrlEpoch) return false;
+        if (readVersionOf(rawSpecObject) !== capturedVersionToken) return false;
+        if (safeGet(rawSpecObject, 'src') !== capturedSrcRef) return false;
+        return true;
+      };
+
+      // The current record for this resource (latest noted version first).
+      const currentRecordForRequest = () => findCurrentRecordForContent(desc.contentKey);
+
+      const bindResolved = (record, targetPage, expectedPageEpoch) => {
+        let effective = record && !record.retired ? record : null;
+        if (!effective) {
+          // Stale resolution: never bind over the caller's page, never
+          // retire the live newer record — serve the current record for
+          // the resource instead (only if this page's generation is still
+          // the one the request started from).
+          if (targetPage !== null && (pageEpochs.get(targetPage) || 0) !== expectedPageEpoch) return null;
+          effective = currentRecordForRequest();
+          if (!effective) return null;
+        }
+        const tp = Number.isInteger(targetPage) && targetPage >= 0 ? targetPage : null;
+        const scheduleUnreferencedCleanup = () => {
+          Promise.resolve().then(() => {
+            if (!effective.retired && effective.pages.size === 0) retireImageRecord(effective);
+          });
+        };
+        if (tp !== null) {
+          if (entries.has(tp)) {
+            scheduleUnreferencedCleanup();
+            return null;
+          }
+          if ((pageEpochs.get(tp) || 0) !== expectedPageEpoch) {
+            // The page was rebound/released after this request started:
+            // the late result must not overwrite the newer binding.
+            scheduleUnreferencedCleanup();
+            return null;
+          }
+          bindPageToRecord(tp, effective);
+          return publicImageEntry(effective, tp, normalized);
+        }
+        return publicImageEntry(effective, effective.page, normalized);
+      };
+
+      const wReady = desc.dims.width;
+      const hReady = desc.dims.height;
+      const ready = findReusableRecord(desc, wReady, hReady);
+      if (ready && !ready.retired) {
+        const bound = page !== null ? imagePages.get(page) : null;
+        // An explicit version pins the lookup: only the exact-version
+        // record is ready. A versionless request (and the decoded upload
+        // path, where dims may be missing) uses the latest noted version.
+        const exactVersionHit = desc.version !== '' && ready.version === desc.version;
+        const versionlessHit = desc.version === '' && ready === findCurrentRecordForContent(desc.contentKey);
+        const pageFreeForReady = page === null || !bound || bound.record === ready || bound.record.retired
+          || bound.record.contentKey !== desc.contentKey || bound.record.url !== ready.url;
+        if ((exactVersionHit || versionlessHit) && pageFreeForReady) {
+          imageDedupeHits += 1;
+          return Promise.resolve(bindResolved(ready, page, startPageEpoch));
+        }
+        if (desc.version !== '' && !exactVersionHit && page !== null && bound && !bound.record.retired
+          && bound.record.contentKey === desc.contentKey && bound.record.version === desc.version) {
+          // Page was explicitly bound to the requested version synchronously
+          // (e.g. createImageTexture v2) while this load was in flight; the
+          // ready lookup missed dims/version shape, but the live binding is
+          // current — keep it rather than decoding again.
+          imageDedupeHits += 1;
+          return Promise.resolve(publicImageEntry(bound.record, page, normalized));
+        }
       }
 
-      let candidateSpec = normalized;
-      if (!hasInlineImagePayload(candidateSpec)) {
-        const loader = resolveImageLoader(candidateSpec, desc);
-        if (!loader) {
+      // In-flight registration happens synchronously in this plain
+      // (non-async) function before returning, so concurrent same-tick
+      // calls share one load and identical same-page calls return the
+      // identical promise object (P2-4). Different-page callers share the
+      // underlying load but get a per-page binding wrapper.
+      const flightKey = `load|${desc.key}@e${startEpoch}:u${startUrlEpoch}`;
+      const pageFlightKey = `${flightKey}|p${page}@g${startPageEpoch}`;
+      const existingFlight = imageInflight.get(flightKey);
+      if (existingFlight) {
+        imageInFlightDedupeHits += 1;
+        if (page !== null) {
+          const samePageFlight = imageInflight.get(pageFlightKey);
+          if (samePageFlight && samePageFlight.promise) return samePageFlight.promise;
+        }
+        const joined = existingFlight.promise.then((record) => bindResolved(record, page, startPageEpoch));
+        imageInflight.set(pageFlightKey, { promise: joined, token: existingFlight.token });
+        joined.then(
+          () => { const cur = imageInflight.get(pageFlightKey); if (cur && cur.promise === joined) imageInflight.delete(pageFlightKey); },
+          () => { const cur = imageInflight.get(pageFlightKey); if (cur && cur.promise === joined) imageInflight.delete(pageFlightKey); },
+        );
+        return joined;
+      }
+
+      const token = nextImageToken;
+      nextImageToken += 1;
+
+      const runPromise = (async () => {
+        if (disposed) {
+          throw airAssemblyError(AIR_ASSEMBLY_ERROR.INVALID_OPTIONS, 'createAssemblyTexturePipeline: pipeline has been disposed');
+        }
+        const failedFlag = safeGet(rawSpecObject, 'failed');
+        const statusFlag = safeGet(rawSpecObject, 'status');
+        const errorField = safeGet(rawSpecObject, 'error');
+        if (failedFlag === true || statusFlag === 'error' || statusFlag === 'failed' || (errorField && errorField !== IMAGES_UNREADABLE)) {
+          const cause = errorField && errorField !== IMAGES_UNREADABLE ? errorField : undefined;
           throw airAssemblyError(
             AIR_ASSEMBLY_ERROR.IMAGE_DECODE_FAILED,
-            `createAssemblyTexturePipeline: no source or decoder for image (${desc.url || 'unknown'})`,
+            `createAssemblyTexturePipeline: failed image record${desc.url ? ` (${desc.url})` : ''}${cause ? `: ${errorMessage(cause)}` : ''}`,
+            cause ? { cause } : undefined,
           );
         }
-        const decoded = await loader(candidateSpec, desc);
-        const normalizedDecoded = normalizeDecodedResult(decoded, candidateSpec);
-        candidateSpec = { ...candidateSpec, ...normalizedDecoded };
-        // Content options from the original request (filter/wrap/premultiply/etc.) win when decoder omits them;
-        // decoder dims/source/data override.
-        for (const optKey of ['filter', 'wrap', 'sampling', 'imageRendering', 'premultiply', 'premultiplyAlpha', 'flipY', 'colorSpace', 'atlas']) {
-          if (safeGet(normalized, optKey) !== undefined && safeGet(normalizedDecoded, optKey) === undefined) {
-            candidateSpec[optKey] = safeGet(normalized, optKey);
+
+        let candidateSpec = normalized;
+        if (!hasInlineImagePayload(candidateSpec)) {
+          const loader = resolveImageLoader(candidateSpec, desc);
+          if (!loader) {
+            throw airAssemblyError(
+              AIR_ASSEMBLY_ERROR.IMAGE_DECODE_FAILED,
+              `createAssemblyTexturePipeline: no source or decoder for image (${desc.url || 'unknown'})`,
+            );
+          }
+          const decoded = await loader(candidateSpec, desc);
+          const normalizedDecoded = normalizeDecodedResult(decoded, candidateSpec);
+          candidateSpec = { ...candidateSpec, ...normalizedDecoded };
+          // Content options from the original request (filter/wrap/premultiply/etc.) win when decoder omits them;
+          // decoder dims/source/data override.
+          for (const optKey of ['filter', 'wrap', 'sampling', 'imageRendering', 'premultiply', 'premultiplyAlpha', 'flipY', 'colorSpace', 'atlas']) {
+            if (safeGet(normalized, optKey) !== undefined && safeGet(normalizedDecoded, optKey) === undefined) {
+              candidateSpec[optKey] = safeGet(normalized, optKey);
+            }
           }
         }
-      }
 
-      if (!isStillCurrent()) {
-        if (disposed || currentImageEpoch(desc.contentKey) !== startEpoch || (desc.url !== null && (urlEpochs.get(desc.url) || 0) !== startUrlEpoch)) {
+        if (!isStillCurrent()) {
+          // Superseded (newer version noted, resource/url invalidated, or
+          // dispose): never upload, never touch the newer record. The
+          // binding layer resolves to the current record for the resource.
           return null;
         }
-        const newest = imageRecords.get(desc.key);
-        if (newest && !newest.retired) return newest;
-        return null;
-      }
 
-      const decodedDesc = describeImageKey(candidateSpec);
-      let width = decodedDesc.dims.width;
-      let height = decodedDesc.dims.height;
-      if (!width || !height) {
-        const dims = resolveSpecDims(candidateSpec, extractImagePayload(candidateSpec).source);
-        width = width || dims.width;
-        height = height || dims.height;
-      }
-      if (!Number.isInteger(width) || width <= 0 || !Number.isInteger(height) || height <= 0) {
-        throw airAssemblyError(
-          AIR_ASSEMBLY_ERROR.INVALID_OPTIONS,
-          `createAssemblyTexturePipeline: image dimensions must be positive integers, got ${safeString(safeGet(candidateSpec, 'width'))}x${safeString(safeGet(candidateSpec, 'height'))}`,
-        );
-      }
-      const payload = extractImagePayload(candidateSpec);
-      if (!payload.source && !payload.data) {
-        throw airAssemblyError(AIR_ASSEMBLY_ERROR.IMAGE_DECODE_FAILED, 'createAssemblyTexturePipeline: decoded image has neither source nor pixel data');
-      }
+        const decodedDesc = describeImageKey(candidateSpec);
+        let width = decodedDesc.dims.width;
+        let height = decodedDesc.dims.height;
+        if (!width || !height) {
+          const dims = resolveSpecDims(candidateSpec, extractImagePayload(candidateSpec).source);
+          width = width || dims.width;
+          height = height || dims.height;
+        }
+        if (!Number.isInteger(width) || width <= 0 || !Number.isInteger(height) || height <= 0) {
+          throw airAssemblyError(
+            AIR_ASSEMBLY_ERROR.INVALID_OPTIONS,
+            `createAssemblyTexturePipeline: image dimensions must be positive integers, got ${safeString(safeGet(candidateSpec, 'width'))}x${safeString(safeGet(candidateSpec, 'height'))}`,
+          );
+        }
+        const payload = extractImagePayload(candidateSpec);
+        if (!payload.source && !payload.data) {
+          throw airAssemblyError(AIR_ASSEMBLY_ERROR.IMAGE_DECODE_FAILED, 'createAssemblyTexturePipeline: decoded image has neither source nor pixel data');
+        }
 
-      // If decoder resolved to a different URL (redirect) or version, guard that key's epoch too.
-      const resolvedKeyEpoch = currentImageEpoch(decodedDesc.contentKey);
+        // If decoder resolved to a different URL (redirect) or version,
+        // guard that key's epoch too. Re-check currency against the
+        // decoded resource identity (same contentKey when dims only
+        // differed; a genuinely different URL/version is a new resource
+        // whose own epoch/version must still be current).
+        const resolvedKeyEpoch = currentImageEpoch(decodedDesc.contentKey);
+        const decodedStillCurrent = () => {
+          if (disposed) return false;
+          if (decodedDesc.contentKey === desc.contentKey) return isStillCurrent();
+          if (currentImageEpoch(decodedDesc.contentKey) !== resolvedKeyEpoch) return false;
+          if (decodedDesc.version !== '' && decodedDesc.version !== latestContentVersionToken(decodedDesc.contentKey)) return false;
+          if (decodedDesc.url !== null && (urlEpochs.get(decodedDesc.url) || 0) !== (urlEpochs.get(decodedDesc.url) || 0)) return false;
+          return !disposed;
+        };
 
-      const alreadyReady = findReusableRecord(decodedDesc, width, height);
-      if (alreadyReady) {
-        imageDedupeHits += 1;
-        return alreadyReady;
-      }
+        const alreadyReady = findReusableRecord(decodedDesc, width, height);
+        if (alreadyReady) {
+          imageDedupeHits += 1;
+          return alreadyReady;
+        }
 
-      // Upload-level in-flight dedup (e.g. two aliases resolving to the same underlying resource key).
-      const uploadFlightKey = `upload|${decodedDesc.key}@e${startEpoch}:u${startUrlEpoch}`;
-      let uploadFlight = imageInflight.get(uploadFlightKey);
-      if (uploadFlight) {
-        imageInFlightDedupeHits += 1;
-        const record = await uploadFlight.promise;
-        if (!isStillCurrent() || currentImageEpoch(decodedDesc.contentKey) !== resolvedKeyEpoch) return null;
-        return record;
-      }
+        // Upload-level in-flight dedup (e.g. two aliases resolving to the same underlying resource key).
+        const uploadFlightKey = `upload|${decodedDesc.key}@e${resolvedKeyEpoch}:u${decodedDesc.url !== null ? (urlEpochs.get(decodedDesc.url) || 0) : 0}`;
+        let uploadFlight = imageInflight.get(uploadFlightKey);
+        if (uploadFlight) {
+          imageInFlightDedupeHits += 1;
+          const record = await uploadFlight.promise;
+          if (!decodedStillCurrent()) return null;
+          return record;
+        }
 
-      const uploadToken = nextImageToken;
-      nextImageToken += 1;
-      // Allow an async upload backend hook when provided; otherwise synchronous GL upload on microtask.
-      const uploadHook = typeof safeGet(candidateSpec, 'uploadTexture') === 'function'
-        ? safeGet(candidateSpec, 'uploadTexture')
-        : null;
-      const uploadBody = (async () => {
-        let createOptions = buildCreateOptions(candidateSpec, decodedDesc, { width, height });
-        if (uploadHook) {
-          const custom = await safeCallAsync(uploadHook, candidateSpec, [createOptions, candidateSpec]);
-          if (!isStillCurrent() || currentImageEpoch(decodedDesc.contentKey) !== resolvedKeyEpoch) return null;
-          if (custom && typeof custom === 'object' && Number.isInteger(custom.texId)) {
-            const rec = {
-              texId: custom.texId,
-              key: decodedDesc.key,
-              contentKey: decodedDesc.contentKey,
-              page,
-              width,
-              height,
-              filter: decodedDesc.filter,
-              wrap: decodedDesc.wrap.split('/')[0],
-              wrapKey: decodedDesc.wrap,
-              src: decodedDesc.url,
-              url: decodedDesc.url,
-              premultiply: decodedDesc.premultiply,
-              flipY: decodedDesc.flipY,
-              colorSpace: decodedDesc.colorSpace,
-              format: decodedDesc.format,
-              version: decodedDesc.version,
-              versionToken: readVersionOf(candidateSpec),
-              sourceRef: payload.source,
-              dataRef: payload.data,
-              dimsExplicit: true,
-              pages: new Set(),
-              retired: false,
-            };
-            retireSupersededVersions(decodedDesc);
-            imageRecords.set(rec.key, rec);
-            registerImageSourceIndex(rec, decodedDesc);
-            imageUploads += 1;
-            return rec;
+        const uploadToken = nextImageToken;
+        nextImageToken += 1;
+        // Allow an async upload backend hook when provided; otherwise synchronous GL upload on microtask.
+        const uploadHook = typeof safeGet(candidateSpec, 'uploadTexture') === 'function'
+          ? safeGet(candidateSpec, 'uploadTexture')
+          : null;
+        const uploadBody = (async () => {
+          let createOptions = buildCreateOptions(candidateSpec, decodedDesc, { width, height });
+          if (uploadHook) {
+            const custom = await safeCallAsync(uploadHook, candidateSpec, [createOptions, candidateSpec]);
+            if (!decodedStillCurrent()) return null;
+            if (custom && typeof custom === 'object' && Number.isInteger(custom.texId)) {
+              const rec = {
+                texId: custom.texId,
+                key: decodedDesc.key,
+                contentKey: decodedDesc.contentKey,
+                page,
+                pageEntries: new Map(),
+                width,
+                height,
+                filter: decodedDesc.filter,
+                wrap: decodedDesc.wrap,
+                wrapKey: decodedDesc.wrapKey,
+                src: decodedDesc.url,
+                url: decodedDesc.url,
+                premultiply: decodedDesc.premultiply,
+                flipY: decodedDesc.flipY,
+                colorSpace: decodedDesc.colorSpace,
+                requestedPremultiply: decodedDesc.requestedPremultiply,
+                requestedFlipY: decodedDesc.requestedFlipY,
+                requestedColorSpace: decodedDesc.requestedColorSpace,
+                format: decodedDesc.format,
+                version: decodedDesc.version,
+                versionToken: readVersionOf(candidateSpec),
+                sourceRef: payload.source,
+                dataRef: payload.data,
+                dataToken: payload.data !== null && payload.data !== undefined ? dataContentToken(payload.data) : '',
+                sourceToken: payload.source !== null ? identityOf(canonicalizeSourceHandle(payload.source)) : 0,
+                atlasVariant: decodedDesc.atlasVariant,
+                dimsExplicit: true,
+                pages: new Set(),
+                retired: false,
+                superseded: false,
+              };
+              imageRecords.set(rec.key, rec);
+              trackRecordByKey(rec);
+              registerImageSourceIndex(rec, decodedDesc);
+              imageUploads += 1;
+              return rec;
+            }
+            if (custom !== undefined && custom !== null && typeof custom !== 'object') {
+              createOptions = { ...createOptions, externalHandle: custom };
+            }
           }
-          if (custom !== undefined && custom !== null && typeof custom !== 'object') {
-            createOptions = { ...createOptions, externalHandle: custom };
+          if (!decodedStillCurrent() || disposed) return null;
+          return createSharedImageRecord(candidateSpec, decodedDesc, createOptions, true);
+        })();
+
+        uploadFlight = { promise: uploadBody, token: uploadToken };
+        imageInflight.set(uploadFlightKey, uploadFlight);
+        try {
+          return await uploadBody;
+        } finally {
+          const currentUploadFlight = imageInflight.get(uploadFlightKey);
+          if (currentUploadFlight && currentUploadFlight.token === uploadToken) {
+            imageInflight.delete(uploadFlightKey);
           }
         }
-        if (!isStillCurrent() || currentImageEpoch(decodedDesc.contentKey) !== resolvedKeyEpoch || disposed) return null;
-        // Epoch may have advanced between request start and upload resolution (e.g. invalidate bumped epoch).
-        if (currentImageEpoch(desc.contentKey) !== startEpoch) return null;
-        return createSharedImageRecord(candidateSpec, decodedDesc, createOptions, true);
       })();
 
-      uploadFlight = { promise: uploadBody, token: uploadToken };
-      imageInflight.set(uploadFlightKey, uploadFlight);
-      try {
-        return await uploadBody;
-      } finally {
-        const currentUploadFlight = imageInflight.get(uploadFlightKey);
-        if (currentUploadFlight && currentUploadFlight.token === uploadToken) {
-          imageInflight.delete(uploadFlightKey);
-        }
-      }
-    })();
+      imageInflight.set(flightKey, { promise: runPromise, token });
+      runPromise.then(
+        () => {
+          const cur = imageInflight.get(flightKey);
+          if (cur && cur.token === token) imageInflight.delete(flightKey);
+        },
+        () => {
+          const cur = imageInflight.get(flightKey);
+          if (cur && cur.token === token) imageInflight.delete(flightKey);
+        },
+      );
+      const resultPromise = runPromise.then((record) => bindResolved(record, page, startPageEpoch));
+      imageInflight.set(pageFlightKey, { promise: resultPromise, token });
+      resultPromise.then(
+        () => { const cur = imageInflight.get(pageFlightKey); if (cur && cur.promise === resultPromise) imageInflight.delete(pageFlightKey); },
+        () => { const cur = imageInflight.get(pageFlightKey); if (cur && cur.promise === resultPromise) imageInflight.delete(pageFlightKey); },
+      );
+      return resultPromise;
+  }
 
-    const sharedPromise = runPromise;
-    imageInflight.set(flightKey, { promise: sharedPromise, token });
-    sharedPromise.then(
-      () => {
-        const cur = imageInflight.get(flightKey);
-        if (cur && cur.token === token) imageInflight.delete(flightKey);
-      },
-      () => {
-        const cur = imageInflight.get(flightKey);
-        if (cur && cur.token === token) imageInflight.delete(flightKey);
-      },
-    );
-    return sharedPromise.then((record) => bindResolved(record, page, true, startPageEpoch));
+  function recordPageDataUpdate(record, data) {
+    record.dataRef = data;
+    record.dataToken = data !== null && data !== undefined ? dataContentToken(data) : '';
+  }
+
+  function isForwardDataUpdate(decoded) {
+    if (!decoded || typeof decoded !== 'object') return false;
+    if (ArrayBuffer.isView(decoded) || decoded instanceof ArrayBuffer) return true;
+    const p = extractImagePayload(decoded);
+    return Boolean(p.data);
   }
 
   function updateImageTexture(page, decoded = undefined) {
@@ -1422,7 +1716,7 @@ export function createAssemblyTexturePipeline(options = {}) {
       if (!prevRecord.sourceRef && !prevRecord.dataRef) {
         throw airAssemblyError(AIR_ASSEMBLY_ERROR.IMAGE_DECODE_FAILED, `createAssemblyTexturePipeline: no retained source for page ${page}`);
       }
-      if (prevRecord.sourceRef && typeof manager.updateSubTexture === 'function') {
+      if (prevRecord.pages.size === 1 && prevRecord.sourceRef && typeof manager.updateSubTexture === 'function') {
         manager.updateSubTexture(prevRecord.texId, {
           x: 0, y: 0, width: prevRecord.width, height: prevRecord.height, source: prevRecord.sourceRef,
         });
@@ -1435,8 +1729,12 @@ export function createAssemblyTexturePipeline(options = {}) {
       const updPayload = extractImagePayload(decoded);
       const w = safePositiveInt(safeGet(decoded, 'width')) || (prevRecord ? prevRecord.width : null);
       const h = safePositiveInt(safeGet(decoded, 'height')) || (prevRecord ? prevRecord.height : null);
-      if (prevRecord && !prevRecord.retired && updPayload.data && w === prevRecord.width && h === prevRecord.height
-        && prevRecord.filter === normalizeFilterOption(decoded) && prevRecord.wrapKey === normalizeWrapOption(decoded)) {
+      if (prevRecord && !prevRecord.retired && prevRecord.pages.size === 1 && updPayload.data && w === prevRecord.width && h === prevRecord.height
+        && prevRecord.filter === normalizeFilterOption(decoded)
+        && prevRecord.wrap === effectiveWrapMode(normalizeWrapOption(decoded))
+        && readVersionOf(decoded) === prevRecord.version
+        && prevRecord.premultiply === normalizeBooleanVariant(decoded, ['premultiply', 'premultiplyAlpha', 'premultipliedAlpha'], false)
+        && prevRecord.flipY === normalizeBooleanVariant(decoded, ['flipY', 'flipYWebGL'], false)) {
         try {
           manager.updateSubTexture(prevRecord.texId, {
             x: 0, y: 0, width: w, height: h, data: updPayload.data,
@@ -1448,6 +1746,7 @@ export function createAssemblyTexturePipeline(options = {}) {
             { cause: err },
           );
         }
+        recordPageDataUpdate(prevRecord, updPayload.data);
         imageUploads += 1;
         return publicImageEntry(prevRecord, page, decoded);
       }
@@ -1457,6 +1756,15 @@ export function createAssemblyTexturePipeline(options = {}) {
       : { page, src: prevSrc, ...(decoded instanceof ArrayBuffer || ArrayBuffer.isView(decoded) ? { data: decoded } : { source: decoded }) };
     if (safeGet(spec, 'width') === undefined && prevRecord) spec.width = prevRecord.width;
     if (safeGet(spec, 'height') === undefined && prevRecord) spec.height = prevRecord.height;
+    // A forwarded pixel payload is keyed by its own content, not by the
+    // inherited previous URL: keeping prevSrc would make the fallback
+    // rebind resolve to the previous (possibly shared) URL record and
+    // silently drop the new pixels. Drop the inherited src (an explicit
+    // src on the update still wins) so only this page rebinds to a fresh
+    // upload keyed by the new payload identity (P2-3).
+    if (isForwardDataUpdate(decoded) && safeGet(decoded, 'src') === undefined && safeGet(spec, 'src') === prevSrc) {
+      delete spec.src;
+    }
     return createImageTexture(spec);
   }
 
@@ -1478,60 +1786,71 @@ export function createAssemblyTexturePipeline(options = {}) {
   }
 
   function invalidateImageTexture(target, options = undefined) {
-    const opts = options && typeof options === 'object' ? options : {};
-    if (target && typeof target === 'object' && Number.isInteger(safeGet(target, 'page')) && safeGet(target, 'page') >= 0) {
-      target = safeGet(target, 'page');
-    }
-    if (Number.isInteger(target) && target >= 0) {
-      bumpPageEpoch(target);
-      const binding = imagePages.get(target);
-      if (binding) {
-        const rec = binding.record;
-        if (rec && opts.allAliases === true && rec.contentKey) {
-          imageEpochs.set(rec.contentKey, currentImageEpoch(rec.contentKey) + 1);
-          return invalidateImageTexture(rec.url || rec.key, options);
-        }
-        return retirePageBinding(target);
+    try {
+      const opts = options && typeof options === 'object' ? options : {};
+      if (target && typeof target === 'object' && Number.isInteger(safeGet(target, 'page')) && safeGet(target, 'page') >= 0) {
+        target = safeGet(target, 'page');
       }
-      return false;
-    }
-    let keyFilter = null;
-    if (typeof target === 'string' && target.trim() !== '') {
-      const normUrl = normalizeCanonicalUrl(target, baseUrl);
-      bumpUrlEpoch(target);
-      keyFilter = (record) => record.key === target
-        || record.contentKey === target
-        || record.url === normUrl
-        || record.url === target.trim()
-        || record.src === target.trim();
-    } else if (target && typeof target === 'object') {
-      const desc = describeImageKey(target);
-      imageEpochs.set(desc.contentKey, currentImageEpoch(desc.contentKey) + 1);
-      imageEpochs.set(desc.key, currentImageEpoch(desc.key) + 1);
-      const rawUrl = extractUrlCandidate(target);
-      const normUrl = rawUrl !== null ? normalizeCanonicalUrl(rawUrl, baseUrl) : null;
-      if (rawUrl !== null) bumpUrlEpoch(rawUrl);
-      if (desc.version === '') imageEpochs.set(desc.contentKey, currentImageEpoch(desc.contentKey));
-      keyFilter = (record) => record.key === desc.key
-        || record.contentKey === desc.contentKey
-        || (normUrl !== null && record.url === normUrl);
-    } else {
-      keyFilter = () => true;
-    }
-    const bumpOnly = opts.bumpOnly === true || opts.drop === false;
-    let invalidated = 0;
-    for (const record of Array.from(imageRecords.values())) {
-      if (!record.retired && keyFilter(record)) {
-        imageEpochs.set(record.key, currentImageEpoch(record.key) + 1);
-        if (bumpOnly) {
-          imageEpochs.set(record.contentKey, currentImageEpoch(record.contentKey) + 1);
-          continue;
+      if (Number.isInteger(target) && target >= 0) {
+        bumpPageEpoch(target);
+        const binding = imagePages.get(target);
+        if (binding) {
+          const rec = binding.record;
+          if (rec && opts.allAliases === true && rec.contentKey) {
+            imageEpochs.set(rec.contentKey, currentImageEpoch(rec.contentKey) + 1);
+            return invalidateImageTexture(rec.url || rec.key, options);
+          }
+          return retirePageBinding(target);
         }
-        retireImageRecord(record);
-        invalidated += 1;
+        return false;
       }
+      let keyFilter = null;
+      let contentKeysToBump = [];
+      if (typeof target === 'string' && target.trim() !== '') {
+        const normUrl = normalizeCanonicalUrl(target, baseUrl);
+        bumpUrlEpoch(target);
+        keyFilter = (record) => record.key === target
+          || record.contentKey === target
+          || record.url === normUrl
+          || record.url === target.trim()
+          || record.src === target.trim();
+      } else if (target && typeof target === 'object') {
+        const desc = describeImageKey(target);
+        imageEpochs.set(desc.contentKey, currentImageEpoch(desc.contentKey) + 1);
+        imageEpochs.set(desc.key, currentImageEpoch(desc.key) + 1);
+        contentKeysToBump = [desc.contentKey];
+        const rawUrl = extractUrlCandidate(target);
+        const normUrl = rawUrl !== null ? normalizeCanonicalUrl(rawUrl, baseUrl) : null;
+        if (rawUrl !== null) bumpUrlEpoch(rawUrl);
+        keyFilter = (record) => record.key === desc.key
+          || record.contentKey === desc.contentKey
+          || (normUrl !== null && record.url === normUrl);
+      } else {
+        keyFilter = () => true;
+      }
+      const bumpOnly = opts.bumpOnly === true || opts.drop === false;
+      let invalidated = 0;
+      for (const record of Array.from(imageRecords.values())) {
+        if (!record.retired && keyFilter(record)) {
+          if (!contentKeysToBump.includes(record.contentKey)) contentKeysToBump.push(record.contentKey);
+          imageEpochs.set(record.key, currentImageEpoch(record.key) + 1);
+          if (bumpOnly) {
+            continue;
+          }
+          retireImageRecord(record);
+          invalidated += 1;
+        }
+      }
+      // Whole-resource invalidation bumps the contentKey epoch exactly once
+      // so every in-flight load for the resource (any version) is stale.
+      for (const ck of contentKeysToBump) {
+        imageEpochs.set(ck, currentImageEpoch(ck) + 1);
+      }
+      return invalidated;
+    } catch (_invalidateError) {
+      // Never-throws contract for malformed/hostile targets.
+      return 0;
     }
-    return invalidated;
   }
 
   function getImageTextureEntry(target) {
@@ -1612,13 +1931,17 @@ export function createAssemblyTexturePipeline(options = {}) {
     invalidateResource: invalidateImageTexture,
     getImageTextureEntry,
     getCanonicalImageKey(spec) {
-      return describeImageKey(spec || {}).contentKey;
+      try {
+        return describeImageKey(spec || {}).contentKey;
+      } catch (_keyError) {
+        return '';
+      }
     },
     getStats() {
       const managerStats = typeof manager.getStats === 'function' ? manager.getStats() : null;
       let inflightCount = 0;
       for (const key of imageInflight.keys()) {
-        if (!key.startsWith('upload|')) inflightCount += 1;
+        if (!key.startsWith('upload|') && !key.includes('|p')) inflightCount += 1;
       }
       return {
         glyphPages: entries.size,
@@ -1654,6 +1977,7 @@ export function createAssemblyTexturePipeline(options = {}) {
         retireImageRecord(record);
       }
       imageRecords.clear();
+      imageRecordsByKey.clear();
       imageSourceIndex.clear();
       imagePages.clear();
       pageEpochs.clear();
