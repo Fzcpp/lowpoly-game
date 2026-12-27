@@ -1113,7 +1113,7 @@ function expandFont(value) {
   return out;
 }
 
-const GRADIENT_FUNCTION_START_RE = /^(?:-(?:webkit|moz|ms)-)?(?:repeating-)?(?:linear|radial)-gradient\(/i;
+const GRADIENT_FUNCTION_START_RE = /^(?:-(?:webkit|moz|ms)-)?(?:repeating-)?(?:linear|radial|conic)-gradient\(/i;
 
 function expandBackground(value) {
   const layerTexts = splitTopLevel(value, ',');
@@ -1449,15 +1449,102 @@ export function parseShadowList(text, opts = {}) {
   return layers;
 }
 
+function parseColorMix(text, fallbackColor) {
+  const m = /^color-mix\(\s*in\s+srgb(?:\s+(?:linear|gamma))?\s*,([\s\S]*)\)$/i.exec(String(text).trim());
+  if (!m) return null;
+  const parts = splitTopLevel(m[1], ',').map((p) => p.trim());
+  if (parts.length !== 2 || !parts[0] || !parts[1]) return null;
+  const parseSide = (side) => {
+    const tokens = splitValueTokens(side);
+    if (tokens.length < 1 || tokens.length > 2) return null;
+    let colorToken = null;
+    let percent = null;
+    for (const tok of tokens) {
+      if (tok.endsWith('%') && isNumberToken(tok.slice(0, -1))) {
+        if (percent !== null) return null;
+        percent = Number(tok.slice(0, -1));
+        continue;
+      }
+      if (colorToken !== null) return null;
+      colorToken = tok;
+    }
+    if (colorToken === null) return null;
+    const color = parseColor(colorToken, fallbackColor);
+    if (!color) return null;
+    return { color, percent };
+  };
+  const a = parseSide(parts[0]);
+  const b = parseSide(parts[1]);
+  if (!a || !b) return null;
+  let pa = a.percent;
+  let pb = b.percent;
+  if (pa === null && pb === null) {
+    pa = 50;
+    pb = 50;
+  } else if (pa === null) {
+    pa = Math.max(0, 100 - pb);
+  } else if (pb === null) {
+    pb = Math.max(0, 100 - pa);
+  }
+  const sum = pa + pb;
+  if (!(sum > 0) || !Number.isFinite(sum)) return null;
+  const wa = pa / sum;
+  const wb = pb / sum;
+  return rgba(
+    a.color.r * wa + b.color.r * wb,
+    a.color.g * wa + b.color.g * wb,
+    a.color.b * wa + b.color.b * wb,
+    (a.color.a * wa + b.color.a * wb) * Math.min(1, sum / 100),
+  );
+}
+
+function parseGradientColorStopToken(tok, fallbackColor) {
+  if (tok.toLowerCase() === 'currentcolor') return { ...fallbackColor };
+  const mixed = parseColorMix(tok, fallbackColor);
+  if (mixed) return mixed;
+  return parseColor(tok, fallbackColor);
+}
+
+function isMathFunctionToken(tok) {
+  return /^(?:calc|clamp|min|max)\(/i.test(tok);
+}
+
+function parseGradientPositionToken(tok, type) {
+  if (tok.endsWith('%') && isNumberToken(tok.slice(0, -1))) {
+    return { position: Number(tok.slice(0, -1)) / 100 };
+  }
+  if (tok === '0') return { position: 0 };
+  if (type === 'conic') {
+    const deg = parseAngleDegrees(tok);
+    if (deg !== null) return { position: deg / 360 };
+  }
+  const len = parseLength(tok);
+  if (len && (len.unit === 'px' || len.unit === 'em' || len.unit === 'rem' || len.unit === 'vw' || len.unit === 'vh')) {
+    return { position: null, length: { value: len.value, unit: len.unit } };
+  }
+  if (len && len.unit === 'calc' && isMathFunctionToken(tok) && checkMathExpression(len.expression).valid) {
+    return { position: null, length: { value: 0, unit: 'calc', expression: len.expression } };
+  }
+  return null;
+}
+
 /**
- * Parse a `linear-gradient()` / `radial-gradient()` string (optionally prefixed
- * with `-webkit-` / `-moz-` / `-ms-`, and optionally `repeating-`).
- * Returns `{ type, angle?, descriptor?, stops: [{ color, position, length? }] }`
+ * Parse a `linear-gradient()` / `radial-gradient()` / `conic-gradient()` string
+ * (optionally prefixed with `-webkit-` / `-moz-` / `-ms-`, and optionally
+ * `repeating-`). Returns `{ type, angle?, descriptor?, stops: [{ color, position, length? }] }`
  * where `position` is a 0..1 fraction or null when omitted. Non-percentage length
  * positions (`0 1px`, `transparent 1px 3px`, ...) keep `position: null` and carry
  * `length: { value, unit }` so pixel-period repeating gradients stay representable.
- * Repeating functions add `repeating: true` (omitted for non-repeating input so
- * existing shapes stay unchanged).
+ * Conic stops accept angle positions (`90deg`, `0.25turn`) normalized to fractions.
+ * `calc()/clamp()/min()/max()` stop positions the evaluator can check keep
+ * `position: null` and carry `length: { value: 0, unit: 'calc', expression }`.
+ * `color-mix(in srgb, ...)` color stops resolve in sRGB in this parser only
+ * (`parseColor` still returns null for `color-mix()`). Conic gradients return
+ * `{ type: 'conic', angle, descriptor, stops }` where `angle` is the `from`
+ * angle in degrees (or null) and `descriptor` is the `at ...` position text
+ * (or null); the frozen GRAD_REF / shader path has no conic kind, so callers
+ * keep conic gradients metadata-only. Repeating functions add `repeating: true`
+ * (omitted for non-repeating input so existing shapes stay unchanged).
  *
  * @param {string} text
  * @param {{currentColor?:{r:number,g:number,b:number,a:number}}} [opts]
@@ -1466,7 +1553,7 @@ export function parseShadowList(text, opts = {}) {
 export function parseGradient(text, opts = {}) {
   if (typeof text !== 'string') return null;
   const s = text.trim();
-  const m = /^(?:-(?:webkit|moz|ms)-)?(repeating-)?(linear|radial)-gradient\((.*)\)$/is.exec(s);
+  const m = /^(?:-(?:webkit|moz|ms)-)?(repeating-)?(linear|radial|conic)-gradient\((.*)\)$/is.exec(s);
   if (!m) return null;
   const repeating = m[1] !== undefined;
   const type = m[2].toLowerCase();
@@ -1488,12 +1575,40 @@ export function parseGradient(text, opts = {}) {
       angle = dir;
       stopStart = 1;
     }
-  } else {
+  } else if (type === 'radial') {
     const firstTokens = splitValueTokens(parts[0].trim());
     const firstLow = parts[0].trim().toLowerCase();
-    const firstIsColor = firstLow === 'currentcolor' || (firstTokens.length <= 2 && parseColor(firstTokens[0], fallbackColor) !== null && !/gradient|at|circle|ellipse|closest|farthest/.test(firstLow));
+    const firstColor = firstTokens.length ? parseGradientColorStopToken(firstTokens[0], fallbackColor) : null;
+    const firstIsColor = firstLow === 'currentcolor' || (firstTokens.length <= 2 && firstColor !== null && !/gradient|at|circle|ellipse|closest|farthest/.test(firstLow));
     if (!firstIsColor) {
       descriptor = firstLow;
+      stopStart = 1;
+    }
+  } else {
+    const first = parts[0].trim();
+    const firstTokens = splitValueTokens(first);
+    const firstColor = firstTokens.length ? parseGradientColorStopToken(firstTokens[0], fallbackColor) : null;
+    const firstIsColor = first.toLowerCase() === 'currentcolor' || (firstColor !== null && !/^from\b/i.test(first) && !/^at\b/i.test(first));
+    if (!firstIsColor) {
+      const fromMatch = /^from\s+(\S+)\s*(?:\s+([\s\S]+))?$/i.exec(first);
+      const atMatch = /^at\s+([\s\S]+)$/i.exec(first);
+      let consumedPreamble = false;
+      if (atMatch) {
+        descriptor = `at ${atMatch[1].trim().toLowerCase().replace(/\s+/g, ' ')}`;
+        consumedPreamble = true;
+      } else if (fromMatch) {
+        const deg = parseAngleDegrees(fromMatch[1]);
+        if (deg === null) return null;
+        angle = deg;
+        consumedPreamble = true;
+        if (fromMatch[2] !== undefined) {
+          const rest = fromMatch[2].trim();
+          const restAt = /^at\s+([\s\S]+)$/i.exec(rest);
+          if (!restAt) return null;
+          descriptor = `at ${restAt[1].trim().toLowerCase().replace(/\s+/g, ' ')}`;
+        }
+      }
+      if (!consumedPreamble) return null;
       stopStart = 1;
     }
   }
@@ -1504,27 +1619,16 @@ export function parseGradient(text, opts = {}) {
     let color = null;
     const positions = [];
     for (const tok of tokens) {
-      if (tok.toLowerCase() === 'currentcolor') {
-        color = { ...fallbackColor };
-        continue;
-      }
-      const c = parseColor(tok, fallbackColor);
+      const c = parseGradientColorStopToken(tok, fallbackColor);
       if (c) {
         if (color) return null;
         color = c;
         continue;
       }
-      if (tok.endsWith('%') && isNumberToken(tok.slice(0, -1))) {
-        positions.push({ position: Number(tok.slice(0, -1)) / 100 });
-        continue;
-      }
-      if (tok === '0') {
-        positions.push({ position: 0 });
-        continue;
-      }
-      const len = parseLength(tok);
-      if (len && (len.unit === 'px' || len.unit === 'em' || len.unit === 'rem' || len.unit === 'vw' || len.unit === 'vh')) {
-        positions.push({ position: null, length: { value: len.value, unit: len.unit } });
+      const pos = parseGradientPositionToken(tok, type);
+      if (pos) {
+        if (positions.length >= 2) return null;
+        positions.push(pos);
         continue;
       }
       return null;
@@ -1534,7 +1638,7 @@ export function parseGradient(text, opts = {}) {
     else {
       for (const pos of positions) {
         const stop = { color: { ...color }, position: pos.position };
-        if (pos.length) stop.length = { value: pos.length.value, unit: pos.length.unit };
+        if (pos.length) stop.length = { value: pos.length.value, unit: pos.length.unit, ...(pos.length.expression ? { expression: pos.length.expression } : {}) };
         stops.push(stop);
       }
     }
@@ -1542,6 +1646,9 @@ export function parseGradient(text, opts = {}) {
   if (stops.length < 2) return null;
   if (type === 'linear') {
     return repeating ? { type, repeating: true, angle, stops } : { type, angle, stops };
+  }
+  if (type === 'conic') {
+    return repeating ? { type, repeating: true, angle, descriptor, stops } : { type, angle, descriptor, stops };
   }
   return repeating ? { type, repeating: true, descriptor, stops } : { type, descriptor, stops };
 }
@@ -2849,4 +2956,152 @@ export function parseCssContent(text) {
   if (!sawComponent) return null;
   if (unsupported.length > 0) return { kind: 'unsupported', raw: trimmed, text: '', unsupported };
   return { kind: 'string', raw: trimmed, text: decoded, unsupported: [] };
+}
+
+function findMatchingBrace(text, openIndex) {
+  let depth = 0;
+  let quote = null;
+  for (let i = openIndex; i < text.length; i += 1) {
+    const ch = text[i];
+    if (quote) {
+      if (ch === String.fromCharCode(92) && i + 1 < text.length) {
+        i += 1;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === '{') depth += 1;
+    else if (ch === '}') {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+function parseKeyframeSelectorOffset(token) {
+  const t = String(token).trim().toLowerCase();
+  if (t === 'from') return 0;
+  if (t === 'to') return 1;
+  const m = /^([+-]?(?:\d+\.?\d*|\.\d+))%$/.exec(t);
+  if (!m) return null;
+  const value = Number(m[1]);
+  if (!Number.isFinite(value) || value < 0 || value > 100) return null;
+  return value / 100;
+}
+
+/**
+ * Parse `@keyframes` CSS text into structured frame records. Accepts one or
+ * more `@keyframes <name> { ... }` blocks (vendor prefixes allowed). Each
+ * block yields `{ name, frames: [{ offset, declarations }] }` where `offset`
+ * is a 0..1 fraction (`from` -> 0, `to` -> 1, `<pct>%` -> pct/100) and
+ * `declarations` maps kebab-case property names to trimmed string values
+ * (`!important` is stripped). Duplicate offsets keep every declaration in
+ * order. Names are returned verbatim. Returns null for
+ * empty input or any malformed block so callers keep their fail-safe path.
+ *
+ * @param {string} text
+ * @returns {Array<{name:string, frames:Array<{offset:number, declarations:Object<string,string>}>}>|null}
+ */
+export function parseKeyframes(text) {
+  if (typeof text !== 'string') return null;
+  const src = stripCssCommentsForKeyframes(text);
+  const blocks = [];
+  let pos = 0;
+  while (pos < src.length) {
+    while (pos < src.length && /[\s;]/.test(src[pos])) pos += 1;
+    if (pos >= src.length) break;
+    const head = /^@(?:-(?:webkit|moz|ms)-)?keyframes\s+([^\s{]+)\s*\{/i.exec(src.slice(pos));
+    if (!head) return null;
+    const name = head[1];
+    if (!name || name === '{' || name === '}') return null;
+    const open = pos + head[0].length - 1;
+    const close = findMatchingBrace(src, open);
+    if (close < 0) return null;
+    const body = src.slice(open + 1, close);
+    const frames = parseKeyframeBody(body);
+    if (frames === null) return null;
+    blocks.push({ name, frames });
+    pos = close + 1;
+  }
+  return blocks.length > 0 ? blocks : null;
+}
+
+function stripCssCommentsForKeyframes(text) {
+  let out = '';
+  let quote = null;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (quote) {
+      out += ch;
+      if (ch === String.fromCharCode(92) && i + 1 < text.length) {
+        out += text[i + 1];
+        i += 1;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      out += ch;
+      continue;
+    }
+    if (ch === '/' && text[i + 1] === '*') {
+      const end = text.indexOf('*/', i + 2);
+      i = end < 0 ? text.length : end + 1;
+      continue;
+    }
+    out += ch;
+  }
+  return out;
+}
+
+function parseKeyframeBody(body) {
+  const frames = [];
+  let pos = 0;
+  while (pos < body.length) {
+    while (pos < body.length && /[\s;]/.test(body[pos])) pos += 1;
+    if (pos >= body.length) break;
+    const open = body.indexOf('{', pos);
+    if (open < 0) return null;
+    const selectorRaw = body.slice(pos, open).trim();
+    if (!selectorRaw) return null;
+    const close = findMatchingBrace(body, open);
+    if (close < 0) return null;
+    const declarations = parseKeyframeDeclarations(body.slice(open + 1, close));
+    if (declarations === null) return null;
+    const selectors = selectorRaw.split(',').map((s) => s.trim()).filter(Boolean);
+    if (selectors.length === 0) return null;
+    for (const sel of selectors) {
+      const offset = parseKeyframeSelectorOffset(sel);
+      if (offset === null) return null;
+      frames.push({ offset, declarations: { ...declarations } });
+    }
+    pos = close + 1;
+  }
+  return frames.length > 0 ? frames : null;
+}
+
+function parseKeyframeDeclarations(text) {
+  const declarations = {};
+  const parts = splitTopLevel(text, ';');
+  for (const part of parts) {
+    const piece = part.trim();
+    if (!piece) continue;
+    const colon = piece.indexOf(':');
+    if (colon <= 0) return null;
+    const prop = piece.slice(0, colon).trim().toLowerCase();
+    let value = piece.slice(colon + 1).trim();
+    if (!prop || !value) return null;
+    value = value.replace(/!important\s*$/i, '').trim();
+    if (!value) return null;
+    declarations[prop] = value;
+  }
+  return declarations;
 }

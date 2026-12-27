@@ -175,7 +175,8 @@ test('m578 parseTransform accepts exact 2D projections for Z aliases', () => {
   assert.equal(parseTransform('scaleZ(bogus)'), null);
   assert.equal(parseTransform('rotateZ(bogus)'), null);
   assert.equal(parseTransform('rotateX(45deg)'), null);
-  assert.equal(parseTransform('translate3d(1px, 2px, 3px)'), null);
+  // M604: translate3d now projects exactly to its x/y components.
+  nearMatrix(parseTransform('translate3d(1px, 2px, 3px)'), [1, 0, 0, 1, 1, 2]);
   assert.equal(parseTransform('perspective(500px)'), null);
 });
 

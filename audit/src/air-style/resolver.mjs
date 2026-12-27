@@ -117,6 +117,7 @@
  *         fontStyle: string,          // 'normal' | 'italic' | 'oblique'; default 'normal', inherited
  *         animation: string|null,     // winning `animation` declaration verbatim; null when unset
  *         transition: string|null,    // winning `transition` declaration verbatim; null when unset
+ *         transformOrigin?: { x: string, y: string, z: string|null }, // normalized tokens; emitted only when effective
  *         textStroke?: { width: number, color: {r,g,b,a} }, // emitted only when effective
  *       }
  *     `text-stroke` / `text-stroke-width` / `text-stroke-color` (and their
@@ -238,6 +239,7 @@ import {
   parseFontStyle,
   parseFontVariantNumeric,
   parseGradient,
+  parseKeyframes,
   parseGridAutoFlow,
   parseGridTrackList,
   parseLength,
@@ -1022,12 +1024,115 @@ function cleanMatrix(m) {
 }
 
 /**
+ * Parse a CSS `transform-origin` value into a normalized `{ x, y, z }`
+ * record of verbatim length tokens (`z` is null when no third value is
+ * present). Keywords map to percentages (`left`/`top` -> `0%`,
+ * `center` -> `50%`, `right`/`bottom` -> `100%`); a lone horizontal keyword
+ * or length centers the y axis, a lone `top`/`bottom` centers the x axis.
+ * Length tokens accept px/em/rem/%/vw/vh and `calc()`/`clamp()`/`min()`/
+ * `max()` expressions containing only those units (a bare number must be
+ * `0`). More than three tokens, conflicting same-axis keywords, angle
+ * tokens and unknown keywords return null. Callers resolve the tokens
+ * against a concrete box (see air-input `resolveTransformOrigin`).
+ *
+ * @param {string} text
+ * @returns {{x:string, y:string, z:string|null}|null}
+ */
+export function parseTransformOrigin(text) {
+  if (typeof text !== 'string') return null;
+  const s = text.trim();
+  if (!s) return null;
+  const tokens = s.split(/[\s,]+/).filter(Boolean);
+  if (tokens.length === 0 || tokens.length > 3) return null;
+  const keywordAxis = (tok) => {
+    const low = tok.toLowerCase();
+    if (low === 'left' || low === 'right') return 'x';
+    if (low === 'top' || low === 'bottom') return 'y';
+    return null;
+  };
+  const keywordValue = (tok) => {
+    const low = tok.toLowerCase();
+    if (low === 'left' || low === 'top') return '0%';
+    if (low === 'center') return '50%';
+    if (low === 'right' || low === 'bottom') return '100%';
+    return null;
+  };
+  const isLengthToken = (tok) => {
+    const len = parseLength(tok);
+    if (!len) return false;
+    if (len.unit === 'px' || len.unit === 'em' || len.unit === 'rem' || len.unit === '%' || len.unit === 'vw' || len.unit === 'vh') return true;
+    if (len.unit === 'calc') return checkMathExpressionValid(len.expression);
+    return false;
+  };
+  const classify = (tok) => {
+    const kw = keywordValue(tok);
+    if (kw !== null) return { kind: 'keyword', axis: keywordAxis(tok), value: kw };
+    if (isLengthToken(tok)) return { kind: 'length', axis: null, value: tok };
+    return null;
+  };
+  const parsed = tokens.map(classify);
+  if (parsed.some((p) => p === null)) return null;
+  let x = null;
+  let y = null;
+  let z = null;
+  if (tokens.length === 1) {
+    const only = parsed[0];
+    if (only.kind === 'keyword' && only.axis === 'y') {
+      x = '50%';
+      y = only.value;
+    } else if (only.kind === 'keyword') {
+      x = only.value;
+      y = '50%';
+    } else {
+      x = only.value;
+      y = '50%';
+    }
+  } else {
+    const positional = parsed.slice(0, 2);
+    const firstAxis = positional[0].axis;
+    const secondAxis = positional[1].axis;
+    if (firstAxis === 'y' && secondAxis !== 'y') {
+      y = positional[0].value;
+      x = positional[1].value;
+    } else if (secondAxis === 'x' && firstAxis !== 'x') {
+      x = positional[1].value;
+      y = positional[0].value;
+    } else {
+      const axes = positional.map((p) => p.axis);
+      if (axes[0] && axes[1] && axes[0] === axes[1]) return null;
+      if (axes[0] === 'y' || axes[1] === 'x') return null;
+      x = positional[0].value;
+      y = positional[1].value;
+    }
+    if (tokens.length === 3) {
+      if (parsed[2].kind !== 'length') return null;
+      z = parsed[2].value;
+    }
+  }
+  return { x, y, z };
+}
+
+function checkMathExpressionValid(expression) {
+  const res = evaluateCalc(expression, {
+    parentFontSize: 0,
+    rootFontSize: 0,
+    viewport: { width: 0, height: 0 },
+    percentBase: 0,
+  });
+  return !!(res && Number.isFinite(res.value));
+}
+
+/**
  * Parse a CSS transform list into a 2D affine matrix `[a, b, c, d, tx, ty]`.
  * Supports translate/translateX/translateY, scale/scaleX/scaleY, rotate,
  * skew/skewX/skewY, matrix, plus the exact 2D projections translateZ
- * (identity), scaleZ (identity) and rotateZ (== rotate). True 3D functions
- * (rotateX/rotateY, matrix3d, translate3d/scale3d, perspective) return null
- * because the frozen 2D matrix shape cannot represent them. Returns null for
+ * (identity), scaleZ (identity) and rotateZ (== rotate). 3D functions are
+ * accepted only when their exact 2D projection is representable: rotateX/
+ * rotateY/rotate3d at 0deg (or full turns), rotate3d about Z (== rotate),
+ * translate3d/scale3d by their x/y components, matrix3d whose off-plane
+ * terms vanish (column-major, bottom row `[0,0,0,1]`). `perspective()`
+ * anywhere in the list and every other true-3D value return null because
+ * the frozen 2D matrix shape cannot represent them. Returns null for
  * `none` or malformed input.
  *
  * @param {string} text
@@ -1048,7 +1153,7 @@ export function parseTransform(text, ctx = {}) {
   while (pos < s.length) {
     while (pos < s.length && /[\s,]/.test(s[pos])) pos += 1;
     if (pos >= s.length) break;
-    const nameMatch = /^([a-zA-Z]+)\(/.exec(s.slice(pos));
+    const nameMatch = /^([a-zA-Z][a-zA-Z0-9]*)\(/.exec(s.slice(pos));
     if (!nameMatch) return null;
     const fn = nameMatch[1].toLowerCase();
     const open = pos + nameMatch[0].length;
@@ -1065,13 +1170,21 @@ export function parseTransform(text, ctx = {}) {
     consumed += 1;
     const args = argsRaw.split(',').map((a) => a.trim()).filter((a) => a !== '');
     let m;
-    if (fn === 'translate' || fn === 'translatex' || fn === 'translatey' || fn === 'translatez') {
+    if (fn === 'translate' || fn === 'translatex' || fn === 'translatey' || fn === 'translatez' || fn === 'translate3d') {
       if (fn === 'translate') {
         if (args.length < 1 || args.length > 2) return null;
+      } else if (fn === 'translate3d') {
+        if (args.length !== 3) return null;
       } else if (args.length !== 1) return null;
       if (fn === 'translatez') {
         if (parseTransformLength(args[0], parentFontSize, rootFontSize, viewport, viewport.width) === null) return null;
         m = identityMatrix();
+      } else if (fn === 'translate3d') {
+        if (parseTransformLength(args[2], parentFontSize, rootFontSize, viewport, viewport.width) === null) return null;
+        const tx = parseTransformLength(args[0], parentFontSize, rootFontSize, viewport, viewport.width);
+        const ty = parseTransformLength(args[1], parentFontSize, rootFontSize, viewport, viewport.height);
+        if (tx === null || ty === null) return null;
+        m = [1, 0, 0, 1, tx, ty];
       } else {
         const txRaw = fn === 'translatey' ? '0' : args[0];
         const tyRaw = fn === 'translatex' ? '0' : (args.length > 1 ? args[1] : '0');
@@ -1080,27 +1193,66 @@ export function parseTransform(text, ctx = {}) {
         if (tx === null || ty === null) return null;
         m = [1, 0, 0, 1, tx, ty];
       }
-    } else if (fn === 'scale' || fn === 'scalex' || fn === 'scaley' || fn === 'scalez') {
+    } else if (fn === 'scale' || fn === 'scalex' || fn === 'scaley' || fn === 'scalez' || fn === 'scale3d') {
       if (fn === 'scale') {
         if (args.length < 1 || args.length > 2) return null;
+      } else if (fn === 'scale3d') {
+        if (args.length !== 3) return null;
       } else if (args.length !== 1) return null;
       if (fn === 'scalez') {
         if (parseScaleFactor(args[0]) === null) return null;
         m = identityMatrix();
+      } else if (fn === 'scale3d') {
+        const sx = parseScaleFactor(args[0]);
+        const sy = parseScaleFactor(args[1]);
+        if (sx === null || sy === null || parseScaleFactor(args[2]) === null) return null;
+        m = [sx, 0, 0, sy, 0, 0];
       } else {
         const sx = parseScaleFactor(fn === 'scaley' ? '1' : args[0]);
         const sy = parseScaleFactor(fn === 'scalex' ? '1' : (args.length > 1 ? args[1] : args[0]));
         if (sx === null || sy === null) return null;
         m = [sx, 0, 0, sy, 0, 0];
       }
-    } else if (fn === 'rotate' || fn === 'rotatez') {
-      if (args.length !== 1) return null;
-      const deg = parseAngleDegrees(args[0]);
-      if (deg === null) return null;
-      const rad = (deg * Math.PI) / 180;
-      const cos = Math.cos(rad);
-      const sin = Math.sin(rad);
-      m = [cos, sin, -sin, cos, 0, 0];
+    } else if (fn === 'rotate' || fn === 'rotatez' || fn === 'rotatex' || fn === 'rotatey' || fn === 'rotate3d') {
+      if (fn === 'rotate3d') {
+        if (args.length !== 4) return null;
+        const axis = args.slice(0, 3).map((a) => Number(a));
+        if (axis.some((n) => !Number.isFinite(n))) return null;
+        const deg = parseAngleDegrees(args[3]);
+        if (deg === null) return null;
+        const isFullTurn = Math.abs(deg % 360) < 1e-9;
+        if (axis[0] === 0 && axis[1] === 0 && axis[2] !== 0) {
+          const rad = (deg * Math.PI) / 180;
+          const cos = Math.cos(rad);
+          const sin = Math.sin(rad);
+          m = [cos, sin, -sin, cos, 0, 0];
+        } else if (isFullTurn) {
+          m = identityMatrix();
+        } else {
+          return null;
+        }
+      } else {
+        if (args.length !== 1) return null;
+        const deg = parseAngleDegrees(args[0]);
+        if (deg === null) return null;
+        if (fn === 'rotatex' || fn === 'rotatey') {
+          if (Math.abs(deg % 360) >= 1e-9) return null;
+          m = identityMatrix();
+        } else {
+          const rad = (deg * Math.PI) / 180;
+          const cos = Math.cos(rad);
+          const sin = Math.sin(rad);
+          m = [cos, sin, -sin, cos, 0, 0];
+        }
+      }
+    } else if (fn === 'matrix3d') {
+      if (args.length !== 16) return null;
+      const nums = args.map((a) => Number(a));
+      if (nums.some((n) => !Number.isFinite(n))) return null;
+      if (nums[2] !== 0 || nums[6] !== 0 || nums[8] !== 0 || nums[9] !== 0
+        || nums[10] !== 1 || nums[11] !== 0 || nums[14] !== 0 || nums[15] !== 1
+        || nums[3] !== 0 || nums[7] !== 0) return null;
+      m = [nums[0], nums[1], nums[4], nums[5], nums[12], nums[13]];
     } else if (fn === 'skew' || fn === 'skewx' || fn === 'skewy') {
       if (fn === 'skew') {
         if (args.length < 1 || args.length > 2) return null;
@@ -1213,6 +1365,7 @@ const BOX_EXTRAS_PROPS = Object.freeze([
   'font-style',
   'animation',
   'transition',
+  'transform-origin',
 ]);
 const OBJECT_FIT_KEYWORDS = new Set(['fill', 'contain', 'cover', 'none', 'scale-down']);
 const FLEX_CASCADE_PROPS = Object.freeze(['flex-basis', 'flex']);
@@ -1341,6 +1494,7 @@ function isValidSideTableValue(prop, value, filterOpts) {
   }
   if (prop === 'font-variant-numeric') return parseFontVariantNumeric(text) !== null;
   if (prop === 'font-style') return parseFontStyle(text) !== null;
+  if (prop === 'transform-origin') return parseTransformOrigin(text) !== null;
   if (prop === 'animation' || prop === 'transition') return true;
   if (MARGIN_LONGHAND_SET.has(prop)) return isValidMarginValue(text, filterOpts);
   if (prop === 'content') return parseCssContent(text) !== null;
@@ -1561,6 +1715,7 @@ function buildBoxExtras(effective, declared, fontSize, rootFontSize, viewport, c
   }
   const animationRaw = effective.get('animation');
   const transitionRaw = effective.get('transition');
+  const originRaw = effective.get('transform-origin');
   const extras = {
     objectFit,
     objectPosition,
@@ -1572,6 +1727,10 @@ function buildBoxExtras(effective, declared, fontSize, rootFontSize, viewport, c
     animation: animationRaw === undefined ? null : animationRaw,
     transition: transitionRaw === undefined ? null : transitionRaw,
   };
+  if (originRaw !== undefined) {
+    const parsedOrigin = parseTransformOrigin(originRaw);
+    if (parsedOrigin !== null) extras.transformOrigin = parsedOrigin;
+  }
   if (textStroke !== null && textStroke !== undefined) extras.textStroke = textStroke;
   return extras;
 }
@@ -1980,7 +2139,7 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
         if (layer.type === 'gradient') {
           const grad = layer.gradient;
           const hasLengthStop = grad.stops.some((stop) => stop.length !== undefined);
-          if (!hasLengthStop) {
+          if (!hasLengthStop && grad.type !== 'conic') {
             const handle = internGradient(table, grad);
             writeStyleU32(rec, STYLE_U32.GRAD_REF, handle);
           }
@@ -2180,6 +2339,26 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
   };
 }
 
+function normalizeKeyframeBlock(block) {
+  if (!block || typeof block !== 'object' || typeof block.name !== 'string' || !block.name.trim()) return null;
+  if (!Array.isArray(block.frames) || block.frames.length === 0) return null;
+  const frames = [];
+  for (const frame of block.frames) {
+    if (!frame || typeof frame !== 'object') return null;
+    const offset = Number(frame.offset);
+    if (!Number.isFinite(offset) || offset < 0 || offset > 1) return null;
+    if (!frame.declarations || typeof frame.declarations !== 'object') return null;
+    const declarations = {};
+    for (const [prop, value] of Object.entries(frame.declarations)) {
+      if (typeof value !== 'string' && typeof value !== 'number') return null;
+      declarations[String(prop).toLowerCase()] = String(value);
+    }
+    if (Object.keys(declarations).length === 0) return null;
+    frames.push({ offset, declarations });
+  }
+  return { name: block.name.trim().toLowerCase(), frames };
+}
+
 function astComplexList(ast) {
   if (!ast || typeof ast !== 'object') return [];
   if (ast.kind === 'list' && Array.isArray(ast.selectors)) return ast.selectors;
@@ -2212,7 +2391,45 @@ export class StyleResolver {
     this._pseudoCache = new Map();
     this._tables = createSideTables();
     this._styles = null;
+    this._keyframes = new Map();
     this.stats = { recomputedCount: 0, cacheHitCount: 0 };
+  }
+
+  /**
+   * Replace the `@keyframes` registry. Accepts structured blocks
+   * (`[{ name, frames: [{ offset, declarations }] }]`, as produced by
+   * `parseKeyframes`) or one or more `@keyframes` CSS blocks as a string.
+   * Invalid entries are skipped; later blocks with the same name replace
+   * earlier ones. Empty input clears the registry.
+   * @param {Array<{name:string, frames:Array<{offset:number, declarations:object}>}>|string|null|undefined} blocks
+   */
+  setKeyframes(blocks) {
+    this._keyframes = new Map();
+    if (blocks === null || blocks === undefined) return this;
+    let list = blocks;
+    if (typeof blocks === 'string') {
+      const parsed = parseKeyframes(blocks);
+      list = parsed === null ? [] : parsed;
+    }
+    if (!Array.isArray(list)) return this;
+    for (const block of list) {
+      const normalized = normalizeKeyframeBlock(block);
+      if (normalized) this._keyframes.set(normalized.name, normalized.frames);
+    }
+    return this;
+  }
+
+  /**
+   * Read the captured frames for an animation name (case-insensitive).
+   * Returns the frames array (`[{ offset, declarations }]` with kebab-case
+   * string declarations) or null when the name is absent or malformed.
+   * @param {string} name
+   * @returns {Array<{offset:number, declarations:object}>|null}
+   */
+  getKeyframes(name) {
+    if (typeof name !== 'string' || !name.trim()) return null;
+    const frames = this._keyframes.get(name.trim().toLowerCase());
+    return frames === undefined ? null : frames;
   }
 
   /**
