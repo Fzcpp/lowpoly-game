@@ -128,10 +128,16 @@
  * Accepted container shapes:
  *   - an array (or Set) of descriptor records;
  *   - a Map keyed by origin node (or integer nodeId) whose values are a descriptor, an array of descriptors
- *     or a pseudo-keyed record `{ '::before'?: descriptor|descriptor[], '::after'?: ... }`;
+ *     or a pseudo-keyed record `{ '::before'?: descriptor|descriptor[], '::after'?: ... }`. In a
+ *     pseudo-keyed record, keys that are not `::before` / `::after` (e.g. `::placeholder`, `::marker`
+ *     entries of a broader pseudo dictionary) are skipped individually; recognized entries still paint;
  *   - one descriptor record;
  *   - a per-origin resolver function `(originNode)` returning any of the above (it is called once for each
- *     visited element; returned descriptors default their origin to that element).
+ *     visited element; returned descriptors default their origin to that element, while an explicit
+ *     `originNode` — node object or integer nodeId — is honored and painted at its own origin, so a
+ *     resolver may return a batch for other elements at any visited node).
+ * Descriptors for one origin may mix node-object and integer-nodeId `originNode` forms; both forms are
+ * merged per origin and sorted by `(order, input position)`.
  * Descriptor record contract:
  *   {
  *     originNode,        // originating element node, or integer nodeId (Map keys / resolver calls may supply
@@ -144,8 +150,10 @@
  *                        // an invalid (non-finite / unparseable) box falls back to the origin element's layout
  *                        // rect; a zero or negative-size box paints nothing (no box items and no content)
  *     content?,          // resolved text or CSS content string; a quoted CSS string literal (or adjacent
- *                        // literal sequence) is decoded once, `none` / `normal` / quote keywords /
- *                        // attr(...) / counter(...) / url(...) produce no text
+ *                        // literal sequence) is decoded once, `none` / `normal` / quote keywords and any
+ *                        // value carrying an attr(...) / counter(...) / url(...) function outside quotes
+ *                        // produce no text; already-resolved plain text is preserved as given (including
+ *                        // meaningful leading/trailing spaces)
  *     text?,             // explicit text override; non-empty text wins over content
  *     order?,            // finite sort key among descriptors of the same origin + pseudo; defaults to the
  *                        // descriptor's input position; equal keys tie-break by input position
@@ -2228,7 +2236,31 @@ const PSEUDO_DESCRIPTOR_KEYS = new Set([
 const PSEUDO_CONTENT_KEYWORDS = new Set([
   'none', 'normal', 'open-quote', 'close-quote', 'no-open-quote', 'no-close-quote',
 ]);
-const PSEUDO_UNRESOLVABLE_CONTENT = /^(?:attr|counter|counters|url)\s*\(/i;
+const PSEUDO_UNRESOLVABLE_FUNCTION = /\b(?:attr|counters?|url)\s*\(/i;
+
+// Returns `s` with string-literal spans blanked out, so unresolvable CSS content functions are
+// detected outside quotes without mistaking literal text such as `"counter(x)"` for a function.
+function pseudoContentOutsideQuotes(s) {
+  let out = '';
+  let i = 0;
+  while (i < s.length) {
+    const ch = s[i];
+    if (ch === '"' || ch === "'") {
+      const quote = ch;
+      i += 1;
+      while (i < s.length && s[i] !== quote) {
+        if (s[i] === '\\') i += 1;
+        i += 1;
+      }
+      i += 1;
+      out += ' ';
+      continue;
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
 
 /**
  * Pure: normalize a pseudo-element selector name to the supported paintable set (`'::before'` / `'::after'`).
@@ -2295,17 +2327,19 @@ function decodeCssContentStrings(text) {
   return sawString ? out : null;
 }
 
-// Resolves descriptor content/text into the text painted for a pseudo-element. Non-empty `text` wins;
-// a CSS string literal (or adjacent literals) is decoded once; keywords and unresolvable functions yield ''.
+// Resolves descriptor content/text into the text painted for a pseudo-element. Non-empty `text` wins.
+// A CSS string literal sequence is decoded once; keywords and content carrying an unresolvable
+// attr()/counter()/url() function outside quotes yield ''. Already-resolved plain text is preserved
+// as given (meaningful leading/trailing spaces), so only its emptiness test uses a trimmed copy.
 function normalizePseudoContent(content, text) {
   if (typeof text === 'string' && text.length > 0) return text;
   if (typeof content !== 'string') return '';
   const trimmed = content.trim();
   if (!trimmed) return '';
   if (PSEUDO_CONTENT_KEYWORDS.has(trimmed.toLowerCase())) return '';
-  if (PSEUDO_UNRESOLVABLE_CONTENT.test(trimmed)) return '';
-  const decoded = decodeCssContentStrings(trimmed);
-  return decoded !== null ? decoded : trimmed;
+  if (PSEUDO_UNRESOLVABLE_FUNCTION.test(pseudoContentOutsideQuotes(trimmed))) return '';
+  const decoded = decodeCssContentStrings(content);
+  return decoded !== null ? decoded : content;
 }
 
 function intersectScreenClip(a, b) {
@@ -2495,7 +2529,7 @@ export function buildRenderPlan(input = {}) {
     appendPseudoValue(pseudoInput, null, null, initialPseudoEntries);
     registerPseudoEntries(initialPseudoEntries);
   }
-  const pseudoInputActive = pseudoResolver !== null || pseudoByNode.size > 0 || pseudoByNodeId.size > 0;
+  let pseudoInputActive = pseudoResolver !== null || pseudoByNode.size > 0 || pseudoByNodeId.size > 0;
 
   const items = [];
   const boxes = [];
@@ -2668,12 +2702,15 @@ export function buildRenderPlan(input = {}) {
     }
     if (!isDescriptor) {
       if (keys.length === 0) return;
+      // Pseudo-keyed record: skip keys that are not ::before / ::after individually (e.g. a broader
+      // pseudo dictionary carrying ::placeholder / ::marker entries) instead of dropping valid pairs.
       const pairs = [];
       for (const key of keys) {
         const pseudo = normalizePseudoElementName(key);
-        if (pseudo === null) return;
+        if (pseudo === null) continue;
         pairs.push([pseudo, value[key]]);
       }
+      if (pairs.length === 0) return;
       for (const [pseudo, inner] of pairs) appendPseudoValue(inner, fallbackOrigin, pseudo, out);
       return;
     }
@@ -2727,41 +2764,63 @@ export function buildRenderPlan(input = {}) {
     return list.slice().sort((a, b) => (a.order - b.order) || (a.sequence - b.sequence));
   }
 
-  function pseudoBucketsFor(node) {
+  // Collects the descriptor buckets for `node` from both key forms. Descriptors may address the same
+  // origin by node object and by integer nodeId; the two forms are merged (never mutually exclusive)
+  // and sorted by (order, sequence) so cross-form descriptors keep deterministic order.
+  function mergedPseudoBuckets(node) {
+    const beforeList = [];
+    const afterList = [];
     const bucket = pseudoByNode.get(node) || null;
-    let beforeList = bucket ? bucket.before.slice() : [];
-    let afterList = bucket ? bucket.after.slice() : [];
-    if (!bucket) {
-      const id = nodeIdOf(node);
-      if (id >= 0) {
-        const idBucket = pseudoByNodeId.get(id) || null;
-        if (idBucket) {
-          beforeList = idBucket.before.slice();
-          afterList = idBucket.after.slice();
-        }
+    if (bucket) {
+      beforeList.push(...bucket.before);
+      afterList.push(...bucket.after);
+    }
+    const id = nodeIdOf(node);
+    if (id >= 0) {
+      const idBucket = pseudoByNodeId.get(id) || null;
+      if (idBucket) {
+        beforeList.push(...idBucket.before);
+        afterList.push(...idBucket.after);
       }
     }
+    return { beforeList, afterList, id };
+  }
+
+  function pseudoBucketsFor(node) {
+    const merged = mergedPseudoBuckets(node);
+    const beforeList = merged.beforeList;
+    const afterList = merged.afterList;
     if (pseudoResolver) {
       const produced = pseudoResolver(node);
       if (produced !== null && produced !== undefined) {
         const fresh = [];
         appendPseudoValue(produced, node, null, fresh);
-        const id = nodeIdOf(node);
+        // Resolver-produced entries register globally by their resolved origin: descriptors without an
+        // explicit originNode default to the queried node, while an explicit originNode (node object or
+        // integer nodeId) is honored and visited under its own origin instead of being filtered out.
         for (const entry of fresh) {
-          if (entry.originNode === node || (typeof entry.originNode === 'number' && entry.originNode === id)) {
+          const isHere = entry.originNode === node
+            || (typeof entry.originNode === 'number' && entry.originNode === merged.id);
+          if (isHere) {
             entry.originNode = node;
             (entry.pseudo === PSEUDO_BEFORE ? beforeList : afterList).push(entry);
+          } else {
+            registerPseudoEntries([entry]);
           }
         }
+        pseudoInputActive = true;
       }
     }
     if ((beforeList.length === 0) && (afterList.length === 0)) return null;
-    const resolveOrigin = (entry) => (typeof entry.originNode === 'number'
+    const resolvedBefore = beforeList.map((entry) => (typeof entry.originNode === 'number'
       ? { ...entry, originNode: node, styleReady: false, normalizedStyle: null }
-      : entry);
+      : entry));
+    const resolvedAfter = afterList.map((entry) => (typeof entry.originNode === 'number'
+      ? { ...entry, originNode: node, styleReady: false, normalizedStyle: null }
+      : entry));
     return {
-      before: sortPseudoEntries(beforeList).map(resolveOrigin),
-      after: sortPseudoEntries(afterList).map(resolveOrigin),
+      before: sortPseudoEntries(resolvedBefore),
+      after: sortPseudoEntries(resolvedAfter),
     };
   }
 

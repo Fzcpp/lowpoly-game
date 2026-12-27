@@ -1445,6 +1445,117 @@ test('createDrawRenderPlan and packRenderPlan handle pseudo boxes and pseudo bac
   assert.equal(drawPacked.buffer.every(Number.isFinite), true);
 });
 
+test('P2-1: mixing object and numeric originNode for one origin paints both descriptors', () => {
+  const { card, styleOf, layoutOf } = orderScene();
+  const build = (pseudoElements) => buildRenderPlan({
+    root: card, styleOf, layoutOf, viewport: DEFAULT_VP, pseudoElements,
+  });
+  const mixed = build([
+    { originNode: card, pseudo: '::before', style: { bgColor: [1, 0, 0, 1] }, layoutBox: tinyBox(0, 0, 4, 4) },
+    { originNode: card.nodeId, pseudo: '::after', style: { bgColor: [0, 1, 0, 1] }, layoutBox: tinyBox(1, 1, 4, 4) },
+  ]);
+  assert.deepEqual(
+    mixed.items.filter((i) => i.pseudo).map((i) => i.pseudo),
+    ['::before', '::after'],
+  );
+  const mixedMap = build(new Map([
+    [card, [{ pseudo: '::before', style: { bgColor: [1, 0, 0, 1] }, layoutBox: tinyBox(0, 0, 4, 4) }]],
+    [card.nodeId, [{ pseudo: '::after', style: { bgColor: [0, 1, 0, 1] }, layoutBox: tinyBox(1, 1, 4, 4) }]],
+  ]));
+  assert.deepEqual(
+    mixedMap.items.filter((i) => i.pseudo).map((i) => i.pseudo),
+    ['::before', '::after'],
+  );
+  const bothBefore = build([
+    { originNode: card, pseudo: '::before', style: { bgColor: [1, 0, 0, 1] }, layoutBox: tinyBox(0, 0, 4, 4), order: 2, content: 'obj' },
+    { originNode: card.nodeId, pseudo: '::before', style: { bgColor: [0, 1, 0, 1] }, layoutBox: tinyBox(1, 1, 4, 4), order: 1, content: 'num' },
+  ]);
+  assert.deepEqual(
+    bothBefore.items.filter((i) => i.pseudo === '::before' && i.role === 'pseudo-content').map((i) => i.text),
+    ['num', 'obj'],
+    'cross-form descriptors sort by (order, input position)',
+  );
+});
+
+test('P2-2: resolver descriptors with an explicit foreign originNode paint at that origin', () => {
+  const { card, c1, styleOf, layoutOf } = orderScene();
+  const base = { root: card, styleOf, layoutOf, viewport: DEFAULT_VP };
+  const staticPlan = buildRenderPlan({
+    ...base,
+    pseudoElements: [{ originNode: card, pseudo: '::before', style: { bgColor: [1, 0, 0, 1] } }],
+  });
+  const resolverPlan = buildRenderPlan({
+    ...base,
+    pseudoElements: (node) => (node === card
+      ? [{ originNode: card, pseudo: '::before', style: { bgColor: [1, 0, 0, 1] } }]
+      : null),
+  });
+  assert.deepEqual(
+    resolverPlan.items.filter((i) => i.pseudo).map((i) => [i.pseudo, i.nodeId]),
+    staticPlan.items.filter((i) => i.pseudo).map((i) => [i.pseudo, i.nodeId]),
+  );
+  const descendantPlan = buildRenderPlan({
+    ...base,
+    pseudoElements: (node) => (node === card
+      ? [{ originNode: c1.nodeId, pseudo: '::after', style: { bgColor: [0, 0, 1, 1] }, layoutBox: tinyBox(6, 6, 3, 3) }]
+      : null),
+  });
+  const descendantPseudo = descendantPlan.items.filter((i) => i.pseudo);
+  assert.equal(descendantPseudo.length, 1);
+  assert.equal(descendantPseudo[0].nodeId, c1.nodeId);
+  assert.equal(descendantPseudo[0].pseudo, '::after');
+});
+
+test('P2-3: pseudo-keyed records skip unknown pseudo keys individually', () => {
+  const { card, styleOf, layoutOf } = orderScene();
+  const base = { root: card, styleOf, layoutOf, viewport: DEFAULT_VP };
+  const plan = buildRenderPlan({
+    ...base,
+    pseudoElements: new Map([[card, {
+      '::placeholder': null,
+      '::before': { style: { bgColor: [1, 0, 0, 1] }, layoutBox: tinyBox(0, 0, 4, 4) },
+      '::marker': { style: { bgColor: [0, 0, 1, 1] } },
+      '::after': { style: { bgColor: [0, 1, 0, 1] }, layoutBox: tinyBox(1, 1, 4, 4) },
+    }]]),
+  });
+  assert.deepEqual(
+    plan.items.filter((i) => i.pseudo).map((i) => i.pseudo),
+    ['::before', '::after'],
+  );
+  const recordOnly = buildRenderPlan({
+    ...base,
+    pseudoElements: new Map([[card, { '::placeholder': { style: { bgColor: [1, 0, 0, 1] } } }]]),
+  });
+  assert.equal(recordOnly.items.some((i) => i.pseudo), false, 'a record with no ::before/::after key paints nothing');
+});
+
+test('P2-3: content preserves plain-text whitespace and detects mixed unresolvable functions', () => {
+  const scene = singleCardScene();
+  const planFor = (pseudo) => buildRenderPlan({
+    root: scene.card,
+    styleOf: scene.styleOf,
+    layoutOf: scene.layoutOf,
+    viewport: DEFAULT_VP,
+    pseudoElements: [{
+      originNode: scene.card,
+      pseudo: '::before',
+      style: { color: [1, 1, 1, 1] },
+      layoutBox: tinyBox(),
+      ...pseudo,
+    }],
+  });
+  const textOf = (pseudo) => {
+    const items = planFor(pseudo).items;
+    return items.length === 0 ? null : items[0].text;
+  };
+  assert.equal(textOf({ content: '• ' }), '• ', 'trailing space of resolved plain text is meaningful');
+  assert.equal(textOf({ content: ' lead' }), ' lead');
+  assert.equal(textOf({ content: '"Step " counter(step)' }), null, 'unresolvable function after a literal yields no text');
+  assert.equal(textOf({ content: 'counter(step) ")"' }), null);
+  assert.equal(textOf({ content: '"counter(step)"' }), 'counter(step)', 'function-looking text inside quotes stays literal');
+  assert.equal(textOf({ content: '"a" "b"' }), 'ab', 'adjacent literal sequence still decodes');
+});
+
 test('runtime forwards deps.pseudoElements to the render plan and leaves absent behavior unchanged', () => {
   const run = (pseudoElements) => {
     const textNode = { nodeType: 3, nodeId: 20, textContent: '' };
