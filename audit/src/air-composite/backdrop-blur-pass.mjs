@@ -17,9 +17,26 @@
  *   2. runs the existing blur chain (`blur-snapshot-chain`, dual-kawase by default or separable
  *      gaussian) with `blurPx = item.blur * blurScale`;
  *   3. composites (`rounded-mask-composite-back`) back over `region` on the target framebuffer
- *      using the rounded-rect SDF coverage mask (per-corner `radius` scaled and clamped to half
- *      the region size, anti-aliased in `BACKDROP_COMPOSITE_FRAGMENT`) and `u_opacity = opacity`
+ *      using the item's supported coverage mask (per-corner `radius` scaled and clamped to half
+ *      the region size for rounded-rect; polygon / inset / circle / ellipse geometry from the
+ *      item's `mask` / `resolvedClipPath` / polygon `clipPath` at the same scale, see
+ *      `normalizeBackdropMask` in `blur.mjs`; all anti-aliased in
+ *      `BACKDROP_COMPOSITE_FRAGMENT`) and `u_opacity = opacity`
  *      with premultiplied `(ONE, ONE_MINUS_SRC_ALPHA)` blending.
+ *   Resolved clip geometry is in layout (absolute, unscrolled) coords while
+ *   `bounds` is the scroll-subtracted screen rect (M769 P2-1): geometry is
+ *   shifted by `-scroll` (from `plan.viewport.scrollX/scrollY` or per-call
+ *   `scrollX/scrollY`, CSS px) before scaling, or the mask paints offset by
+ *   exactly the scroll amount. A polygon over the 64-point shader bound
+ *   (`MAX_MASK_POINTS`) degrades per-item (M769 P2-5): that item is skipped
+ *   with reason `mask-polygon-too-large` and the rest still composite —
+ *   every other invalid mask still fails the whole pass closed. Dual input
+ *   paths (M769 P2-4): `plan.items` and `plan.backdropBlurs` are the same
+ *   items; `backdropBlurs` mirrors built by render-plan carry only
+ *   `{ nodeId, itemIndex, bounds, rect, radius, blur, opacity, ... }` (no
+ *   mask fields), so a bare `backdropBlurs` input composites the legacy
+ *   rounded-rect mask — supply `resolvedClipPath`/`mask` on the mirror
+ *   entries for masked compositing.
  * Because each item snapshots the live target when its turn runs, later items see the already
  * composited result of earlier items (deterministic sequential compositing). If the host draws
  * UI in a single batch after composite, pass `sourceTexture` for a pre-captured backdrop, or
@@ -47,6 +64,8 @@ import {
   runBackdropPass,
   normalizeRadii,
   normalizeTintColor,
+  normalizeBackdropMask,
+  MAX_MASK_POINTS,
 } from './blur.mjs';
 import { createFboPool } from './fbo-pool.mjs';
 
@@ -99,6 +118,18 @@ export const BACKDROP_BLUR_PASS_ORDER = Object.freeze([
   'snapshot-bounds-from-current-target',
   'blur-snapshot-chain',
   'rounded-mask-composite-back',
+]);
+
+// Backed mask kinds for the composite-back step (M769): rounded-rect (the
+// legacy radii SDF), polygon, inset, circle and ellipse are all supported;
+// anything else fails closed at normalize time. See `normalizeBackdropMask`
+// in blur.mjs.
+export const BACKDROP_SUPPORTED_MASK_TYPES = Object.freeze([
+  'rounded-rect',
+  'polygon',
+  'inset',
+  'circle',
+  'ellipse',
 ]);
 
 /**
@@ -468,6 +499,56 @@ function parseRadii(rawRadius, width, height, scale) {
   );
 }
 
+// Resolve the clip mask for one item (M769). Precedence mirrors paint:
+// `item.mask` (explicit mask geometry) wins, then the resolved concrete
+// `item.resolvedClipPath`, then a `polygon` `item.clipPath` whose points are
+// already absolute numbers (unit-less resolved records use plain { x, y }
+// numbers; symbolic length records fail closed in normalizeBackdropMask).
+// Returns the blur.mjs normalized shape scaled by `scale`, or null for the
+// legacy rounded-rect radii mask. Failures are structured INVALID_ITEM —
+// except a polygon over the 64-point shader bound, which returns
+// `{ oversize: true, pointCount, mask }` so the caller can skip just this
+// item (M769 P2-5) instead of blanking every backdrop panel.
+// `itemMaskOffset` carries the scroll shift (CSS px): resolvedClipPath and
+// absolute polygon clipPath are layout coords, so they shift by `-scroll`;
+// an explicit `item.mask` may already be in screen coords — it shifts only
+// when `item.maskLayoutCoords === true`.
+function parseItemMask(item, scale, label, itemMaskOffset) {
+  const candidates = [];
+  if (item.mask !== undefined && item.mask !== null) {
+    candidates.push({ value: item.mask, layout: item.maskLayoutCoords === true });
+  }
+  if (item.resolvedClipPath !== undefined && item.resolvedClipPath !== null) {
+    candidates.push({ value: item.resolvedClipPath, layout: true });
+  }
+  if (item.clipPath !== undefined && item.clipPath !== null
+    && typeof item.clipPath === 'object' && item.clipPath.type === 'polygon') {
+    candidates.push({ value: item.clipPath, layout: true });
+  }
+  if (candidates.length === 0) return null;
+  const { value: candidate, layout } = candidates[0];
+  const offset = layout && itemMaskOffset
+    ? { offsetX: itemMaskOffset.x || 0, offsetY: itemMaskOffset.y || 0 }
+    : undefined;
+  try {
+    return normalizeBackdropMask(candidate, scale, offset);
+  } catch (err) {
+    const message = err && err.message ? err.message : String(err);
+    const points = candidate && typeof candidate === 'object' ? candidate.points : undefined;
+    const pointCount = points && typeof points.length === 'number' ? points.length : null;
+    if (candidate && candidate.type === 'polygon' && pointCount !== null && pointCount > MAX_MASK_POINTS) {
+      return { oversize: true, pointCount, mask: candidate, reason: 'mask-polygon-too-large', message };
+    }
+    throw createBackdropBlurPassError(
+      BACKDROP_BLUR_ERROR_CODES.INVALID_ITEM,
+      `${label}: unsupported or invalid clip mask: ${message}`,
+      { mask: candidate },
+      err,
+      err && err.name === 'TypeError' ? TypeError : RangeError,
+    );
+  }
+}
+
 function parseTintColor(value, code) {
   try {
     return normalizeTintColor(value);
@@ -786,6 +867,43 @@ function resolveTargetViewport(gl, viewportInput, scale, label) {
   return { viewport: null, width: 0, height: 0, explicit: false };
 }
 
+// Scroll shift for resolved mask geometry (M769 P2-1): layout-coord
+// resolvedClipPath/polygon clipPath must shift by -scroll into the screen
+// frame of `bounds`. Sources in priority order: explicit call options
+// (`scrollX/scrollY` or `maskOffsetX/maskOffsetY`), then the plan viewport
+// (`viewport.scrollX/scrollY`, as render-plan emits). Returns null when
+// neither is present (zero scroll). Non-finite values fail closed.
+function maskOffsetFromSources(callOpts, viewportInput) {
+  const pick = (obj, keys) => {
+    if (!obj || typeof obj !== 'object') return null;
+    for (const key of keys) {
+      const value = obj[key];
+      if (value !== undefined && value !== null) {
+        const n = Number(value);
+        if (!Number.isFinite(n)) {
+          throw createBackdropBlurPassError(
+            BACKDROP_BLUR_ERROR_CODES.INVALID_OPTIONS,
+            `${key} must be a finite number, got ${String(value)}`,
+            { [key]: value },
+            undefined,
+            RangeError,
+          );
+        }
+        return n;
+      }
+    }
+    return null;
+  };
+  let x = pick(callOpts, ['scrollX', 'maskOffsetX']);
+  let y = pick(callOpts, ['scrollY', 'maskOffsetY']);
+  if ((x === null || y === null) && viewportInput && typeof viewportInput === 'object' && !Array.isArray(viewportInput) && !ArrayBuffer.isView(viewportInput)) {
+    if (x === null) x = pick(viewportInput, ['scrollX']);
+    if (y === null) y = pick(viewportInput, ['scrollY']);
+  }
+  if (x === null && y === null) return null;
+  return { x: x === null ? 0 : x, y: y === null ? 0 : y };
+}
+
 function computeRegionFromItem(item, context) {
   const {
     scale = 1,
@@ -862,24 +980,38 @@ function computeRegionFromItem(item, context) {
     ? item.radius
     : (item.backdrop && item.backdrop.radius !== undefined ? item.backdrop.radius : 0);
   const radii = parseRadii(rawRadius, radiiRefW, radiiRefH, scale);
+  // M769: validated even for skipped items so a bad mask fails closed before
+  // any GL work; the normalized shape rides along to the composite-back step.
+  // Scroll shift (P2-1): resolved geometry is layout coords; `bounds` is the
+  // screen rect, so shift by -scroll before scaling.
+  const parsedMask = parseItemMask(item, scale, label, context.maskOffset || null);
+  const maskOversize = Boolean(parsedMask && parsedMask.oversize);
+  const mask = maskOversize ? null : parsedMask;
+  const maskSkipReason = maskOversize ? 'mask-polygon-too-large' : null;
+  const skipped = skipForRegion || maskOversize;
+  const finalReason = skipForRegion ? reason : maskSkipReason;
   const blurPx = blurCss * blurScale;
 
   return {
     bounds: boundsCss,
     boundsTarget: scaledBounds,
     clipRect: clipRectTarget,
-    region: skipForRegion ? [0, 0, 0, 0] : region,
-    rect: skipForRegion ? [0, 0, 0, 0] : region.slice(),
+    region: skipped ? [0, 0, 0, 0] : region,
+    rect: skipped ? [0, 0, 0, 0] : region.slice(),
     radius: radii,
     radii: radii.slice(),
+    mask,
+    maskType: mask ? mask.type : 'rounded-rect',
+    maskOversize,
+    maskPointCount: maskOversize ? parsedMask.pointCount : (mask && mask.type === 'polygon' ? mask.points.length : null),
     blurCss,
     blurPx,
     blur: blurPx,
     opacity,
     algorithm: normalizeAlgorithm(item.algorithm !== undefined ? item.algorithm : algorithm),
     levels: normalizeLevels(item.levels !== undefined ? item.levels : levels),
-    skipped: skipForRegion,
-    reason,
+    skipped,
+    reason: finalReason,
   };
 }
 
@@ -925,6 +1057,7 @@ export function computeBackdropBlurRegion(item, options = {}) {
     viewportHeight: vpH,
     algorithm: opts.algorithm !== undefined ? opts.algorithm : 'kawase',
     levels: opts.levels !== undefined ? opts.levels : 2,
+    maskOffset: maskOffsetFromSources(opts, vpInput),
   });
   return {
     bounds: geo.bounds.slice(),
@@ -935,6 +1068,10 @@ export function computeBackdropBlurRegion(item, options = {}) {
     clampedRect: geo.region.slice(),
     radius: geo.radius.slice(),
     radii: geo.radius.slice(),
+    mask: geo.mask ? JSON.parse(JSON.stringify(geo.mask)) : null,
+    maskType: geo.maskType,
+    maskOversize: Boolean(geo.maskOversize),
+    maskPointCount: geo.maskPointCount !== undefined && geo.maskPointCount !== null ? geo.maskPointCount : null,
     blurPx: geo.blurPx,
     blur: geo.blurPx,
     opacity: geo.opacity,
@@ -955,6 +1092,10 @@ function makeSkippedItemResult(item, itemIndex, order, geo) {
     region: geo.region.slice(),
     rect: geo.region.slice(),
     radius: geo.radius.slice(),
+    mask: geo.mask ? JSON.parse(JSON.stringify(geo.mask)) : null,
+    maskType: geo.maskType,
+    maskOversize: Boolean(geo.maskOversize),
+    maskPointCount: geo.maskPointCount !== undefined && geo.maskPointCount !== null ? geo.maskPointCount : null,
     blurPx: geo.blurPx,
     blur: geo.blurPx,
     opacity: geo.opacity,
@@ -1245,6 +1386,10 @@ export function createBackdropBlurPass(options = {}) {
         : resolveTargetViewport(gl, vpInput, scales.scale, 'apply');
       result.viewport = vpInfo.viewport ? vpInfo.viewport.slice() : null;
 
+      const maskOffset = maskOffsetFromSources(
+        callOpts,
+        extractedVpUsable ? extracted.viewport : vpInput,
+      );
       const prepared = [];
       for (let idx = 0; idx < precomputed.length; idx += 1) {
         const { item, itemIndex, itemForRegion } = precomputed[idx];
@@ -1259,6 +1404,7 @@ export function createBackdropBlurPass(options = {}) {
             viewportHeight: vpInfo.height,
             algorithm: callAlgorithm,
             levels,
+            maskOffset,
           }),
         });
       }
@@ -1315,6 +1461,10 @@ export function createBackdropBlurPass(options = {}) {
           region: geo.region.slice(),
           rect: geo.region.slice(),
           radius: geo.radius.slice(),
+          mask: geo.mask ? JSON.parse(JSON.stringify(geo.mask)) : null,
+          maskType: geo.maskType,
+          maskOversize: Boolean(geo.maskOversize),
+          maskPointCount: geo.maskPointCount !== undefined && geo.maskPointCount !== null ? geo.maskPointCount : null,
           blurPx: geo.blurPx,
           blur: geo.blurPx,
           opacity: geo.opacity,
@@ -1345,6 +1495,10 @@ export function createBackdropBlurPass(options = {}) {
           scaledBounds: geo.boundsTarget.slice(),
           radius: geo.radius.slice(),
           radii: geo.radius.slice(),
+          mask: geo.mask ? JSON.parse(JSON.stringify(geo.mask)) : null,
+          maskType: geo.maskType,
+          maskOversize: Boolean(geo.maskOversize),
+          maskPointCount: geo.maskPointCount !== undefined && geo.maskPointCount !== null ? geo.maskPointCount : null,
           blurPx: geo.blurPx,
           blur: geo.blurPx,
           blurCss: geo.blurCss,
