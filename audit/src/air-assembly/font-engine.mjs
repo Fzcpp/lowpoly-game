@@ -34,7 +34,7 @@
 import { createFontShaper } from '../air-font/font-shaper.mjs';
 import { createGlyphAtlas, emitGlyphQuads as emitGlyphQuadsImpl } from '../air-font/glyph-atlas.mjs';
 import { layoutText as layoutTextImpl } from '../air-font/text-layout.mjs';
-import { parseFontFamilyList } from '../air-font-stack/index.mjs';
+import { parseFontFamilyList, fontHasCodePoint } from '../air-font-stack/index.mjs';
 import { AIR_ASSEMBLY_ERROR, airAssemblyError, errorMessage } from './errors.mjs';
 import { trackAtlasMutations } from './atlas-tracker.mjs';
 import { createMultiFaceResolver, normalizeFontFaceOptions } from './font-faces.mjs';
@@ -138,6 +138,46 @@ export function parseFamilyListInput(value) {
 function positiveNumber(value, fallback) {
   const n = safeNumber(value, NaN);
   return Number.isFinite(n) && n > 0 ? n : fallback;
+}
+
+// CSS font-weight coercion for descriptor requests: 'normal' -> 400, 'bold' -> 700, numeric
+// strings parse, variable-font ranges ('100 900') take their low bound. Anything else defaults
+// to 400 (never bold). Kept in sync with font-faces.mjs clampFontWeight / resources.mjs.
+export function normalizeRequestedFontWeight(value, fallback = 400) {
+  const fb = Number.isFinite(safeNumber(fallback, NaN)) && fallback > 0 ? fallback : 400;
+  try {
+    if (typeof value === 'string') {
+      const text = value.trim().toLowerCase();
+      if (text === 'normal') return 400;
+      if (text === 'bold') return 700;
+      if (text === 'bolder') return 700;
+      if (text === 'lighter') return 300;
+      if (text === '') return fb;
+      const first = text.split(/\s+/)[0];
+      const n = Number(first);
+      if (Number.isFinite(n) && n > 0) return n > 1000 ? 1000 : n;
+      return fb;
+    }
+    if (typeof value === 'number') {
+      if (!Number.isFinite(value) || value <= 0) return fb;
+      return value > 1000 ? 1000 : value;
+    }
+    if (Array.isArray(value)) {
+      for (const entry of safeArrayValues(value)) return normalizeRequestedFontWeight(entry, fb);
+      return fb;
+    }
+  } catch (_weightError) {
+    return fb;
+  }
+  return fb;
+}
+
+function requestedWeightOf(styleLike, keyA, keyB, fallback) {
+  const a = safeGet(styleLike, keyA, undefined);
+  if (a !== undefined && a !== null && a !== '') return normalizeRequestedFontWeight(a, 400);
+  const b = safeGet(styleLike, keyB, undefined);
+  if (b !== undefined && b !== null && b !== '') return normalizeRequestedFontWeight(b, 400);
+  return fallback;
 }
 
 function nonNegInt(value, fallback) {
@@ -259,6 +299,8 @@ export function fontDescriptorFromStyle(style, defaultFamily = 'font', defaultSi
   const familyList = safeGet(s, 'familyList', undefined);
   if (isNonEmptyArray(fontFamilyList)) rawFamily = fontFamilyList;
   else if (isNonEmptyArray(familyList)) rawFamily = familyList;
+  else if (typeof fontFamilyList === 'string' && fontFamilyList.trim() !== '') rawFamily = fontFamilyList;
+  else if (typeof familyList === 'string' && familyList.trim() !== '') rawFamily = familyList;
   else {
     const fontFamilyCss = safeGet(s, 'fontFamilyCss', undefined);
     const familyCss = safeGet(s, 'familyCss', undefined);
@@ -279,12 +321,7 @@ export function fontDescriptorFromStyle(style, defaultFamily = 'font', defaultSi
     rawSizePx !== undefined ? rawSizePx : (rawFontSizePx !== undefined ? rawFontSizePx : (rawFontSize !== undefined ? rawFontSize : defaultSizePx)),
     defaultSizePx,
   );
-  const rawWeight = safeGet(s, 'weight', undefined);
-  const rawFontWeight = safeGet(s, 'fontWeight', undefined);
-  const weight = positiveNumber(
-    rawWeight !== undefined ? rawWeight : (rawFontWeight !== undefined ? rawFontWeight : 400),
-    400,
-  );
+  const weight = requestedWeightOf(s, 'weight', 'fontWeight', 400);
   const styleValue = safeGet(s, 'style', undefined);
   const fontStyleValue = safeGet(s, 'fontStyle', undefined);
   const rawStyle = typeof styleValue === 'string' && styleValue
@@ -327,7 +364,7 @@ export function createAssemblyFontEngine(options = {}) {
     options.defaultFontSizePx !== undefined ? options.defaultFontSizePx : options.fontSizePx,
     16,
   );
-  const defaultWeight = positiveNumber(options.defaultFontWeight, 400);
+  const defaultWeight = normalizeRequestedFontWeight(options.defaultFontWeight, 400);
   const defaultStyle = typeof options.defaultFontStyle === 'string' && options.defaultFontStyle
     ? options.defaultFontStyle
     : 'normal';
@@ -510,6 +547,8 @@ export function createAssemblyFontEngine(options = {}) {
     const familyList = safeGet(fontLike, 'familyList', undefined);
     if (isNonEmptyArray(fontFamilyList)) return fontFamilyList;
     if (isNonEmptyArray(familyList)) return familyList;
+    if (typeof fontFamilyList === 'string' && fontFamilyList.trim() !== '') return fontFamilyList.trim();
+    if (typeof familyList === 'string' && familyList.trim() !== '') return familyList.trim();
     const fontFamilyCss = safeGet(fontLike, 'fontFamilyCss', undefined);
     const familyCss = safeGet(fontLike, 'familyCss', undefined);
     if (typeof fontFamilyCss === 'string' && fontFamilyCss.trim() !== '') return fontFamilyCss.trim();
@@ -554,7 +593,102 @@ export function createAssemblyFontEngine(options = {}) {
     if (picked !== null && picked !== undefined) {
       return { face: picked, covered: multiResolver.coverageOf(picked, cp) !== false };
     }
+    const rescued = pickSymbolRescueFace(chain, cp);
+    if (rescued) return { face: rescued, covered: true };
     return { face: chain[0] ?? null, covered: false };
+  }
+
+  // Symbol rescue: code points no chain face covers (e.g. U+2661 WHITE HEART SUIT missing from a
+  // Latin primary and from the CJK fallback) may still be covered by another registered face
+  // outside the requested chain — typically a system symbol face such as 'Segoe UI Symbol'.
+  // Only faces proven to cover the code point (built-in cmap read) rescue; unknown coverage
+  // never overrides a chain face, and a face already in the chain is never re-picked here.
+  // The rescue is deliberately narrow: it only fires for symbol/heart-style code points
+  // (Dingbats U+2700..U+27BF, Miscellaneous Symbols U+2600..U+26FF, arrows block, geometric
+  // shapes, and the legacy symbol ranges) that real primary fonts commonly lack while a symbol
+  // face covers distinctly. CJK ideographs and other text code points keep the exact chain
+  // contract (an explicitly truncated CSS family list must not silently gain CJK metrics).
+  const faceCoversByCmapCache = new WeakMap();
+  function faceCoversByCmap(face, cp) {
+    if (!face || typeof face !== 'object' || typeof face.bytes === 'undefined') return false;
+    let byCp = faceCoversByCmapCache.get(face);
+    if (!byCp) {
+      byCp = new Map();
+      faceCoversByCmapCache.set(face, byCp);
+    }
+    if (byCp.has(cp)) return byCp.get(cp);
+    let covered = false;
+    try {
+      const bytes = toBytes(safeGet(face, 'bytes', undefined));
+      if (bytes && bytes.byteLength > 0) {
+        const faceIndex = nonNegInt(safeGet(face, 'faceIndex', undefined), 0);
+        covered = fontHasCodePoint(bytes, cp, faceIndex) === true;
+      }
+    } catch (_cmapError) {
+      covered = false;
+    }
+    byCp.set(cp, covered);
+    return covered;
+  }
+
+  function isSymbolRescueCodePoint(cp) {
+    if (typeof cp !== 'number' || !Number.isInteger(cp)) return false;
+    return (
+      (cp >= 0x2000 && cp <= 0x206f) // general punctuation (includes variation selectors' neighbors)
+      || (cp >= 0x2100 && cp <= 0x214f) // letterlike symbols
+      || (cp >= 0x2190 && cp <= 0x21ff) // arrows
+      || (cp >= 0x2200 && cp <= 0x22ff) // mathematical operators
+      || (cp >= 0x2300 && cp <= 0x23ff) // miscellaneous technical
+      || (cp >= 0x2460 && cp <= 0x24ff) // enclosed alphanumerics
+      || (cp >= 0x2500 && cp <= 0x257f) // box drawing
+      || (cp >= 0x2580 && cp <= 0x259f) // block elements
+      || (cp >= 0x25a0 && cp <= 0x25ff) // geometric shapes
+      || (cp >= 0x2600 && cp <= 0x26ff) // miscellaneous symbols (heart suits live here)
+      || (cp >= 0x2700 && cp <= 0x27bf) // dingbats
+      || (cp >= 0x2900 && cp <= 0x297f) // arrows-B
+      || (cp >= 0x2b00 && cp <= 0x2bff) // misc symbols and arrows
+      || (cp >= 0xf000 && cp <= 0xf8ff) // private use (icon fonts)
+    );
+  }
+
+  const SYMBOL_FACE_NAME_RE = /symbol|emoji|dingbat|icons?/i;
+
+  function isSymbolLikeFace(face) {
+    const family = safeGet(face, 'family', undefined);
+    const fontFamily = safeGet(face, 'fontFamily', undefined);
+    const name = typeof family === 'string' && family ? family : (typeof fontFamily === 'string' ? fontFamily : '');
+    return SYMBOL_FACE_NAME_RE.test(name);
+  }
+
+  function pickSymbolRescueFace(chain, cp) {
+    if (!multiFace || !Array.isArray(multiFace.faces)) return null;
+    if (!isSymbolRescueCodePoint(cp)) return null;
+    const requestedWeight = 400;
+    let facesSnapshot;
+    try {
+      facesSnapshot = multiFace.faces.slice();
+    } catch (_facesError) {
+      return null;
+    }
+    let best = null;
+    let bestScore = null;
+    for (let i = 0; i < facesSnapshot.length; i += 1) {
+      const candidate = facesSnapshot[i];
+      if (!candidate || typeof candidate !== 'object') continue;
+      if (Array.isArray(chain) && chain.includes(candidate)) continue;
+      if (!faceCoversByCmap(candidate, cp)) continue;
+      const weight = normalizeRequestedFontWeight(safeGet(candidate, 'weight', undefined), 400);
+      // Prefer symbol-named faces (Segoe UI Symbol / emoji / icon faces) over incidental
+      // coverage from some other registered face; then closest weight; then declaration order.
+      const score = [isSymbolLikeFace(candidate) ? 0 : 1, Math.abs(weight - requestedWeight), i];
+      if (bestScore === null
+        || score[0] < bestScore[0]
+        || (score[0] === bestScore[0] && (score[1] < bestScore[1] || (score[1] === bestScore[1] && score[2] < bestScore[2])))) {
+        best = candidate;
+        bestScore = score;
+      }
+    }
+    return best;
   }
 
   // Resolves the chain of registered faces for a font descriptor (requested family list first,
@@ -609,42 +743,70 @@ export function createAssemblyFontEngine(options = {}) {
     const spec = fontDescriptorFromStyle(input, defaultFamily, defaultSizePx);
     const rawFamily = familyListInputOf(input);
     const requested = firstFontFamilyName(rawFamily !== undefined ? rawFamily : '');
+    // Never let a hostile descriptor getter escape resolveRasterFont: fall back to the
+    // canonical spec (default family at the requested weight) for the copy step.
+    function rasterCopy(patch) {
+      const out = safePlainCopy(input, null);
+      for (const key of Object.keys(patch)) {
+        try {
+          Object.defineProperty(out, key, { value: patch[key], enumerable: true, writable: true, configurable: true });
+        } catch (_defineError) {
+          // Hostile copy target: the canonical fields below still apply.
+        }
+      }
+      return out;
+    }
+    const inputSizePx = safeGet(input, 'sizePx', undefined);
+    const resolvedSizePx = inputSizePx !== undefined ? inputSizePx : spec.sizePx;
     if (!faceOpened) {
-      if (!requested || input.family === requested) return input;
-      return { ...input, family: requested };
+      if (!requested || safeGet(input, 'family', undefined) === requested) return input;
+      return rasterCopy({ family: requested });
     }
     if (multiResolver) {
       const chain = multiResolver.chainFor(rawFamily !== undefined ? rawFamily : spec.family, spec.weight, spec.style);
       if (chain.length === 0) {
         if (requested && passThroughUnknownFamily) {
-          if (input.family === requested) return input;
-          return { ...input, family: requested, sizePx: input.sizePx !== undefined ? input.sizePx : spec.sizePx };
+          if (safeGet(input, 'family', undefined) === requested) return input;
+          return rasterCopy({ family: requested, sizePx: resolvedSizePx });
         }
-        if (input.family === defaultFamily) return input;
-        return { ...input, family: defaultFamily, sizePx: input.sizePx !== undefined ? input.sizePx : spec.sizePx };
+        if (safeGet(input, 'family', undefined) === defaultFamily) return input;
+        return rasterCopy({ family: defaultFamily, sizePx: resolvedSizePx });
       }
-      const chosen = codePoint !== undefined && codePoint !== null
+      let chosen = codePoint !== undefined && codePoint !== null
         ? (multiResolver.pickCovering(chain, codePoint) || chain[0])
         : chain[0];
-      const inputWeight = input.weight !== undefined && input.weight !== null ? Number(input.weight) : 400;
-      const inputStyle = typeof input.style === 'string' && input.style ? input.style.toLowerCase() : 'normal';
-      if (input.family === chosen.family && inputWeight === chosen.weight && inputStyle === chosen.style) {
+      if (codePoint !== undefined && codePoint !== null) {
+        const cpNow = normalizeFaceCodePoint(codePoint);
+        if (cpNow !== null && chosen && multiResolver.coverageOf(chosen, cpNow) === false) {
+          const rescued = pickSymbolRescueFace(chain, cpNow);
+          if (rescued) chosen = rescued;
+        }
+      }
+      const inputWeight = requestedWeightOf(input, 'weight', 'fontWeight', -1);
+      const rawInputStyle = safeGet(input, 'style', undefined);
+      const inputStyle = typeof rawInputStyle === 'string' && rawInputStyle ? rawInputStyle.toLowerCase() : 'normal';
+      // A descriptor that only carries the weight as a CSS string ('normal'/'bold'/'700' under
+      // fontWeight) must be rewritten with the numeric weight even when family/style already
+      // match: passthrough callers and the glyph rasterizer key on `weight`, and a string there
+      // used to select the wrong face bucket downstream (bold-like regular HUD text).
+      const weightIsCssString = typeof safeGet(input, 'weight', undefined) === 'string'
+        || typeof safeGet(input, 'fontWeight', undefined) === 'string';
+      if (!weightIsCssString && safeGet(input, 'family', undefined) === chosen.family && inputWeight === chosen.weight && inputStyle === chosen.style) {
         return input;
       }
-      return {
-        ...input,
+      return rasterCopy({
         family: chosen.family,
         weight: chosen.weight,
         style: chosen.style,
-        sizePx: input.sizePx !== undefined ? input.sizePx : spec.sizePx,
-      };
+        sizePx: resolvedSizePx,
+      });
     }
     let family;
     if (requested && hasRegisteredFamily(requested)) family = requested;
     else if (requested && passThroughUnknownFamily) family = requested;
     else family = defaultFamily;
-    if (input.family === family) return input;
-    return { ...input, family, sizePx: input.sizePx !== undefined ? input.sizePx : spec.sizePx };
+    if (safeGet(input, 'family', undefined) === family) return input;
+    return rasterCopy({ family, sizePx: resolvedSizePx });
   }
 
   let metricsProvider;
@@ -658,7 +820,11 @@ export function createAssemblyFontEngine(options = {}) {
       getAdvance(face, codePoint) {
         const { spec, chain } = multiChainFor(face);
         const cp = normalizeFaceCodePoint(codePoint);
-        const chosen = (cp !== null ? multiResolver.pickCovering(chain, cp) : null) || chain[0] || null;
+        let chosen = (cp !== null ? multiResolver.pickCovering(chain, cp) : null) || chain[0] || null;
+        if (chosen && cp !== null && multiResolver.coverageOf(chosen, cp) === false) {
+          const rescued = pickSymbolRescueFace(chain, cp);
+          if (rescued) chosen = rescued;
+        }
         if (!chosen) return shaper.getAdvance(resolveFaceSpec(face), codePoint);
         return shaper.getAdvance(multiResolver.descriptorOf(chosen, spec.sizePx), codePoint);
       },
@@ -718,9 +884,14 @@ export function createAssemblyFontEngine(options = {}) {
         }
         const leftCp = normalizeFaceCodePoint(leftCodePoint);
         const rightCp = normalizeFaceCodePoint(rightCodePoint);
-        const leftFace = (leftCp !== null ? multiResolver.pickCovering(chain, leftCp) : null) || chain[0];
+        let leftFace = (leftCp !== null ? multiResolver.pickCovering(chain, leftCp) : null) || chain[0];
+        if (leftFace && leftCp !== null && multiResolver.coverageOf(leftFace, leftCp) === false) {
+          const rescued = pickSymbolRescueFace(chain, leftCp);
+          if (rescued) leftFace = rescued;
+        }
         if (rightCp !== null) {
-          const rightFace = multiResolver.pickCovering([leftFace], rightCp);
+          const rightFace = multiResolver.pickCovering([leftFace], rightCp)
+            || (multiResolver.coverageOf(leftFace, rightCp) === false ? pickSymbolRescueFace(chain, rightCp) : null);
           if (rightFace !== leftFace) return 0;
         }
         const k = shaper.getKern(multiResolver.descriptorOf(leftFace, spec.sizePx), leftCodePoint, rightCodePoint);
