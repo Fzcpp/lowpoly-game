@@ -71,6 +71,33 @@ test('createElement rejects empty/null/whitespace-containing names instead of si
   assert.equal(d.createElement('my-el').tagName, 'MY-EL');
 });
 
+test('createElement/createElementNS still throw InvalidCharacterError when the host has no global DOMException', () => {
+  const d = setup();
+  const saved = globalThis.DOMException;
+  assert.equal(typeof saved, 'function', 'test env provides DOMException to remove');
+  delete globalThis.DOMException;
+  try {
+    assert.equal(globalThis.DOMException, undefined);
+    for (const bad of ['', null, 'div div']) {
+      assert.throws(
+        () => d.createElement(bad),
+        (err) => err && err.name === 'InvalidCharacterError' && err.name !== 'ReferenceError',
+        `createElement(${String(bad)}) must throw InvalidCharacterError without a host DOMException`,
+      );
+    }
+    assert.throws(
+      () => d.createElementNS('http://www.w3.org/2000/svg', ''),
+      (err) => err && err.name === 'InvalidCharacterError' && err.name !== 'ReferenceError',
+      "createElementNS(SVG_NS, '') must throw InvalidCharacterError without a host DOMException",
+    );
+    // Valid names are unaffected by the missing global.
+    assert.equal(d.createElement('div').tagName, 'DIV');
+  } finally {
+    globalThis.DOMException = saved;
+  }
+  assert.equal(globalThis.DOMException, saved, 'DOMException restored after the test');
+});
+
 test('createTextNode coerces data to a string (null/undefined become empty) and sets ownerDocument', () => {
   const d = setup();
   assert.equal(d.createTextNode('hi').data, 'hi');

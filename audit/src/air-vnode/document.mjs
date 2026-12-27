@@ -64,6 +64,16 @@ function coerceDouble(value) {
   try { return Number(value); } catch { return NaN; }
 }
 
+/** InvalidCharacterError 抛出：宿主有 DOMException 时用之，否则退化为同名 Error（wx 等无 DOMException 全局的环境）。 */
+function throwInvalidCharacterError(apiName, name) {
+  const message = `Failed to execute '${apiName}' on 'Document': The string '${name}' is not a valid element name.`;
+  const HostDOMException = globalThis.DOMException;
+  if (typeof HostDOMException === 'function') throw new HostDOMException(message, 'InvalidCharacterError');
+  const err = new Error(message);
+  err.name = 'InvalidCharacterError';
+  throw err;
+}
+
 /**
  * 解码结果归一化（与 nodes.mjs 的 normalizeDecodedImage 同口径）：{ image, width, height, src }。
  * 解码结果没有 image 句柄时以结果对象本身为句柄（宿主预解码的原始句柄如 ImageBitmap
@@ -227,7 +237,7 @@ export class VirtualDocument extends VNode {
     // 避免 createElement() 悄悄变成 <div>。
     const name = tag == null ? '' : String(tag);
     if (!name || /[\t\n\f\r />]/.test(name)) {
-      throw new DOMException(`Failed to execute 'createElement' on 'Document': The string '${name}' is not a valid element name.`, 'InvalidCharacterError');
+      throwInvalidCharacterError('createElement', name);
     }
     const el = new VElement(name);
     el.ownerDocument = this;
@@ -236,7 +246,7 @@ export class VirtualDocument extends VNode {
   createElementNS(ns, tag) {
     const rawTag = tag == null ? '' : String(tag);
     if (!rawTag || /[\t\n\f\r />]/.test(rawTag)) {
-      throw new DOMException(`Failed to execute 'createElementNS' on 'Document': The string '${rawTag}' is not a valid element name.`, 'InvalidCharacterError');
+      throwInvalidCharacterError('createElementNS', rawTag);
     }
     const namespace = ns == null ? '' : String(ns).trim();
     const isSvg = namespace === SVG_NS;
