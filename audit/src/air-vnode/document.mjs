@@ -236,6 +236,10 @@ export class VirtualDocument extends VNode {
     if (node.nodeType === 1) {
       const id = node._attrs.get('id');
       if (id) this._trackIdNode(id, node);
+      // `<template>` 内容惰性（M614）：内容元素不进文档 id 索引，直到经
+      // content 视图挂出（appendChild 摘除时走正常登记路径）前不可被
+      // getElementById 命中。template 元素自身的 id 仍登记。
+      if (node._tagLower === 'template') return;
     }
     for (const c of node.childNodes || []) this._registerSubtree(c);
   }
@@ -244,6 +248,7 @@ export class VirtualDocument extends VNode {
     if (node.nodeType === 1) {
       const id = node._attrs.get('id');
       if (id) this._untrackIdNode(id, node);
+      if (node._tagLower === 'template') return;
     }
     for (const c of node.childNodes || []) this._unregisterSubtree(c);
   }
@@ -251,8 +256,19 @@ export class VirtualDocument extends VNode {
     if (oldId && oldId !== newId) this._untrackIdNode(oldId, node);
     if (newId) {
       // 仅当节点已接入文档树时登记；未接入的节点等挂载时再登记。
-      if (this.contains(node)) this._trackIdNode(newId, node);
+      // template 内容惰性（M614）：内容元素即便 setAttribute('id') 也不登记，
+      // 直到经 content 视图摘出挂入真实树（_registerSubtree 正常路径登记）。
+      if (this.contains(node) && !this._inTemplateContent(node)) this._trackIdNode(newId, node);
     }
+  }
+  /** 节点是否位于某 `<template>` 内容子树内（经 content 视图的 parentNode 链判定）。 */
+  _inTemplateContent(node) {
+    let cur = node && node.parentNode;
+    while (cur) {
+      if (cur.nodeType === 11 && cur.parentNode && cur.parentNode._tagLower === 'template') return true;
+      cur = cur.parentNode;
+    }
+    return false;
   }
   _rebuildIdIndex() {
     this._idIndex.clear();

@@ -13,6 +13,8 @@
  * 编译结果按选择器字符串缓存；仅文档级单 `#id` querySelector 走 id 索引快路径
  * （getElementById 结果复核 id 属性；querySelectorAll 与元素作用域查询恒走树遍历，
  * 重复 id 与克隆模板场景与 DOM 树扫描语义一致）。
+ * `<template>` 内容惰性（M614）：文档/祖先作用域查询跳过 template 子树，
+ * 仅 template 自身作用域与其 content 视图可查到内容元素。
  */
 import { parseClassList } from './helpers.mjs';
 
@@ -611,11 +613,20 @@ function matchesComplexAt(el, parts, idx, scopeRoot) {
 export function matchesAnyGroup(el, groups, scopeRoot) {
   return groups.some((parts) => matchesComplexAt(el, parts, parts.length - 1, scopeRoot));
 }
+/**
+ * 收集作用域内的元素（文档序）。`<template>` 内容是惰性的：其子节点位于
+ * template.content 视图下，浏览器中文档/祖先作用域的查询与 getElementsBy*
+ * 均不可见；仅当查询根本身就是 template（或其 content 视图）时才走入其子树。
+ * 实现上：根即 template 时正常遍历；遍历途中遇到的嵌套 template 只登记
+ * template 元素自身、不进入其子节点（其内容须经 template.content 查询）。
+ */
 export function collectElements(root, includeRoot) {
   const out = [];
   const walk = (node, includeSelf) => {
     if (includeSelf && isElement(node)) out.push(node);
-    if (node && node.childNodes) {
+    // content 视图（nodeType 11）的 childNodes 即 template.childNodes，照常遍历。
+    const skipChildren = node && node.nodeType === 1 && node._tagLower === 'template' && node !== root;
+    if (!skipChildren && node && node.childNodes) {
       for (const c of node.childNodes) {
         if (isElement(c)) out.push(c);
         walk(c, false);

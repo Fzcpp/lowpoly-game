@@ -34,8 +34,15 @@
  * - `<template>` 的 `content` 是指向自身 `childNodes` 的 DocumentFragment 视图
  *   （含 ownerDocument）：`template.innerHTML =` 写入该视图，`template.content.*`
  *   查询/插入直达同一批子节点；模板为 inert 容器，`appendChild`/`insertBefore`/
- *   `replaceChildren`/`append`/`prepend` 及 `textContent` 写入都落到视图子节点而非
- *   模板本体。`innerHTML` 读在已接入时返回模板内容序列化；克隆深拷贝内容。
+ *   `removeChild`/`replaceChild`/`replaceChildren`/`append`/`prepend` 及
+ *   `textContent` 写入都落到视图子节点而非模板本体（M614：remove/replace 委托视图）。
+ *   文档/祖先作用域查询与 id 索引跳过 template 内容（query.mjs/document.mjs）；
+ *   `innerHTML` 读在已接入时返回模板内容序列化；克隆深拷贝内容。
+ * - `focus()`/`blur()` 只发不冒泡的 focus/blur 本体（M614 评估后保留）：
+ *   air-input 桥已为其驱动的焦点合成 focusin/focusout 并明确约定外部
+ *   `node.focus()/blur()` 不由桥合成对偶（bridge.mjs 焦点节 + M581 测试锁定），
+ *   若 vnode 层再发对偶将与桥路径双发、破坏该契约；外部调用的冒泡对偶留待
+ *   桥/vnode 协同任务（见 audit/out/undefined/report.md E3）。
  * - void 元素可经 DOM 挂载子节点（容错、与 Parsed void 相同）：`appendChild` 等不
  *   拒绝；但序列化改为保留可见子内容（`<br>x</br>`）而非静默丢弃，`outerHTML`/
  *   `innerHTML` 不再丢失刚插入的文本/元素子节点（M599 G11 文档化容错；
@@ -731,12 +738,16 @@ export class VNode {
     return node;
   }
   removeChild(child) {
+    const _tpl = templateViewOf(this);
+    if (_tpl && child && child.parentNode === _tpl) return _tpl.removeChild(child);
     if (!child || child.parentNode !== this) throw new TypeError('node is not a child of this node');
     this._detachChild(child);
     return child;
   }
   replaceChild(newNode, oldChild) {
     assertNodeArg(newNode, 'replaceChild argument');
+    const _tpl = templateViewOf(this);
+    if (_tpl && oldChild && oldChild.parentNode === _tpl) return _tpl.replaceChild(newNode, oldChild);
     if (!oldChild || oldChild.parentNode !== this) throw new TypeError('old child is not a child of this node');
     if (newNode === oldChild) return oldChild;
     const idx = this.childNodes.indexOf(oldChild);
