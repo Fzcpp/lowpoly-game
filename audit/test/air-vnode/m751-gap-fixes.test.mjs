@@ -413,17 +413,61 @@ test(':required/:optional/:read-only/:read-write scope to candidate families', (
   doc.body.innerHTML = '<input id="a"><input id="b" required><input id="c" disabled required>'
     + '<div id="d" required></div><input id="e" readonly><input id="f" type="hidden">'
     + '<input id="g" type="submit" required><select id="s" required></select>'
-    + '<textarea id="t"></textarea><button id="btn" required></button>';
+    + '<textarea id="t"></textarea><button id="btn" required></button>'
+    + '<input id="chk" type="checkbox"><input id="rad" type="radio">'
+    + '<input id="fil" type="file"><input id="img" type="image">'
+    + '<input id="rst" type="reset"><input id="but" type="button">'
+    + '<input id="dis" disabled><textarea id="tdis" disabled></textarea>'
+    + '<p id="ce" contenteditable>edit</p><p id="cefalse" contenteditable="false">no</p>'
+    + '<p id="plain">plain</p>';
   const ids = (sel) => doc.querySelectorAll(sel).map((el) => el.id);
   assert.deepEqual(ids(':required'), ['b', 'c', 's']);
-  assert.deepEqual(ids(':optional'), ['a', 'e', 't']);
-  assert.deepEqual(ids(':read-only'), ['e']);
-  assert.deepEqual(ids(':read-write'), ['a', 'b', 'c', 'g', 't']);
+  // :optional 与 :required 同候选族（input≠hidden/submit/reset/button/image、
+  // textarea、select；checkbox/radio/file 亦在候选内——HTML 规范下 checkable 控件
+  // 是 constraint-validation 候选，required 仅对 text-like 与 select/textarea 有意义，
+  // 但 :optional 无 required 时命中）。disabled 不改变 :optional 归属（dis/tdis 在内，
+  // c 因 required 不在内）。img(image) 因属 submit 族被排除。
+  assert.deepEqual(ids(':optional'), ['a', 'e', 't', 'chk', 'rad', 'fil', 'dis', 'tdis']);
+  // Selectors L4 §12.1.2（M751 r2 P2-1）：:read-write 只命中可编辑候选——
+  // 非 disabled/readonly 的 input（排除 hidden/checkbox/radio/file/submit/image/
+  // reset/button）、textarea 与 contenteditable=true；其余（含 disabled 的 c/dis/
+  // tdis、submit g、checkbox chk、普通 div/button/p）恒 :read-only。
+  assert.deepEqual(ids(':read-write'), ['a', 'b', 't', 'ce']);
+  for (const id of ['c', 'dis', 'tdis', 'g', 'chk', 'rad', 'fil', 'img', 'rst', 'but', 'f', 'e', 'd', 'btn', 's', 'cefalse', 'plain']) {
+    assert.equal(doc.getElementById(id).matches(':read-write'), false, `${id} :read-write`);
+    assert.equal(doc.getElementById(id).matches(':read-only'), true, `${id} :read-only`);
+  }
+  for (const id of ['a', 'b', 't', 'ce']) {
+    assert.equal(doc.getElementById(id).matches(':read-write'), true, `${id} :read-write`);
+    assert.equal(doc.getElementById(id).matches(':read-only'), false, `${id} :read-only`);
+  }
   assert.equal(doc.getElementById('e').matches(':read-only'), true);
   assert.equal(doc.getElementById('a').matches(':read-write'), true);
   assert.equal(doc.getElementById('d').matches(':required'), false);
   assert.equal(doc.getElementById('d').matches(':optional'), false);
   assert.equal(doc.getElementById('btn').matches(':required'), false);
+  // contenteditable 继承：true 祖先内的子孙默认可编辑，false 关闭；子孙显式 true 可在 false 内复开。
+  const doc2 = createVirtualDocument();
+  doc2.body.innerHTML = '<div id="host" contenteditable><span id="kid">x</span>'
+    + '<span id="off" contenteditable="false"><span id="nested">y</span>'
+    + '<span id="back" contenteditable="true">z</span></span></div>'
+    + '<fieldset disabled><div id="infset" contenteditable>w</div></fieldset>';
+  assert.equal(doc2.getElementById('host').matches(':read-write'), true);
+  assert.equal(doc2.getElementById('kid').matches(':read-write'), true); // 继承 true
+  assert.equal(doc2.getElementById('off').matches(':read-write'), false);
+  assert.equal(doc2.getElementById('off').matches(':read-only'), true);
+  assert.equal(doc2.getElementById('nested').matches(':read-only'), true); // 继承 false
+  assert.equal(doc2.getElementById('back').matches(':read-write'), true); // false 内显式 true 复开
+  assert.equal(doc2.getElementById('infset').matches(':read-write'), true); // disabled fieldset 不影响 contenteditable
+  // _pseudo 注入仍强制命中且互斥（与 :checked/:disabled 既有口径）。
+  const forced = doc.createElement('input');
+  forced._pseudo.add('read-write');
+  assert.equal(forced.matches(':read-write'), true);
+  assert.equal(forced.matches(':read-only'), false);
+  const forcedRo = doc.getElementById('a');
+  forcedRo._pseudo.add('read-only');
+  assert.equal(forcedRo.matches(':read-only'), true);
+  assert.equal(forcedRo.matches(':read-write'), false);
 });
 
 test('perf guard: form named lookups stay linear', () => {

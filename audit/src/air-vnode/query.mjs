@@ -493,6 +493,46 @@ function isDisableable(el) {
   const tag = el && typeof el._tagLower === 'string' ? el._tagLower : String((el && el.tagName) || '').toLowerCase();
   return DISABLEABLE_TAGS.has(tag);
 }
+// M751 r2（复核 P2-1）：:read-write 只命中可编辑候选——非 disabled 的
+// input（UA 样式规则排除 hidden/checkbox/radio/file/submit/image/reset/button，
+// 对应 HTML「readonly` 属性不适用」类型族）/textarea 与 contenteditable=true 元素；
+// 其余元素（含 disabled 与 readonly 候选、checkbox/submit 等不可编辑类型）
+// 恒为 :read-only（Selectos L4 §12.1.2 / MDN :read-only「:read-only 与
+// :not(:read-write) 等价」）。但伪态注入（_pseudo）仍可强制命中（与
+// :checked/:disabled 同口径），且 :read-only/:read-write 互斥——显式注入一侧
+// 时另一侧不命中（内容可编辑性以环境伪类为准时与注入一致）。
+const READ_WRITE_EXCLUDED_INPUT_TYPES = new Set([
+  'hidden', 'checkbox', 'radio', 'file', 'submit', 'image', 'reset', 'button',
+]);
+function inputTypeOf(el) {
+  const raw = el && el._attrs ? el._attrs.get('type') : undefined;
+  const v = raw === undefined ? 'text' : String(raw).toLowerCase();
+  // 与 nodes 的 inputEffectiveType 同口径：非关键字回退 text。
+  const KEYWORDS = [
+    'hidden', 'text', 'search', 'tel', 'url', 'email', 'password', 'date', 'month',
+    'week', 'time', 'datetime-local', 'number', 'range', 'color', 'checkbox',
+    'radio', 'file', 'submit', 'image', 'reset', 'button',
+  ];
+  return KEYWORDS.includes(v) ? v : 'text';
+}
+/** contenteditable 属性状态：'true'（含空串/true 关键字）/ 'false' / 'inherit'（缺失或非法值）。 */
+function contentEditableState(el) {
+  if (!hasAttr(el, 'contenteditable')) return 'inherit';
+  const v = String(readAttr(el, 'contenteditable') ?? '').toLowerCase();
+  if (v === '' || v === 'true') return 'true';
+  if (v === 'false') return 'false';
+  return 'inherit';
+}
+/** 元素自身（或最近 contenteditable 祖先）是否处于 true 态（M751 r2，:read-write 内容可编辑面）。 */
+function isContentEditableTrue(el) {
+  let cur = el;
+  while (cur && cur.nodeType === 1) {
+    const st = contentEditableState(cur);
+    if (st !== 'inherit') return st === 'true';
+    cur = cur.parentNode;
+  }
+  return false;
+}
 function matchesPseudo(el, p, scopeRoot) {
   if (p.name === 'not') return !matchesCompound(el, p.arg, scopeRoot);
   if (p.name === 'first-child') { const sibs = elementSiblings(el); return sibs[0] === el; }
@@ -542,8 +582,8 @@ function matchesPseudo(el, p, scopeRoot) {
   if (p.name === 'enabled') return isDisableable(el) && !isDisabled(el);
   // M751: :required/:optional 只命中可校验候选族（input 非 hidden/submit/reset/
   // button/image、textarea、select；button 不在内），:read-only/:read-write
-  // 只命中 input（非 hidden）/textarea。伪态注入（_pseudo）仍可强制命中，
-  // 与 :checked/:disabled 同口径；disabled 本身不改变 :required 归属。
+  // 按 Selectors L4 §12.1.2 可编辑性分（见下方分支）。伪态注入（_pseudo）仍可
+  // 强制命中，与 :checked/:disabled 同口径；disabled 本身不改变 :required 归属。
   if (p.name === 'required') {
     if (hasPseudo(el, 'required')) return true;
     if (!hasAttr(el, 'required')) return false;
@@ -565,16 +605,24 @@ function matchesPseudo(el, p, scopeRoot) {
     return !(hasPseudo(el, 'required') || hasAttr(el, 'required'));
   }
   if (p.name === 'read-only' || p.name === 'read-write') {
-    if (hasPseudo(el, p.name)) return true;
+    // M751 r2：先判可编辑性（:read-write 候选），:read-only 为其补集
+    // （disabled/readonly 候选、checkbox/submit 等不可编辑类型、普通元素）。
+    // 显式 _pseudo 注入仍强制命中对应一侧，且两侧互斥。
+    if (hasPseudo(el, 'read-write')) return p.name === 'read-write';
+    if (hasPseudo(el, 'read-only')) return p.name === 'read-only';
+    let writable = false;
     const t = el._tagLower;
-    let candidate = t === 'textarea';
-    if (t === 'input') {
-      const it = String((el._attrs && el._attrs.get('type')) || 'text').toLowerCase();
-      candidate = it !== 'hidden';
+    if (t === 'textarea') {
+      writable = !hasAttr(el, 'readonly') && !isDisabled(el);
+    } else if (t === 'input') {
+      const it = inputTypeOf(el);
+      writable = !READ_WRITE_EXCLUDED_INPUT_TYPES.has(it) && !hasAttr(el, 'readonly') && !isDisabled(el);
+    } else if (isContentEditableTrue(el)) {
+      // contenteditable 元素在 disabled fieldset 内仍可编辑（无 disabled 语义），
+      // 故此处不查 isDisabled；仅祖先 false 态关闭可编辑（inherit 链已在 helper 内解析）。
+      writable = true;
     }
-    if (!candidate) return false;
-    const ro = hasAttr(el, 'readonly');
-    return p.name === 'read-only' ? ro : !ro;
+    return p.name === 'read-write' ? writable : !writable;
   }
   if (p.name === 'focus' || p.name === 'focus-visible') {
     if (hasPseudo(el, p.name)) return true;
