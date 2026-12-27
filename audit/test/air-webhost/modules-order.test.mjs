@@ -437,6 +437,60 @@ test('syntax error in a dependency module records a structured module-syntax err
   env.host.dispose();
 });
 
+test('dynamic import on a disposed host rejects MODULE_EVALUATE_ERROR and never throws synchronously', async () => {
+  const tracker = trackUnhandledRejections();
+  const html = [
+    '<html><body>',
+    '<script>window.__ready = true;</script>',
+    scriptForModule("window.__dynImport = (specifier) => import(specifier); window.__preloaded = import('./lazy.mjs');"),
+    '</body></html>',
+  ].join('');
+  const env = await runHtml(html, {
+    files: {
+      'https://example.com/app/lazy.mjs': "window.__lazyRuns = (window.__lazyRuns || 0) + 1; export const v = 42;",
+    },
+  });
+  assert.equal(env.summary.failed, 0, JSON.stringify(env.summary.errors.map((e) => e.message)));
+  const bridge = env.win.__importModuleDynamically;
+  assert.equal(typeof bridge, 'function');
+  const ns = await bridge('./lazy.mjs');
+  assert.equal(ns.v, 42);
+  assert.equal((await env.win.__preloaded).v, 42);
+  assert.equal(env.win.__lazyRuns, 1);
+  env.host.dispose();
+
+  const loadedBefore = env.loaded.length;
+  function probe(thunk) {
+    try {
+      const p = thunk();
+      return Promise.resolve(p).then(
+        (value) => ({ outcome: 'resolved', value }),
+        (error) => ({ outcome: 'rejected', error }),
+      );
+    } catch (error) {
+      return Promise.resolve({ outcome: 'sync-throw', error });
+    }
+  }
+  const results = await Promise.all([
+    probe(() => bridge('./lazy.mjs')),
+    probe(() => bridge('./never-loaded.mjs')),
+    probe(() => env.win.__dynImport('./lazy.mjs')),
+  ]);
+  for (const [i, res] of results.entries()) {
+    assert.equal(res.outcome, 'rejected', `probe ${i} must reject the import() promise, not ${res.outcome} synchronously`);
+    assert.equal(res.error.code, MODULE_ERROR_CODES.EVALUATE, `probe ${i}`);
+    assert.match(res.error.message, /host has been disposed/);
+  }
+  assert.equal(results[0].error.importerUrl, BASE);
+  assert.equal(results[0].error.specifier, './lazy.mjs');
+  assert.equal(results[2].error.specifier, './lazy.mjs');
+  assert.equal(env.loaded.length, loadedBefore, 'disposed dynamic imports must not fetch');
+  assert.equal(env.win.__lazyRuns, 1, 'disposed dynamic imports must not re-evaluate');
+  await tracker.settle();
+  assert.deepEqual(tracker.seen, []);
+  env.host.dispose();
+});
+
 test('syntax error in a passthrough module entry is reported through the error channel without unhandled rejection', async () => {
   const tracker = trackUnhandledRejections();
   const env = await runHtml([
