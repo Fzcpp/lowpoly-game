@@ -273,6 +273,7 @@
 
 import {
   ALIGN,
+  AUX_NONE,
   BOX_SIZING,
   DISPLAY,
   FLEX_DIRECTION,
@@ -289,6 +290,7 @@ import {
   readStyleI32,
   readStyleU32,
 } from '../air-contracts/style-contract.mjs';
+import { resolveTransformPercentMatrix } from '../air-style/resolver.mjs';
 
 export const LAYOUT_ENGINE_SOURCE = 'js';
 export const LAYOUT_EPS = 1e-6;
@@ -311,6 +313,7 @@ export const LAYOUT_SPEC = Object.freeze({
   gridAutoRepeat: 'M844: repeat(auto-fill|auto-fit) counts from container available width/height + min track size + gap, capped at GRID_MAX_TRACKS per axis',
   gridStyleVia: 'options.getGridStyle',
   remBaseVia: 'options.getRootFontSize|options.rootFontSize|root FONT_SIZE',
+  transformPercentVia: 'M922: StyleRecord TRANSFORM_REF -> options.sideTables.transforms (array/Map/object/function shapes): a {matrix,pctW,pctH} record resolves its % translates against the element border box and the resolved translation shifts the laid-out subtree records (pure-translation matrices only; LayoutBox gains resolvedTransform when a % translate applied); string-node transforms never shift layout boxes',
   autoMarginsVia: 'options.getMarginAuto|NaN margin slots|style string fields',
   whitespaceCollapse: 'collapsed-whitespace-text-nodes-skipped',
   inlineTextWrap: 'measureTextRun.maxWidth|line-break-fallback',
@@ -1070,6 +1073,85 @@ function getSnapshot(env, record) {
     env.snapshots.set(record, snap);
   }
   return snap;
+}
+
+// ---------------------------------------------------------------------------
+// M922 transform percentage translates（声明 own border-box 为百分比基准）
+// ---------------------------------------------------------------------------
+// Style resolution cannot fold `%` translate lengths: CSS Transforms L1
+// §5.2 resolves them against the element's own border-box width/height,
+// which only layout knows. The resolver therefore interns such lists as
+// `{ matrix, pctW, pctH }` records (absolute parts composed, percentage
+// parts kept as translation-column coefficient vectors) behind
+// TRANSFORM_REF. Layout resolves the record against the final border box
+// and, when the resolved matrix is a pure translation, shifts the whole
+// subtree record span by (tx, ty) — children, lines and padding boxes
+// ride along exactly like a relative-position offset — exposing the
+// resolved matrix on the LayoutBox as `resolvedTransform` (the same
+// finalization pattern as sticky metadata). Non-translation matrices
+// (rotate/scale/skew/matrix with linear terms) never move layout boxes:
+// they stay paint-time transforms, but the resolved matrix is still
+// published so paint can prefer it over the raw side-table record. Hosts
+// that do not pass `options.sideTables` (or a `getSideTables` hook) keep
+// the historical behavior: no layout shift and no resolvedTransform, so
+// existing layout consumers are unaffected. All reads are fail-soft:
+// throwing getters, hostile side tables and malformed records resolve to
+// "no percent transform" instead of failing the layout pass.
+
+function transformSideEntryAt(env, ref) {
+  const table = env.transformSideTables;
+  if (!table || typeof table !== 'object') return undefined;
+  try {
+    if (Array.isArray(table) || ArrayBuffer.isView(table)) return table[ref];
+    if (typeof table.get === 'function') return table.get(ref);
+    if (Object.prototype.hasOwnProperty.call(table, ref)) return table[ref];
+  } catch (_sideEntryError) {
+    return undefined;
+  }
+  return undefined;
+}
+
+function percentTransformRecordOf(env, record) {
+  if (record == null || typeof record !== 'object') return null;
+  let ref;
+  try {
+    ref = readStyleU32(record, STYLE_U32.TRANSFORM_REF);
+  } catch (_refError) {
+    return null;
+  }
+  if (typeof ref !== 'number' || !Number.isFinite(ref) || ref < 0 || ref === AUX_NONE) return null;
+  const entry = transformSideEntryAt(env, ref);
+  if (!entry || typeof entry !== 'object') return null;
+  // A plain 6-number array carries no percentage parts (the resolver's
+  // non-enumerable zero vectors included); only the record shape — or an
+  // array with real enumerable coefficient vectors — qualifies.
+  let hasPct = false;
+  try {
+    const pw = entry.pctW;
+    const ph = entry.pctH;
+    const live = (v) => Array.isArray(v) && (Number(v[0]) !== 0 || Number(v[1]) !== 0);
+    hasPct = live(pw) || live(ph);
+  } catch (_pctError) {
+    return null;
+  }
+  return hasPct ? entry : null;
+}
+
+function resolvedPercentTransformOf(env, record, boxW, boxH) {
+  const entry = percentTransformRecordOf(env, record);
+  if (!entry) return null;
+  let resolved = null;
+  try {
+    resolved = resolveTransformPercentMatrix(entry, boxW, boxH);
+  } catch (_resolveError) {
+    return null;
+  }
+  if (!resolved) return null;
+  return resolved;
+}
+
+function isPureTranslationMatrix(m) {
+  return m[0] === 1 && m[1] === 0 && m[2] === 0 && m[3] === 1;
 }
 
 function edgesOf(S) {
@@ -6929,6 +7011,21 @@ function layoutElement(env, node, S, input) {
   const pbY = ignoreBoxProps ? box.y : box.y + E.borT;
   box.paddingBox = [box.x + E.borL, pbY, pbW, pbH];
 
+  // M922: resolve %-bearing translate records against the final border
+  // box. Pure translations shift the whole subtree span (including the
+  // padding box just computed, so absolutely-positioned descendants laid
+  // out below against it land in visual space); other matrices stay
+  // paint-time transforms and only publish `resolvedTransform`.
+  if (env.speculativeDepth === 0 && env.transformSideTables) {
+    const resolved = resolvedPercentTransformOf(env, env.getStyle(node), box.w, box.h);
+    if (resolved) {
+      box.resolvedTransform = resolved;
+      if (isPureTranslationMatrix(resolved) && (resolved[4] !== 0 || resolved[5] !== 0)) {
+        shiftRecords(env, startIdx, resolved[4], resolved[5]);
+      }
+    }
+  }
+
   if (frame.pendingAbs.length) {
     for (let i = 0; i < frame.pendingAbs.length; i++) {
       const pend = frame.pendingAbs[i];
@@ -7092,6 +7189,7 @@ function finalizeRecords(env) {
     };
     if (rec.scrollWidth !== undefined) out.scrollWidth = rec.scrollWidth;
     if (rec.ellipsis) out.ellipsis = true;
+    if (rec.resolvedTransform) out.resolvedTransform = rec.resolvedTransform.slice();
     nodes.set(node, out);
   }
   for (let i = 0; i < pseudoRecs.length; i++) {
@@ -7181,6 +7279,27 @@ function performLayout(env, rootNode, options) {
   env.getTableSpan = typeof opts.getTableSpan === 'function' ? opts.getTableSpan : null;
   env.tableStyleCache = new Map();
   env.tableSpanCache = new Map();
+  // M922: host side tables for TRANSFORM_REF %-records. Accepted channels,
+  // in order: options.sideTables.transforms / .transform (object or
+  // function returning one), options.getSideTables() returning the same.
+  // Read once per pass, fail-soft (throwing hooks yield no table).
+  env.transformSideTables = null;
+  {
+    let tables = null;
+    try {
+      const raw = typeof opts.getSideTables === 'function' ? opts.getSideTables() : opts.sideTables;
+      tables = typeof raw === 'function' ? raw() : raw;
+    } catch (_sideTablesError) {
+      tables = null;
+    }
+    try {
+      if (tables && typeof tables === 'object') {
+        env.transformSideTables = tables.transforms !== undefined ? tables.transforms : tables.transform;
+      }
+    } catch (_sideTableFieldError) {
+      env.transformSideTables = null;
+    }
+  }
   env.pseudoEnabled = !!(env.getPseudoStyle || env.getPseudoBox);
   env.pseudoChildrenCache = new Map();
   const baseGetStyle = resolveBaseGetStyle(opts);
@@ -7282,6 +7401,8 @@ export function createJsLayout(options = {}) {
     defaultGetFlexOrder: typeof opts.getFlexOrder === 'function' ? opts.getFlexOrder : null,
     defaultGetTableStyle: typeof opts.getTableStyle === 'function' ? opts.getTableStyle : null,
     defaultGetTableSpan: typeof opts.getTableSpan === 'function' ? opts.getTableSpan : null,
+    defaultSideTables: opts.sideTables !== undefined ? opts.sideTables : null,
+    defaultGetSideTables: typeof opts.getSideTables === 'function' ? opts.getSideTables : null,
   };
 
   function layoutTree(rootNode, callOptions = {}) {
@@ -7301,6 +7422,11 @@ export function createJsLayout(options = {}) {
     env.getTableStyle = typeof callOpts.getTableStyle === 'function' ? callOpts.getTableStyle : baseEnv.defaultGetTableStyle;
     env.getTableSpan = typeof callOpts.getTableSpan === 'function' ? callOpts.getTableSpan : baseEnv.defaultGetTableSpan;
     const mergedOpts = Object.assign({}, callOpts);
+    // M922: per-call side tables win over engine-level defaults.
+    if (callOpts.sideTables === undefined && typeof callOpts.getSideTables !== 'function') {
+      if (baseEnv.defaultGetSideTables) mergedOpts.getSideTables = baseEnv.defaultGetSideTables;
+      else if (baseEnv.defaultSideTables !== null) mergedOpts.sideTables = baseEnv.defaultSideTables;
+    }
     if (mergedOpts.rootFontSize === undefined && baseEnv.defaultRootFontSize !== undefined) {
       mergedOpts.rootFontSize = baseEnv.defaultRootFontSize;
     }
