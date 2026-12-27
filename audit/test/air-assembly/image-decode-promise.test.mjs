@@ -386,6 +386,102 @@ test('M984 createImageResourceLoader.createImageElement routes through the assem
   await assert.rejects(unbacked.decode(), (err) => err.name === 'EncodingError');
 });
 
+test('M984 loader.createImageElement honours explicit decodeImage/loader over the assembly decoder', async () => {
+  let assemblyCalls = 0;
+  const activeLoader = createImageResourceLoader({
+    descriptors: normalizeImageDescriptors(['hero.png']),
+    platform: {
+      decodeImage: async () => {
+        assemblyCalls += 1;
+        return { image: {}, width: 48, height: 24 };
+      },
+    },
+    texturePipeline: { createImageTexture: () => {} },
+  });
+
+  // Explicit decodeImage wins (review r1 P2-1: was silently ignored).
+  let decodeImageCalls = 0;
+  const byDecodeImage = activeLoader.createImageElement({
+    decodeImage: async () => {
+      decodeImageCalls += 1;
+      return { image: {}, width: 7, height: 7 };
+    },
+  });
+  byDecodeImage.src = 'hero.png';
+  await byDecodeImage.decode();
+  assert.equal(decodeImageCalls, 1);
+  assert.equal(assemblyCalls, 0);
+  assert.equal(byDecodeImage.naturalWidth, 7);
+
+  // Explicit loader ({ decodeImage } / { load } shapes and bare function) wins.
+  let loaderCalls = 0;
+  const byLoaderObject = activeLoader.createImageElement({
+    loader: {
+      decodeImage: async () => {
+        loaderCalls += 1;
+        return { image: {}, width: 9, height: 9 };
+      },
+    },
+  });
+  byLoaderObject.src = 'hero.png';
+  await byLoaderObject.decode();
+  assert.equal(loaderCalls, 1);
+  assert.equal(assemblyCalls, 0);
+  assert.equal(byLoaderObject.naturalWidth, 9);
+
+  const byLoaderLoad = activeLoader.createImageElement({
+    loader: { load: async () => ({ image: {}, width: 11, height: 11 }) },
+  });
+  byLoaderLoad.src = 'hero.png';
+  await byLoaderLoad.decode();
+  assert.equal(byLoaderLoad.naturalWidth, 11);
+
+  const byLoaderFunction = activeLoader.createImageElement({
+    loader: async () => ({ image: {}, width: 13, height: 13 }),
+  });
+  byLoaderFunction.src = 'hero.png';
+  await byLoaderFunction.decode();
+  assert.equal(byLoaderFunction.naturalWidth, 13);
+
+  // Explicit loadImage still wins over the assembly decoder.
+  const byLoadImage = activeLoader.createImageElement({
+    loadImage: async () => ({ image: {}, width: 15, height: 15 }),
+  });
+  byLoadImage.src = 'hero.png';
+  await byLoadImage.decode();
+  assert.equal(byLoadImage.naturalWidth, 15);
+  assert.equal(assemblyCalls, 0);
+
+  // No explicit loader: the assembly decoder still serves the element.
+  const routed = activeLoader.createImageElement();
+  routed.src = 'hero.png';
+  await routed.decode();
+  assert.equal(assemblyCalls, 1);
+  assert.equal(routed.naturalWidth, 48);
+
+  // Empty facade: an explicit decodeImage/loader is honoured instead of
+  // silently failing through the unavailable assembly decoder.
+  const emptyLoader = createImageResourceLoader({ descriptors: [] });
+  let emptyDecodeCalls = 0;
+  const emptyByDecode = emptyLoader.createImageElement({
+    decodeImage: async () => {
+      emptyDecodeCalls += 1;
+      return { image: {}, width: 21, height: 21 };
+    },
+  });
+  emptyByDecode.src = 'anything.png';
+  await emptyByDecode.decode();
+  assert.equal(emptyDecodeCalls, 1);
+  assert.equal(emptyByDecode.naturalWidth, 21);
+
+  const emptyByLoader = emptyLoader.createImageElement({
+    loader: async () => ({ image: {}, width: 23, height: 23 }),
+  });
+  emptyByLoader.src = 'anything.png';
+  await emptyByLoader.decode();
+  assert.equal(emptyByLoader.naturalWidth, 23);
+});
+
 test('M984 loader facade keeps its established shape (new createImageElement is additive)', async () => {
   const loader = createImageResourceLoader({
     descriptors: normalizeImageDescriptors(['a.png']),

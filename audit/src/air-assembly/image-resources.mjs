@@ -1184,6 +1184,23 @@ export function createImageResourceLoader(options = {}) {
 
   const elementLoader = (src, el) => decodeDescriptorForElement(src, el);
 
+  // An explicit per-element loader in any supported shape (`loadImage`,
+  // `decodeImage` or `loader`, function or {load}/{decodeImage} object)
+  // wins over the assembly decoder; otherwise elements route through it.
+  const createElement = (imageOptions) => {
+    let base = {};
+    try {
+      base = imageOptions && typeof imageOptions === 'object' ? { ...imageOptions } : {};
+    } catch (_spreadError) {
+      base = {};
+    }
+    const explicitLoader = elementLoaderFromOptions(imageOptions);
+    return createImageElementLike({
+      ...base,
+      loadImage: explicitLoader || elementLoader,
+    });
+  };
+
   if (descriptors.length === 0) {
     return {
       active: false,
@@ -1193,13 +1210,7 @@ export function createImageResourceLoader(options = {}) {
       load: () => Promise.resolve({ ok: true, entries: [] }),
       getEntries: () => [],
       getStats: () => ({ requested: 0, loaded: 0, pages: [] }),
-      createImageElement: (imageOptions) => createImageElementLike({
-        ...(imageOptions && typeof imageOptions === 'object' ? imageOptions : {}),
-        loadImage: typeof (imageOptions && imageOptions.loadImage) === 'function'
-          || (imageOptions && typeof imageOptions.loadImage === 'object' && imageOptions.loadImage !== null)
-          ? imageOptions.loadImage
-          : elementLoader,
-      }),
+      createImageElement: createElement,
       dispose: () => ({ disposed: true, alreadyDisposed: false }),
     };
   }
@@ -1410,13 +1421,7 @@ export function createImageResourceLoader(options = {}) {
      * `loadImage`/`decodeImage`/`loader` in `imageOptions` wins over the
      * assembly decoder. The `src` setter never fires synchronously.
      */
-    createImageElement: (imageOptions) => createImageElementLike({
-      ...(imageOptions && typeof imageOptions === 'object' ? imageOptions : {}),
-      loadImage: typeof (imageOptions && imageOptions.loadImage) === 'function'
-        || (imageOptions && typeof imageOptions.loadImage === 'object' && imageOptions.loadImage !== null)
-        ? imageOptions.loadImage
-        : elementLoader,
-    }),
+    createImageElement: createElement,
     getEntries: () => entries.map((entry) => ({ ...entry })),
     getStats: () => ({
       requested: descriptors.length,
