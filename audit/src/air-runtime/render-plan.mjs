@@ -133,6 +133,28 @@
  *     progress (`steps()`-aware). Optional `animationPauseEntryOf` supplies per-node/pseudo elapsed
  *     arrays for runtime mid-flight pause/resume continuity; plans that sampled animations carry
  *     non-enumerable `AIR_PLAN_ANIMATION_META` (invisible to `deepEqual`/`Object.keys`/JSON).
+ *   - Transition sampling (M699): when `buildRenderPlan` receives a `transitionRegistry`
+ *     (`createTransitionRegistry()`) plus a virtual clock (`transitionTimeMs` / `timeMs`, origin
+ *     `transitionStartMs` default 0), each element/pseudo visit diffs the previous computed
+ *     `styleOf` record adopted by the registry (baseline pass: no transitions started, first
+ *     sight paints computed values verbatim) against the current normalized style and starts
+ *     interpolation tracks for changed properties matched by the after-change style's
+ *     `transition` spec (`parseTransitionShorthand` over `style.transition`, or structured
+ *     `style.transitions` / `style.transitionStyle.transitions` records from
+ *     `transitionStyleOf(node, pseudo)` / `getTransitionStyle`). Covered paint properties mirror
+ *     the animation sampler (`opacity`, `transform`, `color`, `background-color`, `border-color`,
+ *     `border-width`, discrete `border-style`, `border-radius` lengths, discrete `visibility`,
+ *     `box-shadow` layers) with the same premultiplied/discrete/visibility rules; color values
+ *     carrying `currentColor` resolve per endpoint against that endpoint's animated `color`
+ *     (two-pass eval, see `sampleAnimatedStyle`). Each track keeps old/new computed values,
+ *     start time, duration/easing/delay; interrupting a running track retargets from its exact
+ *     interpolated value at the interruption instant (CSS Transitions reversal adjustment is
+ *     deliberately not modelled). Running tracks apply above the animation sampler (transitions
+ *     composite after animations) and paint overrides identical to the computed endpoint are
+ *     not materialized, so settled plans stay byte-identical to the static path. Plans with
+ *     running tracks carry non-enumerable `AIR_PLAN_TRANSITION_META`; the registry also offers
+ *     `pruneUnvisited(seen)` / `clear()` lifecycle hooks. Absent registry or clock leaves plans
+ *     byte-identical and the registry untouched (plans without a clock never start tracks).
  *
  * `normalizeStyle(raw, sideTables, extras)` accepts an optional pre-fetched extras record directly.
  * Family-list fields win on pre-normalized input: a non-empty `fontFamilyList` (or `fontFamilyCss` when
@@ -367,6 +389,7 @@ import {
   parseColor,
   parseLength,
   parseShadowList,
+  parseTransitionShorthand,
   resolveLength,
   sampleAnimationProgress,
   splitTopLevel,
@@ -387,6 +410,10 @@ export const AIR_RUNTIME_GLYPHS_UNAVAILABLE = 'AIR_RUNTIME_GLYPHS_UNAVAILABLE';
 // Non-enumerable plan metadata describing sampled animation activity for the runtime's
 // per-frame animation drive (keeps Object.keys / assert.deepEqual / JSON plans byte-identical).
 export const AIR_PLAN_ANIMATION_META = Symbol('airRuntimeAnimationMeta');
+
+// Non-enumerable plan metadata describing running transition tracks (mirrors the animation meta
+// channel above; keeps plans byte-identical to deepEqual / Object.keys / JSON).
+export const AIR_PLAN_TRANSITION_META = Symbol('airRuntimeTransitionMeta');
 
 export function createGlyphsUnavailableError(detail) {
   const error = new Error(`${AIR_RUNTIME_GLYPHS_UNAVAILABLE}: ${detail}`);
@@ -2008,9 +2035,22 @@ export function sampleAnimatedStyle(input = {}) {
   const fontSize = Number.isFinite(Number(style.fontSize)) && Number(style.fontSize) > 0 ? Number(style.fontSize) : 16;
   const transformCtx = { viewport, parentFontSize: fontSize, rootFontSize };
   const lengthCtx = { parentFontSize: fontSize, rootFontSize, viewport, percentBase: viewport.width || fontSize };
-  const currentColor = Array.isArray(style.color)
+  // M699 (M684 F10): `currentColor` color tokens inside animated declarations resolve against the
+  // element's animated `color` at the same instant, not the static style color. Evaluation is
+  // two-pass — the `color` property samples first, then the color-carrying properties re-parse
+  // their endpoints with the animated color as currentColor (see `rawEndpointColorFor`): an
+  // animated `color` keyframe of `currentColor` itself keeps the static color (CSS forbids the
+  // cyclic reference), so the second pass is cycle-safe by construction.
+  const staticCurrentColor = Array.isArray(style.color)
     ? { r: style.color[0], g: style.color[1], b: style.color[2], a: style.color[3] }
     : null;
+  let currentColor = staticCurrentColor;
+  const rawEndpointColorFor = (kind) => {
+    if (kind === 'color') return staticCurrentColor;
+    return Array.isArray(currentColor)
+      ? { r: currentColor[0], g: currentColor[1], b: currentColor[2], a: currentColor[3] }
+      : currentColor;
+  };
 
   let resolvedStaticTransform = null;
   try {
