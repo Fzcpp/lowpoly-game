@@ -406,6 +406,12 @@ function planItemHasGlyphGradient(item) {
 function planItemHasTextShadow(item) {
   if (!item || typeof item !== 'object') return false;
   try {
+    // M923 R2 (rev-m923-rc07 P2-2): expandGlyphTextShadowSpecs now also
+    // splits stroke-only specs ([hollow stroke copy, fill]), so this
+    // trigger covers stroke-only repack too: a packed-once stroked glyph
+    // item must enter `_repackLegacyPlanItems` to gain its explicit
+    // stroke-before-fill instance pair. Already-hollow / stroke-free
+    // items still expand to identity (length 1) and keep the direct path.
     return expandGlyphTextShadowSpecs(item).length > 1;
   } catch (_e) {
     return false;

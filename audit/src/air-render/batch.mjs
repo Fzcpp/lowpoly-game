@@ -48,7 +48,13 @@
  *   由 render-plan 解析为填充色（color 为 currentColor 时的回退），本层
  *   只消费最终填充色。携带 textShadow 的描边 spec 经
  *   `expandGlyphTextShadowSpecs` 展开为 [阴影晕..., 空心描边副本, 填充]，
- *   描边恒在填充之下（见文本阴影条）。
+ *   描边恒在填充之下（见文本阴影条）；无阴影层、填充可见的描边 spec 经
+ *   `expandGlyphStrokeSpecs`（`expandGlyphTextShadowSpecs` 无层路径转调，
+ *   故所有展开写路径与 renderer repack 判据一致）展开为
+ *   [空心描边副本, 填充]，使 stroke-before-fill 在实例批次顺序中显式
+ *   （rev-m923-rc07 P2-2）；填充已透明的空心描边本身即单实例、保持不变；
+ *   空心副本剥除 textGradient 载荷只画描边带（渐变填充仍由填充实例的
+ *   合并编码绘制）。`writeRenderInstance` 本身仍不展开（同文本阴影口径）。
  * - 描边位打包时对账（M660）：调用方直接置 `GLYPH_STROKE`（flags/aParams）而无
  *   有效描边 spec 时，打包后按「是否真的编码了描边」裁决——合法预打包（GLYPH +
  *   aExtra[0]>0 + aBorderColor.a>0 且无阴影位）原样保留；其余（零 payload、非
@@ -3089,7 +3095,10 @@ export function expandShadowSpecs(spec) {
     // when both are present.
     const glyph = expandGlyphTextShadowSpecs(spec);
     if (glyph.length > 1) {
-      return [...box.slice(0, -1), ...glyph.slice(0, -1), spec];
+      // M923 R2: glyph[last] is the spec itself on every glyph expansion
+      // path (shadow copies / stroke pair), so splicing box copies before
+      // the glyph list keeps exactly one fill at the tail.
+      return [...box.slice(0, -1), ...glyph];
     }
     // M852: box-shadow copies first (beneath the element), then the
     // outline band (outside the border box), then the stripped fill. The
@@ -3217,7 +3226,13 @@ export function expandGlyphTextShadowSpecs(spec) {
   } catch (_e) {
     layers = [];
   }
-  if (layers.length === 0) return [spec];
+  // M923 R2 (rev-m923-rc07 P2-2): a stroke-only spec (no paintable
+  // text-shadow layers) still needs explicit stroke-before-fill instance
+  // order. Hand off to the shared hollow-stroke expansion below so the
+  // emitted batch is [hollow stroke copy, fill] instead of one combined
+  // shader instance. Unpaintable/partial fills and stroke-free specs pass
+  // through byte-identically inside the helper.
+  if (layers.length === 0) return expandGlyphStrokeSpecs(spec);
   let flags = 0;
   try {
     let flagsRaw = pick('flags');
@@ -3364,36 +3379,7 @@ export function expandGlyphTextShadowSpecs(spec) {
   // getter instead of throwing.
   let strokeCopy = null;
   if (hasPaintableStroke) {
-    const strokeNorm = normalizeTextStrokeSpec(spec);
-    if (strokeNorm) {
-      try {
-        let sc = { ...spec };
-        if (sc && typeof sc === 'object') {
-          delete sc.textShadow;
-          delete sc.textShadows;
-          if (sc.fields && typeof sc.fields === 'object') {
-            let fieldsCopy = null;
-            try { fieldsCopy = { ...sc.fields }; } catch (_e) { fieldsCopy = null; }
-            if (fieldsCopy && typeof fieldsCopy === 'object') {
-              delete fieldsCopy.textShadow;
-              delete fieldsCopy.textShadows;
-              sc.fields = fieldsCopy;
-            }
-          }
-          sc.color = [0, 0, 0, 0];
-          if (sc.aColor !== undefined) sc.aColor = sc.color;
-          if (sc.fields && typeof sc.fields === 'object' && sc.fields.aColor !== undefined) {
-            const fc = { ...sc.fields };
-            delete fc.aColor;
-            sc.fields = fc;
-          }
-          sc.textStroke = { width: strokeNorm.width, color: strokeNorm.color.slice() };
-          strokeCopy = sc;
-        }
-      } catch (_e) {
-        strokeCopy = null;
-      }
-    }
+    strokeCopy = buildHollowStrokeCopy(spec);
   }
   const copies = [];
   for (let i = layers.length - 1; i >= 0; i -= 1) {
@@ -3475,6 +3461,120 @@ export function expandGlyphTextShadowSpecs(spec) {
   if (strokeCopy) copies.push(strokeCopy);
   copies.push(spec);
   return copies;
+}
+
+// M923 R2 helpers (rev-m923-rc07 P2-2): shared hollow stroke-copy
+// construction for the text-shadow expansion above and the stroke-only
+// expansion below. A hollow copy carries the full stroke encoding with a
+// fully transparent fill and no textShadow/textGradient payloads, so the
+// shader's combined stroke branch paints only the contour band beneath
+// the real fill. Construction failures (hostile getters, spread throws)
+// degrade to null so callers keep their legacy single/copy shapes.
+function buildHollowStrokeCopy(spec) {
+  try {
+    const strokeNorm = normalizeTextStrokeSpec(spec);
+    if (!strokeNorm) return null;
+    let sc = { ...spec };
+    if (!sc || typeof sc !== 'object') return null;
+    delete sc.textShadow;
+    delete sc.textShadows;
+    delete sc.textGradient;
+    delete sc.textGradientFrame;
+    if (sc.fields && typeof sc.fields === 'object') {
+      let fieldsCopy = null;
+      try { fieldsCopy = { ...sc.fields }; } catch (_e) { fieldsCopy = null; }
+      if (fieldsCopy && typeof fieldsCopy === 'object') {
+        delete fieldsCopy.textShadow;
+        delete fieldsCopy.textShadows;
+        delete fieldsCopy.textGradient;
+        delete fieldsCopy.textGradientFrame;
+        sc.fields = fieldsCopy;
+      }
+    }
+    sc.color = [0, 0, 0, 0];
+    if (sc.aColor !== undefined) sc.aColor = sc.color;
+    if (sc.fields && typeof sc.fields === 'object' && sc.fields.aColor !== undefined) {
+      const fc = { ...sc.fields };
+      delete fc.aColor;
+      sc.fields = fc;
+    }
+    // A caller-supplied raw GLYPH_STROKE bit (flags/aParams on either
+    // carrier) must survive into the copy so prepacked-slot specs keep
+    // packing as stroke instances; the M660 reconciliation still clears
+    // bit-only packing with no payload downstream.
+    sc.textStroke = { width: strokeNorm.width, color: strokeNorm.color.slice() };
+    return sc;
+  } catch (_e) {
+    return null;
+  }
+}
+
+// M923 R2 (rev-m923-rc07 P2-2): stroke-only specs. A GLYPH spec with a
+// paintable stroke and a *visible* fill expands to [hollow stroke copy,
+// fill] so stroke-between-order is explicit in emitted batch order on
+// every path (the shader-level fill-over-stroke composition used to be
+// the only ordering guarantee for this common shape). Deterministic
+// pass-throughs (single identity element, byte-identical packing):
+// non-GLYPH kinds, no paintable stroke (zero/negative/non-finite/non-px
+// width or alpha-0 stroke color), specs whose fill cannot be proven
+// visible (fill alpha resolution mirrors expandGlyphTextShadowSpecs:
+// aColor then color, times non-plan opacity; missing/invalid color reads
+// as opaque so plain glyph specs still split), already-hollow fills
+// (fill alpha exactly 0 paints only the band on the single instance),
+// specs already encoded as shadow instances, and hostile getters.
+// Partial fills (0 < fillAlpha < 1) DO split: the hollow copy paints the
+// full stroke band and the translucent fill instance composites over
+// it, matching the shader's own per-pixel composition order. Copy
+// construction failure degrades to the legacy single instance.
+export function expandGlyphStrokeSpecs(spec) {
+  try {
+    if (!spec || typeof spec !== 'object' || Array.isArray(spec) || ArrayBuffer.isView(spec)) return [spec];
+    const norm = normalizeTextStrokeSpec(spec);
+    if (!norm) return [spec];
+    let inner = null;
+    try {
+      inner = spec.fields && typeof spec.fields === 'object' ? spec.fields : null;
+    } catch (_e) { inner = null; }
+    const pick = (key) => {
+      try {
+        if (hasOwn(spec, key) && spec[key] !== undefined) return spec[key];
+      } catch (_e) { /* fall through to nested */ }
+      try {
+        if (inner && hasOwn(inner, key) && inner[key] !== undefined) return inner[key];
+      } catch (_e) { /* ignore */ }
+      return undefined;
+    };
+    let flagsRaw = pick('flags');
+    if (flagsRaw === undefined) {
+      const params = pick('aParams');
+      flagsRaw = params ? finiteOr(params[3], 0) : 0;
+    }
+    const flags = sanitizeInstanceFlags(flagsRaw);
+    const shadowObj = pick('shadow');
+    if (shadowObj && typeof shadowObj === 'object') return [spec];
+    if ((flags & (INSTANCE_FLAGS.OUTER_SHADOW | INSTANCE_FLAGS.INSET_SHADOW)) !== 0) return [spec];
+    let fillAlpha = 1;
+    try {
+      let colorRaw = pick('aColor');
+      if (colorRaw === undefined) colorRaw = pick('color');
+      if (colorRaw !== undefined && colorRaw !== null) {
+        fillAlpha = clamp01(parseColor(colorRaw)[3]);
+      }
+      const opacityRaw = pick('opacity');
+      const planShape = hasOwn(spec, 'role') && hasOwn(spec, 'extra') && Array.isArray(spec.rect);
+      if (opacityRaw !== undefined && !planShape) {
+        fillAlpha = clamp01(fillAlpha * clamp01(finiteOr(opacityRaw, 1)));
+      }
+    } catch (_e) {
+      return [spec];
+    }
+    if (!(fillAlpha > 0)) return [spec];
+    const copy = buildHollowStrokeCopy(spec);
+    if (!copy) return [spec];
+    return [copy, spec];
+  } catch (_e) {
+    return [spec];
+  }
 }
 
 // M788 pack-time clip interning: when a spec carries a resolved
@@ -5151,5 +5251,15 @@ export function expandFormControlSpecs(spec) {
 }
 
 export function writeInstanceWithFormControl(target, instanceIndex, spec, gradientTableBuilder, onSpecWritten, clipTableBuilder) {
+  return writeInstanceWithTextShadow(target, instanceIndex, spec, gradientTableBuilder, onSpecWritten, clipTableBuilder);
+}
+
+// M923 R2 (rev-m923-rc07 P2-2): write one GLYPH spec plus its explicit
+// stroke-before-fill pair (see expandGlyphStrokeSpecs). Specs without a
+// paintable stroke (or already hollow) write exactly one instance,
+// byte-identical to writeRenderInstance. Routes through the combined
+// expansion, so text-shadow halos still precede the stroke copy and the
+// fill on specs carrying both layers.
+export function writeInstanceWithTextStroke(target, instanceIndex, spec, gradientTableBuilder, onSpecWritten, clipTableBuilder) {
   return writeInstanceWithTextShadow(target, instanceIndex, spec, gradientTableBuilder, onSpecWritten, clipTableBuilder);
 }

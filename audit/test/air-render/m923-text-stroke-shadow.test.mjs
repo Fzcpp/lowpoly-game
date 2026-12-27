@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import {
   RenderBatcher,
   createInstanceFields,
+  expandGlyphStrokeSpecs,
   expandGlyphTextShadowSpecs,
   expandShadowSpecs,
   groupInstances,
@@ -11,10 +12,13 @@ import {
   normalizeTextStrokeSpec,
   parseTextShadowString,
   textShadowBlurSteps,
+  GradientTableBuilder,
   MAX_TEXT_SHADOW_BLUR_PX,
   MAX_TEXT_SHADOW_HALO_STEPS,
   writeInstanceWithTextShadow,
+  writeInstanceWithTextStroke,
 } from '../../src/air-render/batch.mjs';
+import { normalizeStyle } from '../../src/air-runtime/render-plan.mjs';
 import {
   INSTANCE_STRIDE_FLOATS,
   INSTANCE_ATTRIBS,
@@ -144,14 +148,113 @@ test('M923 stroke-before-fill: expansion emits [shadow..., hollow stroke copy, f
   assert.equal(batcher.build().drawCalls, 1, 'all three merge into one draw in order');
 });
 
-test('M923 stroke-before-fill: stroke-only spec is NOT split (single combined instance)', () => {
+test('M923 R2 stroke-before-fill: stroke-only spec splits into explicit [hollow stroke, fill] (P2-2)', () => {
   const spec = glyphSpec({ textStroke: { width: 2, color: [0, 1, 0, 1] } });
   const out = expandGlyphTextShadowSpecs(spec);
-  assert.equal(out.length, 1, 'no shadow layers: legacy single instance (shader composes fill+stroke)');
-  assert.equal(out[0], spec);
-  const fields = createInstanceFields(spec);
-  assert.equal(fields.aParams[3] & STROKE_BIT, STROKE_BIT);
-  closeArray(fields.aColor, [1, 1, 1, 1], 0, 'fill intact on the single instance');
+  assert.equal(out.length, 2, 'no shadow layers: hollow stroke copy + fill, explicit batch order');
+  assert.equal(out[1], spec, 'fill identity last');
+  assert.notEqual(out[0], spec);
+  const stroke = createInstanceFields(out[0]);
+  assert.deepEqual(stroke.aPosSize, [10, 20, 20, 24], 'stroke copy at fill rect (same UV sampling)');
+  closeArray(stroke.aColor, [0, 0, 0, 0], 0, 'stroke copy fill transparent (hollow band only)');
+  assert.equal(stroke.aParams[3] & STROKE_BIT, STROKE_BIT, 'stroke copy carries the stroke');
+  assert.equal(stroke.aExtra[0], 2, 'stroke copy width verbatim');
+  closeArray(stroke.aBorderColor, [0, 1, 0, 1], 0, 'stroke copy color');
+  const fill = createInstanceFields(out[1]);
+  assert.equal(fill.aParams[3] & STROKE_BIT, STROKE_BIT, 'fill keeps its combined stroke encoding');
+  closeArray(fill.aColor, [1, 1, 1, 1], 0, 'fill intact on the tail instance');
+
+  // The dedicated helper agrees, and every emission path carries the pair.
+  assert.equal(expandGlyphStrokeSpecs(spec).length, 2, 'expandGlyphStrokeSpecs splits');
+  assert.equal(expandShadowSpecs(spec).length, 2, 'expandShadowSpecs splits');
+  const batcher = new RenderBatcher();
+  const fillIndex = batcher.push(spec);
+  assert.equal(batcher.instanceCount, 2, 'RenderBatcher.push emits stroke copy + fill');
+  assert.equal(fillIndex, 1, 'push returns the fill index after the stroke copy');
+  const data = batcher.instances;
+  assert.equal(Math.round(data[OFF_PARAMS + 3]) & STROKE_BIT, STROKE_BIT, 'instance 0: stroke copy');
+  assert.equal(data[OFF_EXTRA], 2, 'instance 0: stroke width slot');
+  closeArray(Array.from(data.subarray(4, 8)), [0, 0, 0, 0], 0, 'instance 0: hollow fill');
+  assert.equal(Math.round(data[INSTANCE_STRIDE_FLOATS + OFF_PARAMS + 3]) & STROKE_BIT, STROKE_BIT, 'instance 1: fill');
+  assert.equal(batcher.build().count, 2);
+  assert.equal(batcher.build().drawCalls, 1, 'pair merges into one draw in order (same page/program)');
+
+  const grouped = groupInstances([spec]);
+  assert.equal(grouped.instanceCount, 2, 'groupInstances splits');
+  assert.equal(grouped.batches.length, 1, 'pair merges into one draw');
+  assert.equal(grouped.batches[0].count, 2);
+
+  const target = new Float32Array(INSTANCE_STRIDE_FLOATS * 3);
+  assert.equal(writeInstanceWithTextStroke(target, 0, spec), 2, 'writeInstanceWithTextStroke splits');
+  assert.equal(Math.round(target[OFF_PARAMS + 3]) & STROKE_BIT, STROKE_BIT, 'buffer instance 0: stroke copy');
+  assert.equal(writeInstanceWithTextShadow(target, 0, spec), 2, 'combined writer splits identically');
+});
+
+test('M923 R2 stroke-only pass-throughs stay single identity (hollow/partial/no-stroke/shadow-coded/hostile)', () => {
+  const hollow = glyphSpec({ color: [0, 0, 0, 0], textStroke: { width: 1.6, color: [1, 0, 0, 1] } });
+  const hollowOut = expandGlyphTextShadowSpecs(hollow);
+  assert.equal(hollowOut.length, 1, 'already-hollow fill: single instance paints only the band');
+  assert.equal(hollowOut[0], hollow);
+  const hollowFields = createInstanceFields(hollow);
+  assert.equal(hollowFields.aParams[3] & STROKE_BIT, STROKE_BIT);
+  closeArray(hollowFields.aColor, [0, 0, 0, 0], 0, 'hollow band-only paint preserved (M668)');
+
+  const plain = glyphSpec();
+  assert.equal(expandGlyphTextShadowSpecs(plain).length, 1, 'no stroke payload: pass-through');
+  assert.equal(expandGlyphTextShadowSpecs(plain)[0], plain);
+
+  for (const [name, extra] of [
+    ['zero width', { textStroke: { width: 0, color: [1, 0, 0, 1] } }],
+    ['alpha-0 stroke', { textStroke: { width: 2, color: [1, 0, 0, 0] } }],
+    ['non-px width', { textStroke: { width: '2em', color: [1, 0, 0, 1] } }],
+    ['shadow-coded spec', { textStroke: { width: 2, color: [1, 0, 0, 1] }, shadow: { blur: 2, spread: 0, offsetX: 1, offsetY: 1 } }],
+    ['shadow-bit spec', { textStroke: { width: 2, color: [1, 0, 0, 1] }, flags: 1 }],
+  ]) {
+    const s = glyphSpec(extra);
+    const o = expandGlyphTextShadowSpecs(s);
+    assert.equal(o.length, 1, `${name}: pass-through`);
+    assert.equal(o[0], s, `${name}: identity`);
+  }
+
+  // Partial fill (0 < alpha < 1) DOES split: full band beneath, translucent fill over.
+  const partial = glyphSpec({ color: [1, 1, 1, 0.5], textStroke: { width: 2, color: [0, 1, 0, 1] } });
+  const partialOut = expandGlyphTextShadowSpecs(partial);
+  assert.equal(partialOut.length, 2, 'partial fill splits');
+  closeArray(createInstanceFields(partialOut[0]).aColor, [0, 0, 0, 0], 0, 'partial: hollow stroke copy');
+  closeArray(createInstanceFields(partialOut[1]).aColor, [1, 1, 1, 0.5], 0, 'partial: fill alpha preserved');
+
+  // Hostile specs never throw and degrade to identity.
+  const hostile = glyphSpec({ textStroke: { width: 2, color: [1, 0, 0, 1] } });
+  Object.defineProperty(hostile, 'color', { get() { throw new Error('boom'); } });
+  assert.doesNotThrow(() => expandGlyphStrokeSpecs(hostile));
+  assert.equal(expandGlyphStrokeSpecs(hostile).length, 1, 'throwing fill getter: identity');
+  assert.doesNotThrow(() => expandGlyphTextShadowSpecs(null));
+  assert.deepEqual(expandGlyphTextShadowSpecs(null), [null]);
+  assert.deepEqual(expandGlyphStrokeSpecs(42), [42]);
+});
+
+test('M923 R2 gradient-through-glyph + stroke: stroke copy is hollow solid, fill keeps gradient (no double grad)', () => {
+  const spec = glyphSpec({
+    textStroke: { width: 2, color: [0, 1, 0, 1] },
+    textGradient: { kind: 'linear', angle: 90, stops: [{ offset: 0, color: [1, 0, 0, 1] }, { offset: 1, color: [0, 0, 1, 1] }] },
+  });
+  const out = expandGlyphTextShadowSpecs(spec);
+  assert.equal(out.length, 2, 'stroke-only gradient spec splits');
+  assert.equal(out[1], spec, 'fill identity last');
+  assert.equal(out[0].textGradient, undefined, 'stroke copy carries no textGradient payload');
+  assert.equal(out[0].textGradientFrame, undefined, 'stroke copy carries no gradient frame');
+  closeArray(out[0].color, [0, 0, 0, 0], 0, 'stroke copy hollow');
+
+  const builder = new GradientTableBuilder();
+  const strokeFields = createInstanceFields(out[0], builder);
+  assert.equal(strokeFields.aParams[3] & STROKE_BIT, STROKE_BIT, 'stroke copy strokes');
+  assert.equal(strokeFields.aParams[3] & 256, 0, 'stroke copy has NO gradient-fill bit (solid hollow band only)');
+  closeArray(strokeFields.aColor, [0, 0, 0, 0], 0, 'stroke copy packed hollow');
+  const gradBuilder = new GradientTableBuilder();
+  const fillFields = createInstanceFields(out[1], gradBuilder);
+  assert.equal(fillFields.aParams[3] & 256, 256, 'fill keeps GLYPH_GRADIENT_FILL (M820)');
+  assert.equal(fillFields.aParams[3] & STROKE_BIT, STROKE_BIT, 'fill keeps combined stroke encoding');
+  assert.equal(fillFields.aExtra[0], 2, 'fill stroke width intact');
 });
 
 test('M923 stroke-before-fill: hollow title spec (transparent fill) + shadow expands, stroke copy before fill', () => {
@@ -338,6 +441,44 @@ test('M923 shadow offsets/colors: dx/dy exact, alpha premultiplied by fill alpha
     textShadow: [{ x: 0, y: 0, blur: 0, color: [1, 0, 0, 1] }],
   }));
   assert.equal(zero.length, 2, '0 0 0 layer emits one sharp copy + fill');
+});
+
+test('M923 R2 combined box+glyph+stroke expansion ends in exactly one fill (splice regression)', () => {
+  // Grouped resolver specs carry both lists. The box branch used to append
+  // the raw spec after the glyph list; with stroke-only glyph splits the
+  // tail must still be the single fill, never a duplicated [stroke, fill].
+  const spec = glyphSpec({
+    boxShadow: [{ x: 1, y: 2, blur: 3, spread: 0, color: [0, 0, 0, 1] }],
+    textStroke: { width: 2, color: [0, 1, 0, 1] },
+  });
+  const out = expandShadowSpecs(spec);
+  assert.equal(out.length, 3, 'box copy + hollow stroke copy + fill');
+  assert.equal(out[out.length - 1], spec, 'single fill identity at tail');
+  assert.equal(out.filter((s) => s === spec).length, 1, 'fill appears exactly once');
+  closeArray(createInstanceFields(out[1]).aColor, [0, 0, 0, 0], 0, 'middle element is the hollow stroke copy');
+  assert.equal(createInstanceFields(out[1]).aParams[3] & STROKE_BIT, STROKE_BIT);
+});
+
+test('M923 R2 P2-1 upstream record: plain grouped side-table threads textShadow, box-extras alone does not (air-runtime owns the fix)', () => {
+  // rev-m923-rc07 P2-1 follow-up evidence, pinned inside air-render scope:
+  // the grouped side-table link DOES carry textShadow for plain-object
+  // styles (probe), while resolver box extras alone are dropped by
+  // air-runtime normalizeStyle (textShadowRef []). The packed-record path
+  // (normalizeStyleRecord) is the remaining untraced link owned by
+  // air-runtime; see tower finding wfix-m923-0irh. These assertions lock
+  // the *current* upstream contract so the follow-up fix flips exactly
+  // the extras case (and must update this test when it lands).
+  const layers = [{ x: 0, y: 0, blur: 38, color: [1, 0, 0, 0.5] }];
+  const grouped = normalizeStyle(
+    { shadowRef: 7 },
+    { shadows: { 7: { boxShadow: [], textShadow: layers } } },
+    null,
+  );
+  assert.deepEqual(grouped.textShadowRef, layers, 'grouped side-table textShadow reaches textShadowRef (plain path)');
+  const fromExtras = normalizeStyle({}, null, { textShadow: layers });
+  assert.deepEqual(fromExtras.textShadowRef, [], 'box-extras textShadow alone is dropped upstream today (P2-1 gap)');
+  const rawStyle = normalizeStyle({ textShadow: layers }, null, null);
+  assert.deepEqual(rawStyle.textShadowRef, layers, 'raw style textShadow field reaches textShadowRef');
 });
 
 test('M923 transparent fill carve-out: invisible un-stroked glyph stays identity (M700 contract)', () => {
