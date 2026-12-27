@@ -49,6 +49,12 @@
  * - 具体 clip-path（M788）：plan/spec 携带 resolvedClipPath 时经 clip 数据纹理
  *   （uClipTable/uClipScroll，TEXTURE_UNIT_CLIP）按槽绘制，clippedInstances
  *   计入 lastFrame；无 clip 的帧绘制路径不变。
+ * - `-webkit-text-stroke` 字形描边（M1015）：plan item 携带 `textStroke`
+ *   对象（或扁平 strokeWidth/strokeColor）时经 repack 路径落屏——空心填充
+ *   （color alpha 为 0，flippy .title-outline 形态）展开为单个 GLYPH_STROKE
+ *   实例（aExtra=[strokeWidthPx, sdfRadiusPx, 0, 0] CSS px、aBorderColor=
+ *   描边色），可见填充展开为 [空心描边副本, 填充]。判据与 batch 的
+ *   normalizeTextStrokeSpec / expandGlyphStrokeSpecs 同口径，无描边帧路径不变。
  * - CSS outline 空心带（M852）：plan item 携带 `outline` 对象（或扁平
  *   outlineWidth/outlineColor/outlineOffset/outlineStyle）时经 repack 路径
  *   展开为 OUTLINE 位纯描边实例 + 填充实例；`role: 'outline'` 纯带 item
@@ -84,6 +90,8 @@ import {
   writeRenderInstance,
   writeInstanceWithTextShadow,
   expandGlyphTextShadowSpecs,
+  expandGlyphStrokeSpecs,
+  normalizeTextStrokeSpec,
   expandBoxShadowSpecs,
   expandOutlineSpecs,
   expandFormControlSpecs,
@@ -444,6 +452,10 @@ function planItemRequiresCanonicalization(item) {
   // plain fill with no shadow slots) needs the same repack so its layers
   // become OUTER/INSET_SHADOW instances instead of vanishing.
   if (planItemHasGlyphGradient(item)) return true;
+  // M1015: paintable text stroke must canonicalize (see planItemHasTextStroke)
+  // — including alpha-0 hollow fills, whose expansion is a single instance
+  // (expandGlyphStrokeSpecs identity) so the length>1 trigger below misses it.
+  if (planItemHasTextStroke(item)) return true;
   if (planItemHasTextShadow(item)) return true;
   if (planItemHasBoxShadow(item)) return true;
   if (planItemHasConicGradient(item)) return true;
@@ -514,6 +526,28 @@ function planItemHasGlyphGradient(item) {
     return kind === RENDER_KIND.GLYPH;
   } catch (_e) { return false; }
 }
+// M1015: a GLYPH plan item carrying a paintable text stroke (`textStroke`
+// box, outer or fields-nested, or the flat strokeWidth/strokeColor aliases)
+// must go through the repack path so createInstanceFields stamps the
+// GLYPH_STROKE bit with aExtra=[strokeWidthPx, sdfRadiusPx, 0, 0] (CSS px)
+// and aBorderColor=stroke color, exactly as the shader's stroke branch
+// expects. The legacy M520 packed buffer is written verbatim (kind/flags/
+// extra slots only) and drops the stroke declaration entirely — a hollow
+// .title-outline glyph (color alpha 0) then uploads an invisible plain
+// instance with no stroke at all. Guardrail lives in
+// normalizeTextStrokeSpec (GLYPH-only, finite positive width, alpha>0
+// color, never throws), so stroke-free / unpaintable items keep the
+// direct path byte-identically (mirrors expandGlyphTextShadowSpecs being
+// the length>1 trigger for visible fills via planItemHasTextShadow).
+function planItemHasTextStroke(item) {
+  if (!item || typeof item !== 'object') return false;
+  try {
+    return normalizeTextStrokeSpec(item) !== null;
+  } catch (_e) {
+    return false;
+  }
+}
+
 function planItemHasTextShadow(item) {
   if (!item || typeof item !== 'object') return false;
   try {
@@ -522,7 +556,8 @@ function planItemHasTextShadow(item) {
     // trigger covers stroke-only repack too: a packed-once stroked glyph
     // item must enter `_repackLegacyPlanItems` to gain its explicit
     // stroke-before-fill instance pair. Already-hollow / stroke-free
-    // items still expand to identity (length 1) and keep the direct path.
+    // items still expand to identity (length 1) and keep the direct path
+    // (hollow paintable strokes canonicalize via planItemHasTextStroke).
     return expandGlyphTextShadowSpecs(item).length > 1;
   } catch (_e) {
     return false;
