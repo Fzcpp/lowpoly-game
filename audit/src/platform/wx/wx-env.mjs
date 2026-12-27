@@ -723,6 +723,12 @@ class ShimFileSystem {
         if (self._files.has(oldP) || self._dirs.has(oldP)) return;
         throw coreErr(`no such file ${oldP}`, 'WX_SHIM_FILE_NOT_FOUND');
       }
+      // rev-m863-1r9l P2-1: a directory moved ONTO the root is a merge onto
+      // '.' — the dir-move key construction ('.' + suffix) strands every
+      // child on unreachable './...' keys that readdir lists but no path
+      // spelling can read. Refuse it like the file-onto-directory arm;
+      // the source tree stays put.
+      if (newP === '.') throw coreErr(`cannot rename ${oldP} onto directory ${newP}`, 'WX_SHIM_IS_DIRECTORY');
       if (self._packageFiles.has(oldP)) throw coreErr(`cannot rename package file ${oldP}`, 'WX_SHIM_PACKAGE_READONLY');
       // M832-r3: 包含包文件的源目录改名同样拒绝——否则种子字节
       // 随目录迁出只读命名空间后可在新路径被覆盖（与目标侧

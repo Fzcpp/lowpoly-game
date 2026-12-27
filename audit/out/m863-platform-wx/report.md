@@ -58,6 +58,14 @@ key`) pinning stat/access agreement for `'.'`/`'..'`/`'/'`/`'wxfile://'`
 the `''`-free readdir. Probe (base-vs-tip arms from the review) re-run
 green inline before the fix was committed.
 
+| G14 (round-4, rev-m863-1r9l P2-1) | `renameEntryCore` refused the root as a directory SOURCE but not as the DESTINATION: `renameSync('mydir', '.')` succeeded as a merge onto the root, stranding every child on unreachable `'./...'` keys (`readdirSync('.')` listed them, every read/stat/access spelling threw `WX_SHIM_FILE_NOT_FOUND`, source dir gone). Files were already refused onto `'.'`; only the dir-source arm was open. | `newP === '.'` destination refusal (`WX_SHIM_IS_DIRECTORY`, pre-mutation, after the exists-no-op consumed `oldP === newP` ordinary self-renames) in `renameEntryCore`, mirroring the file-onto-directory arm. Source tree and root listing stay intact/readable under every root spelling (`'.'`, `'..'`, `'/'`, `'wxfile://'`); async face names the same code. Self-rename `'.' -> '.'` remains pinned as `WX_SHIM_IS_DIRECTORY` (root guard fires before the no-op arm). |
+
+Round-4 delta above; G1–G13 unchanged. Tests: one new case in
+`wx-env-m863-followups.test.mjs` (dir/file rename onto root refuses,
+source readable, root listing unchanged, ordinary dir rename unaffected)
+plus the pinned `'.' -> '.'` throw in the round-3 case. Probe re-run
+green inline before committing.
+
 ## Verification (real exit codes from worktree `audit/`)
 
 - Fix-pass delta: `node --test test/platform-wx/wx-env-m863-followups.test.mjs`
