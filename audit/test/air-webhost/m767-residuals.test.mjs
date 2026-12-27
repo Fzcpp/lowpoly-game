@@ -198,6 +198,119 @@ test('m767 R5: classic meta bridge wraps a host namespace in a real vm.Synthetic
   env.host.dispose();
 });
 
+// ---------- R1 fixes: P2-1 module-path bridge reachability ----------
+
+test('m767 r1 P2-1: module evaluator meta carries createSyntheticModule for entry and dependency records', async () => {
+  const env = setupHost('<script type="module" src="entry.js"></script>');
+  const metas = [];
+  const files = {
+    'https://example.com/app/entry.js': "import { v } from './dep.js'; window.__depV = v;",
+    'https://example.com/app/dep.js': 'export const v = 7;',
+  };
+  const summary = await env.host.runScripts({
+    evaluator: vmEvaluator(env.context, metas),
+    loadBytes: (url) => Promise.resolve(files[url]),
+  });
+  assert.equal(summary.failed, 0);
+  assert.equal(env.win.__depV, 7);
+  // `metas` is shallow-copied in vmEvaluator, but a function property is
+  // carried by reference, so asserting typeof proves the public surface.
+  const entryMetaCall = metas.find((m) => m && m.moduleRole === 'entry');
+  const depMetaCall = metas.find((m) => m && m.moduleRole === 'dependency');
+  assert.ok(entryMetaCall, 'entry module evaluator call recorded');
+  assert.ok(depMetaCall, 'dependency module evaluator call recorded');
+  assert.equal(typeof entryMetaCall.createSyntheticModule, 'function');
+  assert.equal(typeof depMetaCall.createSyntheticModule, 'function');
+  // Prove the helpers are functional, not just present.
+  class FakeSynthetic {
+    constructor(names, evaluateFn) {
+      this.names = names;
+      this.exports = {};
+      evaluateFn.call({ setExport: (name, value) => { this.exports[name] = value; } });
+    }
+  }
+  const entryAdapter = entryMetaCall.createSyntheticModule({ x: 1 }, FakeSynthetic);
+  assert.deepEqual(entryAdapter.names, ['x']);
+  assert.equal(entryAdapter.exports.x, 1);
+  const depAdapter = depMetaCall.createSyntheticModule({ y: 2 }, FakeSynthetic);
+  assert.deepEqual(depAdapter.names, ['y']);
+  assert.equal(depAdapter.exports.y, 2);
+  env.host.dispose();
+});
+
+test('m767 r1 P2-1: passthrough module entry meta also carries createSyntheticModule', async () => {
+  const env = setupHost('<script type="module">window.__plainMod = true;</script>');
+  const metas = [];
+  const summary = await env.host.runScripts({ evaluator: vmEvaluator(env.context, metas) });
+  assert.equal(summary.failed, 0);
+  assert.equal(env.win.__plainMod, true);
+  // Passthrough inline modules evaluate the raw code directly with the
+  // plan meta. The plan meta for a module does not receive the helper in
+  // executePlan (only classics do), so passthrough entry evaluations also
+  // go through buildModuleEvalMeta. Find every recorded meta and assert
+  // at least one module-kind call carries the helper.
+  const moduleMetas = metas.filter((m) => m && m.kind === 'module');
+  assert.ok(moduleMetas.length >= 1, 'at least one module evaluation recorded');
+  assert.equal(typeof moduleMetas[0].createSyntheticModule, 'function');
+  env.host.dispose();
+});
+
+// ---------- R1 fixes: P2-2 DOMContentLoaded must not wait for async ----------
+
+test('m767 r1 P2-2: DOMContentLoaded fires after the serial queue while a slow async script is still in flight; load waits', async () => {
+  const env = setupHost([
+    '<script>window.__order = [];</script>',
+    '<script async src="slow.js"></script>',
+    '<script>window.__order.push("inline");</script>',
+  ].join(''));
+  const events = [];
+  env.doc.addEventListener('DOMContentLoaded', () => events.push('dcl:' + env.doc.readyState));
+  env.win.addEventListener('load', () => events.push('load:' + env.doc.readyState));
+  const slowGate = deferred();
+  const summaryPromise = env.host.runScripts({
+    evaluator: vmEvaluator(env.context),
+    loadBytes: (url) => slowGate.promise.then(() => 'window.__order.push("slow-async");'),
+  });
+  // Let microtasks drain: the serial queue (inline scripts) completes
+  // while slow.js is still in flight. Native semantics: DCL fires now;
+  // load and the runScripts summary wait for the async script.
+  await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual(Array.from(env.win.__order), ['inline']);
+  assert.deepEqual(events, ['dcl:interactive']);
+  slowGate.resolve();
+  const summary = await summaryPromise;
+  assert.equal(summary.failed, 0);
+  assert.equal(summary.executed, 3);
+  assert.deepEqual(Array.from(env.win.__order), ['inline', 'slow-async']);
+  assert.deepEqual(events, ['dcl:interactive', 'load:complete']);
+  env.host.dispose();
+});
+
+test('m767 r1 P2-2: stopOnError halt still dispatches DOMContentLoaded exactly once before stopped entries settle', async () => {
+  const env = setupHost([
+    '<script async src="slow.js"></script>',
+    '<script>throw new Error("serial boom");</script>',
+  ].join(''));
+  const events = [];
+  let dclCount = 0;
+  env.doc.addEventListener('DOMContentLoaded', () => { dclCount += 1; events.push('dcl'); });
+  env.win.addEventListener('load', () => events.push('load'));
+  const slowGate = deferred();
+  const summary = await env.host.runScripts({
+    evaluator: vmEvaluator(env.context),
+    loadBytes: () => slowGate.promise.then(() => 'window.__slowRan = true;'),
+    stopOnError: true,
+  });
+  assert.equal(dclCount, 1);
+  assert.deepEqual(events, ['dcl', 'load']);
+  assert.equal(summary.stopped, true);
+  slowGate.resolve();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(dclCount, 1);
+  assert.equal(env.win.__slowRan, undefined);
+  env.host.dispose();
+});
+
 // ---------- R3: cyclic TLA / post-await snapshot refresh ----------
 
 test('m767 R3: bindings read after an awaited dynamic import observe cyclic partner settled values', async () => {

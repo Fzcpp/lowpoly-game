@@ -105,9 +105,12 @@
  *   their raw text to the evaluator, preserving the classic sync path; a
  *   passthrough module whose awaited evaluator result is thenable is awaited
  *   before the entry completes.
- * - After scripts finish, DOMContentLoaded dispatches on the document (window
- *   capture runs before document listeners, window bubble after them), then load
- *   dispatches on the window (and window.onload).
+ * - DOMContentLoaded dispatches on the document (window capture runs before
+ *   document listeners, window bubble after them) once the serial
+ *   (parser-order + deferred) queue finishes; still-loading `async` scripts do
+ *   not delay it (native HTML semantics). The load event (and window.onload)
+ *   dispatches on the window only after every started `async` plan has also
+ *   settled.
  * - Script load/evaluation errors are reported through the injected reportError
  *   callback (window error event + host error list) and subsequent scripts continue
  *   unless stopOnError is set. Module graph errors use structured codes/phases:
@@ -136,12 +139,17 @@
  *   evaluator's own concern: an evaluator that cannot perform dynamic imports
  *   surfaces its own error (for example vm's
  *   ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING) through the classic 'evaluate' error.
- *   Classic meta also carries `createSyntheticModule(namespace)`, which wraps
- *   a host namespace in a real vm.SyntheticModule when the evaluator supplies
- *   its constructor, so a node:vm evaluator can return a genuine vm.Module
- *   from its `importModuleDynamically` callback instead of the host's plain
+ *   Classic meta also carries `createSyntheticModule(namespace,
+ *   SyntheticModuleClass)`, which wraps a host namespace in a real
+ *   vm.SyntheticModule when the evaluator supplies its constructor, so a
+ *   node:vm evaluator can return a genuine vm.Module from its
+ *   `importModuleDynamically` callback instead of the host's plain
  *   namespace object (which vm rejects with ERR_VM_MODULE_NOT_MODULE); see
- *   `createSyntheticModuleForNamespace` below
+ *   `createSyntheticModuleForNamespace` below. Module evaluator meta
+ *   (entry and dependency records, see `buildModuleEvalMeta`) carries the
+ *   same `createSyntheticModule` helper, so a module-path evaluator can
+ *   construct a genuine vm.Module for its own `importModuleDynamically`
+ *   callback without reaching for the transformed-code runtime slot.
  *   report, and later scripts still run unless stopOnError is set. Once the
  *   host is disposed (the runner's `isDisposed` predicate, when supplied,
  *   reports true), the classic bridge and all module dynamic imports,
@@ -1136,6 +1144,7 @@ export function createScriptRunner(context) {
           moduleUrl: record.url,
           imports,
           exportNames,
+          createSyntheticModule: (namespace, SyntheticModuleClass) => createSyntheticModuleForNamespace(namespace, SyntheticModuleClass),
         });
       }
       return {
@@ -1151,6 +1160,7 @@ export function createScriptRunner(context) {
         moduleUrl: record.url,
         imports,
         exportNames,
+        createSyntheticModule: (namespace, SyntheticModuleClass) => createSyntheticModuleForNamespace(namespace, SyntheticModuleClass),
       };
     }
 
@@ -1615,7 +1625,16 @@ export function createScriptRunner(context) {
         dynamic: true,
       });
       const edge = { specifier: rawSpecifier, url: targetUrl };
-      if (dep.state === 'evaluated' && dep.namespace) return dep.namespace;
+      if (dep.state === 'evaluated' && dep.namespace) {
+        // Already-evaluated targets still refresh the importer's
+        // snapshots: exports may have mutated since the last refresh
+        // (for example a cyclic partner settled via a different path),
+        // and a post-await read must observe the current values.
+        if (importerRecord && typeof importerRecord === 'object' && (typeof importerRecord.refreshImports === 'function' || importerRecord.slot)) {
+          refreshRecordImports(importerRecord);
+        }
+        return dep.namespace;
+      }
       if (hostDisposed()) throw disposedDynamicImportError(specifier, importer, importerRecord);
       if (dep.state === 'failed') throw moduleDependencyFailure(dep, importerRecord, edge);
       try {
@@ -1916,6 +1935,19 @@ export function createScriptRunner(context) {
       });
     }
 
+    function dispatchDomContentLoaded() {
+      if (domContentLoadedDispatched) return;
+      domContentLoadedDispatched = true;
+      if (doc && typeof doc === 'object') doc.readyState = 'interactive';
+      const domContentLoaded = new VEvent('DOMContentLoaded', { bubbles: true, cancelable: false });
+      if (dispatchDocumentEvent) {
+        try { dispatchDocumentEvent(domContentLoaded); } catch { /* document listener failures are isolated */ }
+      } else {
+        try { doc.dispatchEvent(domContentLoaded); } catch { /* document listener failures are isolated */ }
+        dispatchWindowBubbled(domContentLoaded);
+      }
+    }
+
     function finishRun() {
       if (finished) return;
       finished = true;
@@ -1925,14 +1957,7 @@ export function createScriptRunner(context) {
           if (plan.entry.status === 'pending') plan.entry.status = 'stopped';
         }
       }
-      if (doc && typeof doc === 'object') doc.readyState = 'interactive';
-      const domContentLoaded = new VEvent('DOMContentLoaded', { bubbles: true, cancelable: false });
-      if (dispatchDocumentEvent) {
-        try { dispatchDocumentEvent(domContentLoaded); } catch { /* document listener failures are isolated */ }
-      } else {
-        try { doc.dispatchEvent(domContentLoaded); } catch { /* document listener failures are isolated */ }
-        dispatchWindowBubbled(domContentLoaded);
-      }
+      dispatchDomContentLoaded();
 
       if (doc && typeof doc === 'object') doc.readyState = 'complete';
       const loadEvent = new VEvent('load', { bubbles: false, cancelable: false });
@@ -1985,8 +2010,11 @@ export function createScriptRunner(context) {
       if (plan.kind !== 'module') {
         const importBase = plan.external ? url : documentBase;
         meta.importModuleDynamically = (specifier, options) => loadDynamicModule(specifier, importBase, { url: importBase }, { index: plan.index }, options);
-        meta.createSyntheticModule = (namespace, SyntheticModuleClass) => createSyntheticModuleForNamespace(namespace, SyntheticModuleClass);
       }
+      // Every evaluator-facing meta (classic, passthrough module, and
+      // transformed entry/dependency records via buildModuleEvalMeta)
+      // carries the SyntheticModule bridge helper.
+      meta.createSyntheticModule = (namespace, SyntheticModuleClass) => createSyntheticModuleForNamespace(namespace, SyntheticModuleClass);
 
       function markExecuted() {
         entry.status = 'executed';
@@ -2236,6 +2264,7 @@ export function createScriptRunner(context) {
     let index = 0;
     let asyncMode = false;
     let finished = false;
+    let domContentLoadedDispatched = false;
     let syncSummary = null;
     let resolveOuter = null;
     let rejectOuter = null;
@@ -2246,10 +2275,12 @@ export function createScriptRunner(context) {
 
     // Completion-order `async` classics run concurrently with the serial
     // queue: every async plan starts loading immediately, and its
-    // executePlan completion settles independently. The queue only
-    // finishes when the serial chain is exhausted AND every started
-    // async plan has settled; queue completion while async plans are
-    // in flight defers finishRun until the last async settle.
+    // executePlan completion settles independently. DOMContentLoaded
+    // fires when the serial (parser-order + deferred) queue finishes,
+    // without waiting for in-flight async plans (native HTML semantics:
+    // deferred scripts delay DOMContentLoaded, async scripts do not);
+    // `load` and the runScripts summary still wait for every started
+    // async plan to settle.
     const asyncPlans = plans.filter((plan) => plan.asyncClassic);
     let asyncPending = 0;
     const asyncSettled = new Set();
@@ -2326,6 +2357,10 @@ export function createScriptRunner(context) {
         return;
       }
       if (asyncPending > 0) {
+        // Serial queue is done: fire DOMContentLoaded now (native
+        // semantics — async scripts do not delay it) while `load` and
+        // the summary still wait for in-flight async plans to settle.
+        dispatchDomContentLoaded();
         asyncMode = true;
         return;
       }
