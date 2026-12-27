@@ -66,8 +66,11 @@
  * `initial`/`unset`/`inherit` (or unresolved var()) declarations that reset
  * SVG presentation properties — the paint/opacity set plus every M690/M703
  * resolved extra prop — are baked to the CSS initial value (`inherit` and
- * `unset` on inherited properties copy the ancestor value; `unset` on the
- * non-inherited opacity family resets to 1), and explicit `!important` rules
+ * `unset` on inherited properties copy the ancestor value; per SVG2 the
+ * opacity family — `fill-opacity`/`stroke-opacity`/`stop-opacity`/
+ * `flood-opacity` — is inherited, so `unset` there copies the ancestor
+ * too, and only the genuinely non-inherited props (`opacity`, `overflow`,
+ * `clip-path`, …) reset to their initial value), and explicit `!important` rules
  * override stale inline/attribute opacity. A bare StyleRecord carries no
  * cascade provenance, so its default opacity of 1 does not overwrite an
  * authored opacity; pass the resolver object (or a plain object with an
@@ -630,14 +633,6 @@ function childrenOf(node) {
     return [];
   }
   return Array.isArray(kids) ? kids.slice() : [];
-}
-
-function tagLowerOfSafe(node) {
-  try {
-    return tagLowerOf(node);
-  } catch {
-    return '';
-  }
 }
 
 function textDataOf(node) {
@@ -2595,6 +2590,13 @@ function resolveNestedViewport(node, parentW, parentH) {
   };
   let w = parseLen(attrValueFor(node, 'width'), parentW);
   let h = parseLen(attrValueFor(node, 'height'), parentH);
+  // One resolved attribute axis does NOT aspect-fill here yet: the
+  // caller (serializeElement) first lets an inline-style declaration
+  // supply the other axis, and only aspect-fills when both channels
+  // leave it open. The public wrapper below does the fill itself.
+  if (w === null || h === null) {
+    return { width: w, height: h };
+  }
   const vb = parseViewBox(attrValueFor(node, 'viewbox'));
   if (vb) {
     if (w !== null && h === null) h = (w * vb.height) / vb.width;
@@ -2614,7 +2616,19 @@ function resolveNestedViewport(node, parentW, parentH) {
 export function svgNestedViewportSize(node, parentW, parentH) {
   try {
     if (!node || typeof node !== 'object') return { width: null, height: null };
-    return resolveNestedViewport(node, parentW, parentH);
+    const { width, height } = resolveNestedViewport(node, parentW, parentH);
+    // Public contract: a single resolved axis scales through the
+    // viewBox aspect (the serializer resolves the other channels
+    // before falling back to this fill).
+    const vb = parseViewBox(attrValueFor(node, 'viewbox'));
+    if (!vb) return { width, height };
+    if (width !== null && height === null) {
+      return { width, height: (width * vb.height) / vb.width };
+    }
+    if (height !== null && width === null) {
+      return { width: (height * vb.width) / vb.height, height };
+    }
+    return { width, height };
   } catch {
     return { width: null, height: null };
   }
@@ -2687,7 +2701,7 @@ function parseSvgLengthAttr(value) {
  * pixels round at their own boundary.
  */
 export function svgIntrinsicSizeOf(node) {
-  if (!node || typeof node !== 'object' || node.nodeType !== 1) return null;
+  if (!node || typeof node !== 'object' || safeGet(node, 'nodeType') !== 1) return null;
   const vb = parseViewBox(attrValueFor(node, 'viewbox'));
   const vbW = vb ? vb.width : null;
   const vbH = vb ? vb.height : null;
@@ -2711,7 +2725,7 @@ export function svgIntrinsicSizeOf(node) {
  * neither source determines a positive finite ratio.
  */
 export function svgAspectRatioOf(node) {
-  if (!node || typeof node !== 'object' || node.nodeType !== 1) return null;
+  if (!node || typeof node !== 'object' || safeGet(node, 'nodeType') !== 1) return null;
   const vb = parseViewBox(attrValueFor(node, 'viewbox'));
   if (vb) return { width: vb.width, height: vb.height };
   const attrW = parseSvgLengthAttr(attrValueFor(node, 'width'));
@@ -2790,7 +2804,7 @@ export function svgCssWidthPxOf(node, options = {}) {
   const opts = options && typeof options === 'object' ? options : {};
   const resolveStyle = opts.resolveStyle === undefined ? null : opts.resolveStyle;
   const rootFontSize = opts.rootFontSize;
-  if (!node || typeof node !== 'object' || node.nodeType !== 1) {
+  if (!node || typeof node !== 'object' || safeGet(node, 'nodeType') !== 1) {
     return { kind: 'none', value: null };
   }
   // 1. StyleRecord / resolver channels (same sources rootEffectiveColor reads).
@@ -3428,26 +3442,56 @@ function serializeElement(node, ctx, inheritedColor, depth, ancestors, isRoot) {
   }
 
   // M910: nested viewport transform bake. A non-root `<svg>` with a
-  // viewBox establishes a new viewport: its width/height (px or % of
-  // the parent viewport) plus preserveAspectRatio define the mapping
-  // from viewBox coordinates into the parent's coordinate system.
-  // Standalone viewers apply this automatically when the nested svg
-  // carries explicit width/height — but percentage sizes cannot
-  // resolve standalone (no parent viewport), and the rasterizer path
-  // bakes the root size only. Bake the transform onto a wrapping `<g>`
+  // viewBox establishes a new viewport: its width/height (px, % of the
+  // parent viewport — or only via an inline style, which the emitted
+  // attribute viewport below reconciles the same way) plus
+  // preserveAspectRatio define the mapping from viewBox coordinates
+  // into the parent's coordinate system. Standalone viewers apply
+  // this automatically when the nested svg carries explicit
+  // width/height — but percentage sizes cannot resolve standalone
+  // (no parent viewport), and the rasterizer path bakes the root size
+  // only. Bake the transform onto a wrapping `<g>`
   // so nested content lands correctly regardless of viewer %-support,
   // and carry `overflow="hidden"` (the SVG default for nested svg
-  // viewports) so `slice` cropping is honored. The nested `<svg>`
-  // element itself keeps its authored attributes (viewBox,
-  // preserveAspectRatio, x/y) untouched for fidelity; only fully
-  // resolvable cases (both axes concrete + viewBox) get the bake —
-  // anything unresolvable passes through verbatim.
+  // viewports) so `slice` cropping is honored. When the bake fires
+  // (below, before attrs are emitted) the nested element's
+  // `viewBox`/`preserveAspectRatio`/`x`/`y` are STRIPPED and its
+  // width/height replaced by the resolved px viewport, so a standalone
+  // viewer applies the baked transform exactly once (keeping the
+  // authored viewBox would double-apply preserveAspectRatio — the
+  // viewer maps by the viewBox, then the matrix shifts again); only
+  // fully resolvable cases (both axes concrete + viewBox) get the
+  // bake — anything unresolvable passes through verbatim.
   let nestedViewport = null;
   if (!isRoot && lower === 'svg') {
     const parentSize = ctx.viewportSize || null;
     const resolved = parentSize
       ? resolveNestedViewport(node, parentSize.width, parentSize.height)
       : { width: null, height: null };
+    // Inline style width/height (`style="width:50%;…"`, the m615
+    // shape) count as authored sizes: a % style resolves against the
+    // tracked parent axis, a px style is absolute. This runs BEFORE
+    // the viewBox-size fallback below so a style-sized nested svg is
+    // not mistaken for an unsized one.
+    if (resolved.width === null || resolved.height === null) {
+      const styleLen = (prop, parentSize) => {
+        const decl = winningInlineDecl(inlineDecls, prop);
+        if (!decl || typeof decl.value !== 'string') return null;
+        const t = decl.value.trim();
+        const pct = /^(\d+\.?\d*|\.\d+)%$/.exec(t);
+        if (pct) {
+          const n = Number(pct[1]);
+          return parentSize > 0 && Number.isFinite(n)
+            ? (n / 100) * parentSize
+            : null;
+        }
+        return parseSvgLengthAttr(t);
+      };
+      const styleW = styleLen('width', parentSize ? parentSize.width : null);
+      const styleH = styleLen('height', parentSize ? parentSize.height : null);
+      if (resolved.width === null && styleW !== null) resolved.width = styleW;
+      if (resolved.height === null && styleH !== null) resolved.height = styleH;
+    }
     // Absolute (non-%) sizes resolve even without a tracked parent size.
     if (resolved.width === null || resolved.height === null) {
       let w = parseSvgLengthAttr(attrValueFor(node, 'width'));
@@ -3482,6 +3526,22 @@ function serializeElement(node, ctx, inheritedColor, depth, ancestors, isRoot) {
             y,
             matrix: [m[0], m[1], m[2], m[3], m[4] + x, m[5] + y],
           };
+          // Single-application reconciliation (rev-m910-xe3n P1): the
+          // standalone viewer would otherwise apply the emitted nested
+          // viewport transform a second time. Drop viewBox /
+          // preserveAspectRatio / x / y and pin width/height to the
+          // resolved px viewport (overriding any %/style size), and
+          // drop width/height from the inline style in lockstep.
+          attrs.delete('viewbox');
+          attrs.delete('preserveaspectratio');
+          attrs.delete('x');
+          attrs.delete('y');
+          attrs.set('width', { name: 'width', value: fmtDim(resolved.width) });
+          attrs.set('height', { name: 'height', value: fmtDim(resolved.height) });
+          finalInlineDecls = finalInlineDecls.filter(
+            (d) => d.prop.toLowerCase() !== 'width'
+              && d.prop.toLowerCase() !== 'height',
+          );
         }
       }
     }
@@ -3603,7 +3663,7 @@ function deriveDims(node) {
  */
 export function serializeSvgNode(svgNode, options = {}) {
   if (!svgNode || typeof svgNode !== 'object'
-    || svgNode.nodeType !== 1 || tagLowerOf(svgNode) !== 'svg') {
+    || safeGet(svgNode, 'nodeType') !== 1 || tagLowerOf(svgNode) !== 'svg') {
     throw new TypeError('serializeSvgNode: expected an <svg> element node');
   }
   const opts = options ?? {};
@@ -3629,7 +3689,7 @@ export function serializeSvgNode(svgNode, options = {}) {
   // covers no-resolver callers). `options.customProps` (plain object or
   // Map) then refines the scope, and resolver `rawCustom` entries refine
   // it per element during serialization.
-  const bootScope = customScopeFor(svgNode.parentNode, null);
+  const bootScope = customScopeFor(safeGet(svgNode, 'parentNode') || null, null);
   if (opts.customProps !== null && opts.customProps !== undefined) {
     const cp = opts.customProps;
     if (cp instanceof Map) {

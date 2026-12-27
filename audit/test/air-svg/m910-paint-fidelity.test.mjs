@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { makeDoc, parseSvg } from './helpers.mjs';
 import {
   serializeSvgNode, svgViewportTransform, svgNestedViewportSize,
-  svgIntrinsicSizeOf, svgAspectRatioOf,
+  svgIntrinsicSizeOf, svgAspectRatioOf, svgCssWidthPxOf,
 } from '../../src/air-svg/index.mjs';
 import { StyleResolver } from '../../src/air-style/index.mjs';
 
@@ -43,6 +43,63 @@ function assertMatrixClose(actual, expected, label) {
       `${label}: component ${i} expected ${expected[i]} got ${actual[i]}`,
     );
   }
+}
+
+// Compose two affine matrices [a,b,c,d,e,f] (SVG column-vector form).
+function composeM(outer, inner) {
+  return [
+    outer[0] * inner[0] + outer[2] * inner[1],
+    outer[1] * inner[0] + outer[3] * inner[1],
+    outer[0] * inner[2] + outer[2] * inner[3],
+    outer[1] * inner[2] + outer[3] * inner[3],
+    outer[0] * inner[4] + outer[2] * inner[5] + outer[4],
+    outer[1] * inner[4] + outer[3] * inner[5] + outer[5],
+  ];
+}
+
+// A standalone viewer's mapping for an emitted nested <svg>: an
+// authored viewBox maps via svgViewportTransform into the emitted
+// width/height viewport (at emitted x/y); with no viewBox the nested
+// svg contributes only the x/y translation (identity otherwise).
+function emittedNestedMapping(out) {
+  const tag = /<svg\b([^>]*)>/.exec(out.slice(out.indexOf('<svg', 1)));
+  assert.ok(tag, `expected a nested <svg> in: ${out}`);
+  const attrs = tag[1];
+  const get = (name) => {
+    const m = new RegExp(`${name}="([^"]*)"`).exec(attrs);
+    return m ? m[1] : null;
+  };
+  const parseLen = (v) => {
+    if (v === null) return null;
+    const n = Number.parseFloat(v);
+    return Number.isFinite(n) && n > 0 ? n : null;
+  };
+  const x = parseLen(get('x')) || 0;
+  const y = parseLen(get('y')) || 0;
+  const vbStr = get('viewBox');
+  if (vbStr === null) return [1, 0, 0, 1, x, y];
+  const width = parseLen(get('width'));
+  const height = parseLen(get('height'));
+  assert.ok(width !== null && height !== null,
+    `emitted nested svg carries viewBox but no absolute size: ${out}`);
+  const duck = duckEl('svg', {
+    viewBox: vbStr,
+    preserveAspectRatio: get('preserveAspectRatio') || 'xMidYMid meet',
+  });
+  const m = svgViewportTransform(duck, width, height);
+  assert.ok(m !== null, `emitted nested mapping unusable: ${out}`);
+  return [m[0], m[1], m[2], m[3], m[4] + x, m[5] + y];
+}
+
+// rev-m910-xe3n P1: the composed end geometry — emitted nested-svg
+// mapping ∘ baked matrix — must equal translate(x,y) ∘ the authored
+// viewport transform exactly once, for every alignment mode.
+function assertComposedNestedGeometry(out, nestedDuck, w, h, x, y, label) {
+  const expected = svgViewportTransform(nestedDuck, w, h);
+  assert.ok(expected !== null, `${label}: authored transform unusable`);
+  const want = [expected[0], expected[1], expected[2], expected[3], expected[4] + x, expected[5] + y];
+  const composed = composeM(emittedNestedMapping(out), matrixOf(out));
+  assertMatrixClose(composed, want, `${label} composed`);
 }
 
 // ---------------------------------------------------------------------------
@@ -127,6 +184,13 @@ test('M910: nested svg bakes the preserveAspectRatio viewport transform', () => 
   // viewBox 10x10 meet -> s=min(10,5)=5, scaled 50x50, free x=50 -> e=25+10=35, f=0+5=5
   assertMatrixClose(matrixOf(out), [5, 0, 0, 5, 35, 5], 'nested bake');
   assert.match(out, /overflow="hidden"/);
+  // rev-m910-xe3n P1: single application — the emitted nested svg must
+  // not re-apply the viewport transform (no viewBox/x/y left, px size).
+  assert.match(out, /<svg width="100" height="50">/);
+  assert.doesNotMatch(out, /viewBox="0 0 10 10"/);
+  assert.doesNotMatch(out, /preserveAspectRatio/);
+  const nested = duckEl('svg', { viewBox: '0 0 10 10', preserveAspectRatio: 'xMidYMid meet' });
+  assertComposedNestedGeometry(out, nested, 100, 50, 10, 5, 'meet %');
 });
 
 test('M910: nested svg with slice crops via negative translate', () => {
@@ -140,6 +204,87 @@ test('M910: nested svg with slice crops via negative translate', () => {
   const out = serializeSvgNode(svg, { width: 100, height: 100 });
   // sx=2, sy=4 -> slice s=4; scaled 40x20; free x=-20 -> e=-10
   assertMatrixClose(matrixOf(out), [4, 0, 0, 4, -10, 0], 'nested slice');
+  assert.match(out, /<svg width="20" height="20">/);
+  const nested = duckEl('svg', { viewBox: '0 0 10 5', preserveAspectRatio: 'xMidYMid slice' });
+  assertComposedNestedGeometry(out, nested, 20, 20, 0, 0, 'slice px');
+});
+
+test('M910: nested svg meet with non-zero offset applies the transform exactly once', () => {
+  const doc = makeDoc();
+  const svg = parseSvg(
+    doc,
+    '<svg viewBox="0 0 100 100"><svg width="100" height="50" viewBox="0 0 10 10" '
+      + 'preserveAspectRatio="xMidYMid meet"><rect width="10" height="10" fill="red"/></svg></svg>',
+  );
+  const out = serializeSvgNode(svg, { width: 200, height: 200 });
+  // Authored: s=5, e=25. A double-applying viewer would land at 50.
+  assertMatrixClose(matrixOf(out), [5, 0, 0, 5, 25, 0], 'meet px matrix');
+  assert.match(out, /<svg width="100" height="50">/);
+  const nested = duckEl('svg', { viewBox: '0 0 10 10', preserveAspectRatio: 'xMidYMid meet' });
+  assertComposedNestedGeometry(out, nested, 100, 50, 0, 0, 'meet px');
+});
+
+test('M910: nested svg none + slice alignments compose to the authored transform', () => {
+  const doc = makeDoc();
+  const cases = [
+    {
+      label: 'none', w: 100, h: 50, vb: '5 5 20 10', par: 'none', x: 3, y: 7,
+      want: [5, 0, 0, 5, -22, -18],
+    },
+    {
+      label: 'slice xMaxYMid', w: 20, h: 20, vb: '0 0 10 5', par: 'xMaxYMid slice', x: 0, y: 0,
+      want: [4, 0, 0, 4, -20, 0],
+    },
+    {
+      label: 'meet with min offsets', w: 200, h: 200, vb: '10 20 100 50', par: 'xMidYMid meet', x: 0, y: 0,
+      want: [2, 0, 0, 2, -20, 10],
+    },
+  ];
+  for (const c of cases) {
+    const nested = duckEl('svg', { viewBox: c.vb, preserveAspectRatio: c.par });
+    const svg = parseSvg(
+      doc,
+      `<svg viewBox="0 0 100 100"><svg x="${c.x}" y="${c.y}" width="${c.w}" height="${c.h}" `
+        + `viewBox="${c.vb}" preserveAspectRatio="${c.par}"><rect width="4" height="4"/></svg></svg>`,
+    );
+    const out = serializeSvgNode(svg, { width: 400, height: 400 });
+    assertMatrixClose(matrixOf(out), c.want, `${c.label} matrix`);
+    assert.doesNotMatch(out, new RegExp(`viewBox="${c.vb.replace(/ /g, '\\s+')}"`));
+    assertComposedNestedGeometry(out, nested, c.w, c.h, c.x, c.y, c.label);
+  }
+});
+
+test('M910: nested svg sized only via inline style bakes against the style viewport', () => {
+  const doc = makeDoc();
+  const svg = parseSvg(
+    doc,
+    '<svg viewBox="0 0 100 100"><svg style="width:50%;height:40%" viewBox="0 0 10 10">'
+      + '<rect width="10" height="10"/></svg></svg>',
+  );
+  const out = serializeSvgNode(svg, { width: 200, height: 100 });
+  // Style viewport = 50% of 200 x 40% of 100 = 100x40; viewBox 10x10
+  // meet -> s=4, scaled 40x40, free x=60 -> e=30. The emitted nested
+  // svg carries the resolved px viewport and no width/height style.
+  assertMatrixClose(matrixOf(out), [4, 0, 0, 4, 30, 0], 'style-sized bake');
+  assert.match(out, /<svg width="100" height="40">/);
+  assert.doesNotMatch(out, /style="[^"]*width/);
+  const nested = duckEl('svg', { viewBox: '0 0 10 10' });
+  assertComposedNestedGeometry(out, nested, 100, 40, 0, 0, 'style %');
+});
+
+test('M910: nested svg with one style axis and one attribute axis resolves both', () => {
+  const doc = makeDoc();
+  const svg = parseSvg(
+    doc,
+    '<svg viewBox="0 0 100 100"><svg width="25%" style="height:30px" viewBox="0 0 10 10">'
+      + '<rect width="10" height="10"/></svg></svg>',
+  );
+  const out = serializeSvgNode(svg, { width: 200, height: 100 });
+  // width = 25% of 200 = 50; height = 30px style; meet s=3, e=10
+  assertMatrixClose(matrixOf(out), [3, 0, 0, 3, 10, 0], 'mixed axes bake');
+  assert.match(out, /<svg width="50" height="30">/);
+  const nested = duckEl('svg', { viewBox: '0 0 10 10' });
+  assertComposedNestedGeometry(out, nested, 50, 30, 0, 0, 'mixed axes');
 });
 
 test('M910: nested svg without viewBox passes through unbaked', () => {
@@ -368,6 +513,35 @@ test('M910: throwing resolver callback degrades to authored values', () => {
     resolveStyle: () => { throw new Error('resolver boom'); },
   });
   assert.match(out, /fill="red"/);
+});
+
+test('M910: throwing parentNode getter on the root degrades instead of throwing', () => {
+  const root = duckEl('svg', { viewBox: '0 0 24 24' }, []);
+  Object.defineProperty(root, 'parentNode', {
+    configurable: true,
+    get() { throw new Error('boom'); },
+  });
+  let out = null;
+  assert.doesNotThrow(() => { out = serializeSvgNode(root, { width: 24, height: 24 }); });
+  assert.match(out, /<svg[^>]*viewBox="0 0 24 24"/);
+});
+
+test('M910: throwing nodeType getter degrades at the entry helpers', () => {
+  const hostile = { _tagLower: 'svg', tagName: 'svg', childNodes: [], style: {} };
+  Object.defineProperty(hostile, 'nodeType', {
+    configurable: true,
+    get() { throw new Error('boom'); },
+  });
+  // Entry check treats it as a non-element: the documented TypeError,
+  // never the getter's own error.
+  assert.throws(() => serializeSvgNode(hostile), (err) => {
+    assert.ok(err instanceof TypeError, String(err));
+    assert.match(err.message, /expected an <svg> element node/);
+    return true;
+  });
+  assert.equal(svgIntrinsicSizeOf(hostile), null);
+  assert.equal(svgAspectRatioOf(hostile), null);
+  assert.deepEqual(svgCssWidthPxOf(hostile), { kind: 'none', value: null });
 });
 
 test('M910: NaN viewBox yields intrinsic nulls and no NaN dimensions in output', () => {

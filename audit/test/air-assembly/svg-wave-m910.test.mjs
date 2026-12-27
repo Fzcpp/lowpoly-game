@@ -34,6 +34,12 @@ test('M910 assembly: nested svg fidelity flows through serializeSvgNode', () => 
   // scaled 100x100; xMin -> 0, YMax free=50-100=-50.
   // e = 0 - 0*10 + 10 = 10; f = -50 - 0*10 + 5 = -45.
   assert.deepEqual(nums, [10, 0, 0, 10, 10, -45]);
+  // rev-m910-xe3n P1 (single application): the emitted nested svg
+  // carries the resolved px viewport and no viewBox/x/y, so a
+  // standalone viewer composes only the baked matrix above.
+  assert.match(out, /<svg width="100" height="50">/);
+  assert.doesNotMatch(out, /viewBox="0 0 10 10"/);
+  assert.doesNotMatch(out, /preserveAspectRatio/);
 });
 
 test('M910 assembly: svgViewportTransform agrees with the serializer bake', () => {
