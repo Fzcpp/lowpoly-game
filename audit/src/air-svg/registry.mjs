@@ -335,6 +335,18 @@ function inlineStyleSignatureOf(node) {
 function signatureOf(root, resolveStyle) {
   if (!root || typeof root !== 'object') return '?';
   let out = '';
+  // M830: the bake also depends on the inline custom-property scope
+  // declared ABOVE the svg root (boot scope): `color: var(--paper)`
+  // resolves against ancestor declarations, and bare ensure() re-derives
+  // the root color from that scope on every call. The subtree walk below
+  // cannot see an ancestor mutation, so refresh() previously reported
+  // "unchanged" while get() kept serving the old-color default entry and
+  // ensure() minted a second variant beside it. Fingerprinting the
+  // ancestor scope (the same deterministic encoding variant keys use)
+  // makes refresh() invalidate and re-register the default. Resolver
+  // stylesheet scopes stay covered by `resolvedStyleSignature` below.
+  const ancestorFp = customScopeFingerprint(root, null);
+  if (ancestorFp) out += `#anc:${ancestorFp}`;
   let budget = MAX_SIGNATURE_NODES;
   let capped = false;
   const active = new Set();
