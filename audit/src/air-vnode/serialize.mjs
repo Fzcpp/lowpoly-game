@@ -3,17 +3,76 @@
  * rawtext（script/style）内容原样输出；RCDATA（textarea/title）按文本转义，
  * 以便再次解析时实体解码回原文。公开的 parse/serialize 入口在 html-parser.mjs。
  */
+// Serializers emit NBSP as &nbsp; (HTML fragment serialization), so a
+// parse->serialize->parse round trip preserves U+00A0 and stays byte stable.
 export function escapeText(s) {
-  return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/\u00a0/g, '&nbsp;');
 }
 export function escapeAttr(s) {
-  return String(s).replace(/&/g, '&amp;').replace(/"/g, '&quot;');
+  return String(s).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/\u00a0/g, '&nbsp;');
 }
-const NAMED_ENTITIES = Object.freeze({
-  amp: '&', AMP: '&', lt: '<', LT: '<', gt: '>', GT: '>', quot: '"', QUOT: '"', apos: "'", nbsp: '\u00a0',
-  copy: '\u00a9', COPY: '\u00a9', reg: '\u00ae', REG: '\u00ae', trade: '\u2122', hellip: '\u2026',
-  mdash: '\u2014', ndash: '\u2013', lsquo: '\u2018', rsquo: '\u2019',
-  ldquo: '\u201c', rdquo: '\u201d', laquo: '\u00ab', raquo: '\u00bb',
+function entityTable(cpMap) {
+  const out = { __proto__: null };
+  for (const [k, v] of Object.entries(cpMap)) out[k] = String.fromCodePoint(v);
+  return Object.freeze(out);
+}
+// Semicolon named references: the M633 core set (24) plus the Latin-1 /
+// symbol / ASCII-punctuation subset added in M649 (279). Multi-code-point
+// HTML names (e.g. &NotEqualT;) and the remaining ~2000 names stay literal.
+const NAMED_ENTITIES = entityTable({
+  AMP: 0x0026, COPY: 0x00A9, GT: 0x003E, LT: 0x003C, QUOT: 0x0022, REG: 0x00AE,
+  amp: 0x0026, apos: 0x0027, copy: 0x00A9, gt: 0x003E, hellip: 0x2026, laquo: 0x00AB,
+  ldquo: 0x201C, lsquo: 0x2018, lt: 0x003C, mdash: 0x2014, nbsp: 0x00A0, ndash: 0x2013,
+  quot: 0x0022, raquo: 0x00BB, rdquo: 0x201D, reg: 0x00AE, rsquo: 0x2019, trade: 0x2122,
+  Alpha: 0x0391, Beta: 0x0392, Chi: 0x03A7, Dagger: 0x2021, Delta: 0x0394, Epsilon: 0x0395,
+  Eta: 0x0397, Gamma: 0x0393, Iota: 0x0399, Kappa: 0x039A, Lambda: 0x039B, Mu: 0x039C,
+  NewLine: 0x000A, Nu: 0x039D, OElig: 0x0152, Omega: 0x03A9, Omicron: 0x039F, Phi: 0x03A6,
+  Pi: 0x03A0, Prime: 0x2033, Psi: 0x03A8, Rho: 0x03A1, Scaron: 0x0160, Sigma: 0x03A3,
+  Tab: 0x0009, Tau: 0x03A4, Theta: 0x0398, Upsilon: 0x03A5, Xi: 0x039E, Yuml: 0x0178,
+  Zeta: 0x0396, alefsym: 0x2135, alpha: 0x03B1, and: 0x2227, ang: 0x2220, asymp: 0x2248,
+  bdquo: 0x201E, beta: 0x03B2, bull: 0x2022, cap: 0x2229, chi: 0x03C7, circ: 0x02C6,
+  clubs: 0x2663, colon: 0x003A, comma: 0x002C, cong: 0x2245, cup: 0x222A, dagger: 0x2020,
+  darr: 0x2193, delta: 0x03B4, empty: 0x2205, emsp: 0x2003, ensp: 0x2002, epsilon: 0x03B5,
+  equals: 0x003D, equiv: 0x2261, eta: 0x03B7, euro: 0x20AC, excl: 0x0021, exist: 0x2203,
+  fnof: 0x0192, forall: 0x2200, frasl: 0x2044, gamma: 0x03B3, ge: 0x2265, harr: 0x2194,
+  hearts: 0x2665, image: 0x2111, infin: 0x221E, int: 0x222B, iota: 0x03B9, isin: 0x2208,
+  kappa: 0x03BA, lambda: 0x03BB, lang: 0x27E8, larr: 0x2190, lceil: 0x2308, lcub: 0x007B,
+  le: 0x2264, lfloor: 0x230A, lowast: 0x2217, loz: 0x25CA, lpar: 0x0028, lrm: 0x200E,
+  lsaquo: 0x2039, lsqb: 0x005B, minus: 0x2212, mu: 0x03BC, nabla: 0x2207, ne: 0x2260,
+  ni: 0x220B, notin: 0x2209, nsub: 0x2284, nu: 0x03BD, num: 0x0023, oelig: 0x0153,
+  oline: 0x203E, omega: 0x03C9, omicron: 0x03BF, oplus: 0x2295, or: 0x2228, otimes: 0x2297,
+  part: 0x2202, percnt: 0x0025, period: 0x002E, permil: 0x2030, perp: 0x22A5, phi: 0x03C6,
+  pi: 0x03C0, piv: 0x03D6, plus: 0x002B, prime: 0x2032, prod: 0x220F, prop: 0x221D,
+  psi: 0x03C8, quest: 0x003F, radic: 0x221A, rang: 0x27E9, rarr: 0x2192, rceil: 0x2309,
+  rcub: 0x007D, real: 0x211C, rfloor: 0x230B, rho: 0x03C1, rlm: 0x200F, rpar: 0x0029,
+  rsaquo: 0x203A, rsqb: 0x005D, sbquo: 0x201A, scaron: 0x0161, sdot: 0x22C5, semi: 0x003B,
+  sigma: 0x03C3, sigmaf: 0x03C2, sim: 0x223C, sol: 0x002F, spades: 0x2660, sub: 0x2282,
+  sube: 0x2286, sum: 0x2211, sup: 0x2283, supe: 0x2287, tau: 0x03C4, there4: 0x2234,
+  theta: 0x03B8, thetasym: 0x03D1, thinsp: 0x2009, tilde: 0x02DC, uarr: 0x2191, upsih: 0x03D2,
+  upsilon: 0x03C5, weierp: 0x2118, xi: 0x03BE, zeta: 0x03B6, zwj: 0x200D, zwnj: 0x200C,
+  // Remaining Latin-1 / ASCII-alias semicolon forms (123), M649: every
+  // legacy name below also has a semicolon form in the HTML table.
+  AElig: 0x00C6, Aacute: 0x00C1, Acirc: 0x00C2, Agrave: 0x00C0, Aring: 0x00C5, Atilde: 0x00C3,
+  Auml: 0x00C4, Ccedil: 0x00C7, Cedilla: 0x00B8, CenterDot: 0x00B7, DiacriticalAcute: 0x00B4, DiacriticalGrave: 0x0060,
+  Dot: 0x00A8, DoubleDot: 0x00A8, ETH: 0x00D0, Eacute: 0x00C9, Ecirc: 0x00CA, Egrave: 0x00C8,
+  Euml: 0x00CB, Hat: 0x005E, Iacute: 0x00CD, Icirc: 0x00CE, Igrave: 0x00CC, Iuml: 0x00CF,
+  NonBreakingSpace: 0x00A0, Ntilde: 0x00D1, Oacute: 0x00D3, Ocirc: 0x00D4, Ograve: 0x00D2, Oslash: 0x00D8,
+  Otilde: 0x00D5, Ouml: 0x00D6, PlusMinus: 0x00B1, THORN: 0x00DE, Uacute: 0x00DA, Ucirc: 0x00DB,
+  Ugrave: 0x00D9, UnderBar: 0x005F, Uuml: 0x00DC, VerticalLine: 0x007C, Yacute: 0x00DD, aacute: 0x00E1,
+  acirc: 0x00E2, acute: 0x00B4, aelig: 0x00E6, agrave: 0x00E0, angst: 0x00C5, aring: 0x00E5,
+  ast: 0x002A, atilde: 0x00E3, auml: 0x00E4, brvbar: 0x00A6, bsol: 0x005C, ccedil: 0x00E7,
+  cedil: 0x00B8, cent: 0x00A2, centerdot: 0x00B7, circledR: 0x00AE, commat: 0x0040, curren: 0x00A4,
+  deg: 0x00B0, die: 0x00A8, div: 0x00F7, divide: 0x00F7, dollar: 0x0024, eacute: 0x00E9,
+  ecirc: 0x00EA, egrave: 0x00E8, eth: 0x00F0, euml: 0x00EB, frac12: 0x00BD, frac14: 0x00BC,
+  frac34: 0x00BE, grave: 0x0060, half: 0x00BD, iacute: 0x00ED, icirc: 0x00EE, iexcl: 0x00A1,
+  igrave: 0x00EC, iquest: 0x00BF, iuml: 0x00EF, lbrace: 0x007B, lbrack: 0x005B, lowbar: 0x005F,
+  macr: 0x00AF, micro: 0x00B5, midast: 0x002A, middot: 0x00B7, not: 0x00AC, ntilde: 0x00F1,
+  oacute: 0x00F3, ocirc: 0x00F4, ograve: 0x00F2, ordf: 0x00AA, ordm: 0x00BA, oslash: 0x00F8,
+  otilde: 0x00F5, ouml: 0x00F6, para: 0x00B6, plusmn: 0x00B1, pm: 0x00B1, pound: 0x00A3,
+  rbrace: 0x007D, rbrack: 0x005D, sect: 0x00A7, shy: 0x00AD, strns: 0x00AF, sup1: 0x00B9,
+  sup2: 0x00B2, sup3: 0x00B3, szlig: 0x00DF, thorn: 0x00FE, times: 0x00D7, uacute: 0x00FA,
+  ucirc: 0x00FB, ugrave: 0x00F9, uml: 0x00A8, uuml: 0x00FC, verbar: 0x007C, vert: 0x007C,
+  yacute: 0x00FD, yen: 0x00A5, yuml: 0x00FF,
 });
 const VOID_TAGS_FOR_SERIALIZE = new Set([
   'area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta',
@@ -75,11 +134,29 @@ const C1_REMAP = Object.freeze({
  * them; inside attribute values they stay literal when followed by
  * alphanumeric or '=' (spec in-attribute rule) — see decodeEntities opts.
  */
-const LEGACY_NAMED_ENTITIES = Object.freeze({
-  amp: '&', AMP: '&', lt: '<', LT: '<', gt: '>', GT: '>',
-  quot: '"', QUOT: '"', copy: '\u00a9', COPY: '\u00a9',
-  reg: '\u00ae', REG: '\u00ae', nbsp: '\u00a0',
+// Full HTML legacy (no-semicolon) set (106 names, all Latin-1), M649.
+const LEGACY_NAMED_ENTITIES = entityTable({
+  AElig: 0x00C6, AMP: 0x0026, Aacute: 0x00C1, Acirc: 0x00C2, Agrave: 0x00C0, Aring: 0x00C5,
+  Atilde: 0x00C3, Auml: 0x00C4, COPY: 0x00A9, Ccedil: 0x00C7, ETH: 0x00D0, Eacute: 0x00C9,
+  Ecirc: 0x00CA, Egrave: 0x00C8, Euml: 0x00CB, GT: 0x003E, Iacute: 0x00CD, Icirc: 0x00CE,
+  Igrave: 0x00CC, Iuml: 0x00CF, LT: 0x003C, Ntilde: 0x00D1, Oacute: 0x00D3, Ocirc: 0x00D4,
+  Ograve: 0x00D2, Oslash: 0x00D8, Otilde: 0x00D5, Ouml: 0x00D6, QUOT: 0x0022, REG: 0x00AE,
+  THORN: 0x00DE, Uacute: 0x00DA, Ucirc: 0x00DB, Ugrave: 0x00D9, Uuml: 0x00DC, Yacute: 0x00DD,
+  aacute: 0x00E1, acirc: 0x00E2, acute: 0x00B4, aelig: 0x00E6, agrave: 0x00E0, amp: 0x0026,
+  aring: 0x00E5, atilde: 0x00E3, auml: 0x00E4, brvbar: 0x00A6, ccedil: 0x00E7, cedil: 0x00B8,
+  cent: 0x00A2, copy: 0x00A9, curren: 0x00A4, deg: 0x00B0, divide: 0x00F7, eacute: 0x00E9,
+  ecirc: 0x00EA, egrave: 0x00E8, eth: 0x00F0, euml: 0x00EB, frac12: 0x00BD, frac14: 0x00BC,
+  frac34: 0x00BE, gt: 0x003E, iacute: 0x00ED, icirc: 0x00EE, iexcl: 0x00A1, igrave: 0x00EC,
+  iquest: 0x00BF, iuml: 0x00EF, laquo: 0x00AB, lt: 0x003C, macr: 0x00AF, micro: 0x00B5,
+  middot: 0x00B7, nbsp: 0x00A0, not: 0x00AC, ntilde: 0x00F1, oacute: 0x00F3, ocirc: 0x00F4,
+  ograve: 0x00F2, ordf: 0x00AA, ordm: 0x00BA, oslash: 0x00F8, otilde: 0x00F5, ouml: 0x00F6,
+  para: 0x00B6, plusmn: 0x00B1, pound: 0x00A3, quot: 0x0022, raquo: 0x00BB, reg: 0x00AE,
+  sect: 0x00A7, shy: 0x00AD, sup1: 0x00B9, sup2: 0x00B2, sup3: 0x00B3, szlig: 0x00DF,
+  thorn: 0x00FE, times: 0x00D7, uacute: 0x00FA, ucirc: 0x00FB, ugrave: 0x00F9, uml: 0x00A8,
+  uuml: 0x00FC, yacute: 0x00FD, yen: 0x00A5, yuml: 0x00FF,
 });
+// Longest-first so prefix collisions (..&notit;) resolve like the spec table.
+const LEGACY_NAMES_LONGEST_FIRST = Object.keys(LEGACY_NAMED_ENTITIES).sort((a, b) => b.length - a.length);
 function mapNumericRef(cp) {
   // HTML tokenization: NUL, surrogates and out-of-range -> U+FFFD; C1 -> table.
   if (!Number.isFinite(cp) || cp <= 0 || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) return '\uFFFD';
@@ -122,10 +199,11 @@ export function decodeEntities(input, opts) {
       i = amp + m[0].length;
       continue;
     }
-    // Legacy named reference without semicolon: longest table prefix wins.
+    // Legacy named reference without semicolon: longest table prefix wins
+    // (pre-sorted, so the first startswith hit is the longest).
     let matched = null;
-    for (const name of Object.keys(LEGACY_NAMED_ENTITIES)) {
-      if (rest.startsWith(`&${name}`) && (!matched || name.length > matched.length)) matched = name;
+    for (const name of LEGACY_NAMES_LONGEST_FIRST) {
+      if (rest.startsWith(`&${name}`)) { matched = name; break; }
     }
     if (matched) {
       const after = rest[matched.length + 1];

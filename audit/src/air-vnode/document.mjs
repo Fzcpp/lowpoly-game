@@ -35,7 +35,7 @@
  * SelectorSyntaxError，合法但未实现的伪类不抛错并按不匹配处理）。
  */
 import { DIRTY, mergeDirtyMask } from '../air-contracts/index.mjs';
-import { VNode, VElement, VText, VComment, VFragment, VCDataSection, adoptInto } from './nodes.mjs';
+import { VNode, VElement, VText, VComment, VFragment, VCDataSection, adoptInto, formElementsOf } from './nodes.mjs';
 import { VEvent, EVENT_PHASE, installEventHandlerProperties } from './events.mjs';
 import { queryAll, queryOne, collectElements, makeNodeList } from './query.mjs';
 import { parseHtmlFragment } from './html-parser.mjs';
@@ -322,6 +322,29 @@ export class VirtualDocument extends VNode {
       return String(e.localName ?? e._tagLower ?? '').toLowerCase() === wantLocal;
     }));
   }
+  // Document element collections (M649, static Arrays like all other vnode
+  // lists; namedItem works via makeNodeList id/name matching):
+  // forms/images/embeds/plugins/links/anchors/applets/scripts.
+  _elementsByTagList(tag) {
+    return makeNodeList(collectElements(this.documentElement || this, true)
+      .filter((e) => e._tagLower === tag));
+  }
+  get forms() { return this._elementsByTagList('form'); }
+  get images() { return this._elementsByTagList('img'); }
+  get embeds() { return this._elementsByTagList('embed'); }
+  get plugins() { return this._elementsByTagList('object'); }
+  get links() {
+    return makeNodeList(collectElements(this.documentElement || this, true)
+      .filter((e) => (e._tagLower === 'a' || e._tagLower === 'area') && typeof e.hasAttribute === 'function' && e.hasAttribute('href')));
+  }
+  get anchors() {
+    return makeNodeList(collectElements(this.documentElement || this, true)
+      .filter((e) => e._tagLower === 'a' && typeof e.hasAttribute === 'function' && e.hasAttribute('name')));
+  }
+  get applets() { return this._elementsByTagList('applet'); }
+  get scripts() { return this._elementsByTagList('script'); }
+  /** Shared form.elements walk (see nodes.mjs formElementsOf). */
+  _formElements(formEl) { return formElementsOf(formEl); }
   // ---- 脏队列 ----
   /** 双签名：节点调用 `doc._enqueueDirty(node, mask)`；document 自身调用 `doc._enqueueDirty(mask)`。 */
   _enqueueDirty(nodeOrMask, mask) {
