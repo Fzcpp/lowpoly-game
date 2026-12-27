@@ -400,3 +400,225 @@ test('m925 non-string and malformed inputs fail closed without throwing', () => 
     assert.equal(out, null, bad);
   }
 });
+
+// ---------------------------------------------------------------------------
+// Round-2 P2-1: ch measurement callbacks keep their receiver (`this === ctx`)
+// ---------------------------------------------------------------------------
+
+test('m925 chAdvance/glyphAdvance methods run with this bound to their owning context (round-2 P2-1)', () => {
+  const len = parseLength('2ch');
+  // Reviewer probe: top-level chAdvance reads this.parentFontSize -> 12 per ch -> 24px for 2ch.
+  const direct = {
+    parentFontSize: 20,
+    chAdvance() { return this.parentFontSize * 0.6; },
+  };
+  assert.equal(resolveLength(len, direct), 24);
+  assert.deepEqual(evaluateCalc('calc(2ch)', direct), { value: 24, unit: 'px' });
+  assert.deepEqual(parseFilterList('drop-shadow(2ch 1ch)', { lengthCtx: direct }), [{
+    type: 'drop-shadow', offsetX: 24, offsetY: 12, blur: 0, color: { r: 0, g: 0, b: 0, a: 1 },
+  }]);
+
+  // Nested ctx.font.chAdvance and ctx.metrics.glyphAdvance must also bind `this`
+  // to the nested object (where fontSize/parentFontSize lives), not the root ctx.
+  const nestedFont = {
+    parentFontSize: 20,
+    font: {
+      parentFontSize: 20,
+      fontSize: 20,
+      chAdvance() { return this.parentFontSize * 0.6; },
+    },
+  };
+  assert.equal(resolveLength(len, nestedFont), 24);
+
+  const nestedMetrics = {
+    parentFontSize: 16,
+    metrics: {
+      parentFontSize: 20,
+      glyphAdvance() { return this.parentFontSize * 0.6; },
+    },
+  };
+  assert.equal(resolveLength(len, nestedMetrics), 24);
+  assert.deepEqual(evaluateCalc('calc(2ch)', nestedMetrics), { value: 24, unit: 'px' });
+
+  // A method throwing because `this` lacks a field still falls back safely.
+  const throwingMethod = {
+    parentFontSize: 20,
+    chAdvance() { return this.missing.deep * 2; },
+  };
+  assert.equal(resolveLength(len, throwingMethod), 20);
+});
+
+// ---------------------------------------------------------------------------
+// Round-2 P2-2: never-throws on hostile ctx getters / Proxies
+// ---------------------------------------------------------------------------
+
+function throwingProxy(label) {
+  return new Proxy({}, {
+    get() { throw new Error(`${label} get`); },
+    getOwnPropertyDescriptor() { throw new Error(`${label} gopd`); },
+    ownKeys() { throw new Error(`${label} ownKeys`); },
+    has() { throw new Error(`${label} has`); },
+  });
+}
+
+test('m925 evaluateCalc never throws on hostile ctx getters or Proxies (round-2 P2-2)', () => {
+  // Reviewer probes (threw 'boom' / 'vp boom' / 'proxy' before fix):
+  const parentThrow = { get parentFontSize() { throw new Error('boom'); } };
+  const vpThrow = { get viewport() { throw new Error('vp boom'); } };
+  const proxyThrow = throwingProxy('proxy');
+  assert.doesNotThrow(() => evaluateCalc('calc(2em)', parentThrow));
+  assert.deepEqual(evaluateCalc('calc(2em)', parentThrow), { value: 32, unit: 'px' });
+  assert.doesNotThrow(() => evaluateCalc('calc(1vw)', vpThrow));
+  assert.deepEqual(evaluateCalc('calc(1vw)', vpThrow), { value: 0, unit: 'px' });
+  assert.doesNotThrow(() => evaluateCalc('calc(1px)', proxyThrow));
+  assert.deepEqual(evaluateCalc('calc(1px)', proxyThrow), { value: 1, unit: 'px' });
+
+  // Also rootFontSize / percentBase / valueOf-throwing objects / env() branch.
+  assert.deepEqual(
+    evaluateCalc('calc(1rem + 2px)', { get rootFontSize() { throw new Error('root boom'); } }),
+    { value: 18, unit: 'px' },
+  );
+  assert.deepEqual(
+    evaluateCalc('calc(50% + 2px)', { get percentBase() { throw new Error('pct boom'); }, viewport: { width: 400 } }),
+    { value: 202, unit: 'px' },
+  );
+  assert.deepEqual(
+    evaluateCalc('calc(1vw)', { viewport: { get width() { throw new Error('w boom'); }, height: 500 } }),
+    { value: 0, unit: 'px' },
+  );
+  assert.deepEqual(
+    evaluateCalc('calc(1em + 1px)', { parentFontSize: { valueOf() { throw new Error('vo'); } } }),
+    { value: 17, unit: 'px' },
+  );
+  assert.doesNotThrow(() => evaluateCalc('calc(env(safe-area-inset-top) + 2px)', proxyThrow));
+  assert.equal(evaluateCalc('calc(env(safe-area-inset-top) + 2px)', proxyThrow), null);
+
+  // Deeply nested parentheses never leak a stack RangeError.
+  const deep = `calc(${ '('.repeat(20000) }1px${ ')'.repeat(20000) })`;
+  assert.doesNotThrow(() => evaluateCalc(deep, {}));
+  assert.equal(evaluateCalc(deep, {}), null);
+});
+
+test('m925 resolveLength calc and parseFilterList never throw on hostile Proxy lengthCtx (round-2 P2-2)', () => {
+  const proxyThrow = throwingProxy('proxy');
+  // resolveLengthInner calc path previously spread `{ ...ctx }`.
+  assert.doesNotThrow(() => resolveLength(parseLength('calc(1rem + 2px)'), proxyThrow));
+  assert.equal(resolveLength(parseLength('calc(1rem + 2px)'), proxyThrow), 18);
+
+  // An unrelated own enumerable getter on ctx must not fire on calc() resolution.
+  let unrelatedHits = 0;
+  const withUnrelatedTrap = {
+    parentFontSize: 20,
+    get unrelated() { unrelatedHits += 1; throw new Error('unrelated getter'); },
+  };
+  assert.equal(resolveLength(parseLength('calc(1em + 1px)'), withUnrelatedTrap), 21);
+  assert.equal(unrelatedHits, 0);
+
+  // Reviewer probes: parseFilterList non-length calc paths (brightness/contrast/hue-rotate).
+  for (const expr of [
+    'brightness(calc(2em))',
+    'contrast(calc(1vw))',
+    'grayscale(calc(1rem))',
+    'invert(calc(2em))',
+    'opacity(calc(1rem))',
+    'saturate(calc(2em))',
+    'sepia(calc(1rem))',
+    'hue-rotate(calc(2em))',
+    'hue-rotate(calc(1vw))',
+  ]) {
+    let out;
+    assert.doesNotThrow(() => { out = parseFilterList(expr, { lengthCtx: proxyThrow }); }, expr);
+    assert.equal(out, null, expr);
+  }
+
+  // Hostile viewport getters on lengthCtx for literal and calc viewport lengths.
+  const evilVpProxy = new Proxy({}, { get() { throw new Error('vp proxy'); } });
+  const lengthCtxVpProxy = { get viewport() { throw new Error('vp getter'); } };
+  assert.doesNotThrow(() => parseFilterList('blur(1vw)', { lengthCtx: lengthCtxVpProxy }));
+  assert.equal(parseFilterList('blur(1vw)', { lengthCtx: lengthCtxVpProxy }), null);
+  assert.doesNotThrow(() => parseFilterList('blur(1vw)', { lengthCtx: { viewport: evilVpProxy } }));
+  assert.equal(parseFilterList('blur(1vw)', { lengthCtx: { viewport: evilVpProxy } }), null);
+
+  // opts Proxy throwing on lengthCtx/currentColor is also contained.
+  const optsProxy = new Proxy({}, { get() { throw new Error('opts proxy'); } });
+  assert.doesNotThrow(() => parseFilterList('blur(1rem)', optsProxy));
+  assert.deepEqual(parseFilterList('blur(1rem)', optsProxy), [{ type: 'blur', value: 16 }]);
+});
+
+// ---------------------------------------------------------------------------
+// Round-2 P2-3: literal env() == calc(env()) in filters + usable viewport gate
+// ---------------------------------------------------------------------------
+
+test('m925 literal env() and calc(env()) filter lengths resolve identically with usable viewport (round-2 P2-3)', () => {
+  const vpWithInsets = { width: 1000, height: 800, safeAreaInsets: { top: 47, bottom: 34 } };
+  const vpNoInsets = { width: 1000, height: 800 };
+
+  for (const vp of [vpWithInsets, vpNoInsets]) {
+    const opts = { lengthCtx: { viewport: vp } };
+    const literalBlur = parseFilterList('blur(env(safe-area-inset-top))', opts);
+    const calcBlur = parseFilterList('blur(calc(env(safe-area-inset-top)))', opts);
+    assert.deepEqual(literalBlur, calcBlur);
+    assert.deepEqual(literalBlur, [{ type: 'blur', value: vp === vpWithInsets ? 47 : 0 }]);
+
+    const literalDs = parseFilterList('drop-shadow(env(safe-area-inset-top) env(safe-area-inset-bottom) 2px)', opts);
+    const calcDs = parseFilterList('drop-shadow(calc(env(safe-area-inset-top)) calc(env(safe-area-inset-bottom)) 2px)', opts);
+    assert.deepEqual(literalDs, calcDs);
+    assert.deepEqual(literalDs, [{
+      type: 'drop-shadow',
+      offsetX: vp === vpWithInsets ? 47 : 0,
+      offsetY: vp === vpWithInsets ? 34 : 0,
+      blur: 2,
+      color: { r: 0, g: 0, b: 0, a: 1 },
+    }]);
+
+    // Fallback for unknown env() names works in both forms; unknown without fallback fails closed in both.
+    assert.deepEqual(
+      parseFilterList('blur(env(unknown-inset, 9px))', opts),
+      parseFilterList('blur(calc(env(unknown-inset, 9px)))', opts),
+    );
+    assert.deepEqual(parseFilterList('blur(env(unknown-inset, 9px))', opts), [{ type: 'blur', value: 9 }]);
+    assert.equal(parseFilterList('blur(env(unknown-inset))', opts), null);
+    assert.equal(parseFilterList('blur(calc(env(unknown-inset)))', opts), null);
+  }
+
+  // camelCase viewport inset fields also match between literal and calc forms.
+  const camelVp = { width: 400, height: 800, safeAreaInsetTop: 21 };
+  assert.deepEqual(
+    parseFilterList('blur(env(safe-area-inset-top))', { lengthCtx: { viewport: camelVp } }),
+    parseFilterList('blur(calc(env(safe-area-inset-top)))', { lengthCtx: { viewport: camelVp } }),
+  );
+  assert.deepEqual(parseFilterList('blur(env(safe-area-inset-top))', { lengthCtx: { viewport: camelVp } }), [{ type: 'blur', value: 21 }]);
+});
+
+test('m925 env() and vw/vh filter lengths fail closed null on missing or negative viewport; zero viewport usable (round-2 P2-3)', () => {
+  assert.equal(parseFilterList('blur(env(safe-area-inset-top))'), null);
+  assert.equal(parseFilterList('blur(calc(env(safe-area-inset-top)))'), null);
+  assert.equal(parseFilterList('blur(env(safe-area-inset-top))', { lengthCtx: {} }), null);
+  assert.equal(parseFilterList('blur(calc(env(safe-area-inset-top)))', { lengthCtx: {} }), null);
+
+  for (const badVp of [
+    { width: -100, height: 800 },
+    { width: 1000, height: -5 },
+    { width: -100, height: -5 },
+    { width: NaN, height: 800 },
+    { width: 1000, height: Infinity },
+  ]) {
+    const opts = { lengthCtx: { viewport: badVp } };
+    assert.equal(parseFilterList('blur(env(safe-area-inset-top))', opts), null, `literal env ${badVp.width}x${badVp.height}`);
+    assert.equal(parseFilterList('blur(calc(env(safe-area-inset-top) + 2px))', opts), null, `calc env ${badVp.width}x${badVp.height}`);
+    assert.equal(parseFilterList('drop-shadow(env(safe-area-inset-left) 2px)', opts), null);
+    assert.equal(parseFilterList('blur(1vw)', opts), null);
+    assert.equal(parseFilterList('blur(1vh)', opts), null);
+    assert.equal(parseFilterList('blur(calc(1vw + 2px))', opts), null);
+    assert.equal(evaluateCalc('env(safe-area-inset-top)', { viewport: badVp }), null);
+    assert.equal(evaluateCalc('calc(env(safe-area-inset-top) + 1px)', { viewport: badVp }), null);
+    assert.equal(evaluateCalc('env(safe-area-inset-top)', {}), null);
+  }
+
+  // 0x0 is a usable (non-negative finite) viewport: 1vw and env() both resolve to 0px.
+  const zeroVp = { viewport: { width: 0, height: 0 } };
+  assert.deepEqual(parseFilterList('blur(1vw)', { lengthCtx: zeroVp }), [{ type: 'blur', value: 0 }]);
+  assert.deepEqual(parseFilterList('blur(env(safe-area-inset-top))', { lengthCtx: zeroVp }), [{ type: 'blur', value: 0 }]);
+  assert.deepEqual(parseFilterList('blur(calc(env(safe-area-inset-top)))', { lengthCtx: zeroVp }), [{ type: 'blur', value: 0 }]);
+  assert.deepEqual(evaluateCalc('env(safe-area-inset-top)', zeroVp), { value: 0, unit: 'px' });
+});

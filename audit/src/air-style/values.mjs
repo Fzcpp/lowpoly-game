@@ -622,6 +622,105 @@ function fontSizeBaseOrDefault(raw) {
   return n !== null && n >= 0 ? n : 16;
 }
 
+function safeCtxGet(ctx, key) {
+  try {
+    if (ctx === null || (typeof ctx !== 'object' && typeof ctx !== 'function')) return undefined;
+    return ctx[key];
+  } catch {
+    return undefined;
+  }
+}
+
+const CH_CONTEXT_KEYS = [
+  'chAdvancePx', 'chPx', 'chBase', 'zeroAdvancePx', 'glyphAdvancePx', 'characterAdvancePx',
+  'chAdvance', 'glyphAdvance', 'characterAdvance',
+];
+
+function pickDefinedProps(source, keys) {
+  const out = {};
+  if (!source || typeof source !== 'object') return out;
+  for (const key of keys) {
+    const value = safeCtxGet(source, key);
+    if (value !== undefined) out[key] = value;
+  }
+  return out;
+}
+
+// Plain-object copy of known length-context fields. Never spread an untrusted
+// ctx/Proxy (`{ ...ctx }` invokes every own getter and ownKeys trap).
+function snapshotLengthCtx(ctx, overrides) {
+  const base = {
+    ...pickDefinedProps(ctx, [...CH_CONTEXT_KEYS, 'font', 'metrics']),
+  };
+  if (overrides && typeof overrides === 'object') Object.assign(base, overrides);
+  return base;
+}
+
+// Viewport dims usable for viewport-dependent lengths and env(): finite
+// width >= 0 and height >= 0. Zero-sized viewports (hidden / pre-layout boxes)
+// are legitimate and resolve 1vw to 0px; negative or non-finite dims are not.
+function hasUsableViewportDims(vp) {
+  if (!vp || typeof vp !== 'object') return false;
+  const w = toFiniteNumberOrNull(safeCtxGet(vp, 'width'));
+  const h = toFiniteNumberOrNull(safeCtxGet(vp, 'height'));
+  return w !== null && w >= 0 && h !== null && h >= 0;
+}
+
+function safeViewportDims(ctx) {
+  const vp = safeCtxGet(ctx, 'viewport');
+  if (!vp || typeof vp !== 'object') return { width: 0, height: 0 };
+  const w = toFiniteNumberOrNull(safeCtxGet(vp, 'width'));
+  const h = toFiniteNumberOrNull(safeCtxGet(vp, 'height'));
+  return { width: w !== null ? w : 0, height: h !== null ? h : 0 };
+}
+
+// Shared env() length resolver for evaluateCalc, resolveLength (calc/env) and
+// parseFilterList (literal env() and calc(env())). Requires a usable viewport;
+// known safe-area-inset-* names read viewport insets (defaulting to 0 when the
+// viewport carries none), unknown env() names use their fallback or return null.
+function resolveEnvLengthPxSafe(text, ctx) {
+  try {
+    if (typeof text !== 'string') return null;
+    const rawVp = safeCtxGet(ctx, 'viewport');
+    if (!hasUsableViewportDims(rawVp)) return null;
+    const vpSnapshot = {
+      width: toFiniteNumberOrNull(safeCtxGet(rawVp, 'width')),
+      height: toFiniteNumberOrNull(safeCtxGet(rawVp, 'height')),
+      ...pickDefinedProps(rawVp, [
+        'safeAreaInsetTop', 'safeAreaInsetRight', 'safeAreaInsetBottom', 'safeAreaInsetLeft',
+        'safe-area-inset-top', 'safe-area-inset-right', 'safe-area-inset-bottom', 'safe-area-inset-left',
+      ]),
+    };
+    const sai = safeCtxGet(rawVp, 'safeAreaInsets');
+    if (sai && typeof sai === 'object') {
+      const picked = pickDefinedProps(sai, ['top', 'right', 'bottom', 'left']);
+      if (Object.keys(picked).length > 0) vpSnapshot.safeAreaInsets = picked;
+    }
+    const sa = safeCtxGet(rawVp, 'safeArea');
+    if (sa && typeof sa === 'object') {
+      const picked = pickDefinedProps(sa, [
+        'top', 'right', 'bottom', 'left',
+        'safe-area-inset-top', 'safe-area-inset-right', 'safe-area-inset-bottom', 'safe-area-inset-left',
+      ]);
+      if (Object.keys(picked).length > 0) vpSnapshot.safeArea = picked;
+    }
+    const lengthCtx = snapshotLengthCtx(ctx, {
+      viewport: vpSnapshot,
+      parentFontSize: fontSizeBaseOrDefault(safeCtxGet(ctx, 'parentFontSize')),
+      rootFontSize: fontSizeBaseOrDefault(safeCtxGet(ctx, 'rootFontSize')),
+      percentBase: safeCtxFiniteNumber(ctx, 'percentBase', vpSnapshot.width),
+    });
+    const resolved = resolveSafeAreaLengthPx(text, vpSnapshot, {
+      evaluateMath: evaluateCalc,
+      lengthCtx,
+      viewport: vpSnapshot,
+    });
+    return resolved !== null && Number.isFinite(resolved) ? resolved : null;
+  } catch {
+    return null;
+  }
+}
+
 function probeMeasuredCh(ctx, depth = 0, seen = null) {
   try {
     // Hostile contexts can be self-referential (ctx.font === ctx) or chain
@@ -650,7 +749,7 @@ function probeMeasuredCh(ctx, depth = 0, seen = null) {
       }
       if (typeof fn !== 'function') continue;
       try {
-        const n = toFiniteNumberOrNull(fn());
+        const n = toFiniteNumberOrNull(Reflect.apply(fn, ctx, []));
         if (n !== null && n > 0) return n;
       } catch {
         // Fall through to the numeric fallback below.
@@ -745,31 +844,43 @@ function isAlphaChar(ch) {
  * `var()` references are not resolved here; run `resolveVars` first.
  *
  * Context fields: `parentFontSize` (em base, default 16), `rootFontSize`
- * (rem base, default 16), `viewport` (`{width,height}`, default 0×0), `percentBase`
- * (% base, defaults to viewport width), and the optional measured `ch` advance
- * (`chAdvancePx`/`chPx`/`glyphAdvancePx`/`chAdvance()`; see `parseLength`).
- * Without a measured advance, `ch` falls back to `0.5em` of `parentFontSize`.
+ * (rem base, default 16), `viewport` (`{width,height}`, default 0×0 for
+ * `vw`/`vh` and `%` terms), `percentBase` (% base, defaults to viewport width),
+ * and the optional measured `ch` advance (`chAdvancePx`/`chPx`/`glyphAdvancePx`/
+ * `chAdvance()`; see `parseLength`). Without a measured advance, `ch` falls
+ * back to `0.5em` of `parentFontSize`. Expressions containing `env(...)`
+ * require a usable `ctx.viewport` (finite `width >= 0` and `height >= 0`);
+ * known `safe-area-inset-*` names read viewport insets (default 0 when the
+ * viewport carries none) and unknown env names without a fallback fail closed.
+ * Never throws: hostile context getters/Proxies or invalid syntax yield null.
  *
  * @param {string} text
  * @param {{parentFontSize?:number, rootFontSize?:number, viewport?:{width:number,height:number}, percentBase?:number, chAdvancePx?:number, chPx?:number, chBase?:number, zeroAdvancePx?:number, glyphAdvancePx?:number, characterAdvancePx?:number, chAdvance?:Function, glyphAdvance?:Function, characterAdvance?:Function, font?:object, metrics?:object}} [ctx]
  * @returns {{value:number, unit:'px'|'number'}|null}
  */
 export function evaluateCalc(text, ctx = {}) {
+  try {
+    return evaluateCalcInner(text, ctx);
+  } catch {
+    return null;
+  }
+}
+
+function evaluateCalcInner(text, ctx = {}) {
   if (typeof text !== 'string') return null;
   if (/(?:^|[^A-Za-z0-9_-])env\s*\(/i.test(text)) {
-    const resolved = resolveSafeAreaLengthPx(text, ctx && ctx.viewport ? ctx.viewport : null, { evaluateMath: evaluateCalc, lengthCtx: ctx });
+    const resolved = resolveEnvLengthPxSafe(text, ctx);
     if (resolved === null || !Number.isFinite(resolved)) return null;
     return { value: resolved, unit: 'px' };
   }
   const source = text.trim();
   if (!source) return null;
-  const context = ctx && typeof ctx === 'object' ? ctx : {};
-  const vp = context.viewport && typeof context.viewport === 'object' ? context.viewport : {};
-  const vwBase = Number.isFinite(Number(vp.width)) ? Number(vp.width) : 0;
-  const vhBase = Number.isFinite(Number(vp.height)) ? Number(vp.height) : 0;
-  const parentFontSize = fontSizeBaseOrDefault(context.parentFontSize);
-  const rootFontSize = fontSizeBaseOrDefault(context.rootFontSize);
-  const percentBase = Number.isFinite(Number(context.percentBase)) ? Number(context.percentBase) : vwBase;
+  const context = ctx && (typeof ctx === 'object' || typeof ctx === 'function') ? ctx : {};
+  const { width: vwBase, height: vhBase } = safeViewportDims(context);
+  const parentFontSize = fontSizeBaseOrDefault(safeCtxGet(context, 'parentFontSize'));
+  const rootFontSize = fontSizeBaseOrDefault(safeCtxGet(context, 'rootFontSize'));
+  const percentRaw = toFiniteNumberOrNull(safeCtxGet(context, 'percentBase'));
+  const percentBase = percentRaw !== null ? percentRaw : vwBase;
   const chBase = resolveChBase(context);
 
   let pos = 0;
@@ -1286,28 +1397,14 @@ export function resolveLength(len, ctx = {}) {
 
 function resolveLengthInner(len, ctx = {}) {
   if (len && typeof len === 'object' && len.unit === 'calc' && typeof len.expression === 'string' && /(?:^|[^A-Za-z0-9_-])env\s*\(/i.test(len.expression)) {
-    return resolveSafeAreaLengthPx(len.expression, ctx && ctx.viewport ? ctx.viewport : null, { evaluateMath: evaluateCalc, lengthCtx: ctx });
+    return resolveEnvLengthPxSafe(len.expression, ctx);
   }
   if (!len || typeof len !== 'object') return null;
   const lenValue = toFiniteNumberOrNull(len.value);
   if (lenValue === null && len.unit !== 'calc') return null;
-  const parentFontSize = fontSizeBaseOrDefault(
-    (() => { try { return ctx && typeof ctx === 'object' ? ctx.parentFontSize : undefined; } catch { return undefined; } })(),
-  );
-  const rootFontSize = fontSizeBaseOrDefault(
-    (() => { try { return ctx && typeof ctx === 'object' ? ctx.rootFontSize : undefined; } catch { return undefined; } })(),
-  );
-  let viewport = { width: 0, height: 0 };
-  try {
-    const vp = ctx.viewport;
-    if (vp && typeof vp === 'object') {
-      const w = toFiniteNumberOrNull(vp.width);
-      const h = toFiniteNumberOrNull(vp.height);
-      viewport = { width: w !== null ? w : 0, height: h !== null ? h : 0 };
-    }
-  } catch {
-    viewport = { width: 0, height: 0 };
-  }
+  const parentFontSize = fontSizeBaseOrDefault(safeCtxGet(ctx, 'parentFontSize'));
+  const rootFontSize = fontSizeBaseOrDefault(safeCtxGet(ctx, 'rootFontSize'));
+  const viewport = safeViewportDims(ctx);
   switch (len.unit) {
     case 'px': return lenValue;
     case 'em': return lenValue * parentFontSize;
@@ -1320,13 +1417,12 @@ function resolveLengthInner(len, ctx = {}) {
     case 'vw': return (lenValue / 100) * viewport.width;
     case 'vh': return (lenValue / 100) * viewport.height;
     case 'calc': {
-      const res = evaluateCalc(len.expression, {
-        ...ctx,
+      const res = evaluateCalc(len.expression, snapshotLengthCtx(ctx, {
         parentFontSize,
         rootFontSize,
         viewport,
         percentBase: safeCtxFiniteNumber(ctx, 'percentBase', viewport.width),
-      });
+      }));
       return res && res.unit === 'px' ? res.value : null;
     }
     case 'auto':
@@ -3880,10 +3976,14 @@ function splitFilterFunctionTokens(text) {
 }
 
 function evaluateFilterMathArgument(tok, lengthCtx, wantUnit) {
-  if (!isMathFunctionToken(tok)) return null;
-  const res = evaluateCalc(tok, lengthCtx || {});
-  if (!res || res.unit !== wantUnit) return null;
-  return Number.isFinite(res.value) ? res.value : null;
+  try {
+    if (!isMathFunctionToken(tok)) return null;
+    const res = evaluateCalc(tok, lengthCtx && typeof lengthCtx === 'object' ? lengthCtx : {});
+    if (!res || res.unit !== wantUnit) return null;
+    return Number.isFinite(res.value) ? res.value : null;
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -3900,11 +4000,17 @@ function evaluateFilterMathArgument(tok, lengthCtx, wantUnit) {
  * through `resolveLength` with `opts.lengthCtx` when supplied, and with the
  * same 16px defaults `resolveLength`/`evaluateCalc` use otherwise, so a
  * missing `lengthCtx` never invalidates the whole filter for those units.
- * Viewport (`vw`/`vh`) lengths and `calc()` expressions containing
- * viewport (`vw`/`vh`/`env()`) terms require a usable `lengthCtx` viewport
- * (`hasUsableViewport`) and fail closed (null) without one — whether
- * `lengthCtx` is omitted or present without a viewport — matching the
- * literal-length gate. Percent terms in `calc()` need no viewport.
+ * Viewport (`vw`/`vh`) lengths, `env(...)` lengths and `calc()` expressions
+ * containing viewport (`vw`/`vh`/`env()`) terms require a usable `lengthCtx`
+ * viewport (`hasUsableViewport`: finite `width >= 0` and `height >= 0` — a
+ * 0×0 viewport is usable, negative or non-finite dimensions are not) and
+ * fail closed (null) without one — whether `lengthCtx` is omitted, present
+ * without a viewport, or carrying negative dimensions — matching the
+ * literal-length gate. Percent terms in `calc()` need no viewport. Literal
+ * `env(...)` and `calc(env(...))` share one resolution path: known
+ * `safe-area-inset-*` names read `lengthCtx.viewport` safe-area insets
+ * (defaulting to 0px when the viewport carries none) and unknown env names
+ * without a fallback fail closed (null).
  * `color-mix(...)` in the `drop-shadow`
  * color slot resolves through `parseColor` to concrete rgba. Non-px
  * `drop-shadow`/`blur` lengths are resolved to px through `resolveLength`.
@@ -3921,6 +4027,14 @@ function evaluateFilterMathArgument(tok, lengthCtx, wantUnit) {
  * @returns {Array<object>|null}
  */
 export function parseFilterList(text, opts = {}) {
+  try {
+    return parseFilterListInner(text, opts);
+  } catch {
+    return null;
+  }
+}
+
+function parseFilterListInner(text, opts = {}) {
   if (typeof text !== 'string') return null;
   const trimmed = text.trim();
   if (!trimmed) return null;
@@ -3968,15 +4082,18 @@ export function parseFilterList(text, opts = {}) {
     const n = toFiniteNumberOrNull(raw);
     return n !== null && n >= 0 ? n : 16;
   })();
-  const hasUsableViewport = (() => {
-    try {
-      const vp = lengthCtx && typeof lengthCtx === 'object' ? lengthCtx.viewport : null;
-      if (!vp || typeof vp !== 'object') return false;
-      return toFiniteNumberOrNull(vp.width) !== null && toFiniteNumberOrNull(vp.height) !== null;
-    } catch {
-      return false;
-    }
-  })();
+  const hasUsableViewport = hasUsableViewportDims(
+    lengthCtx && typeof lengthCtx === 'object' ? safeCtxGet(lengthCtx, 'viewport') : null,
+  );
+  // Bare env(...) is a function token rather than a calc() token, so
+  // parseLength leaves it unclassified; route it through the same calc path
+  // as calc(env(...)) so both share resolution and the viewport gate.
+  const parseFilterLengthToken = (tok) => {
+    const len = parseLength(tok);
+    if (len) return len;
+    if (/^env\s*\(/i.test(tok)) return { value: 0, unit: 'calc', expression: tok };
+    return null;
+  };
   // Without a caller-supplied lengthCtx, font-relative units still resolve
   // (rem/em/ch with the same 16px / 0.5em defaults as resolveLength and
   // evaluateCalc) instead of invalidating the whole filter. Viewport and
@@ -4063,7 +4180,7 @@ export function parseFilterList(text, opts = {}) {
         // parse is malformed input, never a length, so fail closed here
         // instead of falling through to parseLength.
         if (/^color-mix\s*\(/i.test(tok)) return null;
-        const len = parseLength(tok);
+        const len = parseFilterLengthToken(tok);
         if (!len || len.unit === '%' || len.unit === 'auto' || len.unit === 'none') return null;
         const px = resolveFilterLength(len, lengths.length < 2);
         if (px === null) return null;
@@ -4084,7 +4201,7 @@ export function parseFilterList(text, opts = {}) {
       if (args.length > 1) return null;
       let radius = 0;
       if (args.length === 1) {
-        const len = parseLength(args[0]);
+        const len = parseFilterLengthToken(args[0]);
         if (!len || len.unit === '%' || len.unit === 'auto' || len.unit === 'none') return null;
         radius = resolveFilterLength(len, false);
         if (radius === null || radius < 0) return null;
