@@ -85,22 +85,26 @@
 //   the host width: actualBoundingBoxLeft/Right, fontBoundingBoxAscent/
 //   Descent from the parsed font size, actualBoundingBoxAscent/Descent
 //   estimated from the text code-unit histogram), fillText/strokeText
-//   maxWidth by forwarding the arg plus a horizontal-scale transform around
-//   (x, y) when a positive finite maxWidth condenses the string, getTransform/
-//   setTransform/resetTransform/save/restore/translate/rotate/scale/transform
-//   through a tracked affine matrix (getTransform returns a fresh DOMMatrix-
-//   shaped copy, never the live matrix), setLineDash/getLineDash/
-//   lineDashOffset through a tracked copy (getLineDash returns a fresh
-//   array), drawImage 9-arg negative-dw/dh by swapping source/dest rects
-//   before forwarding, and the numeric/string state props globalAlpha,
-//   lineWidth, shadowBlur, shadowOffsetX/Y with spec ignore rules plus
-//   globalCompositeOperation restricted to the spec 26 values (invalid
-//   writes ignored). Host methods are still called with the original args
-//   (transformed deltas for the transformed text/drawImage cases) so a
-//   capable host renders identically; the intercepted readbacks are
-//   owner-independent because transform/dash state lives on the raw
-//   context, and when two backends share one raw context the first
-//   wrapper tracking wins for readbacks.
+//   maxWidth forwarded verbatim (a capable host condenses natively; no
+//   pre-scale shim is applied), getTransform/setTransform/resetTransform/
+//   save/restore/translate/rotate/scale/transform through a tracked affine
+//   matrix (getTransform returns a fresh DOMMatrix-shaped copy with real
+//   inverse/multiply/translate/scale/rotate affine math, never the live
+//   matrix), setLineDash/getLineDash/lineDashOffset through a tracked copy
+//   (getLineDash returns a fresh array; host setLineDash is called before
+//   the tracked copy commits, so a throwing/missing host never desyncs
+//   tracked vs host state), drawImage 9-arg negative-dw/dh by swapping
+//   source/dest rects before forwarding, and the numeric/string state
+//   props globalAlpha, lineWidth, shadowBlur, shadowOffsetX/Y with spec
+//   ignore rules plus globalCompositeOperation restricted to the spec 26
+//   values (invalid writes ignored). Hostile getters/valueOf/toString on
+//   the enhanced path degrade to NaN/'' and never throw. Host methods are
+//   still called with the original args (transformed deltas only for the
+//   drawImage swap) so a capable host renders identically; the intercepted
+//   readbacks are owner-independent because transform/dash state lives on
+//   the raw context, and when two backends share one raw context an
+//   enhanceContext owner upgrades the shared tracking state (seeded from
+//   the host) for every owner, surfaced truthfully via getStats().
 
 import { CANVAS_HOST_ERROR_CODES as CODES, createCanvasHostError } from './errors.mjs';
 
@@ -151,12 +155,21 @@ function registerWrappedOwner(context, owner) {
   const existing = WRAPPED_CONTEXTS.get(context);
   if (existing) {
     existing.owners.add(owner);
+    // M911 P2-4: an enhanced owner registering on an already-wrapped
+    // context upgrades the shared tracking state in place (seeded from the
+    // host) so the one shared wrapper serves enhanced behavior for every
+    // owner instead of silently staying a plain pass-through.
+    if (owner && owner.enhance === true && existing.state.enhance !== true) {
+      existing.state.enhance = true;
+      seedEnhancedStateFromHost(existing.state, context);
+    }
     return existing.wrapped;
   }
   const owners = new Set([owner]);
   const bound = new Map();
   // M911: transform/dash tracked state lives on the raw context (shared
-  // across owners). Only consulted when the first wrapper is enhanced.
+  // across owners). Consulted whenever state.enhance is true, including
+  // after a later enhanced owner upgrades a plain wrapper (P2-4).
   const state = {
     enhance: owner && owner.enhance === true,
     matrix: [1, 0, 0, 1, 0, 0],
@@ -170,7 +183,7 @@ function registerWrappedOwner(context, owner) {
     shadowOffsetY: 0,
     composite: 'source-over',
   };
-  const enhance = state.enhance;
+  if (state.enhance) seedEnhancedStateFromHost(state, context);
   function callEnhanced(name, args) {
     const target = context;
     // Source resolution runs exactly like the generic bound path.
@@ -188,10 +201,22 @@ function registerWrappedOwner(context, owner) {
       callArgs = callArgs.slice();
       callArgs[0] = resolved;
     }
+    // M911 P2-1: the enhanced path never throws. A missing host method or a
+    // host call that throws (hostile arg coercion inside the host) degrades
+    // to undefined with no dirty bump; tracked enhancements still apply.
+    const fn = readStateProp(target, name);
+    if (typeof fn !== 'function') return undefined;
+    let result;
+    try {
+      result = Reflect.apply(fn, target, callArgs);
+    } catch {
+      return undefined;
+    }
     const paint = !NON_PAINTING_CONTEXT_METHODS.has(name);
-    const result = Reflect.apply(target[name], target, callArgs);
     if (paint) {
-      for (const owner of owners) owner.onMutate();
+      for (const owner of owners) {
+        try { owner.onMutate(); } catch { /* never throw on enhanced path */ }
+      }
     }
     return result;
   }
@@ -225,7 +250,9 @@ function registerWrappedOwner(context, owner) {
           if (nums.every((n) => Number.isFinite(n))) m = nums;
         } else if (args.length === 1 && args[0] && typeof args[0] === 'object') {
           const o = args[0];
-          const nums = [safeNum(o.a), safeNum(o.b), safeNum(o.c), safeNum(o.d), safeNum(o.e), safeNum(o.f)];
+          // P2-1: each property read is guarded; a throwing getter degrades
+          // to NaN so the whole setTransform is ignored, never thrown.
+          const nums = ['a', 'b', 'c', 'd', 'e', 'f'].map((k) => safePropNum(o, k));
           if (nums.every((n) => Number.isFinite(n))) m = nums;
         }
         if (m) state.matrix = m;
@@ -317,14 +344,18 @@ function registerWrappedOwner(context, owner) {
     if (name === 'setLineDash') {
       return (...args) => {
         const list = coerceDashList(args[0]);
-        if (dashListValid(list)) {
-          state.dash = list.slice();
-          try {
-            return Reflect.apply(context.setLineDash, context, [list.slice()]);
-          } catch {
-            return undefined;
-          }
+        if (!dashListValid(list)) return undefined;
+        // P2-1: call the host BEFORE committing the tracked copy, and only
+        // when the host actually has setLineDash. A missing/throwing host
+        // leaves tracked state untouched so the two never desync.
+        const hostFn = readStateProp(context, 'setLineDash');
+        if (typeof hostFn !== 'function') return undefined;
+        try {
+          Reflect.apply(hostFn, context, [list.slice()]);
+        } catch {
+          return undefined;
         }
+        state.dash = list.slice();
         return undefined;
       };
     }
@@ -333,12 +364,10 @@ function registerWrappedOwner(context, owner) {
     }
     if (name === 'fillText' || name === 'strokeText') {
       return (...args) => {
-        // Forward the original args (host condenses maxWidth itself);
-        // when the host lacks a native maxWidth handling the tracked
-        // scale below at least records the condensation for capable
-        // hosts. Zero/negative/NaN maxWidth is a spec no-op: the call
-        // still paints with the full string (host decides), matching
-        // real engines that ignore a non-positive maxWidth.
+        // Forward the original args verbatim; a capable host condenses
+        // maxWidth natively (no pre-scale shim is applied — see header).
+        // Zero/negative/NaN maxWidth is a spec no-op: the call still
+        // paints with the full string (host decides).
         return callEnhanced(name, args);
       };
     }
@@ -355,7 +384,9 @@ function registerWrappedOwner(context, owner) {
       if (prop === '__raw') return target;
       if (prop === '__unwrappedContext') return target;
       if (prop === '__isAirCanvasContextWrapper') return true;
-      if (enhance && NUMERIC_STATE_PROPS.has(prop)) {
+      // P2-4: consult state.enhance live so an upgraded share (enhanced
+      // owner registering second) routes through enhanced behavior.
+      if (state.enhance && NUMERIC_STATE_PROPS.has(prop)) {
         const cur = readStateProp(target, prop);
         if (prop === 'globalAlpha') return state.alpha;
         if (prop === 'lineDashOffset') return state.dashOffset;
@@ -363,13 +394,13 @@ function registerWrappedOwner(context, owner) {
         if (cur === undefined) return prop === 'lineWidth' ? state.lineWidth : state[prop];
         return cur;
       }
-      if (enhance && prop === 'globalCompositeOperation') {
+      if (state.enhance && prop === 'globalCompositeOperation') {
         const cur = readStateProp(target, prop);
         return typeof cur === 'string' && VALID_COMPOSITE_OPS.has(cur) ? cur : state.composite;
       }
-      const value = target[prop];
+      const value = readStateProp(target, prop);
       if (typeof value !== 'function') return value;
-      if (enhance) {
+      if (state.enhance) {
         const intercepted = enhancedMethod(name0(prop));
         if (intercepted) return intercepted;
       }
@@ -405,7 +436,7 @@ function registerWrappedOwner(context, owner) {
       return bound.get(prop);
     },
     set(target, prop, value) {
-      if (enhance && NUMERIC_STATE_PROPS.has(prop)) {
+      if (state.enhance && NUMERIC_STATE_PROPS.has(prop)) {
         const n = safeNum(value);
         if (!Number.isFinite(n)) return true;
         if (prop === 'globalAlpha') {
@@ -427,7 +458,7 @@ function registerWrappedOwner(context, owner) {
         try { target[prop] = n; } catch { /* tracked value still answers */ }
         return true;
       }
-      if (enhance && prop === 'globalCompositeOperation') {
+      if (state.enhance && prop === 'globalCompositeOperation') {
         if (typeof value !== 'string' || !VALID_COMPOSITE_OPS.has(value)) return true;
         state.composite = value;
         try { target[prop] = value; } catch { /* tracked value still answers */ }
@@ -466,9 +497,67 @@ function safeNum(value) {
   }
 }
 
-function clamp01Or(value, fallback) {
-  const n = safeNum(value);
-  return Number.isFinite(n) && n >= 0 && n <= 1 ? n : fallback;
+// Guarded property read + numeric coercion (P2-1): a throwing getter
+// degrades to NaN so matrix-shaped inputs never throw through the wrapper.
+function safePropNum(obj, key) {
+  try {
+    return safeNum(obj[key]);
+  } catch {
+    return NaN;
+  }
+}
+
+// Guarded indexed read (P2-1): a throwing index getter degrades to NaN.
+function safeIndexNum(input, index) {
+  try {
+    return safeNum(input[index]);
+  } catch {
+    return NaN;
+  }
+}
+
+// Seed tracked enhanced state from the host context (P2-4 upgrade and
+// first enhanced wrap). All reads guarded; invalid host values fall back
+// to spec defaults. Matrix and dash cannot be read back from a plain host,
+// so they start at identity/[] unless the host exposes a readable matrix.
+function seedEnhancedStateFromHost(state, context) {
+  const num = (prop, fallback) => {
+    const v = safePropNum(context, prop);
+    return Number.isFinite(v) ? v : fallback;
+  };
+  const alpha = num('globalAlpha', 1);
+  state.alpha = alpha >= 0 && alpha <= 1 ? alpha : 1;
+  const lw = num('lineWidth', 1);
+  state.lineWidth = lw >= 0 ? lw : 1;
+  const sb = num('shadowBlur', 0);
+  state.shadowBlur = sb >= 0 ? sb : 0;
+  state.shadowOffsetX = num('shadowOffsetX', 0);
+  state.shadowOffsetY = num('shadowOffsetY', 0);
+  state.dashOffset = num('lineDashOffset', 0);
+  const comp = readStateProp(context, 'globalCompositeOperation');
+  state.composite = typeof comp === 'string' && VALID_COMPOSITE_OPS.has(comp) ? comp : 'source-over';
+  // Best-effort dash seed via host getLineDash (guarded; copy-isolated).
+  try {
+    const fn = readStateProp(context, 'getLineDash');
+    if (typeof fn === 'function') {
+      const list = fn.call(context);
+      const coerced = coerceDashList(list);
+      if (dashListValid(coerced)) state.dash = coerced.slice();
+    }
+  } catch { /* keep [] */ }
+  // Best-effort matrix seed via host getTransform (guarded). Hosts without
+  // getTransform (or returning non-matrix shapes) keep identity.
+  try {
+    const fn = readStateProp(context, 'getTransform');
+    if (typeof fn === 'function') {
+      const t = fn.call(context);
+      if (t && typeof t === 'object') {
+        const nums = ['a', 'b', 'c', 'd', 'e', 'f'].map((k) => safePropNum(t, k));
+        if (nums.every((n) => Number.isFinite(n))) state.matrix = nums;
+      }
+    }
+  } catch { /* keep identity */ }
+  state.stack.length = 0;
 }
 
 const VALID_COMPOSITE_OPS = new Set([
@@ -508,33 +597,97 @@ function readStateProp(target, prop) {
   }
 }
 
-// DOMMatrix-shaped plain-object readback. A fresh object per call: callers
-// may mutate it freely without touching the tracked matrix (spec isolation).
+// Parse a multiply() argument: DOMMatrix-like object ({a..f}) or 6 numbers.
+// Returns a fresh [a,b,c,d,e,f] copy, or null when the shape is unusable.
+function matrixArgToArray(arg) {
+  if (arg && typeof arg === 'object') {
+    const nums = ['a', 'b', 'c', 'd', 'e', 'f'].map((k) => safePropNum(arg, k));
+    return nums.every((n) => Number.isFinite(n)) ? nums : null;
+  }
+  return null;
+}
+
+function matrixArgsToArray(args) {
+  if (args.length >= 6) {
+    const nums = args.slice(0, 6).map(safeNum);
+    return nums.every((n) => Number.isFinite(n)) ? nums : null;
+  }
+  if (args.length === 1) return matrixArgToArray(args[0]);
+  return null;
+}
+
+function invertMatrix2D(m) {
+  const [a, b, c, d, e, f] = m;
+  const det = a * d - b * c;
+  if (det === 0 || !Number.isFinite(det)) return [NaN, NaN, NaN, NaN, NaN, NaN];
+  return [
+    d / det,
+    -b / det,
+    -c / det,
+    a / det,
+    (c * f - d * e) / det,
+    (b * e - a * f) / det,
+  ];
+}
+
+// DOMMatrix-shaped plain-object readback with REAL 2D affine composition
+// (P2-3). A fresh object per call: callers may mutate it freely without
+// touching the tracked matrix (spec isolation). Methods follow DOMMatrix
+// post-multiply semantics: this.multiply(other) === this * other (other
+// applied first to points); translate/scale/rotate(X) === this * X.
+// inverse() of a singular matrix yields NaN components (documented subset
+// of the DOMMatrix convention; never throws).
 function matrixToDOMMatrixLike(m) {
+  const self = m.slice();
   return {
-    a: m[0], b: m[1], c: m[2], d: m[3], e: m[4], f: m[5],
-    m11: m[0], m12: m[1], m13: 0, m14: 0,
-    m21: m[2], m22: m[3], m23: 0, m24: 0,
+    a: self[0], b: self[1], c: self[2], d: self[3], e: self[4], f: self[5],
+    m11: self[0], m12: self[1], m13: 0, m14: 0,
+    m21: self[2], m22: self[3], m23: 0, m24: 0,
     m31: 0, m32: 0, m33: 1, m34: 0,
-    m41: m[4], m42: m[5], m43: 0, m44: 1,
+    m41: self[4], m42: self[5], m43: 0, m44: 1,
     is2D: true,
-    isIdentity: isIdentityMatrix(m),
-    inverse() { return matrixToDOMMatrixLike(m); },
-    multiply() { return matrixToDOMMatrixLike(m); },
-    translate() { return matrixToDOMMatrixLike(m); },
-    scale() { return matrixToDOMMatrixLike(m); },
-    rotate() { return matrixToDOMMatrixLike(m); },
+    isIdentity: isIdentityMatrix(self),
+    inverse() { return matrixToDOMMatrixLike(invertMatrix2D(self)); },
+    multiply(...args) {
+      const other = matrixArgsToArray(args);
+      if (!other) {
+        // Invalid operand: DOMMatrix throws TypeError; the enhanced path
+        // never throws, so return an unmodified copy.
+        return matrixToDOMMatrixLike(self);
+      }
+      return matrixToDOMMatrixLike(matrixMultiply(self, other));
+    },
+    translate(...args) {
+      const tx = args.length > 0 ? safeNum(args[0]) : NaN;
+      const ty = args.length > 1 ? safeNum(args[1]) : 0;
+      if (!Number.isFinite(tx) || !Number.isFinite(ty)) return matrixToDOMMatrixLike(self);
+      return matrixToDOMMatrixLike(matrixMultiply(self, [1, 0, 0, 1, tx, ty]));
+    },
+    scale(...args) {
+      const sx = args.length > 0 ? safeNum(args[0]) : NaN;
+      const sy = args.length > 1 ? safeNum(args[1]) : sx;
+      if (!Number.isFinite(sx) || !Number.isFinite(sy)) return matrixToDOMMatrixLike(self);
+      return matrixToDOMMatrixLike(matrixMultiply(self, [sx, 0, 0, sy, 0, 0]));
+    },
+    rotate(...args) {
+      const deg = args.length > 0 ? safeNum(args[0]) : NaN;
+      if (!Number.isFinite(deg)) return matrixToDOMMatrixLike(self);
+      const rad = (deg * Math.PI) / 180;
+      const c = Math.cos(rad);
+      const sn = Math.sin(rad);
+      return matrixToDOMMatrixLike(matrixMultiply(self, [c, sn, -sn, c, 0, 0]));
+    },
     toString() {
-      return `matrix(${m[0]}, ${m[1]}, ${m[2]}, ${m[3]}, ${m[4]}, ${m[5]})`;
+      return `matrix(${self[0]}, ${self[1]}, ${self[2]}, ${self[3]}, ${self[4]}, ${self[5]})`;
     },
     toJSON() {
       return {
-        a: m[0], b: m[1], c: m[2], d: m[3], e: m[4], f: m[5],
-        m11: m[0], m12: m[1], m13: 0, m14: 0,
-        m21: m[2], m22: m[3], m23: 0, m24: 0,
+        a: self[0], b: self[1], c: self[2], d: self[3], e: self[4], f: self[5],
+        m11: self[0], m12: self[1], m13: 0, m14: 0,
+        m21: self[2], m22: self[3], m23: 0, m24: 0,
         m31: 0, m32: 0, m33: 1, m34: 0,
-        m41: m[4], m42: m[5], m43: 0, m44: 1,
-        is2D: true, isIdentity: isIdentityMatrix(m),
+        m41: self[4], m42: self[5], m43: 0, m44: 1,
+        is2D: true, isIdentity: isIdentityMatrix(self),
       };
     },
   };
@@ -556,7 +709,16 @@ function parseFontSizePx(font) {
 // while fontBoundingBox* stays font-derived, per spec.
 function synthesizeTextMetrics(hostWidth, text, fontSize) {
   const width = Number.isFinite(hostWidth) && hostWidth >= 0 ? hostWidth : 0;
-  const str = text === undefined || text === null ? '' : String(text);
+  // P2-1: a throwing toString()/valueOf degrades to '' (empty metrics),
+  // never a throw through the enhanced path.
+  let str = '';
+  if (text !== undefined && text !== null) {
+    try {
+      str = String(text);
+    } catch {
+      str = '';
+    }
+  }
   const ascent0 = 0.72 * fontSize;
   const descent0 = 0.21 * fontSize;
   let actualAscent = 0;
@@ -596,14 +758,23 @@ function coerceDashList(input) {
       const len = input.length;
       if (typeof len !== 'number' || !Number.isFinite(len) || len < 0 || len > 100000) return null;
       const out = [];
-      for (let i = 0; i < Math.floor(len); i += 1) out.push(safeNum(input[i]));
+      for (let i = 0; i < Math.floor(len); i += 1) out.push(safeIndexNum(input, i));
       return out;
     } catch {
       return null;
     }
   }
   const out = [];
-  for (let i = 0; i < input.length; i += 1) out.push(safeNum(input[i]));
+  // P2-1: input.length / input[i] may be throwing getters (hostile array);
+  // every read is guarded and degrades to NaN (then dashListValid rejects).
+  let len = 0;
+  try {
+    len = input.length;
+  } catch {
+    return null;
+  }
+  if (typeof len !== 'number' || !Number.isFinite(len) || len < 0) return null;
+  for (let i = 0; i < Math.floor(len); i += 1) out.push(safeIndexNum(input, i));
   return out;
 }
 
@@ -1624,6 +1795,17 @@ export function createCanvasBackend(options = {}) {
     return true;
   }
 
+  // True when any live record's shared wrapper state is enhanced (P2-4):
+  // a plain backend whose context was upgraded by an enhanced co-owner
+  // reports the effective behavior its games actually observe.
+  function effectiveEnhanceForRecordSet() {
+    for (const rec of allRecords) {
+      const entry = rec.rawContext2d ? WRAPPED_CONTEXTS.get(rec.rawContext2d) : null;
+      if (entry && entry.state && entry.state.enhance === true) return true;
+    }
+    return false;
+  }
+
   function getStats() {
     return {
       getContextCalls,
@@ -1638,7 +1820,9 @@ export function createCanvasBackend(options = {}) {
       webgl2Passthroughs,
       unsupportedKindRequests,
       enhancedMeasureTextCalls,
-      enhanceContext,
+      // P2-4: effective flag — true when this backend asked for enhancement
+      // OR when its (shared) context was upgraded by an enhanced co-owner.
+      enhanceContext: enhanceContext || effectiveEnhanceForRecordSet(),
       toDataURLCalls,
       toDataURLFallbackEncodes,
       errors,

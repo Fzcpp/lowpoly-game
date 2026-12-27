@@ -285,3 +285,142 @@ test('M911 enhanced stats expose enhanceContext flag', () => {
   assert.equal(off.backend.getStats().enhanceContext, false);
   assert.equal(off.backend.getStats().enhancedMeasureTextCalls, 0);
 });
+
+test('M911 P2-1 hostile toString/getters/index getters never throw on enhanced path', () => {
+  const { ctx } = setup(true);
+  // measureText({ toString() { throw } }) — String(text) guarded -> ''.
+  const throwingString = { toString() { throw new Error('boom'); } };
+  assert.doesNotThrow(() => ctx.measureText(throwingString));
+  const m = ctx.measureText(throwingString);
+  assert.equal(m.width, 0, 'unstringifiable text degrades to empty metrics');
+  assert.equal(m.actualBoundingBoxAscent, 0);
+  // setTransform({ get a() { throw }, ... }) — property reads guarded -> NaN.
+  ctx.translate(10, 20);
+  const hostileMatrix = {
+    get a() { throw new Error('boom'); },
+    b: 0, c: 0, d: 0, e: 0, f: 0,
+  };
+  assert.doesNotThrow(() => ctx.setTransform(hostileMatrix));
+  assert.equal(ctx.getTransform().e, 10, 'hostile setTransform ignored, tracked matrix intact');
+  // Valid DOMMatrix-shaped setTransform still applies.
+  assert.doesNotThrow(() => ctx.setTransform({ a: 2, b: 0, c: 0, d: 3, e: 7, f: 8 }));
+  assert.equal(ctx.getTransform().a, 2);
+  assert.equal(ctx.getTransform().e, 7);
+  // setLineDash on an array with a throwing index getter: guarded -> NaN -> rejected.
+  const hostileDash = [1, 2];
+  Object.defineProperty(hostileDash, '1', {
+    configurable: true,
+    enumerable: true,
+    get() { throw new Error('boom'); },
+  });
+  assert.doesNotThrow(() => ctx.setLineDash(hostileDash));
+  assert.deepEqual(ctx.getLineDash(), [], 'hostile dash list rejected without state change');
+  assert.doesNotThrow(() => ctx.setLineDash([4, 5]));
+  assert.deepEqual(ctx.getLineDash(), [4, 5]);
+});
+
+test('M911 P2-1 setLineDash on a host without setLineDash never throws nor desyncs', () => {
+  // Host ctx lacks setLineDash/getLineDash entirely (deficient host).
+  const bareCalls = [];
+  const bareCtx = {
+    canvas: null,
+    font: '10px sans-serif',
+    measureText(text) { return { width: String(text).length * 6 }; },
+    fillRect(...a) { bareCalls.push(['fillRect', ...a]); },
+    save() {},
+    restore() {},
+  };
+  const bareCanvas = {
+    width: 100,
+    height: 100,
+    getContext(kind) { return kind === '2d' ? bareCtx : null; },
+    toDataURL() { return 'data:,'; },
+  };
+  bareCtx.canvas = bareCanvas;
+  const backend = createCanvasBackend({
+    enhanceContext: true,
+    createHostCanvas: () => bareCanvas,
+  });
+  const el = createVirtualCanvasElement({ width: 100, height: 100 });
+  const ctx = backend.getContext(el, '2d');
+  // enhancedMethod only intercepts when the host exposes the method
+  // (typeof function); a deficient host yields undefined — never a throw,
+  // and the bare host is never invoked with a phantom setLineDash.
+  assert.equal(typeof ctx.setLineDash, 'undefined', 'no phantom setLineDash on a deficient host');
+  assert.doesNotThrow(() => ctx.getLineDash?.());
+  assert.doesNotThrow(() => ctx.fillRect(0, 0, 1, 1));
+  assert.deepEqual(bareCalls, [['fillRect', 0, 0, 1, 1]]);
+});
+
+test('M911 P2-3 DOMMatrix-like inverse/multiply/translate/scale/rotate do real affine math', () => {
+  const { ctx } = setup(true);
+  ctx.translate(10, 20);
+  const base = ctx.getTransform();
+  // translate(10,20) * scale(2) -> a === 2, e/f carried through post-multiply.
+  const scaled = base.multiply({ a: 2, b: 0, c: 0, d: 2, e: 0, f: 0 });
+  assert.equal(scaled.a, 2);
+  assert.equal(scaled.d, 2);
+  assert.equal(scaled.e, 10, 'translation preserved under post-multiply scale');
+  assert.equal(scaled.f, 20);
+  // 6-arg multiply form.
+  const scaled6 = base.multiply(2, 0, 0, 3, 0, 0);
+  assert.equal(scaled6.a, 2);
+  assert.equal(scaled6.d, 3);
+  // inverse of translate(10,20) -> e === -10, f === -20.
+  const inv = base.inverse();
+  assert.equal(inv.e, -10);
+  assert.equal(inv.f, -20);
+  assert.equal(inv.a, 1);
+  // base * inverse(base) === identity.
+  const composed = base.multiply(inv);
+  assert.deepEqual(
+    { a: composed.a, b: composed.b, c: composed.c, d: composed.d, e: composed.e, f: composed.f },
+    { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 },
+  );
+  // translate/scale/rotate chain on the readback (no live-matrix mutation).
+  const chained = ctx.getTransform().translate(5, 0).scale(2);
+  assert.equal(chained.a, 2);
+  assert.equal(chained.e, 15, '10 + 5 then scaled translation carried (post-multiply)');
+  const rotated = ctx.getTransform().rotate(90);
+  assert.ok(Math.abs(rotated.a) < 1e-9, 'rotate(90) cos ~ 0');
+  assert.ok(Math.abs(rotated.b - 1) < 1e-9, 'rotate(90) sin ~ 1');
+  assert.ok(Math.abs(rotated.c + 1) < 1e-9, 'rotate(90) -sin ~ -1');
+  assert.equal(ctx.getTransform().a, 1, 'readback composition never mutates the live matrix');
+  // Singular inverse: documented NaN components, never throws.
+  ctx.setTransform(1, 0, 0, 0, 0, 0);
+  const singular = ctx.getTransform().inverse();
+  assert.ok(Number.isNaN(singular.a), 'singular inverse degrades to NaN components');
+});
+
+test('M911 P2-4 shared raw context: later enhanced owner upgrades the shared wrapper', () => {
+  // One raw host context shared by two backends (same canvas backing):
+  // plain backend wraps first, enhanced backend wraps second.
+  const shared = recordingHost(200, 200);
+  const plain = createCanvasBackend({
+    enhanceContext: false,
+    createHostCanvas: () => shared.canvas,
+  });
+  const enhanced = createCanvasBackend({
+    enhanceContext: true,
+    createHostCanvas: () => shared.canvas,
+  });
+  const el = createVirtualCanvasElement({ width: 200, height: 200 });
+  const c1 = plain.getContext(el, '2d');
+  // Before upgrade the shared wrapper is still a plain pass-through.
+  assert.deepEqual(Object.keys(c1.measureText('aa')), ['width']);
+  assert.equal(plain.getStats().enhanceContext, false);
+  const c2 = enhanced.getContext(el, '2d');
+  assert.equal(c1, c2, 'one shared wrapper instance for one raw context');
+  // After upgrade both handles are enhanced and stats tell the truth.
+  const m = c1.measureText('hello');
+  assert.equal(m.width, 30);
+  assert.ok(Math.abs(m.fontBoundingBoxAscent - 7.2) < 1e-9, 'upgraded wrapper synthesizes TextMetrics');
+  assert.ok(m.actualBoundingBoxRight === 30);
+  assert.equal(enhanced.getStats().enhanceContext, true);
+  assert.equal(enhanced.getStats().enhancedMeasureTextCalls, 1);
+  assert.equal(plain.getStats().enhanceContext, true, 'plain backend reports effective (upgraded) state');
+  c2.translate(10, 20);
+  assert.equal(c1.getTransform().e, 10, 'tracked matrix shared across owners after upgrade');
+  c1.setLineDash([6, 2]);
+  assert.deepEqual(c2.getLineDash(), [6, 2], 'tracked dash shared across owners after upgrade');
+});
