@@ -130,6 +130,46 @@ test('M745 circle percentage radius uses the CSS diagonal formula; keywords reso
   const corner = resolveClipPathForBox(parseClipPath('circle(farthest-corner at center)'), BOX, CTX);
   assert.ok(Math.abs(corner.radius - Math.hypot(50, 20)) < 1e-9);
 
+  const offCenterClosest = resolveClipPathForBox(
+    parseClipPath('ellipse(closest-corner closest-corner at 25% 50%)'),
+    BOX,
+    CTX,
+  );
+  assert.ok(offCenterClosest, 'off-center closest-corner ellipse must resolve');
+  assert.deepEqual(offCenterClosest.center, { x: 35, y: 40 });
+  // Chosen corner is a left corner (dx=25); dy is 20 either way, so the
+  // per-axis sqrt(2) rule gives rx != ry and the ellipse passes through it.
+  // The old symmetric form returned hypot(25, 20) = 32.016 for both axes.
+  assert.ok(Math.abs(offCenterClosest.radiusX - 25 * Math.SQRT2) < 1e-9, `${offCenterClosest.radiusX} ~= ${25 * Math.SQRT2}`);
+  assert.ok(Math.abs(offCenterClosest.radiusY - 20 * Math.SQRT2) < 1e-9, `${offCenterClosest.radiusY} ~= ${20 * Math.SQRT2}`);
+  assert.ok(
+    Math.abs((25 ** 2) / (offCenterClosest.radiusX ** 2) + (20 ** 2) / (offCenterClosest.radiusY ** 2) - 1) < 1e-9,
+    'closest-corner ellipse passes through the chosen corner',
+  );
+
+  const offCenterFarthest = resolveClipPathForBox(
+    parseClipPath('ellipse(farthest-corner farthest-corner at 25% 50%)'),
+    BOX,
+    CTX,
+  );
+  assert.ok(offCenterFarthest, 'off-center farthest-corner ellipse must resolve');
+  // Chosen corner is a right corner (dx=75), dy=20: rx = sqrt(2)*75.
+  assert.ok(Math.abs(offCenterFarthest.radiusX - 75 * Math.SQRT2) < 1e-9, `${offCenterFarthest.radiusX} ~= ${75 * Math.SQRT2}`);
+  assert.ok(Math.abs(offCenterFarthest.radiusY - 20 * Math.SQRT2) < 1e-9, `${offCenterFarthest.radiusY} ~= ${20 * Math.SQRT2}`);
+  assert.ok(
+    Math.abs((75 ** 2) / (offCenterFarthest.radiusX ** 2) + (20 ** 2) / (offCenterFarthest.radiusY ** 2) - 1) < 1e-9,
+    'farthest-corner ellipse passes through the chosen corner',
+  );
+
+  const centeredCorner = resolveClipPathForBox(
+    parseClipPath('ellipse(closest-corner closest-corner at center)'),
+    BOX,
+    CTX,
+  );
+  assert.ok(centeredCorner, 'centered closest-corner ellipse must resolve');
+  assert.ok(Math.abs(centeredCorner.radiusX - 50 * Math.SQRT2) < 1e-9);
+  assert.ok(Math.abs(centeredCorner.radiusY - 20 * Math.SQRT2) < 1e-9);
+
   const side = resolveClipPathForBox(parseClipPath('ellipse(closest-side closest-side at center)'), BOX, CTX);
   assert.deepEqual(side, { type: 'ellipse', center: { x: 60, y: 40 }, radiusX: 50, radiusY: 20 });
 

@@ -174,3 +174,18 @@ via the M709/M724 adapter (probe: conic `::before` emits no paint item).
 - `audit/test/air-assembly/m745-clip-path-wiring.test.mjs` (new).
 - `audit/out/m731-clash-royale-audit/report.md` — M745 follow-up note.
 - `audit/out/m745-air-assembly/report.md` (this file).
+
+## Round-2 fix (review P2-1)
+
+Ellipse `closest-corner`/`farthest-corner` radii now resolve per axis so the
+ellipse passes through the chosen (Euclidean closest/farthest) corner:
+`rx = sqrt(2)*|dx|`, `ry = sqrt(2)*|dy|` for the corner components, matching
+the typora oracle. Off-center pin (100×40 box, center 25% 50%):
+`closest-corner` → `radiusX = 35.355, radiusY = 28.284` (was 32.016/32.016);
+`farthest-corner` → `radiusX = 106.066, radiusY = 28.284` (was 77.621/77.621).
+Circle corner radii unchanged (Euclidean center-to-corner distance).
+
+Verification (round 2): `node --test test/air-assembly/m745-clip-path-wiring.test.mjs`
+→ 13/13 exit 0; `node --test "test/air-assembly/*.test.mjs"` → 273/273
+exit 0; full sweep `air-assembly + air-runtime + air-composite` → 826/826
+exit 0.

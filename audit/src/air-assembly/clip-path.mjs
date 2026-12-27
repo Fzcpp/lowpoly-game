@@ -215,13 +215,30 @@ function resolveEllipseKeywordRadius(keyword, axis, center, box) {
   if (keyword === 'closest-side') return Math.min(...distances);
   if (keyword === 'farthest-side') return Math.max(...distances);
   if (keyword === 'closest-corner' || keyword === 'farthest-corner') {
+    // The ellipse must pass through the chosen corner: with (dx, dy) the
+    // center-to-corner components, rx = sqrt(2)*|dx| and ry = sqrt(2)*|dy|
+    // place that corner on the ellipse (dx^2/rx^2 + dy^2/ry^2 = 1). The
+    // chosen corner is the Euclidean closest/farthest one, so each axis
+    // resolves from its own component (typora radialCornerRadii rule).
     const corners = [
-      Math.hypot(center.x - box.x, center.y - box.y),
-      Math.hypot(center.x - (box.x + box.w), center.y - box.y),
-      Math.hypot(center.x - box.x, center.y - (box.y + box.h)),
-      Math.hypot(center.x - (box.x + box.w), center.y - (box.y + box.h)),
+      [box.x, box.y],
+      [box.x + box.w, box.y],
+      [box.x, box.y + box.h],
+      [box.x + box.w, box.y + box.h],
     ];
-    return keyword === 'closest-corner' ? Math.min(...corners) : Math.max(...corners);
+    let chosen = corners[0];
+    let best = Math.hypot(center.x - chosen[0], center.y - chosen[1]);
+    for (let i = 1; i < corners.length; i += 1) {
+      const distance = Math.hypot(center.x - corners[i][0], center.y - corners[i][1]);
+      if (keyword === 'closest-corner' ? distance < best : distance > best) {
+        best = distance;
+        chosen = corners[i];
+      }
+    }
+    const component = axis === 'x'
+      ? Math.abs(center.x - chosen[0])
+      : Math.abs(center.y - chosen[1]);
+    return component * Math.SQRT2;
   }
   return null;
 }
