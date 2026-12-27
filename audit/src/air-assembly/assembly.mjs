@@ -450,6 +450,7 @@ export function createAir1RuntimeAssembly(options = {}) {
     cssStats = {
       sourceCount: cssSources.length,
       ruleCount: compiled.stats.ruleCount,
+      keyframesCount: compiled.stats.keyframesCount || 0,
       skippedRules: compiled.stats.skippedRules,
       skippedSelectors: compiled.stats.skippedSelectors,
       parseErrors: compiled.stats.parseErrors,
@@ -466,6 +467,9 @@ export function createAir1RuntimeAssembly(options = {}) {
     ];
     try {
       styleResolver.setRules(resolverRules);
+      if (typeof styleResolver.setKeyframes === 'function' && Array.isArray(compiled.keyframes)) {
+        styleResolver.setKeyframes(compiled.keyframes);
+      }
     } catch (err) {
       throw airAssemblyError(
         AIR_ASSEMBLY_ERROR.CSS_TEXT_INVALID,
