@@ -220,6 +220,7 @@ export function createAudioShim(options = {}) {
         paramEdges: ctxParamEdges,
         buffers: ctx._buffers.length,
         decodes: ctx._decodes.length,
+        decodeFailures: ctx._decodeFailures || 0,
       });
       nodeCount += ctxNodes;
       bufferCount += ctx._buffers.length;
@@ -237,6 +238,7 @@ export function createAudioShim(options = {}) {
       bufferCount,
       edgeCount,
       paramEdgeCount,
+      decodeFailures: ctxSummaries.reduce((sum, c) => sum + (c.decodeFailures || 0), 0),
       nodesByKind: byKind,
       automation: automationLog.map((e) => ({ ...e })),
       automationCount: automationLog.length,
