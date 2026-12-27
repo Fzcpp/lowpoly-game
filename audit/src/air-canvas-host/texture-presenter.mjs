@@ -1,22 +1,21 @@
 // Canvas texture presenter: uploads a host 2D canvas backing into a WebGL2 texture via
 // immutable texStorage2D + 7-arg source texSubImage2D when content/size changes.
-// M943 dirty sub-rect upload (opt-in via options.dirtySubRect === true, default
-// on when the backend-like supplies peekDirtyRect): when the entry already has
-// valid storage at the same size, the backend's cumulative dirty box is
-// consumed and only that sub-rect is re-uploaded via texSubImage2D at
-// (rect.x, rect.y) with UNPACK_SKIP_PIXELS/ROWS = rect.x/rect.y, so the GL
-// source-overload reads exactly the dirty pixels from the full canvas. This
-// requires the presenter to own the UNPACK state during the call
-// (applyUnpackState sets FLIP_Y/PREMULTIPLY/ALIGNMENT; SKIP_* are set per
-// upload and restored by the snapshot) — with driver FLIP_Y the hardware
-// flips the whole source image before the skip offsets apply, so the
-// destination offset must be (rect.x, canvasHeight - rect.y - rect.height);
-// the presenter computes that mapping exactly and only takes the sub-rect
-// path when the mapping is exact for the configured flipY. A full-canvas
-// dirty box, a size change, a first upload, a zero-area rect, or any backend
-// that cannot report a box falls back to the full 7-arg upload (identical
-// pixels). The dirty box resets only after a successful GL upload; a failed
-// upload keeps it (and the entry's forceNextUpload) for the next call.
+// M943 dirty sub-rect upload (enabled by default, options.dirtySubRect === false
+// opts out): when the entry already has valid storage at the same size and both
+// the previous and current uploads are backend dirty-version driven (no explicit
+// frameId/dirty flag, no mode change), the backend's cumulative dirty box is
+// peeked. A bounded box (<50% canvas area) is cropped from the raw 2D context via
+// getImageData into an ImageData patch of exactly (rect.width x rect.height) and
+// uploaded with the 9-arg TexImageSource overload at
+// (rect.x, flipY ? entry.height - rect.y - rect.height : rect.y) with
+// UNPACK_SKIP_PIXELS/ROWS = 0 (never relies on driver SKIP_* support, which real
+// WeChat WebGL ignores; FLIP_Y flips only the h-row patch so destination rows
+// match a full upload pixel-for-pixel). A full-canvas/'full' dirty box, a size
+// change, a first upload, a dirty-mode switch, a non-RGBA format, or a backend
+// that cannot crop pixels falls back to the full 7-arg upload. A null (empty)
+// dirty box after a pure version bump skips the GL upload entirely. The dirty
+// box resets only after a successful GL upload; a failed upload keeps it (and
+// the entry's forceNextUpload) for the next call.
 // Works with direct WebGL2 calls by default (zero sibling runtime imports besides air-contracts),
 // or delegates texture lifecycle to an injected options.textureManager implementing the
 // air-texture createTextureManager surface (createTexture / getTextureHandle / bindTexture / release).
@@ -666,26 +665,19 @@ export function createCanvasTexturePresenter(options = {}) {
     try {
       if (!dirtySubRectEnabled || !backend || typeof backend.peekDirtyRect !== 'function') return 'full';
       const raw = backend.peekDirtyRect(element);
-      if (raw === null) return null;
+      if (raw === null || raw === undefined) return null;
       if (raw === 'full') return 'full';
       if (!raw || typeof raw !== 'object') return 'full';
       const { x, y, width: w, height: h } = raw;
       if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(w) || !Number.isFinite(h)) return 'full';
-      const ix = Math.floor(x);
-      const iy = Math.floor(y);
-      const iw = Math.floor(w);
-      const ih = Math.floor(h);
-      if (iw <= 0 || ih <= 0) return null;
-      if (ix < 0 || iy < 0 || ix + iw > width || iy + ih > height) {
-        const cx = Math.max(0, ix);
-        const cy = Math.max(0, iy);
-        const cw = Math.min(width, ix + iw) - cx;
-        const ch = Math.min(height, iy + ih) - cy;
-        if (cw <= 0 || ch <= 0) return null;
-        return { x: cx, y: cy, width: cw, height: ch };
-      }
-      if (width > 0 && height > 0 && iw * ih > 0.5 * width * height) return 'full';
-      return { x: ix, y: iy, width: iw, height: ih };
+      if (w <= 0 || h <= 0) return null;
+      const cx = Math.max(0, Math.floor(x));
+      const cy = Math.max(0, Math.floor(y));
+      const cw = Math.min(width, Math.ceil(x + w)) - cx;
+      const ch = Math.min(height, Math.ceil(y + h)) - cy;
+      if (cw <= 0 || ch <= 0) return null;
+      if (width > 0 && height > 0 && cw * ch > 0.5 * width * height) return 'full';
+      return { x: cx, y: cy, width: cw, height: ch };
     } catch {
       return 'full';
     }
@@ -693,24 +685,50 @@ export function createCanvasTexturePresenter(options = {}) {
 
   function resetBackendDirtyRect(backend, element) {
     try {
-      if (backend && typeof backend.resetDirtyRects === 'function') backend.resetDirtyRects(element);
-      else if (backend && typeof backend.consumeDirtyRects === 'function') backend.consumeDirtyRects(element);
+      if (!backend) return;
+      if (typeof backend.resetDirtyRects === 'function') backend.resetDirtyRects(element);
+      else if (typeof backend.consumeDirtyRects === 'function') backend.consumeDirtyRects(element);
     } catch { /* a failed reset only costs a future full upload */ }
   }
 
-  // M943: upload only `rect` (device-pixel box, top-left origin) of `source`
-  // into the bound texture. UNPACK_SKIP_PIXELS/ROWS select the source window;
-  // with driver FLIP_Y the source is flipped before the skip applies, so the
-  // destination y is mirrored. Caller owns GL state (snapshot/restore).
-  function uploadSubRect(entry, source, rect) {
-    // applyUnpackState() already ran and zeroed SKIP_*; set them AFTER it or
-    // the zeroing would erase the window origin (M943 ordering).
-    gl.pixelStorei(UNPACK_SKIP_PIXELS, rect.x);
-    gl.pixelStorei(UNPACK_SKIP_ROWS, rect.y);
+  // M943: crop the dirty device-pixel rectangle out of the raw 2D context as
+  // an ImageData patch (width = rect.width, height = rect.height). Uploading a
+  // tightly-sized ImageData with UNPACK_SKIP_PIXELS/ROWS = 0 avoids relying on
+  // GL UNPACK_SKIP_* support (ignored on real WeChat device WebGL per
+  // docs/07 §6.1) and works with strict mock GL source overloads. Never throws;
+  // returns null when the sub-rect pixels cannot be read (caller then uploads
+  // the full canvas once, keeping pixels identical).
+  function readSubRectImageData(backend, element, source, rect) {
+    try {
+      if (!rect || rect.width <= 0 || rect.height <= 0) return null;
+      let rawCtx = null;
+      if (backend && typeof backend.getRawContext2D === 'function') {
+        try { rawCtx = backend.getRawContext2D(element); } catch { rawCtx = null; }
+        if (!rawCtx) {
+          try { rawCtx = backend.getRawContext2D(source); } catch { rawCtx = null; }
+        }
+      }
+      if (!rawCtx && source && typeof source.getContext === 'function') {
+        rawCtx = source.getContext('2d');
+      }
+      if (!rawCtx || typeof rawCtx.getImageData !== 'function') return null;
+      const img = rawCtx.getImageData(rect.x, rect.y, rect.width, rect.height);
+      if (!img || img.width !== rect.width || img.height !== rect.height || !img.data) return null;
+      return img;
+    } catch {
+      return null;
+    }
+  }
+
+  // M943: upload `rect` (device-pixel box, top-left origin) using the already
+  // cropped `patch` ImageData (size rect.width x rect.height). applyUnpackState
+  // leaves SKIP_PIXELS/SKIP_ROWS = 0, so the patch's origin is its (0,0) pixel.
+  // With driver FLIP_Y the patch's rows are flipped before landing at destY,
+  // and canvas row r lands at texture row H-1-r iff destY = H - y - h:
+  //   destY + (h - 1 - s) = (H - y - h) + (h - 1 - s) = H - 1 - (y + s).
+  // Caller owns GL state (snapshot/restore).
+  function uploadSubRect(entry, patch, rect) {
     const destY = flipY ? entry.height - rect.y - rect.height : rect.y;
-    // 9-argument form: the explicit width/height bounds the source window to
-    // exactly the dirty rect. The 7-arg form has no window size and would
-    // read to the end of the source, overflowing the destination rect.
     gl.texSubImage2D(
       TEXTURE_2D,
       0,
@@ -720,20 +738,20 @@ export function createCanvasTexturePresenter(options = {}) {
       rect.height,
       formatSpec.format,
       TYPE_UNSIGNED_BYTE,
-      source,
+      patch,
     );
   }
 
-  function uploadSource(entry, source, rect) {
+  function uploadSource(entry, source, rect, patch) {
     const unitEnum = TEXTURE0 + defaultUnit;
     const snapshot = captureGlSnapshot(unitEnum);
-    let uploadedRect = rect || null;
+    const uploadedRect = rect && patch ? rect : null;
     try {
       gl.activeTexture(unitEnum);
       bindOnActiveUnit(entry);
       applyUnpackState();
       if (uploadedRect) {
-        uploadSubRect(entry, source, uploadedRect);
+        uploadSubRect(entry, patch, uploadedRect);
       } else {
         // 7-argument DOM-source overload: (target, level, xoffset, yoffset, format, type, source).
         gl.texSubImage2D(
@@ -1192,49 +1210,62 @@ export function createCanvasTexturePresenter(options = {}) {
       }
     }
 
-    // M943: decide sub-rect vs full before touching GL. Only a same-size,
-    // already-uploaded entry with a known bounded dirty box (and no explicit
-    // always/dirty-flag forcing) may take the sub-rect path; everything else
-    // keeps the byte-identical full upload.
+    // M943: sub-rect upload only applies when every precondition for exact
+    // incremental texture contents holds:
+    // - dirtySubRect !== false and format is RGBA (4 bytes/px);
+    // - version-driven dirty tracking on both this and the previous upload
+    //   (explicit frameId/dirty-flag/always modes keep their exact full-upload
+    //   contract, and mode switches do a full upload);
+    // - same size, storage already allocated and ready, no forced upload;
+    // - backend reports a bounded dirty box that is a strict subset (<50% area)
+    //   and its pixels can be cropped from the raw 2D context.
+    // Everything else keeps the byte-identical full 7-arg upload.
     let subRect = null;
+    let subPatch = null;
     let usedSubRect = false;
-    const backendForDirty = resolved.backend && typeof resolved.backend.peekDirtyRect === 'function'
-      ? resolved.backend
-      : (dirtySubRectEnabled && resolved.backend && typeof resolved.backend === 'object' ? resolved.backend : null);
-    if (!sizeChanged && entry.hasUploaded && entry.ready && !entry.forceNextUpload
-      && dirtyInfo.mode === 'version' && backendForDirty) {
-      const peeked = peekBackendDirtyRect(backendForDirty, resolved.element, width, height);
-      if (peeked && peeked !== 'full') {
-        subRect = peeked;
-      }
-    }
+    const backendForDirty = resolved.backend && typeof resolved.backend === 'object' ? resolved.backend : null;
+    const versionContinuous = dirtySubRectEnabled
+      && formatSpec.bytesPerPixel === 4
+      && backendForDirty
+      && !sizeChanged
+      && !modeChanged
+      && entry.hasUploaded
+      && entry.ready
+      && !entry.forceNextUpload
+      && dirtyInfo.mode === 'version'
+      && entry.dirtyMode === 'version'
+      && (!entry.dirtySource || entry.dirtySource === canvas)
+      && (!entry.dirtyBackend || entry.dirtyBackend === backendForDirty);
 
-    if (!contentDirty && !subRect) {
+    if (!contentDirty) {
       entry.skipped += 1;
       skippedUnchanged += 1;
       const result = buildUploadResult(entry, false, 'unchanged', width, height, false, 0);
       entry.lastResult = result;
       return result;
     }
-    // A bounded box means the version bump came only from zero-area or
-    // fully off-canvas ops faulting null: contentDirty was set solely by the
-    // version-token mismatch. With no pixels to copy there is nothing to
-    // upload — skip exactly like an unchanged frame (never a zero-byte GL
-    // call), and advance the stored token so the next frame stays clean.
-    if (!subRect && backendForDirty && dirtyInfo.mode === 'version' && !sizeChanged
-      && entry.hasUploaded && entry.ready && !entry.forceNextUpload) {
-      const peekedClean = peekBackendDirtyRect(backendForDirty, resolved.element, width, height);
-      if (peekedClean === null) {
+
+    if (versionContinuous) {
+      const peeked = peekBackendDirtyRect(backendForDirty, resolved.element, width, height);
+      if (peeked === null) {
+        // Every draw since the last upload was zero-area or fully off-canvas:
+        // the backing pixels are unchanged, so skip without a GL upload and
+        // advance the version token.
         entry.skipped += 1;
         skippedUnchanged += 1;
-        entry.dirtyMode = dirtyInfo.mode;
         entry.lastToken = dirtyInfo.token;
         const result = buildUploadResult(entry, false, 'unchanged', width, height, false, 0);
         entry.lastResult = result;
         return result;
       }
+      if (peeked !== 'full') {
+        const patch = readSubRectImageData(backendForDirty, resolved.element, canvas, peeked);
+        if (patch) {
+          subRect = peeked;
+          subPatch = patch;
+        }
+      }
     }
-    if (subRect) contentDirty = true;
 
     if (sizeChanged) {
       const hadPreviousGpu = entry.texId !== null || Boolean(entry.handle);
@@ -1255,8 +1286,8 @@ export function createCanvasTexturePresenter(options = {}) {
       if (hadPreviousGpu) entry.reallocations += 1;
     } else {
       try {
-        if (subRect) {
-          uploadSource(entry, canvas, subRect);
+        if (subRect && subPatch) {
+          uploadSource(entry, canvas, subRect, subPatch);
           usedSubRect = true;
           subRectUploads += 1;
         } else {
@@ -1281,6 +1312,8 @@ export function createCanvasTexturePresenter(options = {}) {
 
     rememberEntryIdentity(entry, resolved.element, canvas);
     entry.dirtyMode = dirtyInfo.mode === 'dirty-flag' ? 'dirty-flag' : dirtyInfo.mode;
+    entry.dirtySource = canvas;
+    entry.dirtyBackend = backendForDirty;
     entry.lastToken = dirtyInfo.mode === 'dirty-flag' ? false : dirtyInfo.token;
     entry.hasUploaded = true;
     entry.forceNextUpload = false;

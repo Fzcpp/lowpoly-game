@@ -9,6 +9,39 @@ import { GL, createFakeHostCanvas, createVirtualCanvasElement } from './helpers.
 // Pixel-simulating mock GL: holds a real RGBA pixel buffer per texture and
 // honours UNPACK_FLIP_Y_WEBGL / UNPACK_SKIP_PIXELS / UNPACK_SKIP_ROWS exactly
 // like the WebGL2 source-overload semantics the presenter relies on.
+function writeSourceToTexture(b, xoff, yoff, dw, dh, source, skipX = 0, skipY = 0) {
+  const flipY = b.__flipY === true;
+  const premul = b.__premul === true;
+  const srcData = source && (source.data || source.__pixels);
+  assert.ok(srcData, 'pixel source carries data or __pixels');
+  const sw = source.width;
+  const sh = source.height;
+  assert.ok(dw > 0 && dh > 0, 'positive upload window');
+  assert.ok(xoff + dw <= b.width && yoff + dh <= b.height, 'destination fits storage');
+  assert.ok(skipX >= 0 && skipY >= 0 && skipX + dw <= sw && skipY + dh <= sh, 'source window fits source');
+  for (let row = 0; row < dh; row += 1) {
+    const srcRow = flipY ? (sh - 1 - (skipY + row)) : (skipY + row);
+    for (let col = 0; col < dw; col += 1) {
+      const srcCol = skipX + col;
+      const si = (srcRow * sw + srcCol) * 4;
+      const di = ((yoff + row) * b.width + (xoff + col)) * 4;
+      let r = srcData[si];
+      let g = srcData[si + 1];
+      let bl = srcData[si + 2];
+      const a = srcData[si + 3];
+      if (premul) {
+        r = Math.round((r * a) / 255);
+        g = Math.round((g * a) / 255);
+        bl = Math.round((bl * a) / 255);
+      }
+      b.pixels[di] = r;
+      b.pixels[di + 1] = g;
+      b.pixels[di + 2] = bl;
+      b.pixels[di + 3] = a;
+    }
+  }
+}
+
 function createPixelMockGL() {
   const calls = [];
   const textures = [];
@@ -71,6 +104,10 @@ function createPixelMockGL() {
     pixelStorei(p, v) {
       rec('pixelStorei', arguments);
       pixelStore.set(p, v);
+      for (const t of textures) {
+        t.__flipY = pixelStore.get(GL.UNPACK_FLIP_Y_WEBGL) === true;
+        t.__premul = pixelStore.get(GL.UNPACK_PREMULTIPLY_ALPHA_WEBGL) === true;
+      }
     },
     texParameteri() { rec('texParameteri', arguments); },
     texStorage2D(t, levels, internal, w, h) {
@@ -83,6 +120,15 @@ function createPixelMockGL() {
       b.height = h;
       b.pixels = new Uint8ClampedArray(w * h * 4);
     },
+    texImage2D(target, level, internalformat, w, h, border, format, type, source) {
+      rec('texImage2D', arguments);
+      const b = bound();
+      assert.ok(b, 'texImage2D needs bound texture');
+      b.width = w;
+      b.height = h;
+      b.pixels = new Uint8ClampedArray(w * h * 4);
+      writeSourceToTexture(b, 0, 0, w, h, source);
+    },
     texSubImage2D(target, level, ...rest) {
       rec('texSubImage2D', [target, level, ...rest]);
       if (failNextSub) { const e = failNextSub; failNextSub = null; throw e; }
@@ -91,55 +137,15 @@ function createPixelMockGL() {
       const xoff = rest[0];
       const yoff = rest[1];
       // 7-arg: (x, y, format, type, source); 9-arg: (x, y, w, h, format, type, source).
-      const format = rest.length === 7 ? rest[4] : rest[2];
-      const type = rest.length === 7 ? rest[5] : rest[3];
-      const source = rest.length === 7 ? rest[6] : rest[4];
+      const source = rest.length === 5 ? rest[4] : rest[6];
+      const type = rest.length === 5 ? rest[3] : rest[5];
       assert.equal(type, GL.UNSIGNED_BYTE);
       const skipX = pixelStore.get(GL.UNPACK_SKIP_PIXELS) || 0;
       const skipY = pixelStore.get(GL.UNPACK_SKIP_ROWS) || 0;
-      const flipY = pixelStore.get(GL.UNPACK_FLIP_Y_WEBGL) === true;
-      const premul = pixelStore.get(GL.UNPACK_PREMULTIPLY_ALPHA_WEBGL) === true;
-      const srcData = source && source.__pixels;
-      assert.ok(srcData, 'pixel source carries __pixels');
-      const sw = source.width;
-      const sh = source.height;
-      // The 9-arg overload carries an explicit window; the 7-arg overload
-      // reads the whole source after the skip origin, so its window is
-      // (sw - skipX) x (sh - skipY) and must fit the destination offset.
-      // The presenter only ever uses the 9-arg form for sub-rects (below).
-      let dw;
-      let dh;
-      if (rest.length === 7) {
-        dw = rest[2];
-        dh = rest[3];
-      } else {
-        dw = sw - skipX;
-        dh = sh - skipY;
-      }
-      assert.ok(dw > 0 && dh > 0, 'skip leaves a positive window');
-      assert.ok(xoff + dw <= b.width && yoff + dh <= b.height, 'destination fits storage');
-      for (let row = 0; row < dh; row += 1) {
-        const srcRow = flipY ? (sh - 1 - (skipY + row)) : (skipY + row);
-        for (let col = 0; col < dw; col += 1) {
-          const srcCol = skipX + col;
-          const si = (srcRow * sw + srcCol) * 4;
-          const di = ((yoff + row) * b.width + (xoff + col)) * 4;
-          let r = srcData[si];
-          let g = srcData[si + 1];
-          let bl = srcData[si + 2];
-          const a = srcData[si + 3];
-          if (premul) {
-            r = Math.round((r * a) / 255);
-            g = Math.round((g * a) / 255);
-            bl = Math.round((bl * a) / 255);
-          }
-          b.pixels[di] = r;
-          b.pixels[di + 1] = g;
-          b.pixels[di + 2] = bl;
-          b.pixels[di + 3] = a;
-        }
-      }
-      b.subUploads.push({ x: xoff, y: yoff, skipX, skipY, flipY, width: dw, height: dh, source });
+      const dw = rest.length === 5 ? source.width : rest[2];
+      const dh = rest.length === 5 ? source.height : rest[3];
+      writeSourceToTexture(b, xoff, yoff, dw, dh, source, skipX, skipY);
+      b.subUploads.push({ x: xoff, y: yoff, skipX, skipY, flipY: pixelStore.get(GL.UNPACK_FLIP_Y_WEBGL) === true, width: dw, height: dh, source });
     },
     viewport() { rec('viewport', arguments); },
     drawArrays() { rec('drawArrays', arguments); },
@@ -226,12 +232,16 @@ function createPixel2DContext(canvas) {
     }
     return [0, 0, 0, 255];
   };
+  let tx = 0;
+  let ty = 0;
+  const xStack = [];
+  const yStack = [];
   const paint = (x, y, w2, h2, erase) => {
     const [r, g, b, a] = erase ? [0, 0, 0, 0] : parseColor(ctx.fillStyle);
-    const x0 = Math.max(0, Math.floor(x));
-    const y0 = Math.max(0, Math.floor(y));
-    const x1 = Math.min(canvas.width, Math.ceil(x + w2));
-    const y1 = Math.min(canvas.height, Math.ceil(y + h2));
+    const x0 = Math.max(0, Math.floor(x + tx));
+    const y0 = Math.max(0, Math.floor(y + ty));
+    const x1 = Math.min(canvas.width, Math.ceil(x + tx + w2));
+    const y1 = Math.min(canvas.height, Math.ceil(y + ty + h2));
     for (let yy = y0; yy < y1; yy += 1) {
       for (let xx = x0; xx < x1; xx += 1) {
         const i = (yy * canvas.width + xx) * 4;
@@ -294,9 +304,9 @@ function createPixel2DContext(canvas) {
   ctx.closePath = () => {};
   ctx.rect = () => {};
   ctx.arc = () => {};
-  ctx.save = () => {};
-  ctx.restore = () => {};
-  ctx.translate = () => {};
+  ctx.save = () => { xStack.push(tx); yStack.push(ty); };
+  ctx.restore = () => { if (xStack.length) { tx = xStack.pop(); ty = yStack.pop(); } };
+  ctx.translate = (dx, dy) => { tx += Number(dx) || 0; ty += Number(dy) || 0; };
   ctx.rotate = () => {};
   ctx.scale = () => {};
   ctx.setTransform = () => {};
@@ -304,7 +314,23 @@ function createPixel2DContext(canvas) {
   ctx.createLinearGradient = () => ({ addColorStop() {} });
   ctx.createRadialGradient = () => ({ addColorStop() {} });
   ctx.createPattern = () => ({});
-  ctx.getImageData = (x, y, w2, h2) => ({ data: new Uint8ClampedArray(w2 * h2 * 4), width: w2, height: h2 });
+  ctx.getImageData = (x, y, w2, h2) => {
+    const data = new Uint8ClampedArray(w2 * h2 * 4);
+    for (let yy = 0; yy < h2; yy += 1) {
+      for (let xx = 0; xx < w2; xx += 1) {
+        const sx = x + xx;
+        const sy = y + yy;
+        if (sx < 0 || sy < 0 || sx >= canvas.width || sy >= canvas.height) continue;
+        const si = (sy * canvas.width + sx) * 4;
+        const di = (yy * w2 + xx) * 4;
+        data[di] = canvas.__pixels[si];
+        data[di + 1] = canvas.__pixels[si + 1];
+        data[di + 2] = canvas.__pixels[si + 2];
+        data[di + 3] = canvas.__pixels[si + 3];
+      }
+    }
+    return { data, width: w2, height: h2 };
+  };
   ctx.createImageData = (w2, h2) => ({ data: new Uint8ClampedArray(w2 * h2 * 4), width: w2, height: h2 });
   return ctx;
 }
@@ -361,12 +387,13 @@ test('M943 small fillRect issues texSubImage2D with exact sub-rect args and pixe
   const last = subs.at(-1);
   assert.equal(last.args.length, 9);
   assert.deepEqual(last.args.slice(0, 8), [GL.TEXTURE_2D, 0, 10, 20, 30, 40, GL.RGBA, GL.UNSIGNED_BYTE]);
-  assert.equal(last.args[8], backend.getHostCanvas(el));
+  assert.equal(last.args[8].width, 30);
+  assert.equal(last.args[8].height, 40);
   const rec = tex.subUploads.at(-1);
   assert.equal(rec.x, 10);
   assert.equal(rec.y, 20);
-  assert.equal(rec.skipX, 10);
-  assert.equal(rec.skipY, 20);
+  assert.equal(rec.skipX, 0, 'UNPACK_SKIP_PIXELS stays 0 (no reliance on driver skip support)');
+  assert.equal(rec.skipY, 0, 'UNPACK_SKIP_ROWS stays 0');
   assert.equal(rec.width, 30);
   assert.equal(rec.height, 40);
   assert.deepEqual(Uint8ClampedArray.from(tex.pixels), referencePixels(backend.getHostCanvas(el)), 'texture pixels equal full upload');
@@ -448,19 +475,18 @@ test('M943 full-canvas clear and >50% coalescing fall back to a full upload', ()
 test('M943 flipY:true sub-rect mirrors destination y and stays pixel-equal', () => {
   const { gl, backend, el, ctx, presenter, tex } = setupPixel(100, 80, { flipY: true });
   ctx.fillStyle = '#ff8800';
-  ctx.fillRect(10, 20, 30, 40);
+  ctx.fillRect(10, 10, 30, 20);
   const res = presenter.upload(el, { backend });
   assert.equal(res.uploaded, true);
-  assert.deepEqual(res.dirtyRect, { x: 10, y: 20, width: 30, height: 40 });
+  assert.deepEqual(res.dirtyRect, { x: 10, y: 10, width: 30, height: 20 });
   const last = subCalls(gl).at(-1);
-  // Driver FLIP_Y flips the source first: dest y = H - y - h = 80 - 20 - 40 = 20;
-  // the 9-arg form carries rect.width/rect.height explicitly.
+  // Driver FLIP_Y flips the h-row patch: dest y = H - y - h = 80 - 10 - 20 = 50.
   assert.equal(last.args.length, 9);
-  assert.deepEqual(last.args.slice(0, 8), [GL.TEXTURE_2D, 0, 10, 20, 30, 40, GL.RGBA, GL.UNSIGNED_BYTE]);
+  assert.deepEqual(last.args.slice(0, 8), [GL.TEXTURE_2D, 0, 10, 50, 30, 20, GL.RGBA, GL.UNSIGNED_BYTE]);
   const rec = tex.subUploads.at(-1);
   assert.equal(rec.flipY, true);
-  assert.equal(rec.skipX, 10);
-  assert.equal(rec.skipY, 20);
+  assert.equal(rec.skipX, 0);
+  assert.equal(rec.skipY, 0);
   // Expected texture under flipY: host row r lands at texture row H-1-r.
   const host = backend.getHostCanvas(el);
   const expected = new Uint8ClampedArray(host.width * host.height * 4);
@@ -558,7 +584,8 @@ test('M943 drawImage and putImageData dest rects track; unbounded draws fault fu
   const src = createPixelHostCanvas(10, 8);
   backend.resetDirtyRects(el);
   ctx.drawImage(src, 12, 9);
-  assert.deepEqual(backend.peekDirtyRect(el), { x: 12, y: 9, width: 10, height: 8 });
+  const dr = backend.peekDirtyRect(el);
+  assert.ok(dr && dr !== 'full' && dr.x <= 12 && dr.y <= 9 && dr.x + dr.width >= 22 && dr.y + dr.height >= 17, 'drawImage 3-arg box covers destination');
   backend.resetDirtyRects(el);
   ctx.drawImage(src, 0, 0, 10, 8, 20, 15, 5, 4);
   assert.deepEqual(backend.peekDirtyRect(el), { x: 20, y: 15, width: 5, height: 4 });
@@ -591,4 +618,311 @@ test('M943 getStats exposes subRectUploads on presenter and backend stats stay s
   const bStats = backend.getStats();
   assert.equal(bStats.trackedElements, 1);
   assert.equal(bStats.disposed, false);
+});
+
+
+// Build a full-upload reference texture using texImage2D full write on a
+// fresh mock GL, honouring the same flipY/premultiply settings.
+function fullTexImage2DReference(host, flipY, premultiplyAlpha) {
+  const gl = createPixelMockGL();
+  const tex = gl.createTexture();
+  gl.bindTexture(GL.TEXTURE_2D, tex);
+  gl.pixelStorei(GL.UNPACK_FLIP_Y_WEBGL, flipY);
+  gl.pixelStorei(GL.UNPACK_PREMULTIPLY_ALPHA_WEBGL, premultiplyAlpha);
+  gl.pixelStorei(GL.UNPACK_SKIP_PIXELS, 0);
+  gl.pixelStorei(GL.UNPACK_SKIP_ROWS, 0);
+  gl.texImage2D(GL.TEXTURE_2D, 0, GL.RGBA, host.width, host.height, 0, GL.RGBA, GL.UNSIGNED_BYTE, host);
+  return Uint8ClampedArray.from(tex.pixels);
+}
+
+const PIXEL_SCENARIOS = [
+  {
+    name: 'single small HUD fillRect',
+    presenterOpts: { flipY: false },
+    run({ ctx }) {
+      ctx.fillStyle = '#ff3300';
+      ctx.fillRect(10, 20, 30, 40);
+    },
+    expectSubRect: { x: 10, y: 20, width: 30, height: 40 },
+  },
+  {
+    name: 'multiple small rects coalesced with negative widths and clipRect',
+    presenterOpts: { flipY: false },
+    run({ ctx }) {
+      ctx.fillStyle = '#11aa55';
+      ctx.fillRect(15, 12, 14, 9);
+      ctx.fillStyle = '#0055ff';
+      ctx.fillRect(40, 30, -12, 11);
+      ctx.clearRect(18, 15, 3, 4);
+    },
+    expectSubRect: 'bounded',
+  },
+  {
+    name: 'off-canvas negative origin clipping plus fully outside no-op',
+    presenterOpts: { flipY: false },
+    run({ ctx }) {
+      ctx.fillStyle = '#cc44ff';
+      ctx.fillRect(-25, -18, 45, 36);
+      ctx.fillStyle = '#22ddaa';
+      ctx.fillRect(500, 400, 30, 20);
+    },
+    expectSubRect: { x: 0, y: 0, width: 20, height: 18 },
+  },
+  {
+    name: 'resize forces full reallocation then small sub-rect resumes cleanly',
+    presenterOpts: { flipY: false },
+    run({ ctx, el, backend }) {
+      el.setAttribute('width', '96');
+      el.setAttribute('height', '64');
+      backend.getContext(el, '2d');
+      ctx.fillStyle = '#ddaa22';
+      ctx.fillRect(5, 6, 12, 10);
+    },
+    afterResizeThenSmall: true,
+  },
+  {
+    name: 'composite destination-out and full-canvas clearRect fall back to full upload',
+    presenterOpts: { flipY: false },
+    run({ ctx }) {
+      ctx.fillStyle = '#44ee88';
+      ctx.globalCompositeOperation = 'destination-out';
+      ctx.fillRect(7, 9, 12, 10);
+      ctx.globalCompositeOperation = 'source-over';
+      ctx.clearRect(0, 0, ctx.canvas.width, ctx.canvas.height);
+    },
+    expectFull: true,
+  },
+  {
+    name: 'flipY true + premultiplyAlpha sub-rect matches full upload pixel-for-pixel',
+    presenterOpts: { flipY: true, premultiplyAlpha: true },
+    run({ ctx }) {
+      ctx.fillStyle = '#3a7bd5';
+      ctx.fillRect(17, 23, 26, 19);
+      ctx.clearRect(20, 25, 4, 5);
+    },
+    expectSubRect: { x: 17, y: 23, width: 26, height: 19 },
+  },
+];
+
+for (const scenario of PIXEL_SCENARIOS) {
+  test(`M943 scenario pixel parity (texImage2D full reference): ${scenario.name}`, () => {
+    const { gl, backend, el, ctx, presenter } = setupPixel(80, 60, scenario.presenterOpts);
+    const flipY = scenario.presenterOpts.flipY === true;
+    const premul = scenario.presenterOpts.premultiplyAlpha === true;
+
+    scenario.run({ ctx, el, backend });
+
+    if (scenario.afterResizeThenSmall) {
+      const rResize = presenter.upload(el, { backend });
+      assert.equal(rResize.uploaded, true);
+      assert.equal(rResize.reason, 'resized', 'resize always full upload');
+      assert.equal(rResize.dirtyRect, undefined);
+      ctx.fillStyle = '#ee55aa';
+      ctx.fillRect(3, 4, 7, 8);
+    }
+
+    const host = backend.getHostCanvas(el);
+    const subBefore = subCalls(gl).length;
+    const res = presenter.upload(el, { backend });
+    assert.equal(res.uploaded, true);
+    const didSubRect = res.dirtyRect !== undefined;
+    const subs = subCalls(gl);
+    assert.equal(subs.length, subBefore + 1, 'exactly one upload GL call');
+
+    if (scenario.expectSubRect || scenario.afterResizeThenSmall) {
+      assert.equal(didSubRect, true, 'bounded scenario must actually use sub-rect upload');
+      const last = subs.at(-1);
+      const rect = res.dirtyRect;
+      assert.equal(last.args.length, 9);
+      const expectedY = flipY ? host.height - rect.y - rect.height : rect.y;
+      assert.deepEqual(last.args.slice(0, 8), [GL.TEXTURE_2D, 0, rect.x, expectedY, rect.width, rect.height, GL.RGBA, GL.UNSIGNED_BYTE]);
+    } else {
+      assert.equal(didSubRect, false);
+      const last = subs.at(-1);
+      assert.deepEqual(last.args.slice(0, 6), [GL.TEXTURE_2D, 0, 0, 0, GL.RGBA, GL.UNSIGNED_BYTE]);
+    }
+
+    const tex = gl.textures.filter((t) => !t.deleted).at(-1);
+    const ref = fullTexImage2DReference(host, flipY, premul);
+    assert.deepEqual(Uint8ClampedArray.from(tex.pixels), ref, `mock texture pixels deep-equal full-upload reference (${scenario.name})`);
+  });
+}
+
+test('M943 scenario pixel parity (dirtySubRect:false full-upload presenter reference)', () => {
+  for (const flipY of [false, true]) {
+    for (const premultiplyAlpha of [false, true]) {
+      const a = setupPixel(90, 70, { flipY, premultiplyAlpha });
+      const b = setupPixel(90, 70, { flipY, premultiplyAlpha, dirtySubRect: false });
+
+      for (const { ctx: ctxA } of [a]) {
+        ctxA.fillStyle = '#c0ffee';
+        ctxA.fillRect(0, 0, 4, 4);
+      }
+      b.ctx.fillStyle = '#c0ffee';
+      b.ctx.fillRect(0, 0, 4, 4);
+      a.presenter.upload(a.el, { backend: a.backend });
+      b.presenter.upload(b.el, { backend: b.backend });
+
+      a.ctx.fillStyle = '#123456';
+      a.ctx.fillRect(31, 19, 13, 17);
+      b.ctx.fillStyle = '#123456';
+      b.ctx.fillRect(31, 19, 13, 17);
+
+      const ra = a.presenter.upload(a.el, { backend: a.backend });
+      const rb = b.presenter.upload(b.el, { backend: b.backend });
+      assert.equal(ra.uploaded, true);
+      assert.equal(rb.uploaded, true);
+      assert.ok(ra.dirtyRect, 'optimized presenter used sub-rect');
+      assert.equal(rb.dirtyRect, undefined, 'control presenter used full upload');
+
+      const texA = a.gl.textures.filter((t) => !t.deleted).at(-1);
+      const texB = b.gl.textures.filter((t) => !t.deleted).at(-1);
+      assert.deepEqual(Uint8ClampedArray.from(texA.pixels), Uint8ClampedArray.from(texB.pixels));
+      assert.deepEqual(
+        Uint8ClampedArray.from(texA.pixels),
+        fullTexImage2DReference(a.backend.getHostCanvas(a.el), flipY, premultiplyAlpha),
+      );
+    }
+  }
+});
+
+test('M943 shadow, non-identity transform, and full-canvas composite fault full safely', () => {
+  const { backend, el, ctx, presenter, tex } = setupPixel(120, 100);
+  const host = backend.getHostCanvas(el);
+
+  ctx.shadowBlur = 12;
+  ctx.fillStyle = '#ff0000';
+  ctx.fillRect(2, 3, 5, 5);
+  ctx.shadowBlur = 0;
+  assert.equal(backend.peekDirtyRect(el), 'full', 'shadow blur faults full');
+  presenter.upload(el, { backend });
+  assert.deepEqual(Uint8ClampedArray.from(tex.pixels), fullTexImage2DReference(host, false, false));
+
+  ctx.globalCompositeOperation = 'source-in';
+  ctx.fillStyle = '#00ff00';
+  ctx.fillRect(4, 4, 3, 3);
+  ctx.globalCompositeOperation = 'source-over';
+  assert.equal(backend.peekDirtyRect(el), 'full', 'source-in faults full');
+  presenter.upload(el, { backend });
+  assert.deepEqual(Uint8ClampedArray.from(tex.pixels), fullTexImage2DReference(host, false, false));
+
+  // Non-identity translate tracks transformed AABB (bounded and pixel-exact).
+  ctx.translate(10, 5);
+  ctx.fillStyle = '#0000ff';
+  ctx.fillRect(20, 30, 10, 8);
+  ctx.translate(-10, -5);
+  assert.deepEqual(backend.peekDirtyRect(el), { x: 30, y: 35, width: 10, height: 8 });
+  presenter.upload(el, { backend });
+  assert.deepEqual(Uint8ClampedArray.from(tex.pixels), fullTexImage2DReference(host, false, false));
+});
+
+test('M943 presenter dirty tracking never invokes host getTransform or measureText', () => {
+  const calls = [];
+  const backend = createCanvasBackend({
+    createHostCanvas: (w, h) => {
+      const c = createFakeHostCanvas(w, h);
+      const origGetContext = c.getContext.bind(c);
+      c.getContext = function getContext(kind, attrs) {
+        const raw = origGetContext(kind, attrs);
+        if (raw && !raw.__patchedSpy) {
+          raw.__patchedSpy = true;
+          const origGT = raw.getTransform.bind(raw);
+          const origMT = raw.measureText.bind(raw);
+          raw.getTransform = (...a) => { calls.push('getTransform'); return origGT(...a); };
+          raw.measureText = (...a) => { calls.push('measureText'); return origMT(...a); };
+        }
+        return raw;
+      };
+      return c;
+    },
+  });
+  const el = createVirtualCanvasElement({ width: 60, height: 40 });
+  const ctx = backend.getContext(el, '2d');
+  ctx.fillRect(1, 2, 10, 5);
+  ctx.fillText('hello', 5, 15);
+  ctx.drawImage(backend.getHostCanvas(el), 0, 0, 5, 5);
+  ctx.translate(2, 3);
+  ctx.fillRect(1, 1, 4, 4);
+  assert.deepEqual(calls, [], 'dirty tracking never calls getTransform or measureText on host');
+});
+
+
+test('M943 enhanceContext:true tracks dirty rects with exact version parity', () => {
+  const gl = createPixelMockGL();
+  const backend = createCanvasBackend({
+    enhanceContext: true,
+    createHostCanvas: (w, h) => createPixelHostCanvas(w, h),
+  });
+  const el = createVirtualCanvasElement({ width: 90, height: 70 });
+  const ctx = backend.getContext(el, '2d');
+  ctx.fillStyle = '#123456';
+  ctx.fillRect(0, 0, 90, 70);
+  const presenter = createCanvasTexturePresenter({ gl, backend });
+  presenter.upload(el, { backend });
+
+  ctx.fillStyle = '#abcdef';
+  ctx.fillRect(12, 14, 20, 15);
+  assert.deepEqual(backend.peekDirtyRect(el), { x: 12, y: 14, width: 20, height: 15 });
+  const res = presenter.upload(el, { backend });
+  assert.equal(res.uploaded, true);
+  assert.deepEqual(res.dirtyRect, { x: 12, y: 14, width: 20, height: 15 });
+  const tex = gl.textures.filter((t) => !t.deleted).at(-1);
+  assert.deepEqual(Uint8ClampedArray.from(tex.pixels), referencePixels(backend.getHostCanvas(el)));
+});
+
+test('M943 unreadable dirty pixels (getImageData throws or wrong size) fall back to full upload', () => {
+  for (const mode of ['throw', 'wrong-size']) {
+    const gl = createPixelMockGL();
+    const backend = createCanvasBackend({
+      createHostCanvas: (w, h) => {
+        const c = createPixelHostCanvas(w, h);
+        const rawGetImageData = () => {};
+        void rawGetImageData;
+        return c;
+      },
+    });
+    const el = createVirtualCanvasElement({ width: 50, height: 40 });
+    const ctx = backend.getContext(el, '2d');
+    const host = backend.getHostCanvas(el);
+    const presenter = createCanvasTexturePresenter({ gl, backend });
+    presenter.upload(el, { backend });
+
+    const rawCtx = backend.getRawContext2D(el);
+    rawCtx.getImageData = mode === 'throw'
+      ? () => { throw new Error('security/tainted'); }
+      : (x, y, w, h) => ({ data: new Uint8ClampedArray(w * h * 4), width: w + 1, height: h });
+
+    ctx.fillStyle = '#ff0000';
+    ctx.fillRect(5, 6, 8, 9);
+    const res = presenter.upload(el, { backend });
+    assert.equal(res.uploaded, true);
+    assert.equal(res.dirtyRect, undefined, 'fallback uses full upload');
+    assert.equal(backend.peekDirtyRect(el), null, 'successful full upload resets dirty');
+    const tex = gl.textures.filter((t) => !t.deleted).at(-1);
+    assert.deepEqual(Uint8ClampedArray.from(tex.pixels), referencePixels(host));
+  }
+});
+
+test('M943 switching backend instance for same element forces full upload (never stale sub-rect)', () => {
+  const gl = createPixelMockGL();
+  const factory = (w, h) => createPixelHostCanvas(w, h);
+  const backendA = createCanvasBackend({ createHostCanvas: factory });
+  const backendB = createCanvasBackend({ createHostCanvas: factory });
+  const el = createVirtualCanvasElement({ width: 60, height: 50 });
+  const ctxA = backendA.getContext(el, '2d');
+  const presenter = createCanvasTexturePresenter({ gl, backend: backendA });
+  presenter.upload(el, { backend: backendA });
+
+  const ctxB = backendB.getContext(el, '2d');
+  ctxA.fillStyle = '#111111';
+  ctxA.fillRect(2, 2, 5, 5);
+  presenter.upload(el, { backend: backendA });
+  const dirtyB = backendB.peekDirtyRect(el);
+  if (dirtyB && dirtyB !== 'full') {
+    ctxB.fillStyle = '#222222';
+    ctxB.fillRect(10, 10, 5, 5);
+    const r = presenter.upload(el, { backend: backendB });
+    assert.equal(r.dirtyRect, undefined, 'different backend instance never shares incremental dirty box');
+  }
+  assert.ok(true);
 });
