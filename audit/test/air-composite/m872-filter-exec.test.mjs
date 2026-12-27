@@ -577,3 +577,85 @@ test('m872: M851-shaped plan end-to-end through the default pipeline (real pool)
   handle.dispose();
   assert.equal(handle.disposed, true);
 });
+
+test('m872: real M851 buildRenderPlan emission executes end-to-end (brightness/grayscale)', async () => {
+  const rp = await import('../../src/air-runtime/render-plan.mjs');
+  const { env, pool } = setup();
+  const handle = createCompositePipeline({ gl: env.gl, fboPool: pool });
+  const VP2 = { width: 400, height: 300, dpr: 1 };
+  const child = { nodeType: 1, nodeId: 8, tagName: 'DIV', parentNode: null, childNodes: [], textContent: '', className: '', attributes: {}, style: {}, flags: 0 };
+  const root = { nodeType: 1, nodeId: 7, tagName: 'DIV', parentNode: child, childNodes: [child], textContent: '', className: '', attributes: {}, style: {}, flags: 0 };
+  const styles = new Map([
+    [root, { bgColor: [1, 0, 0, 1], filter: [{ type: 'brightness', value: 1.5 }, { type: 'grayscale', value: 1 }] }],
+    [child, { bgColor: [0, 1, 0, 1] }],
+  ]);
+  const plan = rp.buildRenderPlan({
+    root,
+    styleOf: (n) => styles.get(n) || {},
+    layoutOf: () => ({ x: 10, y: 20, width: 100, height: 50 }),
+    viewport: VP2,
+  });
+  assert.deepEqual(plan.items.map((i) => i.role), ['background', 'filter', 'background']);
+  const res = handle.composite({ viewport: VP2, plan, timestamp: 0 });
+  assert.equal(res.ok, true);
+  assert.equal(res.filterAppliedCount, 1);
+  const draw = lastDraw(env);
+  assert.equal(draw.uniforms.u_filterStepCount, 2);
+  assert.equal(draw.uniforms.u_filterAlpha, 1);
+  assert.deepEqual(env.errors, []);
+  assert.equal(pool.getStats().inUse, 0);
+});
+
+test('m872: real M851 drop-shadow emission executes with shadow composite', async () => {
+  const rp = await import('../../src/air-runtime/render-plan.mjs');
+  const { env, pool } = setup();
+  const handle = createCompositePipeline({ gl: env.gl, fboPool: pool });
+  const root = { nodeType: 1, nodeId: 9, tagName: 'DIV', parentNode: null, childNodes: [], textContent: '', className: '', attributes: {}, style: {}, flags: 0 };
+  const styles = new Map([[root, {
+    bgColor: [1, 0, 0, 1],
+    filter: [{ type: 'drop-shadow', offsetX: 2, offsetY: 5, blur: 6, color: { r: 0, g: 0, b: 0, a: 0.35 } }],
+  }]]);
+  const plan = rp.buildRenderPlan({
+    root,
+    styleOf: (n) => styles.get(n) || {},
+    layoutOf: () => ({ x: 100, y: 50, width: 80, height: 40 }),
+    viewport: { width: 320, height: 240, dpr: 1 },
+  });
+  const item = plan.items.find((i) => i.role === 'filter');
+  assert.ok(item, 'M851 emits the filter item');
+  assert.deepEqual(item.filterState.unsupported, ['drop-shadow']);
+  const res = handle.composite({ viewport: { width: 320, height: 240, dpr: 1 }, plan, timestamp: 0 });
+  assert.equal(res.ok, true);
+  assert.equal(res.filterAppliedCount, 1);
+  assert.equal(res.filterResult.items[0].shadowsApplied, 1);
+  assert.deepEqual(env.errors, []);
+  assert.equal(pool.getStats().inUse, 0);
+});
+
+test('m872: scrolled plan viewport shifts nothing for filter items (screen coords)', async () => {
+  const rp = await import('../../src/air-runtime/render-plan.mjs');
+  const { env, pool } = setup();
+  const handle = createCompositePipeline({ gl: env.gl, fboPool: pool });
+  const root = { nodeType: 1, nodeId: 7, tagName: 'DIV', parentNode: null, childNodes: [], textContent: '', className: '', attributes: {}, style: {}, flags: 0 };
+  const styles = new Map([[root, { bgColor: [1, 0, 0, 1], filter: [{ type: 'brightness', value: 2 }] }]]);
+  const plan = rp.buildRenderPlan({
+    root,
+    styleOf: (n) => styles.get(n) || {},
+    layoutOf: () => ({ x: 130, y: 70, width: 100, height: 50 }),
+    viewport: { width: 400, height: 300, dpr: 1, scrollX: 30, scrollY: 20 },
+  });
+  const item = plan.items.find((i) => i.role === 'filter');
+  assert.deepEqual(item.rect, [100, 50, 100, 50], 'M851 emits scroll-subtracted screen rect');
+  const res = handle.composite({
+    viewport: { width: 400, height: 300, dpr: 1, scrollX: 30, scrollY: 20 },
+    plan,
+    scrollX: 30,
+    scrollY: 20,
+    timestamp: 0,
+  });
+  assert.equal(res.ok, true);
+  assert.equal(res.filterAppliedCount, 1);
+  assert.deepEqual(res.filterResult.items[0].region, [100, 50, 100, 50], 'no double scroll shift');
+  assert.deepEqual(env.errors, []);
+  assert.equal(pool.getStats().inUse, 0);
+});
