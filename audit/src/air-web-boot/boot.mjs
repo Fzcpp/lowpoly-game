@@ -191,12 +191,14 @@
  *     pipeline still binds are retired forever rather than risking a stale-texture binding.
  *     Diagnostics expose the pool as `imageResources.textures.{pages (live), poolFree,
  *     poolRetired, reused, highWater}`; `dispose()` releases every live boot page.
- *   - Render reachability (M566 scope note): this wiring populates `resourceMap` for lookup
- *     consumers. The AIR1 render plan currently emits image quads only for `<img>` /
- *     `NODE_FLAGS.IS_IMAGE` nodes and CSS `background-image` resources, so an inline `<svg>`
- *     resource is uploaded and visible in `resourceMap` but render-plan does not draw `<svg>`
- *     nodes from it yet (tracked as a `tower.finding`); do not infer that inline SVG icons
- *     render from the presence of SVG entries in `resourceMap`.
+ *   - Render reachability (M764): the AIR1 render plan now consumes inline `<svg>`
+ *     resources from `resourceMap` (one `TEXTURE_QUAD` role `'svg'` per emitted svg,
+ *     subtree walk suppressed) through the node -> registry-key bridge stamped on
+ *     the live resourceMap (`svgResourceOf`: assembly node -> doc-sync paired live
+ *     node -> registry entry key). `imageResources.svg.renderPlanSupported` flips to
+ *     true only after a presented frame's plan actually carried an svg quad
+ *     (observed on the composite ctx); pages without inline svg, stub assemblies,
+ *     or frames before any svg emission keep it false.
  *   - Frame gating: while any document image load or SVG ensure is in flight, `render()`
  *     returns `{ rendered: false, pending: true, reason: 'images-pending' }` without calling
  *     the assembly (matching the assembly's own pending-resource gate) and without draining
@@ -826,6 +828,9 @@ export function createAirGameBoot(input = {}) {
   let svgDecodedTotal = 0;
   let svgFailedTotal = 0;
   let lastSvgError = null;
+  // M764: set once a presented frame's plan actually carries an svg quad
+  // (composite ctx or renderFrame result); gates renderPlanSupported truth.
+  let svgPlanSupportedObserved = false;
   const resourceStats = { syncedSvg: 0, syncedDoc: 0, aliasedDoc: 0, replaced: 0, removed: 0 };
   // Boot image texture page pool (M610, mirroring the air-texture M576
   // createImageResourceUploader release/reuse semantics): `bootTexturePages` holds
@@ -1713,7 +1718,43 @@ export function createAirGameBoot(input = {}) {
       }
     }
     boot.resourceMap = bootResourceMap;
+    stampSvgBridge(bootResourceMap);
     return bootResourceMap;
+  }
+
+  // M764: the plan-side node -> registry-key bridge. Boot stamps it onto the
+  // live resourceMap it hands the assembly (real assembly reads
+  // `deps.resourceMap` on every frame; render-plan checks the map's own
+  // `svgResourceOf` member before any registry-shaped input), mapping the
+  // ASSEMBLY svg node through doc-sync to its paired LIVE node and then to
+  // the registry entry key. Unpaired/unknown nodes resolve to null and the
+  // plan falls back to the legacy walk. Never throws into the plan builder.
+  function stampSvgBridge(target) {
+    if (!target || (typeof target !== 'object' && typeof target !== 'function')) return;
+    try {
+      Object.defineProperty(target, 'svgResourceOf', {
+        value: (assemblyNode) => {
+          try {
+            if (!svgRegistry || svgRegistry.disposed === true || !assemblyNode
+              || typeof assemblyNode !== 'object') return null;
+            let liveNode = assemblyNode;
+            if (docSync && typeof docSync.resolveLiveNode === 'function') {
+              const paired = docSync.resolveLiveNode(assemblyNode);
+              if (paired) liveNode = paired;
+            }
+            const entry = typeof svgRegistry.get === 'function' ? svgRegistry.get(liveNode) : null;
+            return entry && typeof entry.key === 'string' && entry.key !== '' ? entry.key : null;
+          } catch {
+            return null;
+          }
+        },
+        enumerable: false,
+        configurable: true,
+        writable: true,
+      });
+    } catch {
+      // A frozen/shared target simply keeps the bridge-less legacy behavior.
+    }
   }
 
   function attachRuntimeResourceMap() {
@@ -1724,6 +1765,10 @@ export function createAirGameBoot(input = {}) {
     }
     runtimeResourceMap = target || null;
     boot.resourceMap = runtimeResourceMap;
+    // M764: keep the plan bridge on the live runtime map even when the
+    // assembly returned its own merged container (the boot map stamp does
+    // not survive that copy).
+    if (runtimeResourceMap && runtimeResourceMap !== bootResourceMap) stampSvgBridge(runtimeResourceMap);
     return runtimeResourceMap;
   }
 
@@ -2459,16 +2504,15 @@ export function createAirGameBoot(input = {}) {
         failedTotal: svgFailedTotal,
         lastError: lastSvgError,
         pendingSources: svgPendingSources,
-        // M737: stays false BY DESIGN (verified, not a silent gap). Boot
-        // decodes inline <svg> to raster resources in `resourceMap` (M566;
-        // decode hardened by M711 so headless-Chrome Blob rejection falls
-        // back to <img> rasterize), but the AIR1 render plan emits image
-        // quads only for <img>/IS_IMAGE nodes and CSS backgrounds — <svg>
-        // nodes reach the plan through the air-svg vector path (out of boot
-        // scope), never through this raster map. Flipping this flag without
-        // that plan emission would falsely claim SVG quads paint. Consumers
-        // must gate on it staying false until render-plan SVG emission lands.
-        renderPlanSupported: false,
+        // M764: render-plan SVG emission now exists (render-plan consumes
+        // inline `<svg>` resources stamped textureRef/page by boot through
+        // the node -> registry-key bridge on the live resourceMap). The flag
+        // stays truthful: it flips to true only after a presented frame's
+        // plan actually carried an svg quad (observed on the composite ctx /
+        // renderFrame result), never merely because emission code exists —
+        // pages without inline svg, stub assemblies, or every-img pages keep
+        // false instead of claiming svg quads paint.
+        renderPlanSupported: svgPlanSupportedObserved === true,
       },
       gatedFrames: stats.mediaGatedFrames,
       baseUrl: {
@@ -4127,6 +4171,15 @@ export function createAirGameBoot(input = {}) {
       composite(ctx) {
         stats.compositeCalls += 1;
         boot.lastComposite = ctx || null;
+        // M764: observe presented-plan svg emission for the truthful
+        // renderPlanSupported gate. Read-only, never throws into the frame.
+        try {
+          const planLike = ctx && typeof ctx === 'object' && ctx.plan !== undefined ? ctx.plan : ctx;
+          const items = planLike && Array.isArray(planLike.items) ? planLike.items : null;
+          if (items && items.some((it) => it && it.role === 'svg')) svgPlanSupportedObserved = true;
+        } catch {
+          // Observation is best-effort; diagnostics stay as they were.
+        }
         if (userComposite) {
           if (typeof userComposite.composite === 'function') return userComposite.composite(ctx);
           if (typeof userComposite.present === 'function') return userComposite.present(ctx);
