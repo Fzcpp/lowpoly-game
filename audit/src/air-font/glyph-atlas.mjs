@@ -127,17 +127,38 @@ function createBlankShelfState(pad) {
 
 // 与 M519 browser-glyph-rasterizer 的 normalizeFontDescriptor 保持同口径：
 // family 必填非空字符串（缺省 'font'）、weight 取正数否则 400、style 非空字符串否则 'normal'、sizePx 缺省 16。
+function normalizeAtlasWeight(value) {
+  if (typeof value === 'string') {
+    const w = value.trim().toLowerCase();
+    if (w === 'normal') return 400;
+    if (w === 'bold') return 700;
+    const n = Number(w);
+    if (Number.isFinite(n) && n > 0) return n;
+    return 400;
+  }
+  const weightNum = Number(value);
+  return Number.isFinite(weightNum) && weightNum > 0 ? weightNum : 400;
+}
+
 function fontFields(font) {
   const f = font && typeof font === 'object' ? font : {};
   const rawFamily = f.family !== undefined && f.family !== null && f.family !== '' ? f.family
     : (f.fontFamily !== undefined && f.fontFamily !== null && f.fontFamily !== '' ? f.fontFamily : 'font');
   const family = String(rawFamily);
-  const weightNum = Number(f.weight);
-  const weight = Number.isFinite(weightNum) && weightNum > 0 ? weightNum : 400;
-  const style = typeof f.style === 'string' && f.style.length > 0 ? f.style : 'normal';
+  const weight = normalizeAtlasWeight(f.weight);
+  const style = typeof f.style === 'string' && f.style.trim() ? f.style.trim().toLowerCase() : 'normal';
   const sizeNum = f.sizePx !== undefined ? Number(f.sizePx) : (f.fontSizePx !== undefined ? Number(f.fontSizePx) : 16);
   const sizePx = Number.isFinite(sizeNum) && sizeNum > 0 ? sizeNum : 16;
   return { family, weight, style, sizePx };
+}
+
+// 传给平台栅格化器的归一化描述：与 fontFields 同口径（weight 关键字 bold→700、style 小写 trim、sizePx 归一），
+// 保证栅格化器拿到的描述与预算竖线键一致。不能把原始描述直接透传：M519 normalizeFontDescriptor 对关键字
+// `Number('bold')` 得 NaN→400 且保留 style 大小写，会栅格化出 400 字形却挂在 `|700|` 键下（污染缓存）。
+function canonicalPlatformFont(font) {
+  if (!font || typeof font !== 'object') return font;
+  const { family, weight, style, sizePx } = fontFields(font);
+  return { ...font, family, weight, style, sizePx };
 }
 
 // 与 M519 browser-glyph-rasterizer 的 key 格式一致（竖线分隔）；冒号格式作为历史兼容候选。
@@ -324,7 +345,13 @@ export function createGlyphAtlas(options = {}) {
     Object.defineProperty(record, '_placement', { value: placement, enumerable: false });
     glyphs.set(key, record);
     placements.push(placement);
-    page.glyphCount += 1;
+    // 替换已有 key 时 prev 已摘除旧 placement：跨页替换先扣减旧页计数，新 key 才增加当前页计数，
+    // 避免 page.glyphCount 与 getStats().glyphCount 漂移（同页重录或同批重复 key 不重复计数）。
+    if (prev && prev.pageIndex !== page.pageIndex) {
+      const prevPage = pages[prev.pageIndex];
+      if (prevPage && prevPage.glyphCount > 0) prevPage.glyphCount -= 1;
+    }
+    if (!prev || prev.pageIndex !== page.pageIndex) page.glyphCount += 1;
 
     // 若调用方给了 R8 alpha 字节数组，拷入页缓冲；其它宿主位图源保留在 source 由上传层处理。
     if (!isPreset && entry.data != null) {
@@ -677,8 +704,10 @@ export function createGlyphAtlas(options = {}) {
      *   从而 quad.x + raster.bearingX === penX、quad.y + raster.baselineY === baselineScreenY。
      * - advancePx 优先级：extra.advancePx → raster.advancePx/raster.advance → extra.metricsProvider(或 extra.shaper /
      *   extra.fontMetricsProvider).getAdvance(font, cp)；全部缺失时记为 null（绝不回退为位图 width）。
-     * - key：extra.key 优先；否则预算竖线键 `${family}|${weight}|${style}|${sizePx}|${cp}`（与 M519 raster key 同格式），
-     *   raster 结果自带 key 时以 raster.key 为准并把预算键登记为别名。
+     * - key：extra.key 优先；否则预算竖线键 `${family}|${weight}|${style}|${sizePx}|${cp}`（weight 关键字 bold→700、
+     *   style 小写，与 M519 raster key 同格式），raster 结果自带 key 时以 raster.key 为准并把预算键登记为别名。
+     * - 栅格化前先把 font 归一化为 canonicalPlatformFont（数值 weight、小写 style），rasterizeGlyph 收到的描述与
+     *   预算键一致，避免关键字 `bold` 被栅格化器当 400 却向 `|700|` 键登记别名。
      * - extra.anchorX / extra.anchorY 可显式覆盖栅格结果的锚点。
      */
     addGlyphFromPlatform: (platformOrFn, codePoint, font, extra = {}) => {
@@ -696,7 +725,8 @@ export function createGlyphAtlas(options = {}) {
       const hit = getGlyph(provisionalKey);
       if (hit) return hit;
 
-      const raster = rasterize(cp, font);
+      const rasterFont = canonicalPlatformFont(font);
+      const raster = rasterize(cp, rasterFont);
       if (!raster || typeof raster !== 'object') {
         return fail(ATLAS_ADD_ERROR.INVALID_GLYPH, `rasterizeGlyph returned no glyph for codePoint ${cp}`);
       }
@@ -718,7 +748,7 @@ export function createGlyphAtlas(options = {}) {
             : (Number(height) + (Number(raster.bearingY) || 0))));
       const anchorY = Number.isFinite(rawAnchorY) ? rawAnchorY : 0;
 
-      const advance = resolvePlatformAdvance(raster, font, cp, extraOpts);
+      const advance = resolvePlatformAdvance(raster, rasterFont, cp, extraOpts);
       const canonicalKey = extraOpts.key !== undefined
         ? extraOpts.key
         : (typeof raster.key === 'string' && raster.key.length > 0 ? raster.key : provisionalKey);
@@ -757,8 +787,8 @@ export function createGlyphAtlas(options = {}) {
 /**
  * 把 layoutText 输出的 lines 展开为按图集对齐的纹理四边形列表。
  *
- * 参数（除任务书标准字段外，可选 font 与 keyResolver 便于直接从 codePoint 查图集）：
- *   lines, atlas, originX=0, originY=0, color=[1,1,1,1], clipRect, font, lineHeightPx, keyResolver, skipMissing=true
+ * 参数（除任务书标准字段外，可选 font、fallbackFonts 与 keyResolver 便于直接从 codePoint 查图集）：
+ *   lines, atlas, originX=0, originY=0, color=[1,1,1,1], clipRect, font, lineHeightPx, keyResolver, fallbackFonts=[], skipMissing=true
  *
  * 基线定位规则：
  *   baselineScreenY：优先 line.baselineY（layoutText 的 baselineY 本身就是相对排版容器顶部的屏幕 y 坐标，
@@ -775,6 +805,10 @@ export function createGlyphAtlas(options = {}) {
  *   - 给了 keyResolver：用其返回的 key 查图集。
  *   - 给了 font：只接受与 font 精确匹配的 key（竖线键 `${family}|${weight}|${style}|${sizePx}|${cp}` 优先，
  *     兼容冒号键及 font.keyPrefix / font.cacheKey 前缀），未命中即 missing，不会拿其它字号/字体的同 codePoint 字形顶替。
+ *   - 给了 fallbackFonts（仅在没有 glyph.key 且没有 keyResolver 时生效）：主 font 未命中后按序尝试回退项；
+ *     字符串项按字体族名归一为 `{ family }`（空串与空对象跳过），每项仍走精确 font key 查找，绝不回退裸 codePoint。
+ *     显式 glyph.key 与 keyResolver 优先于 font/fallbackFonts：给出 keyResolver 时解析键未命中即 missing，
+ *     不会再尝试 fallbackFonts（需要回退时请勿传 keyResolver，或在解析器内自行包含回退候选）。
  *   - 无 font：接受 glyph.char、单字符键、数字 codePoint、`cp:<codePoint>` 约定的 codePoint 键。
  *   - 位图左上角：quadLeft = penScreenX + penOffsetX（常规字形 penOffsetX = bearingX；平台栅格化字形 = -anchorX），
  *     quadTop = baselineScreenY - baselineY。
@@ -794,6 +828,7 @@ export function emitGlyphQuads(options = {}) {
     keyResolver,
     skipMissing = true,
     advanceMissing = false,
+    fallbackFonts = [],
   } = options || {};
 
   const quads = [];
@@ -842,6 +877,15 @@ export function emitGlyphQuads(options = {}) {
         info = resolvedKey !== undefined && resolvedKey !== null ? atlas.getGlyph(resolvedKey) : null;
       } else {
         info = findGlyphForCodePoint(atlas, g, cp, font);
+        // 加法式回退：主 font 未命中时依次尝试 fallbackFonts（精确 key 命中优先，仍不回退裸 codePoint）
+        if (!info && Array.isArray(fallbackFonts)) {
+          for (const rawFb of fallbackFonts) {
+            const fbFont = normalizeFallbackFont(rawFb);
+            if (!fbFont || fbFont === font) continue;
+            info = findGlyphForCodePoint(atlas, g, cp, fbFont);
+            if (info) break;
+          }
+        }
         resolvedKey = info ? info.key : undefined;
       }
 
@@ -896,6 +940,19 @@ export function emitGlyphQuads(options = {}) {
     }
   }
   return quads;
+}
+
+// fallbackFonts 条目归一：字符串族名转 `{ family }`（与空串/空白/非对象/无标识对象一律跳过），对象原样保留。
+function normalizeFallbackFont(fb) {
+  if (typeof fb === 'string') {
+    const family = fb.trim();
+    return family ? { family } : null;
+  }
+  if (!fb || typeof fb !== 'object') return null;
+  const hasFamily = (fb.family !== undefined && fb.family !== null && fb.family !== '')
+    || (fb.fontFamily !== undefined && fb.fontFamily !== null && fb.fontFamily !== '');
+  if (!hasFamily && fb.keyPrefix === undefined && fb.cacheKey === undefined) return null;
+  return fb;
 }
 
 function findGlyphForCodePoint(atlas, g, cp, font) {
