@@ -294,6 +294,124 @@ test('VURLSearchParams: iterable/Map init, argument validation, fresh entry arra
   assert.equal(Object.prototype.toString.call(p), '[object URLSearchParams]');
 });
 
+test('VURL host/hostname setters keep the port, accept IPv6, and mirror native port-text rules', () => {
+  const { URL } = createURLConstructor();
+
+  const u = new URL('https://a.com:81/p');
+  u.host = 'b.com';
+  assert.equal(u.href, 'https://b.com:81/p');
+  u.host = 'b.com:';
+  assert.equal(u.href, 'https://b.com:81/p');
+  u.host = 'b.com:99999';
+  assert.equal(u.href, 'https://b.com:81/p');
+  u.host = 'b.com:abc';
+  assert.equal(u.href, 'https://b.com:81/p');
+  u.host = 'b.com:99x';
+  assert.equal(u.href, 'https://b.com:99/p');
+  u.host = '[::1]';
+  assert.equal(u.href, 'https://[::1]:99/p');
+  assert.equal(u.hostname, '[::1]');
+  // Userinfo-shaped host assignments keep only the head hostname/port.
+  u.host = 'u:p@b.com:99';
+  assert.equal(u.href, 'https://u:99/p');
+  assert.equal(u.username, '');
+  u.host = 'x@y.com';
+  assert.equal(u.href, 'https://u:99/p');
+
+  const hn = new URL('https://a.com:81/p');
+  hn.hostname = 'b.com:99';
+  assert.equal(hn.href, 'https://a.com:81/p');
+  hn.hostname = 'b.com:';
+  assert.equal(hn.href, 'https://a.com:81/p');
+  hn.hostname = 'b.com:abc';
+  assert.equal(hn.href, 'https://a.com:81/p');
+  hn.hostname = '[::1]:99';
+  assert.equal(hn.href, 'https://a.com:81/p');
+  hn.hostname = '[::1]';
+  assert.equal(hn.href, 'https://[::1]:81/p');
+  hn.hostname = 'c.com';
+  assert.equal(hn.href, 'https://c.com:81/p');
+
+  const nonHost = new URL('non://a.com:81/p');
+  nonHost.host = 'b.com';
+  assert.equal(nonHost.href, 'non://b.com:81/p');
+  nonHost.host = 'b.com:';
+  assert.equal(nonHost.href, 'non://b.com:81/p');
+
+  const fileHost = new URL('file:///p');
+  fileHost.host = 'b.com:81';
+  assert.equal(fileHost.href, 'file:///p');
+  fileHost.host = '[::1]';
+  assert.equal(fileHost.href, 'file://[::1]/p');
+});
+
+test('VURL stray-% text survives verbatim in constructor, resolveUrl and setters', () => {
+  const { URL } = createURLConstructor();
+  assert.equal(new URL('https://a.com/p?q=%zz&x=%2#%zz').href, 'https://a.com/p?q=%zz&x=%2#%zz');
+  assert.equal(new URL('https://%zz:%2@a.com/').href, 'https://%zz:%2@a.com/');
+  assert.equal(new URL('non:a%b%zz').href, 'non:a%b%zz');
+  assert.equal(resolveUrl('../img%zz.png', 'https://a.com/games/x/index.html?y=1'), 'https://a.com/games/img%zz.png');
+
+  const u = new URL('https://a.com/p');
+  u.pathname = '/x%zz%2%41';
+  assert.equal(u.href, 'https://a.com/x%zz%2%41');
+  u.search = '?q=%zz%2';
+  assert.equal(u.href, 'https://a.com/x%zz%2%41?q=%zz%2');
+  u.hash = '%zz%2';
+  assert.equal(u.href, 'https://a.com/x%zz%2%41?q=%zz%2#%zz%2');
+  u.username = '%zz';
+  assert.equal(u.href, 'https://%zz@a.com/x%zz%2%41?q=%zz%2#%zz%2');
+});
+
+test('VURL constructor matches native base validation (empty/null/invalid, undefined text)', () => {
+  const { URL } = createURLConstructor();
+  assert.throws(() => new URL('https://a.com/x', ''), TypeError);
+  assert.throws(() => new URL('https://a.com/x', null), TypeError);
+  assert.throws(() => new URL('https://a.com/x', 'garbage'), TypeError);
+  assert.throws(() => new URL('https://a.com/x', 123), TypeError);
+  assert.equal(new URL('https://a.com/x', undefined).href, 'https://a.com/x');
+  assert.throws(() => new URL(undefined), TypeError);
+  assert.equal(new URL(undefined, 'https://a.com/').href, 'https://a.com/undefined');
+  assert.equal(new URL(null, 'https://a.com/').href, 'https://a.com/null');
+  assert.equal(URL.canParse('https://a.com/x', ''), false);
+  assert.equal(URL.canParse('https://a.com/x', null), false);
+  assert.equal(URL.parse('https://a.com/x', ''), null);
+  assert.throws(() => URL.parse(Symbol('s')), TypeError);
+  assert.throws(() => URL.canParse(Symbol('s')), TypeError);
+});
+
+test('resolveUrl backslash scheme-relative rules match native for special and non-special bases', () => {
+  const B = String.fromCharCode(92);
+  assert.equal(resolveUrl(B + B + 'evil.com/x', 'https://a.com/dir/page'), 'https://evil.com/x');
+  assert.equal(resolveUrl(B + 'evil.com/x', 'https://a.com/dir/page'), 'https://a.com/evil.com/x');
+  assert.equal(resolveUrl('/' + B + 'evil.com/x', 'https://a.com/dir/page'), 'https://evil.com/x');
+  assert.equal(resolveUrl(B + '/evil.com/x', 'https://a.com/dir/page'), 'https://evil.com/x');
+  assert.equal(resolveUrl(B + B + 'evil.com/x', 'non://a.com/dir/page'), 'non://a.com/dir/' + B + B + 'evil.com/x');
+  assert.equal(resolveUrl('//evil.com/x', 'non://a.com/dir/page'), 'non://evil.com/x');
+  assert.equal(resolveUrl('#a' + B + 'b', 'https://a.com/d/page'), 'https://a.com/d/page#a' + B + 'b');
+});
+
+test('BoundURL.parse() returns bound-class instances; Symbol setters and revoke throw TypeError', () => {
+  const { URL } = createURLConstructor();
+  const parsed = URL.parse('https://a.com:81/x');
+  assert.ok(parsed instanceof URL);
+  assert.ok(parsed instanceof VURL);
+  assert.equal(VURL.parse('https://a.com:81/x') instanceof VURL, true);
+  assert.equal(VURL.parse('https://a.com:81/x') instanceof URL, false);
+
+  const u = new URL('https://a.com:81/p');
+  assert.throws(() => { u.host = Symbol('s'); }, TypeError);
+  assert.throws(() => { u.hostname = Symbol('s'); }, TypeError);
+  assert.throws(() => { u.port = Symbol('s'); }, TypeError);
+  assert.throws(() => { u.pathname = Symbol('s'); }, TypeError);
+  assert.throws(() => { u.search = Symbol('s'); }, TypeError);
+  assert.throws(() => { u.hash = Symbol('s'); }, TypeError);
+  assert.throws(() => { u.username = Symbol('s'); }, TypeError);
+  assert.throws(() => { u.href = Symbol('s'); }, TypeError);
+  assert.equal(u.href, 'https://a.com:81/p');
+  assert.throws(() => URL.revokeObjectURL(Symbol('s')), TypeError);
+});
+
 test('createObjectURL mints unique blob:nodedata: URLs resolvable through the registry', async () => {
   const { URL, blobRegistry } = createURLConstructor();
   assert.equal(typeof URL.createObjectURL, 'function');

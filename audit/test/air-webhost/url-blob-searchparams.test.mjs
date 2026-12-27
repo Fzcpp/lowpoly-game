@@ -64,6 +64,21 @@ test('URLSearchParams copy constructor is independent of the source', () => {
   assert.equal(copy.toString(), 'x=9&y=2&z=3');
 });
 
+test('VURLSearchParams: string pair entries are rejected like native (length-2 strings included)', () => {
+  assert.throws(() => new VURLSearchParams(['ab']), TypeError);
+  assert.throws(() => new VURLSearchParams(['a']), TypeError);
+  assert.throws(() => new VURLSearchParams([null]), TypeError);
+  assert.throws(() => new VURLSearchParams([123]), TypeError);
+  assert.throws(() => new VURLSearchParams([['a', 'b', 'c']]), TypeError);
+  assert.throws(() => new VURLSearchParams([{ 0: 'a', 1: 'b', length: 2 }]), TypeError);
+  assert.throws(() => new VURLSearchParams(new Set(['ab'])), TypeError);
+  function* gen() { yield 'ab'; }
+  assert.throws(() => new VURLSearchParams(gen()), TypeError);
+  assert.equal(new VURLSearchParams([new Set(['a', 'b'])]).toString(), 'a=b');
+  assert.equal(new VURLSearchParams([[1n, 2n]]).toString(), '1=2');
+  assert.equal(new VURLSearchParams(123).toString(), '123=');
+});
+
 test('URL live searchParams reflects search setter swaps (identity preserved)', () => {
   const { URL } = createURLConstructor();
   const u = new URL('https://game.example/index.html?level=1');

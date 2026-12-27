@@ -25,6 +25,18 @@ function isUrlSchemeText(scheme) {
   return /^[A-Za-z][A-Za-z0-9+.-]*$/.test(scheme);
 }
 
+// Bracketed hostnames must hold a colon-bearing IPv6-ish literal; empty
+// brackets and IPvFuture forms are invalid hosts (native rejects both).
+function bracketHostnameValid(hostname) {
+  if (!hostname.startsWith('[') || !hostname.endsWith(']')) return false;
+  const inner = hostname.slice(1, -1);
+  return inner.includes(':') && /^[0-9A-Fa-f:.%]+$/.test(inner);
+}
+
+function hasForbiddenHostChar(hostname) {
+  return /[\u0000-\u0020\u007f#\/:;<>?@\[\\\]^|]/.test(hostname);
+}
+
 // Hostname normalization for one parsed authority: special-scheme hosts are
 // lower-cased (native IDNA maps non-ASCII labels onto xn-- forms; the
 // virtual host never needs DNS — non-ASCII labels stay verbatim). Returns
@@ -53,6 +65,7 @@ function normalizeHostPart(hostPart, scheme) {
     const close = rest.indexOf(']');
     if (close < 0) return null;
     hostname = rest.slice(0, close + 1);
+    if (!bracketHostnameValid(hostname)) return null;
     const tail = rest.slice(close + 1);
     if (tail !== '') {
       if (!tail.startsWith(':')) return null;
@@ -74,9 +87,10 @@ function normalizeHostPart(hostPart, scheme) {
     const defaultPort = SPECIAL_DEFAULT_PORTS[scheme];
     if (defaultPort !== undefined && numericPort === Number(defaultPort)) port = '';
   }
-  if (special && scheme !== 'file') hostname = hostname.toLowerCase();
-  // file: hosts are case-insensitive on Windows but native keeps the given
-  // case; keep verbatim for every non-special scheme.
+  if (!hostname.startsWith('[') && hasForbiddenHostChar(hostname)) return null;
+  // Special-scheme hosts (file included) are ASCII case-insensitive and
+  // serialize lower-cased; non-special hosts stay verbatim.
+  if (special) hostname = hostname.toLowerCase();
   return { username, password, hostname, port };
 }
 
@@ -125,17 +139,20 @@ function isSurrogatePairAt(s, i) {
 }
 
 export function encodeUrlText(text, mode) {
+  // WebIDL DOMString conversion of Symbol arguments throws a TypeError;
+  // mirror that here so every setter sharing this path matches native.
+  if (typeof text === 'symbol') {
+    throw new TypeError('Cannot convert a Symbol value to a string');
+  }
   let out = '';
   const s = String(text == null ? '' : text);
   for (let i = 0; i < s.length; i += 1) {
     const ch = s[i];
     const code = s.charCodeAt(i);
     if (ch === '%') {
-      if (/^[0-9A-Fa-f]{2}$/.test(s.slice(i + 1, i + 3))) {
-        out += ch;
-        continue;
-      }
-      out += '%25';
+      // Stray '%' (not part of a %XX triplet) survives serialization
+      // verbatim, exactly like valid triplets do.
+      out += ch;
       continue;
     }
     if (code >= 0x20 && code <= 0x7e) {
@@ -154,7 +171,8 @@ export function encodeUrlText(text, mode) {
         // Opaque paths keep '\' literal (native 'non:a\b' stays 'non:a\b').
         encode = ch === ' ' || ch === '"' || ch === '<' || ch === '>' || ch === '`';
       } else {
-        encode = ch === ' ' || ch === '"' || ch === '<' || ch === '>' || ch === '`' || ch === '\\';
+        // Fragment percent-encode set: backslashes stay literal here too.
+        encode = ch === ' ' || ch === '"' || ch === '<' || ch === '>' || ch === '`';
       }
       out += encode ? hexByte(code) : ch;
       continue;
@@ -181,6 +199,9 @@ export function encodeUrlText(text, mode) {
 }
 
 function encodeUserinfoPart(text) {
+  if (typeof text === 'symbol') {
+    throw new TypeError('Cannot convert a Symbol value to a string');
+  }
   // WHATWG userinfo percent-encode set: everything outside the URL code
   // points plus `/ : ; = @ [ \ ] ^ |` (for passwords `/ : ; = @ [ \ ] ^ |`).
   const s = String(text == null ? '' : text);
@@ -189,11 +210,9 @@ function encodeUserinfoPart(text) {
     const ch = s[i];
     const code = s.charCodeAt(i);
     if (ch === '%') {
-      if (/^[0-9A-Fa-f]{2}$/.test(s.slice(i + 1, i + 3))) {
-        out += ch;
-        continue;
-      }
-      out += '%25';
+      // Stray '%' (not part of a %XX triplet) survives serialization
+      // verbatim, exactly like valid triplets do.
+      out += ch;
       continue;
     }
     if (code >= 0x20 && code <= 0x7e) {
@@ -437,9 +456,21 @@ export function resolveUrl(input, baseHref) {
     if (absolute) return absolute.href;
     return null;
   }
-  if (rawInput.startsWith('//') || (special && rawInput.startsWith(BACKSLASH))) {
+  if (rawInput.startsWith('//')) {
     const absolute = parseUrl(base.protocol + rawInput);
     return absolute ? absolute.href : null;
+  }
+  if (special) {
+    // A special base treats backslashes as slashes in the path head, so
+    // two leading slash-like characters (any '/' + '\' mix) open a
+    // scheme-relative reference; a single leading backslash stays a
+    // relative path segment.
+    const qfIdx = rawInput.search(/[?#]/);
+    const head = (qfIdx >= 0 ? rawInput.slice(0, qfIdx) : rawInput).replace(/\\/g, '/');
+    if (head.startsWith('//')) {
+      const absolute = parseUrl(base.protocol + rawInput);
+      return absolute ? absolute.href : null;
+    }
   }
   const hasAuthorityPrefix = base.href.startsWith(base.protocol + '//');
   // username/password travel with the authority in resolved hrefs.
@@ -447,6 +478,12 @@ export function resolveUrl(input, baseHref) {
   const authPrefix = hasAuthorityPrefix ? '//' + userinfo + base.host : '';
   if (rawInput.startsWith('#')) {
     return base.protocol + authPrefix + base.pathname + base.search + '#' + encodeUrlText(rawInput.slice(1), 'hash');
+  }
+  if (special && rawInput.startsWith(BACKSLASH) && !rawInput.startsWith(BACKSLASH + BACKSLASH)) {
+    // Single leading backslash against a special base: it is a path
+    // segment boundary, so '/\evil.com/x' above already became
+    // scheme-relative while '\evil.com/x' resolves as a plain relative
+    // path segment under the base directory.
   }
   if (rawInput === '') {
     if (base.isOpaquePath) return null;
@@ -461,6 +498,10 @@ export function resolveUrl(input, baseHref) {
       ? rest.slice(0, qsIdx).replace(/\\/g, '/') + rest.slice(qsIdx)
       : rest.replace(/\\/g, '/');
   }
+  // Fragment-only input (rest starts with '#') and the empty reference
+  // are resolved before this point; reaching here with a leading '#'
+  // means a special base turned backslashes in the head into a path
+  // (handled above), so plain fragment handling below is correct.
   let fragment = null;
   const hashIdx = rest.indexOf('#');
   if (hashIdx >= 0) {
@@ -627,22 +668,25 @@ export class VURLSearchParams {
       for (const [name, value] of init._entries) this._entries.push([name, value]);
       return;
     }
-    if (Array.isArray(init)) {
-      for (const pair of init) {
-        if (!pair || typeof pair.length !== 'number' || pair.length !== 2) {
-          throw new TypeError('URLSearchParams init sequence entries must have length 2');
-        }
-        this._entries.push([toParamsString(pair[0]), toParamsString(pair[1])]);
+    const readPair = (pair) => {
+      // Native requires each entry to be an iterable [name, value] of
+      // exactly two items; strings (even two-character ones) and
+      // array-like non-iterables are rejected.
+      if (typeof pair === 'string' || !pair || typeof pair[Symbol.iterator] !== 'function') {
+        throw new TypeError('Each query pair must be an iterable [name, value] tuple');
       }
+      const items = [...pair];
+      if (items.length !== 2) {
+        throw new TypeError('Each query pair must be an iterable [name, value] tuple');
+      }
+      return [toParamsString(items[0]), toParamsString(items[1])];
+    };
+    if (Array.isArray(init)) {
+      for (const pair of init) this._entries.push(readPair(pair));
       return;
     }
     if (typeof init === 'object' && typeof init[Symbol.iterator] === 'function') {
-      for (const pair of init) {
-        if (!pair || pair.length !== 2) {
-          throw new TypeError('Each query pair must be an iterable [name, value] tuple');
-        }
-        this._entries.push([toParamsString(pair[0]), toParamsString(pair[1])]);
-      }
+      for (const pair of init) this._entries.push(readPair(pair));
       return;
     }
     if (typeof init === 'object') {
@@ -851,6 +895,9 @@ function partsWithHash(parts, rawHash) {
 // non-special->non-special (same slash shape) transitions apply; every
 // other combination is silently ignored.
 function applyProtocolSetter(parts, rawValue) {
+  if (typeof rawValue === 'symbol') {
+    throw new TypeError('Cannot convert a Symbol value to a string');
+  }
   let value = String(rawValue == null ? '' : rawValue).toLowerCase();
   if (value.endsWith(':')) value = value.slice(0, -1);
   if (value === '' || !isUrlSchemeText(value)) return parts;
@@ -888,42 +935,68 @@ function applyProtocolSetter(parts, rawValue) {
   return { ...next, href, origin: computeOrigin(next) };
 }
 
+function stripUrlStateForSetter(value) {
+  // WHATWG path-state terminators end a host assignment; the host setter
+  // therefore only sees the text before '/', '\', '?' or '#'.
+  const cut = value.search(/[\/?#\\]/);
+  return cut >= 0 ? value.slice(0, cut) : value;
+}
+
+function authorityHref(parts) {
+  const userinfo = parts.username || parts.password
+    ? parts.username + (parts.password ? ':' + parts.password : '') + '@'
+    : '';
+  return parts.protocol + '//' + userinfo + parts.host + parts.pathname + parts.search + parts.hash;
+}
+
+function splitHostPortText(value) {
+  // Split a raw host-assignment value into its hostname text and its
+  // port syntax. The port is the digit run immediately after the FIRST
+  // colon ('b.com:99x' -> port 99, trailing junk discarded), matching
+  // native's port state; an empty/absent digit run keeps the current
+  // port. Returns null when no usable hostname/port shape exists.
+  if (value.startsWith('[')) {
+    const close = value.indexOf(']');
+    if (close < 0) return null;
+    const hostname = value.slice(0, close + 1);
+    if (!bracketHostnameValid(hostname)) return null;
+    const tail = value.slice(close + 1);
+    if (tail === '') return { hostname, portText: '', hasColon: false };
+    if (!tail.startsWith(':')) return null;
+    const digits = /^(\d*)/.exec(tail.slice(1))[1];
+    return { hostname, portText: digits, hasColon: true };
+  }
+  const colon = value.indexOf(':');
+  if (colon < 0) return { hostname: value, portText: '', hasColon: false };
+  const hostname = value.slice(0, colon);
+  if (hostname.includes('[') || hostname.includes(']')) return null;
+  const digits = /^(\d*)/.exec(value.slice(colon + 1))[1];
+  return { hostname, portText: digits, hasColon: true };
+}
+
 function applyHostSetter(parts, rawValue, hostnameOnly) {
+  if (typeof rawValue === 'symbol') {
+    throw new TypeError('Cannot convert a Symbol value to a string');
+  }
   if (!partsHasAuthority(parts) && parts.scheme !== 'file') return parts;
   let value = String(rawValue == null ? '' : rawValue);
-  if (isSpecialScheme(parts.scheme)) value = value.replace(/\\/g, '/');
-  value = value.split(/[\/?#]/)[0];
-  if (hostnameOnly) {
-    // Keep the current port; the value supplies only the hostname (any
-    // '@' or ':' inside it makes the whole set fail, like native).
-    const asHost = normalizeHostPart(value.includes('@') || /:\d/.test(':' + value) ? value : value + (parts.port ? ':' + parts.port : ''), parts.scheme);
-    if (asHost === null || asHost.username !== '' || asHost.password !== null || value.includes('@')) return parts;
-    // A bare hostname value containing ':' terminates the hostname at the
-    // colon in native parsing, so 'b.com:81' as hostname just sets b.com.
-    const colon = value.lastIndexOf(':');
-    const hostOnly = colon >= 0 ? value.slice(0, colon) : value;
-    const hostCheck = normalizeHostPart(hostOnly, parts.scheme);
-    if (hostCheck === null || hostOnly === '') {
-      if (hostCheck !== null && hostOnly === '' && parts.scheme !== 'file') return parts;
-      if (hostCheck === null) return parts;
-    }
-    if (value.includes('@') || value.includes('[') && !value.startsWith('[')) return parts;
-    if (parts.scheme !== 'file' && hostOnly === '') return parts;
-    if (parts.scheme === 'file' && hostOnly === '' && !hostnameOnly) return parts;
-    const hostname = parts.scheme === 'file' ? hostOnly : hostOnly.toLowerCase();
-    const port = parts.port;
-    const host = hostname + (port ? ':' + port : '');
-    const next = { ...parts, hostname, host };
-    let href = next.protocol + '//' + (next.username ? next.username + (next.password ? ':' + next.password : '') + '@' : '') + next.host + next.pathname + next.search + next.hash;
-    return { ...next, href, origin: computeOrigin(next) };
-  }
+  const special = isSpecialScheme(parts.scheme);
+  // Special-scheme setters treat backslash as a path terminator only;
+  // splitting below handles it, so no blanket replacement is needed.
+  value = stripUrlStateForSetter(value);
+  const defaultPort = SPECIAL_DEFAULT_PORTS[parts.scheme];
+
+  // Empty assignments never clear the port: special schemes (except
+  // file:) ignore them outright, file: clears the host, and a
+  // non-special empty host only applies when no port is present.
   if (value === '') {
     if (parts.scheme === 'file') {
       const next = { ...parts, hostname: '', host: '', port: '' };
       const href = next.protocol + '//' + next.pathname + next.search + next.hash;
       return { ...next, href, origin: computeOrigin(next) };
     }
-    if (!isSpecialScheme(parts.scheme)) {
+    if (!special) {
+      if (parts.port) return parts;
       const next = { ...parts, hostname: '', host: '', port: '' };
       const path = next.pathname.startsWith('/') ? next.pathname : '/' + next.pathname;
       const href = next.protocol + '//' + path + next.search + next.hash;
@@ -931,26 +1004,74 @@ function applyHostSetter(parts, rawValue, hostnameOnly) {
     }
     return parts;
   }
-  if (value.includes('@')) return parts;
-  const parsed = normalizeHostPart(value, parts.scheme);
-  if (parsed === null) {
-    // Bad port: hostname still applies, the port stays (native behavior).
-    const colon = value.lastIndexOf(':');
-    const hostOnly = colon >= 0 ? value.slice(0, colon) : value;
-    if (hostOnly === '' || value.includes('@')) return parts;
-    const hostname = parts.scheme === 'file' ? hostOnly : hostOnly.toLowerCase();
+
+  if (hostnameOnly) {
+    // The hostname setter keeps the current port and accepts only a bare
+    // hostname (a bracketed IPv6 literal included): any '@', any ':'
+    // port text (digits or not, even an empty digit run), or unusable
+    // hostname makes the whole assignment a no-op.
+    if (value.includes('@')) return parts;
+    const split = splitHostPortText(value);
+    if (split === null || split.hostname === '' || split.hasColon) return parts;
+    const checked = normalizeHostPart(split.hostname, parts.scheme);
+    if (checked === null) return parts;
+    const hostname = checked.hostname;
     const next = { ...parts, hostname, host: hostname + (parts.port ? ':' + parts.port : '') };
-    const href = next.protocol + '//' + (next.username ? next.username + (next.password ? ':' + next.password : '') + '@' : '') + next.host + next.pathname + next.search + next.hash;
-    return { ...next, href, origin: computeOrigin(next) };
+    return { ...next, href: authorityHref(next), origin: computeOrigin(next) };
   }
-  if (parsed.hostname === '' && parts.scheme !== 'file' && isSpecialScheme(parts.scheme)) return parts;
-  const next = { ...parts, hostname: parsed.hostname, port: parsed.port, host: parsed.hostname + (parsed.port ? ':' + parsed.port : '') };
-  const href = next.protocol + '//' + (next.username ? next.username + (next.password ? ':' + next.password : '') + '@' : '') + next.host + next.pathname + next.search + next.hash;
-  return { ...next, href, origin: computeOrigin(next) };
+
+  // Host setter: native re-parses the text as an authority prefix. With
+  // an '@' present, the host/port state machine runs over the text
+  // before the FIRST '@' (read as userinfo garbage, then hostname/port);
+  // the text after it is discarded. A head without a ':' port separator
+  // ('u@b.com', 'b.com@p:99') leaves the URL untouched entirely.
+  const firstAt = value.indexOf('@');
+  if (firstAt >= 0) {
+    const headSplit = splitHostPortText(value.slice(0, firstAt));
+    if (headSplit === null || headSplit.hostname === '' || !headSplit.hasColon) return parts;
+    if (parts.scheme === 'file') return parts;
+    const headChecked = normalizeHostPart(headSplit.hostname, parts.scheme);
+    if (headChecked === null) return parts;
+    let port = parts.port;
+    if (headSplit.portText !== '') {
+      const numeric = Number(headSplit.portText);
+      if (numeric <= 65535) {
+        port = defaultPort !== undefined && numeric === Number(defaultPort) ? '' : String(numeric);
+      }
+    }
+    const hostname = headChecked.hostname;
+    const next = { ...parts, hostname, port, host: hostname + (port ? ':' + port : '') };
+    return { ...next, href: authorityHref(next), origin: computeOrigin(next) };
+  }
+  if (value.includes('[') && !value.startsWith('[')) return parts;
+  const split = splitHostPortText(value);
+  if (split === null || split.hostname === '') return parts;
+  const checked = normalizeHostPart(split.hostname, parts.scheme);
+  if (checked === null) return parts;
+  const hostname = checked.hostname;
+  let port = parts.port;
+  if (split.hasColon && parts.scheme === 'file') {
+    // file: never carries a port; any port text voids the whole set.
+    return parts;
+  }
+  if (split.portText !== '') {
+    const numeric = Number(split.portText);
+    if (numeric > 65535) {
+      // Overflow invalidates only the port; hostname still applies.
+      port = parts.port;
+    } else {
+      port = defaultPort !== undefined && numeric === Number(defaultPort) ? '' : String(numeric);
+    }
+  }
+  const next = { ...parts, hostname, port, host: hostname + (port ? ':' + port : '') };
+  return { ...next, href: authorityHref(next), origin: computeOrigin(next) };
 }
 
 function applyPortSetter(parts, rawValue) {
   if (!partsHasAuthority(parts) || parts.scheme === 'file') return parts;
+  if (typeof rawValue === 'symbol') {
+    throw new TypeError('Cannot convert a Symbol value to a string');
+  }
   const value = String(rawValue == null ? '' : rawValue);
   if (value === '') {
     if (!parts.port) return parts;
@@ -969,9 +1090,12 @@ function applyPortSetter(parts, rawValue) {
 }
 
 function applyUserinfoSetter(parts, rawValue, isPassword) {
+  if (typeof rawValue === 'symbol') {
+    throw new TypeError('Cannot convert a Symbol value to a string');
+  }
   if (!partsHasAuthority(parts) || parts.scheme === 'file') return parts;
   if (parts.scheme === 'blob') return parts;
-  const encoded = encodeUserinfoPart(String(rawValue == null ? '' : rawValue));
+  const encoded = encodeUserinfoPart(rawValue == null ? '' : rawValue);
   const next = { ...parts };
   if (isPassword) next.password = encoded;
   else next.username = encoded;
@@ -986,6 +1110,9 @@ function applyPathnameSetter(parts, rawValue) {
   // Opaque paths ignore the setter entirely, except a non-special URL
   // whose path already starts with '/', which the setter rewrites like
   // an authority path.
+  if (typeof rawValue === 'symbol') {
+    throw new TypeError('Cannot convert a Symbol value to a string');
+  }
   if (parts.isOpaquePath && !(parts.pathname.startsWith('/') && !isSpecialScheme(parts.scheme))) return parts;
   let path = String(rawValue == null ? '' : rawValue);
   if (isSpecialScheme(parts.scheme)) path = path.replace(/\\/g, '/');
@@ -1020,18 +1147,35 @@ function rebuildSearchParams(parts) {
  * back into `href`/`search`); setters follow the native ignore-on-invalid
  * rules. `canParse`/`parse` statics mirror the platform URL surface.
  */
+function toDomString(value) {
+  if (typeof value === 'symbol') {
+    throw new TypeError('Cannot convert a Symbol value to a string');
+  }
+  return String(value);
+}
+
 export class VURL {
   constructor(input, base) {
-    if (arguments.length === 0 || input === undefined) {
+    if (arguments.length === 0) {
       throw new TypeError('Failed to construct URL: 1 argument required, but only 0 present.');
     }
-    const baseHref = base === undefined || base === null ? undefined : (base instanceof VURL ? base.href : String(base));
+    // Native URL parses `undefined` as the literal text 'undefined' and
+    // treats '' or null as an (invalid) base even for absolute inputs;
+    // only an absent-or-undefined base argument skips base resolution.
+    const hasBase = arguments.length >= 2 && base !== undefined;
+    const baseHref = hasBase ? (base instanceof VURL ? base.href : toDomString(base)) : undefined;
+    if (hasBase && parseUrl(baseHref) === null) {
+      throw new TypeError('Failed to construct URL: Invalid URL');
+    }
     let parsed = null;
-    if (input instanceof VURL) {
+    if (input instanceof VURL && !hasBase) {
       parsed = parseUrl(input.href);
+    } else if (input instanceof VURL) {
+      const resolved = resolveUrl(input.href, baseHref);
+      parsed = resolved === null ? null : parseUrl(resolved);
     } else {
-      const inputText = String(input);
-      if (baseHref !== undefined && baseHref !== '') {
+      const inputText = toDomString(input);
+      if (hasBase) {
         const resolved = resolveUrl(inputText, baseHref);
         parsed = resolved === null ? null : parseUrl(resolved);
       } else {
@@ -1061,7 +1205,7 @@ export class VURL {
   set href(value) {
     // Native URL href setters are absolute-only (no base): a relative or
     // empty assignment throws and leaves the URL untouched.
-    const parsed = parseUrl(String(value));
+    const parsed = parseUrl(toDomString(value));
     if (!parsed) throw new TypeError('Failed to set URL href: Invalid URL');
     this._replaceParts(parsed);
   }
@@ -1092,6 +1236,9 @@ export class VURL {
     return s === '?' ? '' : s;
   }
   set search(value) {
+    if (typeof value === 'symbol') {
+      throw new TypeError('Cannot convert a Symbol value to a string');
+    }
     const raw = String(value == null ? '' : value);
     const query = raw.startsWith('?') ? raw.slice(1) : raw;
     if (query === '') {
@@ -1113,6 +1260,9 @@ export class VURL {
     return h === '#' ? '' : h;
   }
   set hash(value) {
+    if (typeof value === 'symbol') {
+      throw new TypeError('Cannot convert a Symbol value to a string');
+    }
     const raw = String(value == null ? '' : value);
     if (raw === '') {
       // clearing via '' removes the fragment entirely, even a bare '#'
@@ -1145,11 +1295,19 @@ export class VURL {
 
   static canParse(input, base) {
     const Ctor = typeof this === 'function' ? this : VURL;
+    // WebIDL conversions (Symbol input/base) throw before validation;
+    // only genuine parse failures read as false.
+    if (arguments.length === 0) {
+      throw new TypeError('Failed to execute canParse on URL: 1 argument required, but only 0 present.');
+    }
+    if (typeof input === 'symbol') {
+      throw new TypeError('Cannot convert a Symbol value to a string');
+    }
+    if (arguments.length >= 2 && base !== undefined && typeof base === 'symbol') {
+      throw new TypeError('Cannot convert a Symbol value to a string');
+    }
     try {
-      const u = base === undefined || base === null
-        ? new Ctor(input)
-        : new Ctor(input, base);
-      void u;
+      void (arguments.length >= 2 && base !== undefined ? new Ctor(input, base) : new Ctor(input));
       return true;
     } catch {
       return false;
@@ -1157,9 +1315,21 @@ export class VURL {
   }
 
   static parse(input, base) {
-    const Ctor = typeof this === 'function' ? this : VURL;
+    // Native URL.parse always builds the base URL class, even when
+    // invoked on a subclass; subclasses that need their own instances
+    // override this (see createURLConstructor). WebIDL conversions
+    // (missing/Symbol arguments) throw; parse failures read as null.
+    if (arguments.length === 0) {
+      throw new TypeError('Failed to execute parse on URL: 1 argument required, but only 0 present.');
+    }
+    if (typeof input === 'symbol') {
+      throw new TypeError('Cannot convert a Symbol value to a string');
+    }
+    if (arguments.length >= 2 && base !== undefined && typeof base === 'symbol') {
+      throw new TypeError('Cannot convert a Symbol value to a string');
+    }
     try {
-      return base === undefined || base === null ? new Ctor(input) : new Ctor(input, base);
+      return arguments.length >= 2 && base !== undefined ? new VURL(input, base) : new VURL(input);
     } catch {
       return null;
     }
@@ -1230,6 +1400,9 @@ export function createBlobUrlRegistry(options) {
   }
 
   function revokeObjectURL(url) {
+    if (typeof url === 'symbol') {
+      throw new TypeError('Cannot convert a Symbol value to a string');
+    }
     const text = String(url == null ? '' : url);
     const had = store.delete(text);
     if (revokeHook) {
@@ -1277,6 +1450,26 @@ export function createURLConstructor(options) {
 
     static revokeObjectURL(url) {
       registry.revokeObjectURL(url);
+    }
+
+    static parse(input, base) {
+      // The bound class is installed as the realm URL, so parse() must
+      // return instances of it (games check instanceof against it).
+      // Missing/Symbol arguments still throw WebIDL TypeErrors.
+      if (arguments.length === 0) {
+        throw new TypeError('Failed to execute parse on URL: 1 argument required, but only 0 present.');
+      }
+      if (typeof input === 'symbol') {
+        throw new TypeError('Cannot convert a Symbol value to a string');
+      }
+      if (arguments.length >= 2 && base !== undefined && typeof base === 'symbol') {
+        throw new TypeError('Cannot convert a Symbol value to a string');
+      }
+      try {
+        return arguments.length >= 2 && base !== undefined ? new BoundURL(input, base) : new BoundURL(input);
+      } catch {
+        return null;
+      }
     }
   }
   Object.defineProperty(BoundURL, 'name', { value: 'URL' });
