@@ -239,48 +239,51 @@ function validateSystemInfo(info, label) {
 function normalizePath(p) {
   let s = String(p).replace(/\\/g, '/');
   while (s.startsWith('./')) s = s.slice(2);
-  if (s === '') return '';
+  if (s === '' || s === '.') return '';
   // M863: collapse redundant separators and '.' segments, and resolve '..'
   // lexically (clamped at the root) so a package-subtree guard cannot be
   // bypassed through 'a//b', 'a/./b' or 'a/../a/b' spellings of a guarded
-  // path. A leading '/' (absolute spelling) and a 'wxfile://' scheme pin
-  // are preserved verbatim: absolute inputs stay absolute roots here.
-  const isAbs = s.startsWith('/');
-  const parts = s.split('/');
+  // path. The wave21 fix-pass preserved a leading '/' and any 'scheme://'
+  // pin as distinct keys; rev-m863-b4yi P2-1 probed that '/games/...' and
+  // 'wxfile://games/...' (indeed any scheme) materialize parallel writable
+  // slots beside the canonical package key, bypassing every guard. All
+  // spellings now canonicalize onto ONE namespace: a leading '/' is
+  // stripped and a leading 'scheme://' pin is dropped, so '/games/a/x.js',
+  // 'wxfile://games/a/x.js' and 'games/a/x.js' are the same storage key.
+  // '..' above the root clamps at the root (POSIX absolute semantics), so a
+  // leading '../' respelling cannot escape into a side slot either.
+  // saveFile re-stamps the configured user-data pin on its RESULT string
+  // (ShimFileSystem.saveEntryCore), so wx.env.USER_DATA_PATH consumers still
+  // see a 'wxfile://usr/...' shaped saved path.
+  const schemeAt = s.indexOf('://');
+  if (schemeAt > 0 && /^[A-Za-z][A-Za-z0-9+.-]*$/.test(s.slice(0, schemeAt))) {
+    s = s.slice(schemeAt + 3);
+    while (s.startsWith('./')) s = s.slice(2);
+  }
   const out = [];
-  for (const part of parts) {
+  for (const part of s.split('/')) {
     if (part === '' || part === '.') continue;
     if (part === '..') {
-      if (out.length > 0 && out[out.length - 1] !== '..') out.pop();
-      else if (!isAbs) out.push('..');
+      if (out.length > 0) out.pop();
       continue;
     }
     out.push(part);
   }
-  let joined = out.join('/');
-  if (isAbs) joined = '/' + joined;
-  // scheme pins such as wxfile://usr survive: the empty segment between
-  // the slashes is dropped above, so re-stamp the '://' separator.
-  const schemeAt = s.indexOf('://');
-  if (schemeAt > 0 && /^[A-Za-z][A-Za-z0-9+.-]*$/.test(s.slice(0, schemeAt))) {
-    const head = s.slice(0, schemeAt + 3);
-    const rest = s.slice(schemeAt + 3).split('/').filter((seg) => seg !== '' && seg !== '.');
-    const tail = [];
-    for (const seg of rest) {
-      if (seg === '..') {
-        if (tail.length > 0) tail.pop();
-        else tail.push('..');
-      } else tail.push(seg);
-    }
-    joined = head + tail.join('/');
-    if (tail.length === 0) joined = head;
-  }
-  return joined === '' && !isAbs ? '.' : joined;
+  const joined = out.join('/');
+  // The empty canonical path (root) stays '' for callers that accept an
+  // empty spelling (e.g. readdir/access with '' or '/'), and '.' for a
+  // spelling of the current directory itself. Callers probing raw file
+  // arguments route '' through assertFsPath first, so nothing here can
+  // materialize a root file.
+  if (joined === '') return s.startsWith('.') ? '.' : '';
+  return joined;
 }
 
 function dirnamePosix(p) {
+  // M863 canonical keys never start with '/' or carry a scheme pin, so the
+  // empty dirname is the root directory '.' (dirs seed '.' at construction).
   const i = p.lastIndexOf('/');
-  return i < 0 ? '.' : p.slice(0, i) || '/';
+  return i < 0 ? '.' : p.slice(0, i) || '.';
 }
 
 function basenamePosix(p) {
@@ -607,6 +610,17 @@ class ShimFileSystem {
     // own reachability (the M832-r3 rename guard assumes the same shape).
     for (const pk of this._packageFiles) this._addParentDirs(pk);
     this._userDataPath = opts.userDataPath !== undefined ? String(opts.userDataPath) : 'wxfile://usr';
+    // M863 round-2 (rev-m863-b4yi P2-2): the shim's own user-data root exists
+    // by definition — seed it (and its parent chain) as a directory so the
+    // canonical flow `mkdirSync(wx.env.USER_DATA_PATH + '/sub')` satisfies
+    // the non-recursive parent check instead of failing DIR_NOT_FOUND.
+    // Keys are canonical here ('wxfile://usr' -> 'usr'), so with the
+    // single-namespace normalizePath every spelling of the root agrees.
+    const udpKey = normalizePath(this._userDataPath);
+    if (udpKey && udpKey !== '.') {
+      this._dirs.add(udpKey);
+      this._addParentDirs(udpKey + '/_');
+    }
   }
   _addParentDirs(filePath) {
     let d = dirnamePosix(normalizePath(filePath));
@@ -663,8 +677,13 @@ class ShimFileSystem {
     // 目标位于包子树内（包文件本身、包文件祖先目录、或包文件同目录之下）
     // 均按只读拒绝——exact membership 之外的落点同样不许写入包树。
     const isPackageSubtree = (p) => {
+      // M863 round-2: p and every pk are canonical keys now, so an absolute
+      // or scheme-prefixed spelling of a package path lands on the same key
+      // as the canonical one and this guard fires identically. The root key
+      // '' is never a package subtree by itself, but a file inside a package
+      // directory still is (pk === p / prefix arms below).
       for (const pk of self._packageFiles) {
-        if (pk === p || pk.startsWith(p + '/') || p.startsWith(`${dirnamePosix(pk)}/`)) return true;
+        if (pk === p || (p !== '' && pk.startsWith(p + '/')) || p.startsWith(`${dirnamePosix(pk)}/`)) return true;
       }
       return false;
     };
@@ -760,6 +779,15 @@ class ShimFileSystem {
         for (const d of childDirs) self._dirs.delete(d);
       }
       self._dirs.delete(p);
+      // M863 round-2: removing the seeded user-data root itself would strand
+      // saveFile (it writes USER_DATA_PATH/<name> unconditionally). The root
+      // exists by definition, so it comes back immediately after removal —
+      // matches the constructor seeding that restored the canonical flow.
+      const udpKey = normalizePath(self._userDataPath);
+      if (udpKey && udpKey !== '.' && (p === '' || udpKey === p || udpKey.startsWith(p + '/'))) {
+        self._dirs.add(udpKey);
+        self._addParentDirs(udpKey + '/_');
+      }
     };
     const saveEntryCore = (tempP) => {
       if (self._packageFiles.has(tempP) || isPackageSubtree(tempP)) throw coreErr(`cannot save package file ${tempP}`, 'WX_SHIM_PACKAGE_READONLY');
@@ -852,7 +880,7 @@ class ShimFileSystem {
           // the only form that may create the whole chain.
           if (o.recursive !== true) {
             const parent = dirnamePosix(p);
-            if (parent !== '.' && parent !== '/' && !self._dirs.has(parent)) {
+            if (parent !== '.' && !self._dirs.has(parent)) {
               return done(cb, fsError('mkdir', `parent directory does not exist ${parent}`, 'WX_SHIM_DIR_NOT_FOUND'));
             }
           }
@@ -886,7 +914,7 @@ class ShimFileSystem {
         }
         if (!recursive) {
           const parent = dirnamePosix(p);
-          if (parent !== '.' && parent !== '/' && !self._dirs.has(parent)) {
+          if (parent !== '.' && !self._dirs.has(parent)) {
             throw syncFail('mkdirSync', coreErr(`parent directory does not exist ${parent}`, 'WX_SHIM_DIR_NOT_FOUND'));
           }
         }

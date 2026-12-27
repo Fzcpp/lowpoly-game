@@ -219,3 +219,117 @@ test('M863 path spellings (//, /./, /../, trailing /) cannot bypass package guar
   assert.throws(() => fsm.writeFileSync('games/audit-smoke/../audit-smoke/evil.js', 'x'),
     (e) => e.errCode === 'WX_SHIM_PACKAGE_READONLY');
 });
+
+// rev-m863-b4yi P2-1: the fix-pass above preserved a leading '/' and any
+// 'scheme://' pin as DISTINCT keys, so '/games/audit-smoke/game.js' and
+// 'wxfile://games/audit-smoke/game.js' (and even 'https://...') wrote,
+// appended, unlinked, truncated and mkdir'd parallel writable slots beside
+// the canonical package key. All spellings now canonicalize onto ONE key
+// space, so every guard fires identically and reads agree across spellings.
+test('M863 absolute/scheme spellings cannot bypass package guards (P2-1)', () => {
+  const { wx } = createWxEnv({
+    files: { 'games/audit-smoke/game.js': 'PKGBYTES' },
+    packageFiles: ['games/audit-smoke/game.js'],
+  });
+  const fsm = wx.getFileSystemManager();
+  const PKG = 'games/audit-smoke/game.js';
+  for (const alias of ['/' + PKG, `wxfile://${PKG}`, `https://${PKG}`, `../${PKG}`]) {
+    assert.throws(() => fsm.writeFileSync(alias, 'HACK'),
+      (e) => e.errCode === 'WX_SHIM_PACKAGE_READONLY', alias);
+    assert.throws(() => fsm.appendFileSync(alias, 'HACK'),
+      (e) => e.errCode === 'WX_SHIM_PACKAGE_READONLY', alias);
+    assert.throws(() => fsm.unlinkSync(alias),
+      (e) => e.errCode === 'WX_SHIM_PACKAGE_READONLY', alias);
+    assert.throws(() => fsm.truncateSync(alias, 0),
+      (e) => e.errCode === 'WX_SHIM_PACKAGE_READONLY', alias);
+    // read-back is consistent across every spelling of the same slot
+    assert.equal(fsm.readFileSync(alias, 'utf8'), 'PKGBYTES', alias);
+    assert.equal(fsm.statSync(alias).size, 8, alias);
+  }
+  // brand-new files inside the package tree are refused under alias spellings
+  // too, and nothing lands in the canonical namespace.
+  assert.throws(() => fsm.writeFileSync('wxfile://games/audit-smoke/evil.js', 'x'),
+    (e) => e.errCode === 'WX_SHIM_PACKAGE_READONLY');
+  assert.throws(() => fsm.appendFileSync('/games/audit-smoke/evil2.js', 'x'),
+    (e) => e.errCode === 'WX_SHIM_PACKAGE_READONLY');
+  for (const p of ['games/audit-smoke/evil.js', 'games/audit-smoke/evil2.js']) {
+    assert.throws(() => fsm.accessSync(p), (e) => e.errCode === 'WX_SHIM_FILE_NOT_FOUND', p);
+  }
+  // copy/rename destinations refuse under alias spellings; a scheme-spelled
+  // SOURCE of a package file is the canonical key, so it refuses too.
+  fsm.writeFileSync('plain.txt', 'PLAIN');
+  assert.throws(() => fsm.copyFileSync('plain.txt', 'wxfile://games/audit-smoke/copied.js'),
+    (e) => e.errCode === 'WX_SHIM_PACKAGE_READONLY');
+  assert.throws(() => fsm.renameSync(`wxfile://${PKG}`, 'stolen.js'),
+    (e) => e.errCode === 'WX_SHIM_PACKAGE_READONLY');
+  assert.equal(fsm.readFileSync(PKG, 'utf8'), 'PKGBYTES', 'package bytes survive every alias mutation');
+});
+
+// rev-m863-b4yi P2-1 (mkdir arm) + P2-2: mkdir into the package subtree
+// refused only incidentally (DIR_NOT_FOUND) under alias spellings, while a
+// scheme spelling even materialized a directory there; and the shim's own
+// canonical flow `mkdirSync(wx.env.USER_DATA_PATH + '/sub')` was broken by
+// the G4 parent check because 'wxfile://usr' itself was never seeded. The
+// configured user-data root (and its parent chain) now exists by definition
+// on both mkdir faces, under every spelling of the root.
+test('M863 mkdir refuses package-subtree aliases; USER_DATA_PATH root exists (P2-1/P2-2)', () => {
+  const { wx } = createWxEnv({
+    files: { 'games/audit-smoke/game.js': 'PKGBYTES' },
+    packageFiles: ['games/audit-smoke/game.js'],
+  });
+  const fsm = wx.getFileSystemManager();
+  for (const alias of ['/games/audit-smoke/sub', 'wxfile://games/audit-smoke/sub']) {
+    assert.throws(() => fsm.mkdirSync(alias),
+      (e) => e.errCode === 'WX_SHIM_PACKAGE_READONLY', alias);
+    const seen = { fail: null };
+    fsm.mkdir({ dirPath: alias, fail: (e) => { seen.fail = e; } });
+    assert.equal(seen.fail.errCode, 'WX_SHIM_PACKAGE_READONLY', alias);
+  }
+  assert.throws(() => fsm.statSync('games/audit-smoke/sub'),
+    (e) => e.errCode === 'WX_SHIM_FILE_NOT_FOUND', 'refused alias mkdir created nothing');
+  // P2-2: the configured user-data root exists by definition.
+  const udp = wx.env.USER_DATA_PATH;
+  assert.equal(udp, 'wxfile://usr');
+  fsm.mkdirSync(udp + '/sub');
+  assert.equal(fsm.statSync('wxfile://usr/sub').isDirectory, true);
+  assert.equal(fsm.statSync('/usr/sub').isDirectory, true);
+  assert.equal(fsm.statSync('usr/sub').isDirectory, true);
+  fsm.mkdirSync('/usr/sub2');
+  assert.throws(() => fsm.mkdirSync('usr'),
+    (e) => e.errCode === 'WX_SHIM_DIR_EXISTS', 'the seeded root is a real directory');
+  const seen = { fail: null };
+  fsm.mkdir({ dirPath: udp + '/sub3', fail: (e) => { seen.fail = e; } });
+  assert.equal(seen.fail, null, 'async mkdir under USER_DATA_PATH succeeds non-recursively');
+  assert.equal(fsm.statSync('wxfile://usr').isDirectory, true);
+  assert.deepEqual(fsm.readdirSync('wxfile://usr').sort(), ['sub', 'sub2', 'sub3']);
+  // a custom user-data path seeds its whole parent chain too
+  const custom = createWxEnv({ userDataPath: 'wxfile://data/custom' });
+  const cfsm = custom.wx.getFileSystemManager();
+  cfsm.mkdirSync(custom.wx.env.USER_DATA_PATH + '/sub');
+  assert.equal(cfsm.statSync('wxfile://data').isDirectory, true);
+  assert.equal(cfsm.statSync('/data/custom/sub').isDirectory, true);
+  // saveFile still stamps the configured pin on its RESULT and the saved
+  // bytes are readable through every spelling of the saved path.
+  cfsm.writeFileSync('in.bin', new Uint8Array([7, 7, 7]));
+  const saved = cfsm.saveFileSync('in.bin');
+  assert.equal(saved, 'wxfile://data/custom/in.bin');
+  assert.deepEqual([...cfsm.readFileSync(saved)], [7, 7, 7]);
+  assert.deepEqual([...cfsm.readFileSync('data/custom/in.bin')], [7, 7, 7]);
+  assert.deepEqual([...cfsm.readFileSync('/data/custom/in.bin')], [7, 7, 7]);
+});
+
+// M863 round-2 general pin: ordinary writable paths share ONE slot across
+// spellings (no parallel writable namespaces), and '..' clamps at the root
+// instead of keeping a leading '../' side slot.
+test('M863 ordinary paths share one slot across / and scheme spellings', () => {
+  const { wx } = createWxEnv({});
+  const fsm = wx.getFileSystemManager();
+  fsm.writeFileSync('usr//note.txt', 'A');
+  assert.equal(fsm.readFileSync('/usr/note.txt', 'utf8'), 'A');
+  assert.equal(fsm.readFileSync('wxfile://usr/note.txt', 'utf8'), 'A');
+  fsm.appendFileSync('wxfile://usr/note.txt', 'B');
+  assert.equal(fsm.readFileSync('usr/note.txt', 'utf8'), 'AB');
+  assert.equal(fsm.readFileSync('../usr/note.txt', 'utf8'), 'AB');
+  fsm.unlinkSync('/usr/note.txt');
+  assert.throws(() => fsm.accessSync('usr/note.txt'), (e) => e.errCode === 'WX_SHIM_FILE_NOT_FOUND');
+});

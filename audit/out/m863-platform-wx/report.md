@@ -39,10 +39,27 @@ Explicitly not done, with reasons (carried from M803 F1-F7 / M832):
   new/changed surface is on the FS manager / Image / 2d-context objects,
   not new `wx.*` APIs (pinned by the existing contract test, green).
 
+| G11 (round-2, rev-m863-b4yi P2-1) | `normalizePath` preserved a leading `/` and any `scheme://` pin as distinct keys, so `/games/audit-smoke/game.js`, `wxfile://games/...` (and even `https://...`) wrote/appended parallel writable slots beside the canonical package key; `wxfile://games/.../evil.js` created new files and `wxfile://games/audit-smoke/sub` materialized directories inside the read-only namespace (the `/…` mkdir spelling was refused only incidentally by the G4 parent check, not by the package guard). | Single canonical key space in `normalizePath`: a leading `/` is stripped, a leading `scheme://` pin is dropped, and `..` clamps at the root (leading `../` respellings included), so `/games/...`, `wxfile://games/...` and `games/...` are one slot and every guard (write/append/unlink/truncate/copy/rename/mkdir, both faces) fires identically with read-back consistent. `saveFile` re-stamps the configured user-data pin on its result string, so `wx.env.USER_DATA_PATH` consumers keep the `wxfile://usr/...` shape. `isPackageSubtree` also stops treating the root key `''` as a package ancestor via the prefix arms. |
+| G12 (round-2, rev-m863-b4yi P2-2) | The G4 non-recursive parent check broke the shim's canonical flow: `mkdirSync(wx.env.USER_DATA_PATH + '/sub')` failed `WX_SHIM_DIR_NOT_FOUND` because `wxfile://usr` is never seeded in `_dirs` (likewise `/usr/sub`, relative `usr/sub`, and custom `userDataPath` roots; base tip OK, wave21 tip regressed). | The configured user-data root and its parent chain are seeded as directories at construction (canonical keys), and `rmdir` re-seeds them if the root chain itself is removed, so the canonical flow succeeds non-recursively under every spelling on both faces. |
+
+Round-2 deltas above; G1–G10 unchanged. Tests: three new cases in
+`wx-env-m863-followups.test.mjs` (absolute/scheme/`../` guard refusals +
+read-back consistency, mkdir aliases + USER_DATA_PATH root on both faces,
+ordinary one-slot sharing). Probe evidence ran from the gitignored
+`audit/out/m863-platform-wx/probe-r2.mjs` (pre-fix red on every arm,
+post-fix green; not committed, same pattern as `probe.mjs`).
+
 ## Verification (real exit codes from worktree `audit/`)
 
 - Fix-pass delta: `node --test test/platform-wx/wx-env-m863-followups.test.mjs`
   -> 10 pass / 0 fail, exit 0 (7 wave21 tests + 3 fix-pass tests).
+- Round-2 delta (this fix): same file -> 13 pass / 0 fail, exit 0
+  (+3 rev-m863-b4yi P2-1/P2-2 pins). After a conflict-free manual rebase
+  onto `tower-base-20261224` (`5d24c10f`; `tower.rebase` is not exposed in
+  this runtime's tower API), the full directed suites were re-run at the
+  rebased tip `10f870f8` per AGENTS discipline (pre-rebase numbers are
+  void): `node --test test/platform-wx/*.test.mjs` -> 261 pass / 0 fail,
+  exit 0; `test/air-platform/*.test.mjs` -> 162 pass / 0 fail, exit 0.
 - Directed module suite (the tower instruction's
   `test/platform/*.test.mjs` does not exist at this tip — same finding
   as rev-m832-r1; the module suite is `test/platform-wx/` plus the
