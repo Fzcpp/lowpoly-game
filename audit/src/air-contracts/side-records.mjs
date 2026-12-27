@@ -88,7 +88,8 @@ export const TEXT_STROKE_COLOR_FIELDS = Object.freeze(['r', 'g', 'b', 'a']);
 export const ANIMATION_FIELDS = Object.freeze(['name', 'duration', 'delay', 'timingFunction', 'iterationCount', 'direction', 'fillMode', 'playState']);
 export const TRANSITION_FIELDS = Object.freeze(['property', 'duration', 'delay', 'timingFunction']);
 export const FONT_STYLE_KEYWORDS = Object.freeze(['normal', 'italic', 'oblique']);
-export const BOX_EXTRAS_FIELDS = Object.freeze(['objectFit', 'objectPosition', 'clipPath', 'filter', 'backdropFilter', 'fontVariantNumeric', 'fontStyle', 'animation', 'transition', 'textStroke', 'backgroundLayers']);
+export const BOX_EXTRAS_FIELDS = Object.freeze(['objectFit', 'objectPosition', 'clipPath', 'filter', 'backdropFilter', 'fontVariantNumeric', 'fontStyle', 'animation', 'transition', 'backgroundClip', 'textFillColor', 'textStroke', 'backgroundLayers']);
+export const BACKGROUND_CLIP_KEYWORDS = Object.freeze(['border-box', 'padding-box', 'content-box', 'text']);
 export const TRANSFORM_ORIGIN_BOX_EXTRAS_FIELD = 'transformOrigin';
 export const TRANSFORM_ORIGIN_FIELDS = Object.freeze(['x', 'y']);
 
@@ -1318,6 +1319,41 @@ function validateBoxExtrasInner(record, strict) {
   } else if (fontStyle.value !== undefined && fontStyle.value !== null) {
     if (typeof fontStyle.value !== 'string' || !FONT_STYLE_KEYWORDS.includes(fontStyle.value)) {
       errors.push(`boxExtras.fontStyle must be one of ${FONT_STYLE_KEYWORDS.join('|')} (resolver-normalized), got ${describeValue(fontStyle.value)}`);
+    }
+  }
+  const backgroundClip = safeGet(record, 'backgroundClip');
+  if (!backgroundClip.ok) {
+    errors.push('boxExtras.backgroundClip could not be read');
+  } else if (backgroundClip.value !== undefined && backgroundClip.value !== null) {
+    if (typeof backgroundClip.value !== 'string' || !BACKGROUND_CLIP_KEYWORDS.includes(backgroundClip.value)) {
+      errors.push(`boxExtras.backgroundClip must be one of ${BACKGROUND_CLIP_KEYWORDS.join('|')} (resolver-normalized), got ${describeValue(backgroundClip.value)}`);
+    }
+  }
+  const textFillColor = safeGet(record, 'textFillColor');
+  if (!textFillColor.ok) {
+    errors.push('boxExtras.textFillColor could not be read');
+  } else if (textFillColor.value !== undefined && textFillColor.value !== null) {
+    const tfc = textFillColor.value;
+    let tfcOk = false;
+    if (safeIsArray(tfc)) {
+      const lenRes = safeGet(tfc, 'length');
+      const len = lenRes.ok ? lenRes.value : -1;
+      if (len === 3 || len === 4) {
+        tfcOk = true;
+        for (let i = 0; i < len; i += 1) {
+          const ch = safeGet(tfc, i);
+          if (!ch.ok || !isFiniteNumber(ch.value) || ch.value < 0 || ch.value > 1) { tfcOk = false; break; }
+        }
+      }
+    } else if (isPlainRecord(tfc)) {
+      tfcOk = true;
+      for (const channel of TEXT_STROKE_COLOR_FIELDS) {
+        const ch = safeGet(tfc, channel);
+        if (!ch.ok || !isFiniteNumber(ch.value) || ch.value < 0 || ch.value > 1) { tfcOk = false; break; }
+      }
+    }
+    if (!tfcOk) {
+      errors.push(`boxExtras.textFillColor must be an [r,g,b,a] array or {r,g,b,a} object with finite 0..1 components, got ${describeValue(tfc)}`);
     }
   }
   const transformOrigin = safeGet(record, 'transformOrigin');

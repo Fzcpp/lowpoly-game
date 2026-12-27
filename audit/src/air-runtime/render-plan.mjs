@@ -856,6 +856,8 @@ function defaultNormalizedStyle() {
     fontVariantNumeric: null,
     animation: null,
     transition: null,
+    backgroundClip: null,
+    textFillColor: null,
     textStroke: null,
     // M712: transform-origin token (resolver `{x, y, z}` or pixel/array form); null = absent, items
     // then pack with the legacy zero origin slots.
@@ -938,6 +940,8 @@ function normalizeStyleRecord(record, sideTables, extras) {
     fontVariantNumeric: boxFields.fontVariantNumeric,
     animation: boxFields.animation,
     transition: boxFields.transition,
+    backgroundClip: boxFields.backgroundClip,
+    textFillColor: boxFields.textFillColor,
     textStroke: boxFields.textStroke,
     transformOrigin: boxFields.transformOrigin,
     paddingWidths: [
@@ -2971,6 +2975,21 @@ export function createTransitionRegistry() {
  * (`{ objectFit, objectPosition, clipPath, filter, backdropFilter, fontVariantNumeric, animation, transition, textStroke, transformOrigin }`).
  * Returns null for non-objects. Invalid object-fit values become null; non-array filter chains become [].
  */
+const BACKGROUND_CLIP_KEYWORDS = new Set(['border-box', 'padding-box', 'content-box', 'text']);
+
+export function normalizeBackgroundClip(value) {
+  if (typeof value !== 'string') return null;
+  const low = value.trim().toLowerCase();
+  return BACKGROUND_CLIP_KEYWORDS.has(low) ? low : null;
+}
+
+export function normalizeTextFillColor(value) {
+  if (value === null || value === undefined) return null;
+  const color = normalizeColor4(value, null);
+  if (!color) return null;
+  return color.slice();
+}
+
 export function normalizeBoxExtras(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const objectFitRaw = raw.objectFit !== undefined ? raw.objectFit : raw.object_fit;
@@ -2990,6 +3009,8 @@ export function normalizeBoxExtras(raw) {
     animation: typeof raw.animation === 'string' ? raw.animation : null,
     transition: typeof raw.transition === 'string' ? raw.transition : null,
     backgroundLayers: Array.isArray(backgroundLayersRaw) ? cloneExtraValue(backgroundLayersRaw) : null,
+    backgroundClip: normalizeBackgroundClip(raw.backgroundClip !== undefined ? raw.backgroundClip : raw.background_clip),
+    textFillColor: normalizeTextFillColor(raw.textFillColor !== undefined ? raw.textFillColor : raw.text_fill_color),
     textStroke: normalizeTextStrokeRecord(raw.textStroke !== undefined ? raw.textStroke : raw.text_stroke),
     // M712: keep the structured origin token alive through normalization (it used to be dropped here).
     transformOrigin: normalizeTransformOriginRecord(transformOriginRaw),
@@ -3052,6 +3073,10 @@ function mergeBoxExtrasFields(explicit, extras) {
   if (backgroundLayers === null && box && Array.isArray(box.backgroundLayers)) backgroundLayers = box.backgroundLayers;
   let textStroke = explicit.textStroke !== undefined ? explicit.textStroke : null;
   if (textStroke === null && box && box.textStroke) textStroke = box.textStroke;
+  let backgroundClip = explicit.backgroundClip !== undefined ? explicit.backgroundClip : null;
+  if (backgroundClip === null && box) backgroundClip = box.backgroundClip;
+  let textFillColor = explicit.textFillColor !== undefined ? explicit.textFillColor : null;
+  if (textFillColor === null && box) textFillColor = box.textFillColor;
   // M712: explicit style origin wins over the extras token; absent both means null (legacy zero slots).
   let transformOrigin = explicit.transformOrigin !== undefined ? explicit.transformOrigin : null;
   if (transformOrigin === null && box) transformOrigin = box.transformOrigin;
@@ -3066,6 +3091,8 @@ function mergeBoxExtrasFields(explicit, extras) {
     animation,
     transition,
     backgroundLayers: Array.isArray(backgroundLayers) ? backgroundLayers : null,
+    backgroundClip,
+    textFillColor: textFillColor ? textFillColor.slice() : null,
     textStroke: textStroke ? { width: textStroke.width, color: textStroke.color.slice() } : null,
     transformOrigin: transformOrigin ? { ...transformOrigin } : null,
   };
@@ -3085,6 +3112,8 @@ function explicitBoxFieldsFromStyle(s) {
     animation: typeof s.animation === 'string' ? s.animation : null,
     transition: typeof s.transition === 'string' ? s.transition : null,
     backgroundLayers: Array.isArray(s.backgroundLayers) ? cloneExtraValue(s.backgroundLayers) : null,
+    backgroundClip: normalizeBackgroundClip(s.backgroundClip !== undefined ? s.backgroundClip : s.background_clip),
+    textFillColor: normalizeTextFillColor(s.textFillColor !== undefined ? s.textFillColor : s.text_fill_color),
     textStroke: normalizeTextStrokeRecord(s.textStroke !== undefined ? s.textStroke : s.text_stroke),
     // M712: explicit style origin (all producer forms) wins over the box-extras token in the merge.
     transformOrigin: normalizeTransformOriginRecord(
@@ -3110,6 +3139,8 @@ export function normalizeStyle(raw, sideTables, extras) {
       animation: null,
       transition: null,
       backgroundLayers: null,
+      backgroundClip: null,
+      textFillColor: null,
       textStroke: null,
       transformOrigin: null,
     }, extras);
@@ -3234,6 +3265,8 @@ export function normalizeStyle(raw, sideTables, extras) {
     fontVariantNumeric: boxFields.fontVariantNumeric,
     animation: boxFields.animation,
     transition: boxFields.transition,
+    backgroundClip: boxFields.backgroundClip,
+    textFillColor: boxFields.textFillColor,
     textStroke: boxFields.textStroke,
     transformOrigin: boxFields.transformOrigin,
     paddingWidths: normalizeSides4(
@@ -4529,6 +4562,7 @@ function normalizeGlyph(raw) {
     uvs,
     textureRef,
     color: normalizeColor4(raw.color, null),
+    textFillColor: normalizeTextFillColor(raw.textFillColor),
     textStroke: normalizeTextStrokeRecord(raw.textStroke),
   };
 }
@@ -4631,6 +4665,7 @@ function textRunsFromLayoutLines(node, raw, fallbackRect) {
     glyphCount: glyphs.length,
     color: normalizeColor4(raw.color, null),
     textureRef: rawPageRef,
+    textFillColor: normalizeTextFillColor(raw.textFillColor),
     textStroke: normalizeTextStrokeRecord(raw.textStroke),
   }];
 }
@@ -4685,6 +4720,7 @@ function normalizeTextRuns(node, raw, fallbackRect) {
       glyphCount,
       color: normalizeColor4(run.color, null),
       textureRef,
+      textFillColor: normalizeTextFillColor(run.textFillColor),
       textStroke: normalizeTextStrokeRecord(run.textStroke),
     });
   }
@@ -5101,6 +5137,7 @@ export function buildRenderPlan(input = {}) {
   const images = [];
   const backdropBlurs = [];
   const backgroundLayersMirror = [];
+  const backgroundClipTextMirror = [];
   const providedGradientBuilder = input.gradTableBuilder;
   const gradientTable = providedGradientBuilder
     && typeof providedGradientBuilder.begin === 'function'
@@ -5384,6 +5421,9 @@ export function buildRenderPlan(input = {}) {
     }
     if (fields.textStroke !== undefined && fields.textStroke !== null) {
       item.textStroke = { width: fields.textStroke.width, color: fields.textStroke.color.slice() };
+    }
+    if (fields.textFillColor !== undefined && fields.textFillColor !== null) {
+      item.textFillColor = fields.textFillColor.slice();
     }
     // M712: element transform-origin token (verbatim, cloned). GLYPH quads are sub-rects of the
     // element box, so the element pivot cannot be expressed against their rect; they keep the
@@ -6011,6 +6051,7 @@ export function buildRenderPlan(input = {}) {
     const layerList = Array.isArray(style.backgroundLayers)
       ? style.backgroundLayers
       : getBackgroundLayersOptional(node, meta ? meta.pseudo : null);
+    const clipText = style.backgroundClip === 'text';
     let layerPrepared = null;
     if (Array.isArray(layerList) && layerList.length > 0) {
       const layerCtx = {
@@ -6029,7 +6070,9 @@ export function buildRenderPlan(input = {}) {
         }
         if (layer.type === 'gradient' && layer.gradient && typeof layer.gradient === 'object') {
           const norm = normalizeLayerGradient(layer.gradient, layerCtx);
-          if (norm) {
+          if (clipText) {
+            prepared[i] = { index: i, type: 'gradient', ...(norm ? { norm } : {}), paintable: false, reason: 'background-clip-text' };
+          } else if (norm) {
             prepared[i] = { index: i, type: 'gradient', norm, paintable: true };
             gradientReady = true;
           } else {
@@ -6038,6 +6081,10 @@ export function buildRenderPlan(input = {}) {
           continue;
         }
         if (layer.type === 'url' && typeof layer.url === 'string') {
+          if (clipText) {
+            prepared[i] = { index: i, type: 'url', url: layer.url, paintable: false, reason: 'background-clip-text' };
+            continue;
+          }
           const resource = resolveResource(resourceMap, layer.url);
           if (resource) prepared[i] = { index: i, type: 'url', url: layer.url, resource, paintable: true };
           else prepared[i] = { index: i, type: 'url', url: layer.url, paintable: false, reason: 'resource-unresolved' };
@@ -6045,13 +6092,13 @@ export function buildRenderPlan(input = {}) {
         }
         prepared[i] = { index: i, type: typeof layer.type === 'string' ? layer.type : 'invalid', paintable: false, reason: 'unsupported-layer' };
       }
-      if (gradientReady) layerPrepared = prepared;
+      if (gradientReady || clipText) layerPrepared = prepared;
     }
 
     let backgroundEmitted = false;
     if (layerPrepared) {
-      // CSS background-color paints below every background image layer.
-      if (bgVisible) {
+      // CSS background-color paints below every background image layer (never for background-clip: text).
+      if (bgVisible && !clipText) {
         const fill = bgColor.slice();
         fill[3] = clamp01(fill[3] * opacity);
         const index = emitItem({
@@ -6156,6 +6203,13 @@ export function buildRenderPlan(input = {}) {
           ...(entry.url ? { url: entry.url } : {}),
         };
       }
+      if (clipText) {
+        backgroundClipTextMirror.push({
+          nodeId,
+          ...(pseudoFields || {}),
+          layers: mirrorLayers.map((m) => ({ ...m })),
+        });
+      }
       backgroundLayersMirror.push({
         nodeId,
         ...(pseudoFields || {}),
@@ -6167,8 +6221,8 @@ export function buildRenderPlan(input = {}) {
 
     if (!backgroundEmitted) {
       const gradientRaw = resolveSideRef(sideTables, 'gradient', style.gradRef);
-      const gradient = gradientRaw ? normalizeGradient(gradientRaw) : null;
-      const imageResource = resolveBackgroundImage(style.bgImageResId, resourceMap, sideTables);
+      const gradient = (!clipText && gradientRaw) ? normalizeGradient(gradientRaw) : null;
+      const imageResource = clipText ? null : resolveBackgroundImage(style.bgImageResId, resourceMap, sideTables);
       if (gradient) {
         const firstColor = gradient.stops.length > 0 ? gradient.stops[0].color.slice() : [0, 0, 0, 0];
         firstColor[3] = clamp01(firstColor[3] * opacity);
@@ -6255,12 +6309,12 @@ export function buildRenderPlan(input = {}) {
     }
 
     if (!backgroundEmitted && (bgVisible || borderVisible)) {
-      const fill = bgVisible ? bgColor.slice() : TRANSPARENT.slice();
+      const fill = (bgVisible && !clipText) ? bgColor.slice() : TRANSPARENT.slice();
       fill[3] = clamp01(fill[3] * opacity);
       const borderColor = borderVisible ? style.borderColor.slice() : TRANSPARENT.slice();
       borderColor[3] = clamp01(borderColor[3] * opacity);
       const borderWidth = borderVisible ? style.borderWidth : 0;
-      const role = bgVisible ? 'background' : 'border';
+      const role = (bgVisible && !clipText) ? 'background' : 'border';
       const index = emitItem({
         kind: RENDER_KIND.BOX,
         role,
@@ -6485,7 +6539,8 @@ export function buildRenderPlan(input = {}) {
         for (const glyph of run.glyphs) {
           const glyphScreen = toScreenRect(glyph.rect, viewport);
           if (!rectIntersectsClip(glyphScreen, clipScreen)) continue;
-          const glyphBase = glyph.color ? glyph.color : baseColor;
+          const glyphFill = style.backgroundClip === 'text' ? (glyph.textFillColor || run.textFillColor || style.textFillColor) : null;
+          const glyphBase = glyphFill ? glyphFill : (glyph.color ? glyph.color : baseColor);
           const color = glyphBase.slice();
           color[3] = clamp01(color[3] * opacity);
           const textureRef = glyph.textureRef !== null && glyph.textureRef !== undefined
@@ -6514,6 +6569,7 @@ export function buildRenderPlan(input = {}) {
             letterSpacing: style.letterSpacing,
             text: run.text,
             ...(glyphStroke ? { textStroke: glyphStroke } : null),
+            ...(glyphFill ? { textFillColor: glyphFill.slice() } : null),
             ...pseudoFields,
             ...(styleExtras || {}),
           });
@@ -6631,6 +6687,9 @@ export function buildRenderPlan(input = {}) {
     // a stroke; otherwise inherit the nearest ancestor stroke carried by the walk context. This
     // mirrors resolver.getBoxExtras inheritance without forcing providers to re-resolve ancestry.
     const inheritedStroke = effectiveStyle.textStroke || ctx.inheritedTextStroke || null;
+    const inheritedTextFill = (effectiveStyle.backgroundClip === 'text' && effectiveStyle.textFillColor)
+      ? effectiveStyle.textFillColor
+      : (ctx.inheritedTextFillColor || null);
     // M700: text-shadow inherits like text-stroke — the node's own layers win,
     // else the nearest ancestor's (carried by the walk context).
     const inheritedTextShadow = (Array.isArray(effectiveStyle.textShadowRef) && effectiveStyle.textShadowRef.length > 0)
@@ -6645,7 +6704,8 @@ export function buildRenderPlan(input = {}) {
       for (const glyph of run.glyphs) {
         const glyphScreen = toScreenRect(glyph.rect, viewport);
         if (!rectIntersectsClip(glyphScreen, ctx.clipScreen)) continue;
-        const glyphBase = glyph.color ? glyph.color : baseColor;
+        const glyphFill = (glyph.textFillColor || run.textFillColor || inheritedTextFill || null);
+        const glyphBase = glyphFill ? glyphFill : (glyph.color ? glyph.color : baseColor);
         const color = glyphBase.slice();
         color[3] = clamp01(color[3] * opacity);
         const textureRef = glyph.textureRef !== null && glyph.textureRef !== undefined ? glyph.textureRef : (run.textureRef !== null && run.textureRef !== undefined ? run.textureRef : 0);
@@ -6677,6 +6737,7 @@ export function buildRenderPlan(input = {}) {
           letterSpacing: effectiveStyle.letterSpacing,
           text: run.text,
           ...(glyphStroke ? { textStroke: glyphStroke } : null),
+          ...(glyphFill ? { textFillColor: glyphFill.slice() } : null),
           ...(glyphTextShadow ? { textShadow: glyphTextShadow } : null),
           ...(textExtras || {}),
         });
@@ -6740,6 +6801,9 @@ export function buildRenderPlan(input = {}) {
       opacity,
       visible,
       inheritedTextStroke: style.textStroke || ctx.inheritedTextStroke || null,
+      inheritedTextFillColor: (style.backgroundClip === 'text' && style.textFillColor)
+        ? style.textFillColor
+        : (ctx.inheritedTextFillColor || null),
       // M700: text-shadow inherits like text-stroke (nearest non-empty wins).
       inheritedTextShadow: (Array.isArray(style.textShadowRef) && style.textShadowRef.length > 0)
         ? style.textShadowRef
@@ -6785,6 +6849,8 @@ export function buildRenderPlan(input = {}) {
     images,
     backdropBlurs,
     backgroundLayers: backgroundLayersMirror,
+    backgroundClipText: backgroundClipTextMirror,
+    backgroundClipText: backgroundClipTextMirror,
     itemCount: items.length,
     texturePages,
     gradTable: gradientTable.build(),
