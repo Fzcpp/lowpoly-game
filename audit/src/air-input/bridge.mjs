@@ -102,8 +102,22 @@
  *   冒泡对偶需基于真实 `activeElement` 跳变跟踪的后续任务）。
  *   外部 `node.blur()/focus()` 或直接改 `doc.activeElement` 留下的过期 `focus` 伪类会被清除并入脏队列；
  *   跟踪集合清空或 `dispose()` 时移除该监听。
+ * - 焦点环语义（M662）：桥驱动焦点（指针按压、Tab）同步 `:focus-visible`（按模态判定：
+ *   Tab 键盘模态为真，指针/触摸模态为假；表单文本控件或 contenteditable 在指针模态下也
+ *   为真——与浏览器 heuristic 一致）与 `:focus-within`（新焦点元素祖先链）；失焦时对称
+ *   清除。`:focus-visible` 挂在桥自己的焦点伪类通道上（同 setPseudoState / 同一跟踪集合
+ *   对账），不改 air-vnode 查询侧 fallback（`:focus`/` :focus-visible` 均回退 activeElement）。
+ *   已知简化：模态由「最近一次桥驱动焦点通道」决定（Tab=键盘、指针按压=指针），不模拟
+ *   全局键盘/指针模态的跨源切换；textarea/select/contenteditable 指针聚焦按文本类为真。
  * - 伪类同步一律走 `doc.setPseudoState(node, name, active)`（入队 `DIRTY.PSEUDO_CLASS` 脏位），
  *   hover/active 仅在集合进出时调用；`:focus` 的清除通知例外（见上）。
+ * - scroll-into-view（M662）：桥驱动焦点（Tab 与指针按压）落地后，把新焦点元素滚动到其
+ *   最近的可滚动祖先（overflow 非 visible 且有可滚动余量）与视口的可见区内（最小滚动，
+ *   居中不放大）：优先调用滚动容器的 `scrollIntoView` 式钩子（节点自有 `scrollIntoView`
+ *   方法不存在时按布局矩形写 `scrollTop/scrollLeft`，钳制到 [0, max]，仅写可写属性），
+ *   容器无 scrollIntoView/布局信息时静默跳过。options.preventScroll=true 时跳过。
+ *   air-vnode 节点的 scrollWidth/scrollHeight 恒等于 client 尺寸（无内容度量），余量
+ *   由布局提供者矩形（内容盒 vs 容器盒）推导；无矩形信息时不滚动（不伪造）。
  *
  * ## 滚轮
  * - `wheel` 命中测试后向目标派发 `wheel`（bubbles/cancelable，含 `deltaX/deltaY/deltaMode` 与修饰键），
@@ -152,7 +166,7 @@
 
 import { VEvent } from '../air-vnode/events.mjs';
 import {
-  elementChainOf, normalizeViewport,
+  elementChainOf, normalizeRect, normalizeViewport,
 } from './geometry.mjs';
 import {
   defaultGetLayoutOf, defaultStyleOfNode, hitTestDocument, readStyleInfo,
@@ -259,6 +273,8 @@ export function createAirInputBridge(options = {}) {
   const boxExtrasOption = typeof opts.boxExtrasOf === 'function'
     ? opts.boxExtrasOf
     : (typeof opts.getBoxExtras === 'function' ? opts.getBoxExtras : null);
+  // M662：preventScroll=true 时桥驱动焦点不做 scroll-into-view（对齐 FocusOptions.preventScroll）。
+  const preventScrollOnFocus = opts.preventScroll === true;
 
   const stats = {
     received: 0, handled: 0, ignored: 0, invalid: 0, errors: 0,
@@ -293,6 +309,11 @@ export function createAirInputBridge(options = {}) {
   let mouseHoverChain = [];
   const touchHoverOrder = [];
   const bridgeFocusNodes = new Set();
+  // M662 焦点环：桥自己设置过 focus-visible/focus-within 的元素（与 focus 同集合对账）。
+  const bridgeVisibleNodes = new Set();
+  const bridgeWithinNodes = new Set();
+  // 最近一次桥驱动焦点的通道（'keyboard' | 'pointer'），决定 :focus-visible 模态。
+  let lastFocusModality = 'keyboard';
   let focusObserverAttached = false;
   let syntheticFocusPairDepth = 0;
   let activeSet = new Set();
@@ -585,6 +606,77 @@ export function createAirInputBridge(options = {}) {
     syncFocusObserver();
   }
 
+  // M662 焦点环模态：Tab（键盘）→ focus-visible 为真；指针/触摸 → 默认假，
+  // 但文本类控件（text-ish input/textarea/contenteditable/select）在指针模态下为真
+  // （浏览器 heuristic：需要文本光标的控件始终显示焦点环）。select 按文本类从宽。
+  function isTextLikeFocusable(el) {
+    if (!el || typeof el !== 'object') return false;
+    const tag = String(el.tagName || '').toUpperCase();
+    if (tag === 'TEXTAREA' || tag === 'SELECT') return true;
+    if (tag === 'INPUT') {
+      let type = '';
+      try { type = String(readAttrSafe(el, 'type') || el.type || 'text').trim().toLowerCase(); } catch { type = 'text'; }
+      if (type === 'hidden' || type === 'button' || type === 'submit' || type === 'reset'
+        || type === 'image' || type === 'checkbox' || type === 'radio' || type === 'file') return false;
+      return true;
+    }
+    try { return el.isContentEditable === true; } catch { return false; }
+  }
+
+  function readAttrSafe(el, name) {
+    if (!el || typeof el.getAttribute !== 'function') return null;
+    try {
+      const v = el.getAttribute(name);
+      return v === undefined || v === null ? null : String(v);
+    } catch { return null; }
+  }
+
+  // bridge focusElement 的通道：'keyboard'(Tab) | 'pointer'(按压)。
+  function shouldShowFocusVisible(el, modality) {
+    if (modality === 'keyboard') return true;
+    return isTextLikeFocusable(el);
+  }
+
+  function syncFocusRingPseudos(el, modality) {
+    // :focus-visible：仅模态为真时置位，为假时确保清除（上一个焦点的清除在 switch 路径处理）。
+    if (shouldShowFocusVisible(el, modality)) {
+      if (!hasRingPseudo(el, 'focus-visible')) setPseudo(el, 'focus-visible', true);
+      bridgeVisibleNodes.add(el);
+    } else if (bridgeVisibleNodes.has(el)) {
+      setPseudo(el, 'focus-visible', false);
+      bridgeVisibleNodes.delete(el);
+    }
+    // :focus-within：新焦点元素祖先链（含自身）。
+    const chain = new Set(elementChainOf(el));
+    for (const node of [...bridgeWithinNodes]) {
+      if (!chain.has(node)) {
+        setPseudo(node, 'focus-within', false);
+        bridgeWithinNodes.delete(node);
+      }
+    }
+    for (const node of chain) {
+      if (!bridgeWithinNodes.has(node)) {
+        setPseudo(node, 'focus-within', true);
+        bridgeWithinNodes.add(node);
+      }
+    }
+    syncFocusObserver();
+  }
+
+  function hasRingPseudo(node, name) {
+    try {
+      return !!(node && node._pseudo && typeof node._pseudo.has === 'function' && node._pseudo.has(name));
+    } catch { return false; }
+  }
+
+  function clearFocusRingPseudos() {
+    for (const node of [...bridgeVisibleNodes]) setPseudo(node, 'focus-visible', false);
+    bridgeVisibleNodes.clear();
+    for (const node of [...bridgeWithinNodes]) setPseudo(node, 'focus-within', false);
+    bridgeWithinNodes.clear();
+    syncFocusObserver();
+  }
+
   function reconcileFocusPseudo() {
     const active = activeElementNode();
     for (const node of [...bridgeFocusNodes]) {
@@ -593,12 +685,34 @@ export function createAirInputBridge(options = {}) {
         bridgeFocusNodes.delete(node);
       }
     }
+    // M662：焦点环伪类与 focus 同通道对账——漂移的元素清掉伪类集合；
+    // within 若仍包含真实焦点则保留（外部 focus() 只改 activeElement 时桥不强行补齐，
+    // 仅在 activeElement 完全离开已跟踪链时清 within，避免错误残留）。
+    for (const node of [...bridgeVisibleNodes]) {
+      if (node !== active) {
+        setPseudo(node, 'focus-visible', false);
+        bridgeVisibleNodes.delete(node);
+      }
+    }
+    if (bridgeWithinNodes.size > 0) {
+      let activeWithin = false;
+      if (active) {
+        let cur = active;
+        let guard = 0;
+        while (cur && typeof cur === 'object' && cur.nodeType === 1 && guard < 100000) {
+          if (bridgeWithinNodes.has(cur)) { activeWithin = true; break; }
+          cur = cur.parentNode;
+          guard += 1;
+        }
+      }
+      if (!activeWithin) clearFocusRingPseudos();
+    }
     syncFocusObserver();
   }
 
   function syncFocusObserver() {
     const shouldAttach = !state.disposed
-      && bridgeFocusNodes.size > 0
+      && (bridgeFocusNodes.size > 0 || bridgeVisibleNodes.size > 0 || bridgeWithinNodes.size > 0)
       && typeof doc.addEventListener === 'function';
     if (shouldAttach === focusObserverAttached) return;
     if (shouldAttach) {
@@ -929,24 +1043,142 @@ export function createAirInputBridge(options = {}) {
     }
   }
 
-  function focusElement(el, relatedTarget = null) {
+  // 数组形态布局归一化（scroll-into-view 专用）：复用 geometry.normalizeRect。
+  function rectOf(node) {
+    try { return normalizeRect(layoutOf(node)); } catch { return null; }
+  }
+
+  function clampScroll(v, max) {
+    if (typeof v !== 'number' || !Number.isFinite(v)) return 0;
+    const m = typeof max === 'number' && Number.isFinite(max) && max > 0 ? max : 0;
+    return Math.min(Math.max(v, 0), m);
+  }
+
+  function scrollableOverflowOf(node) {
+    try {
+      const info = styleInfoOf(node);
+      // readStyleInfo 无 overflow 字段：displayNone 不相关；overflow 从样式对象直读，
+      // StyleRecord 无 overflow 槽位（仅 OVERFLOW 枚举常量），按可见处理。
+      const raw = styleOf(node);
+      if (!raw || typeof raw !== 'object') return null;
+      let ov = raw.overflow;
+      if (ov === undefined) ov = raw['overflow'];
+      if (typeof ov === 'string') {
+        const s = ov.trim().toLowerCase();
+        return s === 'auto' || s === 'scroll' || s === 'hidden' ? s : null;
+      }
+      if (typeof ov === 'number' && Number.isFinite(ov)) {
+        // OVERFLOW 枚举（air-contracts）：1=hidden 2=scroll 3=auto 4=clip
+        if (ov === 1) return 'hidden';
+        if (ov === 2) return 'scroll';
+        if (ov === 3) return 'auto';
+        return null;
+      }
+      void info;
+      return null;
+    } catch { return null; }
+  }
+
+  function scrollIntoViewForFocus(el) {
+    if (preventScrollOnFocus || !el || typeof el !== 'object') return;
+    const elRect = rectOf(el);
+    if (!elRect) return;
+    // 祖先链向上：首个可滚动祖先（overflow auto/scroll/hidden 且内容余量可推导）滚动到
+    // 使 el 可见所需的最小滚动；找不到则视口层不做（无布局/无 viewport 尺寸时跳过）。
+    let cur = el.parentNode;
+    let guard = 0;
+    const viewport = resolveViewport();
+    while (cur && typeof cur === 'object' && cur.nodeType === 1 && guard < 100000) {
+      guard += 1;
+      const overflow = scrollableOverflowOf(cur);
+      if (overflow) {
+        const cRect = rectOf(cur);
+        if (cRect) {
+          const scrolling = overflow !== 'hidden';
+          // 当前滚动偏移：节点自有 scrollTop/scrollLeft（air-vnode 存储字段）；缺省 0。
+          let curTop = 0; let curLeft = 0;
+          try { curTop = Number(cur.scrollTop) || 0; } catch { curTop = 0; }
+          try { curLeft = Number(cur.scrollLeft) || 0; } catch { curLeft = 0; }
+          // el 在容器内容坐标中的位置：布局矩形为文档坐标，容器可见区左上为
+          // cRect 左上（文档坐标）；内容坐标 = 文档坐标 - cRect + scroll。
+          const contentTop = elRect.y - cRect.y + curTop;
+          const contentLeft = elRect.x - cRect.x + curLeft;
+          // 内容尺寸余量：仅当子元素文档矩形超出容器盒时才有余量（air-vnode
+          // scrollWidth 恒等于 client，无内容度量——不伪造，超出部分视为不可滚）。
+          let contentBottom = contentTop;
+          let contentRight = contentLeft;
+          try {
+            const kids = Array.isArray(cur.childNodes) ? cur.childNodes : [];
+            for (const kid of kids) {
+              const kr = rectOf(kid);
+              if (!kr) continue;
+              contentBottom = Math.max(contentBottom, kr.y - cRect.y + curTop + kr.height);
+              contentRight = Math.max(contentRight, kr.x - cRect.x + curLeft + kr.width);
+            }
+          } catch { /* 子矩形读取失败按 el 自身盒 */ }
+          const maxScrollTop = Math.max(0, contentBottom - cRect.height);
+          const maxScrollLeft = Math.max(0, contentRight - cRect.width);
+          if (!scrolling || (maxScrollTop <= 0 && maxScrollLeft <= 0)) {
+            cur = cur.parentNode;
+            continue;
+          }
+          const nextTop = elRect.y < cRect.y ? curTop - (cRect.y - elRect.y)
+            : (elRect.y + elRect.height > cRect.y + cRect.height
+              ? curTop + (elRect.y + elRect.height - (cRect.y + cRect.height)) : curTop);
+          const nextLeft = elRect.x < cRect.x ? curLeft - (cRect.x - elRect.x)
+            : (elRect.x + elRect.width > cRect.x + cRect.width
+              ? curLeft + (elRect.x + elRect.width - (cRect.x + cRect.width)) : curLeft);
+          const clampedTop = clampScroll(nextTop, maxScrollTop);
+          const clampedLeft = clampScroll(nextLeft, maxScrollLeft);
+          // 优先节点自有 scrollIntoView 元素钩子（宿主桥接实现提供时）：
+          // air-vnode 节点无此方法，此分支仅在宿主节点实现时生效（不伪造）。
+          if (typeof cur.scrollIntoView === 'function') {
+            try { cur.scrollIntoView({ block: 'nearest', inline: 'nearest' }); } catch { /* 钩子失败回退直写 */ 
+              try { cur.scrollTop = clampedTop; } catch { /* 只读忽略 */ }
+              try { cur.scrollLeft = clampedLeft; } catch { /* 只读忽略 */ }
+            }
+            return;
+          }
+          try { cur.scrollTop = clampedTop; } catch { /* 只读忽略 */ }
+          try { cur.scrollLeft = clampedLeft; } catch { /* 只读忽略 */ }
+          return;
+        }
+      }
+      cur = cur.parentNode;
+    }
+    // 视口层：仅当 viewport 有正尺寸且 el 在视口外时——air-vnode 无文档滚动模型
+    // 可写（doc 无 scrollTop），按「无模型不伪造」跳过，仅保留容器层滚动。
+    void viewport;
+  }
+
+  function focusElement(el, relatedTarget = null, modality = 'pointer') {
     if (!el || el.nodeType !== 1) return false;
     if (!connectedToDoc(el)) return false;
     if (!isFocusableElement(el, { isExcluded: isStyleExcluded })) return false;
     reconcileFocusPseudo();
     const prev = activeElementNode();
     if (prev === el) return false;
+    lastFocusModality = modality === 'keyboard' ? 'keyboard' : 'pointer';
     let prevFocused = null;
     if (prev && prev !== doc.body) {
       prevFocused = prev;
       setFocusPseudo(prev, false);
+      if (prev !== el) {
+        // 焦点环：前一元素清除 visible（with-in 在新链同步时统一清不在链上的）。
+        if (bridgeVisibleNodes.has(prev)) {
+          setPseudo(prev, 'focus-visible', false);
+          bridgeVisibleNodes.delete(prev);
+        }
+      }
       if (doc.activeElement === prev) doc.activeElement = doc.body || doc.documentElement || null;
       dispatchFocusEvent('blur', prev, el);
       stats.blurChanges += 1;
     }
     doc.activeElement = el;
     setFocusPseudo(el, true);
+    syncFocusRingPseudos(el, lastFocusModality);
     dispatchFocusEvent('focus', el, relatedTarget || prevFocused);
+    scrollIntoViewForFocus(el);
     stats.focusChanges += 1;
     return true;
   }
@@ -956,6 +1188,7 @@ export function createAirInputBridge(options = {}) {
     const prev = activeElementNode();
     if (!prev || prev === doc.body) return false;
     setFocusPseudo(prev, false);
+    clearFocusRingPseudos();
     if (doc.activeElement === prev) doc.activeElement = doc.body || doc.documentElement || null;
     dispatchFocusEvent('blur', prev, relatedTarget);
     stats.blurChanges += 1;
@@ -1742,7 +1975,7 @@ export function createAirInputBridge(options = {}) {
       isExcluded: isStyleExcluded,
     });
     if (!next) return false;
-    return focusElement(next, current);
+    return focusElement(next, current, 'keyboard');
   }
 
   function dispatchKeyboardClick(el, norm) {
@@ -1856,6 +2089,7 @@ export function createAirInputBridge(options = {}) {
     if (state.disposed) return false;
     if (state.connected) disconnect();
     state.disposed = true;
+    clearFocusRingPseudos();
     syncFocusObserver();
     bridgeFocusNodes.clear();
     clearTransient();
