@@ -3110,11 +3110,11 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
 
   let letterSpacing = initialSet.has('letter-spacing') ? 0 : (parentEntry ? parentEntry.letterSpacing : 0);
   const lsRaw = effective.get('letter-spacing');
-  if (lsRaw !== undefined) {
+  if (lsRaw !== undefined && !inheritedLonghands.has('letter-spacing') && !(parentInherited && parentEntry && parentInherited.has('letter-spacing') && !longhands.has('letter-spacing'))) {
     const s = lsRaw.trim().toLowerCase();
     if (s === 'normal') letterSpacing = 0;
     else {
-      const px = resolvePxValue(lsRaw, parentFontSize, remBase, viewport);
+      const px = resolvePxValue(lsRaw, fontSize, remBase, viewport);
       if (px !== null) letterSpacing = px;
     }
   }
