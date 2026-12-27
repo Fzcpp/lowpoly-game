@@ -3564,12 +3564,65 @@ export function createAirGameBoot(input = {}) {
       }
     }
 
-    // M933: on a later cumulative segment (segmentIndex >= 1) the drain is
-    // already consumed, so a firing split must not re-emit the leading root
-    // prefix + veil over the presented scene. Skip exactly that below-insert
-    // prefix (computed in the same item space) and draw only the suffix;
-    // foreground items at/above the cut still paint. Any other shape keeps
-    // the legacy full draw. Never throws in the frame loop.
+    // M971 (M957 sheep): cumulative-replay segments reuse one packed buffer
+    // whose leading instances were already emitted by earlier segments of
+    // the same tick — segment 0 alone paints [0..seg0Buffered) (below-insert
+    // prefix, then the drain, then its post-drain suffix) and segment 1's
+    // pack replays ALL of it. Skipping only the below-insert prefix on
+    // segment >= 1 double-draws [prefix..seg0Buffered): sheep's translucent
+    // `.menu-screen` overlay (item 2, seg0Buffered=3, prefix=2) painted
+    // twice, darkening the outer scene. Track how many leading plan items
+    // this tick has actually emitted (segment 0 only — the only segment
+    // whose payload is a leading plan prefix; later segments replay it) and
+    // clamp the later-segment skip to that count, never below the M933
+    // prefix and never past the current plan. A tick whose segment 0 took
+    // the legacy fallback emitted everything it buffered, so its buffered
+    // count is the emitted count too. Any other shape keeps the legacy
+    // prefix skip. Never throws in the frame loop.
+    let seg0DrawnCount = 0;
+    let seg0DrawnPlanItems = null;
+    let seg0FullPlanItems = null;
+    let lastSegmentZeroTimestamp = null;
+    function leadingBufferedCount(planArg) {
+      try {
+        if (!planArg || typeof planArg !== 'object') return 0;
+        const items = Array.isArray(planArg.items) ? planArg.items : null;
+        if (!items || items.length === 0) return 0;
+        const instances = ArrayBuffer.isView(planArg.instances) ? planArg.instances : null;
+        if (!instances) return 0;
+        const declared = planArg.count !== undefined ? planArg.count : planArg.instanceCount;
+        const buffered = Number.isInteger(declared) && declared >= 0 && declared <= items.length
+          ? declared
+          : Math.floor(instances.length / INSTANCE_STRIDE_FLOATS);
+        if (!Number.isInteger(buffered) || buffered <= 0) return 0;
+        if (instances.length < buffered * INSTANCE_STRIDE_FLOATS) return 0;
+        return buffered >= items.length ? items.length : buffered;
+      } catch {
+        return 0;
+      }
+    }
+    function noteSegmentZeroDrawn(planArg, splitFired) {
+      try {
+        const buffered = leadingBufferedCount(planArg);
+        const items = planArg && Array.isArray(planArg.items) ? planArg.items : null;
+        seg0DrawnCount = buffered;
+        seg0DrawnPlanItems = buffered > 0 && items ? items.slice(0, buffered) : null;
+        // Only a split-miss fallback emits `planArg.items` verbatim, so only
+        // then does a later segment on the same array have nothing left to
+        // paint. A fired split emitted just its buffered lead (recorded
+        // above) and later segments skip that lead instead.
+        seg0FullPlanItems = !splitFired && buffered > 0 && items ? items : null;
+      } catch {
+        seg0DrawnCount = 0;
+        seg0DrawnPlanItems = null;
+        seg0FullPlanItems = null;
+      }
+    }
+    function resetSegmentZeroDrawn() {
+      seg0DrawnCount = 0;
+      seg0DrawnPlanItems = null;
+      seg0FullPlanItems = null;
+    }
     function laterSegmentSkip(planArg, rootIds) {
       try {
         if (!planArg || typeof planArg !== 'object') return null;
@@ -3582,8 +3635,24 @@ export function createAirGameBoot(input = {}) {
         if (declared !== undefined && declared !== total) return null;
         const prefix = rootBackgroundPrefixCount(items, rootIds)
           + fullViewportVeilCount(items, rootIds, instances);
-        if (prefix <= 0 || prefix >= total) return null;
-        return prefix;
+        if (prefix >= total) return null;
+        // M971: the segment-0 emitted lead extends (or, when the split
+        // missed entirely and prefix is 0, supplies) the skip — but only
+        // when THIS tick's segment-0 payload is a verified leading prefix
+        // of THIS later plan: same item objects in the same positions and
+        // strictly shorter than the whole plan. A fresh plan (new tick) or
+        // a hostile/foreign shape keeps the exact M933 behavior.
+        let lead = 0;
+        if (seg0DrawnCount > 0 && seg0DrawnPlanItems && seg0DrawnPlanItems.length === seg0DrawnCount
+          && seg0DrawnCount < total) {
+          let aligned = true;
+          for (let i = 0; i < seg0DrawnCount; i += 1) {
+            if (seg0DrawnPlanItems[i] !== items[i]) { aligned = false; break; }
+          }
+          if (aligned) lead = seg0DrawnCount;
+        }
+        if (prefix > 0) return Math.max(prefix, lead);
+        return lead > 0 ? lead : null;
       } catch {
         return null;
       }
@@ -3600,6 +3669,30 @@ export function createAirGameBoot(input = {}) {
       const timestamp = drawPlanTimestamp(planArg, ctxArg);
       const rootIds = collectRootNodeIds(handle ? handle.doc : null);
       const segmentIndex = segmentIndexOf(ctxArg);
+      // M971: segment 0 of a NEW tick clears last tick's emitted-lead record;
+      // segment 0 of the current tick (re-entrant draws share the record).
+      if (segmentIndex === 0 && lastSegmentZeroTimestamp !== timestamp) {
+        resetSegmentZeroDrawn();
+        lastSegmentZeroTimestamp = timestamp;
+      }
+      // M971: a segment-0 fallback draw emitted the WHOLE plan (its items
+      // array went to the renderer verbatim), so a later cumulative segment
+      // on the same array this tick has nothing left to paint — suppress the
+      // replay instead of repainting the frame. Split segments record a
+      // sliced lead instead, so this never fires for them. The later plan
+      // must still be a well-formed cumulative draw (full items + packed
+      // instances at the declared count); hostile shapes keep the legacy
+      // passthrough below.
+      if (needsSplitDrain && segmentIndex !== null && segmentIndex >= 1
+        && seg0FullPlanItems === planArg?.items && seg0FullPlanItems !== null
+        && ArrayBuffer.isView(planArg.instances)
+        && planArg.instances.length >= planArg.items.length * INSTANCE_STRIDE_FLOATS
+        && (planArg.count === undefined || planArg.count === planArg.items.length)
+        && (planArg.instanceCount === undefined || planArg.instanceCount === planArg.items.length)) {
+        stats.segmentPrefixSkips += 1;
+        stats.segmentPrefixSkippedInstances += seg0FullPlanItems.length;
+        return { drawCalls: 0, instanceCount: 0 };
+      }
       // M933: later cumulative-replay segments on webgl2-3d never re-emit the
       // below-insert prefix over the scene (see bufferedSegmentSplit above).
       // Segment 0 / segment-less draws keep the full split behaviour.
@@ -3616,6 +3709,9 @@ export function createAirGameBoot(input = {}) {
       if (!split && needsSplitDrain && rootIds.size > 0) {
         split = bufferedSegmentSplit(planArg, rootIds);
       }
+      // M971: record segment 0's emitted lead BEFORE any drain callback can
+      // re-enter drawPlan (a game callback may draw or dispose mid-drain).
+      if (segmentIndex === 0) noteSegmentZeroDrawn(planArg, split !== null);
       if (split) {
         const prefix = sliceDrawPlanView(planArg, packedArg, 0, split.prefix);
         const prefixResult = originalDrawPlan.call(this, prefix.plan, prefix.packed, ctxArg);
@@ -3636,6 +3732,10 @@ export function createAirGameBoot(input = {}) {
       if (needsPresent) presentWithIsolation(timestamp);
       else drainGameAtSplitPoint(timestamp);
       if (disposed) return undefined;
+      // M971: a segment-0 draw that took the legacy fallback (split miss)
+      // still emitted its whole buffered lead before the drain ran; the
+      // record above already captured it, so later cumulative segments
+      // skip exactly the replayed lead instead of repainting it.
       return originalDrawPlan.call(this, planArg, packedArg, ctxArg);
     };
     renderer.drawPlan = wrappedDrawPlan;
