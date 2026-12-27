@@ -5,7 +5,9 @@ Scope: `audit/src/air-input/**`, `audit/test/air-input/**`,
 `node --test test/air-input/*.test.mjs` = 150 pass / 0 fail (Node v24).
 Each named area was re-probed live (throwaway Node scripts, since removed);
 four localized fixes landed, wheel scaling is additive-only, M618 open
-items G1/G2/G4/G7 remain deferred (see bottom).
+items G1/G2/G4/G7 remain deferred (see bottom). Round 2 (review
+fix-then-merge, five P2 items) is detailed at the bottom; directed suite
+is now 171 pass / 0 fail.
 ## Confirmed gaps — fixed (localized, additive)
 
 ### Pointer capture — implicit touch capture was missing (medium) — yes
@@ -116,3 +118,76 @@ items G1/G2/G4/G7 remain deferred (see bottom).
    geometry.mjs; stale multi-touch/Tab comments in tests updated.
 7. Hygiene: scope-only diff, LF, zero `node:` imports, Conventional
    Commit with Refs: M637.
+
+## Round 2 — review fix-then-merge (five P2 items)
+
+### P2-1 Explicit release must not resurrect implicit capture — fixed, pinned
+- Spec decision: after `setPointerCapture` + `releasePointerCapture` on a
+  touch press, remaining move/up/cancel use bare hit-testing (no fallback
+  to the implicit down target) and `hasPointerCapture` is false; the
+  next move over B therefore targets B, not A (probe pin below).
+- Fix: `bridge.mjs` `state.implicitSuppressed` set. Explicit release
+  (including detached/preempted releases via `releaseCaptureInternal`)
+  suppresses implicit capture for the rest of that press; releasing a
+  purely implicit capture also ends it (silently, no notice).
+  `setPointerCapture` clears suppression, so re-capture within the press
+  still works; down/up/cancel and teardown clear per-press state.
+- Tests: set+B+release → post-release move over B (not A),
+  `hasPointerCapture` false, single `lostpointercapture` for B;
+  implicit-only release then re-capture within the same press.
+
+### P2-2 Single-entry changedTouches was ignored — fixed, pinned
+- Fix: `handleTouch` expands batches of length >= 1 (was > 1); each
+  entry's identifier/coords win over top-level fields. Cap 16 and the
+  false-if-any-prevented aggregation are unchanged.
+- Test: touchend top-level 31 @10 with one entry {32 @210} ends only 32
+  (`pointerup:B:32` at x=210); 31 stays active and ends on its plain
+  touchend.
+
+### P2-3 First-legend exception disagreed between paths — unified, pinned
+- Fix: one shared predicate (`isInsideFieldsetFirstLegend` against the
+  disabled fieldset's own first LEGEND child, evaluated per disabled
+  fieldset) drives `isFocusableElement`, `isActivatableElement`, and
+  the `collectTabOrder` walk. DomIndex now counts every element exactly
+  once (buildDomIndex parity): inert/hidden/display:none subtrees are
+  pruned from candidacy but still advance the counter.
+- Probes pinned: (a) deep in outer disabled fieldset's first legend
+  across an inner enabled fieldset → focusable/tab in both paths;
+  (b) second-legend button → unfocusable/excluded in both paths;
+  inner disabled fieldset inside outer first legend → blocked in both;
+  tabindex=-1 neighbours across inert/hidden subtrees stay correct.
+
+### P2-4 Radio positive-tabindex members escaped single-stop — fixed, pinned
+- Fix: the single-stop election now runs over merged final order
+  (sorted positives then zeros) at entry level; checked wins, else
+  first member in final order; positive tabindex only orders that stop.
+- Probes pinned: r1+r2(tabindex=3,checked)+r3 → [r2];
+  r1(tabindex=2)+r2(checked) → [r2]; both-positive unchecked pair →
+  first in order; positive checked stop ordered before a zero tail stop.
+
+### P2-5 Static z-index on real flex/grid items dropped — fixed by parent resolution, pinned
+- Fix: `visit` resolves the parent's display (`parentIsFlexGrid` in ctx,
+  object and StyleRecord parents) and `resolveEffectiveZ` restores the
+  static item's z (forming its context) only when the parent is a
+  flex/grid container. Synthetic `isFlexItem`/`isGridItem` flags and the
+  own-display rule keep working; single-sample `readStyleInfo` semantics
+  are unchanged (no parent context → static still zeroes), so the
+  geometry shape pin is untouched.
+- Documented, pinned by test: StyleRecord `TRANSFORM_REF` (any non-0 /
+  non-0xffffffff) and object-form transforms always form a stacking
+  context without identity resolution — the record-path test shows a
+  sibling z=2 beating a child z=999 under a ref-bearing parent.
+
+### Round-2 verification
+- Directed: `node --test test/air-input/*.test.mjs` = 171 pass / 0 fail,
+  exit 0 (163 round-1 + 8 new; m637-gaps alone 21/21). No pre-existing
+  expectation was changed in round 2 (the hidden-subtree prune semantics
+  that briefly regressed during the domIndex rewrite were restored in
+  code, not in tests).
+- Mutation teeth (each applied, run red with exit 1, restored):
+  implicit-suppression gate (2 tests), touch gate `>=1`→`>1` (1 test),
+  first-legend predicate → false (2 tests), positive-radio election
+  excluded (1 test), parent-flex resolution disabled (2 tests).
+- Hygiene: LF on touched files; zero `node:` imports in src/air-input;
+  `git diff --check` clean; scope-only files (bridge/focus/hit-test +
+  m637-gaps tests + this report).

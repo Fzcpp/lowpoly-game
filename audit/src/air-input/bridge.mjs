@@ -48,10 +48,15 @@
  * - 触摸抬起（tap）在位移阈值内且 down/up 同目标时同样合成 click；触摸不产生兼容鼠标事件。
  * - 触摸的隐式指针捕获（Pointer Events 规范）：`pointerdown` 后该触摸点位被隐式捕获到按下
  *   目标，直到抬起/取消；后续 `pointermove`/`pointerup`/`pointercancel` 重定向到捕获目标。
- *   显式 `setPointerCapture` 可覆盖隐式捕获，`releasePointerCapture` 释放后回到裸命中。隐式捕获
- *   不派发 `got`/`lostpointercapture`，仅影响重定向口径（`stats.implicitCaptures` 计数）。
- * - 多指批次：单条 `touch*` 事件携带 `changedTouches` 数组时逐触点展开为多条指针事件
+ *   显式 `setPointerCapture` 覆盖隐式捕获；显式捕获被释放（`releasePointerCapture`、捕获节点
+ *   脱离文档、或新 `pointerdown` 抢占）后，该次按压剩余部分不再回退隐式捕获而是裸命中
+ *   （与规范「释放即结束捕获」一致，`hasPointerCapture` 亦随之变假）；直接对仅隐式捕获
+ *   调用 `releasePointerCapture` 同样结束隐式捕获。隐式捕获生效期间再次 `setPointerCapture`
+ *   仍可重新建立显式捕获。隐式捕获不派发 `got`/`lostpointercapture`，
+ *   仅影响重定向口径（`stats.implicitCaptures` 计数）。
+ * - 多指批次：单条 `touch*` 事件携带非空 `changedTouches` 数组时逐触点展开为多条指针事件
  *   （`touchstart`→多 `pointerdown`、`touchend/cancel`→多 `pointerup/pointercancel`）；
+ *   仅含一个触点时同样展开（以该触点自身 identifier 与坐标为准，不采信可能不一致的顶层字段）。
  *   `handleInput` 返回值取首条失败即 false 的聚合口径（任一子事件被阻止则整体 false）。
  *   无 `changedTouches` 时回退单触点路径（顶层 identifier/x/y）。
  * - 平台契约依赖（air-platform 侧由 M536 处理）：当前 `air-platform/input-transform` 的
@@ -115,6 +120,8 @@
  *   带 href 的 a/area、summary、role=button）上合成 click（`detail: 0`、`fromKeyboard: true`）。
  *
  * ## 指针捕获
+ * - 显式释放触摸按压上的捕获后隐式捕获不再复活（见上文触摸映射），下文「后续重定向」
+ *   恒指「显式捕获存活期间」。
  * - `bridge.setPointerCapture(pointerId, node)` / `releasePointerCapture(pointerId, node?)` /
  *   `hasPointerCapture(pointerId, node?)`；被指针派发路径触及的元素也会惰性获得同名便捷方法
  *   （如 `event.target.setPointerCapture(event.pointerId)`），dispose 时按安装前保存的自有属性描述符
@@ -272,6 +279,8 @@ export function createAirInputBridge(options = {}) {
     unsubscribe: null,
     presses: new Map(),
     captures: new Map(),
+    // 显式捕获曾在当前触摸按压上建立又释放的 pointerId：该次按压剩余部分禁止回退隐式捕获。
+    implicitSuppressed: new Set(),
     pointerTypes: new Map(),
     duplicateMouse: new Map(),
     captureApi: new Map(),
@@ -715,6 +724,10 @@ export function createAirInputBridge(options = {}) {
     if (!target) return false;
     state.captures.delete(pointerId);
     stats.captureReleases += 1;
+    // 显式捕获释放 = 本次按压捕获彻底结束：触摸按压剩余部分禁止回退隐式捕获（规范口径；
+    // 显式重新 setPointerCapture 会解除抑制，见 setPointerCapture）。
+    const press = state.presses.get(`p:${pointerId}`);
+    if (press && press.pointerType === 'touch') state.implicitSuppressed.add(pointerId);
     if (releaseOpts.dispatch !== false) {
       const press = state.presses.get(`p:${pointerId}`);
       const pType = press ? press.pointerType : (releaseOpts.pointerType || pointerTypeForCapture(pointerId));
@@ -736,10 +749,11 @@ export function createAirInputBridge(options = {}) {
     return target;
   }
 
-  // 触摸隐式捕获目标：仅当显式捕获未生效且按压为 touch 时返回按下目标；
+  // 触摸隐式捕获目标：仅当显式捕获未生效、按压为 touch 且该次按压未被显式释放抑制时返回按下目标；
   // 下按目标脱离文档时与显式捕获同口径惰性失效（不派发 lostpointercapture）。
   function implicitCaptureTarget(pointerId) {
     if (state.captures.has(pointerId)) return null;
+    if (state.implicitSuppressed.has(pointerId)) return null;
     const press = state.presses.get(`p:${pointerId}`);
     if (!press || press.pointerType !== 'touch') return null;
     if (!press.downTarget || !connectedToDoc(press.downTarget)) return null;
@@ -761,6 +775,8 @@ export function createAirInputBridge(options = {}) {
     const prev = state.captures.get(pointerId);
     if (prev === node) return true;
     if (prev) releaseCaptureInternal(pointerId, { dispatch: true });
+    // 本次显式建立解除隐式抑制（裸命中窗口内重新捕获仍生效）。
+    state.implicitSuppressed.delete(pointerId);
     state.pointerTypes.set(pointerId, pointerTypeForCapture(pointerId));
     state.captures.set(pointerId, node);
     stats.captureSets += 1;
@@ -781,7 +797,15 @@ export function createAirInputBridge(options = {}) {
     if (state.disposed) return false;
     const pointerId = finiteOrNull(pointerIdRaw);
     if (pointerId === null) return false;
-    if (!state.captures.has(pointerId)) return false;
+    if (!state.captures.has(pointerId)) {
+      // 仅隐式捕获在册时释放同样生效：结束该次按压的隐式捕获（不派发 lostpointercapture，
+      // 与隐式捕获建立时静默一致），后续 move/up 走裸命中。
+      const implicit = implicitCaptureTarget(pointerId);
+      if (!implicit) return false;
+      if (node !== undefined && node !== null && implicit !== node) return false;
+      state.implicitSuppressed.add(pointerId);
+      return true;
+    }
     if (node !== undefined && node !== null && state.captures.get(pointerId) !== node) return false;
     return releaseCaptureInternal(pointerId, { dispatch: true });
   }
@@ -1100,6 +1124,7 @@ export function createAirInputBridge(options = {}) {
     const y = resolved.y;
     const target = hit ? hit.target : rootElement();
     if (state.presses.has(key)) state.presses.delete(key);
+    state.implicitSuppressed.delete(pointerId);
     if (state.captures.has(pointerId)) {
       releaseCaptureInternal(pointerId, {
         dispatch: true, x, y, pointerType, timeStamp: norm.timeStamp,
@@ -1304,6 +1329,7 @@ export function createAirInputBridge(options = {}) {
       }
     }
     state.presses.delete(key);
+    state.implicitSuppressed.delete(pointerId);
     if (pointerType === 'touch') {
       dropTouchHover(pointerId);
       applyEffectiveHover();
@@ -1365,6 +1391,7 @@ export function createAirInputBridge(options = {}) {
       });
     }
     state.presses.delete(key);
+    state.implicitSuppressed.delete(pointerId);
     if (pointerType === 'touch') {
       dropTouchHover(pointerId);
       applyEffectiveHover();
@@ -1574,7 +1601,9 @@ export function createAirInputBridge(options = {}) {
     else buttons = norm.buttons !== null ? norm.buttons : 0;
 
     const changed = readChangedTouches(norm.raw);
-    if (changed && changed.length > 1) {
+    // ≥1 即展开：单触点批次是单指 touchend 的常态形态，其条目 identifier/坐标应优先于
+    // 可能被宿主归一化填错的顶层字段（批次分支逐条目自带 identifier/x/y）。
+    if (changed && changed.length >= 1) {
       let result = true;
       for (const touch of changed) {
         const mapped = {
@@ -1782,6 +1811,7 @@ export function createAirInputBridge(options = {}) {
     mouseHoverChain = [];
     touchHoverOrder.length = 0;
     state.presses.clear();
+    state.implicitSuppressed.clear();
     state.pointerTypes.clear();
     state.duplicateMouse.clear();
     state.lastClick = null;
