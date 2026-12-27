@@ -601,6 +601,25 @@ export function createAirGameBoot(input = {}) {
     return { ...viewport };
   }
 
+  // The viewport the boot has actually applied: the virtual window size webhost holds
+  // (boot.viewport mirrors it). The closure `viewport` alone must not be trusted for change
+  // detection: readLiveViewport() syncs it from host.getViewport() on query paths without
+  // applying the size to webhost/canvas, so comparing against it would treat a genuine host
+  // resize to that size as a duplicate and drop it (M561 review round 1).
+  function appliedViewport() {
+    if (webhost && typeof webhost.getViewport === 'function') {
+      try {
+        const parsed = normalizeViewportInput(webhost.getViewport());
+        if (parsed) return parsed;
+      } catch {
+        // Fall back to the boot viewport below.
+      }
+    }
+    const bootViewport = normalizeViewportInput(boot.viewport);
+    if (bootViewport) return bootViewport;
+    return { width: viewport.width, height: viewport.height, dpr: viewport.dpr };
+  }
+
   function explicitContextAttributes() {
     const nested = isObjectLike(options.hostOptions) && !Array.isArray(options.hostOptions) ? options.hostOptions : null;
     if (options.contextAttributes !== undefined) {
@@ -2039,6 +2058,15 @@ export function createAirGameBoot(input = {}) {
         const off = host.onResize((pushedViewport) => {
           if (disposed) return;
           const next = normalizeViewportInput(pushedViewport) || readPlatformViewport(host, viewport);
+          // ResizeObserver reports the observed screen canvas once on subscribe and again after
+          // applyScreenCanvasSizing touches its style; when the applied viewport already matches,
+          // rerunning the full layout pass and virtual resize dispatch is pure repeat work (and
+          // mutating the observed canvas inside the observer callback feeds resize-loop
+          // notifications). Compare against the applied viewport, not the closure `viewport`:
+          // readLiveViewport() may have synced the closure from host.getViewport() without
+          // applying it, and a real resize to that size must still go through.
+          const applied = appliedViewport();
+          if (next.width === applied.width && next.height === applied.height && next.dpr === applied.dpr) return;
           viewport = { width: next.width, height: next.height, dpr: next.dpr };
           boot.viewport = { ...viewport };
           applyScreenCanvasSizing();
