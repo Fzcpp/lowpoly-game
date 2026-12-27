@@ -559,10 +559,22 @@ export function buildRasterRequests(manifest) {
 /**
  * 纯辅助：按 manifest 建一个预置 air-font 图集（loadPresetPage 原样保留页尺寸与字形坐标），
  * 供运行时/测试以 manifest 的 key/UV/度量直接查询。页数为 0 时返回空图集。
+ * glyph.page 必须能在 manifest.pages 中找到对应页；孤儿条目（页不存在）抛 AtlasPlanError
+ * （code='invalid-option'，附 codePoint/key/page），绝不静默丢弃条目。
  */
 export function createAtlasFromManifest(manifest) {
   if (!manifest || typeof manifest !== 'object' || !Array.isArray(manifest.glyphs) || !Array.isArray(manifest.pages)) {
     throw new TypeError('createAtlasFromManifest requires a manifest object with pages and glyphs arrays');
+  }
+  const knownPages = new Set(manifest.pages.map((page) => page && page.pageIndex));
+  for (const entry of manifest.glyphs) {
+    if (!knownPages.has(entry.page)) {
+      throw new AtlasPlanError(
+        `glyph ${entry.key} references page ${entry.page} which is missing from manifest.pages`,
+        ATLAS_PLAN_ERROR.INVALID_OPTION,
+        { codePoint: entry.codePoint, key: entry.key, page: entry.page, option: 'pages' },
+      );
+    }
   }
   const atlas = createGlyphAtlas({
     maxWidth: manifest.pageWidth,
