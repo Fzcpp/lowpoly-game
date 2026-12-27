@@ -397,13 +397,18 @@ function isStrictHostCanvasSource(value) {
 
 function createFake2DContext(canvas, opts) {
   const ops = [];
-  const NON_PAINTING = new Set(['measureText', 'getImageData', 'beginPath', 'save', 'restore', 'translate', 'moveTo', 'lineTo', 'closePath']);
+  const NON_PAINTING = new Set(['measureText', 'getImageData', 'beginPath', 'save', 'restore', 'translate', 'moveTo', 'lineTo', 'closePath', 'roundRect', 'ellipse']);
   const ctx = {
     canvas,
     fillStyle: '#000000',
     strokeStyle: '#000000',
     font: '10px sans-serif',
     globalAlpha: 1,
+    globalCompositeOperation: 'source-over',
+    shadowBlur: 0,
+    shadowColor: 'rgba(0, 0, 0, 0)',
+    shadowOffsetX: 0,
+    shadowOffsetY: 0,
     ops,
     paintVersion: 0,
     opLog: [],
@@ -413,6 +418,7 @@ function createFake2DContext(canvas, opts) {
     'fillRect', 'clearRect', 'strokeRect', 'fillText', 'strokeText', 'drawImage',
     'beginPath', 'closePath', 'moveTo', 'lineTo', 'arc', 'rect', 'fill', 'stroke',
     'save', 'restore', 'translate', 'scale', 'rotate', 'setTransform', 'clip',
+    'roundRect', 'ellipse',
   ]) {
     ctx[name] = (...args) => {
       if (opts.strictImageSource && name === 'drawImage' && !isStrictHostCanvasSource(args[0])) {
@@ -448,7 +454,21 @@ function createFake2DContext(canvas, opts) {
     ctx.opLog.push('putImageData');
     ctx.paintVersion += 1;
   };
-  ctx.createLinearGradient = () => ({ addColorStop() {} });
+  ctx.createLinearGradient = (...args) => {
+    ctx.opLog.push('createLinearGradient');
+    const stops = [];
+    return { args, stops, addColorStop(offset, color) { stops.push([offset, color]); } };
+  };
+  ctx.createRadialGradient = (...args) => {
+    ctx.opLog.push('createRadialGradient');
+    const stops = [];
+    return { args, stops, addColorStop(offset, color) { stops.push([offset, color]); } };
+  };
+  ctx.createConicGradient = (...args) => {
+    ctx.opLog.push('createConicGradient');
+    const stops = [];
+    return { args, stops, addColorStop(offset, color) { stops.push([offset, color]); } };
+  };
 
   return ctx;
 }
