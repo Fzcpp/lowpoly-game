@@ -150,7 +150,15 @@
  *     above the descriptor range and its `textureRef` / `page` are stamped onto the resource
  *     (and the SVG registry entry via `ensure(node, { textureRef, page })`); an upload failure
  *     records the error and skips that resource instead of leaving a page-0 quad that fails the
- *     renderer closed.
+ *     renderer closed. Page ids come from a reuse pool (M610, mirroring the air-texture M576
+ *     `createImageResourceUploader` release/reuse semantics): a boot page is released when its
+ *     last synced runtime key is pruned/replaced (refcounted across raw-src + resolved-alias
+ *     keys), its stamp is cleared fail-closed before any pipeline release, and it becomes
+ *     reusable only after the pipeline binding is confirmed gone (a pipeline
+ *     `releaseImageTexture`/`releasePage` hook plus a null `getTexture` probe); pages the
+ *     pipeline still binds are retired forever rather than risking a stale-texture binding.
+ *     Diagnostics expose the pool as `imageResources.textures.{pages (live), poolFree,
+ *     poolRetired, reused, highWater}`; `dispose()` releases every live boot page.
  *   - Render reachability (M566 scope note): this wiring populates `resourceMap` for lookup
  *     consumers. The AIR1 render plan currently emits image quads only for `<img>` /
  *     `NODE_FLAGS.IS_IMAGE` nodes and CSS `background-image` resources, so an inline `<svg>`
@@ -628,8 +636,21 @@ export function createAirGameBoot(input = {}) {
   let svgFailedTotal = 0;
   let lastSvgError = null;
   const resourceStats = { syncedSvg: 0, syncedDoc: 0, aliasedDoc: 0, replaced: 0, removed: 0 };
+  // Boot image texture page pool (M610, mirroring the air-texture M576
+  // createImageResourceUploader release/reuse semantics): `bootTexturePages` holds
+  // the LIVE boot-owned pages, `bootTexturePageOwners` maps each live page to the
+  // resource stamped with it, and released pages land on `bootTexturePageFree` only
+  // after the assembly pipeline binding is confirmed gone — pages the pipeline
+  // still binds (no per-page release) are retired forever instead of risking a
+  // stale-texture binding. `bootResourceKeyRefs` counts synced runtime keys per
+  // resource so a page is released only when its last alias key goes away.
   let bootTexturePageNext = 0;
   const bootTexturePages = new Set();
+  const bootTexturePageOwners = new Map();
+  const bootTexturePageFree = [];
+  const bootTexturePageRetired = new Set();
+  const bootResourceKeyRefs = new Map();
+  let bootTexturePageReusesTotal = 0;
   const textureFailedResources = new WeakSet();
   let textureUploadsTotal = 0;
   let textureFailuresTotal = 0;
@@ -1450,35 +1471,132 @@ export function createAirGameBoot(input = {}) {
         ownedResourceKinds.set(key, kind);
         return false;
       }
+      const previousResource = syncedResources.get(key);
       resourceTargetDelete(target, key);
+      // The old resource loses this key binding; its page is released when its
+      // last synced key goes away (M610 pool release on replacement).
+      if (previousResource && previousResource !== resource) releaseBootResourceKey(previousResource);
     }
     if (!resourceTargetSetIfAbsent(target, key, resource)) return false;
     const replaced = owned && syncedResources.get(key) !== resource;
     ownedResourceKinds.set(key, kind);
     syncedResources.set(key, resource);
+    retainBootResourceKey(resource);
     if (replaced) resourceStats.replaced += 1;
     return true;
   }
 
+  function bootPipelineTextureBound(pipeline, page) {
+    if (!pipeline || typeof pipeline.getTexture !== 'function') return false;
+    try {
+      const existing = pipeline.getTexture(page);
+      return existing !== null && existing !== undefined;
+    } catch {
+      return false;
+    }
+  }
+
+  // Lowest-level page source: verified-free pooled pages first (re-probed against
+  // the pipeline, because a binding confirmed gone at release time can be taken
+  // by another owner before reuse; a re-bound page is retired, never handed out),
+  // then fresh pages from the high-water counter with the original live-set +
+  // pipeline probing. Total probing stays linear in pages ever minted.
   function allocateBootTexturePage() {
     const pipeline = handle && handle.textureManager ? handle.textureManager : null;
+    while (bootTexturePageFree.length > 0) {
+      const page = bootTexturePageFree.pop();
+      if (bootTexturePages.has(page) || bootTexturePageRetired.has(page)) continue;
+      if (bootPipelineTextureBound(pipeline, page)) {
+        bootTexturePageRetired.add(page);
+        continue;
+      }
+      bootTexturePageReusesTotal += 1;
+      return page;
+    }
     if (bootTexturePageNext === 0) bootTexturePageNext = IMAGE_PAGE_BASE + 0x10000;
     for (let guard = 0; guard < 0x10000; guard += 1) {
       const page = bootTexturePageNext;
       bootTexturePageNext += 1;
-      if (bootTexturePages.has(page)) continue;
-      let inUse = false;
-      if (pipeline && typeof pipeline.getTexture === 'function') {
-        try {
-          const existing = pipeline.getTexture(page);
-          inUse = existing !== null && existing !== undefined;
-        } catch {
-          inUse = false;
-        }
-      }
-      if (!inUse) return page;
+      if (bootTexturePages.has(page) || bootTexturePageRetired.has(page)) continue;
+      if (bootPipelineTextureBound(pipeline, page)) continue;
+      return page;
     }
     return 0;
+  }
+
+  // Track one synced runtime key referencing a resource (raw src + resolved alias
+  // share one resource object); the page is released when the count reaches zero.
+  function retainBootResourceKey(resource) {
+    if (!resource || (typeof resource !== 'object' && typeof resource !== 'function')) return;
+    bootResourceKeyRefs.set(resource, (bootResourceKeyRefs.get(resource) || 0) + 1);
+  }
+
+  function releaseBootResourceKey(resource) {
+    if (!resource || (typeof resource !== 'object' && typeof resource !== 'function')) return;
+    const refs = bootResourceKeyRefs.get(resource);
+    if (refs === undefined) return;
+    if (refs > 1) {
+      bootResourceKeyRefs.set(resource, refs - 1);
+      return;
+    }
+    bootResourceKeyRefs.delete(resource);
+    releaseBootTexturePage(resource);
+  }
+
+  // Page-id counterpart of the uploader's releasePage: frees the boot-owned page
+  // for `resource` and returns it to the pool when the pipeline binding is gone.
+  // Ownership is verified against the live-page map, so a foreign or stale stamp
+  // fails closed (no-op). The stamp is cleared BEFORE any pipeline release; a
+  // resource whose stamp cannot be cleared (frozen) retires its page and keeps
+  // the pipeline binding, so the stamp never points at a freed texture.
+  function releaseBootTexturePage(resource) {
+    if (!resource || (typeof resource !== 'object' && typeof resource !== 'function')) return false;
+    const page = resource.page !== undefined && resource.page !== null ? resource.page : resource.textureRef;
+    if (!Number.isInteger(page) || bootTexturePageOwners.get(page) !== resource) return false;
+    bootTexturePages.delete(page);
+    bootTexturePageOwners.delete(page);
+    if (bootTexturePageRetired.has(page)) return true;
+    let stampCleared = false;
+    try {
+      resource.textureRef = null;
+      resource.page = null;
+      stampCleared = resource.textureRef === null && resource.page === null;
+    } catch {
+      stampCleared = false;
+    }
+    if (!stampCleared) {
+      bootTexturePageRetired.add(page);
+      return true;
+    }
+    const pipeline = handle && handle.textureManager ? handle.textureManager : null;
+    let released = false;
+    if (pipeline) {
+      const releaseFn = typeof pipeline.releaseImageTexture === 'function'
+        ? pipeline.releaseImageTexture
+        : (typeof pipeline.releasePage === 'function' ? pipeline.releasePage : null);
+      if (releaseFn) {
+        try {
+          released = releaseFn.call(pipeline, page) !== false;
+        } catch {
+          released = false;
+        }
+      }
+    }
+    if (released && !bootPipelineTextureBound(pipeline, page)) {
+      bootTexturePageFree.push(page);
+    } else {
+      bootTexturePageRetired.add(page);
+    }
+    return true;
+  }
+
+  // Dispose-time release of every live boot page (best-effort): each page goes
+  // through the same pipeline-release + verified-free path as a prune release.
+  function releaseAllBootTexturePages() {
+    for (const resource of Array.from(bootTexturePageOwners.values())) {
+      releaseBootTexturePage(resource);
+    }
+    bootResourceKeyRefs.clear();
   }
 
   // Upload a decoded resource as a texture on an allocated page and stamp textureRef/page so
@@ -1524,6 +1642,11 @@ export function createAirGameBoot(input = {}) {
         wrap: 'clamp',
       });
     } catch (err) {
+      // The pipeline never registered the page; return it to the pool so a failed
+      // upload does not burn a page id.
+      if (!bootTexturePages.has(page) && !bootTexturePageRetired.has(page)) {
+        bootTexturePageFree.push(page);
+      }
       textureFailedResources.add(resource);
       textureFailuresTotal += 1;
       lastTextureError = errorMessage(err);
@@ -1532,6 +1655,7 @@ export function createAirGameBoot(input = {}) {
     resource.textureRef = page;
     resource.page = page;
     bootTexturePages.add(page);
+    bootTexturePageOwners.set(page, resource);
     textureUploadsTotal += 1;
     return true;
   }
@@ -1676,9 +1800,11 @@ export function createAirGameBoot(input = {}) {
       for (const key of [...ownedResourceKinds.keys()]) {
         if (ownedResourceKinds.get(key) !== 'svg') continue;
         if (svgRegistry.resourceMap.has(key)) continue;
+        const prunedResource = syncedResources.get(key);
         if (resourceTargetDelete(target, key)) resourceStats.removed += 1;
         ownedResourceKinds.delete(key);
         syncedResources.delete(key);
+        if (prunedResource) releaseBootResourceKey(prunedResource);
       }
     }
     const cache = doc && doc.imageCache instanceof Map
@@ -1687,6 +1813,30 @@ export function createAirGameBoot(input = {}) {
     const keepDoc = new Set();
     const srcs = refreshLiveDocImageSrcs();
     const base = srcs.size > 0 ? mediaBaseUrl() : '';
+    // M610: prune boot-owned document keys that this sync cannot keep BEFORE the
+    // insert loop, so their texture pages return to the pool and replacements in
+    // the same pass reuse them instead of minting fresh pages. The predicted keep
+    // set (every live src plus its resolved alias) is a superset of the loop's
+    // keep set, so pre-pruned keys are exactly the keys the post-loop prune below
+    // would remove anyway; keys the loop then fails to keep (cache miss, failed
+    // upload) are still pruned after the loop.
+    const predictedKeepDoc = new Set();
+    for (const src of srcs) {
+      predictedKeepDoc.add(src);
+      const resolved = base ? resolveDocumentImageUrl(src, base) : '';
+      const effectiveResolved = resolved || src;
+      if (effectiveResolved && effectiveResolved !== src) predictedKeepDoc.add(effectiveResolved);
+    }
+    for (const key of [...ownedResourceKinds.keys()]) {
+      const kind = ownedResourceKinds.get(key);
+      if (kind !== 'doc' && kind !== 'doc-alias') continue;
+      if (predictedKeepDoc.has(key)) continue;
+      const prunedResource = syncedResources.get(key);
+      if (resourceTargetDelete(target, key)) resourceStats.removed += 1;
+      ownedResourceKinds.delete(key);
+      syncedResources.delete(key);
+      if (prunedResource) releaseBootResourceKey(prunedResource);
+    }
     for (const src of srcs) {
       const resolved = base ? resolveDocumentImageUrl(src, base) : '';
       const effectiveResolved = resolved || src;
@@ -1740,9 +1890,11 @@ export function createAirGameBoot(input = {}) {
       const kind = ownedResourceKinds.get(key);
       if (kind !== 'doc' && kind !== 'doc-alias') continue;
       if (keepDoc.has(key)) continue;
+      const prunedResource = syncedResources.get(key);
       if (resourceTargetDelete(target, key)) resourceStats.removed += 1;
       ownedResourceKinds.delete(key);
       syncedResources.delete(key);
+      if (prunedResource) releaseBootResourceKey(prunedResource);
     }
   }
 
@@ -1815,7 +1967,13 @@ export function createAirGameBoot(input = {}) {
         uploaded: textureUploadsTotal,
         failed: textureFailuresTotal,
         lastError: lastTextureError,
+        // M610: `pages` is the LIVE boot-owned page count (M566 counted pages ever
+        // allocated); poolFree/poolRetired/reused/highWater expose the pool state.
         pages: bootTexturePages.size,
+        poolFree: bootTexturePageFree.length,
+        poolRetired: bootTexturePageRetired.size,
+        reused: bootTexturePageReusesTotal,
+        highWater: bootTexturePageNext === 0 ? 0 : bootTexturePageNext - (IMAGE_PAGE_BASE + 0x10000),
       },
     };
   }
@@ -2590,8 +2748,13 @@ export function createAirGameBoot(input = {}) {
     ownedResourceKinds.clear();
     syncedResources.clear();
     invalidateMediaBaseUrlCache();
+    releaseAllBootTexturePages();
     bootTexturePageNext = 0;
     bootTexturePages.clear();
+    bootTexturePageOwners.clear();
+    bootTexturePageFree.length = 0;
+    bootTexturePageRetired.clear();
+    bootTexturePageReusesTotal = 0;
     if (docImageLoader) {
       const loader = docImageLoader;
       docImageLoader = null;
