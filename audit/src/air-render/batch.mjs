@@ -24,12 +24,17 @@
  * - 阴影对象 `{ blur, spread, offsetX/offsetY 或 x/y, inset }` 通过 `resolveShadowEncoding` 映射到
  *   INSTANCE_FLAGS 与 aExtra；`aParams.w` 只允许低 7 位 INSTANCE_FLAGS，禁止把 style-contract
  *   `STYLE_U32.FLAGS` 原样拷入（见 shaders.mjs 说明与 sanitizeInstanceFlags）。
- * - 文本描边（M613）：GLYPH spec 携带 `textStroke: { width, color }`（air-font
+ * - 文本描边（M613；M629 收紧）：GLYPH spec 携带 `textStroke: { width, color }`（air-font
  *   emitGlyphQuads 的规范形，或 `{ widthPx, color }`）时置 FLAG_GLYPH_STROKE，
  *   `aExtra = [width, sdfRadiusPx (默认 1.5), 0, 0]`，`aBorderColor` 取描边色。
- *   无描边 / width<=0 / 非有限 spec 保持旧行为（无标志位、aExtra 全零）。
- *   spec 级 `strokeWidth`/`strokeColor`（及 `sdfRadiusPx`）别名等价。非 GLYPH
- *   kind 携带 textStroke 时忽略，不置位。
+ *   无描边 / width<=0 / 非有限 / 描边 alpha<=0 spec 保持旧行为（无标志位、aExtra 全零），
+ *   与 air-font `normalizeTextStrokeInput` 同口径（alpha 0 描边不绘制）。
+ *   spec 级 `strokeWidth`/`strokeColor`（及 `sdfRadiusPx`）别名等价，但只有有限正数
+ *   平面 width 才覆盖盒内 width；平面 width 为 0/NaN/Inf/负数时回退盒内 width，
+ *   两者皆无效才无描边。width/sdfRadius 钳制到 MAX_TEXT_STROKE_WIDTH_PX，
+ *   避免 1e9/Infinity 写入 Float32 实例缓冲。非 GLYPH kind 携带 textStroke 时忽略，不置位。
+ * - 渐变重复（M629）：`gradient.repeating === true`（或 spec 级 `repeating`）在显式
+ *   `aExtra` 路径同样置 GRADIENT_REPEAT；此前该路径直接透传 aExtra 而丢标志位。
  */
 
 import {
@@ -51,6 +56,8 @@ function attribOffset(name) {
   if (!found) throw new Error(`air-render: missing contract attribute ${name}`);
   return found.offsetFloats;
 }
+
+export const MAX_TEXT_STROKE_WIDTH_PX = 1024;
 
 const OFF_PARAMS = attribOffset('aParams');
 const DEFAULT_GRAD_KEY = Object.freeze({ defaultGradTable: true });
@@ -698,6 +705,13 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
   let radialUV = null;
 
   if (explicitAExtra) {
+    // M629: explicit aExtra bypassed the gradient-kind branches below, so a
+    // repeating-gradient spec arriving with pre-packed slots silently lost
+    // GRADIENT_REPEAT. Honor the declaration on this path too (slots unchanged).
+    if ((kind === RENDER_KIND.LINEAR_GRAD || kind === RENDER_KIND.RADIAL_GRAD)
+      && ((gradientSpec && gradientSpec.repeating === true) || pick('repeating') === true)) {
+      flags |= INSTANCE_FLAGS.GRADIENT_REPEAT;
+    }
     aExtra = readVec4(explicitAExtra, [0, 0, 0, 0]);
   } else if ((flags & (INSTANCE_FLAGS.OUTER_SHADOW | INSTANCE_FLAGS.INSET_SHADOW)) !== 0) {
     if (shadowEncoding) {
@@ -847,30 +861,51 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
   // M613 text-stroke: GLYPH-only. Spec forms: textStroke {width|widthPx, color},
   // or flat strokeWidth/strokeColor (+ optional sdfRadiusPx on either shape).
   // Invalid width/color leaves the instance exactly as before (no flag).
+  // M629: alpha<=0 stroke color matches air-font normalizeTextStrokeInput (no
+  // flag); a flat width only wins when finite and positive (0/NaN/Infinity fall
+  // back to the box width); widths clamp to MAX_TEXT_STROKE_WIDTH_PX so a huge
+  // input cannot overflow the Float32 instance slot; hostile getters degrade
+  // to "no stroke" instead of throwing out of field construction.
   if (kind === RENDER_KIND.GLYPH) {
     const tsOuter = hasOwn(spec, 'textStroke') && spec.textStroke !== undefined ? spec.textStroke : undefined;
     const tsInner = inner && typeof inner === 'object' && hasOwn(inner, 'textStroke') ? inner.textStroke : undefined;
     const tsBox = tsOuter !== undefined && tsOuter !== null && typeof tsOuter === 'object' && !Array.isArray(tsOuter)
       ? tsOuter
       : (tsInner !== undefined && tsInner !== null && typeof tsInner === 'object' && !Array.isArray(tsInner) ? tsInner : null);
-    const widthRaw = pick('strokeWidth') !== undefined ? pick('strokeWidth')
-      : (tsBox ? (tsBox.width !== undefined ? tsBox.width : tsBox.widthPx) : undefined);
-    const strokeW = widthRaw !== undefined ? finiteOr(widthRaw, 0) : 0;
+    const readBoxWidth = () => {
+      if (!tsBox) return undefined;
+      try {
+        return tsBox.width !== undefined ? tsBox.width : tsBox.widthPx;
+      } catch (_e) { return undefined; }
+    };
+    const flatWidth = pick('strokeWidth');
+    const flatW = flatWidth !== undefined ? finiteOr(flatWidth, 0) : 0;
+    const boxWidthRaw = readBoxWidth();
+    const boxW = boxWidthRaw !== undefined ? finiteOr(boxWidthRaw, 0) : 0;
+    const strokeW = flatW > 0 && Number.isFinite(flatW) ? flatW : boxW;
     if (strokeW > 0 && Number.isFinite(strokeW)) {
       let strokeColorRaw = pick('strokeColor');
-      if (strokeColorRaw === undefined && tsBox) strokeColorRaw = tsBox.color;
-      if (strokeColorRaw === undefined && tsBox) strokeColorRaw = tsBox.strokeColor;
+      if (strokeColorRaw === undefined && tsBox) {
+        try { strokeColorRaw = tsBox.color; } catch (_e) { strokeColorRaw = undefined; }
+      }
+      if (strokeColorRaw === undefined && tsBox) {
+        try { strokeColorRaw = tsBox.strokeColor; } catch (_e) { strokeColorRaw = undefined; }
+      }
       let strokeColor = null;
       if (strokeColorRaw !== undefined && strokeColorRaw !== null) {
         try { strokeColor = parseColor(strokeColorRaw); } catch (_e) { strokeColor = null; }
       }
-      if (strokeColor) {
+      if (strokeColor && strokeColor[3] > 0) {
         let radiusRaw = pick('sdfRadiusPx');
-        if (radiusRaw === undefined && tsBox) radiusRaw = tsBox.sdfRadiusPx;
-        if (radiusRaw === undefined && tsBox) radiusRaw = tsBox.sdfRadius;
-        const sdfRadius = Math.max(0.0001, finiteOr(radiusRaw, 1.5));
+        if (radiusRaw === undefined && tsBox) {
+          try { radiusRaw = tsBox.sdfRadiusPx; } catch (_e) { radiusRaw = undefined; }
+        }
+        if (radiusRaw === undefined && tsBox) {
+          try { radiusRaw = tsBox.sdfRadius; } catch (_e) { radiusRaw = undefined; }
+        }
+        const sdfRadius = Math.min(MAX_TEXT_STROKE_WIDTH_PX, Math.max(0.0001, finiteOr(radiusRaw, 1.5)));
         flags |= INSTANCE_FLAGS.GLYPH_STROKE;
-        aExtra = [strokeW, sdfRadius, 0, 0];
+        aExtra = [Math.min(strokeW, MAX_TEXT_STROKE_WIDTH_PX), sdfRadius, 0, 0];
         aBorderColor = strokeColor;
       }
     }
