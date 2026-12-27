@@ -21,6 +21,7 @@ import {
   toFiniteNumber,
   resolveCssVars,
   evaluateCalc,
+  missingCalcBase,
 } from './values.mjs';
 
 export {
@@ -148,10 +149,11 @@ function parseStopPositionToken(token, label) {
 // Resolve one deferred ('calc') stop position to pixels along the gradient
 // line. `len` is the gradient-line length: percentages (including bare
 // `N%`/`Npx` results of var()/calc() resolution) resolve against it, while
-// em/rem/vw/vh terms inside calc() use the caller's ctx bases (falling
-// back to air-style defaults 16px fonts / 0 viewport when unset, matching
-// evaluateCalc). A calc() that yields a bare number (e.g. calc(30)) is not
-// a valid stop position and throws.
+// em/rem/vw/vh terms use the caller's ctx bases. A term whose base was not
+// supplied throws, aligned with the var()-bare path below and with
+// parseLengthPx (M802 round 2, rev-m802-r1 p2-2); evaluateCalc no longer
+// invents 16px fonts or a 0 viewport. A calc() that yields a bare number
+// (e.g. calc(30)) is not a valid stop position and throws.
 function resolveCalcStopPx(entry, len, ctx, label) {
   let tok = String(entry.posRaw || '').trim();
   const context = ctx || {};
@@ -170,7 +172,12 @@ function resolveCalcStopPx(entry, len, ctx, label) {
   const pxm = STOP_PX_RE.exec(tok);
   if (pxm) return toFiniteNumber(pxm[1], `${label} stop position`);
   if (MATH_FN_RE.test(tok)) {
-    const res = evaluateCalc(tok, { ...context, percentBase: len, percentBasePx: len });
+    const calcCtx = { ...context, percentBase: len, percentBasePx: len };
+    const missing = missingCalcBase(tok, calcCtx);
+    if (missing) {
+      throw new RangeError(`${label}: stop position '${entry.posRaw}' ${missing.unit} term requires ctx.${missing.ctxName}`);
+    }
+    const res = evaluateCalc(tok, calcCtx);
     if (res && res.unit === 'px' && Number.isFinite(res.value)) return res.value;
     throw new RangeError(`${label}: unsupported calc stop position '${entry.posRaw}' (expected a length or percentage along the gradient line)`);
   }
@@ -179,11 +186,17 @@ function resolveCalcStopPx(entry, len, ctx, label) {
     const num = toFiniteNumber(lenMatch[1], `${label} stop position`);
     const unit = lenMatch[2].toLowerCase();
     if (unit === 'em') {
-      const fs = typeof context.fontSizePx === 'number' ? context.fontSizePx : (typeof context.parentFontSize === 'number' ? context.parentFontSize : 16);
+      const fs = typeof context.fontSizePx === 'number' && Number.isFinite(context.fontSizePx)
+        ? context.fontSizePx
+        : (typeof context.parentFontSize === 'number' && Number.isFinite(context.parentFontSize) ? context.parentFontSize : null);
+      if (fs === null) throw new RangeError(`${label}: stop position '${entry.posRaw}' requires ctx.fontSizePx`);
       return num * fs;
     }
     if (unit === 'rem') {
-      const rs = typeof context.rootPx === 'number' ? context.rootPx : (typeof context.rootFontSize === 'number' ? context.rootFontSize : 16);
+      const rs = typeof context.rootPx === 'number' && Number.isFinite(context.rootPx)
+        ? context.rootPx
+        : (typeof context.rootFontSize === 'number' && Number.isFinite(context.rootFontSize) ? context.rootFontSize : null);
+      if (rs === null) throw new RangeError(`${label}: stop position '${entry.posRaw}' requires ctx.rootPx`);
       return num * rs;
     }
     if (unit === 'vw' || unit === 'vh') {

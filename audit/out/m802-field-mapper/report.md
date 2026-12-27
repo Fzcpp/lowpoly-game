@@ -54,8 +54,53 @@ Node) found three concrete in-scope gaps; all are fixed here. Scope:
    through to `parseColor`; bare-number math rejects. Values match
    air-style `parseShadowList` with an equivalent `lengthCtx`
    (e.g. `calc(1em)` → 16 at 16px, `calc(5% + 2px)` → 12 at base 200).
-   Percent lengths without a base keep throwing `percentBasePx`
-   (air-style returns null without a `lengthCtx`).
+   Percent lengths without a base throw (bare `10%` via `percentBasePx`;
+   calc() forms via the per-term gate in the round-2 section below;
+   air-style returns null without a `lengthCtx`).
+
+## Round-2 fixes for rev-m802-r1 findings (p2-1…p2-5)
+
+Round 1 shipped air-style's default-filling bases verbatim (fonts 16,
+viewport 0, `%` falls back to vw). That is safe in air-style, whose
+callers gate on a `lengthCtx` and which returns null on failure, but it
+broke field-mapper's own throwing bare-token contract: any unrelated
+base in a partial ctx silently zero-filled the rest (e.g.
+`calc(50% + 10px)` with only `fontSizePx` → 10, box-shadow `calc(1em)`
+with `{}` → 16). All five p2 findings are addressed:
+
+- **p2-1/p2-3 (one root cause)** — `evaluateCalc` now fails with null
+  when any term needs a base the caller did not supply (tracked by the
+  new exported `missingCalcBase` helper); `%` needs `percentBasePx`
+  explicitly (no vw fallback). px-only expressions need no base and
+  evaluate anywhere (`parseLengthPx('calc(2px + 3px)')` → 5 with no
+  ctx). `parseLengthPx` drops its any-base opt-in gate: a missing
+  needed base throws the same `ctx.<base>` error family as the bare
+  tokens (`%`→`percentBasePx`, em→`fontSizePx`, rem→`rootPx`,
+  vw→`viewportWidthPx`, vh→`viewportHeightPx`). The box-shadow math
+  branch surfaces the null as its existing math-length throw, so the
+  report's percent-throw claim now holds for calc() forms too.
+- **p2-2** — Gradient deferred positions align with the var()-bare
+  path: `calc(2vw)`/`calc(1em)` without the viewport/font base throw
+  `ctx.viewportWidthPx`/`ctx.fontSizePx` instead of resolving to 0/16;
+  `%`/`px` terms still resolve against the gradient-line length with no
+  ctx bases, and supplied bases resolve exactly as before. The
+  var()-bare em/rem defaults (16) are removed for the same reason.
+- **p2-4** — The stale vec-layout comment (bare-number result "falls
+  through to the color path") corrected to describe the actual throw.
+- **p2-5** — `evaluateCalc` caps nesting at 128 (parentheses and math
+  functions); deeper input returns null so callers apply their clean
+  throws instead of leaking a stack-overflow RangeError. Air-style has
+  no cap and still RangeErrors on the same input — a deliberate,
+  documented divergence (5000-deep probe pinned in tests).
+
+Parity note: with every base supplied, field-mapper `evaluateCalc`
+still matches air-style exactly (shared-expression test unchanged in
+results, now with all bases explicit). With bases absent the two
+diverge deliberately — air-style invents 16px fonts/0 viewport/vw-%
+and field-mapper fails — pinned by
+`evaluateCalc('calc(2em + 1rem)', {viewport}) === null` vs air `48`.
+Color-mix percentages are unaffected: they evaluate with an explicit
+`percentBase: 100` and percentage-only terms (guard unchanged).
 
 Probed and deliberately left as-is: `opacity: calc(50%)` (no air-style
 `parseOpacity` oracle; field-mapper keeps throwing), gradient angle
@@ -65,10 +110,10 @@ mission's focused scope).
 
 ## Verification (Node v24.15.0, this worktree)
 
-- `node --test test/field-mapper/*.test.mjs` — **75/75 pass, exit 0**
-  (64 before + 11 new `m802-calc-var-positions.test.mjs` tests; the
-  updated `parseLengthPx` calc assertion in `style-to-slots.test.mjs`
-  included).
+- `node --test test/field-mapper/*.test.mjs` — **79/79 pass, exit 0**
+  (64 before + 11 round-1 + 4 round-2 `m802-calc-var-positions.test.mjs`
+  tests; the updated `parseLengthPx` calc assertions in
+  `style-to-slots.test.mjs` and the M802 test included).
 - Neighbours sharing the oracle/consumers:
   `test/browser-adapter/*.test.mjs` +
   `test/air-style/m739-color-mix-clip-path.test.mjs` +

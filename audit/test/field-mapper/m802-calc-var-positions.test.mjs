@@ -33,7 +33,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { parseColor, parseLengthPx, evaluateCalc } from '../../src/field-mapper/values.mjs';
+import { parseColor, parseLengthPx, evaluateCalc, missingCalcBase } from '../../src/field-mapper/values.mjs';
 import { parseColor as parseAirStyleColor, parseShadowList as parseAirShadowList, evaluateCalc as evaluateAirCalc } from '../../src/air-style/values.mjs';
 import { parseLinearGradient, packLinearGradientRow, linearGradientSpec, GradientParamTable } from '../../src/field-mapper/gradient-params.mjs';
 import { GRADIENT_SLOTS } from '../../prototypes/batch/param-table.mjs';
@@ -54,7 +54,10 @@ function assertMixParityWithAirStyle(css) {
 }
 
 test('M802 evaluateCalc mirrors air-style evaluateCalc on shared expressions', () => {
-  const vp = { viewport: { width: 800, height: 2000 } };
+  // Every base supplied: air-style's default-filling and field-mapper's
+  // per-term gating agree. With bases absent they diverge deliberately —
+  // pinned in the round-2 test below.
+  const vp = { viewport: { width: 800, height: 2000 }, parentFontSize: 16, rootFontSize: 16, percentBase: 800 };
   for (const expr of [
     'calc(10px + 2px)', 'calc((2px + 3px) * 2 - 4px)', 'calc(2 * 3)',
     'calc(10px / 2)', 'calc(2em + 1rem)', 'calc(1vw + 2vh)', 'calc(50% - 10px)',
@@ -129,19 +132,94 @@ test('M802 calc() inside color channels still rejects in both parsers', () => {
   }
 });
 
-test('M802 parseLengthPx evaluates calc() only with an explicit base', () => {
+test('M802 parseLengthPx evaluates calc() per-term against supplied bases', () => {
   assert.equal(parseLengthPx('calc(100% - 10px)', { percentBasePx: 200 }), 190);
   assert.equal(parseLengthPx('calc(2px + 3px)', { fontSizePx: 16 }), 5);
   assert.equal(parseLengthPx('calc(1em + 1rem)', { fontSizePx: 10, rootPx: 20 }), 30);
   assert.equal(parseLengthPx('min(10px, 20px)', { percentBasePx: 100 }), 10);
   assert.equal(parseLengthPx('calc(var(--w) + 10px)', { vars: { '--w': '25%' }, percentBasePx: 400 }), 110);
   // Bare calls (no bases) keep the historical throwing contract.
-  assert.throws(() => parseLengthPx('calc(100% - 10px)'), /calc\(\)/);
-  assert.throws(() => parseLengthPx('calc(2px + 3px)'), /calc\(\)/);
+  assert.throws(() => parseLengthPx('calc(100% - 10px)'), /percentBasePx/);
   assert.throws(() => parseLengthPx('calc(30)'), /calc\(\)/);
   assert.throws(() => parseLengthPx('calc(30)', { percentBasePx: 100 }), /calc\(\)/, 'bare-number calc is not a length');
   // A caller-supplied resolveCalc still wins.
   assert.equal(parseLengthPx('calc(2px + 3px)', { resolveCalc: () => '42px' }), 42);
+});
+
+test('M802 round 2: calc() never invents an unsupplied base (p2-1/p2-3)', () => {
+  // One unrelated base must not unlock terms that need another base; the
+  // calc() forms used to zero-fill (50% -> 0, 1em -> 16) instead of
+  // throwing like the bare-token paths do.
+  assert.throws(() => parseLengthPx('calc(50% + 10px)', { fontSizePx: 16 }), /ctx\.percentBasePx/);
+  assert.throws(() => parseLengthPx('calc(1rem)', { fontSizePx: 16 }), /ctx\.rootPx/);
+  assert.throws(() => parseLengthPx('calc(1em)', { percentBasePx: 200 }), /ctx\.fontSizePx/);
+  assert.throws(() => parseLengthPx('calc(1vw)', { percentBasePx: 200 }), /ctx\.viewportWidthPx/);
+  assert.throws(() => parseLengthPx('calc(1vh)', { percentBasePx: 200 }), /ctx\.viewportHeightPx/);
+  // px-only expressions need no base at all.
+  assert.equal(parseLengthPx('calc(2px + 3px)'), 5);
+  assert.deepEqual(evaluateCalc('calc(2px + 3px)', {}), { value: 5, unit: 'px' });
+  // Direct evaluator: absent base fails with null; % has no vw fallback.
+  assert.equal(evaluateCalc('calc(1em)', {}), null);
+  assert.equal(evaluateCalc('calc(50%)', { viewportWidthPx: 800 }), null);
+  assert.deepEqual(evaluateCalc('calc(50%)', { percentBasePx: 200 }), { value: 100, unit: 'px' });
+  assert.deepEqual(missingCalcBase('calc(1em + 5%)', { fontSizePx: 16 }), { unit: '%', ctxName: 'percentBasePx' });
+  assert.equal(missingCalcBase('calc(2px + 3px)', {}), null);
+  // The shared-expressions parity test above runs with every base supplied,
+  // so air-style's default-filling still matches there; with only a
+  // viewport the font terms now diverge deliberately (air invents 16px).
+  assert.equal(evaluateCalc('calc(2em + 1rem)', { viewport: { width: 800, height: 2000 } }), null);
+  assert.deepEqual(evaluateAirCalc('calc(2em + 1rem)', { viewport: { width: 800, height: 2000 } }), { value: 48, unit: 'px' });
+});
+
+test('M802 round 2: box-shadow calc() terms without a base reject (p2-1)', () => {
+  const desc = getCssFieldDescriptor('box-shadow');
+  assert.deepEqual(desc.transformValue('calc(2px + 3px) 4px red', {}), [
+    { offsetX: 5, offsetY: 4, blur: 0, spread: 0, color: [1, 0, 0, 1], inset: false },
+  ]);
+  assert.throws(() => desc.transformValue('calc(5% + 2px) 2px red', {}), /calc\(5% \+ 2px\)/);
+  assert.throws(() => desc.transformValue('calc(1em) 2px red', {}), /calc\(1em\)/);
+  assert.throws(() => desc.transformValue('calc(1vw) 2px red', {}), /calc\(1vw\)/);
+  assert.throws(() => desc.transformValue('calc(50%) 2px red', { fontSizePx: 16 }), /calc\(50%\)/);
+  assert.throws(() => desc.transformValue('calc(50%) 2px red', { viewportWidthPx: 800 }), /calc\(50%\)/);
+  assert.equal(desc.transformValue('calc(5% + 2px) 2px red', { percentBasePx: 200 })[0].offsetX, 12);
+});
+
+test('M802 round 2: gradient calc() stops throw on missing bases like var() stops (p2-2)', () => {
+  const at = (css, opts) => linearGradientSpec(css, null, opts).stops.map((s) => s.pos);
+  assert.throws(
+    () => at('linear-gradient(90deg, red calc(2vw), blue)', { box: [100, 100] }),
+    /ctx\.viewportWidthPx/,
+  );
+  assert.throws(
+    () => at('linear-gradient(90deg, red calc(1em), blue)', { box: [100, 100] }),
+    /ctx\.fontSizePx/,
+  );
+  // Same material outcomes for calc() and var() spellings of one value.
+  assert.throws(
+    () => at('linear-gradient(90deg, red var(--p), blue)', { box: [100, 100], ctx: { vars: { '--p': '2vw' } } }),
+    /viewport base/,
+  );
+  assert.deepEqual(
+    at('linear-gradient(90deg, red calc(2vw), blue)', { box: [100, 100], ctx: { viewportWidthPx: 800 } }),
+    [16, 100],
+  );
+  assert.deepEqual(
+    at('linear-gradient(90deg, red calc(50%), blue)', { box: [100, 100] }),
+    [50, 100],
+  );
+  assert.throws(
+    () => at('linear-gradient(90deg, red var(--p), blue)', { box: [100, 100], ctx: { vars: { '--p': '1em' } } }),
+    /ctx\.fontSizePx/,
+  );
+});
+
+test('M802 round 2: evaluateCalc depth-caps deep nesting instead of overflowing (p2-5)', () => {
+  const deep = `calc(${'('.repeat(5000)}1px${')'.repeat(5000)})`;
+  assert.equal(evaluateCalc(deep, {}), null);
+  const shallow = `calc(${'('.repeat(20)}1px${')'.repeat(20)})`;
+  assert.deepEqual(evaluateCalc(shallow, {}), { value: 1, unit: 'px' });
+  // Callers surface the null as their usual clean throw, not a RangeError.
+  assert.throws(() => parseLengthPx(deep), /length: unresolved calc\(\)/);
 });
 
 test('M802 gradient calc stop positions resolve against the gradient-line length', () => {

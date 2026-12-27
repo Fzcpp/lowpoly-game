@@ -11,6 +11,7 @@ export {
   parseColorAlpha,
   resolveCssVars,
   evaluateCalc,
+  missingCalcBase,
   parseLengthPx,
   parseOpacity,
   normalizeCssPropertyName,

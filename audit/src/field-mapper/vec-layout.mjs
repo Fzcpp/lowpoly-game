@@ -989,9 +989,9 @@ addDesc(makeDescriptor({
         }
         if (/^(?:calc|clamp|min|max)\(/i.test(tok)) {
           // Math length tokens (M802): evaluate against the ctx bases.
-          // A bare-number result (calc(30)) is not a length and falls
-          // through to the color path, which rejects it as an unknown
-          // color — mirroring air-style parseShadowList returning null.
+          // evaluateCalc fails (null) on a bare-number result (calc(30))
+          // and on any term whose base was not supplied; both reject here
+          // with a math-length error rather than misrouting to parseColor.
           const res = evaluateCalc(tok, ctx || {});
           if (res && res.unit === 'px' && Number.isFinite(res.value)) {
             lengths.push(res.value === 0 ? 0 : res.value);

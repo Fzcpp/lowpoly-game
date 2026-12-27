@@ -611,25 +611,67 @@ export function splitWhitespaceTopLevel(input) {
 // be a percentage (unitless factors allowed) and reports the value in
 // percent units (percentBasePx ignored for the dimension check but still
 // used as the % scale, mirroring air-style's percentBase: 100 evaluation).
+// Base handling deliberately diverges from air-style defaults (M802
+// round 2, rev-m802-r1 p2-1/p2-2/p2-3): air-style invents 16px fonts,
+// a 0 viewport and % falls back to vw, which is safe there because its
+// callers gate on a lengthCtx and it returns null on failure.
+// Field-mapper's bare-token contract instead throws when a required base
+// is absent (`1em` needs ctx.fontSizePx, `5%` needs ctx.percentBasePx),
+// so evaluateCalc keeps absent bases as null and fails (null) when any
+// term needs an unsupplied base — including `%` without a percent base
+// (no vw fallback). px-only expressions need no base and always evaluate.
+// Nesting deeper than CALC_MAX_DEPTH also fails with null instead of
+// overflowing the stack (p2-5; air-style has no cap and RangeErrors).
+const CALC_MAX_DEPTH = 128;
+
 function mathContextFrom(ctx) {
   const c = ctx && typeof ctx === 'object' ? ctx : {};
   const num = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
   return {
-    parentFontSize: num(c.parentFontSize) ?? num(c.fontSizePx) ?? 16,
-    rootFontSize: num(c.rootFontSize) ?? num(c.rootPx) ?? 16,
-    vw: num(c.viewportWidthPx) ?? num(c.viewportWidth) ?? num(c.viewport?.width) ?? 0,
-    vh: num(c.viewportHeightPx) ?? num(c.viewportHeight) ?? num(c.viewport?.height) ?? 0,
-    percentBase: num(c.percentBasePx) ?? num(c.percentBase) ?? null,
+    parentFontSize: num(c.parentFontSize) ?? num(c.fontSizePx),
+    rootFontSize: num(c.rootFontSize) ?? num(c.rootPx),
+    vw: num(c.viewportWidthPx) ?? num(c.viewportWidth) ?? num(c.viewport?.width),
+    vh: num(c.viewportHeightPx) ?? num(c.viewportHeight) ?? num(c.viewport?.height),
+    percentBase: num(c.percentBasePx) ?? num(c.percentBase),
   };
+}
+
+const CALC_TERM_UNIT_RE = /(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?(%|px|em|rem|vw|vh)(?![a-z%])/gi;
+
+// First calc() term whose base was not supplied in ctx, as
+// { unit, ctxName } (field-mapper ctx spelling), or null when every
+// dimensioned term has its base. px terms need no base.
+export function missingCalcBase(text, ctx) {
+  if (typeof text !== 'string' || !text) return null;
+  const bases = mathContextFrom(ctx);
+  const needed = {
+    '%': [bases.percentBase, 'percentBasePx'],
+    em: [bases.parentFontSize, 'fontSizePx'],
+    rem: [bases.rootFontSize, 'rootPx'],
+    vw: [bases.vw, 'viewportWidthPx'],
+    vh: [bases.vh, 'viewportHeightPx'],
+  };
+  CALC_TERM_UNIT_RE.lastIndex = 0;
+  let m;
+  while ((m = CALC_TERM_UNIT_RE.exec(text)) !== null) {
+    const unit = m[1].toLowerCase();
+    if (unit === 'px') continue;
+    const [base, ctxName] = needed[unit];
+    if (base === null) return { unit, ctxName };
+  }
+  return null;
 }
 
 export function evaluateCalc(text, ctx = {}) {
   if (typeof text !== 'string') return null;
   const source = text.trim();
   if (!source) return null;
+  // Per-term base gate (M802 round 2): fail rather than invent a base.
+  if (missingCalcBase(source, ctx)) return null;
   const bases = mathContextFrom(ctx);
-  const percentBase = bases.percentBase === null ? bases.vw : bases.percentBase;
+  const percentBase = bases.percentBase;
   let pos = 0;
+  let depth = 0;
   const n = source.length;
   const isDigit = (ch) => ch >= '0' && ch <= '9';
   const isAlpha = (ch) => (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z');
@@ -678,6 +720,8 @@ export function evaluateCalc(text, ctx = {}) {
     }
   };
   const parseFunction = () => {
+    depth += 1;
+    if (depth > CALC_MAX_DEPTH) return null;
     const nameStart = pos;
     while (pos < n && (isAlpha(source[pos]) || isDigit(source[pos]) || source[pos] === '_' || source[pos] === '-')) pos += 1;
     const name = source.slice(nameStart, pos).toLowerCase();
@@ -696,6 +740,7 @@ export function evaluateCalc(text, ctx = {}) {
       if (source[pos] === ')') { pos += 1; break; }
       return null;
     }
+    depth -= 1;
     if (name === 'calc') return args.length === 1 ? args[0] : null;
     if (name === 'clamp') {
       if (args.length !== 3) return null;
@@ -715,12 +760,15 @@ export function evaluateCalc(text, ctx = {}) {
     if (pos >= n) return null;
     const ch = source[pos];
     if (ch === '(') {
+      depth += 1;
+      if (depth > CALC_MAX_DEPTH) return null;
       pos += 1;
       const inner = parseSum();
       if (!inner) return null;
       skipWs();
       if (source[pos] !== ')') return null;
       pos += 1;
+      depth -= 1;
       return inner;
     }
     if (ch === '+' || ch === '-') { pos += 1; return parseNumberWithUnit(ch === '-' ? -1 : 1); }
@@ -1079,26 +1127,23 @@ export function parseLengthPx(raw, ctx, opts = {}) {
         const resolved = context.resolveCalc(text);
         return parseLengthPx(resolved, context, opts);
       }
-      // Opt-in evaluation (M802): only when the caller supplied an explicit
-      // resolution base in ctx/opts does the built-in evaluator run; bare
-      // calls keep the historical "requires pre-resolved computed px"
-      // error so existing strict consumers see no silent behaviour change.
-      const hasMathBase = [
-        context.percentBasePx, opts.percentBasePx,
-        context.fontSizePx, opts.fontSizePx, context.parentFontSize,
-        context.rootPx, opts.rootPx, context.rootFontSize,
-        context.viewportWidthPx, context.viewportWidth, context.viewport?.width,
-        context.viewportHeightPx, context.viewportHeight, context.viewport?.height,
-      ].some((v) => typeof v === 'number' && Number.isFinite(v));
-      if (hasMathBase) {
-        const res = evaluateCalc(text, { ...context, ...opts });
+      // Opt-in evaluation (M802 round 2): px-only expressions evaluate
+      // without any base; a term needing an unsupplied base (%, em, rem,
+      // vw, vh) keeps the historical throwing contract, mirroring the
+      // bare-token errors below. Any-base gating that zero-filled the
+      // remaining bases is gone (rev-m802-r1 p2-1/p2-3).
+      const mergedCtx = { ...context, ...opts };
+      const missing = missingCalcBase(text, mergedCtx);
+      if (!missing) {
+        const res = evaluateCalc(text, mergedCtx);
         if (res && res.unit === 'px' && Number.isFinite(res.value)) {
           if (opts.allowNegative === false && res.value < 0) {
             throw new RangeError(`${label}: negative length '${text}' is not allowed here`);
           }
           return res.value === 0 ? 0 : res.value;
         }
-        throw new Error(`${label}: unresolved ${text.split('(')[0]}() expression requires pre-resolved computed px (no eval): ${text}`);
+      } else if (missing.unit === '%' || missing.unit === 'em' || missing.unit === 'rem' || missing.unit === 'vw' || missing.unit === 'vh') {
+        throw new Error(`${label}: ${missing.unit} length in '${text}' requires ctx.${missing.ctxName}`);
       }
       throw new Error(`${label}: unresolved ${text.split('(')[0]}() expression requires pre-resolved computed px (no eval): ${text}`);
     }

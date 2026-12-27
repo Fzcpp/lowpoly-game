@@ -92,10 +92,10 @@ test('length parsing handles px, unitless, 0, %, em, rem and rejects missing con
   assert.throws(() => parseLengthPx('2em'), /fontSizePx/);
   assert.throws(() => parseLengthPx('1rem'), /rootPx/);
   assert.throws(() => parseLengthPx('auto'), /auto/);
-  // M802: calc() evaluates when the caller supplies a resolution base, and
-  // keeps the historical throwing contract on bare calls (no bases).
+  // M802: calc() evaluates per-term against supplied bases, and keeps the
+  // throwing contract when a needed base is absent (bare calls included).
   assert.equal(parseLengthPx('calc(100% - 10px)', { percentBasePx: 200 }), 190);
-  assert.throws(() => parseLengthPx('calc(100% - 10px)'), /calc\(\)/);
+  assert.throws(() => parseLengthPx('calc(100% - 10px)'), /percentBasePx/);
   assert.throws(() => parseLengthPx('var(--w)', {}), /var\(/);
   assert.throws(() => parseLengthPx('var(--w)', { vars: { '--w': '25%' } }), /percentBasePx/);
   assert.equal(parseLengthPx('var(--w)', { vars: { '--w': '25%' }, percentBasePx: 400 }), 100);
