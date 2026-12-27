@@ -26,6 +26,16 @@
 // regardless of the requested time (the silent graph has no playback
 // timeline); onended therefore fires while currentTime may still be earlier
 // than `when`. Callers must not rely on timeline-accurate end timing.
+//
+// Localized gaps implemented (M592): connect() also accepts an AudioParam
+// destination (recorded as a param edge, returns the param); osc/buffer-source
+// start/stop reject negative times; BufferSource.start() rejects a non-buffer
+// buffer shape; decodeAudioData rejects on a closed context through
+// errorCallback as well as the promise, and rejects non-finite / negative
+// byteLength views up front. Autoplay gating stays permissive by design:
+// contexts start `running` and start() is accepted while `suspended` — games
+// that gate playback on a user gesture call resume() themselves, and the shim
+// records the scheduling either way (see report).
 
 import { AIR_AUDIO_ERROR_CODES as CODES, createAirAudioError } from './errors.mjs';
 
@@ -99,6 +109,7 @@ function teardownConnections(context) {
       notifyDisconnect(node, dest);
     }
     node._connections.clear();
+    if (node._paramConnections) node._paramConnections.clear();
   }
   for (const node of nodes) {
     if (Array.isArray(node._inputs)) node._inputs.length = 0;
@@ -371,6 +382,21 @@ export class AudioNodeShim {
     // output/input selectors are accepted for signature compatibility but the
     // silent graph records a single edge per (source, destination) pair.
     void output; void input;
+    // Real WebAudio also allows connecting a node output into an AudioParam
+    // (e.g. an LFO oscillator -> gain.gain). The silent graph records that as
+    // a param edge and returns the param, mirroring the node-chain return.
+    if (destination instanceof AudioParamShim) {
+      assertContextOpen(this._context, 'connect', this._kind);
+      const owner = destination._owner;
+      if (owner && owner._context) assertContextOpen(owner._context, 'connect', this._kind);
+      assertSameContext(this, owner && isObjectLike(owner) ? owner : null, 'connect');
+      if (!this._paramConnections) this._paramConnections = new Set();
+      this._paramConnections.add(destination);
+      if (this._onConnect) {
+        try { this._onConnect(this, destination); } catch { /* graph recording stays fail-safe */ }
+      }
+      return destination;
+    }
     if (!isObjectLike(destination) || destination.__airAudio !== true) {
       throw createAirAudioError(TypeError, CODES.INVALID_NODE,
         'connect requires an audio node destination', { kind: this._kind });
@@ -407,6 +433,8 @@ export class AudioNodeShim {
       }
       this._connections.clear();
     }
+    // Param edges have no _inputs peer to clean; drop them with the node edges.
+    if (this._paramConnections) this._paramConnections.clear();
     return this;
   }
 
@@ -465,9 +493,9 @@ export class OscillatorNodeShim extends AudioNodeShim {
     }
     const t = when === undefined ? (this._context ? this._context.currentTime : 0)
       : coerceFinite(when);
-    if (t === null) {
+    if (t === null || t < 0) {
       throw createAirAudioError(TypeError, CODES.INVALID_ARGUMENT,
-        'oscillator start time must be finite', { kind: this.kind });
+        'oscillator start time must be finite and non-negative', { kind: this.kind });
     }
     this._started = true;
     this._startTime = t;
@@ -489,9 +517,9 @@ export class OscillatorNodeShim extends AudioNodeShim {
     }
     const t = when === undefined ? (this._context ? this._context.currentTime : 0)
       : coerceFinite(when);
-    if (t === null) {
+    if (t === null || t < 0) {
       throw createAirAudioError(TypeError, CODES.INVALID_ARGUMENT,
-        'oscillator stop time must be finite', { kind: this.kind });
+        'oscillator stop time must be finite and non-negative', { kind: this.kind });
     }
     this._stopped = true;
     this._stopTime = t;
@@ -521,6 +549,12 @@ export class OscillatorNodeShim extends AudioNodeShim {
     this._periodicWave = wave;
     return this;
   }
+}
+
+function isBufferLike(value) {
+  return Boolean(value) && typeof value === 'object'
+    && typeof value.duration === 'number' && Number.isFinite(value.duration)
+    && typeof value.getChannelData === 'function';
 }
 
 export class BufferSourceNodeShim extends AudioNodeShim {
@@ -554,13 +588,18 @@ export class BufferSourceNodeShim extends AudioNodeShim {
       throw createAirAudioError(Error, CODES.INVALID_STATE,
         'buffer source start() requires a buffer', { kind: this.kind });
     }
+    if (!isBufferLike(this.buffer)) {
+      throw createAirAudioError(Error, CODES.INVALID_STATE,
+        'buffer source start() requires a buffer with duration and getChannelData', { kind: this.kind });
+    }
     const t = when === undefined ? (this._context ? this._context.currentTime : 0)
       : coerceFinite(when);
     const off = offset === undefined ? 0 : coerceFinite(offset);
     const dur = duration === undefined ? null : coerceFinite(duration);
-    if (t === null || off === null || (duration !== undefined && dur === null)) {
+    if (t === null || t < 0 || off === null || off < 0
+      || (duration !== undefined && (dur === null || dur < 0))) {
       throw createAirAudioError(TypeError, CODES.INVALID_ARGUMENT,
-        'buffer source start times must be finite', { kind: this.kind });
+        'buffer source start times must be finite and non-negative', { kind: this.kind });
     }
     this._started = true;
     this._startTime = t;
@@ -584,9 +623,9 @@ export class BufferSourceNodeShim extends AudioNodeShim {
     }
     const t = when === undefined ? (this._context ? this._context.currentTime : 0)
       : coerceFinite(when);
-    if (t === null) {
+    if (t === null || t < 0) {
       throw createAirAudioError(TypeError, CODES.INVALID_ARGUMENT,
-        'buffer source stop time must be finite', { kind: this.kind });
+        'buffer source stop time must be finite and non-negative', { kind: this.kind });
     }
     this._stopped = true;
     this._stopTime = t;
@@ -1013,8 +1052,19 @@ export class AudioContextShim {
   }
 
   async decodeAudioData(data, successCallback, errorCallback) {
-    this._assertOpen('decodeAudioData');
-    if (!data || typeof data.byteLength !== 'number') {
+    // Closed-context failure takes the same callback channel as decode
+    // failures (legacy callers pass only errorCallback and ignore promises);
+    // the returned promise still rejects for modern callers.
+    if (this._state === 'closed') {
+      const err = createAirAudioError(Error, CODES.CLOSED,
+        'AudioContext.decodeAudioData called on a closed context', { method: 'decodeAudioData' });
+      if (typeof errorCallback === 'function') {
+        try { errorCallback(err); } catch { /* isolated */ }
+      }
+      throw err;
+    }
+    if (!data || typeof data.byteLength !== 'number'
+      || !Number.isFinite(data.byteLength) || data.byteLength < 0) {
       const err = createAirAudioError(TypeError, CODES.INVALID_ARGUMENT,
         'decodeAudioData requires an ArrayBuffer-like value with byteLength');
       if (typeof errorCallback === 'function') {
