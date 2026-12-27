@@ -143,18 +143,21 @@
  *     `style.transitions` / `style.transitionStyle.transitions` records from
  *     `transitionStyleOf(node, pseudo)` / `getTransitionStyle`). Covered paint properties mirror
  *     the animation sampler (`opacity`, `transform`, `color`, `background-color`, `border-color`,
- *     `border-width`, discrete `border-style`, `border-radius` lengths, discrete `visibility`,
- *     `box-shadow` layers) with the same premultiplied/discrete/visibility rules; color values
- *     carrying `currentColor` resolve per endpoint against that endpoint's animated `color`
- *     (two-pass eval, see `sampleAnimatedStyle`). Each track keeps old/new computed values,
- *     start time, duration/easing/delay; interrupting a running track retargets from its exact
- *     interpolated value at the interruption instant (CSS Transitions reversal adjustment is
- *     deliberately not modelled). Running tracks apply above the animation sampler (transitions
- *     composite after animations) and paint overrides identical to the computed endpoint are
- *     not materialized, so settled plans stay byte-identical to the static path. Plans with
- *     running tracks carry non-enumerable `AIR_PLAN_TRANSITION_META`; the registry also offers
- *     `pruneUnvisited(seen)` / `clear()` lifecycle hooks. Absent registry or clock leaves plans
- *     byte-identical and the registry untouched (plans without a clock never start tracks).
+ *     `border-width`, discrete `border-style`, `border-radius`, discrete `visibility`,
+ *     `box-shadow` layers) with the same premultiplied/discrete/visibility rules (`border-radius`
+ *     interpolates the full four-corner tuple; `border-width` keeps the scalar/uniform model).
+ *     Normalized transition endpoints are already-resolved color arrays; raw `currentColor`
+ *     tokens inside animated keyframes resolve via two-pass eval against the animated `color`
+ *     (see `sampleAnimatedStyle`). Each track keeps old/new computed values, start time,
+ *     duration/easing/delay; interrupting a running track retargets from its exact interpolated
+ *     value at the interruption instant (CSS Transitions reversal adjustment is deliberately not
+ *     modelled). Running tracks apply above the animation sampler (transitions composite after
+ *     animations) and settled tracks are dropped without overrides, so settled plans stay
+ *     byte-identical to the static path. Plans sampled with an active registry + clock carry
+ *     non-enumerable `AIR_PLAN_TRANSITION_META` (visit/start/retarget/settle counters and
+ *     `runningCount` for runtime frame drive); the registry also offers `pruneUnvisited(seen)` /
+ *     `clear()` lifecycle hooks. Absent registry or clock leaves plans byte-identical and the
+ *     registry untouched (plans without a clock never start tracks).
  *
  * `normalizeStyle(raw, sideTables, extras)` accepts an optional pre-fetched extras record directly.
  * Family-list fields win on pre-normalized input: a non-empty `fontFamilyList` (or `fontFamilyCss` when
@@ -2000,6 +2003,11 @@ function sampleRecordAtElapsed(spec, elapsedMs) {
  *     `visibility` (CSS rule: visible throughout any segment with a visible endpoint)
  *     returned as the `VISIBILITY` enum. Percentage lengths inside `box-shadow` values are
  *     invalid per CSS and reject the value (discrete/static fallback).
+ * M699 (F10): raw `currentColor` tokens in color-carrying declarations resolve against the
+ * element's animated `color` at the same instant (two-pass eval: `color` is sampled first, then
+ * `background-color`/`border-color`/`box-shadow` re-parse with that animated color). An animated
+ * `color` endpoint of `currentColor` itself resolves against the static style color (the cyclic
+ * reference is broken by construction).
  * Multiple comma-separated animations compose in order with later in-effect records winning
  * per property; when an in-effect record omits a 0% or 100% endpoint for a property, that
  * endpoint synthesizes from the underlying chain (lower in-effect records, else static style)
@@ -2116,16 +2124,19 @@ export function sampleAnimatedStyle(input = {}) {
     const parseFns = {
       opacity: parseAnimatedOpacity,
       transform: (raw) => parseAnimatedTransform(raw, transformCtx),
-      color: (raw) => parseAnimatedColor(raw, currentColor),
-      bgColor: (raw) => parseAnimatedColor(raw, currentColor),
-      borderColor: (raw) => parseAnimatedColor(raw, currentColor),
+      // M699 (F10): `color` itself never resolves `currentColor` against the animated value
+      // (cycle); the other color-carrying kinds read the pass-1 animated color via
+      // `rawEndpointColorFor` once `color` has been sampled below.
+      color: (raw) => parseAnimatedColor(raw, rawEndpointColorFor('color')),
+      bgColor: (raw) => parseAnimatedColor(raw, rawEndpointColorFor('bgColor')),
+      borderColor: (raw) => parseAnimatedColor(raw, rawEndpointColorFor('borderColor')),
       borderWidth: (raw) => parseAnimatedLengthPx(raw, lengthCtx),
       borderStyle: parseAnimatedBorderStyle,
       // M684: percentage radii are box-relative in CSS but the sampler has no box base;
       // fail closed (null -> property absent) instead of resolving against an unrelated base.
       radius: (raw) => (typeof raw === 'string' && raw.includes('%') ? null : parseAnimatedLengthPx(raw, lengthCtx)),
       visibility: parseAnimatedVisibility,
-      shadow: (raw) => parseAnimatedShadowLayers(raw, currentColor, lengthCtx),
+      shadow: (raw) => parseAnimatedShadowLayers(raw, rawEndpointColorFor('shadow'), lengthCtx),
     };
     const parseValue = parseFns[kind];
     let under = null;
@@ -2196,7 +2207,13 @@ export function sampleAnimatedStyle(input = {}) {
   const opacityVal = evalProperty('opacity');
   put('opacity', opacityVal !== null && opacityVal !== undefined ? clamp01(opacityVal) : opacityVal, false);
   put('transform', evalProperty('transform'), true);
-  put('color', evalProperty('color'), true);
+  // M699 (F10): two-pass eval — `color` first, then re-resolve color-carrying properties
+  // against that animated color. An absent/non-animating `color` keeps the static color.
+  const colorVal = evalProperty('color');
+  put('color', colorVal, true);
+  if (Array.isArray(colorVal)) {
+    currentColor = { r: colorVal[0], g: colorVal[1], b: colorVal[2], a: colorVal[3] };
+  }
   put('bgColor', evalProperty('bgColor'), true);
   put('borderColor', evalProperty('borderColor'), true);
   const borderWidthVal = evalProperty('borderWidth');
@@ -2215,6 +2232,493 @@ export function sampleAnimatedStyle(input = {}) {
   put('visibility', evalProperty('visibility'), false);
   put('shadowRef', evalProperty('shadow'), false);
   return out;
+}
+
+// ---------------------------------------------------------------------------
+// M699: CSS transition sampling registry (stateful across plans)
+// ---------------------------------------------------------------------------
+
+const TRANSITION_KINDS = Object.freeze([
+  'opacity', 'transform', 'color', 'bgColor', 'borderColor', 'borderWidth', 'borderStyle', 'radius', 'visibility', 'shadow',
+]);
+
+// CSS property names matched per sampled paint kind (mirrors the animation sampler's coverage).
+// Side longhands alias the shared single-color/scalar border model; custom properties never match.
+const TRANSITION_PROPERTY_ALIASES = Object.freeze({
+  opacity: Object.freeze(['opacity']),
+  transform: Object.freeze(['transform']),
+  color: Object.freeze(['color']),
+  bgColor: Object.freeze(['background-color', 'background']),
+  borderColor: Object.freeze([
+    'border-color', 'border', 'border-top-color', 'border-right-color', 'border-bottom-color', 'border-left-color',
+    'border-top', 'border-right', 'border-bottom', 'border-left',
+  ]),
+  borderWidth: Object.freeze([
+    'border-width', 'border', 'border-top-width', 'border-right-width', 'border-bottom-width', 'border-left-width',
+    'border-top', 'border-right', 'border-bottom', 'border-left',
+  ]),
+  borderStyle: Object.freeze([
+    'border-style', 'border', 'border-top-style', 'border-right-style', 'border-bottom-style', 'border-left-style',
+    'border-top', 'border-right', 'border-bottom', 'border-left',
+  ]),
+  radius: Object.freeze(['border-radius']),
+  visibility: Object.freeze(['visibility']),
+  shadow: Object.freeze(['box-shadow']),
+});
+
+function cloneTransitionShadowLayers(layers) {
+  if (!Array.isArray(layers)) return [];
+  return layers.map((layer) => ({
+    x: layer.x,
+    y: layer.y,
+    blur: layer.blur,
+    spread: layer.spread,
+    color: Array.isArray(layer.color) ? layer.color.slice() : [0, 0, 0, 0],
+    inset: layer.inset === true,
+  }));
+}
+
+function cloneTransitionValue(kind, value) {
+  if (kind === 'shadow') return cloneTransitionShadowLayers(value);
+  if (kind === 'transform' || kind === 'color' || kind === 'bgColor' || kind === 'borderColor' || kind === 'radius') {
+    return Array.isArray(value) ? value.slice() : value;
+  }
+  return value;
+}
+
+function transitionNumberArraysEqual(a, b) {
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function transitionShadowLayersEqual(a, b) {
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    const x = a[i];
+    const y = b[i];
+    if (!x || !y) return false;
+    if (x.x !== y.x || x.y !== y.y || x.blur !== y.blur || x.spread !== y.spread
+      || (x.inset === true) !== (y.inset === true)
+      || !transitionNumberArraysEqual(x.color, y.color)) return false;
+  }
+  return true;
+}
+
+function transitionValueEqual(kind, a, b) {
+  if (kind === 'shadow') return transitionShadowLayersEqual(a, b);
+  if (kind === 'transform' || kind === 'color' || kind === 'bgColor' || kind === 'borderColor' || kind === 'radius') {
+    return transitionNumberArraysEqual(a, b);
+  }
+  return a === b;
+}
+
+// Capture the paint-relevant computed values of a normalized style. Every endpoint is a fresh
+// value so registry snapshots never alias caller style objects.
+function captureTransitionComputed(style, sideTables) {
+  if (!style || typeof style !== 'object') return null;
+  const opacityRaw = Number(style.opacity);
+  const opacity = Number.isFinite(opacityRaw) ? clamp01(opacityRaw) : 1;
+  let matrix = null;
+  try {
+    if (style.transform !== undefined && style.transform !== null) matrix = normalizeMatrix(style.transform);
+    if (!matrix && style.transformRef !== undefined && style.transformRef !== null) {
+      matrix = normalizeMatrix(resolveSideRef(sideTables, 'transform', style.transformRef));
+    }
+  } catch (_transitionTransformError) {
+    matrix = null;
+  }
+  let borderWidth = Number(style.borderWidth);
+  if (!Number.isFinite(borderWidth)) {
+    const widths = normalizeSides4(style.borderWidths, ZERO4);
+    borderWidth = Math.max(widths[0], widths[1], widths[2], widths[3]);
+  }
+  borderWidth = Math.max(0, borderWidth);
+  let borderStyle = BORDER_STYLE.NONE;
+  if (typeof style.borderStyle === 'number' && Number.isFinite(style.borderStyle)) {
+    borderStyle = style.borderStyle;
+  } else if (typeof style.borderStyle === 'string') {
+    const low = style.borderStyle.trim().toLowerCase();
+    if (Object.prototype.hasOwnProperty.call(BORDER_STYLE_BY_NAME, low)) borderStyle = BORDER_STYLE_BY_NAME[low];
+  } else if (borderWidth > 0) {
+    borderStyle = BORDER_STYLE.SOLID;
+  }
+  let visibility = VISIBILITY.VISIBLE;
+  if (typeof style.visibility === 'number' && Number.isFinite(style.visibility)) {
+    visibility = style.visibility;
+  } else if (typeof style.visibility === 'string') {
+    const low = style.visibility.trim().toLowerCase();
+    if (Object.prototype.hasOwnProperty.call(VISIBILITY_BY_NAME, low)) visibility = VISIBILITY_BY_NAME[low];
+  }
+  let shadowRaw = null;
+  try {
+    shadowRaw = resolveSideRef(sideTables, 'shadow', style.shadowRef);
+  } catch (_transitionShadowError) {
+    shadowRaw = null;
+  }
+  const shadow = shadowRaw
+    ? cloneTransitionShadowLayers(normalizeShadows(shadowRaw).map((layer) => ({
+      x: finiteOr(layer.x, 0),
+      y: finiteOr(layer.y, 0),
+      blur: Math.max(0, finiteOr(layer.blur, 0)),
+      spread: finiteOr(layer.spread, 0),
+      color: normalizeColor4(layer.color, [0, 0, 0, 0.5]),
+      inset: layer.inset === true,
+    })))
+    : [];
+  const color = normalizeColor4(style.color, DEFAULT_COLOR) || DEFAULT_COLOR.slice();
+  const bgColor = normalizeColor4(style.bgColor, [0, 0, 0, 0]) || [0, 0, 0, 0];
+  const borderColor = normalizeColor4(style.borderColor, [0, 0, 0, 1]) || [0, 0, 0, 1];
+  return {
+    opacity,
+    transform: matrix ? matrix.slice() : IDENTITY_MATRIX.slice(),
+    color: color.slice(),
+    bgColor: bgColor.slice(),
+    borderColor: borderColor.slice(),
+    borderWidth,
+    borderStyle,
+    radius: normalizeRadius(style.radius !== undefined ? style.radius : style.borderRadius),
+    visibility,
+    shadow,
+  };
+}
+
+// Premultiplied color mixing, matrix/radius/number mixing, discrete border-style and the CSS
+// visibility rule (any visible endpoint stays visible for 0 < progress < 1). Shadow layers
+// share the animation sampler's transparent zero-length padding + inset-mismatch discrete flip.
+function mixTransitionValue(kind, from, to, fraction) {
+  const f = Number.isFinite(fraction) ? fraction : 0;
+  if (kind === 'opacity') return clamp01(from + (to - from) * f);
+  if (kind === 'borderWidth') return Math.max(0, from + (to - from) * f);
+  if (kind === 'color' || kind === 'bgColor' || kind === 'borderColor') return mixAnimatedColors(from, to, f);
+  if (kind === 'transform') {
+    if (!Array.isArray(from) || !Array.isArray(to)) {
+      return f < 0.5 ? cloneTransitionValue(kind, from) : cloneTransitionValue(kind, to);
+    }
+    const out = new Array(6);
+    for (let i = 0; i < 6; i += 1) out[i] = from[i] + (to[i] - from[i]) * f;
+    return out;
+  }
+  if (kind === 'radius') {
+    const a = Array.isArray(from) && from.length >= 4 ? from : ZERO4;
+    const b = Array.isArray(to) && to.length >= 4 ? to : ZERO4;
+    return [0, 1, 2, 3].map((i) => Math.max(0, a[i] + (b[i] - a[i]) * f));
+  }
+  if (kind === 'borderStyle') return f < 0.5 ? from : to;
+  if (kind === 'visibility') {
+    if (from === VISIBILITY.VISIBLE || to === VISIBILITY.VISIBLE) return VISIBILITY.VISIBLE;
+    return f < 0.5 ? from : to;
+  }
+  if (kind === 'shadow') {
+    const a = Array.isArray(from) ? from : [];
+    const b = Array.isArray(to) ? to : [];
+    const mixed = mixAnimatedShadowLists(a, b, f, false);
+    return mixed !== null ? mixed : mixAnimatedShadowLists(a, b, f, true);
+  }
+  return f < 0.5 ? from : to;
+}
+
+// Match the after-change style's transition records for one paint kind. Later matching
+// records win (CSS list order); `none` and non-matching properties are skipped. Malformed
+// durations/negative durations collapse to 0 (no transition -> caller cancels any track).
+function findTransitionSpec(records, kind) {
+  if (!Array.isArray(records) || records.length === 0) return null;
+  const aliases = TRANSITION_PROPERTY_ALIASES[kind];
+  if (!aliases) return null;
+  let match = null;
+  for (let i = 0; i < records.length; i += 1) {
+    const record = records[i];
+    if (!record || typeof record !== 'object') continue;
+    const rawProperty = record.property === undefined || record.property === null ? 'all' : record.property;
+    if (typeof rawProperty !== 'string') continue;
+    const property = rawProperty.trim().toLowerCase();
+    if (!property || property === 'none') continue;
+    if (property !== 'all' && !aliases.includes(property)) continue;
+    match = record;
+  }
+  if (!match) return null;
+  const durationSec = Number(match.duration === undefined ? 0 : match.duration);
+  const delaySec = Number(match.delay === undefined ? 0 : match.delay);
+  const durationMs = Number.isFinite(durationSec) && durationSec > 0 ? durationSec * 1000 : 0;
+  const delayMs = Number.isFinite(delaySec) ? delaySec * 1000 : 0;
+  const timingFunction = typeof match.timingFunction === 'string' && match.timingFunction.trim()
+    ? match.timingFunction.trim()
+    : 'ease';
+  return { durationMs, delayMs, timingFunction };
+}
+
+function sampleTransitionTrack(kind, track, nowMs) {
+  const elapsed = nowMs - track.startTimeMs - track.delayMs;
+  if (!(elapsed > 0)) return { value: cloneTransitionValue(kind, track.from), settled: false };
+  if (elapsed >= track.durationMs) return { value: cloneTransitionValue(kind, track.to), settled: true };
+  const progress = track.durationMs > 0 ? elapsed / track.durationMs : 1;
+  let eased = null;
+  try {
+    eased = evaluateTimingFunction(track.timingFunction, progress);
+  } catch (_transitionTimingError) {
+    eased = null;
+  }
+  if (!Number.isFinite(eased)) eased = progress;
+  if (kind === 'visibility') {
+    // CSS visibility interpolation: exact eased 0 keeps the authored start; strictly inside
+    // the segment any visible endpoint wins, else discrete flip at eased 0.5.
+    if (eased === 0) return { value: track.from, settled: false };
+    if (track.from === VISIBILITY.VISIBLE || track.to === VISIBILITY.VISIBLE) {
+      return { value: VISIBILITY.VISIBLE, settled: false };
+    }
+    return { value: eased < 0.5 ? track.from : track.to, settled: false };
+  }
+  if (kind === 'borderStyle') return { value: eased < 0.5 ? track.from : track.to, settled: false };
+  return { value: mixTransitionValue(kind, track.from, track.to, eased), settled: false };
+}
+
+function normalizeTransitionRecordList(raw) {
+  if (raw === null || raw === undefined) return null;
+  let list;
+  if (Array.isArray(raw)) list = raw;
+  else if (typeof raw === 'object') list = [raw];
+  else return null;
+  if (list.length === 0) return [];
+  const out = [];
+  for (const item of list) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) return null;
+    out.push({ ...item });
+  }
+  return out;
+}
+
+function resolveTransitionRecordsForStyle(style, structured) {
+  let rawStructured = null;
+  if (structured !== null && structured !== undefined) {
+    if (Array.isArray(structured)) rawStructured = structured;
+    else if (typeof structured === 'object') {
+      if (structured.transitions !== undefined) rawStructured = structured.transitions;
+      else if ('property' in structured || 'duration' in structured || 'delay' in structured || 'timingFunction' in structured) rawStructured = structured;
+    }
+  }
+  if (rawStructured === null && style && typeof style === 'object') {
+    if (style.transitions !== undefined) rawStructured = style.transitions;
+    else if (style.transitionStyle && typeof style.transitionStyle === 'object' && style.transitionStyle.transitions !== undefined) {
+      rawStructured = style.transitionStyle.transitions;
+    }
+  }
+  if (rawStructured !== null && rawStructured !== undefined) {
+    const list = normalizeTransitionRecordList(rawStructured);
+    if (list !== null) return list;
+  }
+  if (!style || typeof style.transition !== 'string' || !style.transition.trim()) return null;
+  let parsed = null;
+  try {
+    parsed = parseTransitionShorthand(style.transition);
+  } catch (_transitionParseError) {
+    parsed = null;
+  }
+  if (parsed === null) return null;
+  const list = Array.isArray(parsed) ? parsed : [parsed];
+  return list.filter((record) => record && typeof record === 'object').map((record) => ({ ...record }));
+}
+
+function applyTransitionStyleOverrides(baseStyle, overrides) {
+  if (!overrides || typeof overrides !== 'object') return baseStyle;
+  if (Object.keys(overrides).length === 0) return baseStyle;
+  const out = { ...baseStyle };
+  if (overrides.opacity !== undefined) out.opacity = overrides.opacity;
+  if (overrides.transform !== undefined) {
+    out.transform = overrides.transform.slice();
+    out.transformRef = null;
+  }
+  if (overrides.color !== undefined) out.color = overrides.color.slice();
+  if (overrides.bgColor !== undefined) out.bgColor = overrides.bgColor.slice();
+  if (overrides.borderColor !== undefined) out.borderColor = overrides.borderColor.slice();
+  if (overrides.borderWidth !== undefined) {
+    out.borderWidth = overrides.borderWidth;
+    out.borderWidths = [overrides.borderWidth, overrides.borderWidth, overrides.borderWidth, overrides.borderWidth];
+  }
+  if (overrides.borderStyle !== undefined) out.borderStyle = overrides.borderStyle;
+  if (overrides.radius !== undefined) out.radius = overrides.radius.slice();
+  if (overrides.visibility !== undefined) {
+    out.visibility = overrides.visibility;
+    out.visibilityExplicit = true;
+  }
+  if (overrides.shadow !== undefined) {
+    out.shadowRef = overrides.shadow.map((layer) => ({ ...layer, color: layer.color.slice() }));
+  }
+  return out;
+}
+
+/**
+ * Create a stateful CSS transition registry for `buildRenderPlan({ transitionRegistry, transitionTimeMs })`.
+ * Per element/pseudo entry (keyed by node object identity + pseudo string) it keeps the last
+ * observed computed values and active interpolation tracks (`from`, `to`, `startTimeMs`,
+ * `durationMs`, `delayMs`, `timingFunction`). `advance({ node, pseudo, computed, transitionRecords,
+ * timeMs, startMs })` is called once per visit by the plan builder: the first visit adopts the
+ * baseline snapshot and paints computed values verbatim; later visits diff computed values,
+ * start tracks matched by the after-change style's transitions (`parseTransitionShorthand` or
+ * structured records), retarget interrupted tracks from their exact interpolated value at the
+ * interruption instant, sample running tracks, and drop settled ones so settled plans stay
+ * byte-identical to the static path. Call `pruneUnvisited(seen)` with the nodes visited in a
+ * plan (Set/Map/array/iterable), or `clear()` to reset, to bound memory across DOM changes.
+ */
+export function createTransitionRegistry() {
+  const entries = new Map();
+
+  function advance(input = {}) {
+    const empty = {
+      overrides: null, runningCount: 0, trackCount: 0, startedCount: 0, retargetedCount: 0, settledCount: 0,
+    };
+    const node = input && typeof input === 'object' ? input.node : null;
+    const computed = input && input.computed && typeof input.computed === 'object' ? input.computed : null;
+    const timeMs = Number(input ? input.timeMs : NaN);
+    if (!node || typeof node !== 'object' || !computed || !Number.isFinite(timeMs)) return empty;
+    const origin = Number.isFinite(Number(input.startMs)) ? Number(input.startMs) : 0;
+    const nowMs = timeMs - origin;
+    const pseudoKey = typeof input.pseudo === 'string' && input.pseudo.length > 0 ? input.pseudo : '';
+    const records = Array.isArray(input.transitionRecords) ? input.transitionRecords : null;
+    let byPseudo = entries.get(node);
+    if (!byPseudo) {
+      byPseudo = new Map();
+      entries.set(node, byPseudo);
+    }
+    const entry = byPseudo.get(pseudoKey);
+    if (!entry) {
+      const snapshot = {};
+      for (const kind of TRANSITION_KINDS) snapshot[kind] = cloneTransitionValue(kind, computed[kind]);
+      byPseudo.set(pseudoKey, { computed: snapshot, tracks: new Map() });
+      return empty;
+    }
+    const stats = {
+      overrides: null, runningCount: 0, trackCount: 0, startedCount: 0, retargetedCount: 0, settledCount: 0,
+    };
+    // Settle tracks whose duration already elapsed; keep active track values at `nowMs` so an
+    // interruption can retarget from the exact interpolated value.
+    let activeValues = null;
+    if (entry.tracks.size > 0) {
+      activeValues = new Map();
+      for (const [kind, track] of entry.tracks) {
+        const sampled = sampleTransitionTrack(kind, track, nowMs);
+        if (sampled.settled) {
+          entry.tracks.delete(kind);
+          stats.settledCount += 1;
+          continue;
+        }
+        activeValues.set(kind, sampled.value);
+      }
+    }
+    const previous = entry.computed;
+    for (const kind of TRANSITION_KINDS) {
+      const before = previous[kind];
+      const after = computed[kind];
+      if (transitionValueEqual(kind, before, after)) continue;
+      const spec = findTransitionSpec(records, kind);
+      const activeTrack = entry.tracks.get(kind);
+      if (spec && spec.durationMs > 0) {
+        let from;
+        if (activeTrack) {
+          from = cloneTransitionValue(kind, activeValues && activeValues.has(kind)
+            ? activeValues.get(kind)
+            : sampleTransitionTrack(kind, activeTrack, nowMs).value);
+          stats.retargetedCount += 1;
+        } else {
+          from = cloneTransitionValue(kind, before);
+          stats.startedCount += 1;
+        }
+        entry.tracks.set(kind, {
+          property: kind,
+          from,
+          to: cloneTransitionValue(kind, after),
+          startTimeMs: nowMs,
+          durationMs: spec.durationMs,
+          delayMs: spec.delayMs,
+          timingFunction: spec.timingFunction,
+        });
+      } else {
+        if (activeTrack) stats.settledCount += 1;
+        entry.tracks.delete(kind);
+      }
+      previous[kind] = cloneTransitionValue(kind, after);
+    }
+    let overrides = null;
+    for (const [kind, track] of entry.tracks) {
+      const sampled = sampleTransitionTrack(kind, track, nowMs);
+      if (sampled.settled) {
+        entry.tracks.delete(kind);
+        stats.settledCount += 1;
+        continue;
+      }
+      if (!overrides) overrides = {};
+      overrides[kind] = sampled.value;
+    }
+    stats.trackCount = entry.tracks.size;
+    stats.runningCount = entry.tracks.size > 0 ? 1 : 0;
+    stats.overrides = overrides;
+    return stats;
+  }
+
+  function inspect(node, pseudo) {
+    if (!node || typeof node !== 'object') return null;
+    const byPseudo = entries.get(node);
+    if (!byPseudo) return null;
+    const pseudoKey = typeof pseudo === 'string' && pseudo.length > 0 ? pseudo : '';
+    const entry = byPseudo.get(pseudoKey);
+    if (!entry) return null;
+    const computed = {};
+    for (const kind of TRANSITION_KINDS) computed[kind] = cloneTransitionValue(kind, entry.computed[kind]);
+    const tracks = [];
+    for (const kind of TRANSITION_KINDS) {
+      const track = entry.tracks.get(kind);
+      if (!track) continue;
+      tracks.push({
+        property: kind,
+        from: cloneTransitionValue(kind, track.from),
+        to: cloneTransitionValue(kind, track.to),
+        startTimeMs: track.startTimeMs,
+        durationMs: track.durationMs,
+        delayMs: track.delayMs,
+        timingFunction: track.timingFunction,
+      });
+    }
+    return { computed, tracks };
+  }
+
+  function pruneUnvisited(seen) {
+    let seenSet = null;
+    if (seen instanceof Set) seenSet = seen;
+    else if (seen instanceof Map) seenSet = new Set(seen.keys());
+    else if (Array.isArray(seen)) seenSet = new Set(seen);
+    else if (seen && typeof seen[Symbol.iterator] === 'function') {
+      try {
+        seenSet = new Set(seen);
+      } catch (_seenError) {
+        return 0;
+      }
+    }
+    if (!seenSet) return 0;
+    let removed = 0;
+    for (const [node, byPseudo] of entries) {
+      if (seenSet.has(node)) continue;
+      removed += byPseudo.size;
+      entries.delete(node);
+    }
+    return removed;
+  }
+
+  function clear() {
+    entries.clear();
+  }
+
+  return {
+    advance,
+    inspect,
+    pruneUnvisited,
+    clear,
+    get size() {
+      let count = 0;
+      for (const byPseudo of entries.values()) count += byPseudo.size;
+      return count;
+    },
+  };
 }
 
 /**
@@ -2460,6 +2964,9 @@ export function normalizeStyle(raw, sideTables, extras) {
       : {}),
     ...((s.animations !== undefined || (s.animationStyle && s.animationStyle.animations !== undefined))
       ? { animations: s.animations !== undefined ? s.animations : s.animationStyle.animations }
+      : {}),
+    ...((s.transitions !== undefined || (s.transitionStyle && s.transitionStyle.transitions !== undefined))
+      ? { transitions: s.transitions !== undefined ? s.transitions : s.transitionStyle.transitions }
       : {}),
   };
 }
@@ -4187,6 +4694,27 @@ export function buildRenderPlan(input = {}) {
   let animationSampleCount = 0;
   let animationRunningSampleCount = 0;
   const animationMetaTrack = input.__trackAnimationMeta !== false;
+  // M699: stateful transition sampling channel. Requires both a registry and a finite
+  // virtual clock; absent either leaves plans byte-identical and the registry untouched.
+  const rawTransitionStyleOf = typeof input.transitionStyleOf === 'function'
+    ? input.transitionStyleOf
+    : (typeof input.getTransitionStyle === 'function' ? input.getTransitionStyle : null);
+  const transitionRegistry = input.transitionRegistry && typeof input.transitionRegistry === 'object'
+    && typeof input.transitionRegistry.advance === 'function'
+    ? input.transitionRegistry
+    : null;
+  const transitionClockRaw = input.transitionTimeMs !== undefined ? input.transitionTimeMs : input.timeMs;
+  const transitionTimeMs = transitionRegistry !== null && Number.isFinite(Number(transitionClockRaw))
+    ? Number(transitionClockRaw)
+    : null;
+  const transitionSamplingActive = transitionRegistry !== null && transitionTimeMs !== null;
+  const transitionStartMs = Number.isFinite(Number(input.transitionStartMs)) ? Number(input.transitionStartMs) : 0;
+  let transitionSampleCount = 0;
+  let transitionRunningSampleCount = 0;
+  let transitionTrackCount = 0;
+  let transitionStartedCount = 0;
+  let transitionRetargetedCount = 0;
+  let transitionSettledCount = 0;
   function hasRunningRecord(style, elapsedMs, overrideElapsed) {
     const records = resolveAnimationRecordsForStyle(style) || [];
     for (let i = 0; i < records.length; i += 1) {
@@ -4332,78 +4860,122 @@ export function buildRenderPlan(input = {}) {
   // supplies structured `getAnimationStyle` records (`{ animations }`); `animationPauseEntryOf`
   // returns `{ pausedElapsedMs: number[] }` per node/pseudo for runtime mid-flight pause tracking.
   function sampledStyleFor(style, originNode, pseudo) {
-    if (!animationSamplingActive || !style) return style;
-    let structured = null;
-    if (typeof rawAnimationStyleOf === 'function') {
-      try {
-        structured = rawAnimationStyleOf(originNode, pseudo);
-      } catch (_animStyleError) {
-        structured = null;
+    let animatedStyle = style;
+    if (animationSamplingActive && style) {
+      let structured = null;
+      if (typeof rawAnimationStyleOf === 'function') {
+        try {
+          structured = rawAnimationStyleOf(originNode, pseudo);
+        } catch (_animStyleError) {
+          structured = null;
+        }
+      }
+      const hasShorthand = typeof style.animation === 'string' && style.animation.trim().length > 0;
+      if (hasShorthand || structured) {
+        let effectiveStyle = style;
+        if (structured) {
+          const records = structured.animations !== undefined ? structured.animations : structured;
+          if (records && (Array.isArray(records) || typeof records === 'object')) {
+            effectiveStyle = { ...style, animations: records };
+          }
+        }
+        let overrideRecordElapsedMs = null;
+        if (typeof input.animationPauseEntryOf === 'function') {
+          let pauseEntry = null;
+          try {
+            pauseEntry = input.animationPauseEntryOf(originNode, pseudo, effectiveStyle);
+          } catch (_pauseError) {
+            pauseEntry = null;
+          }
+          if (pauseEntry && Array.isArray(pauseEntry.recordElapsedMs)) {
+            overrideRecordElapsedMs = pauseEntry.recordElapsedMs;
+          }
+        }
+        let animated = null;
+        try {
+          animated = sampleAnimatedStyle({
+            style: effectiveStyle,
+            recordElapsedMs: overrideRecordElapsedMs,
+            keyframesOf: animationKeyframesLookup,
+            timeMs: animationTimeMs,
+            startMs: animationStartMs,
+            viewport: { width: viewport.width, height: viewport.height },
+            rootFontSize,
+            sideTables,
+            __skipLookupWrap: true,
+            __pauseElapsedOverride: true,
+            __stopsMemo: animationStopsMemo,
+          });
+        } catch (_sampleError) {
+          animated = null;
+        }
+        if (animationMetaTrack) {
+          animationSampleCount += 1;
+          if (hasRunningRecord(effectiveStyle, animationTimeMs - animationStartMs, overrideRecordElapsedMs)) animationRunningSampleCount += 1;
+        }
+        if (animated) {
+          const out = { ...style };
+          if (animated.opacity !== undefined) out.opacity = animated.opacity;
+          if (animated.transform !== undefined) {
+            out.transform = animated.transform.slice();
+            out.transformRef = null;
+          }
+          if (animated.color !== undefined) out.color = animated.color.slice();
+          if (animated.bgColor !== undefined) out.bgColor = animated.bgColor.slice();
+          if (animated.borderColor !== undefined) out.borderColor = animated.borderColor.slice();
+          if (animated.borderWidths !== undefined) out.borderWidths = animated.borderWidths.slice();
+          if (animated.borderWidth !== undefined) out.borderWidth = animated.borderWidth;
+          if (animated.borderStyle !== undefined) out.borderStyle = animated.borderStyle;
+          if (animated.radius !== undefined) out.radius = animated.radius.slice();
+          if (animated.visibility !== undefined) {
+            out.visibility = animated.visibility;
+            out.visibilityExplicit = true;
+          }
+          if (animated.shadowRef !== undefined) out.shadowRef = animated.shadowRef.map((layer) => ({ ...layer, color: layer.color.slice() }));
+          animatedStyle = out;
+        }
       }
     }
-    const hasShorthand = typeof style.animation === 'string' && style.animation.trim().length > 0;
-    if (!hasShorthand && !structured) return style;
-    let effectiveStyle = style;
-    if (structured) {
-      const records = structured.animations !== undefined ? structured.animations : structured;
-      if (records && (Array.isArray(records) || typeof records === 'object')) {
-        effectiveStyle = { ...style, animations: records };
-      }
-    }
-    let overrideRecordElapsedMs = null;
-    if (typeof input.animationPauseEntryOf === 'function') {
-      let pauseEntry = null;
-      try {
-        pauseEntry = input.animationPauseEntryOf(originNode, pseudo, effectiveStyle);
-      } catch (_pauseError) {
-        pauseEntry = null;
-      }
-      if (pauseEntry && Array.isArray(pauseEntry.recordElapsedMs)) {
-        overrideRecordElapsedMs = pauseEntry.recordElapsedMs;
-      }
-    }
-    let animated = null;
+    if (!transitionSamplingActive || !style) return animatedStyle;
+    let computed = null;
     try {
-      animated = sampleAnimatedStyle({
-        style: effectiveStyle,
-        recordElapsedMs: overrideRecordElapsedMs,
-        keyframesOf: animationKeyframesLookup,
-        timeMs: animationTimeMs,
-        startMs: animationStartMs,
-        viewport: { width: viewport.width, height: viewport.height },
-        rootFontSize,
-        sideTables,
-        __skipLookupWrap: true,
-        __pauseElapsedOverride: true,
-        __stopsMemo: animationStopsMemo,
+      computed = captureTransitionComputed(style, sideTables);
+    } catch (_transitionCaptureError) {
+      computed = null;
+    }
+    if (!computed) return animatedStyle;
+    let transitionStructured = null;
+    if (typeof rawTransitionStyleOf === 'function') {
+      try {
+        transitionStructured = rawTransitionStyleOf(originNode, pseudo);
+      } catch (_transitionStyleError) {
+        transitionStructured = null;
+      }
+    }
+    const transitionRecords = resolveTransitionRecordsForStyle(style, transitionStructured);
+    let result = null;
+    try {
+      result = transitionRegistry.advance({
+        node: originNode,
+        pseudo,
+        computed,
+        transitionRecords,
+        timeMs: transitionTimeMs,
+        startMs: transitionStartMs,
       });
-    } catch (_sampleError) {
-      animated = null;
+    } catch (_transitionAdvanceError) {
+      result = null;
     }
-    if (animationMetaTrack) {
-      animationSampleCount += 1;
-      if (hasRunningRecord(effectiveStyle, animationTimeMs - animationStartMs, overrideRecordElapsedMs)) animationRunningSampleCount += 1;
+    transitionSampleCount += 1;
+    if (result) {
+      if (Number(result.runningCount) > 0) transitionRunningSampleCount += 1;
+      transitionTrackCount += Number(result.trackCount) || 0;
+      transitionStartedCount += Number(result.startedCount) || 0;
+      transitionRetargetedCount += Number(result.retargetedCount) || 0;
+      transitionSettledCount += Number(result.settledCount) || 0;
     }
-    if (!animated) return style;
-    const out = { ...style };
-    if (animated.opacity !== undefined) out.opacity = animated.opacity;
-    if (animated.transform !== undefined) {
-      out.transform = animated.transform.slice();
-      out.transformRef = null;
-    }
-    if (animated.color !== undefined) out.color = animated.color.slice();
-    if (animated.bgColor !== undefined) out.bgColor = animated.bgColor.slice();
-    if (animated.borderColor !== undefined) out.borderColor = animated.borderColor.slice();
-    if (animated.borderWidths !== undefined) out.borderWidths = animated.borderWidths.slice();
-    if (animated.borderWidth !== undefined) out.borderWidth = animated.borderWidth;
-    if (animated.borderStyle !== undefined) out.borderStyle = animated.borderStyle;
-    if (animated.radius !== undefined) out.radius = animated.radius.slice();
-    if (animated.visibility !== undefined) {
-      out.visibility = animated.visibility;
-      out.visibilityExplicit = true;
-    }
-    if (animated.shadowRef !== undefined) out.shadowRef = animated.shadowRef.map((layer) => ({ ...layer, color: layer.color.slice() }));
-    return out;
+    if (!result || !result.overrides) return animatedStyle;
+    return applyTransitionStyleOverrides(animatedStyle, result.overrides);
   }
 
   function getLayoutRect(node) {
@@ -5850,6 +6422,21 @@ export function buildRenderPlan(input = {}) {
       enumerable: false,
     });
   }
+  if (transitionSamplingActive && transitionSampleCount > 0) {
+    Object.defineProperty(plan, AIR_PLAN_TRANSITION_META, {
+      value: Object.freeze({
+        count: transitionSampleCount,
+        runningCount: transitionRunningSampleCount,
+        trackCount: transitionTrackCount,
+        startedCount: transitionStartedCount,
+        retargetedCount: transitionRetargetedCount,
+        settledCount: transitionSettledCount,
+        timeMs: transitionTimeMs,
+        originMs: transitionStartMs,
+      }),
+      enumerable: false,
+    });
+  }
   return plan;
 }
 
@@ -6014,6 +6601,7 @@ export function packRenderPlan(plan, options = {}) {
 
 export const RENDER_PLAN_EXPORTS = Object.freeze({
   buildRenderPlan,
+  createTransitionRegistry,
   createGradientTableBuilder,
   createDrawRenderPlan,
   preparePseudoElements,
