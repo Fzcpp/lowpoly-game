@@ -874,6 +874,177 @@ function normalizeRadius(value) {
   return ZERO4.slice();
 }
 
+// M992: box-relative border-radius resolution. The packed StyleRecord stores
+// radius slots as plain px floats (the air-style resolver resolves `%` against
+// the viewport width, so `border-radius: 50%` on a 42px box written into a
+// 1000px viewport lands as 500px), while plain resolved styles may still carry
+// the raw declaration (`borderRadius: '50%'`, slash-elliptical forms, per-corner
+// longhands). Corner radii are CSS-relative to the element's own border box
+// (horizontal % of width, vertical % of height); the item radius contract is
+// four scalar radii (one per corner, circle SDF in the shader), so elliptical
+// pairs collapse to their smaller axis after the CSS Backgrounds corner-overlap
+// scaling (no side's two adjacent radii may exceed the side length).
+function expandRadiusQuad(tokens) {
+  if (!Array.isArray(tokens) || tokens.length === 0 || tokens.length > 4) return null;
+  if (tokens.length === 1) return [tokens[0], tokens[0], tokens[0], tokens[0]];
+  if (tokens.length === 2) return [tokens[0], tokens[1], tokens[0], tokens[1]];
+  if (tokens.length === 3) return [tokens[0], tokens[1], tokens[2], tokens[1]];
+  return tokens.slice();
+}
+
+function parseRadiusLengthToken(token, percentBase, lengthCtx) {
+  const t = String(token).trim().toLowerCase();
+  if (t === '') return null;
+  if (t === '0') return 0;
+  let len = null;
+  try {
+    len = parseLength(t);
+  } catch (_radiusLengthError) {
+    return null;
+  }
+  if (!len) return null;
+  const needsBase = len.unit === '%'
+    || (len.unit === 'calc' && typeof len.expression === 'string' && len.expression.includes('%'));
+  if (needsBase && !(percentBase > 0)) return null;
+  let px = null;
+  try {
+    px = resolveLength(len, { ...(lengthCtx || {}), percentBase });
+  } catch (_radiusResolveError) {
+    return null;
+  }
+  return px !== null && Number.isFinite(px) ? Math.max(0, px) : null;
+}
+
+// Returns [[rx, ry] x TL, TR, BR, BL] in px, or null when the raw value is
+// absent/malformed (callers then fall back to the numeric radius slots).
+function parseBorderRadiusRaw(raw, boxWidth, boxHeight, lengthCtx) {
+  if (raw === null || raw === undefined) return null;
+  if (typeof raw === 'number') {
+    const v = Math.max(0, finiteOr(raw, 0));
+    return [[v, v], [v, v], [v, v], [v, v]];
+  }
+  if (Array.isArray(raw) || ArrayBuffer.isView(raw)) {
+    if (raw.length !== 4) return null;
+    const pairs = [];
+    for (let i = 0; i < 4; i += 1) {
+      const corner = raw[i];
+      let pair = null;
+      if (Array.isArray(corner) || ArrayBuffer.isView(corner)) {
+        if (corner.length === 2) {
+          const hx = parseRadiusLengthToken(corner[0], boxWidth, lengthCtx);
+          const vy = parseRadiusLengthToken(corner[1], boxHeight, lengthCtx);
+          pair = hx !== null && vy !== null ? [hx, vy] : null;
+        }
+      } else if (typeof corner === 'number') {
+        const v = Math.max(0, finiteOr(corner, 0));
+        pair = [v, v];
+      } else if (typeof corner === 'string') {
+        const toks = splitValueTokens(corner.trim());
+        if (toks.length === 1) {
+          const hx = parseRadiusLengthToken(toks[0], boxWidth, lengthCtx);
+          const vy = parseRadiusLengthToken(toks[0], boxHeight, lengthCtx);
+          pair = hx !== null && vy !== null ? [hx, vy] : null;
+        } else if (toks.length === 2) {
+          const hx = parseRadiusLengthToken(toks[0], boxWidth, lengthCtx);
+          const vy = parseRadiusLengthToken(toks[1], boxHeight, lengthCtx);
+          pair = hx !== null && vy !== null ? [hx, vy] : null;
+        }
+      }
+      if (!pair) return null;
+      pairs.push(pair);
+    }
+    return pairs;
+  }
+  if (typeof raw === 'object') {
+    if (Array.isArray(raw.corners)) return parseBorderRadiusRaw(raw.corners, boxWidth, boxHeight, lengthCtx);
+    return null;
+  }
+  if (typeof raw !== 'string') return null;
+  const text = raw.trim().toLowerCase();
+  if (text === '') return null;
+  if (text === '0') return [[0, 0], [0, 0], [0, 0], [0, 0]];
+  let slashParts = null;
+  try {
+    slashParts = splitTopLevel(text, '/');
+  } catch (_radiusSplitError) {
+    return null;
+  }
+  if (!slashParts || slashParts.length > 2) return null;
+  let hTokens = null;
+  let vTokens = null;
+  try {
+    hTokens = expandRadiusQuad(splitValueTokens(slashParts[0].trim()));
+    vTokens = expandRadiusQuad(splitValueTokens((slashParts.length === 2 ? slashParts[1] : slashParts[0]).trim()));
+  } catch (_radiusTokenError) {
+    return null;
+  }
+  if (!hTokens || !vTokens) return null;
+  const pairs = [];
+  for (let i = 0; i < 4; i += 1) {
+    const hx = parseRadiusLengthToken(hTokens[i], boxWidth, lengthCtx);
+    const vy = parseRadiusLengthToken(vTokens[i], boxHeight, lengthCtx);
+    if (hx === null || vy === null) return null;
+    pairs.push([hx, vy]);
+  }
+  return pairs;
+}
+
+// Raw border-radius declaration carried by a plain style / box-extras record:
+// an explicit `radiusRaw`, else a string `borderRadius` / `border-radius` /
+// string `radius`, else the four per-corner longhands as `{ corners }`. An
+// explicit numeric/array `radius` stays authoritative (returns null) so the
+// pre-existing numeric-radius path is untouched.
+function radiusRawFromStyleFields(fields) {
+  if (!fields || typeof fields !== 'object') return null;
+  if (fields.radiusRaw !== undefined && fields.radiusRaw !== null) return fields.radiusRaw;
+  if (typeof fields.radius === 'number' || Array.isArray(fields.radius) || ArrayBuffer.isView(fields.radius)) return null;
+  if (typeof fields.radius === 'string' && fields.radius.trim() !== '') return fields.radius;
+  const shorthand = typeof fields.borderRadius === 'string' ? fields.borderRadius
+    : (typeof fields['border-radius'] === 'string' ? fields['border-radius'] : null);
+  if (shorthand !== null && shorthand.trim() !== '') return shorthand;
+  const corners = [
+    fields.borderTopLeftRadius !== undefined ? fields.borderTopLeftRadius : fields['border-top-left-radius'],
+    fields.borderTopRightRadius !== undefined ? fields.borderTopRightRadius : fields['border-top-right-radius'],
+    fields.borderBottomRightRadius !== undefined ? fields.borderBottomRightRadius : fields['border-bottom-right-radius'],
+    fields.borderBottomLeftRadius !== undefined ? fields.borderBottomLeftRadius : fields['border-bottom-left-radius'],
+  ];
+  if (corners.some((value) => value !== undefined && value !== null)) return { corners };
+  return null;
+}
+
+function effectiveScalarRadii(pairs, boxWidth, boxHeight) {
+  const w = Math.max(0, finiteOr(boxWidth, 0));
+  const h = Math.max(0, finiteOr(boxHeight, 0));
+  if (!(w > 0) || !(h > 0)) return [0, 0, 0, 0];
+  const [tl, tr, br, bl] = pairs;
+  let f = 1;
+  const sides = [
+    [tl[0] + tr[0], w],
+    [tr[1] + br[1], h],
+    [br[0] + bl[0], w],
+    [bl[1] + tl[1], h],
+  ];
+  for (const [sum, side] of sides) {
+    if (sum > side) f = Math.min(f, side / sum);
+  }
+  return pairs.map(([rx, ry]) => Math.max(0, Math.min(rx * f, ry * f)));
+}
+
+// Effective scalar corner radii for one painted box: a raw declaration wins
+// (resolved against this box), otherwise the numeric slots are clamped by the
+// same corner-overlap rule so a viewport-resolved 500px slot on a 42px box (or
+// a genuine 100px pill) paints as the 21px pill radius the box allows.
+function resolveBoxRadius(style, rect, lengthCtx) {
+  if (!style) return ZERO4.slice();
+  const w = rect ? Math.max(0, finiteOr(rect.w, 0)) : 0;
+  const h = rect ? Math.max(0, finiteOr(rect.h, 0)) : 0;
+  if (!(w > 0) || !(h > 0)) return [0, 0, 0, 0];
+  const rawPairs = parseBorderRadiusRaw(style.radiusRaw, w, h, lengthCtx);
+  if (rawPairs) return effectiveScalarRadii(rawPairs, w, h);
+  const base = normalizeRadius(style.radius);
+  return effectiveScalarRadii(base.map((v) => [v, v]), w, h);
+}
+
 function matrixRecordCoeffs(raw) {
   if (!raw || typeof raw !== 'object') return false;
   try {
@@ -942,6 +1113,7 @@ function defaultNormalizedStyle() {
     borderWidth: 0,
     borderStyle: BORDER_STYLE.NONE,
     radius: [0, 0, 0, 0],
+    radiusRaw: null,
     opacity: 1,
     zIndex: 0,
     display: DISPLAY.BLOCK,
@@ -1051,6 +1223,10 @@ function normalizeStyleRecord(record, sideTables, extras) {
       Math.max(0, finiteOr(f(STYLE_U32.RADIUS_BR), 0)),
       Math.max(0, finiteOr(f(STYLE_U32.RADIUS_BL), 0)),
     ],
+    // M992: a raw border-radius declaration on the style/extras wins at paint
+    // time (resolved against the element box in resolveBoxRadius); the f32
+    // slots above only carry already-resolved px (viewport-based for `%`).
+    radiusRaw: radiusRawFromStyleFields(extras),
     opacity: clamp01(f(STYLE_U32.OPACITY)),
     zIndex: i32(STYLE_U32.Z_INDEX),
     display: u(STYLE_U32.DISPLAY),
@@ -2767,7 +2943,7 @@ function shadowHasPercentageLength(text) {
 function parseAnimatedShadowLayers(raw, currentColor, lengthCtx) {
   if (raw === null || raw === undefined) return null;
   if (typeof raw !== 'string' && (Array.isArray(raw) || ArrayBuffer.isView(raw) || typeof raw === 'object') && !Array.isArray(raw)) {
-    const norm = normalizeShadows(raw).map((layer) => ({
+    const norm = normalizeBoxShadows(raw).map((layer) => ({
       x: layer.x, y: layer.y, blur: Math.max(0, layer.blur), spread: layer.spread, color: layer.color.slice(), inset: layer.inset === true,
     }));
     return norm;
@@ -3196,7 +3372,7 @@ export function sampleAnimatedStyle(input = {}) {
   const getStaticShadowLayers = () => {
     if (staticShadowLayers === null) {
       const raw = resolveSideRef(input.sideTables, 'shadow', style.shadowRef);
-      staticShadowLayers = raw ? normalizeShadows(raw).map((layer) => ({
+      staticShadowLayers = raw ? normalizeBoxShadows(raw).map((layer) => ({
         x: layer.x, y: layer.y, blur: Math.max(0, layer.blur), spread: layer.spread, color: layer.color.slice(), inset: layer.inset === true,
       })) : [];
     }
@@ -3519,7 +3695,7 @@ function captureTransitionComputed(style, sideTables) {
     shadowRaw = null;
   }
   const shadow = shadowRaw
-    ? cloneTransitionShadowLayers(normalizeShadows(shadowRaw).map((layer) => ({
+    ? cloneTransitionShadowLayers(normalizeBoxShadows(shadowRaw).map((layer) => ({
       x: finiteOr(layer.x, 0),
       y: finiteOr(layer.y, 0),
       blur: Math.max(0, finiteOr(layer.blur, 0)),
@@ -4207,6 +4383,14 @@ export function normalizeStyle(raw, sideTables, extras) {
     borderWidth,
     borderStyle,
     radius: normalizeRadius(s.radius !== undefined ? s.radius : s.borderRadius),
+    // M992: raw declaration kept for box-relative resolution at paint time;
+    // an explicit numeric/array `radius` wins over it (see
+    // radiusRawFromStyleFields). Box extras supply it only when the style
+    // itself does not declare one.
+    radiusRaw: (() => {
+      const own = radiusRawFromStyleFields(s);
+      return own !== null ? own : radiusRawFromStyleFields(extras);
+    })(),
     opacity: clamp01(finiteOr(s.opacity, 1)),
     zIndex: exactInt(s.zIndex, 0),
     display: enumFrom(s.display, DISPLAY_BY_NAME, DISPLAY.BLOCK),
@@ -4398,6 +4582,15 @@ function normalizeShadowLayers(list) {
  *   - a grouped entry `{ boxShadow: [layer...], textShadow: [layer...] }`.
  */
 function normalizeShadows(raw) {
+  return normalizeBoxShadows(raw);
+}
+
+// M992: box-shadow layers only. A grouped side-table entry
+// (`{ boxShadow, textShadow }` — the resolver interns both lists under ONE
+// handle) yields its `boxShadow` half verbatim (empty stays empty); the
+// text-shadow half NEVER falls back into a box-shadow result. Ungrouped
+// layer lists / flat layers / tuples keep the legacy treatment.
+function normalizeBoxShadows(raw) {
   if (!raw || typeof raw !== 'object') return [];
   if (ArrayBuffer.isView(raw)) {
     const single = normalizeShadowLayer(raw);
@@ -4411,12 +4604,10 @@ function normalizeShadows(raw) {
     return single ? [single] : [];
   }
   if (Array.isArray(raw.boxShadow)) {
-    const box = normalizeShadowLayers(raw.boxShadow);
-    if (box.length > 0) return box;
+    return normalizeShadowLayers(raw.boxShadow);
   }
   if (Array.isArray(raw.textShadow)) {
-    const text = normalizeShadowLayers(raw.textShadow);
-    if (text.length > 0) return text;
+    return [];
   }
   if (raw.x === undefined && raw.y === undefined && raw.offsetX === undefined && raw.offsetY === undefined
     && raw.blur === undefined && raw.blurRadius === undefined && raw.spread === undefined && raw.color === undefined) {
@@ -4424,6 +4615,19 @@ function normalizeShadows(raw) {
   }
   const single = normalizeShadowLayer(raw);
   return single ? [single] : [];
+}
+
+// M992: text-shadow layers only (the mirror of normalizeBoxShadows): a
+// grouped entry yields its `textShadow` half; box layers never leak in.
+function normalizeTextShadowsGrouped(raw) {
+  if (!raw || typeof raw !== 'object') return [];
+  if (Array.isArray(raw.textShadow)) {
+    return normalizeTextShadowLayers(raw.textShadow);
+  }
+  if (Array.isArray(raw.boxShadow)) {
+    return [];
+  }
+  return normalizeTextShadowLayers(raw);
 }
 
 function readStopOffset(stop) {
@@ -7199,11 +7403,18 @@ export function buildRenderPlan(input = {}) {
     const { nodeId, style, rect, screen, clipScreen, localMatrix, opacity, baseMeta, singleAux, index } = opts;
     const gradient = entry.norm.gradient;
     const lengthUnresolved = entry.norm.lengthUnresolved;
+    // M992: gradient layers share the element's box-relative radii (opts may
+    // carry the paintBoxSurface resolution; standalone calls resolve here).
+    const layerRadius = Array.isArray(opts.radius) ? opts.radius : resolveBoxRadius(style, rect, {
+      parentFontSize: finiteOr(style.fontSize, 16),
+      rootFontSize,
+      viewport: { width: viewport.width, height: viewport.height },
+    });
     const single = (g, flags, extraMeta, geometry) => emitGradientItem(g, {
       nodeId,
       screenRect: screen,
       localRect: rect,
-      radius: style.radius,
+      radius: layerRadius,
       matrix: localMatrix,
       clipScreen,
       opacity,
@@ -7300,7 +7511,7 @@ export function buildRenderPlan(input = {}) {
     }
     const axis = gradientAxisAlignedKind(gradient.angle);
     if (axis === null) return fallback('angled-repeating');
-    if (style.radius.some((value) => value > 0)) return fallback('rounded-corners');
+    if (layerRadius.some((value) => value > 0)) return fallback('rounded-corners');
     const axisLength = axis === 'y' || axis === 'y-reverse' ? rect.h : rect.w;
     const periodPx = period * axisLength;
     const phasePx = pFirst * axisLength;
@@ -7693,8 +7904,21 @@ export function buildRenderPlan(input = {}) {
     }
     const nodeId = nodeIdOf(node);
     const pseudoFields = meta ? { pseudo: meta.pseudo } : null;
+    // M992: every box-surface item below shares this element's box-relative
+    // corner radii (shadow, background color/gradient/image, border,
+    // backdrop-blur, filter) so no path sees the raw viewport-resolved f32
+    // slots or a stale zero.
+    const boxRadius = resolveBoxRadius(style, rect, {
+      parentFontSize: finiteOr(style.fontSize, 16),
+      rootFontSize,
+      viewport: { width: viewport.width, height: viewport.height },
+    });
     const shadowRaw = resolveSideRef(sideTables, 'shadow', style.shadowRef);
-    const shadows = shadowRaw ? normalizeShadows(shadowRaw) : [];
+    // M992: box-shadow layers only. The grouped side-table entry also carries
+    // the text-shadow half (same handle); normalizeBoxShadows never falls
+    // back to it, so a text-shadow-only element paints no shadow quad here
+    // (its glyph halo still rides style.textShadowRef onto glyph items).
+    const shadows = shadowRaw ? normalizeBoxShadows(shadowRaw) : [];
     for (const shadow of shadows) {
       // Shader contract: shadow draws on the unexpanded element rect; flags select outer/inset mode and
       // aExtra carries [blur, spread, offsetX, offsetY].
@@ -7713,7 +7937,7 @@ export function buildRenderPlan(input = {}) {
         role: 'shadow',
         nodeId,
         rect: screen,
-        radius: style.radius,
+        radius: boxRadius,
         color: shadowColor,
         borderColor: TRANSPARENT,
         borderWidth: 0,
@@ -7798,7 +8022,7 @@ export function buildRenderPlan(input = {}) {
           role: 'background',
           nodeId,
           rect: screen,
-          radius: style.radius,
+          radius: boxRadius,
           color: fill,
           borderColor: TRANSPARENT,
           borderWidth: 0,
@@ -7817,7 +8041,7 @@ export function buildRenderPlan(input = {}) {
           itemIndex: index,
           role: 'background',
           rect: screen.slice(),
-          radius: style.radius.slice(),
+          radius: boxRadius.slice(),
           color: fill.slice(),
           borderColor: TRANSPARENT.slice(),
           borderWidth: 0,
@@ -7844,6 +8068,7 @@ export function buildRenderPlan(input = {}) {
             baseMeta,
             singleAux,
             index: entry.index,
+            radius: boxRadius,
           });
           mirrorLayers[entry.index] = result.mirror;
           continue;
@@ -7857,7 +8082,7 @@ export function buildRenderPlan(input = {}) {
             role: 'background-image',
             nodeId,
             rect: screen,
-            radius: style.radius,
+            radius: boxRadius,
             color: [1, 1, 1, opacity],
             borderColor: TRANSPARENT,
             borderWidth: 0,
@@ -7944,7 +8169,7 @@ export function buildRenderPlan(input = {}) {
           role: 'gradient',
           nodeId,
           rect: screen,
-          radius: style.radius,
+          radius: boxRadius,
           color: firstColor,
           borderColor: TRANSPARENT,
           borderWidth: 0,
@@ -7969,7 +8194,7 @@ export function buildRenderPlan(input = {}) {
           role: 'background-image',
           nodeId,
           rect: screen,
-          radius: style.radius,
+          radius: boxRadius,
           color: [1, 1, 1, opacity],
           borderColor: TRANSPARENT,
           borderWidth: 0,
@@ -8013,7 +8238,7 @@ export function buildRenderPlan(input = {}) {
         role,
         nodeId,
         rect: screen,
-        radius: style.radius,
+        radius: boxRadius,
         color: fill,
         borderColor,
         borderWidth,
@@ -8032,7 +8257,7 @@ export function buildRenderPlan(input = {}) {
         itemIndex: index,
         role,
         rect: screen.slice(),
-        radius: style.radius.slice(),
+        radius: boxRadius.slice(),
         color: fill.slice(),
         borderColor: borderColor.slice(),
         borderWidth,
@@ -8046,7 +8271,7 @@ export function buildRenderPlan(input = {}) {
         role: 'border',
         nodeId,
         rect: screen,
-        radius: style.radius,
+        radius: boxRadius,
         color: TRANSPARENT,
         borderColor,
         borderWidth: style.borderWidth,
@@ -8065,7 +8290,7 @@ export function buildRenderPlan(input = {}) {
         itemIndex: index,
         role: 'border',
         rect: screen.slice(),
-        radius: style.radius.slice(),
+        radius: boxRadius.slice(),
         color: TRANSPARENT.slice(),
         borderColor: borderColor.slice(),
         borderWidth: style.borderWidth,
@@ -8096,7 +8321,7 @@ export function buildRenderPlan(input = {}) {
           role: 'svg',
           nodeId,
           rect: screen,
-          radius: style.radius,
+          radius: boxRadius,
           color: [1, 1, 1, opacity],
           borderColor: TRANSPARENT,
           borderWidth: 0,
@@ -8164,7 +8389,7 @@ export function buildRenderPlan(input = {}) {
           role: 'image',
           nodeId,
           rect: imageRectScreen,
-          radius: style.radius,
+          radius: boxRadius,
           color: [1, 1, 1, opacity],
           borderColor: TRANSPARENT,
           borderWidth: 0,
@@ -8207,7 +8432,7 @@ export function buildRenderPlan(input = {}) {
         role: 'backdrop-blur',
         nodeId,
         rect: screen,
-        radius: style.radius,
+        radius: boxRadius,
         color: [1, 1, 1, opacity],
         borderColor: TRANSPARENT,
         borderWidth: 0,
@@ -8223,7 +8448,7 @@ export function buildRenderPlan(input = {}) {
         bounds: screen,
         blur: blurPx,
         backdropBlur: blurPx,
-        backdrop: { blur: blurPx, radius: style.radius.slice() },
+        backdrop: { blur: blurPx, radius: boxRadius.slice() },
         ...(pseudoFields || {}),
         ...(styleExtras || {}),
       });
@@ -8232,7 +8457,7 @@ export function buildRenderPlan(input = {}) {
         itemIndex: backdropIndex,
         bounds: screen.slice(),
         rect: screen.slice(),
-        radius: style.radius.slice(),
+        radius: boxRadius.slice(),
         blur: blurPx,
         opacity,
         ...(pseudoFields || {}),
@@ -8261,7 +8486,7 @@ export function buildRenderPlan(input = {}) {
         role: 'filter',
         nodeId,
         rect: screen,
-        radius: style.radius,
+        radius: boxRadius,
         color: [1, 1, 1, opacity],
         borderColor: TRANSPARENT,
         borderWidth: 0,
@@ -8285,7 +8510,7 @@ export function buildRenderPlan(input = {}) {
         itemIndex: filterIndex,
         bounds: screen.slice(),
         rect: screen.slice(),
-        radius: style.radius.slice(),
+        radius: boxRadius.slice(),
         blur: filterBlurPx,
         opacity,
         filterAlpha: elementFilterState.filterAlpha !== undefined ? elementFilterState.filterAlpha : elementFilterState.alpha,
@@ -8443,12 +8668,18 @@ export function buildRenderPlan(input = {}) {
     const gradAtContent = placeholderGradient ? textGradientColorAt(contentRect) : null;
     const fill = (gradAtContent || (style.backgroundClip === 'text' && style.textFillColor ? style.textFillColor : style.color)).slice();
     fill[3] = clamp01(fill[3] * opacity);
+    // M992: the placeholder quad shares the pseudo box's resolved radii.
+    const pseudoPlaceholderRadius = resolveBoxRadius(style, rect, {
+      parentFontSize: finiteOr(style.fontSize, 16),
+      rootFontSize,
+      viewport: { width: viewport.width, height: viewport.height },
+    });
     const index = emitItem({
       kind: RENDER_KIND.BOX,
       role: 'pseudo-content',
       nodeId,
       rect: screen,
-      radius: style.radius,
+      radius: pseudoPlaceholderRadius,
       color: fill,
       borderColor: TRANSPARENT,
       borderWidth: 0,
@@ -8472,7 +8703,7 @@ export function buildRenderPlan(input = {}) {
       itemIndex: index,
       role: 'pseudo-content',
       rect: screen.slice(),
-      radius: style.radius.slice(),
+      radius: pseudoPlaceholderRadius.slice(),
       color: fill.slice(),
       borderColor: TRANSPARENT.slice(),
       borderWidth: 0,
