@@ -65,6 +65,35 @@ rationale, not consumer demand.
 - Mutation teeth (applied, run, restored byte-identical via `cmp`):
   disable the `copyEntryCore` destination package guard -> the M832
   copyFile test goes red (9 pass / 1 fail), exit 1; file restored.
+
+## Round-2 fix (review `rev-m832-r1` p2-3items, `fix-then-merge`)
+
+The round-1 review probed three residual defects in the FS surface; all are
+guard/signature fixes in the same shared cores (all 【代码实证】 by direct
+probe before/after):
+
+| # | Defect (probe before) | Fix (`wx-env.mjs`) |
+|---|-----------------------|--------------------|
+| P2-1 | `mkdirSync`/`rmdirSync` read only `{recursive:true}`; the official boolean second argument was dropped (`mkdirSync(p,true)` on an existing dir threw `DIR_EXISTS`; `rmdirSync(p,true)` on a non-empty dir false-failed `DIR_NOT_EMPTY`). | Shared `isRecursiveOpt` accepts `v === true` or `{recursive:true}` (sync object form kept as shim relaxation); both sync faces use it, so sync/async agree. |
+| P2-2 | `renameEntryCore` silently succeeded for: dir into own subtree (`d` -> `d/nested`, source consumed), rename under a package subtree (`x` -> `games/audit-smoke/sub`), and cross-kind overwrites (file->existing-dir, dir->existing-file). | New guards before any mutation: package-subtree destination (`isPackageSubtree`: package file itself, its ancestor dirs, or anything under a package file's directory) -> `PACKAGE_READONLY`; `newP` under `oldP/` -> `INVALID_ARGUMENT`; file->dir -> `IS_DIRECTORY`, dir->file -> `NOT_DIRECTORY`; source existence checked up front (same error as before). |
+| P2-3 | `copyEntryCore` overwrote a destination directory with file bytes and failed to reject a directory source (probe: `copyFile(srcDir, dst)` actually threw `FILE_NOT_FOUND` because `_lookup` follows files only — the review's "undefined-bytes file" reading did not reproduce; the dst-dir overwrite did). | Reject `src` is a directory and `dst` is an existing directory (`IS_DIRECTORY`) on both faces; package-subtree destination also refused. |
+
+Tests: `audit/test/platform-wx/wx-env-m832-round2.test.mjs` (new, 4 tests):
+boolean-recursive mkdir/rmdir incl. existing-dir+`true` no-throw; rename
+self-nest/package-subtree/file<->dir on both faces with source-survival
+assertions; copy dst-dir/src-dir on both faces; plus an over-rejection guard
+(same-kind file/dir renames and file-onto-file copy still succeed).
+
+Verification (round 2, real exit codes from worktree `audit/`):
+
+- Directed suite after fixes: `node --test test/platform-wx/*.test.mjs` ->
+  **246 pass / 0 fail, exit 0** (242 + 4 new; wx-level counts unchanged 44/76).
+- Mutation teeth: disabling the rename self-nest guard turns the round-2
+  rename test red (3 pass / 1 fail, exit 1); file restored byte-identical
+  (`cmp` clean).
+- Hygiene: zero `node:` imports kept; LF only; full `npm test` not run
+  (directed suite covers the touched module; whole-repo suite at this tip
+  remains 【未证实待验】).
 - Hygiene: `src/platform/wx/` still has zero `node:` imports, no
   `TextEncoder`/`TextDecoder` added; LF only in touched files;
   `git diff --check` clean; full `npm test` not run (directed suite

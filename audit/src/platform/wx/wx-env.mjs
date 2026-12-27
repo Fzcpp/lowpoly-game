@@ -600,6 +600,17 @@ class ShimFileSystem {
     // 同口径（packageOnly 无种子字节亦按只读拒绝，不伪造字节）。
     const coreErr = (msg, code) => Object.assign(new Error(msg), { errCode: code, code });
     const syncFail = (api, e) => Object.assign(new Error(`${api}:fail ${e.message}`), { errCode: e.errCode || e.code || 'WX_SHIM_ERROR' });
+    // 官方 sync 签名第二参为 boolean recursive（mkdirSync/rmdirSync），
+    // 对象形 {recursive:true} 一并接受（垫片放宽，双面同口径）。
+    const isRecursiveOpt = (v) => v === true || (isPlainObject(v) && v.recursive === true);
+    // 目标位于包子树内（包文件本身、包文件祖先目录、或包文件同目录之下）
+    // 均按只读拒绝——exact membership 之外的落点同样不许写入包树。
+    const isPackageSubtree = (p) => {
+      for (const pk of self._packageFiles) {
+        if (pk === p || pk.startsWith(p + '/') || p.startsWith(`${dirnamePosix(pk)}/`)) return true;
+      }
+      return false;
+    };
     const appendBytesCore = (p, add) => {
       if (self._packageFiles.has(p)) throw coreErr(`cannot append to package file ${p}`, 'WX_SHIM_PACKAGE_READONLY');
       const prev = self._files.has(p) ? toUint8Array(self._files.get(p)) : new Uint8Array(0);
@@ -615,8 +626,10 @@ class ShimFileSystem {
       return hit;
     };
     const copyEntryCore = (srcP, dstP) => {
-      if (self._packageFiles.has(dstP)) throw coreErr(`cannot overwrite package file ${dstP}`, 'WX_SHIM_PACKAGE_READONLY');
+      if (self._packageFiles.has(dstP) || isPackageSubtree(dstP)) throw coreErr(`cannot overwrite package file ${dstP}`, 'WX_SHIM_PACKAGE_READONLY');
+      if (self._dirs.has(srcP)) throw coreErr(`cannot copy directory ${srcP}`, 'WX_SHIM_IS_DIRECTORY');
       const hit = lookupWritableFile(srcP);
+      if (self._dirs.has(dstP)) throw coreErr(`cannot copy file onto directory ${dstP}`, 'WX_SHIM_IS_DIRECTORY');
       self._files.set(dstP, toUint8Array(hit.value).slice());
       self._addParentDirs(dstP);
     };
@@ -627,7 +640,14 @@ class ShimFileSystem {
       }
       if (self._packageFiles.has(oldP)) throw coreErr(`cannot rename package file ${oldP}`, 'WX_SHIM_PACKAGE_READONLY');
       if (self._packageFiles.has(newP)) throw coreErr(`cannot overwrite package file ${newP}`, 'WX_SHIM_PACKAGE_READONLY');
-      if (self._files.has(oldP)) {
+      if (isPackageSubtree(newP)) throw coreErr(`cannot rename into package directory ${newP}`, 'WX_SHIM_PACKAGE_READONLY');
+      if (newP.startsWith(oldP + '/')) throw coreErr(`cannot rename ${oldP} into its own subtree ${newP}`, 'WX_SHIM_INVALID_ARGUMENT');
+      const srcIsFile = self._files.has(oldP);
+      const srcIsDir = self._dirs.has(oldP);
+      if (!srcIsFile && !srcIsDir) throw coreErr(`no such file ${oldP}`, 'WX_SHIM_FILE_NOT_FOUND');
+      if (srcIsFile && self._dirs.has(newP)) throw coreErr(`cannot rename file ${oldP} onto directory ${newP}`, 'WX_SHIM_IS_DIRECTORY');
+      if (srcIsDir && self._files.has(newP)) throw coreErr(`cannot rename directory ${oldP} onto file ${newP}`, 'WX_SHIM_NOT_DIRECTORY');
+      if (srcIsFile) {
         self._files.set(newP, self._files.get(oldP));
         self._files.delete(oldP);
         self._addParentDirs(newP);
@@ -764,14 +784,14 @@ class ShimFileSystem {
       },
       rmdirSync(dirPath, opts) {
         assertFsPath(dirPath, 'rmdirSync');
-        const recursive = isPlainObject(opts) && opts.recursive === true;
+        const recursive = isRecursiveOpt(opts);
         try { removeDirCore(normalizePath(dirPath), recursive); } catch (e) { throw syncFail('rmdirSync', e); }
       },
       // M832: mkdir 的 sync 双面（同 async 递归口径）。
       mkdirSync(dirPath, opts) {
         assertFsPath(dirPath, 'mkdirSync');
         const p = normalizePath(dirPath);
-        const recursive = isPlainObject(opts) && opts.recursive === true;
+        const recursive = isRecursiveOpt(opts);
         if ((self._dirs.has(p) || self._files.has(p)) && !recursive) {
           throw syncFail('mkdirSync', coreErr(`directory already exists ${p}`, 'WX_SHIM_DIR_EXISTS'));
         }
