@@ -99,6 +99,18 @@
  *     batcher (flag `GLYPH_STROKE`=64, `aExtra=[width, 1.5, 0, 0]`, stroke color in `aBorderColor`).
  *     `createAirRuntime` also forwards the style stroke into the atlas `emitGlyphQuads` options so
  *     quads expand. Absent stroke keeps plans and packed instances byte-identical.
+ *   - Animation sampling (M639): when `buildRenderPlan` receives both a keyframes provider
+ *     (`keyframesOf` / `getKeyframes`: function `(name) => frames | null`, Map, `{ name, frames }`
+ *     array, or name-keyed object; frames are `[{ offset, declarations }]` as produced by
+ *     `parseKeyframes`) and a virtual clock (`animationTimeMs` / `timeMs`, origin `animationStartMs`
+ *     default 0), each element/pseudo style's `animation` shorthand (carried above) is sampled
+ *     per frame via `sampleAnimatedStyle` (air-style sampler: delay/iteration/direction/fill +
+ *     timing) and the animated `opacity` / `transform` / `color` / `background-color` /
+ *     `border-color` replace the static values for that visit (descendants, shadows, gradients
+ *     and backdrop-blur inherit through the accumulated opacity/matrix). The timing function
+ *     eases each keyframe segment's local fraction. Missing clock or
+ *     keyframes, unknown names, malformed records, and fill-none outside the active phase all
+ *     fall through to the static style, so no-animation plans stay byte-identical.
  *
  * `normalizeStyle(raw, sideTables, extras)` accepts an optional pre-fetched extras record directly.
  * Family-list fields win on pre-normalized input: a non-empty `fontFamilyList` (or `fontFamilyCss` when
@@ -326,6 +338,13 @@ import {
   writeInstance,
 } from '../air-contracts/instance-layout.mjs';
 import { parseFontFamilyList as parseCssFontFamilyList } from '../air-font-stack/index.mjs';
+import {
+  evaluateTimingFunction,
+  parseAnimationShorthand,
+  parseColor,
+  sampleAnimationProgress,
+} from '../air-style/values.mjs';
+import { parseTransform as parseCssTransform } from '../air-style/resolver.mjs';
 
 const IDENTITY_MATRIX = Object.freeze([1, 0, 0, 1, 0, 0]);
 const DEFAULT_UV = Object.freeze([0, 0, 1, 1]);
@@ -1266,6 +1285,316 @@ export function normalizeTextStrokeRecord(raw) {
   if (!color) return null;
   if (color[3] <= 0) return null;
   return { width, color };
+}
+
+// Resolves a keyframes provider input into a frames lookup. Accepted shapes: a function
+// `(name) => frames | null`, a Map keyed by lowercase name, an array of `{ name, frames }`
+// blocks, or a plain object keyed by name. Lookups are case-insensitive (resolver.mjs
+// lowercases registry keys) and never throw: hostile providers yield null frames.
+function keyframesLookupOf(provider) {
+  if (provider === null || provider === undefined) return null;
+  if (typeof provider === 'function') {
+    return (name) => {
+      try {
+        const frames = provider(name);
+        return Array.isArray(frames) && frames.length > 0 ? frames : null;
+      } catch (_keyframesError) {
+        return null;
+      }
+    };
+  }
+  if (provider instanceof Map) {
+    return (name) => {
+      const lowered = name.trim().toLowerCase();
+      const frames = provider.get(lowered) !== undefined ? provider.get(lowered) : provider.get(name);
+      return Array.isArray(frames) && frames.length > 0 ? frames : null;
+    };
+  }
+  if (Array.isArray(provider)) {
+    const byName = new Map();
+    for (const block of provider) {
+      if (!block || typeof block !== 'object' || typeof block.name !== 'string') continue;
+      if (Array.isArray(block.frames) && block.frames.length > 0) {
+        byName.set(block.name.trim().toLowerCase(), block.frames);
+      }
+    }
+    return (name) => byName.get(name.trim().toLowerCase()) || null;
+  }
+  if (typeof provider === 'object') {
+    return (name) => {
+      const lowered = name.trim().toLowerCase();
+      const frames = Object.prototype.hasOwnProperty.call(provider, lowered)
+        ? provider[lowered]
+        : (Object.prototype.hasOwnProperty.call(provider, name) ? provider[name] : null);
+      return Array.isArray(frames) && frames.length > 0 ? frames : null;
+    };
+  }
+  return null;
+}
+
+function animatedPropertyValue(keyframeDecls, prop) {
+  if (!keyframeDecls || typeof keyframeDecls !== 'object') return undefined;
+  if (Object.prototype.hasOwnProperty.call(keyframeDecls, prop)) return keyframeDecls[prop];
+  return undefined;
+}
+
+// CSS keyframe property endpoint synthesis: collect the (offset, value) stops for one
+// property from the frames, sorted by offset with duplicate offsets keeping the last
+// declaration (CSS cascade inside @keyframes). Missing 0/1 endpoints fall back to the
+// element's static value supplied by the caller.
+function keyframeStopsFor(frames, prop) {
+  const byOffset = new Map();
+  for (const frame of frames) {
+    if (!frame || typeof frame !== 'object') continue;
+    const offset = Number(frame.offset);
+    if (!Number.isFinite(offset) || offset < 0 || offset > 1) continue;
+    const value = animatedPropertyValue(frame.declarations, prop);
+    if (value === undefined) continue;
+    byOffset.set(offset, value);
+  }
+  if (byOffset.size === 0) return null;
+  return [...byOffset.entries()]
+    .map(([offset, value]) => ({ offset, value }))
+    .sort((a, b) => a.offset - b.offset);
+}
+
+function parseAnimatedOpacity(raw) {
+  if (typeof raw === 'number') return Number.isFinite(raw) ? clamp01(raw) : null;
+  if (typeof raw !== 'string') return null;
+  const n = Number(raw.trim());
+  return Number.isFinite(n) ? clamp01(n) : null;
+}
+
+function parseAnimatedColor(raw, currentColor) {
+  if (raw === null || raw === undefined) return null;
+  if (typeof raw !== 'string') {
+    const normalized = normalizeColor4(raw, null);
+    return normalized ? normalized.slice() : null;
+  }
+  let parsed = null;
+  try {
+    parsed = parseColor(raw, currentColor || null);
+  } catch (_colorError) {
+    return null;
+  }
+  if (!parsed || typeof parsed !== 'object') return null;
+  const color = normalizeColor4(parsed, null);
+  return color ? color.slice() : null;
+}
+
+function parseAnimatedTransform(raw, ctx) {
+  if (raw === null || raw === undefined) return null;
+  if (typeof raw !== 'string') return normalizeMatrix(raw);
+  const text = raw.trim();
+  if (!text || text.toLowerCase() === 'none') return IDENTITY_MATRIX.slice();
+  let parsed = null;
+  try {
+    parsed = parseCssTransform(text, ctx);
+  } catch (_transformError) {
+    return null;
+  }
+  return normalizeMatrix(parsed);
+}
+
+// Premultiplied color interpolation matching the shader mix used for gradient stops.
+function mixAnimatedColors(c0, c1, f) {
+  const a0 = c0[3];
+  const a1 = c1[3];
+  const a = a0 + (a1 - a0) * f;
+  if (a <= 0) return [0, 0, 0, 0];
+  const r = (c0[0] * a0 + (c1[0] * a1 - c0[0] * a0) * f) / a;
+  const g = (c0[1] * a0 + (c1[1] * a1 - c0[1] * a0) * f) / a;
+  const b = (c0[2] * a0 + (c1[2] * a1 - c0[2] * a0) * f) / a;
+  return [clamp01(r), clamp01(g), clamp01(b), clamp01(a)];
+}
+
+function interpolateAnimatedStops(stops, progress, parseValue, mixValues, discreteValue, easeLocal) {
+  const first = stops[0];
+  const last = stops[stops.length - 1];
+  if (progress <= first.offset) return parseValue(first.value);
+  if (progress >= last.offset) return parseValue(last.value);
+  for (let i = 1; i < stops.length; i++) {
+    const prev = stops[i - 1];
+    const next = stops[i];
+    if (progress > next.offset) continue;
+    const span = next.offset - prev.offset;
+    const local = span > 0 ? (progress - prev.offset) / span : 0;
+    const a = parseValue(prev.value);
+    const b = parseValue(next.value);
+    if (a === null || a === undefined || b === null || b === undefined) {
+      return discreteValue(local < 0.5 ? prev.value : next.value);
+    }
+    // CSS Animations applies the timing function to the segment-local fraction
+    // between the two surrounding keyframes, so authored keyframes are hit exactly
+    // at their offsets under any timing function (including the default ease).
+    return mixValues(a, b, easeLocal ? easeLocal(local) : local);
+  }
+  return parseValue(last.value);
+}
+
+/**
+ * Pure: sample the structured `animation` shorthand of a normalized style at a virtual
+ * clock time and return the paint-relevant animated overrides
+ * (`{ opacity?, transform?, color?, bgColor?, borderColor? }`), or null when no animation
+ * applies (no/invalid shorthand, unknown keyframes, malformed record, or a fill-mode
+ * that yields no value at `timeMs`). `keyframesOf` accepts a provider function
+ * `(name) => frames | null`, a Map, an array of `{ name, frames }` blocks, or a
+ * name-keyed object (lookups are case-insensitive; frames are
+ * `[{ offset, declarations }]` with kebab-case string values, as produced by
+ * `parseKeyframes`). Delay/iteration/direction/fill are honored via the air-style
+ * sampler; the animation-level timing function eases the segment-local fraction
+ * between the two surrounding keyframes (CSS Animations per-segment easing, so
+ * intermediate keyframes are hit exactly at their offsets).
+ * Animated `opacity`/`color`/`background-color`/`border-color` interpolate
+ * numerically (colors premultiplied); `transform` interpolates component-wise
+ * between parsed matrices, with mismatched/unparseable endpoints flipping
+ * discretely at the segment midpoint (CSS interpolation fallback). Missing
+ * keyframe endpoints synthesize from the static style values. Multiple comma
+ * animations compose with later records winning per property.
+ *
+ * @param {{ style: object, keyframesOf?: *, timeMs: number, startMs?: number, viewport?: object, rootFontSize?: number, sideTables?: object, staticTransform?: * }} input
+ * @returns {{ opacity?: number, transform?: number[], color?: number[], bgColor?: number[], borderColor?: number[] } | null}
+ */
+export function sampleAnimatedStyle(input = {}) {
+  const style = input && typeof input.style === 'object' ? input.style : null;
+  if (!style || typeof style.animation !== 'string' || !style.animation.trim()) return null;
+  const timeMs = Number(input.timeMs);
+  if (!Number.isFinite(timeMs)) return null;
+  const startMs = Number.isFinite(Number(input.startMs)) ? Number(input.startMs) : 0;
+  const lookup = keyframesLookupOf(input.keyframesOf !== undefined ? input.keyframesOf : input.getKeyframes);
+  if (!lookup) return null;
+  let parsed = null;
+  try {
+    parsed = parseAnimationShorthand(style.animation);
+  } catch (_parseError) {
+    return null;
+  }
+  if (parsed === null) return null;
+  const records = Array.isArray(parsed) ? parsed : [parsed];
+  const elapsedMs = timeMs - startMs;
+  const transformCtx = {
+    viewport: input.viewport && typeof input.viewport === 'object'
+      ? input.viewport
+      : { width: 0, height: 0 },
+    parentFontSize: Number.isFinite(Number(style.fontSize)) && Number(style.fontSize) > 0
+      ? Number(style.fontSize)
+      : 16,
+    rootFontSize: Number.isFinite(Number(input.rootFontSize)) ? Number(input.rootFontSize) : DEFAULT_ROOT_FONT_SIZE,
+  };
+  const currentColor = Array.isArray(style.color)
+    ? { r: style.color[0], g: style.color[1], b: style.color[2], a: style.color[3] }
+    : null;
+  // Static transform for missing-endpoint synthesis: an explicit `staticTransform`
+  // input wins, then the inline matrix, then a side-table `transformRef` — normalized
+  // styles carry the ref with `transform: null`, so the raw ref must resolve rather
+  // than defaulting to identity.
+  let resolvedStaticTransform = null;
+  try {
+    resolvedStaticTransform = normalizeMatrix(input.staticTransform);
+  } catch (_matrixError) {
+    resolvedStaticTransform = null;
+  }
+  if (!resolvedStaticTransform && style.transform !== undefined && style.transform !== null) {
+    resolvedStaticTransform = normalizeMatrix(style.transform);
+  }
+  if (!resolvedStaticTransform && style.transformRef !== undefined && style.transformRef !== null) {
+    try {
+      resolvedStaticTransform = normalizeMatrix(resolveSideRef(input.sideTables, 'transform', style.transformRef));
+    } catch (_refError) {
+      resolvedStaticTransform = null;
+    }
+  }
+  let out = null;
+  for (const spec of records) {
+    if (!spec || typeof spec !== 'object') continue;
+    const name = typeof spec.name === 'string' && spec.name.trim() ? spec.name.trim() : null;
+    if (!name) continue;
+    const frames = lookup(name);
+    if (!frames) continue;
+    let sampled = null;
+    try {
+      sampled = sampleAnimationProgress(spec, elapsedMs);
+    } catch (_sampleError) {
+      sampled = null;
+    }
+    if (!sampled || !Number.isFinite(sampled.progress)) continue;
+    const easeLocal = (local) => {
+      try {
+        const evaluated = evaluateTimingFunction(spec.timingFunction, local);
+        return Number.isFinite(evaluated) ? Math.min(1, Math.max(0, evaluated)) : local;
+      } catch (_timingError) {
+        // Keep the segment fraction when the timing spec cannot be evaluated.
+        return local;
+      }
+    };
+    const applySegments = (prop, synthValue, parseValue, mixValues) => {
+      const stops = keyframeStopsFor(frames, prop);
+      if (!stops) return null;
+      const full = stops.slice();
+      if (full[0].offset > 0) full.unshift({ offset: 0, value: synthValue });
+      if (full[full.length - 1].offset < 1) full.push({ offset: 1, value: synthValue });
+      return interpolateAnimatedStops(
+        full,
+        Math.min(1, Math.max(0, sampled.progress)),
+        parseValue,
+        mixValues,
+        parseValue,
+        easeLocal,
+      );
+    };
+    const opacityStops = keyframeStopsFor(frames, 'opacity');
+    if (opacityStops) {
+      const value = applySegments(
+        'opacity',
+        Number.isFinite(Number(style.opacity)) ? Number(style.opacity) : 1,
+        parseAnimatedOpacity,
+        (a, b, f) => clamp01(a + (b - a) * f),
+      );
+      if (value !== null && value !== undefined) {
+        if (!out) out = {};
+        out.opacity = value;
+      }
+    }
+    const transformStops = keyframeStopsFor(frames, 'transform');
+    if (transformStops) {
+      const value = applySegments(
+        'transform',
+        resolvedStaticTransform || 'none',
+        (raw) => parseAnimatedTransform(raw, transformCtx),
+        (a, b, f) => [
+          a[0] + (b[0] - a[0]) * f,
+          a[1] + (b[1] - a[1]) * f,
+          a[2] + (b[2] - a[2]) * f,
+          a[3] + (b[3] - a[3]) * f,
+          a[4] + (b[4] - a[4]) * f,
+          a[5] + (b[5] - a[5]) * f,
+        ],
+      );
+      if (value !== null && value !== undefined) {
+        if (!out) out = {};
+        out.transform = value.slice();
+      }
+    }
+    const colorProps = [
+      ['color', 'color', style.color],
+      ['background-color', 'bgColor', style.bgColor],
+      ['border-color', 'borderColor', style.borderColor],
+    ];
+    for (const [prop, field, synth] of colorProps) {
+      if (!keyframeStopsFor(frames, prop)) continue;
+      const value = applySegments(
+        prop,
+        synth !== undefined && synth !== null ? synth : [0, 0, 0, 0],
+        (raw) => parseAnimatedColor(raw, currentColor),
+        mixAnimatedColors,
+      );
+      if (value !== null && value !== undefined) {
+        if (!out) out = {};
+        out[field] = value.slice();
+      }
+    }
+  }
+  return out;
 }
 
 /**
@@ -3212,6 +3541,13 @@ export function buildRenderPlan(input = {}) {
   const rawPseudoBackgroundLayersOf = typeof input.pseudoBackgroundLayersOf === 'function'
     ? input.pseudoBackgroundLayersOf
     : (typeof input.getPseudoBackgroundLayers === 'function' ? input.getPseudoBackgroundLayers : null);
+  const animationKeyframesLookup = keyframesLookupOf(
+    input.keyframesOf !== undefined ? input.keyframesOf : input.getKeyframes,
+  );
+  const animationTimeMsRaw = input.animationTimeMs !== undefined ? input.animationTimeMs : input.timeMs;
+  const animationTimeMs = Number.isFinite(Number(animationTimeMsRaw)) ? Number(animationTimeMsRaw) : null;
+  const animationSamplingActive = animationKeyframesLookup !== null && animationTimeMs !== null;
+  const animationStartMs = Number.isFinite(Number(input.animationStartMs)) ? Number(input.animationStartMs) : 0;
   const pseudoByNode = new Map();
   const pseudoByNodeId = new Map();
   let pseudoResolver = null;
@@ -3324,6 +3660,41 @@ export function buildRenderPlan(input = {}) {
 
   function getStyle(node) {
     return getStyleOptional(node) || defaultNormalizedStyle();
+  }
+
+  // M639: per-frame animation sampling. Returns a shallow style copy carrying the
+  // sampled paint overrides (opacity/transform/colors), or the base style
+  // unchanged when sampling is inactive (no clock/keyframes input) or no
+  // animation applies — keeping no-animation plans byte-identical.
+  function sampledStyleFor(style) {
+    if (!animationSamplingActive || !style || typeof style.animation !== 'string' || !style.animation.trim()) {
+      return style;
+    }
+    let animated = null;
+    try {
+      animated = sampleAnimatedStyle({
+        style,
+        keyframesOf: animationKeyframesLookup,
+        timeMs: animationTimeMs,
+        startMs: animationStartMs,
+        viewport: { width: viewport.width, height: viewport.height },
+        rootFontSize,
+        sideTables,
+      });
+    } catch (_sampleError) {
+      animated = null;
+    }
+    if (!animated) return style;
+    const out = { ...style };
+    if (animated.opacity !== undefined) out.opacity = animated.opacity;
+    if (animated.transform !== undefined) {
+      out.transform = animated.transform.slice();
+      out.transformRef = null;
+    }
+    if (animated.color !== undefined) out.color = animated.color.slice();
+    if (animated.bgColor !== undefined) out.bgColor = animated.bgColor.slice();
+    if (animated.borderColor !== undefined) out.borderColor = animated.borderColor.slice();
+    return out;
   }
 
   function getLayoutRect(node) {
@@ -4568,7 +4939,7 @@ export function buildRenderPlan(input = {}) {
   }
 
   function visitPseudo(entry, ctx) {
-    const style = pseudoStyleFor(entry);
+    const style = sampledStyleFor(pseudoStyleFor(entry));
     if (style.display === DISPLAY.NONE) return;
     const visible = style.visibilityExplicit ? style.visibility === VISIBILITY.VISIBLE : ctx.visible !== false;
     if (!visible) return;
@@ -4680,7 +5051,7 @@ export function buildRenderPlan(input = {}) {
       return;
     }
     const rawStyle = getRawStyle(node);
-    const style = getStyle(node);
+    const style = sampledStyleFor(getStyle(node));
     if (style.display === DISPLAY.NONE) return;
     const rect = getLayoutRect(node);
     const visible = style.visibilityExplicit ? style.visibility === VISIBILITY.VISIBLE : ctx.visible !== false;
@@ -4934,6 +5305,7 @@ export const RENDER_PLAN_EXPORTS = Object.freeze({
   normalizeStyle,
   normalizeBoxExtras,
   normalizeTextStrokeRecord,
+  sampleAnimatedStyle,
   backdropBlurFromFilterChain,
   normalizeRect,
   normalizeColor4,

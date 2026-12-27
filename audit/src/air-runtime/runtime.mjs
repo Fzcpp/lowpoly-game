@@ -39,6 +39,12 @@
  *     `backdropFilter` chains, `fontVariantNumeric`, `animation`, `transition`). Results are cached per node
  *     per frame and handed to `buildRenderPlan` as `boxExtrasOf`, feeding `normalizeStyle` and M544
  *     object-fit / backdrop-blur emission; absent providers leave existing behavior unchanged.
+ *   - `deps.keyframesOf(name)` / `deps.getKeyframes(name)` (or `styleResolver.getKeyframes(name)`):
+ *     `@keyframes` frames provider (function/Map/array/object; see `sampleAnimatedStyle`) sampled
+ *     per frame in `buildRenderPlan` against the virtual clock (`animationTimeMs` = frame
+ *     `timestamp`, falling back to `now()`; `deps.animationStartMs`, default 0, pins the origin).
+ *     Animated opacity/transform/colors apply to elements and pseudo-elements; absent providers
+ *     or clock leave plans byte-identical to the static-style path.
  *   - `deps.backgroundLayersOf(node)` / `deps.getBackgroundLayers(node)` or `deps.styleResolver.getBackgroundLayers(node)`
  *     (optional): parsed `background-image` layer metadata consumed by `buildRenderPlan` as `backgroundLayersOf`
  *     (M574 multi-layer gradients / repeating gradients / length stops). Pseudo-elements use
@@ -354,6 +360,19 @@ export function createAirRuntime(deps) {
   if (!pseudoBackgroundLayersProvider && styleResolver && typeof styleResolver === 'object' && typeof styleResolver.getBackgroundLayers === 'function') {
     pseudoBackgroundLayersProvider = (node, pseudo) => styleResolver.getBackgroundLayers(node, pseudo);
   }
+  // M639: animation keyframes channel (virtual-clock sampling in the render plan).
+  // Explicit deps win over the resolver registry (`getKeyframes(name)`), mirroring
+  // the box-extras / background-layers provider resolution above. Absent providers
+  // leave frames byte-identical to the static-style path.
+  const directKeyframesOf = deps.keyframesOf !== undefined
+    ? deps.keyframesOf
+    : (deps.getKeyframes !== undefined ? deps.getKeyframes : null);
+  let keyframesProvider = directKeyframesOf;
+  if ((keyframesProvider === null || keyframesProvider === undefined)
+    && styleResolver && typeof styleResolver === 'object' && typeof styleResolver.getKeyframes === 'function') {
+    keyframesProvider = (name) => styleResolver.getKeyframes(name);
+  }
+  if (keyframesProvider === undefined) keyframesProvider = null;
   let frameBoxExtrasCache = null;
   let frameBackgroundLayersCache = null;
   let framePseudoBackgroundLayersCache = null;
@@ -1448,6 +1467,11 @@ export function createAirRuntime(deps) {
         maxGradientRepeatTiles: deps.maxGradientRepeatTiles,
         pseudoElements: deps.pseudoElements,
         pseudoBoxExtrasOf: typeof deps.pseudoBoxExtrasOf === 'function' ? deps.pseudoBoxExtrasOf : undefined,
+        keyframesOf: keyframesProvider === null || keyframesProvider === undefined ? undefined : keyframesProvider,
+        animationTimeMs: typeof timestamp === 'number' && Number.isFinite(timestamp)
+          ? timestamp
+          : (readNow() === null ? undefined : readNow()),
+        animationStartMs: deps.animationStartMs,
         viewport,
         gradTableBuilder: gradientTableBuilder,
       });
