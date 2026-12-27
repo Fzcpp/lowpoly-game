@@ -62,8 +62,10 @@
  *   软连字符 U+00AD 行内不可见零宽，恰在软折行行尾时替换为可见连字符（advance 取 U+002D 度量）。
  * - textAlign center/right 默认相对文本块内容宽（rect.width = max(line.width)）对齐；
  *   若显式传入 options.width（固定容器宽）则相对 options.width 对齐且 rect.width = options.width。
- *   textAlign justify 把剩余宽度等额分摊到非段落末行的空格推进（字形 advancePx 不变，
- *   分摊量记在空格字形的 justifyExtra 上，行宽按对齐盒宽计；段落末行不拉伸）。
+ *   textAlign justify（CSS Text 3 §7.3）把剩余宽度等额分摊到非段落末行的可展开空格推进
+ *   （字形 advancePx 不变，分摊量记在空格字形的 justifyExtra 上，行宽按对齐盒宽计）：
+ *   段落末行（硬换行前/段尾软折行收尾/末行）不拉伸；只有 kind 'space' 的 U+0020 空格
+ *   是展开点，NBSP 等 GL 词分隔符与 U+3000 等定宽空格从不吸收对齐空间。
  * - lineHeightPx 严格按像素解释（不会把 (0,4) 的小数当倍数）；无单位倍数只作用于 options.lineHeight。
  */
 
@@ -785,7 +787,10 @@ export function layoutText(options = {}) {
   const breakTables = { sameCluster, nextNonSpaceFrom };
 
   const rawLines = [];
-  const emptyLine = () => ({ text: '', width: 0, glyphs: [] });
+  // endKind 记录本行收尾方式供 justify 判定段落末行（CSS Text 3 §7.3）：
+  // 'soft-wrap' 软折行（下一行同段续行，可拉伸）；'hard-break' 硬换行前（段落末行，不拉伸）；
+  // 'paragraph-end' 文本/段尾收尾（不拉伸）。空行按其后续硬换行计 'hard-break'。
+  const emptyLine = (endKind = 'paragraph-end') => ({ text: '', width: 0, glyphs: [], endKind });
 
   if (n === 0) {
     rawLines.push(emptyLine());
@@ -804,7 +809,7 @@ export function layoutText(options = {}) {
       }
 
       if (items[start].kind === 'hard-break') {
-        rawLines.push(emptyLine());
+        rawLines.push(emptyLine('hard-break'));
         pos = start + 1;
         needTrailingLine = true;
         continue;
@@ -815,7 +820,7 @@ export function layoutText(options = {}) {
         while (end < n && items[end].kind !== 'hard-break') end += 1;
         const hard = end < n && items[end].kind === 'hard-break';
         const contentEnd = lineEndInfo(start, hard ? end + 1 : end, hard);
-        rawLines.push(buildRawLine(items, start, contentEnd, letterSpacing, wordSpacing, reader, false));
+        rawLines.push(buildRawLine(items, start, contentEnd, letterSpacing, wordSpacing, reader, false, hard ? 'hard-break' : 'paragraph-end'));
         pos = hard ? end + 1 : n;
         needTrailingLine = hard;
         continue;
@@ -948,8 +953,12 @@ export function layoutText(options = {}) {
       const endsSoftWrap = chosenEnd < n
         && items[chosenEnd] && items[chosenEnd].kind !== 'hard-break'
         && items[chosenEnd - 1] && items[chosenEnd - 1].cp === 0x00ad;
-      rawLines.push(buildRawLine(items, start, chosenEnd, letterSpacing, wordSpacing, reader, endsSoftWrap));
-      needTrailingLine = nextPos > 0 && nextPos <= n && items[nextPos - 1] && items[nextPos - 1].kind === 'hard-break';
+      // 本行收尾种类（justify 段落末行判定）：刚消费的 item 是硬换行 => 'hard-break'；
+      // 之后还有同段内容 => 'soft-wrap'；已到文本末尾 => 'paragraph-end'。
+      const endedAtHardBreak = nextPos > 0 && nextPos <= n && items[nextPos - 1] && items[nextPos - 1].kind === 'hard-break';
+      const lineEndKind = endedAtHardBreak ? 'hard-break' : (nextPos < n ? 'soft-wrap' : 'paragraph-end');
+      rawLines.push(buildRawLine(items, start, chosenEnd, letterSpacing, wordSpacing, reader, endsSoftWrap, lineEndKind));
+      needTrailingLine = endedAtHardBreak;
       pos = nextPos;
     }
     if (needTrailingLine) rawLines.push(emptyLine());
@@ -976,27 +985,26 @@ export function layoutText(options = {}) {
     if (textAlign === 'center') xOffset = (alignWidth - rl.width) / 2;
     else if (textAlign === 'right') xOffset = alignWidth - rl.width;
 
-    // text-align: justify（CSS Text 3 §7.3）：非段落末行、含可扩张空格（U+0020 与词分隔符）的行，
-    // 把剩余宽度按「每空格等额」分摊到各空格推进（最后一空格环绕修正浮点误差，行宽精确到 alignWidth）。
-    // 段落末行（下一行是空行/无下一行/段落已被硬换行结尾）与单字行不变形；空格外字符的 x 随之平移，
-    // glyph.advancePx 本身不变（分摊量仅体现在后续字形的 x 上，符合「x[i+1]=x[i]+advancePx[i]」的
-    // 笔位模型扩展：此处以 justifyExtra 记录每空格附加量供上层取证）。
+    // text-align: justify（CSS Text 3 §7.3）：仅软折行收尾的非段落末行参与拉伸——硬换行前
+    // （endKind 'hard-break'）与段尾/末行（'paragraph-end'/末行）都是段落末行，不得拉伸。
+    // 展开点只有 kind 'space' 的 U+0020 空格（生字形 justifySpace 标记）：NBSP 等 GL 词分隔符
+    // 与定宽空格不是软换行机会，浏览器亦不为其分配对齐空间，故不计数、不吸收 justifyExtra。
+    // 拉伸量按「每空格等额」分摊，行宽精确到 alignWidth；glyph.advancePx 本身不变，
+    // 分摊量记在空格字形的 justifyExtra 上供上层取证（x 仍按 pen + advancePx + justifyExtra 连续）。
     const isLastLine = lineIndex === rawLines.length - 1;
-    const nextIsEmpty = isLastLine || rawLines[lineIndex + 1].glyphs.length === 0;
+    const canJustify = textAlign === 'justify' && !isLastLine && rl.endKind === 'soft-wrap';
     let justifyExtra = 0;
     let justifyCount = 0;
-    if (textAlign === 'justify' && !nextIsEmpty && !isLastLine) {
+    if (canJustify) {
       for (let gi = 0; gi < rl.glyphs.length; gi += 1) {
-        const g = rl.glyphs[gi];
-        if (g.char === ' ' || g.codePoint === 0x20 || WORD_SEPARATOR_EXTRA.has(g.codePoint)) justifyCount += 1;
+        if (rl.glyphs[gi].justifySpace) justifyCount += 1;
       }
       if (justifyCount > 0 && alignWidth > rl.width) justifyExtra = (alignWidth - rl.width) / justifyCount;
     }
 
     let penX = xOffset;
     const glyphs = rl.glyphs.map((g) => {
-      const extra = justifyExtra > 0 && (g.char === ' ' || g.codePoint === 0x20 || WORD_SEPARATOR_EXTRA.has(g.codePoint))
-        ? justifyExtra : 0;
+      const extra = justifyExtra > 0 && g.justifySpace ? justifyExtra : 0;
       const glyph = {
         codePoint: g.codePoint,
         char: g.char,
@@ -1052,7 +1060,7 @@ export function layoutText(options = {}) {
   };
 }
 
-function buildRawLine(items, start, contentEnd, letterSpacing, wordSpacing, reader = null, softWrapEnd = false) {
+function buildRawLine(items, start, contentEnd, letterSpacing, wordSpacing, reader = null, softWrapEnd = false, endKind = 'paragraph-end') {
   let pen = 0;
   let textOut = '';
   const glyphs = [];
@@ -1066,7 +1074,7 @@ function buildRawLine(items, start, contentEnd, letterSpacing, wordSpacing, read
       let hyphAdvance = Math.max(0, reader ? Number(reader.getAdvance(0x2d)) : 0);
       if (!Number.isFinite(hyphAdvance)) hyphAdvance = 0;
       const advancePx = hyphAdvance + (it.spacingAfter ? letterSpacing : 0);
-      glyphs.push({ codePoint: 0x2d, char: '-', advancePx, relX: pen, hidden: false, softHyphen: true });
+      glyphs.push({ codePoint: 0x2d, char: '-', advancePx, relX: pen, hidden: false, softHyphen: true, justifySpace: false });
       textOut += '-';
       pen += advancePx;
       continue;
@@ -1079,11 +1087,12 @@ function buildRawLine(items, start, contentEnd, letterSpacing, wordSpacing, read
       advancePx,
       relX: pen,
       hidden: !!it.hidden,
+      justifySpace: it.kind === 'space',
     });
     textOut += it.char;
     pen += advancePx;
   }
-  return { text: textOut, width: pen, glyphs };
+  return { text: textOut, width: pen, glyphs, endKind };
 }
 
 export default layoutText;

@@ -7,6 +7,8 @@ import { layoutText } from '../../src/air-font/text-layout.mjs';
 //   dashes never wrapped (whole token overflowed); soft hyphen U+00AD was measured
 //   like a visible glyph and offered no break at all.
 // - text-align: justify was accepted by the enum but rendered exactly like left.
+// Round-2 (rev-m748-r1 P2-1/P2-2): justify must skip paragraph-final lines ended by
+// a hard break, and NBSP (GL) must never absorb justification space.
 // - Trailing letter-spacing at paragraph/line ends is already correct in this
 //   module (uniform per-cluster step incl. line ends, matching the repo L1
 //   advance-cache convention); pinned here so the decision cannot regress silently.
@@ -161,6 +163,47 @@ test('M748: justify leaves single-line/paragraph-end and space-less lines unchan
   const enumed = layout('aa bb cc dd ee', { maxWidth: 60, textAlign: 3 });
   assert.deepEqual(enumed.lines.map((l) => l.width), [60, 60, 20]);
   assertInvariants(enumed, 'justify enum');
+});
+
+test('M748 round-2: justify does not stretch the paragraph-final line before a hard break', () => {
+  // CSS Text 3 §7.3: the last line of a paragraph (here: ended by a hard break) is
+  // left-aligned even though more lines follow in the next paragraph.
+  const r = layout('aa bb\ncc dd ee', { maxWidth: 60, whiteSpace: 'pre-line', textAlign: 'justify' });
+  assert.deepEqual(r.lines.map((l) => l.text), ['aa bb', 'cc dd', 'ee']);
+  assert.deepEqual(r.lines.map((l) => l.width), [44, 60, 20]);
+  assert.equal(r.lines[0].justifyExtra, undefined);
+  assert.ok(Math.abs(r.lines[1].justifyExtra - 16) < 1e-9, 'second paragraph first line still stretches');
+  assert.ok(r.lines[0].glyphs.every((g) => g.justifyExtra === undefined));
+  assertInvariants(r, 'justify hard-break paragraph end');
+
+  // No maxWidth at all: alignWidth falls back to contentWidth (60 from 'cccccc');
+  // the hard-break-terminated short first line must keep its natural width (24).
+  const nowrap = layout('a b\ncccccc', { whiteSpace: 'pre', textAlign: 'justify' });
+  assert.deepEqual(nowrap.lines.map((l) => l.text), ['a b', 'cccccc']);
+  assert.deepEqual(nowrap.lines.map((l) => l.width), [24, 60]);
+  assert.ok(nowrap.lines.every((l) => l.justifyExtra === undefined));
+  assertInvariants(nowrap, 'justify hard-break no-width');
+});
+
+test('M748 round-2: justify never expands NBSP (GL) — only real spaces absorb the stretch', () => {
+  // 'aa<NBSP>bb cc' at maxWidth 60: line 1 is 'aa\u00a0bb' (raw 50) whose only
+  // separator is NBSP; with no expandable space the line keeps its natural width.
+  const only = layout('aa\u00a0bb cc', { maxWidth: 60, textAlign: 'justify' });
+  assert.deepEqual(only.lines.map((l) => l.text), ['aa\u00a0bb', 'cc']);
+  assert.deepEqual(only.lines.map((l) => l.width), [50, 20]);
+  assert.equal(only.lines[0].justifyExtra, undefined);
+  const nbsp = only.lines[0].glyphs.find((g) => g.codePoint === 0x00a0);
+  assert.equal(nbsp.justifyExtra, undefined);
+  assertInvariants(only, 'justify nbsp only');
+
+  // Mixed line: the real space absorbs the whole stretch, NBSP gets nothing.
+  const mixed = layout('aa\u00a0bb cc dd', { maxWidth: 80, textAlign: 'justify' });
+  assert.deepEqual(mixed.lines.map((l) => l.text), ['aa\u00a0bb cc', 'dd']);
+  assert.deepEqual(mixed.lines.map((l) => l.width), [80, 20]);
+  assert.ok(Math.abs(mixed.lines[0].justifyExtra - 6) < 1e-9, 'extra = (80-74)/1 real space');
+  assert.equal(mixed.lines[0].glyphs.find((g) => g.codePoint === 0x00a0).justifyExtra, undefined);
+  assert.ok(Math.abs(mixed.lines[0].glyphs.find((g) => g.codePoint === 0x20).justifyExtra - 6) < 1e-9);
+  assertInvariants(mixed, 'justify nbsp mixed');
 });
 
 test('M748: letter-spacing trailing behaviour stays uniform (pinned repo convention)', () => {

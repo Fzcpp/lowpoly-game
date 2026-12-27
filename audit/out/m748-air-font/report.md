@@ -29,8 +29,9 @@
 
 - 位置：`text-layout.mjs` 对齐段（`rectWidth`/`lines` 映射）。
 - 修前 probe（maxWidth 60）：三行宽度 44/44/20，与 left 完全相同、x 无拉伸【代码实证】。仓库契约枚举 `JUSTIFY: 'justify'`（`src/air-contracts/style-contract.mjs` TEXT_ALIGN）早已存在，layoutText 静默退化。
-- 修复：非段落末行、含可扩张空格（U+0020 与词分隔符集）的行，把剩余宽度等额分摊到各空格推进；空格字形 `advancePx` 本身不变，分摊量记 `glyph.justifyExtra`，行宽按对齐盒宽计；段落末行（无下一行或下一行为空行）与无空格行不变形。`justifyExtra` 为加法式新字段，既有键集/不变量不变（测试断言每行 x 仍按 pen+extra 连续、width 按公式核算）。
+- 修复：非段落末行、含可扩张空格的行，把剩余宽度等额分摊到各空格推进；空格字形 `advancePx` 本身不变，分摊量记 `glyph.justifyExtra`，行宽按对齐盒宽计；无空格行不变形。`justifyExtra` 为加法式新字段，既有键集/不变量不变（测试断言每行 x 仍按 pen+extra 连续、width 按公式核算）。
 - 修后 probe：行宽 60/60/20，第二词 x 平移 16px【代码实证】。
+- **Round-2 修正（rev-m748-r1 P2-1/P2-2）**【代码实证】：① 段落末行判定改由断行时记录的行尾种类（`endKind`：软折行 `'soft-wrap'` / 硬换行前 `'hard-break'` / 段尾 `'paragraph-end'`）决定——修前只以「下一行是否空行」近似，硬换行前的段落末行（如 `aa bb\ncc dd ee` @60 pre-line，行宽曾 60/60/20）被误拉伸，现为 44/60/20；无 maxWidth 的 `a b\ncccccc`（pre）曾把第一行胀到块宽 60（justifyExtra 36），现保持自然宽 24。② 展开点只认 kind `'space'` 的 U+0020 空格（生字形内部标记 `justifySpace`，不外泄到输出字形）：NBSP 等 GL 词分隔符（U+00A0/U+1361/U+10100/U+10101/U+1039F/U+1091F）与定宽空格从不计数、不吸收对齐空间——修前 `aa\u00a0bb cc` @60 首行 justifyExtra 10 全落在 NBSP 上，现首行保持自然宽 50；混合行 `aa\u00a0bb cc dd` @80 拉伸量 6 全归真实空格。
 
 ### 4. 行尾 letter-spacing：已正确，钉住防回潮（无代码改动）【低】【代码实证】
 
@@ -39,7 +40,7 @@
 ## 验证（真实退出码）
 
 - 改前基线：`node --test test/air-font/*.test.mjs` → 198/198 pass，exit 0【代码实证】。
-- 改后同一命令 → **206/206 pass，exit 0**（新增 `test/air-font/m748-font-gaps.test.mjs` 8 项）【代码实证】。
+- 改后同一命令 → **206/206 pass，exit 0**（新增 `test/air-font/m748-font-gaps.test.mjs` 8 项）【代码实证】；round-2 修正后同一命令 → **208/208 pass，exit 0**（round-2 新增 2 项：硬换行段落末行不拉伸、NBSP 不吸收 justifyExtra），其余计数不变【代码实证】。
 - 下游只读回归（`audit/` 下实跑）：`test/air-runtime + test/air-layout` → 782/782 pass，exit 0；`test/air-assembly + test/air-font-bake` → 308/308 pass，exit 0；`test/air-render` → 171/172 pass，exit 1，唯一红 `test/air-render/m700-color-and-text-shadow.test.mjs`（parseColor 期望 RangeError）经 stash 回退基线复跑同样红（13 pass/1 fail），为既存失败、与本次改动无关【代码实证】。
 - 中间态自检（开发过程）：完整目录跑曾因 `://` 注释触发源码卫生齿（盘符模式误伤）与 justify x 不变量助手口径各转红一次，均已修正并以最终 206/206 为准【代码实证】。
 - 卫生：`src/air-font` 零 `node:` 导入（既有 browser/wx 安全齿通过）；新测试经不变量助手校验 `line.text === glyph chars`（软连字符显形处显式标注替换）、宽度公式、glyph.x 连续性；probe 脚本跑后已删除；仅改 scope 内 3 个源码/测试文件 + 本报告，LF 行尾。
@@ -56,5 +57,5 @@
 
 - `audit/src/air-font/text-layout.mjs`：BA/HY/SY 核心集与断行分派、U+2011 GL 禁折、软连字符显形与宽度探针、justify 拉伸、文件头契约注释同步。
 - `audit/src/air-font/grapheme-break.mjs`：U+00AD 入 letter-spacing 忽略的 Cf 集（1 行）。
-- `audit/test/air-font/m748-font-gaps.test.mjs`（新增 8 项）。
+- `audit/test/air-font/m748-font-gaps.test.mjs`（新增 10 项，含 round-2 两项 justify 回归）。
 - `audit/out/m748-air-font/report.md`：本报告。
