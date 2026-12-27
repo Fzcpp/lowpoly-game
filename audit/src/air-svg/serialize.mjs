@@ -123,6 +123,7 @@ const URL_ATTRS = new Set([
 const PRESENTATION_PROPS = Object.freeze([
   'fill', 'stroke', 'color', 'opacity',
   'fill-opacity', 'stroke-opacity', 'stroke-width',
+  'stop-color', 'flood-color', 'lighting-color',
 ]);
 
 const CSS_PRESENTATION_ATTRS = new Set([
