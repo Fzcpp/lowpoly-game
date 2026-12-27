@@ -75,6 +75,19 @@ test('meter gauges clamp on read and reflect on write', () => {
   m3.setAttribute('high', '3');
   assert.equal(m3.low, 8);
   assert.equal(m3.high, 8);
+  // No max attribute: max falls back to max(1, min).
+  const m4 = doc.createElement('meter');
+  m4.setAttribute('min', '5');
+  assert.equal(m4.min, 5);
+  assert.equal(m4.max, 5);
+  assert.equal(m4.value, 5);
+  assert.equal(m4.high, 5);
+  // Invalid max attribute text falls back the same way.
+  const m5 = doc.createElement('meter');
+  m5.setAttribute('min', '5');
+  m5.setAttribute('max', 'bogus');
+  assert.equal(m5.max, 5);
+  assert.ok(m5.max >= m5.min);
 });
 
 test('progress value/max/position incl. indeterminate and ReflectPositive max', () => {
@@ -281,6 +294,8 @@ test('select/option basics: value derives from selected option', () => {
   assert.equal(o0.index, 0);
   assert.equal(o1.index, 1);
   assert.equal(o2.index, 2);
+  assert.equal(o0.type, 'option');
+  assert.equal(o1.type, 'option');
   // Option lists are fresh snapshots per read.
   assert.notEqual(sel.options, sel.options);
   // select value setter selects the first match and marks dirtiness.
@@ -405,8 +420,9 @@ test('option text/label/value fallbacks and whitespace normalization', () => {
   const opt2 = doc.createElement('option');
   opt2.innerHTML = 'a<script>evil</script>b';
   assert.equal(opt2.text, 'ab');
-  // Standalone option index is 0; generic elements keep no .text.
+  // Standalone option index is 0; type reads 'option'; generic elements keep no .text.
   assert.equal(opt.index, 0);
+  assert.equal(opt.type, 'option');
   const div = doc.createElement('div');
   assert.equal(div.text, undefined);
   assert.equal(Object.getOwnPropertyDescriptor(VElement.prototype, 'text'), undefined);

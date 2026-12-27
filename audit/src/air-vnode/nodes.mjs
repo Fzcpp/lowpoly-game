@@ -580,9 +580,16 @@ function writeFloatAttr(el, name, value) {
  *  且配方 low<=high 不后钳时高侧最小 high' = min(high,max)；optimum 钳 [min,max]。
  *  progress：value 缺失读 0（indeterminate），present 时钳 [0,max]；position
  *  缺失 -1，否则 value/max。 */
+/** meter max 读数（M673）：属性存在且合法时返回解析值；缺失/非法时回退
+ *  max(1, min)（HTML 标准：无 max 取 min，两者皆无取 1）。 */
+function readMeterMax(el) {
+  const n = parseHtmlFloat(el._attrs.get('max'));
+  if (n !== null) return n;
+  return Math.max(1, readFloatAttr(el, 'min', 0));
+}
 function meterClampRange(el) {
   const min = readFloatAttr(el, 'min', 0);
-  let max = readFloatAttr(el, 'max', 1);
+  let max = readMeterMax(el);
   if (max < min) max = min;
   return { min, max };
 }
@@ -638,15 +645,13 @@ function installMeterSurface(el) {
     },
     max: {
       configurable: true, enumerable: false,
-      get() { return readFloatAttr(this, 'max', 1); },
+      get() { return readMeterMax(this); },
       set(v) { writeFloatAttr(this, 'max', v); },
     },
     low: {
       configurable: true, enumerable: false,
       get() {
         const { min, max } = meterClampRange(this);
-        const high = readFloatAttr(this, 'high', max);
-        const high2 = Math.max(min, Math.min(max, high));
         return Math.max(min, Math.min(max, readFloatAttr(this, 'low', min)));
       },
       set(v) { writeFloatAttr(this, 'low', v); },
@@ -881,6 +886,11 @@ function installOptionSurface(el) {
         const at = selectOptionList(sel).indexOf(this);
         return at < 0 ? 0 : at;
       },
+      set() {},
+    },
+    type: {
+      configurable: true, enumerable: false,
+      get() { return 'option'; },
       set() {},
     },
   });
