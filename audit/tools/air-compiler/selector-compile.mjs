@@ -84,6 +84,42 @@ function decodeEscapeAt(text, index) {
   return { value: String.fromCodePoint(cp), next: i + (cp > 0xffff ? 2 : 1) };
 }
 
+// Decode the raw inner text of a quoted CSS string (attribute values,
+// :lang()/:dir() strings, declaration string values) per CSS Syntax:
+// hex escapes become their code point, other escapes yield the escaped
+// character itself, and a backslash-newline is a line continuation that
+// disappears entirely.
+function decodeCssStringContent(rawInner) {
+  const text = String(rawInner == null ? '' : rawInner);
+  let out = '';
+  let i = 0;
+  while (i < text.length) {
+    if (text[i] !== '\\') {
+      out += text[i];
+      i++;
+      continue;
+    }
+    const next = text[i + 1];
+    if (next === '\n' || next === '\f') {
+      i += 2;
+      continue;
+    }
+    if (next === '\r') {
+      i += text[i + 2] === '\n' ? 3 : 2;
+      continue;
+    }
+    if (next === undefined) {
+      out += '\uFFFD';
+      i++;
+      continue;
+    }
+    const decoded = decodeEscapeAt(text, i);
+    out += decoded.value;
+    i = decoded.next;
+  }
+  return out;
+}
+
 function isWhitespace(ch) {
   return ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f';
 }
@@ -417,8 +453,9 @@ class SelectorParser {
         const c = this.peek();
         if (c === '\\') {
           if (this.pos + 1 >= this.text.length) this.fail('unterminated escape in attribute value', openAt);
-          out += this.peek(1);
-          this.pos += 2;
+          const decoded = decodeEscapeAt(this.text, this.pos);
+          out += decoded.value;
+          this.pos = decoded.next;
           continue;
         }
         if (c === quote) {
@@ -690,7 +727,7 @@ function parseLangDirArgument(content, baseOffset, fullText, name) {
       if (trimmed.length < 2 || trimmed[trimmed.length - 1] !== quote) {
         throw new SelectorCompileError('unterminated string in :dir()', tokenOffset, fullText);
       }
-      value = trimmed.slice(1, -1).replace(/\\(.)/g, '$1').toLowerCase();
+      value = decodeCssStringContent(trimmed.slice(1, -1)).toLowerCase();
     } else {
       value = decodeCssIdentifierText(trimmed, tokenOffset, fullText, ':dir() argument').toLowerCase();
     }
@@ -712,7 +749,7 @@ function parseLangDirArgument(content, baseOffset, fullText, name) {
       if (slice.length < 2 || slice[slice.length - 1] !== quote) {
         throw new SelectorCompileError('unterminated string in :lang()', sliceOffset, fullText);
       }
-      value = slice.slice(1, -1).replace(/\\(.)/g, '$1');
+      value = decodeCssStringContent(slice.slice(1, -1));
     } else {
       value = decodeCssIdentifierText(slice, sliceOffset, fullText, ':lang() argument');
     }
@@ -732,7 +769,7 @@ function parseLangDirArgument(content, baseOffset, fullText, name) {
  *    缺省为后代 ' '）、:nth-of-type/:nth-last-of-type 与各 :nth-* 的 `of S` 尾部
  *    (an-plus-b.of)、:lang() 语言范围列表、:dir(ltr/rtl)。
  * 不支持（抛 SelectorCompileError）: 伪元素、:not() 内嵌套与组合符、:has() 内再嵌 :has()。
- * 特异性: :where() 恒零, :is()/:not()/:has() 取参数最大值, :lang()/:dir() 计一伪类。
+ * 特异性: :where() 恒零, :is()/:not()/:has() 取参数最大值, :nth-*() 的 `of S` 在伪类自身基础上加上 S 的最大值, :lang()/:dir() 计一伪类。
  */
 export function parseSelectorText(selectorText) {
   if (typeof selectorText !== 'string') {
@@ -782,7 +819,7 @@ function pseudoArgMaxSpecificity(arg) {
   return best;
 }
 
-/** 计算 [a, b, c] 特异性；selectorList 取各分支最大值，:not()/:is()/:has() 取内部最大值，:where() 恒零。 */
+/** 计算 [a, b, c] 特异性；selectorList 取各分支最大值，:not()/:is()/:has() 取内部最大值，:where() 恒零，:nth-*() 的 `of S` 额外加上 S 的最大值（Selectors 4）。 */
 export function computeSpecificity(ast) {
   if (!ast || typeof ast !== 'object') {
     throw new SelectorCompileError('invalid selector AST', 0, '');
@@ -819,6 +856,11 @@ export function computeSpecificity(ast) {
       if (ast.name === 'where') return [0, 0, 0];
       if (ast.name === 'not' || ast.name === 'is' || ast.name === 'has') {
         return pseudoArgMaxSpecificity(ast.arg);
+      }
+      if (ast.arg && ast.arg.type === 'an-plus-b' && Array.isArray(ast.arg.of)) {
+        let best = [0, 0, 0];
+        for (const selector of ast.arg.of) best = maxSpecificity(best, computeSpecificity(selector));
+        return addSpecificity([0, 1, 0], best);
       }
       return [0, 1, 0];
     }
@@ -965,7 +1007,7 @@ export function compileSelector(selectorText) {
 function parseMediaWidthValue(raw) {
   const value = raw.trim().toLowerCase();
   if (value === '0') return 0;
-  const match = /^([+]?(?:\d+\.?\d*|\.\d+))px$/.exec(value);
+  const match = /^([+]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)px$/.exec(value);
   if (!match) return null;
   const px = Number(match[1]);
   return Number.isFinite(px) && px >= 0 ? px : null;
@@ -1011,11 +1053,8 @@ function parseMediaRangeFeature(inner) {
     const rightKind = match[4] === '=' ? 'exact' : (match[4] === '<=' || match[4] === '<' ? 'max' : 'min');
     if (leftKind === null) return null;
     if (leftKind === 'exact' || rightKind === 'exact') {
-      if (leftKind !== 'exact' || rightKind !== 'exact') return null;
-      return [
-        { axis, kind: 'min', px: leftPx },
-        { axis, kind: 'max', px: rightPx },
-      ];
+      if (leftKind !== 'exact' || rightKind !== 'exact' || leftPx !== rightPx) return null;
+      return [{ axis, kind: 'exact', px: leftPx }];
     }
     if (leftKind === rightKind) return null;
     return [
@@ -1097,8 +1136,6 @@ function normalizeSingleMediaQuery(trimmed) {
   let maxWidth;
   let minHeight;
   let maxHeight;
-  let exactWidth;
-  let exactHeight;
   let exactWidthMin;
   let exactWidthMax;
   let exactHeightMin;
@@ -1127,7 +1164,6 @@ function normalizeSingleMediaQuery(trimmed) {
               if (bound.kind === 'min') minWidth = minWidth === undefined ? bound.px : Math.max(minWidth, bound.px);
               else if (bound.kind === 'max') maxWidth = maxWidth === undefined ? bound.px : Math.min(maxWidth, bound.px);
               else {
-                exactWidth = exactWidth === undefined ? bound.px : Math.max(exactWidth, bound.px);
                 exactWidthMin = exactWidthMin === undefined ? bound.px : Math.max(exactWidthMin, bound.px);
                 exactWidthMax = exactWidthMax === undefined ? bound.px : Math.min(exactWidthMax, bound.px);
               }
@@ -1136,7 +1172,6 @@ function normalizeSingleMediaQuery(trimmed) {
             } else if (bound.kind === 'max') {
               maxHeight = maxHeight === undefined ? bound.px : Math.min(maxHeight, bound.px);
             } else {
-              exactHeight = exactHeight === undefined ? bound.px : Math.max(exactHeight, bound.px);
               exactHeightMin = exactHeightMin === undefined ? bound.px : Math.max(exactHeightMin, bound.px);
               exactHeightMax = exactHeightMax === undefined ? bound.px : Math.min(exactHeightMax, bound.px);
             }
@@ -1162,11 +1197,9 @@ function normalizeSingleMediaQuery(trimmed) {
         else if (feature === 'min-height') minHeight = minHeight === undefined ? px : Math.max(minHeight, px);
         else if (feature === 'max-height') maxHeight = maxHeight === undefined ? px : Math.min(maxHeight, px);
         else if (feature === 'width') {
-          exactWidth = exactWidth === undefined ? px : Math.max(exactWidth, px);
           exactWidthMin = exactWidthMin === undefined ? px : Math.max(exactWidthMin, px);
           exactWidthMax = exactWidthMax === undefined ? px : Math.min(exactWidthMax, px);
         } else {
-          exactHeight = exactHeight === undefined ? px : Math.max(exactHeight, px);
           exactHeightMin = exactHeightMin === undefined ? px : Math.max(exactHeightMin, px);
           exactHeightMax = exactHeightMax === undefined ? px : Math.min(exactHeightMax, px);
         }
@@ -1185,13 +1218,28 @@ function normalizeSingleMediaQuery(trimmed) {
   if (maxHeight !== undefined) result.maxHeight = maxHeight;
   // Exact width/height are folded into the min/max bounds of the same axis
   // (tightest wins), so consumers that only read min*/max* see the constraint.
-  if (exactWidth !== undefined) {
-    result.minWidth = Math.max(minWidth === undefined ? -Infinity : minWidth, exactWidthMin);
-    result.maxWidth = Math.min(maxWidth === undefined ? Infinity : maxWidth, exactWidthMax);
+  // Conflicting exact values (min > max) make the query unsatisfiable; that
+  // fact cannot be expressed in the bounds model, so the whole query is
+  // reported unsupported (fail-closed) instead of widening to a range.
+  if (exactWidthMin !== undefined) {
+    if (exactWidthMin > exactWidthMax) {
+      unsupported.push(trimmed);
+      delete result.minWidth;
+      delete result.maxWidth;
+    } else {
+      result.minWidth = Math.max(minWidth === undefined ? -Infinity : minWidth, exactWidthMin);
+      result.maxWidth = Math.min(maxWidth === undefined ? Infinity : maxWidth, exactWidthMax);
+    }
   }
-  if (exactHeight !== undefined) {
-    result.minHeight = Math.max(minHeight === undefined ? -Infinity : minHeight, exactHeightMin);
-    result.maxHeight = Math.min(maxHeight === undefined ? Infinity : maxHeight, exactHeightMax);
+  if (exactHeightMin !== undefined) {
+    if (exactHeightMin > exactHeightMax) {
+      unsupported.push(trimmed);
+      delete result.minHeight;
+      delete result.maxHeight;
+    } else {
+      result.minHeight = Math.max(minHeight === undefined ? -Infinity : minHeight, exactHeightMin);
+      result.maxHeight = Math.min(maxHeight === undefined ? Infinity : maxHeight, exactHeightMax);
+    }
   }
   if (unsupported.length > 0) result.unsupported = unsupported;
   if (!sawConstraint && unsupported.length === 0) return null;
@@ -1315,8 +1363,8 @@ const LENGTH_PROP_EXACT = new Set([
 const CSS_WIDE_KEYWORDS = new Set(['inherit', 'initial', 'unset', 'revert', 'revert-layer']);
 const KEYWORD_LIST_RE = /^[a-z][a-z0-9-]*(?: [a-z0-9-]+)*$/;
 const UNSUPPORTED_FUNCTION_RE = /[a-z-]+\(/i;
-const NUMBER_RE = /^[+-]?(?:\d+\.?\d*|\.\d+)$/;
-const LENGTH_RE = /^([+-]?(?:\d+\.?\d*|\.\d+))(px|em|rem|%|vw|vh|svw|svh|lvw|lvh|dvw|dvh|vmin|vmax|vi|vb|ch|ex|cap|ic|lh|rlh|cqw|cqh|cqi|cqb|cqmin|cqmax|in|cm|mm|q|pt|pc)$/;
+const NUMBER_RE = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/;
+const LENGTH_RE = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(px|em|rem|%|vw|vh|svw|svh|lvw|lvh|dvw|dvh|vmin|vmax|vi|vb|ch|ex|cap|ic|lh|rlh|cqw|cqh|cqi|cqb|cqmin|cqmax|in|cm|mm|q|pt|pc)$/;
 
 function roundAlpha(value) {
   return Math.round(value * 10000) / 10000;
@@ -1734,6 +1782,51 @@ function parseSrgbColorFunction(inner) {
   };
 }
 
+// hwb(): pure-hue RGB scaled by (100% - w% - b%); when w% + b% >= 100% the
+// result is the gray w/(w+b) (CSS Color 4). Space syntax only; comma form is
+// invalid CSS and stays unsupported. `none` channels read as 0, like the
+// other color functions here.
+function parseHwbFunction(inner) {
+  const parsed = parseSpaceSeparatedColor(inner);
+  if (!parsed || parsed.channelTokens.length !== 3) return null;
+  const hue = parseHue(parsed.channelTokens[0]);
+  const white = parsePercentFraction(parsed.channelTokens[1]);
+  const black = parsePercentFraction(parsed.channelTokens[2]);
+  if (hue === null || white === null || black === null) return null;
+  let alpha = 1;
+  if (parsed.alphaToken !== null) {
+    alpha = parseAlpha(parsed.alphaToken);
+    if (alpha === null) return null;
+  }
+  const segment = hue / 60;
+  const x = 1 - Math.abs((segment % 2) - 1);
+  let r1 = 0;
+  let g1 = 0;
+  let b1 = 0;
+  if (segment < 1) { r1 = 1; g1 = x; }
+  else if (segment < 2) { r1 = x; g1 = 1; }
+  else if (segment < 3) { g1 = 1; b1 = x; }
+  else if (segment < 4) { g1 = x; b1 = 1; }
+  else if (segment < 5) { r1 = x; b1 = 1; }
+  else { r1 = 1; b1 = x; }
+  const sum = white + black;
+  let r;
+  let g;
+  let b;
+  if (sum >= 1) {
+    const gray = Math.round((white / sum) * 255);
+    r = gray;
+    g = gray;
+    b = gray;
+  } else {
+    const factor = 1 - sum;
+    r = Math.round((r1 * factor + white) * 255);
+    g = Math.round((g1 * factor + white) * 255);
+    b = Math.round((b1 * factor + white) * 255);
+  }
+  return { r, g, b, a: alpha };
+}
+
 function parseColor(lowerValue) {
   if (lowerValue === 'transparent') return { r: 0, g: 0, b: 0, a: 0 };
   if (Object.prototype.hasOwnProperty.call(NAMED_COLORS, lowerValue)) {
@@ -1757,6 +1850,8 @@ function parseColor(lowerValue) {
   if (lchMatch) return parseLchFunction(lchMatch[1]);
   const colorMatch = /^color\(([^()]*)\)$/.exec(lowerValue);
   if (colorMatch) return parseSrgbColorFunction(colorMatch[1]);
+  const hwbMatch = /^hwb\(([^()]*)\)$/.exec(lowerValue);
+  if (hwbMatch) return parseHwbFunction(hwbMatch[1]);
   return null;
 }
 
@@ -1769,7 +1864,7 @@ function isLengthLikeProp(prop) {
  * 归一化声明值与属性。
  * 返回 { prop, raw, kind, normalized }：
  *   - color：normalized = { r, g, b, a }
- *   - length：normalized = { value, unit }（unit 含 px/em/rem/%/vw/vh/svw/svh/lvw/lvh/dvw/dvh/vmin/vmax/vi/vb/ch/ex/cap/ic/lh/rlh/cqw/cqh/cqi/cqb/cqmin/cqmax/in/cm/mm/q/pt/pc，auto/none 时 value=null。带这些单位的值在编译期保留原单位并由运行时消费侧解释（容器单位 cqw 等同理保真保留）。CSS Color 4 的 oklab()/oklch()/lab()/lch()/color(srgb|srgb-linear) 颜色归一化为 sRGB 字节（色域外钳制，alpha 四舍五入至万分位；百分比按规范参照缩放：oklab a/b 与 oklch chroma 100%=0.4、lab a/b 100%=125、lch chroma 100%=150；通道的 none 按 0 处理，alpha 的 none 仍回退 other）。calc()/var()/min()/max()/clamp() 等函数值不在此归一化，仍回退 other（运行时 air-style evaluator 已支持 calc/var，故保留 raw 供其继承）。
+ *   - length：normalized = { value, unit }（unit 含 px/em/rem/%/vw/vh/svw/svh/lvw/lvh/dvw/dvh/vmin/vmax/vi/vb/ch/ex/cap/ic/lh/rlh/cqw/cqh/cqi/cqb/cqmin/cqmax/in/cm/mm/q/pt/pc，auto/none 时 value=null。带这些单位的值在编译期保留原单位并由运行时消费侧解释（容器单位 cqw 等同理保真保留）。CSS Color 4 的 oklab()/oklch()/lab()/lch()/color(srgb|srgb-linear)/hwb() 颜色归一化为 sRGB 字节（色域外钳制，alpha 四舍五入至万分位；百分比按规范参照缩放：oklab a/b 与 oklch chroma 100%=0.4、lab a/b 100%=125、lch chroma 100%=150；通道的 none 按 0 处理，alpha 的 none 仍回退 other）。calc()/var()/min()/max()/clamp() 等函数值不在此归一化，仍回退 other（运行时 air-style evaluator 已支持 calc/var，故保留 raw 供其继承）。
  *   - unit：normalized = { value, unit: '' }（无单位数值，如 opacity/z-index/font-weight）
  *   - enum：normalized = 小写关键字串
  *   - string：normalized = 去引号后的字符串内容
@@ -1793,7 +1888,7 @@ export function normalizeDeclaration(prop, rawValue) {
 
   const quoted = /^("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')$/.exec(cleaned);
   if (quoted) {
-    const inner = cleaned.slice(1, -1).replace(/\\(.)/g, '$1');
+    const inner = decodeCssStringContent(cleaned.slice(1, -1));
     return { prop: normalizedProp, raw, kind: 'string', normalized: inner };
   }
 

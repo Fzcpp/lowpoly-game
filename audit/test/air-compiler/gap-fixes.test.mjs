@@ -64,22 +64,23 @@ test('m590 normalizeMediaQuery parses height constraints and folds exact width/h
     { minHeight: 800, maxHeight: 800 },
   );
   // Repeated exact width/height intersect as an interval instead of the last
-  // value silently overwriting the first (unsatisfiable pairs keep min > max).
+  // value silently overwriting the first; unsatisfiable pairs (m647) fail
+  // closed as unsupported instead of emitting an inverted min > max range.
   assert.deepEqual(
     normalizeMediaQuery('(width: 800px) and (width: 800px)'),
     { minWidth: 800, maxWidth: 800 },
   );
   assert.deepEqual(
     normalizeMediaQuery('(width: 800px) and (width: 600px)'),
-    { minWidth: 800, maxWidth: 600 },
+    { unsupported: ['(width: 800px) and (width: 600px)'] },
   );
   assert.deepEqual(
     normalizeMediaQuery('(height: 800px) and (height: 600px)'),
-    { minHeight: 800, maxHeight: 600 },
+    { unsupported: ['(height: 800px) and (height: 600px)'] },
   );
   assert.deepEqual(
     normalizeMediaQuery('(width: 800px) and (width: 600px) and (min-width: 500px) and (max-width: 1000px)'),
-    { minWidth: 800, maxWidth: 600 },
+    { unsupported: ['(width: 800px) and (width: 600px) and (min-width: 500px) and (max-width: 1000px)'] },
   );
   // Repeated height constraints intersect like width constraints do.
   assert.deepEqual(
