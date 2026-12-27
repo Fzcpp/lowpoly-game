@@ -27,17 +27,22 @@
 // Pixel data entries (typed-array data) are instead re-uploaded in place via
 // updateSubTexture when the manager supports it, so the page keeps its
 // identity and no texture is churned. Missing or non-positive dimensions
-// fail closed: nothing is uploaded, nothing is published, and the failure is
-// recorded per src (see getError(src)) instead of drawing a broken quad.
+// fail closed: nothing is uploaded, and any previously published entry for
+// the src is unpublished (its texture released) so no stale quad can draw;
+// the failure is recorded per src (see getError(src)).
 //
 // Entry lifecycle is explicit: the uploader never evicts on its own. Callers
 // release with release(src) / releaseAll() / dispose(), or prune entries
-// whose src left the doc cache with syncFromDoc(). maxEntries only caps the
-// number of live entries; an upload that would exceed it fails closed with
-// ERR_AIR_TEXTURE_IMAGE_CAP and leaves existing entries untouched. When the
-// doc exposes onDirtyBatch(cb), the uploader subscribes once and re-syncs on
-// every delivered batch (newly decoded images appear without a manual sync);
-// unsubscribe() detaches, and dispose() releases everything and unsubscribes.
+// whose src left the doc cache with syncFromDoc(). syncFromDoc only prunes
+// doc-sourced entries (those uploaded from the doc cache/getters); explicit
+// uploads (upload(src, decoded) or an img carrying its own _decodedImage)
+// survive unrelated dirty batches and stay until released. maxEntries only
+// caps the number of live entries; an upload that would exceed it fails
+// closed with ERR_AIR_TEXTURE_IMAGE_CAP and leaves existing entries
+// untouched. When the doc exposes onDirtyBatch(cb), the uploader subscribes
+// once and re-syncs on every delivered batch (newly decoded images appear
+// without a manual sync); unsubscribe() detaches, and dispose() releases
+// everything and unsubscribes.
 
 import { createTextureManager } from './texture-manager.mjs';
 
@@ -80,8 +85,9 @@ function normalizeDecoded(src, decoded) {
   const image = decoded.image !== undefined && decoded.image !== null
     ? decoded.image
     : (decoded.source !== undefined && decoded.source !== null ? decoded.source : decoded);
-  const data = decoded.data !== undefined && decoded.data !== null ? binaryBytes(decoded.data) : null;
-  return { image, data, width, height };
+  const rawData = decoded.data !== undefined && decoded.data !== null ? decoded.data : null;
+  const data = rawData !== null ? binaryBytes(rawData) : null;
+  return { image, data, rawData, width, height };
 }
 
 /**
@@ -183,7 +189,7 @@ export function createImageResourceUploader(options = {}) {
     return {
       entryRef: rawEntry,
       imageRef: normalized.image,
-      dataRef: normalized.data,
+      dataRef: normalized.rawData,
       width: normalized.width,
       height: normalized.height,
       version: isObjectLike(rawEntry) ? rawEntry.version : undefined,
@@ -243,15 +249,22 @@ export function createImageResourceUploader(options = {}) {
     );
   }
 
-  function uploadEntry(src, rawEntry, manager) {
+  function failClosed(entry) {
+    if (!entry) return;
+    dropEntry(entry);
+  }
+
+  function uploadEntry(src, rawEntry, manager, sourceOrigin) {
     const normalized = normalizeDecoded(src, rawEntry);
     if (!normalized) {
+      failClosed(entries.get(src));
       throw recordError(src, invalidDimsError(src, rawEntry));
     }
     const fingerprint = fingerprintOf(rawEntry, normalized);
     const existing = entries.get(src);
 
     if (existing && fingerprintEqual(existing.fingerprint, fingerprint)) {
+      existing.fromDoc = sourceOrigin === 'doc';
       errors.delete(src);
       return existing.resource;
     }
@@ -263,15 +276,20 @@ export function createImageResourceUploader(options = {}) {
       && existing.height === normalized.height
       && typeof manager.updateSubTexture === 'function';
     if (canUpdateInPlace) {
-      manager.updateSubTexture(existing.texId, {
-        x: 0,
-        y: 0,
-        width: normalized.width,
-        height: normalized.height,
-        data: normalized.data,
-      });
+      try {
+        manager.updateSubTexture(existing.texId, {
+          x: 0,
+          y: 0,
+          width: normalized.width,
+          height: normalized.height,
+          data: normalized.data,
+        });
+      } catch (err) {
+        throw recordError(src, err);
+      }
       existing.fingerprint = fingerprint;
       existing.image = normalized.image;
+      existing.fromDoc = sourceOrigin === 'doc';
       errors.delete(src);
       publish(existing);
       return existing.resource;
@@ -312,6 +330,7 @@ export function createImageResourceUploader(options = {}) {
       existing.image = normalized.image;
       existing.fingerprint = fingerprint;
       existing.generation = generation;
+      existing.fromDoc = sourceOrigin === 'doc';
       errors.delete(src);
       publish(existing);
       return existing.resource;
@@ -326,6 +345,7 @@ export function createImageResourceUploader(options = {}) {
       image: normalized.image,
       fingerprint,
       generation,
+      fromDoc: sourceOrigin === 'doc',
       resource: null,
     };
     nextPageOffset += 1;
@@ -342,6 +362,11 @@ export function createImageResourceUploader(options = {}) {
       if (decoded) return decoded;
     }
     if (isObjectLike(img) && img._decodedImage) return img._decodedImage;
+    const src = srcOfImg(img);
+    if (src) {
+      const decoded = decodeFromDoc(src);
+      if (decoded) return decoded;
+    }
     return null;
   }
 
@@ -394,20 +419,44 @@ export function createImageResourceUploader(options = {}) {
   function resolveDecodedInput(srcOrImg, decodedOverride) {
     if (decodedOverride !== undefined && decodedOverride !== null) {
       if (typeof srcOrImg === 'string') {
-        return { src: srcOrImg, decoded: decodedOverride };
+        return { src: srcOrImg, decoded: decodedOverride, origin: 'explicit' };
       }
       const derived = srcOfImg(srcOrImg)
         || (isObjectLike(decodedOverride) && decodedOverride.src != null ? String(decodedOverride.src) : '');
-      return { src: derived, decoded: decodedOverride };
+      return { src: derived, decoded: decodedOverride, origin: 'explicit' };
     }
     if (typeof srcOrImg === 'string') {
       const src = srcOrImg;
-      return { src, decoded: decodeFromDoc(src) };
+      return { src, decoded: decodeFromDoc(src), origin: 'doc' };
     }
     const img = srcOrImg;
+    // getDecodedImageFor is tried first (it already encodes doc lookup by src);
+    // then img._decodedImage; then a by-src doc lookup. Origin is doc-sourced
+    // only when the bytes came from the doc cache/getters.
+    if (doc) {
+      if (typeof doc.getDecodedImageFor === 'function') {
+        const decoded = doc.getDecodedImageFor(img);
+        if (decoded) {
+          const src = srcOfImg(img) || (isObjectLike(decoded) && decoded.src != null ? String(decoded.src) : '');
+          return { src, decoded, origin: 'doc' };
+        }
+      }
+      if (isObjectLike(img) && img._decodedImage) {
+        const decoded = img._decodedImage;
+        const src = srcOfImg(img) || (isObjectLike(decoded) && decoded.src != null ? String(decoded.src) : '');
+        return { src, decoded, origin: 'explicit' };
+      }
+      const src = srcOfImg(img);
+      const decoded = src ? decodeFromDoc(src) : null;
+      return {
+        src: src || (isObjectLike(decoded) && decoded.src != null ? String(decoded.src) : ''),
+        decoded,
+        origin: 'doc',
+      };
+    }
     const decoded = decodedForImg(img);
     const src = srcOfImg(img) || (isObjectLike(decoded) && decoded.src != null ? String(decoded.src) : '');
-    return { src, decoded };
+    return { src, decoded, origin: 'explicit' };
   }
 
   function subscribeToDoc() {
@@ -465,7 +514,7 @@ export function createImageResourceUploader(options = {}) {
         ));
       }
       const manager = ensureTextureManager();
-      return uploadEntry(src, decoded, manager);
+      return uploadEntry(src, decoded, manager, resolved.origin);
     },
 
     register(srcOrImg, decodedOverride) {
@@ -487,14 +536,16 @@ export function createImageResourceUploader(options = {}) {
       const live = new Set(srcs);
       const uploaded = [];
       for (const entry of Array.from(entries.values())) {
-        if (!live.has(entry.src)) dropEntry(entry);
+        if (!entry.fromDoc) continue;
+        const stillThere = live.has(entry.src) || (doc !== null && decodeFromDoc(entry.src) !== null);
+        if (!stillThere) dropEntry(entry);
       }
       for (const src of srcs) {
         const decoded = decodeFromDoc(src);
         if (!decoded) continue;
         try {
           const manager = ensureTextureManager();
-          const resource = uploadEntry(src, decoded, manager);
+          const resource = uploadEntry(src, decoded, manager, 'doc');
           uploaded.push(resource.src);
         } catch (_entryError) {
           // Fail-closed per entry: the error is recorded under the src and
