@@ -48,6 +48,10 @@ function normalizeTiming(options) {
   let opts = {};
   if (typeof options === 'number') opts = { duration: options };
   else if (options && typeof options === 'object') opts = options;
+  // KeyframeAnimationOptions.playbackRate（M901-fix）：animate 的初始速率，
+  // 负值从终点反向播放、0 冻结在起点语义；非法/缺省回退 1。
+  const optRate = Number(opts.playbackRate);
+  const playbackRate = opts.playbackRate !== undefined && Number.isFinite(optRate) ? optRate : 1;
   const duration = Math.max(0, parseTimeMs(opts.duration, 0));
   const delay = parseTimeMs(opts.delay, 0);
   let iterations = opts.iterations === undefined ? 1 : opts.iterations;
@@ -69,6 +73,7 @@ function normalizeTiming(options) {
     easing: typeof opts.easing === 'string' && opts.easing ? opts.easing : 'linear',
     fill,
     composite: typeof opts.composite === 'string' && opts.composite ? opts.composite : 'replace',
+    playbackRate,
   };
 }
 
@@ -217,8 +222,12 @@ export class VAnimation {
     this._applied = false;
     this._timer = null;
     this._hold = null;
-    this._rate = 1;
+    this._finishedAt = null;
+    this._rate = this._timing.playbackRate;
     this._startStamp = this._now();
+    // 负速率从终点反向起播、零速率冻结在起点（M901-fix）。
+    if (this._rate < 0) this._startStamp = this._now() - this._endTimeMs() / this._rate;
+    else if (this._rate === 0) this._hold = 0;
     this.playState = 'running';
     this._makeFinishedPromise();
     this._register();
@@ -271,13 +280,18 @@ export class VAnimation {
   get currentTime() {
     if (this.playState === 'idle') return null;
     if (this._hold !== null) return this._hold;
-    if (this.playState === 'finished') return this._endTimeMs();
+    if (this._finishedAt !== null && this._finishedAt !== undefined) return this._finishedAt;
     return (this._now() - this._startStamp) * this._rate;
   }
   set currentTime(v) {
     if (v === null || v === undefined) { this.pause(); return; }
     const n = Number(v);
-    if (Number.isFinite(n)) this._seek(n);
+    if (!Number.isFinite(n)) return;
+    if (this.playState === 'idle') return;
+    this._seek(n);
+    // paused 时 seek 到终点之后保持 paused（Spec：currentTime setter 不改变
+    // playState）；下一次 play() 的 tick 会立即收尾（见 play()）。
+    if (this.playState === 'running') this._tick();
   }
   get startTime() {
     if (this.playState === 'idle') return null;
@@ -296,6 +310,10 @@ export class VAnimation {
   _totalMs() { return this._timing.duration * this._timing.iterations; }
   _endTimeMs() { return this._timing.delay + this._totalMs() + this._timing.endDelay; }
   _seek(localMs) {
+    // M901-fix：paused 时 seek 必须保留冻结位（currentTime getter 优先读 _hold），
+    // 否则 play() 的 _seek(_hold||0) 会把 seek 位置清零。paused seek 只改 _hold；
+    // running seek 改 _startStamp 并清 _hold（playing 时无 hold）。
+    if (this.playState === 'paused') { this._hold = localMs; return; }
     if (this._rate === 0) { this._hold = localMs; return; }
     this._startStamp = this._now() - localMs / this._rate;
     this._hold = null;
@@ -434,6 +452,7 @@ export class VAnimation {
       this._tick();
       return;
     }
+    this._finishedAt = null;
     // idle / finished: restart
     this._makeFinishedPromise();
     this._register();
@@ -441,6 +460,8 @@ export class VAnimation {
     this._seek(this._rate < 0 ? this._endTimeMs() : 0);
     this._schedule();
     this._tick();
+    // M901-fix：负速率 restart 停在终点等推进（与 reverse-from-idle 一致），
+    // 不在 play() 内瞬间 finish；tick 已应用终点进度，后续 tick 自然收尾。
   }
   pause() {
     if (this.playState !== 'running') return;
@@ -454,6 +475,7 @@ export class VAnimation {
     this._restoreBase();
     this.playState = 'idle';
     this._hold = null;
+    this._finishedAt = null;
     this._unregister();
     const err = new Error('Animation cancelled');
     err.name = 'AbortError';
@@ -470,7 +492,16 @@ export class VAnimation {
   reverse() {
     const ct = this.currentTime;
     this._rate = this._rate === 0 ? -1 : -this._rate;
-    if (this.playState === 'idle' || this.playState === 'finished') {
+    if (this.playState === 'idle') {
+      this._makeFinishedPromise();
+      this._register();
+      this.playState = 'running';
+      this._finishedAt = null;
+      this._seek(this._rate < 0 ? this._endTimeMs() : 0);
+      // M901-fix：seek 到端点后 tick 的 after 相由负速率分支停留在终点进度
+      // （不立即 finish），等待后续推进播到起点收尾；无需额外 stamp 修正。
+    } else if (this.playState === 'finished') {
+      this._finishedAt = null;
       this._makeFinishedPromise();
       this._register();
       this.playState = 'running';
@@ -479,7 +510,9 @@ export class VAnimation {
       this._seek(ct);
     }
     this._schedule();
-    this._tick();
+    // M901-fix：from-idle reverse 不立即 tick 收尾端点（Spec: reverse 从 idle
+    // 以新速率在端点启动并保持 running）；其余状态保持同步 tick 语义。
+    if (!(ct === null && this._rate < 0)) this._tick();
   }
   updatePlaybackRate(rate) {
     const n = Number(rate);
@@ -506,11 +539,14 @@ export class VAnimation {
     this._applied = true;
     this.cancel();
   }
-  _complete() {
+  _complete(endProgressOverride) {
     this._clearTimer();
     const fill = this._timing.fill;
-    if (fill === 'forwards' || fill === 'both') this._applyProgress(this._endProgress());
+    const endProgress = endProgressOverride !== undefined ? endProgressOverride : this._endProgress();
+    if (fill === 'forwards' || fill === 'both') this._applyProgress(endProgress);
     else this._restoreBase();
+    // M901-fix：finished 后 currentTime 冻结在收尾端（负速率收尾为 0 而非终点）。
+    this._finishedAt = endProgressOverride !== undefined ? 0 : this._endTimeMs();
     this.playState = 'finished';
     this._resolveFinished(this);
     this._fire('finish', null, true);
@@ -536,6 +572,16 @@ export class VAnimation {
     if (this.playState !== 'running') return;
     const ct = this.currentTime;
     if (ct === null) return;
+    // M901-fix：负速率播到起点（currentTime<=delay 前相改为 before 且已越过起点）
+    // 或正速率 seek 越过终点时，统一在 tick 收尾，避免悬挂 running。
+    if (this._rate < 0 && ct <= 0 && this._hold === null && this._startStamp !== null) {
+      const ph0 = this._phaseAt(ct);
+      if (ph0.phase === 'before') {
+        // 反向播完停在起点进度 0（M901-fix）：fill 保留时应用起点值而非终点值。
+        this._complete(0);
+        return;
+      }
+    }
     const ph = this._phaseAt(ct);
     if (this._totalMs() === 0 && this._durationMs() === 0) {
       const fill = this._timing.fill;
@@ -553,8 +599,14 @@ export class VAnimation {
       if (this._timing.fill === 'backwards' || this._timing.fill === 'both') this._applyProgress(0);
       else this._restoreBase();
     } else if (ph.phase === 'after') {
-      this._complete();
-      return;
+      // M901-fix：负速率时 currentTime==终点是起播点而非终点（构造 / reverse /
+      // play 从终点反向启动），停留在终点进度等待推进；负速率仅在播到起点时收尾。
+      if (this._rate < 0) {
+        this._applyProgress(this._endProgress());
+      } else {
+        this._complete();
+        return;
+      }
     } else {
       this._applyProgress(ph.progress);
     }

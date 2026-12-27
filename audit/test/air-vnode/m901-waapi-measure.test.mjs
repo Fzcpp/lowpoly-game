@@ -276,6 +276,97 @@ test('M901 no provider still returns zero rect (existing contract preserved)', (
   assert.deepEqual(el.getBoundingClientRect(), { x: 0, y: 0, width: 0, height: 0, left: 0, top: 0, right: 0, bottom: 0 });
 });
 
+test('M901-fix playbackRate option: negative rate plays from end and finishes at start', async () => {
+  const { d, advance } = docWithClock();
+  const el = d.createElement('div');
+  d.body.appendChild(el);
+  const anim = el.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 1000, playbackRate: -1, fill: 'forwards' });
+  assert.equal(anim.playbackRate, -1);
+  assert.equal(anim.playState, 'running');
+  assert.equal(anim.currentTime, 1000, 'negative rate starts at end time');
+  assert.equal(el.style.opacity, '1', 'starts at end keyframe');
+  advance(400);
+  d.tickAnimations();
+  assert.equal(anim.currentTime, 600);
+  assert.equal(el.style.opacity, '0.6');
+  advance(700);
+  d.tickAnimations();
+  assert.equal(anim.playState, 'finished');
+  assert.equal(anim.currentTime, 0, 'negative-rate finish freezes currentTime at 0, not end');
+  assert.equal(el.style.opacity, '0', 'fill keeps start keyframe after reverse finish');
+  assert.equal(await anim.finished, anim);
+});
+
+test('M901-fix reverse() from idle starts running at end (never instantly finished)', () => {
+  const { d, advance } = docWithClock();
+  const el = d.createElement('div');
+  d.body.appendChild(el);
+  const anim = el.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 1000 });
+  anim.cancel();
+  assert.equal(anim.playState, 'idle');
+  anim.reverse();
+  assert.equal(anim.playbackRate, -1);
+  assert.equal(anim.playState, 'running', 'reverse from idle must not instantly finish');
+  assert.equal(anim.currentTime, 1000);
+  advance(1200);
+  d.tickAnimations();
+  assert.equal(anim.playState, 'finished');
+  assert.equal(anim.currentTime, 0);
+});
+
+test('M901-fix seek beyond end while paused stays paused; play() then finishes promptly', async () => {
+  const { d, advance } = docWithClock();
+  const el = d.createElement('div');
+  d.body.appendChild(el);
+  const anim = el.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 1000 });
+  anim.pause();
+  anim.currentTime = 5000;
+  assert.equal(anim.playState, 'paused', 'currentTime setter does not change playState');
+  assert.equal(anim.currentTime, 5000);
+  anim.play();
+  advance(10);
+  d.tickAnimations();
+  assert.equal(anim.playState, 'finished');
+  assert.equal(await anim.finished, anim);
+});
+
+test('M901-fix currentTime setter: idle is a no-op (stays idle/null)', () => {
+  const { d } = docWithClock();
+  const el = d.createElement('div');
+  d.body.appendChild(el);
+  const anim = el.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 1000 });
+  anim.cancel();
+  anim.currentTime = 500;
+  assert.equal(anim.playState, 'idle');
+  assert.equal(anim.currentTime, null);
+});
+
+test('M901-fix restore base survives seek (base captured before first write)', () => {
+  const { d, advance } = docWithClock();
+  const el = d.createElement('div');
+  d.body.appendChild(el);
+  el.style.opacity = '0.3';
+  const anim = el.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 1000 });
+  advance(500);
+  d.tickAnimations();
+  assert.equal(el.style.opacity, '0.5');
+  anim.currentTime = 800;
+  assert.equal(el.style.opacity, '0.8');
+  anim.cancel();
+  assert.equal(el.style.opacity, '0.3', 'cancel restores pre-animation base after seek');
+});
+
+test('M901 boxes table keyed by nodeId feeds getClientRects consistently', () => {
+  const { d } = docWithClock();
+  const el = d.createElement('div');
+  d.body.appendChild(el);
+  d._layoutProvider = { boxes: { [String(el.nodeId)]: { left: 1, top: 2, width: 30, height: 40 } } };
+  assert.equal(el.clientWidth, 30);
+  assert.equal(el.getClientRects().length, 1);
+  assert.equal(el.getClientRects()[0].width, 30);
+  assert.equal(el.getBoundingClientRect().height, 40);
+});
+
 test('M901 pick pattern: rect.left/top/width normalize pointer coords', () => {
   const { d } = docWithClock();
   const canvas = d.createElement('canvas');
