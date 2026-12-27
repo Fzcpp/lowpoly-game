@@ -71,21 +71,45 @@ resolver side table, and batch resolves `{x:'50%',y:'50%'}` on a 25x104 box
 to `[12.5, 52]` — the center origin Chrome paints around (was top-left,
 ~13px left for the slash).
 
-## 3. Downstream handoff (out of scope, no code change)
+## 3. Render-plan wiring (round 2, rev-m712-r2 P2 — fixed)
 
-【代码实证】`src/air-runtime/render-plan.mjs` `normalizeBoxExtras` (line
-2858) keeps string fields + `textStroke` but drops the structured
-`transformOrigin` object (documented M625 shape; side-records.mjs:21 notes
-object values normalize away). `packRenderItem` (line 6688) writes
-`aMatLoc2:[matrix[4],matrix[5],0,0]` — the origin slots (zw) stay zero on
-that path; the matrix translation is the only origin-bearing channel there.
-Wiring the resolver origin token through normalizeBoxExtras -> item ->
-packRenderItem (resolving 50% against the layout box) belongs to the
-air-runtime owner; filed as a tower finding with this report. The
-composition/field-mapper path (`vec-layout.mjs` `parseTransformOriginPair`)
-already accepts object origins. Hit-testing (`air-input/transform.mjs`)
-reads `extras.transformOrigin` via `isUsableOrigin`/`resolveOriginRaw` and
-now receives the explicit center token for transformed elements.
+Round 1 disclosed the live paint path dropped the token (`normalizeBoxExtras`
+kept string fields + `textStroke` only; `renderPlanItemToInstanceFields`
+hard-wrote `aMatLoc2.zw = [0, 0]`, pivoting the baked skew about the
+top-left). Round 2 wires it end-to-end (【代码实证】, `src/air-runtime/render-plan.mjs`):
+
+- `normalizeTransformOriginRecord` (new export) validates/clones any producer
+  form (`{x, y, z}` resolver tokens, resolved pixel `{x, y}`, `[ox, oy]`
+  arrays, bare CSS shorthands like `'left top'`) and returns null for
+  absent/invalid/hostile input, so a bogus origin degrades to the legacy
+  zero slots instead of throwing.
+- `normalizeBoxExtras` now always carries `transformOrigin` (contract:
+  the additive slot in `air-contracts/side-records.mjs` validates it in
+  strict mode; array origins and the center token round-trip verbatim).
+- `mergeBoxExtrasFields` merges explicit style origin over the extras token
+  (explicit wins, mirroring textStroke/objectFit precedence) and the merged
+  token lands on the normalized style (`style.transformOrigin`), from both
+  the plain-object and StyleRecord paths (record normalization fills it from
+  extras/explicit fields, since the packed record has no origin slot).
+- `extrasItemFields` exposes a declared origin on every element/pseudo item
+  (BOX/shadow/gradient/texture/backdrop-blur/pseudo-content all share the
+  spread), emitted through `emitItem` as `item.transformOrigin`. GLYPH
+  quads never carry it: a glyph rect is a sub-rect of the element box, so
+  the element pivot cannot be expressed against it (identity glyph
+  matrices also make the origin a shader no-op there).
+- `renderPlanItemToInstanceFields` resolves the token against the item
+  rect into `aMatLoc2.zw` via `resolveTransformOriginPx` (same
+  keyword/%/px grammar as `air-render/batch.mjs` `originTokenPx`), so the
+  shader pivots about the origin instead of the top-left. Absent/invalid
+  origins keep `[0, 0]` byte-identically; explicit `originPx`/`originX`/
+  `originY` fields on a hand-built item still win.
+
+Verified: the slash (25x104, skewX matrix) packs `aMatLoc2=[0,5,12.5,52]`
+and the shader CPU replica keeps its box center fixed, while the legacy
+`[0,0]` pivot shifts it ~16.9px left — the exact defect from the survey.
+Hit-testing (`air-input/transform.mjs`) already read `extras.transformOrigin`;
+the composition/field-mapper path (`vec-layout.mjs`
+`parseTransformOriginPair`) already accepts object origins.
 
 ## 4. Tests and verification
 
@@ -97,7 +121,7 @@ clamp + band math, object-origin resolution incl. keywords/%/bogus/explicit
 aMatLoc2/legacy-zero paths, stroke width/alpha end-to-end slots, LF/no-node:
 hygiene).
 
-Directed runs (this session, `audit/` cwd):
+Directed runs (round 1, `audit/` cwd):
 
 - Focused: `node --test test/air-style/m712-title-stroke-origin.test.mjs
   test/air-render/m712-title-stroke-origin.test.mjs
@@ -108,6 +132,23 @@ Directed runs (this session, `audit/` cwd):
   "test/air-render/*.test.mjs" "test/air-font/*.test.mjs"` -> 722 pass /
   0 fail, exit 0 (!!! not re-run as directory args: on this Node/Windows
   shell, bare directory paths fail discovery — glob expansion required).
+
+Round-2 runs (this session, `audit/` cwd, after the render-plan wiring):
+
+- New directed suite `test/air-runtime/m712-title-stroke-origin.test.mjs`
+  (10 tests: token keep/clone/bogus, style-merge precedence, px resolution
+  parity, slash item + packed slots, center-pivot shader math, explicit
+  left-top control, legacy byte-compat, glyph non-carry, pseudo path,
+  LF/no-`node:` hygiene) -> 10 pass / 0 fail, exit 0.
+- Scoped suites including air-runtime:
+  `node --test "test/air-style/*.test.mjs" "test/air-render/*.test.mjs"
+  "test/air-runtime/*.test.mjs" "test/air-font/*.test.mjs"` -> **1063 pass /
+  0 fail, exit 0** (first run 1062/1: the air-runtime source-scan forbids
+  air-render imports in its test files — the new suite now pins batch
+  parity numerically instead; re-run green).
+- Contracts guard: `node --test test/air-contracts/side-records.test.mjs`
+  -> 31 pass / 0 fail, exit 0 (the always-carried `transformOrigin` field
+  validates under the strict BoxExtras contract).
 - Full `npm test` NOT run (scoped verification only; no hard-gate claim).
 
 ## 5. Residuals
@@ -115,8 +156,9 @@ Directed runs (this session, `audit/` cwd):
 - Horizontal title drift (-36/-52px vs Chrome ink) is layout-owned (M710
   whitespace/letter-spacing) and untouched here; this mission fixes the
   stroke band weight/alpha and the skew pivot only.
-- air-runtime origin-token wiring (section 3) is the remaining gap before
-  the center origin reaches paint on the render-plan path; batch-side
-  resolution is ready and tested.
+- GLYPH quads of a transformed element still paint with identity matrices
+  (the plan path never baked ancestor transforms into glyph items); the
+  element origin therefore pivots box-level paint only. Baking ancestor
+  transforms into glyph items is a separate air-runtime concern.
 - No browser pixel comparison this session (【未证实待验】for on-screen
-  brick title parity; shader/batch math is CPU-replica verified).
+  brick title parity; shader/batch/plan math is CPU-replica verified).
