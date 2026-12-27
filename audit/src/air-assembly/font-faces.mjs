@@ -930,6 +930,17 @@ export function createMultiFaceResolver(config) {
     } catch (_resolveError) {
       // Invalid chain input: treated as no match.
     }
+    for (const name of names) {
+      const key = normalizeFaceFamilyKey(name);
+      if (!key) continue;
+      for (const face of faces) {
+        if (face && typeof face === 'object'
+          && normalizeFaceFamilyKey(face.family) === key
+          && !out.includes(face)) {
+          out.push(face);
+        }
+      }
+    }
     return out;
   }
 
@@ -993,12 +1004,41 @@ export function createMultiFaceResolver(config) {
     if (cp === null) return chain[0];
     const eligible = filterFacesForCodePoint(chain, cp);
     if (eligible.length === 0) return null;
+    let firstUnknown = null;
     for (const face of eligible) {
       const covered = coverageOf(face, cp);
       if (covered === true) return face;
-      if (covered === null) return face;
+      if (covered === null && firstUnknown === null) firstUnknown = face;
     }
-    return null;
+    return firstUnknown;
+  }
+
+  function orderedFacesForCodePoint(familyList, codePoint) {
+    const names = familyNamesOf(familyList, effectiveFallback);
+    const rankByKey = new Map();
+    const noteRank = (name, rank) => {
+      const key = normalizeFaceFamilyKey(name);
+      if (key && !rankByKey.has(key)) rankByKey.set(key, rank);
+    };
+    names.forEach((name, index) => noteRank(name, index));
+    effectiveFallback.forEach((name, index) => noteRank(name, 1000 + index));
+    const listed = faces.filter((face) => {
+      if (!face || typeof face !== 'object') return false;
+      try {
+        return rankByKey.has(normalizeFaceFamilyKey(face.family));
+      } catch (_err) {
+        return false;
+      }
+    });
+    const filtered = filterFacesForCodePoint(listed, codePoint);
+    return filtered
+      .slice()
+      .sort((a, b) => {
+        const rankA = rankByKey.get(normalizeFaceFamilyKey(a.family));
+        const rankB = rankByKey.get(normalizeFaceFamilyKey(b.family));
+        if (rankA !== rankB) return rankA - rankB;
+        return faces.indexOf(a) - faces.indexOf(b);
+      });
   }
 
   function faceForCodePoint(familyList, matchOptions = {}, codePoint) {
@@ -1008,6 +1048,14 @@ export function createMultiFaceResolver(config) {
     const chain = chainFor(familyList, weight, style);
     const cp = normalizeCodePoint(codePoint);
     if (cp !== null) {
+      const ordered = orderedFacesForCodePoint(familyList, cp);
+      if (ordered.length > 0) {
+        const picked = pickCovering(ordered, cp);
+        if (picked) return picked;
+        const best = matchBestFontFace(ordered, { weight, style });
+        if (best) return best;
+        return ordered[0];
+      }
       const filtered = filterFacesForCodePoint(chain, cp);
       if (filtered.length > 0) {
         const picked = pickCovering(filtered, cp);
@@ -1040,6 +1088,12 @@ export function createMultiFaceResolver(config) {
     const cp = normalizeCodePoint(opts.codePoint);
     const chain = chainFor(familyList, weight, style);
     if (cp !== null) {
+      const ordered = orderedFacesForCodePoint(familyList, cp);
+      if (ordered.length > 0) {
+        const best = matchBestFontFace(ordered, { weight, style });
+        if (best) return best;
+        return ordered[0];
+      }
       const filtered = filterFacesForCodePoint(chain, cp);
       if (filtered.length > 0) {
         const best = matchBestFontFace(filtered, { weight, style });
