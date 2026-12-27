@@ -181,14 +181,13 @@ class SelectorParser {
           this.fail(`expected ${label}`, at);
         }
         const cp = decoded.value.codePointAt(0);
-        // Escapes may decode to any code point at identifier start
-        // (e.g. .\31 23 is the class "123"); only control code points
-        // are invalid decoded identifier starts.
-        if (count === 0 && cp !== 0x2d && !isIdentStartCodePoint(cp)
-          && !(cp >= 0x30 && cp <= 0x39) && cp < 0x80) {
-          this.fail(`expected ${label}`, at);
-        }
-        if (count === 1 && name === '-' && !(isIdentStartCodePoint(cp) || cp === 0x2d)) {
+        // Per CSS Syntax "would start an identifier", an escape always
+        // begins a valid identifier regardless of the decoded code point
+        // (.\: , .\&a, .-\31 a, .\31 23 are all valid); the escape can
+        // also follow a leading '-' even when it decodes to a digit.
+        // Only an escape decoding to the terminating newline is invalid
+        // (rejected above), and the lone '-' name is rejected below.
+        if (count === 1 && name === '-' && decoded.value === '\uFFFD') {
           this.fail(`expected ${label}`);
         }
         name += decoded.value;
@@ -1001,8 +1000,14 @@ function parseMediaRangeFeature(inner) {
     if (leftPx === null || rightPx === null) return null;
     const axis = axisOf(match[3].toLowerCase());
     // `lo <= width` flips to `width >= lo` (a min bound); `width <= hi`
-    // is itself an upper bound (max). Mixed directions use both helpers.
-    const leftKind = lowerBoundKind(flipped(match[2]));
+    // is itself an upper bound (max). Descending chains such as
+    // `900px >= width >= 600px` read identically after the flip: the left
+    // operand yields a max bound and the right a min bound.
+    // key below is left-bound kind after flipping the left comparison, or
+    // 'max' when the flipped op is an upper-bound operator (descending first leg).
+    const flippedLeft = flipped(match[2]);
+    const leftKind = flippedLeft === '=' ? 'exact'
+      : (flippedLeft === '>=' || flippedLeft === '>') ? 'min' : 'max';
     const rightKind = match[4] === '=' ? 'exact' : (match[4] === '<=' || match[4] === '<' ? 'max' : 'min');
     if (leftKind === null) return null;
     if (leftKind === 'exact' || rightKind === 'exact') {
@@ -1311,7 +1316,7 @@ const CSS_WIDE_KEYWORDS = new Set(['inherit', 'initial', 'unset', 'revert', 'rev
 const KEYWORD_LIST_RE = /^[a-z][a-z0-9-]*(?: [a-z0-9-]+)*$/;
 const UNSUPPORTED_FUNCTION_RE = /[a-z-]+\(/i;
 const NUMBER_RE = /^[+-]?(?:\d+\.?\d*|\.\d+)$/;
-const LENGTH_RE = /^([+-]?(?:\d+\.?\d*|\.\d+))(px|em|rem|%|vw|vh|svw|svh|lvw|lvh|dvw|dvh|vmin|vmax|vi|vb|ch|ex|cap|ic|lh|rlh|in|cm|mm|q|pt|pc)$/;
+const LENGTH_RE = /^([+-]?(?:\d+\.?\d*|\.\d+))(px|em|rem|%|vw|vh|svw|svh|lvw|lvh|dvw|dvh|vmin|vmax|vi|vb|ch|ex|cap|ic|lh|rlh|cqw|cqh|cqi|cqb|cqmin|cqmax|in|cm|mm|q|pt|pc)$/;
 
 function roundAlpha(value) {
   return Math.round(value * 10000) / 10000;
@@ -1357,6 +1362,7 @@ function parseHexColor(hex) {
 function parseChannel(token) {
   const text = token.trim();
   if (!text) return null;
+  if (text.toLowerCase() === 'none') return 0;
   if (text.endsWith('%')) {
     const pct = Number(text.slice(0, -1));
     if (!Number.isFinite(pct)) return null;
@@ -1371,6 +1377,10 @@ function parseChannel(token) {
 function parseAlpha(token) {
   const text = token.trim();
   if (!text) return null;
+  // `none` alpha stays unsupported (fail-closed to `other`): the missing-
+  // component rules for alpha differ from the other channels, and this
+  // module does not guess between the candidates. Channels/hue/lightness
+  // `none` are unambiguous (treated as 0) and handled at their sites.
   if (text.endsWith('%')) {
     const pct = Number(text.slice(0, -1));
     if (!Number.isFinite(pct)) return null;
@@ -1419,6 +1429,7 @@ function parseRgbFunction(inner) {
 function parseHue(token) {
   const text = token.trim();
   if (!text) return null;
+  if (text.toLowerCase() === 'none') return 0;
   const match = /^([+-]?(?:\d+\.?\d*|\.\d+))(deg|grad|rad|turn)?$/.exec(text);
   if (!match) return null;
   let degrees = Number(match[1]);
@@ -1431,6 +1442,7 @@ function parseHue(token) {
 
 function parsePercentFraction(token) {
   const text = token.trim();
+  if (text.toLowerCase() === 'none') return 0;
   if (!text.endsWith('%')) return null;
   const pct = Number(text.slice(0, -1));
   if (!Number.isFinite(pct)) return null;
@@ -1510,6 +1522,7 @@ function linearToSrgbByte(linear) {
 function parseOkLabChannel(token, percentScale) {
   const text = token.trim();
   if (!text) return null;
+  if (text.toLowerCase() === 'none') return 0;
   if (text.endsWith('%')) {
     const pct = Number(text.slice(0, -1));
     if (!Number.isFinite(pct)) return null;
@@ -1538,8 +1551,10 @@ function parseOklabFunction(inner) {
   const parsed = parseSpaceSeparatedColor(inner);
   if (!parsed || parsed.channelTokens.length !== 3) return null;
   const lightness = parseOkLabChannel(parsed.channelTokens[0], 1);
-  const a = parseOkLabChannel(parsed.channelTokens[1], 0.004);
-  const b = parseOkLabChannel(parsed.channelTokens[2], 0.004);
+  // CSS Color 4 percentage mapping for oklab a/b: 100% = 0.4, hence the
+  // scale is 0.4 (pct/100 * 0.4), matching the existing chroma sites.
+  const a = parseOkLabChannel(parsed.channelTokens[1], 0.4);
+  const b = parseOkLabChannel(parsed.channelTokens[2], 0.4);
   if (lightness === null || a === null || b === null) return null;
   let alpha = 1;
   if (parsed.alphaToken !== null) {
@@ -1564,7 +1579,8 @@ function parseOklchFunction(inner) {
   const parsed = parseSpaceSeparatedColor(inner);
   if (!parsed || parsed.channelTokens.length !== 3) return null;
   const lightness = parseOkLabChannel(parsed.channelTokens[0], 1);
-  const chroma = parseOkLabChannel(parsed.channelTokens[1], 0.004);
+  // 100% chroma = 0.4 in oklch (same mapping as oklab a/b percentages).
+  const chroma = parseOkLabChannel(parsed.channelTokens[1], 0.4);
   const hue = parseHue(parsed.channelTokens[2]);
   if (lightness === null || chroma === null || hue === null) return null;
   let alpha = 1;
@@ -1628,11 +1644,16 @@ function parseLabFunction(inner) {
   const parsed = parseSpaceSeparatedColor(inner);
   if (!parsed || parsed.channelTokens.length !== 3) return null;
   const lightnessRaw = parsed.channelTokens[0].trim();
-  if (!lightnessRaw.endsWith('%')) return null;
-  const lightness = Number(lightnessRaw.slice(0, -1));
-  if (!Number.isFinite(lightness)) return null;
-  const a = parseOkLabChannel(parsed.channelTokens[1], 1.25);
-  const b = parseOkLabChannel(parsed.channelTokens[2], 1.25);
+  let lightness;
+  if (lightnessRaw.toLowerCase() === 'none') lightness = 0;
+  else {
+    if (!lightnessRaw.endsWith('%')) return null;
+    lightness = Number(lightnessRaw.slice(0, -1));
+    if (!Number.isFinite(lightness)) return null;
+  }
+  // 100% a/b = +/-125 in CIE Lab, so 1% maps to 1.25 (pct * 1.25).
+  const a = parseOkLabChannel(parsed.channelTokens[1], 125);
+  const b = parseOkLabChannel(parsed.channelTokens[2], 125);
   if (a === null || b === null) return null;
   let alpha = 1;
   if (parsed.alphaToken !== null) {
@@ -1646,10 +1667,15 @@ function parseLchFunction(inner) {
   const parsed = parseSpaceSeparatedColor(inner);
   if (!parsed || parsed.channelTokens.length !== 3) return null;
   const lightnessRaw = parsed.channelTokens[0].trim();
-  if (!lightnessRaw.endsWith('%')) return null;
-  const lightness = Number(lightnessRaw.slice(0, -1));
-  if (!Number.isFinite(lightness)) return null;
-  const chroma = parseOkLabChannel(parsed.channelTokens[1], 1.5);
+  let lightness;
+  if (lightnessRaw.toLowerCase() === 'none') lightness = 0;
+  else {
+    if (!lightnessRaw.endsWith('%')) return null;
+    lightness = Number(lightnessRaw.slice(0, -1));
+    if (!Number.isFinite(lightness)) return null;
+  }
+  // 100% chroma = 150 in CIE LCH, so 1% maps to 1.5 (pct * 1.5).
+  const chroma = parseOkLabChannel(parsed.channelTokens[1], 150);
   const hue = parseHue(parsed.channelTokens[2]);
   if (chroma === null || hue === null) return null;
   let alpha = 1;
@@ -1678,6 +1704,7 @@ function parseSrgbColorFunction(inner) {
   if (channels.length !== 3) return null;
   const nums = channels.map((token) => {
     const t = token.trim();
+    if (t.toLowerCase() === 'none') return 0;
     if (t.endsWith('%')) {
       const pct = Number(t.slice(0, -1));
       return Number.isFinite(pct) ? pct / 100 : null;
@@ -1742,7 +1769,7 @@ function isLengthLikeProp(prop) {
  * 归一化声明值与属性。
  * 返回 { prop, raw, kind, normalized }：
  *   - color：normalized = { r, g, b, a }
- *   - length：normalized = { value, unit }（unit 含 px/em/rem/%/vw/vh/svw/svh/lvw/lvh/dvw/dvh/vmin/vmax/vi/vb/ch/ex/cap/ic/lh/rlh/in/cm/mm/q/pt/pc，auto/none 时 value=null。带这些单位的值在编译期保留原单位；消费侧 resolver.mjs 继承时按其 UNIT_SLOTS/MARGIN_LENGTH_UNITS 口径解释，当前仅 px/em/rem/%/vw/vh 有槽位映射，其余单位经 resolveLength 等路径回退为 px 等价或被丢弃 — 这是有意的保真保留，胜过编译期丢失。CSS Color 4 的 oklab()/oklch()/lab()/lch()/color(srgb|srgb-linear) 颜色与数字长度一致地归一化为 sRGB 字节（色域外钳制，alpha 四舍五入至万分位）。calc()/var()/min()/max()/clamp() 等函数值不在此归一化，仍回退 other（运行时 air-style evaluator 已支持 calc/var，故保留 raw 供其继承）。
+ *   - length：normalized = { value, unit }（unit 含 px/em/rem/%/vw/vh/svw/svh/lvw/lvh/dvw/dvh/vmin/vmax/vi/vb/ch/ex/cap/ic/lh/rlh/cqw/cqh/cqi/cqb/cqmin/cqmax/in/cm/mm/q/pt/pc，auto/none 时 value=null。带这些单位的值在编译期保留原单位并由运行时消费侧解释（容器单位 cqw 等同理保真保留）。CSS Color 4 的 oklab()/oklch()/lab()/lch()/color(srgb|srgb-linear) 颜色归一化为 sRGB 字节（色域外钳制，alpha 四舍五入至万分位；百分比按规范参照缩放：oklab a/b 与 oklch chroma 100%=0.4、lab a/b 100%=125、lch chroma 100%=150；通道的 none 按 0 处理，alpha 的 none 仍回退 other）。calc()/var()/min()/max()/clamp() 等函数值不在此归一化，仍回退 other（运行时 air-style evaluator 已支持 calc/var，故保留 raw 供其继承）。
  *   - unit：normalized = { value, unit: '' }（无单位数值，如 opacity/z-index/font-weight）
  *   - enum：normalized = 小写关键字串
  *   - string：normalized = 去引号后的字符串内容
