@@ -31,6 +31,20 @@
 // the src is unpublished (its texture released) so no stale quad can draw;
 // the failure is recorded per src (see getError(src)).
 //
+// Reserved pages come from a reuse pool: allocation is lowest-free from
+// startPage (a released page is handed to the next upload) instead of a
+// monotonic counter, so page ids stay bounded by the live entry count under
+// churn instead of growing for the uploader's whole lifetime. Replacing an
+// entry's texture keeps its page. releasePage(page) (alias
+// releaseImageTexture(page)) is the page-id counterpart of release(src): it
+// frees the owning entry's texture and returns the page to the pool. A
+// non-integer or below-startPage page fails closed with
+// ERR_AIR_TEXTURE_IMAGE_UNKNOWN_PAGE; a valid but currently unowned page is
+// an idempotent no-op returning false. updateImageTexture(page[, decoded])
+// re-uploads the decoded image for the src owning the page in place (same
+// page; same texture when the manager supports updateSubTexture and the
+// dimensions match) and fails closed with the same code for unknown pages.
+//
 // Entry lifecycle is explicit: the uploader never evicts on its own. Callers
 // release with release(src) / releaseAll() / dispose(), or prune entries
 // whose src left the doc cache with syncFromDoc(). syncFromDoc only prunes
@@ -169,7 +183,6 @@ export function createImageResourceUploader(options = {}) {
   const entries = new Map();
   const errors = new Map();
   const resourceMap = new Map();
-  let nextPageOffset = 0;
   let generation = 0;
   let disposed = false;
   let doc = null;
@@ -217,6 +230,46 @@ export function createImageResourceUploader(options = {}) {
       && Object.is(a.version, b.version)
       && a.width === b.width
       && a.height === b.height;
+  }
+
+  // Lowest-free page allocation from startPage over the live entry pages.
+  // entries.size is capped by maxEntries, so the worst case is a bounded
+  // maxEntries scan per allocation (no unbounded growth under churn).
+  function allocatePage() {
+    const used = new Set();
+    for (const candidate of entries.values()) used.add(candidate.page);
+    let page = startPage;
+    while (used.has(page)) page += 1;
+    return page;
+  }
+
+  function entryByPage(page) {
+    // Linear scan over live entries (bounded by maxEntries); pages are unique.
+    for (const candidate of entries.values()) {
+      if (candidate.page === page) return candidate;
+    }
+    return null;
+  }
+
+  function unknownPageError(page) {
+    return structuredError(
+      RangeError,
+      'ERR_AIR_TEXTURE_IMAGE_UNKNOWN_PAGE',
+      `createImageResourceUploader: image page ${String(page)} is not a reserved page owned by this uploader (startPage ${startPage})`,
+      { page, startPage },
+    );
+  }
+
+  function requireOwnedPage(page, operation) {
+    if (!Number.isInteger(page) || page < startPage) {
+      throw unknownPageError(page);
+    }
+    const entry = entryByPage(page);
+    if (entry) return entry;
+    if (operation === 'updateImageTexture') {
+      throw unknownPageError(page);
+    }
+    return null;
   }
 
   function publish(entry) {
@@ -364,7 +417,7 @@ export function createImageResourceUploader(options = {}) {
 
     const entry = {
       src,
-      page: startPage + nextPageOffset,
+      page: allocatePage(),
       texId,
       width: normalized.width,
       height: normalized.height,
@@ -375,7 +428,6 @@ export function createImageResourceUploader(options = {}) {
       pinnedExplicit: sourceOrigin === 'explicit',
       resource: null,
     };
-    nextPageOffset += 1;
     entries.set(src, entry);
     errors.delete(src);
     publish(entry);
@@ -615,6 +667,36 @@ export function createImageResourceUploader(options = {}) {
       dropEntry(entry);
       errors.delete(key);
       return true;
+    },
+
+    releasePage(page) {
+      const entry = requireOwnedPage(page, 'releasePage');
+      if (!entry) return false;
+      dropEntry(entry);
+      errors.delete(entry.src);
+      return true;
+    },
+
+    releaseImageTexture(page) {
+      return api.releasePage(page);
+    },
+
+    updateImageTexture(page, decodedOverride) {
+      assertAlive('updateImageTexture');
+      const entry = requireOwnedPage(page, 'updateImageTexture');
+      const src = entry.src;
+      let decoded = decodedOverride !== undefined && decodedOverride !== null ? decodedOverride : null;
+      if (!decoded) {
+        decoded = decodeFromDoc(src);
+      }
+      if (!decoded) {
+        // Mirror upload(): a missing decoded image fails closed so no stale
+        // texture stays published for the page's src.
+        failClosed(entries.get(src));
+        throw recordError(src, missingDecodedError(src));
+      }
+      const manager = ensureTextureManager();
+      return uploadEntry(src, decoded, manager, entry.fromDoc ? 'doc' : 'explicit');
     },
 
     releaseAll() {
