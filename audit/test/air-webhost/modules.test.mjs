@@ -312,15 +312,15 @@ test('transformModuleSource rejects malformed import/export syntax and duplicate
   const url = 'https://example.com/app/bad.js';
   const cases = [
     ['import { a from "./a.js";', /expected "," between import specifiers/],
-    ['import x from "./x.js" with { type: "json" };', /import attributes are not supported/],
-    ['export * from "./x.js" with { type: "json" };', /import attributes are not supported/],
+    ['import x from "./x.js" with { type: "css" };', /import attributes are not supported/],
+    ['export * from "./x.js" with { type: "css" };', /import attributes are not supported/],
     ['import { a } from "./a.js"; import { b as a } from "./b.js";', /duplicate import binding "a"/],
     ['export const a = 1; export { a };', /duplicate export name "a"/],
     ['export default 1; export default 2;', /duplicate export name "default"/],
     ['export default;', /export default requires a declaration or expression/],
     ['export const { a: } = obj;', /unsupported binding pattern/],
     ['export;', /unsupported export declaration/],
-    ['import * as ns from "./x.js" assert { type: "json" };', /import attributes are not supported/],
+    ['import * as ns from "./x.js" assert { type: "css" };', /import attributes are not supported/],
   ];
   for (const [src, pattern] of cases) {
     const err = moduleError(() => transformModuleSource(src, { url }), MODULE_ERROR_CODES.SYNTAX, pattern);

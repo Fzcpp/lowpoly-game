@@ -40,6 +40,12 @@
  *   from the runtime slot; the host resolves, fetches, link-validates and
  *   evaluates the target through the same module cache as static imports
  *   and the call returns a promise for the target namespace)
+ * - JSON module imports: `with { type: "json" }` (or legacy `assert`) is
+ *   accepted on static import/re-export declarations and recorded as
+ *   `attributeType: "json"` on the dependency; targets whose resolved
+ *   pathname ends in `.json` imply the same type. The host loader parses
+ *   those targets as JSON instead of JS (see scripts.mjs); any other
+ *   attribute key or value remains a MODULE_SYNTAX_ERROR.
  *
  * Anonymous `export default function` / `export default class` declarations are
  * emitted as named declarations (`function __airDefault(...) {}`,
@@ -73,8 +79,8 @@
  *   top-level `function` declarations conflict with `var`, other `function`
  *   declarations and lexical declarations like native modules, while repeated
  *   top-level `var` declarations remain valid), `export { name }` references
- *   that do not resolve to a module-scope binding and unsupported import
- *   attributes; all reported before any module executes.
+ *   that do not resolve to a module-scope binding and import attributes
+ *   other than `type: "json"`; all reported before any module executes.
  *   `var` declarations nested in blocks, loops, switch clauses, try/catch and
  *   labelled blocks are module-hoisted and count as module-scope bindings, while
  *   block-scoped `let`/`const`/`function`/`class` and `var` inside function,
@@ -105,7 +111,8 @@
  * re-exports are rejected at link time only against statically known exports,
  * and `export *` ambiguity is approximated by counting distinct source URLs
  * (two star sources that resolve the same origin binding are treated as
- * ambiguous); top-level await and import maps/attributes are unsupported.
+ * ambiguous); top-level await and import maps are unsupported, and the only
+ * honored import attribute is `type: "json"`.
  * Dynamic imports are serialized per run in call order and share the static
  * module cache (a failed target is cached and re-rejects for later callers);
  * they are not listed in the static `dependencies` metadata, matching ESM.
@@ -1360,11 +1367,19 @@ export function transformModuleSource(source, options) {
     return resolved;
   }
 
-  function addDependency(specifier, url) {
+  function addDependency(specifier, url, attributeType) {
     if (!dependencyUrls.has(url)) {
       dependencyUrls.add(url);
-      dependencies.push({ specifier, url });
+      const dep = { specifier, url };
+      if (attributeType) dep.attributeType = attributeType;
+      dependencies.push(dep);
     }
+  }
+
+  function jsonAttributeTypeFor(url, attributeType) {
+    if (attributeType) return attributeType;
+    const pathname = String(url).split(/[?#]/, 1)[0];
+    return pathname.toLowerCase().endsWith('.json') ? 'json' : null;
   }
 
   function addExportName(name, tok) {
@@ -1429,13 +1444,48 @@ export function transformModuleSource(source, options) {
     throw syntaxError('expected namespace or named import clause', tokens[k]);
   }
 
-  function rejectImportAttributes(k) {
+  function parseImportAttributes(k) {
     const attrTok = tokens[k];
-    if (attrTok && isIdentToken(attrTok)
-      && (attrTok.value === 'with' || attrTok.value === 'assert')
-      && isPunctToken(tokens[k + 1], '{')) {
-      throw syntaxError('import attributes are not supported', attrTok);
+    if (!attrTok || !isIdentToken(attrTok)
+      || (attrTok.value !== 'with' && attrTok.value !== 'assert')
+      || !isPunctToken(tokens[k + 1], '{')) {
+      return { attributeType: null, next: k };
     }
+    let q = k + 2;
+    const seen = new Set();
+    let attributeType = null;
+    let first = true;
+    while (q < tokens.length) {
+      if (isPunctToken(tokens[q], '}')) {
+        q += 1;
+        break;
+      }
+      if (!first) {
+        if (!isPunctToken(tokens[q], ',')) throw syntaxError('expected "," between import attributes', tokens[q]);
+        q += 1;
+        if (isPunctToken(tokens[q], '}')) {
+          q += 1;
+          break;
+        }
+      }
+      first = false;
+      const keyTok = tokens[q];
+      if (!isIdentToken(keyTok) && !isStringToken(keyTok)) throw syntaxError('expected import attribute name', keyTok);
+      q += 1;
+      if (!isPunctToken(tokens[q], ':')) throw syntaxError('expected ":" in import attributes', tokens[q]);
+      q += 1;
+      const valueTok = tokens[q];
+      if (!isStringToken(valueTok)) throw syntaxError('expected import attribute value string', valueTok);
+      q += 1;
+      if (seen.has(keyTok.value)) throw syntaxError(`duplicate import attribute "${keyTok.value}"`, keyTok);
+      seen.add(keyTok.value);
+      if (keyTok.value !== 'type' || valueTok.value !== 'json') {
+        throw syntaxError('import attributes are not supported', keyTok);
+      }
+      attributeType = 'json';
+    }
+    if (first) throw syntaxError('expected import attribute name', tokens[q - 1] || attrTok);
+    return { attributeType, next: q };
   }
 
   function parseImportDeclaration(importIndex) {
@@ -1476,19 +1526,23 @@ export function transformModuleSource(source, options) {
     } else {
       throw syntaxError('unsupported import declaration form', next);
     }
-    rejectImportAttributes(k);
-    let endTok = specTok;
+    const attrs = parseImportAttributes(k);
+    k = attrs.next;
+    let endTok = tokens[k - 1] || specTok;
     if (isPunctToken(tokens[k], ';')) {
       endTok = tokens[k];
       k += 1;
     }
     const url = resolveSpecifierFor(specifier, specTok.line);
-    addDependency(specifier, url);
-    imports.push({
+    const attributeType = jsonAttributeTypeFor(url, attrs.attributeType);
+    addDependency(specifier, url, attributeType);
+    const importRecord = {
       specifier,
       url,
       bindings: bindings.map((b) => ({ imported: b.imported, local: b.local })),
-    });
+    };
+    if (attributeType) importRecord.attributeType = attributeType;
+    imports.push(importRecord);
     generateImportBindings(url, bindings);
     edits.push({ start: importTok.start, end: endTok.end, text: '' });
     markConsumed(importIndex, k);
@@ -1816,16 +1870,20 @@ export function transformModuleSource(source, options) {
         if (!isStringToken(specTok)) throw syntaxError('expected module specifier after "from"', specTok);
         kk += 1;
         const specifier = specTok.value;
-        rejectImportAttributes(kk);
-        let endTok = specTok;
+        const attrs = parseImportAttributes(kk);
+        kk = attrs.next;
+        let endTok = tokens[kk - 1] || specTok;
         if (isPunctToken(tokens[kk], ';')) { endTok = tokens[kk]; kk += 1; }
         const url = resolveSpecifierFor(specifier, specTok.line);
-        addDependency(specifier, url);
+        const attributeType = jsonAttributeTypeFor(url, attrs.attributeType);
+        addDependency(specifier, url, attributeType);
         for (const entry of entries) {
           addExportName(entry.exportedName, entry.exportedTok);
-          namedReexports.push({
+          const namedReexport = {
             specifier, url, imported: entry.localName, exported: entry.exportedName,
-          });
+          };
+          if (attributeType) namedReexport.attributeType = attributeType;
+          namedReexports.push(namedReexport);
           exportSpecs.push({
             kind: 'named', exported: entry.exportedName, imported: entry.localName, url,
           });
@@ -1866,17 +1924,23 @@ export function transformModuleSource(source, options) {
       if (!isStringToken(specTok)) throw syntaxError('expected module specifier after "from"', specTok);
       kk += 1;
       const specifier = specTok.value;
-      rejectImportAttributes(kk);
-      let endTok = specTok;
+      const attrs = parseImportAttributes(kk);
+      kk = attrs.next;
+      let endTok = tokens[kk - 1] || specTok;
       if (isPunctToken(tokens[kk], ';')) { endTok = tokens[kk]; kk += 1; }
       const url = resolveSpecifierFor(specifier, specTok.line);
-      addDependency(specifier, url);
+      const attributeType = jsonAttributeTypeFor(url, attrs.attributeType);
+      addDependency(specifier, url, attributeType);
       if (namespaceName !== null) {
         addExportName(namespaceName, namespaceTok);
-        namespaceReexports.push({ specifier, url, exported: namespaceName });
+        const namespaceReexport = { specifier, url, exported: namespaceName };
+        if (attributeType) namespaceReexport.attributeType = attributeType;
+        namespaceReexports.push(namespaceReexport);
         exportSpecs.push({ kind: 'namespace', exported: namespaceName, url });
       } else {
-        starReexports.push({ specifier, url });
+        const starReexport = { specifier, url };
+        if (attributeType) starReexport.attributeType = attributeType;
+        starReexports.push(starReexport);
       }
       edits.push({ start: exportTok.start, end: endTok.end, text: '' });
       markConsumed(exportIndex, kk);
@@ -2097,18 +2161,38 @@ export function transformModuleSource(source, options) {
     usesImportMeta: scan.hasImportMeta,
     usesDynamicImport: !!dynamicImportVar,
     dynamicImportCount: dynamicImportVar ? scan.dynamicImports.length : 0,
-    imports: imports.map((imp) => ({
-      specifier: imp.specifier,
-      url: imp.url,
-      bindings: imp.bindings.map((b) => ({ imported: b.imported, local: b.local })),
-    })),
-    dependencies: dependencies.map((dep) => ({ specifier: dep.specifier, url: dep.url })),
+    imports: imports.map((imp) => {
+      const out = {
+        specifier: imp.specifier,
+        url: imp.url,
+        bindings: imp.bindings.map((b) => ({ imported: b.imported, local: b.local })),
+      };
+      if (imp.attributeType) out.attributeType = imp.attributeType;
+      return out;
+    }),
+    dependencies: dependencies.map((dep) => {
+      const out = { specifier: dep.specifier, url: dep.url };
+      if (dep.attributeType) out.attributeType = dep.attributeType;
+      return out;
+    }),
     localExports: localExports.map((e) => ({ exported: e.exported, local: e.local })),
-    namedReexports: namedReexports.map((e) => ({
-      specifier: e.specifier, url: e.url, imported: e.imported, exported: e.exported,
-    })),
-    namespaceReexports: namespaceReexports.map((e) => ({ specifier: e.specifier, url: e.url, exported: e.exported })),
-    starReexports: starReexports.map((e) => ({ specifier: e.specifier, url: e.url })),
+    namedReexports: namedReexports.map((e) => {
+      const out = {
+        specifier: e.specifier, url: e.url, imported: e.imported, exported: e.exported,
+      };
+      if (e.attributeType) out.attributeType = e.attributeType;
+      return out;
+    }),
+    namespaceReexports: namespaceReexports.map((e) => {
+      const out = { specifier: e.specifier, url: e.url, exported: e.exported };
+      if (e.attributeType) out.attributeType = e.attributeType;
+      return out;
+    }),
+    starReexports: starReexports.map((e) => {
+      const out = { specifier: e.specifier, url: e.url };
+      if (e.attributeType) out.attributeType = e.attributeType;
+      return out;
+    }),
     exportSpecs: exportSpecs.map((spec) => Object.assign({}, spec)),
     exportNames,
     staticExportNames: exportNames,

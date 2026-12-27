@@ -48,10 +48,14 @@
  *       { allowDynamicImport: false } to runScripts restores the legacy
  *       transform-time MODULE_DYNAMIC_IMPORT_UNSUPPORTED failure; malformed
  *       import/export syntax fails with MODULE_SYNTAX_ERROR before the
- *       evaluator runs; top-level await, import maps/attributes and truly live
- *       imported named bindings are not supported (best-effort snapshots refreshed
- *       after graph evaluation; cyclic top-level reads of an unfinished exporter
- *       observe undefined).
+ *       evaluator runs; top-level await, import maps and attributes other than
+ *       `type: "json"` and truly live imported named bindings are not supported
+ *       (best-effort snapshots refreshed after graph evaluation; cyclic
+ *       top-level reads of an unfinished exporter observe undefined). JSON
+ *       modules (`type: "json"` or a `.json` pathname) are parsed by the loader
+ *       and exposed as a frozen sealed namespace whose `default` is a frozen
+ *       deep clone of the parsed value, with one named export per top-level
+ *       key (frozen deep clones, identity-stable across reads).
  *   Module entries record `moduleUrl`, `exports` (namespace keys), `imports` (per
  *   declaration specifier/url/bindings) and `dependencies` (post-order URLs).
  *   Module scripts without any module syntax still pass their raw text to the
@@ -496,6 +500,9 @@ export function createScriptRunner(context) {
         ownEvaluationError: null,
         ownLoadError: null,
         namespace: null,
+        attributeType: null,
+        jsonValue: undefined,
+        hasJsonValue: false,
         rawExports: null,
         refreshImports: null,
         namespaceTagged: false,
@@ -595,6 +602,10 @@ export function createScriptRunner(context) {
       cache.set(record, result);
       const parsed = record.parsed;
       if (!parsed || parsed.passthrough) return result;
+      if (parsed.json || record.attributeType === 'json') {
+        for (const name of parsed.staticExportNames || ['default']) result.names.add(name);
+        return result;
+      }
       for (const spec of parsed.exportSpecs || []) result.names.add(spec.exported);
       const starSources = new Map();
       for (const spec of parsed.starReexports || []) {
@@ -640,7 +651,7 @@ export function createScriptRunner(context) {
       if (!record || seen.has(record.key)) return;
       seen.add(record.key);
       const parsed = record.parsed;
-      if (!parsed || parsed.passthrough) return;
+      if (!parsed || parsed.passthrough || parsed.json) return;
       for (const edge of parsed.dependencies || []) {
         const dep = moduleCache.get('url:' + edge.url);
         if (dep) validateModuleLinks(dep, seen);
@@ -877,6 +888,91 @@ export function createScriptRunner(context) {
       return dep.failure;
     }
 
+    function cloneJsonValue(value) {
+      if (Array.isArray(value)) return value.map(cloneJsonValue);
+      if (value && typeof value === 'object') {
+        const out = {};
+        for (const key of Object.keys(value)) out[key] = cloneJsonValue(value[key]);
+        return out;
+      }
+      return value;
+    }
+
+    function freezeJsonValue(value) {
+      if (value && typeof value === 'object') {
+        for (const key of Object.keys(value)) freezeJsonValue(value[key]);
+        Object.freeze(value);
+      }
+      return value;
+    }
+
+    function parseJsonModuleSource(source, moduleUrl) {
+      const text = String(source === null || source === undefined ? '' : source).replace(/^﻿/, '');
+      let value;
+      try {
+        value = JSON.parse(text);
+      } catch (err) {
+        throw createModuleError(
+          MODULE_ERROR_CODES.SYNTAX,
+          `Module syntax error in ${moduleUrl}: invalid JSON module: ${errorText(err)}`,
+          { moduleUrl, cause: err },
+        );
+      }
+      const exportNames = ['default'];
+      if (value && typeof value === 'object' && !Array.isArray(value)) {
+        for (const key of Object.keys(value)) {
+          if (key !== 'default') exportNames.push(key);
+        }
+      }
+      return {
+        code: '',
+        passthrough: false,
+        json: true,
+        url: moduleUrl,
+        usesImportMeta: false,
+        usesDynamicImport: false,
+        dynamicImportCount: 0,
+        imports: [],
+        dependencies: [],
+        localExports: [],
+        namedReexports: [],
+        namespaceReexports: [],
+        starReexports: [],
+        exportSpecs: [],
+        exportNames,
+        staticExportNames: exportNames.slice(),
+        jsonValue: value,
+      };
+    }
+
+    function markJsonDependency(record, attributeType) {
+      if (attributeType === 'json' && record && !record.hasJsonValue) {
+        record.attributeType = 'json';
+      }
+    }
+
+    function finalizeJsonNamespace(record) {
+      const ns = record.namespace;
+      if (!ns || record.namespaceTagged) return;
+      record.namespaceTagged = true;
+      try {
+        Object.defineProperty(ns, Symbol.toStringTag, { value: 'Module', configurable: true });
+      } catch {
+        // Symbol tagging is best-effort.
+      }
+      const value = record.jsonValue;
+      const defaultClone = freezeJsonValue(cloneJsonValue(value));
+      defineExportGetter(ns, 'default', () => defaultClone);
+      if (value && typeof value === 'object' && !Array.isArray(value)) {
+        for (const key of Object.keys(value)) {
+          if (key === 'default') continue;
+          const keyClone = freezeJsonValue(cloneJsonValue(value[key]));
+          defineExportGetter(ns, key, () => keyClone);
+        }
+      }
+      Object.freeze(ns);
+    }
+
     async function prepareModuleRecord(record, importerInfo) {
       if (record.state === 'failed') throw record.failure;
       if (record.state !== 'new') return;
@@ -886,11 +982,15 @@ export function createScriptRunner(context) {
           record.source = await fetchDependencySource(record, importerInfo);
           record.sourceLoaded = true;
         }
-        record.parsed = transformModuleSource(record.source, {
-          url: record.url,
-          resolveSpecifier: (specifier, importerUrl) => resolveModuleSpecifier(specifier, importerUrl),
-          allowDynamicImport,
-        });
+        if (record.attributeType === 'json') {
+          record.parsed = parseJsonModuleSource(record.source, record.url);
+        } else {
+          record.parsed = transformModuleSource(record.source, {
+            url: record.url,
+            resolveSpecifier: (specifier, importerUrl) => resolveModuleSpecifier(specifier, importerUrl),
+            allowDynamicImport,
+          });
+        }
         record.state = 'prepared';
       } catch (err) {
         const failure = normalizeModuleFailure(err, record);
@@ -917,6 +1017,7 @@ export function createScriptRunner(context) {
         const deps = (record.parsed && record.parsed.dependencies) || [];
         for (const edge of deps) {
           const dep = getOrCreateDependencyRecord(edge.url);
+          markJsonDependency(dep, edge.attributeType);
           if (dep.state === 'new') {
             await prepareModuleRecord(dep, {
               specifier: edge.specifier,
@@ -973,6 +1074,7 @@ export function createScriptRunner(context) {
         );
       }
       const dep = getOrCreateDependencyRecord(targetUrl);
+      if (targetUrl.toLowerCase().split(/[?#]/, 1)[0].endsWith('.json')) markJsonDependency(dep, 'json');
       const edge = { specifier: rawSpecifier, url: targetUrl };
       if (dep.state === 'evaluated' && dep.namespace) return dep.namespace;
       if (dep.state === 'failed') throw moduleDependencyFailure(dep, importerRecord, edge);
@@ -1050,8 +1152,20 @@ export function createScriptRunner(context) {
             const dep = moduleCache.get('url:' + edge.url);
             if (dep && dep.namespace) importsMap[edge.url] = dep.namespace;
           }
-          const evalMeta = buildModuleEvalMeta(record, evalContext);
           const parsed = record.parsed;
+          if (parsed && parsed.json) {
+            record.jsonValue = parsed.jsonValue;
+            record.hasJsonValue = true;
+            try {
+              finalizeJsonNamespace(record);
+            } catch (err) {
+              recordEvaluationError(record, err);
+            }
+            record.state = 'evaluated';
+            evalContext.evaluatedOrder.push(record);
+            return record.namespace;
+          }
+          const evalMeta = buildModuleEvalMeta(record, evalContext);
           if (parsed && parsed.passthrough) {
             try {
               const result = evaluate.call(win, parsed.code, win, evalMeta);
