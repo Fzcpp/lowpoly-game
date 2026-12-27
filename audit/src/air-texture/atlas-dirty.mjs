@@ -296,6 +296,29 @@ export function createAtlasUploadBatcher(options = {}) {
     return snapshot;
   }
 
+  // M1037: failure-atomic consume. Callers that upload from a peek snapshot
+  // must clear pending state ONLY after every texSubImage2D succeeds; on
+  // failure they re-mark the peeked rects (not a blunt full page) so a retry
+  // re-uploads exactly the unsent pixels. restore() puts unconsumed snapshot
+  // rects back (merged with anything dirtied meanwhile) without dropping
+  // entries dirtied during the failed upload attempt.
+  function restore(key, snapshot) {
+    if (key === undefined || key === null || !snapshot) return false;
+    if (snapshot.full === true) {
+      markFull(key, {});
+      return true;
+    }
+    const rects = Array.isArray(snapshot.rects) ? snapshot.rects : [];
+    let restored = false;
+    for (const r of rects) {
+      if (markDirty(key, r, {})) restored = true;
+    }
+    // Empty snapshot: still ensure an (empty) state exists so pendingKeys /
+    // hasPending stay consistent for callers that restore after a no-op peek.
+    if (!restored) stateFor(key);
+    return true;
+  }
+
   return {
     maxRects,
     unionAreaRatio,
@@ -304,6 +327,7 @@ export function createAtlasUploadBatcher(options = {}) {
     clear,
     peek,
     consume,
+    restore,
     hasPending,
     pendingKeys,
   };
