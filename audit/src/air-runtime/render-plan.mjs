@@ -2801,9 +2801,11 @@ export function buildRenderPlan(input = {}) {
   // on the raw descriptor values before normalization: shared/precomputed batches returned on multiple
   // visits register each descriptor once, and the first descriptor returned for an origin's ::before /
   // ::after wins over later duplicates (object originNode and its matching integer nodeId count as the
-  // same origin). Containers whose walk does not depend on the incoming fallback origin are remembered
-  // by identity and skipped in O(1) on later visits, so a shared `() => prepared` batch keeps the
-  // pre-pass linear in visits; only surviving descriptors pay normalizePseudoDescriptor, once per plan.
+  // same origin). Containers whose walk does not depend on the incoming fallback origin or forced pseudo
+  // are remembered by identity and skipped in O(1) on later visits, so a shared `() => prepared` batch
+  // keeps the pre-pass linear in visits; only surviving descriptors pay normalizePseudoDescriptor, once
+  // per plan. Descriptors omitting `pseudo`/`pseudoElement` depend on the forced pseudo, so containers
+  // holding them are never memoized (a shared array under both ::before / ::after keys paints both).
   function collectResolverPseudoEntries(rootNode) {
     // Bitmask per canonical origin: 1 = ::before seen, 2 = ::after seen.
     const seenById = new Map();
@@ -2816,14 +2818,20 @@ export function buildRenderPlan(input = {}) {
 
     function considerDescriptor(raw, visitNode, queriedId, fallbackOrigin, forcedPseudo) {
       const usesFallback = raw.originNode === undefined && raw.origin === undefined;
+      // A descriptor omitting both pseudo spellings reads the forced pseudo supplied by the enclosing
+      // pseudo-keyed record (or the bare walk's null), so its container can never be remembered as
+      // context-independent: the same shared array under ::before / ::after keys, or bare before a
+      // pseudo key, must be walked again under each forced pseudo.
+      const usesForcedPseudo = raw.pseudo === undefined && raw.pseudoElement === undefined;
+      const depends = usesFallback || usesForcedPseudo;
       let origin = usesFallback ? fallbackOrigin : (raw.originNode !== undefined ? raw.originNode : raw.origin);
-      if (!isPseudoOriginKey(origin)) return false;
+      if (!isPseudoOriginKey(origin)) return depends;
       if (origin === visitNode || (typeof origin === 'number' && queriedId >= 0 && origin === queriedId)) origin = visitNode;
       const pseudoRaw = raw.pseudo !== undefined
         ? raw.pseudo
         : (raw.pseudoElement !== undefined ? raw.pseudoElement : forcedPseudo);
       const pseudo = normalizePseudoElementName(pseudoRaw);
-      if (pseudo === null) return false;
+      if (pseudo === null) return depends;
       const mask = pseudo === PSEUDO_BEFORE ? 1 : 2;
       let seenMap;
       let originKey;
@@ -2841,9 +2849,9 @@ export function buildRenderPlan(input = {}) {
         originKey = origin;
       }
       const seenMask = seenMap.get(originKey) || 0;
-      if (seenMask & mask) return usesFallback;
+      if (seenMask & mask) return depends;
       const entry = normalizePseudoDescriptor(raw, fallbackOrigin, forcedPseudo, pseudoSequence);
-      if (!entry) return usesFallback;
+      if (!entry) return depends;
       seenMap.set(originKey, seenMask | mask);
       pseudoSequence += 1;
       if (entry.originNode === visitNode
@@ -2851,14 +2859,15 @@ export function buildRenderPlan(input = {}) {
         entry.originNode = visitNode;
       }
       registerPseudoEntries([entry]);
-      return usesFallback;
+      return depends;
     }
 
-    // Walks one resolver result and returns true when the outcome depended on the fallback origin passed
-    // in by the caller (visit node, or a Map key for values nested inside that Map). Only containers whose
-    // outcome is fallback-independent are remembered in `skipContainers`, so a shared precomputed batch is
-    // skipped in O(1) on later visits while reused containers reached from another context (e.g. one array
-    // shared under two Map-key origins, or shared bare and inside a Map) are still walked for that context.
+    // Walks one resolver result and returns true when the outcome depended on either context input passed
+    // in by the caller: the fallback origin (visit node, or a Map key for values nested inside that Map)
+    // or the forced pseudo. Only containers whose outcome is independent of both are remembered in
+    // `skipContainers`, so a shared precomputed batch is skipped in O(1) on later visits while reused
+    // containers reached from another context (e.g. one array shared under two Map-key origins, shared
+    // bare and inside a Map, or shared under ::before / ::after keys) are still walked for that context.
     function walkValue(value, visitNode, queriedId, fallbackOrigin, forcedPseudo) {
       if (value === null || value === undefined || typeof value !== 'object') return false;
       if (skipContainers.has(value)) return false;

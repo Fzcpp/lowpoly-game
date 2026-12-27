@@ -1855,6 +1855,58 @@ test('P2-1: sliced and fresh-copy batches only normalize unseen descriptors acro
   }
 });
 
+test('resolver pseudo-less shared arrays paint under every forced pseudo they are reached with (static parity)', () => {
+  const scene = singleCardScene();
+  const base = {
+    root: scene.card,
+    styleOf: scene.styleOf,
+    layoutOf: scene.layoutOf,
+    viewport: DEFAULT_VP,
+  };
+  const pseudoStyle = { bgColor: [1, 0, 0, 1] };
+  // Explicit origin, omitted pseudo: the descriptor reads the forced pseudo supplied by the enclosing
+  // pseudo-keyed record (or null when walked bare), so no enclosing container may be identity-memoized.
+  const shared = [{ originNode: scene.card, style: pseudoStyle }];
+  const pseudoItems = (plan) => plan.items.filter((item) => item.pseudo).map((item) => `${item.pseudo}:${item.role}`);
+  const assertParity = (label, resolverValue, staticValue) => {
+    const resolverPlan = buildRenderPlan({ ...base, pseudoElements: resolverValue });
+    const staticPlan = buildRenderPlan({ ...base, pseudoElements: staticValue });
+    assert.equal(JSON.stringify(resolverPlan), JSON.stringify(staticPlan), `${label}: resolver plan matches static input`);
+    return resolverPlan;
+  };
+
+  const bothKeys = assertParity(
+    'shared array under both pseudo keys',
+    () => ({ '::before': shared, '::after': shared }),
+    { '::before': shared, '::after': shared },
+  );
+  assert.deepEqual(pseudoItems(bothKeys), ['::before:background', '::after:background'], 'shared array paints both pseudos');
+
+  const bareThenKeyed = assertParity(
+    'shared array walked bare then under ::after',
+    () => [shared, { '::after': shared }],
+    [shared, { '::after': shared }],
+  );
+  assert.deepEqual(pseudoItems(bareThenKeyed), ['::after:background'], 'bare walk drops the descriptor, the keyed walk still paints ::after');
+
+  const rootRecord = { '::before': shared };
+  const child = el('div', { nodeId: 2 });
+  append(scene.card, child);
+  const crossVisit = assertParity(
+    'shared array across root and child visits',
+    (node) => (node === scene.card ? rootRecord : (node === child ? { '::after': shared } : null)),
+    [rootRecord, { '::after': shared }],
+  );
+  assert.deepEqual(pseudoItems(crossVisit), ['::before:background', '::after:background'], 'cross-visit reuse paints both pseudos');
+
+  const bareThenKeyedVisits = assertParity(
+    'shared array bare at the root then keyed at a child',
+    (node) => (node === scene.card ? shared : (node === child ? { '::after': shared } : null)),
+    [shared, { '::after': shared }],
+  );
+  assert.deepEqual(pseudoItems(bareThenKeyedVisits), ['::after:background'], 'later keyed visit still paints ::after');
+});
+
 test('P2-1: a shared container reached from different fallback contexts paints at each context origin', () => {
   const c1 = el('div', { nodeId: 2 });
   const c2 = el('div', { nodeId: 3 });
