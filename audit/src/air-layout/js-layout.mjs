@@ -112,6 +112,29 @@
  *   space-between / space-around / space-evenly（NORMAL 按 flex-start）。不实现 align-self / align-content。
  * - 文本节点识别：带数值 `nodeType` 时仅 `nodeType === 3` 是文本节点（元素/文档/片段永不是，即便其 `text` getter 返回字符串）；无数值 `nodeType` 时回退到 `type === 'text' | '#text'` 或「带字符串 `text` 且没有子节点」。
  * - 子节点读取：优先 `childNodes`，其次 `children`。
+ * - 伪元素盒（`::before` / `::after`）：`layoutTree(root, { ..., getPseudoStyle?, getPseudoBox?, getPseudoContent? })`
+ *   或独立入口 `layoutPseudos(root, options)`。回调签名为 `(originNode, pseudo)`，`pseudo` 固定为规范化
+ *   `'::before'` / `'::after'`（查找辅助 `lookupPseudoBox(pseudos, node, pseudo)` 亦接受 `:before` / `before` /
+ *   `:after` / `after`）。`getPseudoStyle` 返回伪元素 StyleRecord（air-contracts 80-word 记录，
+ *   支持 `{buffer,f32,u32}` / TypedArray 视图 / 裸 ArrayBuffer 三种形态，非法记录按无伪盒降级不抛错）；`getPseudoBox`
+ *   可返回 StyleRecord 或描述对象 `{ style|styleRecord|record, content?|text?, marginAuto?, skip? }`，
+ *   两者都提供时 `getPseudoBox` 优先且其非 null 返回对该伪元素权威（仅含 skip/enabled/content 的抑制描述亦不再回退）；`getPseudoContent` 返回 CSS `content` 值或原始文本：带引号字面量按
+ *   CSS 字符串解码（反斜杠转义与 1–6 位十六进制转义、相邻字面量拼接），未加引号文本原样使用（`attr()` / `counter()` /
+ *   `url()` 等 CSS 函数值不求值，由回调返回解析后的文本或带引号字面量），`'none'` / `'normal'` 或
+ *   `{ skip: true }` / `{ enabled: false }` 表示不生成该伪元素；内容文本作为伪元素的子文本节点经
+ *   既有 `measureTextRun` 测量并按伪元素样式折行。伪元素作为源元素的首（`::before`）/ 尾（`::after`）子项进入
+ *   既有块流、行内流、flex、grid、绝对/固定定位与 overflow 裁剪算法，display（inline/inline-block/block/flex/
+ *   grid/none…）、box-sizing、padding/border/margin 均由伪元素 StyleRecord 解释；auto margin 支持记录
+ *   NaN 槽位、描述对象 `marginAuto` 字段与 `options.getMarginAuto(pseudoNode)` 钩子（合成伪节点带
+ *   `pseudoOf`（源节点）与 `pseudo`（`'::before'`/`'::after'`）字段，供钩子区分）。
+ *   返回对象新增 `pseudos: Map<originNode, Map<'::before'|'::after', LayoutBox>>`：每个伪元素盒为 LayoutBox
+ *   形状（x/y/w/h 为 border-box、contentX/Y/W/H 为 content-box、clipRect 为祖先裁剪交集、lines 为生成内容
+ *   文本的绝对行框、overflow 非 visible 时含 scrollWidth）；合成伪元素节点与内容文本节点不出现在 `nodes`
+ *   中，`stats.nodeCount` 只计真实节点（`stats.measuredTextNodes` 计入伪元素内容文本测量）。启用任一伪元素
+ *   回调时，每个参与布局的元素每趟布局对 `::before` / `::after` 各查询一次回调（按源节点缓存）；合成伪节点
+ *   使用 `tag`/`pseudo`/`pseudoOf` 字段且不提供 `tagName`，air-style resolver 侧钩子会将其视为非元素安全
+ *   返回 null。未提供 `getPseudoStyle` 或 `getPseudoBox` 时 `pseudos` 为空 Map，不调用任何伪元素回调，
+ *   节点布局、裁剪、统计与旧行为完全一致（`getPseudoStyle` 返回 null 的同构降级亦然）。
  */
 
 import {
@@ -151,6 +174,8 @@ export const LAYOUT_SPEC = Object.freeze({
   autoMarginsVia: 'options.getMarginAuto|NaN margin slots|style string fields',
   whitespaceCollapse: 'collapsed-whitespace-text-nodes-skipped',
   inlineTextWrap: 'measureTextRun.maxWidth|line-break-fallback',
+  pseudoElementsVia: 'options.getPseudoStyle|options.getPseudoBox|options.getPseudoContent',
+  pseudoBoxesKeying: 'Map<originNode, Map<"::before"|"::after", LayoutBox>>',
 });
 
 const EMPTY_ARRAY = Object.freeze([]);
@@ -231,6 +256,279 @@ function getNodeText(node) {
 function getChildren(node) {
   if (isTextNode(node)) return EMPTY_ARRAY;
   return childListOf(node);
+}
+
+// ---------------------------------------------------------------------------
+// 伪元素盒（::before / ::after）
+// ---------------------------------------------------------------------------
+
+export const PSEUDO_BEFORE = '::before';
+export const PSEUDO_AFTER = '::after';
+export const PSEUDO_ELEMENTS = Object.freeze([PSEUDO_BEFORE, PSEUDO_AFTER]);
+
+const PSEUDO_RECORD = Symbol('airPseudoRecord');
+const PSEUDO_ORIGIN = Symbol('airPseudoOrigin');
+const PSEUDO_NAME = Symbol('airPseudoName');
+const PSEUDO_TEXT = Symbol('airPseudoText');
+const PSEUDO_PARENT = Symbol('airPseudoParent');
+
+const PSEUDO_CONTENT_SKIP = new Set(['none', 'normal']);
+
+function normalizePseudoName(pseudo) {
+  if (typeof pseudo !== 'string') return null;
+  let s = pseudo.trim().toLowerCase();
+  if (s.slice(0, 2) === '::') s = s.slice(2);
+  else if (s[0] === ':') s = s.slice(1);
+  if (s === 'before') return PSEUDO_BEFORE;
+  if (s === 'after') return PSEUDO_AFTER;
+  return null;
+}
+
+function decodeCssStringEscapes(text) {
+  let out = '';
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch !== '\\') { out += ch; continue; }
+    if (i + 1 >= text.length) break;
+    const next = text[i + 1];
+    if (next === '\n' || next === '\f') { i += 1; continue; }
+    if (next === '\r') { i += text[i + 2] === '\n' ? 2 : 1; continue; }
+    if (/[0-9a-fA-F]/.test(next)) {
+      let j = i + 1;
+      let hex = '';
+      while (j < text.length && hex.length < 6 && /[0-9a-fA-F]/.test(text[j])) {
+        hex += text[j];
+        j += 1;
+      }
+      if (j < text.length && (text[j] === ' ' || text[j] === '\t' || text[j] === '\n' || text[j] === '\r' || text[j] === '\f')) j += 1;
+      const cp = parseInt(hex, 16);
+      out += (cp === 0 || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) ? '\uFFFD' : String.fromCodePoint(cp);
+      i = j - 1;
+      continue;
+    }
+    out += next;
+    i += 1;
+  }
+  return out;
+}
+
+function parsePseudoContentText(raw) {
+  const trimmed = raw.trim();
+  if (!trimmed) return { skip: false, text: '' };
+  const first = trimmed[0];
+  if (first !== '"' && first !== "'") {
+    if (PSEUDO_CONTENT_SKIP.has(trimmed.toLowerCase())) return { skip: true, text: '' };
+    return { skip: false, text: raw };
+  }
+  let out = '';
+  let consumed = false;
+  let i = 0;
+  while (i < trimmed.length) {
+    const ch = trimmed[i];
+    if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f') { i += 1; continue; }
+    if (ch !== '"' && ch !== "'") { out += trimmed.slice(i); break; }
+    const quote = ch;
+    let j = i + 1;
+    let inner = '';
+    let closed = false;
+    while (j < trimmed.length) {
+      const c = trimmed[j];
+      if (c === '\\') {
+        inner += c;
+        if (j + 1 < trimmed.length) { inner += trimmed[j + 1]; j += 2; } else { j += 1; }
+        continue;
+      }
+      if (c === quote) { closed = true; break; }
+      inner += c;
+      j += 1;
+    }
+    out += decodeCssStringEscapes(inner);
+    consumed = true;
+    i = closed ? j + 1 : j;
+  }
+  return { skip: false, text: consumed ? out : trimmed };
+}
+
+function normalizePseudoContentValue(value) {
+  if (value === undefined || value === null || value === false) return { skip: false, text: '' };
+  if (typeof value === 'string') return parsePseudoContentText(value);
+  if (typeof value === 'number') return { skip: false, text: String(value) };
+  if (Array.isArray(value)) {
+    let out = '';
+    for (let i = 0; i < value.length; i++) {
+      const part = normalizePseudoContentValue(value[i]);
+      if (part.skip) return part;
+      out += part.text;
+    }
+    return { skip: false, text: out };
+  }
+  if (typeof value === 'object') {
+    if (value.skip === true || value.enabled === false) return { skip: true, text: '' };
+    if (value.content !== undefined) return normalizePseudoContentValue(value.content);
+    if (value.text !== undefined) return normalizePseudoContentValue(value.text);
+    return { skip: false, text: '' };
+  }
+  return { skip: false, text: '' };
+}
+
+function isStyleRecordLike(value) {
+  if (!value || typeof value !== 'object') return false;
+  // style-contract resolveViews 支持的三种形态：ArrayBuffer 本体 / TypedArray 视图 /
+  // { buffer, f32, u32 } 包装对象；裸 ArrayBuffer 没有 .buffer/.f32/.u32 属性，
+  // 需显式接受（跨 realm 时 instanceof 可能失效，toString 兜底）。
+  if (value instanceof ArrayBuffer || Object.prototype.toString.call(value) === '[object ArrayBuffer]') return true;
+  if (ArrayBuffer.isView(value)) return true;
+  // 包装对象必须满足 contract 的真实结构：buffer 为 ArrayBuffer 且 f32/u32 缺一，
+  // 或 f32 与 u32 同为 TypedArray 视图；{ buffer: 123 } 等伪造对象在此被拒，
+  // 不再穿透到 readStyleSnapshot 抛出未捕获 TypeError。
+  const bufIsAB = value.buffer instanceof ArrayBuffer
+    || Object.prototype.toString.call(value.buffer) === '[object ArrayBuffer]';
+  if (bufIsAB && (!value.u32 || !value.f32)) return true;
+  return !!value.f32 && !!value.u32
+    && ArrayBuffer.isView(value.f32) && ArrayBuffer.isView(value.u32);
+}
+
+function unwrapPseudoStyleValue(value) {
+  if (isStyleRecordLike(value)) return { style: value, descriptor: null };
+  if (!value || typeof value !== 'object') return null;
+  const keys = ['styleRecord', 'style', 'record'];
+  for (let i = 0; i < keys.length; i++) {
+    let rec;
+    try { rec = value[keys[i]]; } catch (_candidateError) { rec = undefined; }
+    if (isStyleRecordLike(rec)) return { style: rec, descriptor: value };
+  }
+  return null;
+}
+
+function readPseudoDescriptorFields(descriptor) {
+  const out = { skipped: false, contentRaw: undefined, marginAuto: undefined, hasContent: false };
+  if (!descriptor || typeof descriptor !== 'object') return out;
+  try {
+    if (descriptor.skip === true || descriptor.enabled === false) out.skipped = true;
+    if (descriptor.content !== undefined) {
+      out.contentRaw = descriptor.content;
+      out.hasContent = true;
+    } else if (descriptor.text !== undefined) {
+      out.contentRaw = descriptor.text;
+      out.hasContent = true;
+    }
+    if (descriptor.marginAuto !== undefined) out.marginAuto = descriptor.marginAuto;
+  } catch (_descriptorError) {
+    // Malformed descriptor accessors are treated as absent.
+  }
+  return out;
+}
+
+function readPseudoSpec(env, origin, pseudo) {
+  const state = { style: null, contentRaw: undefined, marginAuto: undefined, skipped: false };
+  // getPseudoBox 返回非 null/undefined 即为该伪元素的权威结果：裸 StyleRecord、
+  // 带 style 的描述对象，或仅含 skip/enabled/content 的抑制/内容描述对象都不再
+  // 回退 getPseudoStyle；仅当其返回 null/undefined（或非对象垃圾值）时才回退。
+  let boxAuthoritative = false;
+  if (typeof env.getPseudoBox === 'function') {
+    let value = null;
+    try { value = env.getPseudoBox(origin, pseudo); } catch (_pseudoBoxError) { value = null; }
+    if (value != null) {
+      let recordLike = false;
+      try { recordLike = isStyleRecordLike(value); } catch (_recordCheckError) { recordLike = false; }
+      if (recordLike) {
+        state.style = value;
+        boxAuthoritative = true;
+      } else if (typeof value === 'object') {
+        boxAuthoritative = true;
+        const fields = readPseudoDescriptorFields(value);
+        if (fields.skipped) state.skipped = true;
+        if (fields.hasContent) state.contentRaw = fields.contentRaw;
+        if (fields.marginAuto !== undefined) state.marginAuto = fields.marginAuto;
+        let unwrapped = null;
+        try { unwrapped = unwrapPseudoStyleValue(value); } catch (_pseudoBoxUnwrapError) { unwrapped = null; }
+        if (unwrapped) state.style = unwrapped.style;
+      }
+    }
+  }
+  if (!boxAuthoritative && state.style == null && typeof env.getPseudoStyle === 'function') {
+    let value = null;
+    try { value = env.getPseudoStyle(origin, pseudo); } catch (_pseudoStyleError) { value = null; }
+    let unwrapped = null;
+    try { unwrapped = unwrapPseudoStyleValue(value); } catch (_pseudoStyleUnwrapError) { unwrapped = null; }
+    if (unwrapped) {
+      state.style = unwrapped.style;
+      const fields = readPseudoDescriptorFields(unwrapped.descriptor);
+      if (fields.skipped) state.skipped = true;
+      if (fields.hasContent && state.contentRaw === undefined) state.contentRaw = fields.contentRaw;
+      if (fields.marginAuto !== undefined && state.marginAuto === undefined) state.marginAuto = fields.marginAuto;
+    }
+  }
+  if (state.skipped || state.style == null) return null;
+  if (typeof env.getPseudoContent === 'function') {
+    let value;
+    try { value = env.getPseudoContent(origin, pseudo); } catch (_pseudoContentError) { value = undefined; }
+    if (value !== undefined && value !== null) state.contentRaw = value;
+  }
+  let content;
+  try { content = normalizePseudoContentValue(state.contentRaw); } catch (_contentError) { content = { skip: false, text: '' }; }
+  if (content.skip) return null;
+  let snap;
+  try { snap = getSnapshot(env, state.style); } catch (_snapshotError) { return null; }
+  if (snap.display === DISPLAY.NONE) return null;
+  return { style: state.style, text: content.text, marginAuto: state.marginAuto };
+}
+
+function createPseudoNode(origin, pseudo, spec) {
+  const record = spec.style;
+  let textNode = null;
+  if (spec.text !== '') {
+    textNode = {
+      type: 'text',
+      nodeType: 3,
+      text: spec.text,
+      styleRecord: record,
+      [PSEUDO_RECORD]: record,
+      [PSEUDO_ORIGIN]: origin,
+      [PSEUDO_NAME]: pseudo,
+      [PSEUDO_TEXT]: true,
+    };
+  }
+  const pseudoNode = {
+    nodeType: 1,
+    tag: pseudo,
+    pseudoOf: origin,
+    pseudo,
+    styleRecord: record,
+    childNodes: textNode ? [textNode] : [],
+    [PSEUDO_RECORD]: record,
+    [PSEUDO_ORIGIN]: origin,
+    [PSEUDO_NAME]: pseudo,
+  };
+  if (textNode) textNode[PSEUDO_PARENT] = pseudoNode;
+  if (spec.marginAuto !== undefined) pseudoNode.pseudoMarginAuto = spec.marginAuto;
+  return pseudoNode;
+}
+
+function isPseudoNode(node) {
+  return !!node && typeof node === 'object' && node[PSEUDO_RECORD] !== undefined;
+}
+
+// 取参与布局的子项列表：启用伪元素回调时在源元素首/尾注入 ::before / ::after 合成子节点（每个源节点
+// 每趟布局最多解析一次，结果缓存于 env.pseudoChildrenCache；合成伪节点自身不再注入伪元素）。
+function getFlowChildren(env, node) {
+  const base = getChildren(node);
+  if (!env.pseudoEnabled) return base;
+  if (!node || typeof node !== 'object' || isTextNode(node) || isPseudoNode(node)) return base;
+  if (typeof node.nodeType === 'number' && node.nodeType !== 1) return base;
+  const cached = env.pseudoChildrenCache.get(node);
+  if (cached !== undefined) return cached;
+  const beforeSpec = readPseudoSpec(env, node, PSEUDO_BEFORE);
+  const afterSpec = readPseudoSpec(env, node, PSEUDO_AFTER);
+  let out = base;
+  if (beforeSpec || afterSpec) {
+    out = [];
+    if (beforeSpec) out.push(createPseudoNode(node, PSEUDO_BEFORE, beforeSpec));
+    for (let i = 0; i < base.length; i++) out.push(base[i]);
+    if (afterSpec) out.push(createPseudoNode(node, PSEUDO_AFTER, afterSpec));
+  }
+  env.pseudoChildrenCache.set(node, out);
+  return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -467,6 +765,9 @@ function marginAutoOf(env, node, record) {
     try {
       if (node.style != null) readMarginAutoFromStyleFields(node.style, out);
     } catch (_styleError) { /* ignore */ }
+  }
+  if (node && typeof node === 'object' && node.pseudoMarginAuto !== undefined) {
+    try { parseMarginAutoHookValue(node.pseudoMarginAuto, out); } catch (_pseudoMarginAutoError) { /* ignore */ }
   }
   if (typeof env.getMarginAuto === 'function') {
     try { parseMarginAutoHookValue(env.getMarginAuto(node), out); } catch (_hookError) { /* ignore */ }
@@ -1027,7 +1328,7 @@ function createTextBox(env, node, x, y, measured, clipOwner, lineAnchorX, wrappe
 
 function collectInFlowChildren(env, node, parentS) {
   const out = [];
-  const kids = getChildren(node);
+  const kids = getFlowChildren(env, node);
   for (let i = 0; i < kids.length; i++) {
     const kid = kids[i];
     if (isTextNode(kid)) {
@@ -1050,7 +1351,7 @@ function collectInFlowChildren(env, node, parentS) {
 // 行内 run 首尾或与块级子项相邻的空白丢弃。out-of-flow 子项按文档顺序保留 token 以便登记。
 function blockFlowTokens(env, node, S) {
   const tokens = [];
-  const kids = getChildren(node);
+  const kids = getFlowChildren(env, node);
   let pendingSpace = null;
   let hasInline = false;
   const flushPendingSpace = () => {
@@ -1479,7 +1780,7 @@ function layoutFlex(env, node, S, box, frame, contentX, contentY, contentW, defi
   const justify = S.justifyContent;
 
   const prepared = [];
-  const kids = getChildren(node);
+  const kids = getFlowChildren(env, node);
   for (let k = 0; k < kids.length; k++) {
     const kid = kids[k];
     if (isTextNode(kid)) {
@@ -2403,7 +2704,7 @@ function computeGridPlacement(inputs, explicitCols, explicitRows, flowMode, dens
 
 function buildGridPlan(env, node, S, gs, frame) {
   const items = [];
-  const kids = getChildren(node);
+  const kids = getFlowChildren(env, node);
   for (let i = 0; i < kids.length; i++) {
     const kid = kids[i];
     if (isTextNode(kid)) {
@@ -3327,7 +3628,10 @@ function layoutElement(env, node, S, input) {
 
 function finalizeRecords(env) {
   const nodes = new Map();
-  for (let i = 0; i < env.records.length; i++) {
+  const pseudos = new Map();
+  const count = env.records.length;
+  const clipRects = new Array(count);
+  for (let i = 0; i < count; i++) {
     const rec = env.records[i];
     let clipRect = null;
     if (rec.clipOwner) {
@@ -3335,6 +3639,23 @@ function finalizeRecords(env) {
       clipRect = own ? [own[0], own[1], own[2], own[3]] : null;
     }
     rec.selfClip = rec.clipsSelf ? intersectRect(clipRect, rec.paddingBox) : clipRect;
+    clipRects[i] = clipRect;
+  }
+  const pseudoTextRecs = new Map();
+  const pseudoRecs = [];
+  for (let i = 0; i < count; i++) {
+    const rec = env.records[i];
+    const node = rec.node;
+    if (isPseudoNode(node)) {
+      if (node[PSEUDO_TEXT] === true) {
+        const parent = node[PSEUDO_PARENT];
+        if (parent) pseudoTextRecs.set(parent, rec);
+      } else {
+        pseudoRecs.push({ rec, idx: i, node });
+      }
+      continue;
+    }
+    const clipRect = clipRects[i];
     const out = {
       x: rec.x,
       y: rec.y,
@@ -3348,9 +3669,36 @@ function finalizeRecords(env) {
       clipRect: clipRect ? [clipRect[0], clipRect[1], clipRect[2], clipRect[3]] : null,
     };
     if (rec.scrollWidth !== undefined) out.scrollWidth = rec.scrollWidth;
-    nodes.set(rec.node, out);
+    nodes.set(node, out);
   }
-  return nodes;
+  for (let i = 0; i < pseudoRecs.length; i++) {
+    const { rec, idx, node } = pseudoRecs[i];
+    const origin = node[PSEUDO_ORIGIN];
+    const pseudo = node[PSEUDO_NAME];
+    const clipRect = clipRects[idx];
+    const textRec = pseudoTextRecs.get(node);
+    const lineSource = textRec && textRec.lines && textRec.lines.length ? textRec.lines : rec.lines;
+    const box = {
+      x: rec.x,
+      y: rec.y,
+      w: rec.w,
+      h: rec.h,
+      contentX: rec.contentX,
+      contentY: rec.contentY,
+      contentW: rec.contentW,
+      contentH: rec.contentH,
+      lines: lineSource.map((l) => ({ x: l.x, y: l.y, w: l.w, h: l.h })),
+      clipRect: clipRect ? [clipRect[0], clipRect[1], clipRect[2], clipRect[3]] : null,
+    };
+    if (rec.scrollWidth !== undefined) box.scrollWidth = rec.scrollWidth;
+    let byPseudo = pseudos.get(origin);
+    if (!byPseudo) {
+      byPseudo = new Map();
+      pseudos.set(origin, byPseudo);
+    }
+    byPseudo.set(pseudo, box);
+  }
+  return { nodes, pseudos };
 }
 
 function enforceViewport(vp) {
@@ -3391,7 +3739,17 @@ function performLayout(env, rootNode, options) {
     throw new TypeError('layoutTree requires a root node object');
   }
   env.viewport = vp;
-  env.getStyle = typeof opts.getStyleRecord === 'function' ? opts.getStyleRecord : defaultGetStyleRecord;
+  env.getPseudoStyle = typeof opts.getPseudoStyle === 'function' ? opts.getPseudoStyle : null;
+  env.getPseudoBox = typeof opts.getPseudoBox === 'function' ? opts.getPseudoBox : null;
+  env.getPseudoContent = typeof opts.getPseudoContent === 'function' ? opts.getPseudoContent : null;
+  env.pseudoEnabled = !!(env.getPseudoStyle || env.getPseudoBox);
+  env.pseudoChildrenCache = new Map();
+  const baseGetStyle = typeof opts.getStyleRecord === 'function' ? opts.getStyleRecord : defaultGetStyleRecord;
+  if (env.pseudoEnabled) {
+    env.getStyle = (node) => (isPseudoNode(node) ? node[PSEUDO_RECORD] : baseGetStyle(node));
+  } else {
+    env.getStyle = baseGetStyle;
+  }
   if (typeof opts.getGridStyle === 'function') env.getGridStyle = opts.getGridStyle;
   else env.getGridStyle = typeof env.getGridStyle === 'function' ? env.getGridStyle : null;
   env.rootFontSize = resolveRootFontSize(env, rootNode, opts);
@@ -3465,6 +3823,9 @@ export function createJsLayout(options = {}) {
     defaultGetRootFontSize: typeof opts.getRootFontSize === 'function' ? opts.getRootFontSize : null,
     defaultGetGridStyle: typeof opts.getGridStyle === 'function' ? opts.getGridStyle : null,
     defaultGetMarginAuto: typeof opts.getMarginAuto === 'function' ? opts.getMarginAuto : null,
+    defaultGetPseudoStyle: typeof opts.getPseudoStyle === 'function' ? opts.getPseudoStyle : null,
+    defaultGetPseudoBox: typeof opts.getPseudoBox === 'function' ? opts.getPseudoBox : null,
+    defaultGetPseudoContent: typeof opts.getPseudoContent === 'function' ? opts.getPseudoContent : null,
   };
 
   function layoutTree(rootNode, callOptions = {}) {
@@ -3481,12 +3842,22 @@ export function createJsLayout(options = {}) {
     if (typeof mergedOpts.getRootFontSize !== 'function' && baseEnv.defaultGetRootFontSize) {
       mergedOpts.getRootFontSize = baseEnv.defaultGetRootFontSize;
     }
-    const nodes = performLayout(env, rootNode, mergedOpts);
+    if (typeof mergedOpts.getPseudoStyle !== 'function' && baseEnv.defaultGetPseudoStyle) {
+      mergedOpts.getPseudoStyle = baseEnv.defaultGetPseudoStyle;
+    }
+    if (typeof mergedOpts.getPseudoBox !== 'function' && baseEnv.defaultGetPseudoBox) {
+      mergedOpts.getPseudoBox = baseEnv.defaultGetPseudoBox;
+    }
+    if (typeof mergedOpts.getPseudoContent !== 'function' && baseEnv.defaultGetPseudoContent) {
+      mergedOpts.getPseudoContent = baseEnv.defaultGetPseudoContent;
+    }
+    const { nodes, pseudos } = performLayout(env, rootNode, mergedOpts);
     engineState.layoutPasses += 1;
     engineState.nodeCount = nodes.size;
     engineState.measuredTextNodes = env.measuredTextNodes.size;
     return {
       nodes,
+      pseudos,
       source: LAYOUT_ENGINE_SOURCE,
       stats: {
         nodeCount: engineState.nodeCount,
@@ -3517,6 +3888,36 @@ const defaultJsLayout = createJsLayout();
 
 export function layoutTree(rootNode, options) {
   return defaultJsLayout.layoutTree(rootNode, options);
+}
+
+/**
+ * 独立伪元素布局入口：等价于 `layoutTree(rootNode, options).pseudos`。
+ * 返回 `Map<originNode, Map<'::before'|'::after', LayoutBox>>`；未提供 `getPseudoStyle` / `getPseudoBox`
+ * 时返回空 Map（且 `options` 语义与 `layoutTree` 完全一致）。
+ * @param {object} rootNode
+ * @param {object} [options]
+ * @returns {Map<object, Map<string, object>>}
+ */
+export function layoutPseudos(rootNode, options) {
+  return defaultJsLayout.layoutTree(rootNode, options).pseudos;
+}
+
+/**
+ * 按 `(originNode, pseudo)` 查询伪元素 LayoutBox；`pseudo` 接受 `'::before'` / `':before'` / `'before'`
+ * 及 `::after` / `:after` / `after`。找不到返回 null。
+ * @param {Map<object, Map<string, object>>} pseudos
+ * @param {object} node
+ * @param {string} pseudo
+ * @returns {object|null}
+ */
+export function lookupPseudoBox(pseudos, node, pseudo) {
+  if (!pseudos || typeof pseudos.get !== 'function') return null;
+  const byPseudo = pseudos.get(node);
+  if (!byPseudo || typeof byPseudo.get !== 'function') return null;
+  const name = normalizePseudoName(pseudo);
+  if (!name) return null;
+  const box = byPseudo.get(name);
+  return box === undefined ? null : box;
 }
 
 export function getStats() {
