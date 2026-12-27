@@ -178,8 +178,9 @@
  *   `groupInstances` / renderer repack 在打包前把描边展开：填充副本
  *   （`borderWidth` 剥为 0、`extra` 归零）先行，随后每条非零边一条
  *   纯填充条带副本（四角互不重叠切分，见 `expandPerSideBorderSpecs`），
- *   边色仍走既有 `aBorderColor` 描边环通道（条带 `[borderColor]` 配
- *   `extra[0] = 该边宽度`，半径取条带 rect 自身圆角）。匀边（四边相等，
+ *   条带本身按纯 BOX 填充打包（`aColor = borderColor`、`aExtra[0] = 0`
+ *   描边宽度、`aBorderColor` 透明），绝不复用四边 ring（否则条带厚度等于
+ *   ring 宽度会把内环 SDF 塌缩到条带中线）。匀边（四边相等，
  *   含全零与标量 `borderWidth`）保持旧单实例 fast path 逐字不变；
  *   160 字节实例步长与 shader 布局不变。四边皆零且标量亦零时不展开、
  *   不改 `extra`（旧行为）。逐边色（`borderColors`）不在本模型内：
@@ -3257,20 +3258,14 @@ export function expandShadowSpecs(spec) {
     }
     return outlined;
   }
-  // M996: per-side border decomposition. In the no-shadow / no-outline
-  // path the expansion is [fill, ...edge strips]; with box-shadow copies
-  // above (box.length > 1) the shadow copies keep their uniform width and
-  // the strips ride the tail of the glyph expansion below — in practice a
-  // spec carrying `boxShadow` layers leaves the glyph path untouched, so
-  // per-side borders on those specs keep the uniform fast path. The
-  // terminal glyph expansion ends with the spec itself; splicing the edge
-  // strips after it paints them above the fill, beneath any later item.
-  const glyph = expandGlyphTextShadowSpecs(spec);
+  // M996: per-side border decomposition in the no-shadow / no-outline path
+  // yields [fill, ...edge strips] (fill painted first, strips above it).
+  // Specs carrying boxShadow / outline / form-control declarations already
+  // returned above or are rejected by expandPerSideBorderSpecs guardrails,
+  // so they keep the uniform fast path.
   const sides = expandPerSideBorderSpecs(spec);
-  if (sides.length > 1) {
-    return [...glyph.map((item) => stripPerSideBorders(item)), ...sides.slice(1)];
-  }
-  return glyph;
+  if (sides.length > 1) return sides;
+  return expandGlyphTextShadowSpecs(spec);
 }
 
 // M996: per-side border widths for one box-family spec, normalized to
@@ -3410,22 +3405,41 @@ function stripPerSideBorders(spec) {
 // widths into `[fill, ...edge strips]`. The fill is the spec with the
 // border declaration stripped (uniform width 0, rect/radius/color/
 // matrix/clip untouched — the shader border ring stays inoperative
-// because `extra[0]` is 0). Each non-zero side then becomes a pure
-// strip copy: rect = that side's band, color = transparent, and the
-// border ring of the strip rect paints the side with the spec's single
-// borderColor (`extra[0]` = the side width, so the ring inner edge
-// lands exactly on the strip's inner boundary and the strip's own
-// fill stays transparent). Corner ownership is a non-overlapping
-// abutment: the top and bottom strips span the full box width (they own
-// the corners), and the left/right strips are inset between them, so
-// no fragment is ever covered by two strips and alpha can never
-// double-blend at a corner. Strip radii keep the outer corners' radius
-// (top strip TL/TR, bottom strip BR/BL, sides square) so a rounded
-// box's border still hugs the corner, and the ring shrinks the radius
-// by the side width on the outer corners exactly like the uniform
-// path. Uniform widths, non-box kinds, already-encoded shadow /
-// outline / form-control instances, prepacked arrays, and specs
-// without a resolvable rect pass through untouched (identity element).
+// because `extra[0]` is 0). Each non-zero side then becomes a plain
+// BOX fill strip: rect = that side's clamped band, `color = borderColor`
+// (fill color directly, NOT `aBorderColor` ring paint), `extra[0] = 0`
+// (borderWidth 0, aBorderColor transparent) and `kind = BOX`. Painting
+// strips as plain fills is required: a BOX ring of width T on a strip of
+// thickness T collapses `bIn` cross-axis half-extent to 0 (the inner SDF
+// hole lands on the strip centerline and carves a semi-transparent
+// centerline trench). Corner ownership is a non-overlapping abutment:
+// the top and bottom strips span the full box width (they own the
+// corners), and the left/right strips are inset between them, so no
+// fragment is ever covered by two strips and alpha can never
+// double-blend at a corner.
+// Rounded-corner approximation: strip radii keep the outer corners'
+// radius on the band's outer corners (top TL/TR, bottom BR/BL, sides
+// square), which `sdRoundedBox` clamps to the band's own half-extents.
+// When border widths are non-uniform AND radii are non-zero, the mitered
+// CSS border contour (diagonal corner seams, radius reduced by border
+// thickness) is NOT reproduced; strips approximate corners with their
+// axis-aligned bands so a non-uniform rounded border may poke slightly
+// outside the rounded outer contour at a corner where the adjacent side
+// width is smaller. Neither evidenced shape (`.start-foot` 1px top,
+// `.brand-title` 3px left) has non-zero radius; non-uniform rounded
+// corners intentionally take this documented approximation.
+// Transforms: strip and fill share the box's `aMatLoc1` and baked box
+// `aMatLoc2` (with token `origin`/`originX` carriers removed so
+// `createInstanceFields` copies `aMatLoc2` verbatim); each strip's
+// `aPosSize.xy` is expressed as the box origin plus its band offset so
+// the vertex formula `pos.xy + origin + M*(local - origin) + t` maps
+// box-local strip points to the exact same screen positions as on the
+// untransformed-offset fill box. `aMatLoc2` is resolved from `posSize`
+// via `createInstanceFields` on the fill clone (which only transforms
+// `origin` tokens and reads `originX`/`originY` off `posSize`).
+// Uniform widths, non-box kinds, already-encoded shadow / outline /
+// form-control instances, prepacked arrays, and specs without a
+// resolvable rect pass through untouched (identity element).
 // Per-side colors (`borderColors`) are outside the single-color border
 // model shared with render-plan and the shader: their presence keeps
 // the uniform fast path instead of painting half the model. Never
@@ -3536,6 +3550,25 @@ export function expandPerSideBorderSpecs(spec) {
   } catch (_e) {
     borderColor = null;
   }
+  // Resolve the box's local transform frame once from the full box rect.
+  // Shader vertex mapping is screen = pos.xy + o + M*(pLocal - o) + t, where
+  // pLocal is measured from the instance's own rect top-left. For a strip at
+  // box-local offset d = (dx, dy), a point pStrip in strip-local coords is
+  // pBox = d + pStrip in box-local coords, so setting
+  //   stripPos.xy = boxPos.xy + M*d
+  // gives screenStrip = boxPos.xy + M*d + o + M*(pStrip - o) + t
+  //                   = boxPos.xy + o + M*(d + pStrip - o) + t (exact match).
+  let boxFields = null;
+  try {
+    boxFields = createInstanceFields(fill, null);
+  } catch (_e) {
+    boxFields = null;
+  }
+  if (!boxFields) return [spec];
+  const boxPos = boxFields.aPosSize;
+  const boxMat1 = boxFields.aMatLoc1;
+  const boxMat2 = boxFields.aMatLoc2;
+  const paintColor = borderColor ? borderColor.slice() : [0, 0, 0, 0];
   const out = [fill];
   for (const strip of strips) {
     let copy = null;
@@ -3545,34 +3578,69 @@ export function expandPerSideBorderSpecs(spec) {
       return [spec];
     }
     if (copy === null || typeof copy !== 'object') return [spec];
+    const dx = strip.rect[0] - bx;
+    const dy = strip.rect[1] - by;
+    const stripPos = [
+      boxPos[0] + boxMat1[0] * dx + boxMat1[2] * dy,
+      boxPos[1] + boxMat1[1] * dx + boxMat1[3] * dy,
+      strip.rect[2],
+      strip.rect[3],
+    ];
+    const stripMat2 = boxMat2.slice();
     copy.kind = RENDER_KIND.BOX;
     copy.role = 'per-side-border';
     copy.rect = strip.rect.slice();
-    if (copy.aPosSize !== undefined) copy.aPosSize = strip.rect.slice();
-    if (copy.radius !== undefined) copy.radius = strip.radius.slice();
-    if (copy.aRadius !== undefined) copy.aRadius = strip.radius.slice();
+    copy.aPosSize = stripPos;
+    copy.radius = strip.radius.slice();
+    copy.aRadius = strip.radius.slice();
+    copy.color = paintColor.slice();
+    copy.aColor = paintColor.slice();
+    copy.extra = [0, 0, 0, 0];
+    copy.aExtra = [0, 0, 0, 0];
+    copy.borderWidth = 0;
+    copy.borderColor = [0, 0, 0, 0];
+    copy.aBorderColor = [0, 0, 0, 0];
+    copy.matrix = boxMat1.slice();
+    copy.aMatLoc1 = boxMat1.slice();
+    copy.aMatLoc2 = stripMat2;
+    // Drop `opacity` on strip clones: for non-plan specs createInstanceFields
+    // scales `color` alpha by `opacity` (whereas uniform `aBorderColor` alpha
+    // is never scaled there — render-plan already pre-scales borderColor for
+    // plan items, and planShape skips opacity in createInstanceFields). With
+    // opacity removed, packed strip `aColor` alpha equals uniform `aBorderColor.a`.
+    delete copy.opacity;
+    delete copy.origin;
+    delete copy.transformOrigin;
+    delete copy.originX;
+    delete copy.originY;
+    delete copy.tx;
+    delete copy.ty;
     if (copy.fields && typeof copy.fields === 'object' && !Array.isArray(copy.fields) && !ArrayBuffer.isView(copy.fields)) {
       const fieldsCopy = { ...copy.fields };
+      fieldsCopy.kind = RENDER_KIND.BOX;
       fieldsCopy.rect = strip.rect.slice();
-      fieldsCopy.aPosSize = strip.rect.slice();
+      fieldsCopy.aPosSize = stripPos.slice();
       fieldsCopy.radius = strip.radius.slice();
-      if (fieldsCopy.aRadius !== undefined) fieldsCopy.aRadius = strip.radius.slice();
-      fieldsCopy.color = [0, 0, 0, 0];
-      if (fieldsCopy.aColor !== undefined) fieldsCopy.aColor = [0, 0, 0, 0];
-      fieldsCopy.extra = [strip.width, 0, 0, 0];
-      fieldsCopy.aExtra = [strip.width, 0, 0, 0];
-      if (fieldsCopy.borderWidth !== undefined) fieldsCopy.borderWidth = strip.width;
-      if (borderColor) fieldsCopy.borderColor = borderColor.slice();
-      if (borderColor && fieldsCopy.aBorderColor !== undefined) fieldsCopy.aBorderColor = borderColor.slice();
+      fieldsCopy.aRadius = strip.radius.slice();
+      fieldsCopy.color = paintColor.slice();
+      fieldsCopy.aColor = paintColor.slice();
+      fieldsCopy.extra = [0, 0, 0, 0];
+      fieldsCopy.aExtra = [0, 0, 0, 0];
+      fieldsCopy.borderWidth = 0;
+      fieldsCopy.borderColor = [0, 0, 0, 0];
+      fieldsCopy.aBorderColor = [0, 0, 0, 0];
+      fieldsCopy.matrix = boxMat1.slice();
+      fieldsCopy.aMatLoc1 = boxMat1.slice();
+      fieldsCopy.aMatLoc2 = stripMat2.slice();
+      delete fieldsCopy.opacity;
+      delete fieldsCopy.origin;
+      delete fieldsCopy.transformOrigin;
+      delete fieldsCopy.originX;
+      delete fieldsCopy.originY;
+      delete fieldsCopy.tx;
+      delete fieldsCopy.ty;
       copy.fields = fieldsCopy;
     }
-    copy.color = [0, 0, 0, 0];
-    if (copy.aColor !== undefined) copy.aColor = [0, 0, 0, 0];
-    copy.extra = [strip.width, 0, 0, 0];
-    copy.aExtra = [strip.width, 0, 0, 0];
-    copy.borderWidth = strip.width;
-    if (borderColor && copy.aBorderColor !== undefined) copy.aBorderColor = borderColor.slice();
-    if (borderColor) copy.borderColor = borderColor.slice();
     out.push(copy);
   }
   return out;
@@ -5102,14 +5170,15 @@ export class RenderBatcher {
   push(item, meta) {
     // M700/M741: text-shadow (GLYPH) and box-shadow (BOX) copies are
     // written before the fill instance; the returned index is the fill
-    // instance index (copies precede it).
+    // instance index. M996 per-side border strips paint AFTER the fill
+    // ([fill, ...strips]), so skip strip roles when updating fillIndex.
     const start = this._instanceCount;
     const expanded = expandShadowSpecs(item);
     this._ensureCapacity(start + expanded.length);
     let fillIndex = start;
     this._instanceCount = writeInstanceWithTextShadow(this._data, start, item, this.gradientTable, (written, index) => {
       this._meta.push(meta !== undefined ? meta : (isPlainObjectItem(written) ? written : undefined));
-      fillIndex = index;
+      if (!written || typeof written !== 'object' || written.role !== 'per-side-border') fillIndex = index;
     }, this.clipTable);
     return fillIndex;
   }
