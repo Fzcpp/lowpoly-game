@@ -32,6 +32,15 @@
  * values: cells are sorted by (gameId, width, height, dpr), keys are sorted
  * by `stableStringify`, and totals are order-independent aggregates.
  *
+ * Opt-in `--parity` (M666, M681 docs): folds each cell's AIR sample-runner
+ * report (`sampleReport`/`sampleExitCode` from compare) through the sample gate
+ * and sets cell `pass` = visual AND sample gate. Writes `parity-report.json`,
+ * `.md`, `.html` at `<outDir>` and embeds `summary.parity`. Without `--parity`
+ * every summary field, artifact and verdict is unchanged. `--parity-*` path
+ * overrides require `--parity` (exit 2 otherwise). Because sample-gate runner
+ * checks need an AIR runner report, `--parity` fails closed under `--no-air` or
+ * offline `--pairs`/`--pairs-file`. Sample gate evaluates unmasked pixels.
+ *
  * In-process API: `runVisualDiffMatrix(options, deps)` injects `deps.runCompareFn`
  * (default `runVisualDiffCompare`) so tests never launch Chrome.
  */
@@ -199,11 +208,19 @@ function compareCells(a, b) {
 /**
  * Sort cell-like rows deterministically by (gameId, width, height, dpr,
  * label). Missing viewports sort last within their game. The input array
- * is copied, never mutated; ties broken only by label so equal cells keep
- * no input-order dependence beyond identity.
+ * is copied, never mutated. Rows tying on all five keys break ties by their
+ * canonical `stableStringify` (computed once per row, O(n) stringifies), so
+ * permuting equal-key inputs never changes the sorted output order.
  */
 export function sortMatrixCells(cells = []) {
   const list = Array.isArray(cells) ? [...cells] : [];
+  const tieKeys = new Map();
+  for (const item of list) {
+    if (tieKeys.has(item)) continue;
+    let key = '';
+    try { key = stableStringify(item); } catch { key = ''; }
+    tieKeys.set(item, key);
+  }
   list.sort((a, b) => {
     const gameA = a && typeof a.gameId === 'string' ? a.gameId : '';
     const gameB = b && typeof b.gameId === 'string' ? b.gameId : '';
@@ -221,7 +238,10 @@ export function sortMatrixCells(cells = []) {
     if (dA !== dB) return dA - dB;
     const labelA = a && typeof a.label === 'string' ? a.label : '';
     const labelB = b && typeof b.label === 'string' ? b.label : '';
-    return labelA < labelB ? -1 : labelA > labelB ? 1 : 0;
+    if (labelA !== labelB) return labelA < labelB ? -1 : 1;
+    const tieA = tieKeys.get(a) || '';
+    const tieB = tieKeys.get(b) || '';
+    return tieA < tieB ? -1 : tieA > tieB ? 1 : 0;
   });
   return list;
 }
@@ -301,6 +321,13 @@ function canonicalGuardKey(targetPath) {
 export function assertMatrixPathsAllowed(options = {}, matrixPaths = null) {
   const opts = isObjectLike(options) ? options : {};
   const paths = matrixPaths || resolveMatrixOutputPaths(opts);
+  if (opts.parity !== true) {
+    for (const key of ['matrixParityReportPath', 'matrixParityMarkdownPath', 'matrixParityHtmlPath']) {
+      if (opts[key] !== undefined && opts[key] !== null) {
+        throw new UsageConfigError(`--parity-report/--parity-markdown/--parity-html require --parity (${key} given without --parity)`);
+      }
+    }
+  }
   assertVisualDiffPathAllowed(paths.reportPath, guardOptionsFor(opts));
   assertVisualDiffPathAllowed(paths.htmlPath, guardOptionsFor(opts));
   if (paths.markdownPath) assertVisualDiffPathAllowed(paths.markdownPath, guardOptionsFor(opts));
@@ -752,10 +779,11 @@ export async function runVisualDiffMatrix(options = {}, deps = {}) {
       cells: cellResults.map((result, i) => ({
         gameId: plan[i].gameId, label: plan[i].label, viewport: plan[i].viewport, result,
       })),
-    }, { thresholds: opts.thresholds, tolerance: opts.tolerance, tileSize: opts.tileSize, topRegions: opts.topRegions });
+    }, { thresholds: opts.thresholds, tolerance: opts.tolerance, tileSize: opts.tileSize, topRegions: opts.topRegions, maskRegions: opts.maskRegions });
+    const parityByKey = new Map(parity.cells.map((r) => [`${r.gameId}|${r.label || ''}`, r]));
     for (let i = 0; i < cellReports.length; i += 1) {
       const entry = cellReports[i];
-      const row = parity.cells.find((r) => r.gameId === entry.gameId && (r.label || '') === (entry.label || ''));
+      const row = parityByKey.get(`${entry.gameId}|${entry.label || ''}`);
       if (row && !row.pass && isObjectLike(entry.report)) {
         cellReports[i] = {
           ...entry,
@@ -898,10 +926,10 @@ export function formatMatrixHelp() {
     '  --report <file>          Matrix report JSON path (default: <out-dir>/matrix-report.json)',
     '  --html <file>            Matrix HTML summary path (default: <out-dir>/matrix-report.html)',
     '  --markdown <file>        Matrix Markdown summary path (default: <out-dir>/matrix-report.md)',
-    '  --parity                 Also gate every cell with the sample gate (visual AND sample must pass; writes parity-report.json/.md/.html)',
-    '  --parity-report <file>   Parity report JSON path (default: <out-dir>/parity-report.json)',
-    '  --parity-markdown <file> Parity Markdown path (default: <out-dir>/parity-report.md)',
-    '  --parity-html <file>     Parity HTML path (default: <out-dir>/parity-report.html)',
+    '  --parity                 Also gate every cell with the sample gate (visual AND sample must pass; writes parity-report.json/.md/.html). Requires AIR sample-runner reports per cell: fails closed with --no-air or offline --pairs/--pairs-file. Sample gate evaluates unmasked pixels (masks are not applied to the sample leg).',
+    '  --parity-report <file>   Parity report JSON path (requires --parity; default: <out-dir>/parity-report.json)',
+    '  --parity-markdown <file> Parity Markdown path (requires --parity; default: <out-dir>/parity-report.md)',
+    '  --parity-html <file>     Parity HTML path (requires --parity; default: <out-dir>/parity-report.html)',
     '  --max-diff-pixels <n>    Threshold: max differing pixels per cell (default: 0 when thresholds given)',
     '  --max-diff-ratio <n>     Threshold: max diff ratio per cell (default: 0 when thresholds given)',
     '  --max-channel-diff <n>   Threshold: max channel delta per cell (default: 0 when thresholds given)',
