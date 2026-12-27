@@ -932,6 +932,8 @@ export function shorthandLonghands(prop) {
   if (p === 'grid-row') return ['grid-row-start', 'grid-row-end'];
   if (p === 'grid-area') return ['grid-row-start', 'grid-column-start', 'grid-row-end', 'grid-column-end'];
   if (p === 'grid-template') return ['grid-template-rows', 'grid-template-columns'];
+  if (p === 'animation') return ANIMATION_LONGHAND_PROPS.slice();
+  if (p === 'transition') return TRANSITION_LONGHAND_PROPS.slice();
   return [p];
 }
 
@@ -1196,7 +1198,9 @@ function expandTextStroke(value) {
  * border + border-top/right/bottom/left (width style color), flex (none/auto/
  * single/two/three values), font (style weight size/line-height family),
  * gap (1-2), background (comma-separated image layers + color), text-stroke
- * (width + color), overflow (1-2).
+ * (width + color), overflow (1-2), animation / transition (comma-separated
+ * records serialized into per-longhand comma lists; see
+ * `serializeAnimationShorthand` / `serializeTransitionShorthand`).
  *
  * @param {string} prop
  * @param {string} value
@@ -1226,6 +1230,8 @@ export function expandShorthand(prop, value) {
   if (p === 'grid-column' || p === 'grid-row') return expandGridLineShorthand(p, v);
   if (p === 'grid-area') return expandGridArea(v);
   if (p === 'grid-template') return expandGridTemplate(v);
+  if (p === 'animation') return expandAnimationShorthand(v);
+  if (p === 'transition') return expandTransitionShorthand(v);
   return null;
 }
 
@@ -1253,6 +1259,8 @@ export const SHORTHAND_PROPS = Object.freeze([
   'grid-row',
   'grid-area',
   'grid-template',
+  'animation',
+  'transition',
 ]);
 
 /**
@@ -3492,6 +3500,146 @@ export function parseTransitionLonghands(decls) {
     records.push(rec);
   }
   return records.length === 1 ? records[0] : records;
+}
+
+export const ANIMATION_LONGHAND_PROPS = Object.freeze([
+  'animation-name', 'animation-duration', 'animation-delay',
+  'animation-timing-function', 'animation-iteration-count', 'animation-direction',
+  'animation-fill-mode', 'animation-play-state',
+]);
+
+export const TRANSITION_LONGHAND_PROPS = Object.freeze([
+  'transition-property', 'transition-duration', 'transition-delay', 'transition-timing-function',
+]);
+
+function formatCssSeconds(seconds) {
+  const n = Number(seconds);
+  return `${Object.is(n, -0) ? 0 : n}s`;
+}
+
+function formatIterationCount(value) {
+  return value === 'infinite' ? 'infinite' : String(value);
+}
+
+/**
+ * Serialize one structured animation record (or a list of them) back to CSS
+ * `animation` shorthand text. Initial-value fields are elided (duration/delay
+ * `0s`, timingFunction `ease`, iterationCount `1`, direction `normal`,
+ * fillMode `none`, playState `running`); a null name serializes to `none`.
+ * A record list whose items are all fully default serializes to `'none'`.
+ * Returns null for malformed records. Round-trip stable:
+ * `parseAnimationShorthand(serializeAnimationShorthand(r))` deep-equals `r`
+ * for every record produced by the parsers.
+ *
+ * @param {object|object[]} record
+ * @returns {string|null}
+ */
+export function serializeAnimationShorthand(record) {
+  const records = Array.isArray(record) ? record : [record];
+  if (records.length === 0) return null;
+  const parts = [];
+  for (const rec of records) {
+    if (!rec || typeof rec !== 'object') return null;
+    const name = rec.name === undefined ? null : rec.name;
+    const duration = rec.duration === undefined ? 0 : Number(rec.duration);
+    const delay = rec.delay === undefined ? 0 : Number(rec.delay);
+    const timingFunction = rec.timingFunction === undefined ? 'ease' : String(rec.timingFunction);
+    const iterationCount = rec.iterationCount === undefined ? 1 : rec.iterationCount;
+    const direction = rec.direction === undefined ? 'normal' : String(rec.direction).toLowerCase();
+    const fillMode = rec.fillMode === undefined ? 'none' : String(rec.fillMode).toLowerCase();
+    const playState = rec.playState === undefined ? 'running' : String(rec.playState).toLowerCase();
+    if (!Number.isFinite(duration) || duration < 0 || !Number.isFinite(delay)) return null;
+    if (!isAnimationTimingToken(timingFunction)) return null;
+    if (!(iterationCount === 'infinite' || (Number.isFinite(Number(iterationCount)) && Number(iterationCount) > 0))) return null;
+    if (!ANIMATION_DIRECTION_KEYWORDS.has(direction)) return null;
+    if (!ANIMATION_FILL_MODE_KEYWORDS.has(fillMode)) return null;
+    if (!ANIMATION_PLAY_STATE_KEYWORDS.has(playState)) return null;
+    if (name !== null && !CSS_IDENT_RE.test(String(name))) return null;
+    const tokens = [];
+    // Ambiguous names (fill-mode keywords, incl. the string 'none') and the
+    // null name with a non-none fill-mode need the fill-mode token first:
+    // the parser assigns the first fill keyword to the fill-mode slot, so
+    // the name token must come last to land in the name slot.
+    const ambiguous = name === null
+      ? fillMode !== 'none'
+      : ANIMATION_FILL_MODE_KEYWORDS.has(String(name).toLowerCase());
+    if (ambiguous) tokens.push(fillMode);
+    else if (name !== null) tokens.push(String(name));
+    if (duration !== 0 || delay !== 0) tokens.push(formatCssSeconds(duration));
+    if (delay !== 0) tokens.push(formatCssSeconds(delay));
+    if (String(timingFunction).toLowerCase() !== 'ease') tokens.push(timingFunction);
+    if (iterationCount !== 1) tokens.push(formatIterationCount(iterationCount));
+    if (direction !== 'normal') tokens.push(direction);
+    if (ambiguous && name !== null) tokens.push(String(name));
+    else if (ambiguous) tokens.push('none');
+    else if (name === null) tokens.push('none');
+    else if (fillMode !== 'none') tokens.push(fillMode);
+    if (playState !== 'running') tokens.push(playState);
+    parts.push(tokens.join(' '));
+  }
+  return parts.join(', ');
+}
+
+/**
+ * Serialize one structured transition record (or a list of them) back to CSS
+ * `transition` shorthand text. Initial-value fields are elided (duration/delay
+ * `0s`, timingFunction `ease`); a missing property serializes to `all`.
+ * Returns null for malformed records. Round-trip stable for records produced
+ * by the parsers.
+ *
+ * @param {object|object[]} record
+ * @returns {string|null}
+ */
+export function serializeTransitionShorthand(record) {
+  const records = Array.isArray(record) ? record : [record];
+  if (records.length === 0) return null;
+  const parts = [];
+  for (const rec of records) {
+    if (!rec || typeof rec !== 'object') return null;
+    const property = rec.property === undefined ? 'all' : String(rec.property);
+    const duration = rec.duration === undefined ? 0 : Number(rec.duration);
+    const delay = rec.delay === undefined ? 0 : Number(rec.delay);
+    const timingFunction = rec.timingFunction === undefined ? 'ease' : String(rec.timingFunction);
+    if (!Number.isFinite(duration) || duration < 0 || !Number.isFinite(delay)) return null;
+    if (!isAnimationTimingToken(timingFunction)) return null;
+    if (!(property === 'all' || property === 'none' || CSS_IDENT_RE.test(property) || property.startsWith('--'))) return null;
+    const tokens = [property];
+    if (duration !== 0 || delay !== 0) tokens.push(formatCssSeconds(duration));
+    if (delay !== 0) tokens.push(formatCssSeconds(delay));
+    if (String(timingFunction).toLowerCase() !== 'ease') tokens.push(timingFunction);
+    parts.push(tokens.join(' '));
+  }
+  return parts.join(', ');
+}
+
+function expandAnimationShorthand(value) {
+  const parsed = parseAnimationShorthand(value);
+  if (parsed === null) return null;
+  const records = Array.isArray(parsed) ? parsed : [parsed];
+  const join = (fn) => records.map(fn).join(', ');
+  return {
+    'animation-name': join((r) => (r.name === null ? 'none' : r.name)),
+    'animation-duration': join((r) => formatCssSeconds(r.duration)),
+    'animation-delay': join((r) => formatCssSeconds(r.delay)),
+    'animation-timing-function': join((r) => r.timingFunction),
+    'animation-iteration-count': join((r) => formatIterationCount(r.iterationCount)),
+    'animation-direction': join((r) => r.direction),
+    'animation-fill-mode': join((r) => r.fillMode),
+    'animation-play-state': join((r) => r.playState),
+  };
+}
+
+function expandTransitionShorthand(value) {
+  const parsed = parseTransitionShorthand(value);
+  if (parsed === null) return null;
+  const records = Array.isArray(parsed) ? parsed : [parsed];
+  const join = (fn) => records.map(fn).join(', ');
+  return {
+    'transition-property': join((r) => r.property),
+    'transition-duration': join((r) => formatCssSeconds(r.duration)),
+    'transition-delay': join((r) => formatCssSeconds(r.delay)),
+    'transition-timing-function': join((r) => r.timingFunction),
+  };
 }
 
 /**

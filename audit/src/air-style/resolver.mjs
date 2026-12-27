@@ -115,11 +115,22 @@
  *         backdropFilter: FilterFunction[], // parsed function chain; [] for none/invalid/unset
  *         fontVariantNumeric: string[], // validated keywords; ['normal'] default, inherited
  *         fontStyle: string,          // 'normal' | 'italic' | 'oblique'; default 'normal', inherited
- *         animation: string|null,     // winning `animation` declaration verbatim; null when unset
- *         transition: string|null,    // winning `transition` declaration verbatim; null when unset
+ *         animation: string|null,     // composed `animation` shorthand; verbatim when only the shorthand is set, null when unset / all-default
+ *         transition: string|null,    // composed `transition` shorthand; verbatim when only the shorthand is set, null when unset / all-default
  *         transformOrigin?: { x: string, y: string, z: string|null }, // normalized tokens; emitted only when effective
  *         textStroke?: { width: number, color: {r,g,b,a} }, // emitted only when effective
  *       }
+ *     The `animation` / `transition` fields are the shorthand + longhand
+ *     cascade result: a shorthand-only declaration is kept verbatim, while
+ *     any longhand (`animation-duration`, `transition-delay`, ...) composes
+ *     through the per-longhand cascade (shorthand sets every longhand, later
+ *     longhands override per list item) and serializes back to canonical
+ *     shorthand text via `serializeAnimationShorthand` /
+ *     `serializeTransitionShorthand`; an all-initial composition yields null.
+ *     `resolver.getAnimationStyle(node, pseudoElement?)` exposes the same
+ *     result as structured records `{ animations, transitions }` (either
+ *     side null when irrelevant; each record serializes to the matching
+ *     BoxExtras string).
  *     `text-stroke` / `text-stroke-width` / `text-stroke-color` (and their
  *     `-webkit-` spellings) resolve width to px (em against the element's own
  *     font-size, rem against root, non-negative lengths / calc only) and color
@@ -225,11 +236,15 @@ import {
   resolvePseudoStates,
 } from './selector.mjs';
 import {
+  ANIMATION_LONGHAND_PROPS,
+  TRANSITION_LONGHAND_PROPS,
   evaluateCalc,
   expandShorthand,
   isShorthand,
   normalizeGridLine,
   parseAlignmentKeyword,
+  parseAnimationLonghands,
+  parseAnimationShorthand,
   parseBackgroundImageLayers,
   parseClipPath,
   parseColor,
@@ -245,8 +260,12 @@ import {
   parseLength,
   parseObjectPosition,
   parseShadowList,
+  parseTransitionLonghands,
+  parseTransitionShorthand,
   resolveLength,
   resolveVars,
+  serializeAnimationShorthand,
+  serializeTransitionShorthand,
   shorthandLonghands,
   splitValueTokens,
 } from './values.mjs';
@@ -1385,7 +1404,11 @@ const BOX_EXTRAS_PROPS = Object.freeze([
   'animation',
   'transition',
   'transform-origin',
+  ...ANIMATION_LONGHAND_PROPS,
+  ...TRANSITION_LONGHAND_PROPS,
 ]);
+const ANIMATION_LONGHAND_SET = new Set(ANIMATION_LONGHAND_PROPS);
+const TRANSITION_LONGHAND_SET = new Set(TRANSITION_LONGHAND_PROPS);
 const OBJECT_FIT_KEYWORDS = new Set(['fill', 'contain', 'cover', 'none', 'scale-down']);
 const FLEX_CASCADE_PROPS = Object.freeze(['flex-basis', 'flex']);
 const MARGIN_LONGHANDS = Object.freeze(['margin-top', 'margin-right', 'margin-bottom', 'margin-left']);
@@ -1514,7 +1537,10 @@ function isValidSideTableValue(prop, value, filterOpts) {
   if (prop === 'font-variant-numeric') return parseFontVariantNumeric(text) !== null;
   if (prop === 'font-style') return parseFontStyle(text) !== null;
   if (prop === 'transform-origin') return parseTransformOrigin(text) !== null;
-  if (prop === 'animation' || prop === 'transition') return true;
+  if (prop === 'animation') return parseAnimationShorthand(text) !== null;
+  if (prop === 'transition') return parseTransitionShorthand(text) !== null;
+  if (ANIMATION_LONGHAND_SET.has(prop)) return parseAnimationLonghands({ [prop]: text }) !== null;
+  if (TRANSITION_LONGHAND_SET.has(prop)) return parseTransitionLonghands({ [prop]: text }) !== null;
   if (MARGIN_LONGHAND_SET.has(prop)) return isValidMarginValue(text, filterOpts);
   if (prop === 'content') return parseCssContent(text) !== null;
   if (prop === 'text-stroke-width') {
@@ -1572,6 +1598,8 @@ function isValidSideTableShorthand(prop, value, filterOpts) {
   }
   if (prop === 'grid-column' || prop === 'grid-row' || prop === 'grid-area') return expandShorthand(prop, value) !== null;
   if (prop === 'grid-template') return expandShorthand(prop, value) !== null;
+  if (prop === 'animation') return parseAnimationShorthand(value) !== null;
+  if (prop === 'transition') return parseTransitionShorthand(value) !== null;
   if (prop === 'gap' || prop === 'grid-gap') {
     const expanded = expandShorthand(prop, value);
     if (!expanded) return false;
@@ -1675,7 +1703,56 @@ function buildTextStroke(widthTouched, colorTouched, widthInherited, effective, 
   return { width, color: strokeColor };
 }
 
-function buildBoxExtras(effective, declared, fontSize, rootFontSize, viewport, color, textStroke) {
+function isDefaultAnimationRecord(rec) {
+  return rec.name === null && rec.duration === 0 && rec.delay === 0
+    && rec.timingFunction === 'ease' && rec.iterationCount === 1
+    && rec.direction === 'normal' && rec.fillMode === 'none' && rec.playState === 'running';
+}
+
+function isDefaultTransitionRecord(rec) {
+  return rec.property === 'all' && rec.duration === 0 && rec.delay === 0
+    && rec.timingFunction === 'ease';
+}
+
+function buildAnimationStyle(effective, declared, shorthandRaws) {
+  const recordsFor = (props, parseLonghands) => {
+    let relevant = false;
+    const declsMap = {};
+    for (const p of props) {
+      if (declared.has(p) || effective.has(p)) relevant = true;
+      if (effective.has(p)) declsMap[p] = effective.get(p);
+    }
+    if (!relevant || Object.keys(declsMap).length === 0) return null;
+    return parseLonghands(declsMap);
+  };
+  const animations = recordsFor(ANIMATION_LONGHAND_PROPS, parseAnimationLonghands);
+  const transitions = recordsFor(TRANSITION_LONGHAND_PROPS, parseTransitionLonghands);
+  let animationText = null;
+  if (animations !== null) {
+    if (shorthandRaws && shorthandRaws.animationRaw) {
+      animationText = shorthandRaws.animationRaw;
+    } else {
+      const list = Array.isArray(animations) ? animations : [animations];
+      if (!list.every(isDefaultAnimationRecord)) {
+        animationText = serializeAnimationShorthand(animations);
+      }
+    }
+  }
+  let transitionText = null;
+  if (transitions !== null) {
+    if (shorthandRaws && shorthandRaws.transitionRaw) {
+      transitionText = shorthandRaws.transitionRaw;
+    } else {
+      const list = Array.isArray(transitions) ? transitions : [transitions];
+      if (!list.every(isDefaultTransitionRecord)) {
+        transitionText = serializeTransitionShorthand(transitions);
+      }
+    }
+  }
+  return { animations, transitions, animationText, transitionText };
+}
+
+function buildBoxExtras(effective, declared, fontSize, rootFontSize, viewport, color, textStroke, animationStyle) {
   let relevant = textStroke !== null && textStroke !== undefined;
   if (!relevant) {
     for (const prop of BOX_EXTRAS_PROPS) {
@@ -1732,8 +1809,8 @@ function buildBoxExtras(effective, declared, fontSize, rootFontSize, viewport, c
     const parsedStyle = parseFontStyle(fontStyleRaw);
     if (parsedStyle !== null) fontStyle = parsedStyle;
   }
-  const animationRaw = effective.get('animation');
-  const transitionRaw = effective.get('transition');
+  const animation = animationStyle ? animationStyle.animationText : null;
+  const transition = animationStyle ? animationStyle.transitionText : null;
   const originRaw = effective.get('transform-origin');
   const extras = {
     objectFit,
@@ -1743,8 +1820,8 @@ function buildBoxExtras(effective, declared, fontSize, rootFontSize, viewport, c
     backdropFilter,
     fontVariantNumeric,
     fontStyle,
-    animation: animationRaw === undefined ? null : animationRaw,
-    transition: transitionRaw === undefined ? null : transitionRaw,
+    animation,
+    transition,
   };
   if (originRaw !== undefined) {
     const parsedOrigin = parseTransformOrigin(originRaw);
@@ -2289,6 +2366,34 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
   for (const lp of resetLonghands) hasLonghandDeclaration.add(lp);
   for (const lp of declaredSideProps) hasLonghandDeclaration.add(lp);
   for (const lp of allDeclProps) hasLonghandDeclaration.add(lp);
+  let animationRawText = null;
+  let transitionRawText = null;
+  let anyAnimationLonghand = false;
+  let anyTransitionLonghand = false;
+  for (const d of decls) {
+    if (ANIMATION_LONGHAND_SET.has(d.prop)) anyAnimationLonghand = true;
+    if (TRANSITION_LONGHAND_SET.has(d.prop)) anyTransitionLonghand = true;
+  }
+  for (const d of sortedWinners) {
+    if (d.prop !== 'animation' && d.prop !== 'transition') continue;
+    const rv = resolveVars(d.value, lookup);
+    if (rv === null) continue;
+    const t = rv.trim();
+    if (!t || isCssWideKeyword(t.toLowerCase())) {
+      if (d.prop === 'animation') {
+        animationRawText = t.toLowerCase() === 'inherit' && parentEntry ? (parentEntry.animationShorthandRaw || null) : null;
+      } else {
+        transitionRawText = t.toLowerCase() === 'inherit' && parentEntry ? (parentEntry.transitionShorthandRaw || null) : null;
+      }
+      continue;
+    }
+    if (d.prop === 'animation') animationRawText = t;
+    else transitionRawText = t;
+  }
+  const animationStyleResult = buildAnimationStyle(effective, hasLonghandDeclaration, {
+    animationRaw: anyAnimationLonghand ? null : animationRawText,
+    transitionRaw: anyTransitionLonghand ? null : transitionRawText,
+  });
   const textStroke = buildTextStroke(
     declaredSideProps.has('text-stroke-width'),
     declaredSideProps.has('text-stroke-color'),
@@ -2308,7 +2413,10 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
     remBase,
     viewport,
   );
-  const boxExtras = buildBoxExtras(effective, hasLonghandDeclaration, fontSize, remBase, viewport, color, textStroke);
+  const boxExtras = buildBoxExtras(effective, hasLonghandDeclaration, fontSize, remBase, viewport, color, textStroke, animationStyleResult);
+  const animationStyle = animationStyleResult && (animationStyleResult.animations !== null || animationStyleResult.transitions !== null)
+    ? { animations: animationStyleResult.animations, transitions: animationStyleResult.transitions }
+    : null;
   const marginAuto = buildMarginAuto(effective);
   const contentRaw = effective.has('content') ? effective.get('content') : null;
   const contentInfo = contentRaw === null ? null : parseCssContent(contentRaw);
@@ -2324,6 +2432,7 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
     custom: customEntries,
     inh: inheritedEntries,
     fb: flexBasis,
+    an: animationStyle,
     ts: textStroke,
     ma: marginAuto,
     ct: contentRaw,
@@ -2350,6 +2459,9 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
     enumComputed,
     gridStyle,
     boxExtras,
+    animationStyle,
+    animationShorthandRaw: animationStyleResult && !anyAnimationLonghand ? animationRawText : null,
+    transitionShorthandRaw: animationStyleResult && !anyTransitionLonghand ? transitionRawText : null,
     marginAuto,
     contentInfo,
     flexBasis,
@@ -2680,13 +2792,34 @@ export class StyleResolver {
   }
 
   /**
+   * Read the structured animation/transition side record of a resolved node
+   * (or of its resolved pseudo-element when `pseudoElement` is given): the
+   * shorthand + longhand cascade result as `{ animations, transitions }`
+   * structured records (parser shapes from values.mjs; a single record is
+   * unwrapped, comma lists are arrays, either side is null when no related
+   * declaration is effective). Returns null when the node is not resolved,
+   * is not an element, was dropped from the cache, or neither side applies.
+   * Each side serializes to the matching `getBoxExtras()` string field via
+   * `serializeAnimationShorthand` / `serializeTransitionShorthand`.
+   *
+   * @param {object} node
+   * @param {string} [pseudoElement]
+   * @returns {object|null}
+   */
+  getAnimationStyle(node, pseudoElement) {
+    const entry = this._lookupSideEntry(node, pseudoElement);
+    return entry ? entry.animationStyle : null;
+  }
+
+  /**
    * Read the box-extras side record of a resolved node (or of its resolved
    * pseudo-element when `pseudoElement` is given). Covers `object-fit`,
    * `object-position`, structured `clip-path`, parsed `filter` /
    * `backdrop-filter` function chains, `font-variant-numeric` keywords, the
    * inherited computed `font-style`,
    * `text-stroke` / `-webkit-text-stroke` (width/color, inherited) and the
-   * verbatim `animation` / `transition` declarations. Returns null when the
+   * composed `animation` / `transition` shorthands (see `getAnimationStyle`
+   * for the structured cascade result). Returns null when the
    * node is not resolved, is not an element, was dropped from the cache, or
    * none of those properties is effective on it. Shape and defaults are
    * described in the module header.
