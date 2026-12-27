@@ -222,8 +222,8 @@ test('normalizeCharset tolerates cyclic container references without stack overf
   cyclicObject.codePoints.push(cyclicObject);
   assert.deepEqual(normalizeCharset(cyclicObject), [66, 86]);
 
-  const cyclicChars = { chars: 'AB' };
-  cyclicChars.self = cyclicChars;
+  const cyclicChars = { chars: ['AB'] };
+  cyclicChars.chars.push(cyclicChars);
   assert.deepEqual(normalizeCharset([cyclicChars]), [65, 66]);
 
   const shared = [67, 68];

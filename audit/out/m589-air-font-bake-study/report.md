@@ -25,14 +25,14 @@
 - 位置：`atlas-plan.mjs:575-580`（byPage 收集）+ `:581-608`（仅遍历 `manifest.pages` 调 `loadPresetPage`）。
 - 实证：构造 manifest（pages=[0]，glyphs 含 page=9 的 B）→ 重建图集 `size=1`、`getGlyph('T|66')===null`，而 `indexAtlasManifest`/`resolveGlyphQuad` 仍命中 B。同一 manifest 两条运行时路径结论相反，调用方无任何报错信号。
 - 现行 `planGlyphAtlas` 自身不会产出这种 manifest（页必经 `atlas.getPages()` 登记），故触发面是**手写/跨版本/被裁剪过的 manifest**（运行时从磁盘/网络加载的正是这类输入）。
-- **本作用域可修（是）**：`createAtlasFromManifest` 遍历前校验每个 glyph.page ∈ pages 集合，孤儿条目抛结构化 `AtlasPlanError`（code=`invalid-option`，附 codePoint/key/page），签名与合法语义不变。M589 已修 + 2 项测试（见「已修」）。
+- **本作用域可修（是）**：`createAtlasFromManifest` 遍历前校验每个 glyph.page ∈ pages 集合，孤儿条目抛结构化 `AtlasPlanError`（code=`invalid-option`，附 codePoint/key/page/option=`'pages'`），签名与合法语义不变。M589 已修 + 1 个 test()（见「已修」）。
 
 ### G2【中】【代码实证】`normalizeCharset` 对循环引用输入递归爆栈
 
 - 位置：`charset.mjs:53-83 collectCodePoints`（无 visited 集）。
 - 实证：`cyc=[65]; cyc.push(cyc)` 与 `{codePoints:[…]}` 自引用经 `normalizeCharset` 均抛 `RangeError: Maximum call stack size exceeded`（非结构化错误、无定位信息）；而共享子数组（DAG，非循环）正常返回 `[67,68]`【代码实证，M589 实测】。
 - 触发面：`normalizeCharset` 是 `planGlyphAtlas`（`atlas-plan.mjs:177`）、`unionCharsets`、`charsetFromText`、`codePointsToString` 的共同入口；`extractCharsetFromSite` 的结果对象 `{codePoints,chars}` 及其**自引用变体**都流经此处。消费方若从未受信 manifest/JSON 侧构造输入，循环引用真实可达。
-- **本作用域可修（是）**：`collectCodePoints` 增加 `seen` 集（仅对容器对象去重进入中状态），循环一律跳过、不抛错，其余语义（顺序无关、升序去重）不变。M589 已修 + 4 项测试（见「已修」）。
+- **本作用域可修（是）**：`collectCodePoints` 增加 `seen` 集（仅对容器对象去重进入中状态），循环一律跳过、不抛错，其余语义（顺序无关、升序去重）不变。M589 已修 + 1 个 test()（含 6 处断言场景，见「已修」）。
 
 ### G3【低·文档/语义】【代码实证】`resolveGlyphQuad` 的 `index` 参数坏 Map 静默退化为线性扫描
 
@@ -40,9 +40,9 @@
 - 现象：传错非 Map（如 `[]`、普通对象）静默全表扫描而非报错；大 manifest 下成性能陷阱且无信号。反面是健壮性（不会误杀）。单测只覆盖 Map 与 null 缺省（`:631-632`）。
 - **本作用域可修（是，但需取舍）**：严格化（非 null 非 Map 抛 TypeError）与宽容（保持现状）二选一属 API 契约决策；M589 未改，见「后续任务」。
 
-### G4【低】【代码实证】`buildRasterRequests` 对残缺 glyph 条目产出 NaN 坐标
+### G4【低】【代码实证】`buildRasterRequests` 对残缺 glyph 条目静默产出归零坐标
 
-- 位置：`atlas-plan.mjs:538-551` 直接读 `g.bearingX/g.baseline/g.phase` 等字段并 `n0` 归一（`n0(undefined)=0`），缺字段条目得 `penCellX=padding+phaseOffset` 的幻象请求，不报错。对**本模块产出**的 manifest 无影响（字段齐全）；对外部手写 manifest 是静默错误坐标。
+- 位置：`atlas-plan.mjs:538-551` 直接读字段并 `n0` 归一（`n0` 把非有限值归 0）：残缺条目（缺 bearingX/baseline 等）实测 `penCellX=0`、`baselineCellY=0`（非有限值被 `n0` 归零，非 NaN 亦非 `padding+phaseOffset`），缺失的 `cellWidth/cellHeight/advancePx` 原样保留 `undefined`，整条请求不报错。对**本模块产出**的 manifest 无影响（字段齐全）；对外部手写 manifest 是静默错误坐标。
 - **本作用域可修（否，暂缓）**：校验需先决定必填字段清单并统一 `indexAtlasManifest/resolveGlyphQuad/createAtlasFromManifest` 三处契约，超出单点修复；建议随 G3 合并做 manifest 输入校验层（`validateAtlasManifest` 新导出，见后续）。
 
 ### G5【高·结构性】【代码实证】像素栅格化烘焙器缺席（规划就绪 ≠ 烘焙就绪）
@@ -61,14 +61,14 @@
 ## 已修（M589，两项，均严格在本作用域、向后兼容）
 
 1. **G2** `charset.mjs`：`collectCodePoints(input, out, seen)` 递归进入集防环；新增测试覆盖循环数组、循环 `{codePoints}`、循环 `{chars}`、共享 DAG 不变、深度嵌套。
-2. **G1** `atlas-plan.mjs`：`createAtlasFromManifest` 校验 orphan page 条目并抛 `AtlasPlanError`（`invalid-option` + codePoint/key/page/offendingPageIndex）；合法 manifest 输出逐字节不变。
-   - 新增测试 6 项（`charset.test.mjs` +4、`atlas-plan.test.mjs` +2）；既有 41 项全绿；变异齿：回退任一修复即对应新测转红（已实测，见提交说明）。
+2. **G1** `atlas-plan.mjs`：`createAtlasFromManifest` 校验 orphan page 条目并抛 `AtlasPlanError`（`invalid-option` + codePoint/key/page/option=`'pages'`）；合法 manifest 输出逐字节不变。注：`pages[].pageIndex` 须与 `loadPresetPage` 的顺序分配一致（现行产出恒为连续 0..N-1）；手写非连续 `pageIndex`（如仅声明 pageIndex=2）时孤儿检查可通过、但重建物理页与 `quad.pageIndex` 不一致，属后续 manifest 校验层范畴（见建议 3）。
+   - 新增 2 个 test()（`charset.test.mjs` 1 个含 6 处断言场景、`atlas-plan.test.mjs` 1 个含孤儿拒收与合法不变两场景），定向套件 41→43 项、既有 41 项全绿；变异齿：回退任一修复即对应新测转红（已实测，见提交说明）。
 
 ## 后续任务建议（按优先级，均不在 M589 作用域内直接动）
 
 1. **烘焙器（G5）**：新 mission 实现「manifest + 字体 → 各页像素」的栅格化执行器（复用 `buildRasterRequests` 的 penCellX/baselineCellY），验收以页 `data[]` 非零墨迹像素与 `createAtlasFromManifest` 后 `getPages()[i].data` 对拍为准。
 2. **编排入口（G6）**：在 `tools/air-font-bake/` 新增 driver（scan→writeCharsetTextFile→fsType 守卫→buildSubsetCommand/runCommand→planGlyphAtlas→写 manifest），以注入 runner 测试编排顺序与守卫前置。
-3. **manifest 输入校验层（G3+G4）**：统一 `validateAtlasManifest`（pages/glyphs/phases/必填字段/orphan 检查），供 `resolveGlyphQuad/indexAtlasManifest/buildRasterRequests/createAtlasFromManifest` 共用；`index` 非 Map 的严格化与否在此一并拍板，并同步更新四处 JSDoc。
+3. **manifest 输入校验层（G3+G4）**：统一 `validateAtlasManifest`（pages/glyphs/phases/必填字段/orphan 检查），供 `resolveGlyphQuad/indexAtlasManifest/buildRasterRequests/createAtlasFromManifest` 共用；`index` 非 Map 的严格化与否在此一并拍板，并同步更新四处 JSDoc；`pages[].pageIndex` 的连续性（与顺序加载位置一致）也应在这一层约束。
 4. **shaper 生命周期（G7）**：与 `src/font-shaper-rs` 契约一起约定 dispose 语义后再接编排层。
 
 ## 证据与复现
