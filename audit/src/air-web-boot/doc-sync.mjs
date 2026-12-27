@@ -32,8 +32,9 @@ import { DIRTY } from '../air-contracts/vnode-contract.mjs';
 import { adoptInto } from '../air-vnode/nodes.mjs';
 
 const REFLECTED_FIELDS = Object.freeze([
-  '_value', '_checked', '_hidden', '_disabled', '_scrollLeft', '_scrollTop',
-  '_imgComplete', '_naturalWidth', '_naturalHeight',
+  '_value', '_valueDirty', '_checked', '_checkedDirty', '_indeterminate',
+  '_selected', '_selectedDirty', '_hidden', '_disabled', '_scrollLeft', '_scrollTop',
+  '_imgComplete', '_naturalWidth', '_naturalHeight', '_customValidity',
 ]);
 
 const STYLE_RELEVANT_CHANGES = DIRTY.STYLE | DIRTY.CLASS | DIRTY.ATTR | DIRTY.PSEUDO_CLASS
@@ -48,22 +49,46 @@ const RESOLVER_METHODS = Object.freeze([
   { name: 'getRootFontSize', optionsIndex: 1, kind: 'plain' },
 ]);
 
+function safeGet(obj, key) {
+  try {
+    return obj ? obj[key] : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function safeSet(obj, key, value) {
+  try {
+    obj[key] = value;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function tagLowerOf(node) {
   if (!node || typeof node !== 'object') return '';
-  if (typeof node._tagLower === 'string' && node._tagLower) return node._tagLower.toLowerCase();
-  return String(node.tagName || node.nodeName || '').toLowerCase();
+  const lower = safeGet(node, '_tagLower');
+  if (typeof lower === 'string' && lower) return lower.toLowerCase();
+  const name = safeGet(node, 'tagName') || safeGet(node, 'nodeName') || '';
+  try {
+    return String(name).toLowerCase();
+  } catch {
+    return '';
+  }
 }
 
 function shouldMirror(node) {
   if (!node || typeof node !== 'object') return false;
-  if (node.nodeType === 1) return tagLowerOf(node) !== 'style';
-  return node.nodeType === 3 || node.nodeType === 8;
+  const nodeType = safeGet(node, 'nodeType');
+  if (nodeType === 1) return tagLowerOf(node) !== 'style';
+  return nodeType === 3 || nodeType === 8;
 }
 
 function nodesCompatible(liveNode, asmNode) {
   if (!liveNode || !asmNode || typeof liveNode !== 'object' || typeof asmNode !== 'object') return false;
-  if (liveNode.nodeType !== asmNode.nodeType) return false;
-  if (liveNode.nodeType === 1) return tagLowerOf(liveNode) === tagLowerOf(asmNode);
+  if (safeGet(liveNode, 'nodeType') !== safeGet(asmNode, 'nodeType')) return false;
+  if (safeGet(liveNode, 'nodeType') === 1) return tagLowerOf(liveNode) === tagLowerOf(asmNode);
   return true;
 }
 
@@ -133,57 +158,87 @@ function pseudoSetOf(node) {
 }
 
 function cloneNodeDeep(liveNode) {
-  if (!liveNode || typeof liveNode.cloneNode !== 'function') return null;
-  return liveNode.cloneNode(true);
+  try {
+    if (!liveNode || typeof liveNode.cloneNode !== 'function') return null;
+    return liveNode.cloneNode(true);
+  } catch {
+    return null;
+  }
 }
 
-function removeStyleDescendants(node) {
-  if (!node || !Array.isArray(node.childNodes)) return;
+function childrenOf(node) {
+  const kids = safeGet(node, 'childNodes');
+  return Array.isArray(kids) ? kids : [];
+}
+
+function removeStyleDescendants(node, seen) {
+  if (!node || typeof node !== 'object') return;
+  const visited = seen || new Set();
+  if (visited.has(node)) return;
+  visited.add(node);
+  const kids = safeGet(node, 'childNodes');
+  if (!Array.isArray(kids)) return;
   let changed = false;
   const kept = [];
-  for (let i = 0; i < node.childNodes.length; i += 1) {
-    const child = node.childNodes[i];
+  for (let i = 0; i < kids.length; i += 1) {
+    const child = kids[i];
     if (!shouldMirror(child)) {
       changed = true;
       continue;
     }
-    removeStyleDescendants(child);
+    removeStyleDescendants(child, visited);
     kept.push(child);
   }
-  if (changed || kept.length !== node.childNodes.length) {
-    node.childNodes = kept;
-    for (let i = 0; i < kept.length; i += 1) kept[i].parentNode = node;
+  if (changed || kept.length !== kids.length) {
+    safeSet(node, 'childNodes', kept);
+    for (let i = 0; i < kept.length; i += 1) safeSet(kept[i], 'parentNode', node);
   }
 }
 
 function adoptDocument(node, doc) {
-  adoptInto(node, doc);
+  try {
+    adoptInto(node, doc);
+  } catch {
+    // Hostile/cloned duck node: pairing still proceeds without owner adoption.
+  }
 }
 
 function isConnectedTo(node, root) {
   if (!node || !root) return false;
   let cur = node;
+  const seen = new Set();
   let guard = 0;
-  while (cur && guard < 100000) {
+  while (cur && typeof cur === 'object' && !seen.has(cur) && guard < 100000) {
     if (cur === root) return true;
-    cur = cur.parentNode;
+    seen.add(cur);
+    cur = safeGet(cur, 'parentNode') || null;
     guard += 1;
   }
   return false;
 }
 
 function hasElementSibling(node) {
-  const parent = node ? node.parentNode : null;
-  if (!parent || !Array.isArray(parent.childNodes)) return false;
-  for (let i = 0; i < parent.childNodes.length; i += 1) {
-    const sibling = parent.childNodes[i];
-    if (sibling && sibling !== node && sibling.nodeType === 1) return true;
+  const parent = safeGet(node, 'parentNode');
+  if (!parent) return false;
+  const kids = childrenOf(parent);
+  for (let i = 0; i < kids.length; i += 1) {
+    const sibling = kids[i];
+    if (sibling && sibling !== node && safeGet(sibling, 'nodeType') === 1) return true;
   }
   return false;
 }
 
-function complexNeedsSiblingContext(complex) {
+const STRUCTURAL_PSEUDOS = new Set([
+  'first-child', 'last-child', 'only-child',
+  'first-of-type', 'last-of-type', 'only-of-type',
+  'nth-child', 'nth-last-child', 'nth-of-type', 'nth-last-of-type',
+]);
+
+function complexNeedsSiblingContext(complex, seen) {
   if (!complex || typeof complex !== 'object') return false;
+  const visited = seen || new Set();
+  if (visited.has(complex)) return false;
+  visited.add(complex);
   if (Array.isArray(complex.combinators)) {
     for (let i = 0; i < complex.combinators.length; i += 1) {
       const comb = complex.combinators[i];
@@ -197,10 +252,15 @@ function complexNeedsSiblingContext(complex) {
       for (let j = 0; j < part.simples.length; j += 1) {
         const simple = part.simples[j];
         if (!simple || simple.kind !== 'pseudo') continue;
-        if (simple.name === 'first-child' || simple.name === 'last-child' || simple.name === 'nth-child') return true;
-        if (simple.name === 'not' && Array.isArray(simple.selectors)) {
+        if (STRUCTURAL_PSEUDOS.has(simple.name)) return true;
+        if ((simple.name === 'not' || simple.name === 'is' || simple.name === 'where') && Array.isArray(simple.selectors)) {
           for (const inner of simple.selectors) {
-            if (complexNeedsSiblingContext(inner)) return true;
+            if (complexNeedsSiblingContext(inner, visited)) return true;
+          }
+        }
+        if (simple.of && Array.isArray(simple.of)) {
+          for (const inner of simple.of) {
+            if (complexNeedsSiblingContext(inner, visited)) return true;
           }
         }
       }
@@ -209,24 +269,56 @@ function complexNeedsSiblingContext(complex) {
   return false;
 }
 
-function rulesNeedSiblingContext(resolver) {
+function complexNeedsHasContext(complex, seen) {
+  if (!complex || typeof complex !== 'object') return false;
+  const visited = seen || new Set();
+  if (visited.has(complex)) return false;
+  visited.add(complex);
+  if (Array.isArray(complex.parts)) {
+    for (let i = 0; i < complex.parts.length; i += 1) {
+      const part = complex.parts[i];
+      if (!part || !Array.isArray(part.simples)) continue;
+      for (let j = 0; j < part.simples.length; j += 1) {
+        const simple = part.simples[j];
+        if (!simple || simple.kind !== 'pseudo') continue;
+        if (simple.name === 'has') return true;
+        if ((simple.name === 'not' || simple.name === 'is' || simple.name === 'where') && Array.isArray(simple.selectors)) {
+          for (const inner of simple.selectors) {
+            if (complexNeedsHasContext(inner, visited)) return true;
+          }
+        }
+      }
+    }
+  }
+  return false;
+}
+
+function rulesFeature(resolver, complexPredicate) {
   if (!resolver || typeof resolver !== 'object') return true;
-  const ruleLists = [resolver._rules, resolver._pseudoRules];
+  const ruleLists = [safeGet(resolver, '_rules'), safeGet(resolver, '_pseudoRules')];
   let sawAnyList = false;
   for (const rules of ruleLists) {
     if (!Array.isArray(rules)) continue;
     sawAnyList = true;
     for (const rule of rules) {
-      const ast = rule && rule.ast;
+      const ast = rule && safeGet(rule, 'ast');
       if (!ast) continue;
-      const complexes = ast.kind === 'list' ? ast.selectors : (ast.kind === 'complex' ? [ast] : []);
+      const complexes = ast.kind === 'list' ? ast.selectors : (ast.kind === 'complex' ? [ast] : (ast.kind === 'compound' ? [{ kind: 'complex', parts: [ast], combinators: [] }] : []));
       for (const complex of complexes || []) {
-        if (complexNeedsSiblingContext(complex)) return true;
+        if (complexPredicate(complex)) return true;
       }
     }
   }
   if (!sawAnyList) return true;
   return false;
+}
+
+function rulesNeedSiblingContext(resolver) {
+  return rulesFeature(resolver, (complex) => complexNeedsSiblingContext(complex));
+}
+
+function rulesNeedHasContext(resolver) {
+  return rulesFeature(resolver, (complex) => complexNeedsHasContext(complex));
 }
 
 /**
@@ -249,6 +341,8 @@ export function createDocumentSync(options = {}) {
   const dirtyStyleGen = new Map();
   const refreshedStyleGen = new WeakMap();
   const siblingContextCache = new WeakMap();
+  const hasContextCache = new WeakMap();
+  const pendingAffected = new Set();
   const stats = {
     pairedNodes: 0,
     syncedRecords: 0,
@@ -278,8 +372,8 @@ export function createDocumentSync(options = {}) {
   }
 
   function pairSubtree(liveParent, asmParent) {
-    const liveKids = Array.isArray(liveParent.childNodes) ? liveParent.childNodes : [];
-    const asmKids = Array.isArray(asmParent.childNodes) ? asmParent.childNodes : [];
+    const liveKids = childrenOf(liveParent);
+    const asmKids = childrenOf(asmParent);
     let ai = 0;
     for (let i = 0; i < liveKids.length; i += 1) {
       const liveChild = liveKids[i];
@@ -308,9 +402,9 @@ export function createDocumentSync(options = {}) {
 
   function pairClonedSubtree(liveNode, asmNode) {
     pairNodes(liveNode, asmNode);
-    if (liveNode.nodeType !== 1) return;
-    const liveKids = (Array.isArray(liveNode.childNodes) ? liveNode.childNodes : []).filter(shouldMirror);
-    const asmKids = Array.isArray(asmNode.childNodes) ? asmNode.childNodes : [];
+    if (safeGet(liveNode, 'nodeType') !== 1) return;
+    const liveKids = childrenOf(liveNode).filter(shouldMirror);
+    const asmKids = childrenOf(asmNode);
     let j = 0;
     for (let i = 0; i < liveKids.length; i += 1) {
       const liveChild = liveKids[i];
@@ -347,65 +441,91 @@ export function createDocumentSync(options = {}) {
   function syncNodeState(liveNode, asmNode) {
     if (!liveNode || !asmNode || typeof liveNode !== 'object' || typeof asmNode !== 'object') return 0;
     let changes = 0;
-    if (liveNode.nodeType === 1 && asmNode.nodeType === 1) {
-      if (liveNode._attrs instanceof Map && asmNode._attrs instanceof Map) {
-        if (!nonStyleAttrsEqual(liveNode._attrs, asmNode._attrs)) changes |= DIRTY.ATTR;
-        if (!mapsEqual(liveNode._attrs, asmNode._attrs)) {
-          asmNode._attrs.clear();
-          for (const [key, value] of liveNode._attrs) asmNode._attrs.set(key, value);
+    const liveType = safeGet(liveNode, 'nodeType');
+    const asmType = safeGet(asmNode, 'nodeType');
+    if (liveType === 1 && asmType === 1) {
+      const liveAttrs = safeGet(liveNode, '_attrs');
+      const asmAttrs = safeGet(asmNode, '_attrs');
+      if (liveAttrs instanceof Map && asmAttrs instanceof Map) {
+        if (!nonStyleAttrsEqual(liveAttrs, asmAttrs)) changes |= DIRTY.ATTR;
+        if (!mapsEqual(liveAttrs, asmAttrs)) {
+          try {
+            asmAttrs.clear();
+            for (const [key, value] of liveAttrs) asmAttrs.set(key, value);
+          } catch {
+            // Hostile map: leave the mirror as-is rather than throwing.
+          }
         }
       }
-      if (Array.isArray(liveNode._cls) && Array.isArray(asmNode._cls) && !arraysEqual(liveNode._cls, asmNode._cls)) {
-        asmNode._cls = liveNode._cls.slice();
+      const liveCls = safeGet(liveNode, '_cls');
+      const asmCls = safeGet(asmNode, '_cls');
+      if (Array.isArray(liveCls) && Array.isArray(asmCls) && !arraysEqual(liveCls, asmCls)) {
+        safeSet(asmNode, '_cls', liveCls.slice());
         changes |= DIRTY.CLASS;
       }
       if (styleDeclDiffers(liveNode, asmNode)) {
         const liveEntries = styleEntriesOf(liveNode);
-        if (Array.isArray(liveEntries) && asmNode._styleDecl && typeof asmNode._styleDecl._replaceEntries === 'function') {
-          asmNode._styleDecl._replaceEntries(liveEntries);
-          changes |= DIRTY.STYLE;
+        const asmDecl = safeGet(asmNode, '_styleDecl');
+        if (Array.isArray(liveEntries) && asmDecl && typeof asmDecl._replaceEntries === 'function') {
+          try {
+            asmDecl._replaceEntries(liveEntries);
+            changes |= DIRTY.STYLE;
+          } catch {
+            // Hostile style declaration: skip this node.
+          }
         }
       }
       const livePseudo = pseudoSetOf(liveNode);
       if (livePseudo) {
         const asmPseudo = pseudoSetOf(asmNode);
         if (!asmPseudo || !setsEqual(livePseudo, asmPseudo)) {
-          asmNode._pseudo = new Set(livePseudo);
+          safeSet(asmNode, '_pseudo', new Set(livePseudo));
           changes |= DIRTY.PSEUDO_CLASS;
         }
       }
       for (let i = 0; i < REFLECTED_FIELDS.length; i += 1) {
         const field = REFLECTED_FIELDS[i];
-        if ((field in liveNode) && asmNode[field] !== liveNode[field]) {
-          asmNode[field] = liveNode[field];
+        let liveValue;
+        let hasLive = false;
+        try {
+          hasLive = field in liveNode;
+          liveValue = hasLive ? liveNode[field] : undefined;
+        } catch {
+          hasLive = false;
+        }
+        if (!hasLive) continue;
+        if (safeGet(asmNode, field) !== liveValue) {
+          safeSet(asmNode, field, liveValue);
           changes |= DIRTY.ATTR;
         }
       }
-    } else if ((liveNode.nodeType === 3 || liveNode.nodeType === 8)
-      && asmNode.nodeType === liveNode.nodeType
-      && asmNode._data !== liveNode._data) {
-      asmNode._data = liveNode._data;
-      changes |= DIRTY.TEXT;
+    } else if ((liveType === 3 || liveType === 8) && asmType === liveType) {
+      const liveData = safeGet(liveNode, '_data');
+      if (safeGet(asmNode, '_data') !== liveData) {
+        safeSet(asmNode, '_data', liveData);
+        changes |= DIRTY.TEXT;
+      }
     }
     return changes;
   }
 
   function mirrorChildren(liveParent, asmParent) {
-    const liveKids = Array.isArray(liveParent.childNodes) ? liveParent.childNodes : [];
+    const liveKids = childrenOf(liveParent);
     const desired = [];
     let changed = false;
     for (let i = 0; i < liveKids.length; i += 1) {
       const liveChild = liveKids[i];
       if (!shouldMirror(liveChild)) continue;
       let asmChild = liveToAsm.get(liveChild);
-      if (!asmChild || asmChild.nodeType !== liveChild.nodeType) {
+      const asmChildType = asmChild ? safeGet(asmChild, 'nodeType') : undefined;
+      if (!asmChild || asmChildType !== safeGet(liveChild, 'nodeType')) {
         asmChild = createMirrorSubtree(liveChild);
         if (!asmChild) continue;
         changed = true;
       }
       desired.push(asmChild);
     }
-    const current = Array.isArray(asmParent.childNodes) ? asmParent.childNodes : [];
+    const current = childrenOf(asmParent);
     let same = current.length === desired.length;
     if (same) {
       for (let i = 0; i < desired.length; i += 1) {
@@ -418,35 +538,42 @@ export function createDocumentSync(options = {}) {
     if (!same) {
       for (let i = 0; i < desired.length; i += 1) {
         const asmChild = desired[i];
-        const previousParent = asmChild.parentNode;
-        if (previousParent && previousParent !== asmParent && Array.isArray(previousParent.childNodes)) {
-          const idx = previousParent.childNodes.indexOf(asmChild);
-          if (idx >= 0) previousParent.childNodes.splice(idx, 1);
+        const previousParent = safeGet(asmChild, 'parentNode');
+        if (previousParent && previousParent !== asmParent) {
+          const prevKids = safeGet(previousParent, 'childNodes');
+          if (Array.isArray(prevKids)) {
+            const idx = prevKids.indexOf(asmChild);
+            if (idx >= 0) prevKids.splice(idx, 1);
+          }
         }
-        asmChild.parentNode = asmParent;
+        safeSet(asmChild, 'parentNode', asmParent);
       }
       const keep = new Set(desired);
       for (let i = 0; i < current.length; i += 1) {
-        if (!keep.has(current[i])) current[i].parentNode = null;
+        if (!keep.has(current[i])) safeSet(current[i], 'parentNode', null);
       }
-      asmParent.childNodes = desired;
+      safeSet(asmParent, 'childNodes', desired);
       changed = true;
     }
     return changed;
   }
 
-  function syncSubtree(liveNode, asmNode) {
+  function syncSubtree(liveNode, asmNode, seen) {
     if (!liveNode || !asmNode) return 0;
+    const visited = seen || new Set();
+    if (visited.has(liveNode)) return 0;
+    visited.add(liveNode);
     let changes = syncNodeState(liveNode, asmNode);
-    if (liveNode.nodeType !== 1 && liveNode.nodeType !== 9 && liveNode.nodeType !== 11) return changes;
+    const liveType = safeGet(liveNode, 'nodeType');
+    if (liveType !== 1 && liveType !== 9 && liveType !== 11) return changes;
     if (mirrorChildren(liveNode, asmNode)) changes |= DIRTY.CHILD_LIST;
-    const liveKids = Array.isArray(liveNode.childNodes) ? liveNode.childNodes : [];
+    const liveKids = childrenOf(liveNode);
     for (let i = 0; i < liveKids.length; i += 1) {
       const liveChild = liveKids[i];
       if (!shouldMirror(liveChild)) continue;
       const asmChild = liveToAsm.get(liveChild);
-      if (asmChild && asmChild.parentNode === asmNode) {
-        const childChanges = syncSubtree(liveChild, asmChild);
+      if (asmChild && safeGet(asmChild, 'parentNode') === asmNode) {
+        const childChanges = syncSubtree(liveChild, asmChild, visited);
         if (childChanges && (childChanges & SIBLING_AFFECTING_CHANGES) !== 0) {
           // Propagate sibling-affecting state changes of descendants through the record
           // node so a subtree sync still invalidates their sibling context.
@@ -479,10 +606,12 @@ export function createDocumentSync(options = {}) {
   function ensurePaired(liveNode) {
     const direct = liveToAsm.get(liveNode);
     if (direct) return direct;
-    let ancestor = liveNode.parentNode || null;
+    let ancestor = safeGet(liveNode, 'parentNode') || null;
+    const seen = new Set();
     let guard = 0;
-    while (ancestor && !liveToAsm.has(ancestor) && guard < 100000) {
-      ancestor = ancestor.parentNode || null;
+    while (ancestor && typeof ancestor === 'object' && !seen.has(ancestor) && !liveToAsm.has(ancestor) && guard < 100000) {
+      seen.add(ancestor);
+      ancestor = safeGet(ancestor, 'parentNode') || null;
       guard += 1;
     }
     if (!ancestor) return null;
@@ -521,6 +650,79 @@ export function createDocumentSync(options = {}) {
     return cached;
   }
 
+  function resolverNeedsHasContext() {
+    if (!resolverRef || typeof resolverRef !== 'object') return true;
+    let cached = hasContextCache.get(resolverRef);
+    if (cached === undefined) {
+      cached = rulesNeedHasContext(resolverRef);
+      hasContextCache.set(resolverRef, cached);
+    }
+    return cached;
+  }
+
+  function notePendingAffected(asmNode) {
+    if (asmNode && typeof asmNode === 'object') pendingAffected.add(asmNode);
+  }
+
+  function ancestorElements(asmNode, includeSelf) {
+    const out = [];
+    let cur = includeSelf ? asmNode : safeGet(asmNode, 'parentNode');
+    const seen = new Set();
+    while (cur && typeof cur === 'object' && !seen.has(cur)) {
+      seen.add(cur);
+      if (safeGet(cur, 'nodeType') === 1) out.push(cur);
+      cur = safeGet(cur, 'parentNode') || null;
+    }
+    return out;
+  }
+
+  function parentElementOf(asmNode) {
+    let cur = safeGet(asmNode, 'parentNode');
+    const seen = new Set();
+    while (cur && typeof cur === 'object' && !seen.has(cur)) {
+      seen.add(cur);
+      if (safeGet(cur, 'nodeType') === 1) return cur;
+      cur = safeGet(cur, 'parentNode') || null;
+    }
+    return null;
+  }
+
+  function forwardStructural(dirty, asmNode, kind) {
+    const parent = parentElementOf(asmNode);
+    if (!parent) return;
+    if (kind === 'childlist') {
+      if (resolverNeedsSiblingContext()) {
+        markDirty(dirty, parent, DIRTY.CHILD_LIST);
+        markStyleDirty(parent);
+        notePendingAffected(parent);
+        stats.siblingInvalidations += 1;
+      }
+      if (resolverNeedsHasContext()) {
+        for (const anc of ancestorElements(asmNode, false)) {
+          markDirty(dirty, anc, DIRTY.CLASS);
+          markStyleDirty(anc);
+          notePendingAffected(anc);
+          stats.siblingInvalidations += 1;
+        }
+      }
+      return;
+    }
+    if (hasElementSibling(asmNode) && resolverNeedsSiblingContext()) {
+      markDirty(dirty, parent, DIRTY.CLASS);
+      markStyleDirty(parent);
+      notePendingAffected(parent);
+      stats.siblingInvalidations += 1;
+    }
+    if (resolverNeedsHasContext()) {
+      for (const anc of ancestorElements(asmNode, false)) {
+        markDirty(dirty, anc, DIRTY.CLASS);
+        markStyleDirty(anc);
+        notePendingAffected(anc);
+        stats.siblingInvalidations += 1;
+      }
+    }
+  }
+
   function syncBatch(batch) {
     const records = Array.isArray(batch) ? batch : (batch ? [batch] : []);
     const dirty = new Map();
@@ -529,9 +731,17 @@ export function createDocumentSync(options = {}) {
     for (let i = 0; i < records.length; i += 1) {
       const record = records[i];
       if (!record || typeof record !== 'object') continue;
-      const liveNode = record.node !== undefined && record.node !== null ? record.node : record;
-      if (!liveNode || typeof liveNode !== 'object' || typeof liveNode.nodeType !== 'number') continue;
-      const mask = typeof record.mask === 'number' && Number.isFinite(record.mask) ? (record.mask | 0) : null;
+      let liveNode;
+      let mask;
+      try {
+        liveNode = record.node !== undefined && record.node !== null ? record.node : record;
+        mask = typeof record.mask === 'number' && Number.isFinite(record.mask) ? (record.mask | 0) : null;
+      } catch {
+        continue;
+      }
+      if (!liveNode || typeof liveNode !== 'object') continue;
+      const liveType = safeGet(liveNode, 'nodeType');
+      if (typeof liveType !== 'number' || !Number.isFinite(liveType)) continue;
       let asmNode = liveToAsm.get(liveNode) || null;
       if (!asmNode) {
         if (!isConnectedTo(liveNode, liveDoc)) continue;
@@ -539,31 +749,52 @@ export function createDocumentSync(options = {}) {
         if (!asmNode) continue;
       }
       const createdForRecord = stats.createdNodes;
-      let changes = syncNodeState(liveNode, asmNode);
-      if (liveNode.nodeType === 1 || liveNode.nodeType === 9 || liveNode.nodeType === 11) {
+      let changes = 0;
+      try {
+        changes = syncNodeState(liveNode, asmNode);
+      } catch {
+        changes = 0;
+      }
+      const isContainer = liveType === 1 || liveType === 9 || liveType === 11;
+      if (isContainer) {
         const childrenMayChange = mask === null || (mask & (DIRTY.CHILD_LIST | DIRTY.REMOVE | DIRTY.SUBTREE | DIRTY.TEXT)) !== 0;
-        if (childrenMayChange && mirrorChildren(liveNode, asmNode)) changes |= DIRTY.CHILD_LIST;
+        if (childrenMayChange) {
+          try {
+            if (mirrorChildren(liveNode, asmNode)) changes |= DIRTY.CHILD_LIST;
+          } catch {
+            // Hostile child list: skip mirroring for this record.
+          }
+        }
         if (mask !== null && (mask & DIRTY.SUBTREE) !== 0) {
-          const subChanges = syncSubtree(liveNode, asmNode);
-          // Descendant state changes inside a SUBTREE record are already covered by
-          // resolveDirty invalidating this node's whole subtree; only mark the record as
-          // changed when the node's own state/mirroring did not already classify it.
+          let subChanges = 0;
+          try {
+            subChanges = syncSubtree(liveNode, asmNode);
+          } catch {
+            subChanges = 0;
+          }
           if (subChanges !== 0 && changes === 0) changes |= DIRTY.SUBTREE;
         }
       }
       if (stats.createdNodes > createdForRecord) changes |= DIRTY.CHILD_LIST;
-      markDirty(dirty, asmNode, mask);
+      const effectiveMask = changes !== 0 ? (mask !== null ? (mask | changes) : changes) : mask;
+      markDirty(dirty, asmNode, effectiveMask);
       if (changes !== 0) {
-        if ((changes & STYLE_RELEVANT_CHANGES) !== 0) markStyleDirty(asmNode);
-        const siblingBits = changes & SIBLING_AFFECTING_CHANGES;
-        if (siblingBits !== 0 && liveNode.nodeType === 1) {
-          const parent = asmNode.parentNode;
-          if (parent && parent.nodeType === 1 && hasElementSibling(asmNode) && resolverNeedsSiblingContext()) {
-            // Sibling combinators / structural pseudo-classes depend on the state of
-            // sibling elements; forward the parent so resolveDirty recomputes the whole
-            // sibling context (including the changed node's own subtree).
-            markDirty(dirty, parent, DIRTY.CLASS);
-            stats.siblingInvalidations += 1;
+        if ((changes & STYLE_RELEVANT_CHANGES) !== 0) {
+          markStyleDirty(asmNode);
+          notePendingAffected(asmNode);
+        }
+        if ((changes & (DIRTY.CLASS | DIRTY.ATTR | DIRTY.PSEUDO_CLASS)) !== 0 && liveType === 1) {
+          forwardStructural(dirty, asmNode, 'state');
+        }
+        if ((changes & (DIRTY.CHILD_LIST | DIRTY.REMOVE)) !== 0 && isContainer) {
+          forwardStructural(dirty, asmNode, 'childlist');
+        }
+        if ((changes & DIRTY.TEXT) !== 0 && asmType_isText(asmNode)) {
+          notePendingAffected(asmNode);
+          const parent = parentElementOf(asmNode);
+          if (parent) {
+            markStyleDirty(parent);
+            notePendingAffected(parent);
           }
         }
       }
@@ -573,8 +804,13 @@ export function createDocumentSync(options = {}) {
     stats.syncedRecords += synced;
     stats.pairedNodes = paired;
     const out = [];
-    for (const [node, mask] of dirty.entries()) out.push({ node, mask });
+    for (const [node, m] of dirty.entries()) out.push({ node, mask: m });
     return { records: out, count: out.length, synced, created: stats.createdNodes - createdBefore };
+  }
+
+  function asmType_isText(asmNode) {
+    const t = safeGet(asmNode, 'nodeType');
+    return t === 3 || t === 8;
   }
 
   function flushLiveDirty() {
@@ -698,13 +934,28 @@ export function createDocumentSync(options = {}) {
 
   function relatedToTarget(dirtyNode, target) {
     if (!dirtyNode || !target) return false;
+    if (pendingAffected.has(dirtyNode)) {
+      let cur = target;
+      const seen = new Set();
+      while (cur && typeof cur === 'object' && !seen.has(cur)) {
+        if (cur === dirtyNode) return true;
+        seen.add(cur);
+        cur = safeGet(cur, 'parentNode') || null;
+      }
+      const targetParent = parentElementOf(target);
+      if (targetParent && dirtyNode === targetParent) return true;
+      return false;
+    }
     let cur = target;
+    const seen = new Set();
     let guard = 0;
-    while (cur && typeof cur === 'object' && guard < 100000) {
+    while (cur && typeof cur === 'object' && !seen.has(cur) && guard < 100000) {
       if (cur === dirtyNode) return true;
-      const parent = cur.parentNode;
-      if (parent && dirtyNode.parentNode === parent) return true;
-      cur = parent;
+      seen.add(cur);
+      const parent = safeGet(cur, 'parentNode');
+      const dirtyParent = safeGet(dirtyNode, 'parentNode');
+      if (parent && dirtyParent === parent) return true;
+      cur = parent || null;
       guard += 1;
     }
     return false;
@@ -732,20 +983,28 @@ export function createDocumentSync(options = {}) {
    */
   function refreshLiveStyle(liveNode, resolver, resolveOptions = {}) {
     if (!liveNode || typeof liveNode !== 'object') return null;
-    const asmNode = liveToAsm.get(liveNode) || null;
+    let asmNode = null;
+    try {
+      asmNode = liveToAsm.get(liveNode) || null;
+    } catch {
+      return null;
+    }
     if (!asmNode) return null;
-    if (liveNode.nodeType !== 1) {
-      return liveNode.styleRecord !== undefined && liveNode.styleRecord !== null ? liveNode.styleRecord : null;
+    if (safeGet(liveNode, 'nodeType') !== 1) {
+      const rec = safeGet(liveNode, 'styleRecord');
+      return rec !== undefined && rec !== null ? rec : null;
     }
     const activeResolver = resolver && typeof resolver === 'object' ? resolver : resolverRef;
-    const hasRecord = liveNode.styleRecord !== undefined && liveNode.styleRecord !== null;
+    const existingRecord = safeGet(liveNode, 'styleRecord');
+    const hasRecord = existingRecord !== undefined && existingRecord !== null;
     let related = collectRelatedDirty(asmNode);
     let gen = related.maxGen;
     const lastGen = refreshedStyleGen.get(asmNode) || 0;
-    if (gen <= lastGen && hasRecord) return liveNode.styleRecord;
+    if (gen <= lastGen && hasRecord) return existingRecord;
     if (gen <= lastGen && !activeResolver) {
-      if (hasRecord) return liveNode.styleRecord;
-      return liveNode.style && typeof liveNode.style === 'object' ? liveNode.style : null;
+      if (hasRecord) return existingRecord;
+      const style = safeGet(liveNode, 'style');
+      return style && typeof style === 'object' ? style : null;
     }
     let stateChange = 0;
     try {
@@ -755,6 +1014,11 @@ export function createDocumentSync(options = {}) {
     }
     if (stateChange !== 0) {
       markStyleDirty(asmNode);
+      notePendingAffected(asmNode);
+      if ((stateChange & (DIRTY.CLASS | DIRTY.ATTR | DIRTY.PSEUDO_CLASS)) !== 0) {
+        const scratch = new Map();
+        forwardStructural(scratch, asmNode, 'state');
+      }
       const refreshedRelated = collectRelatedDirty(asmNode);
       if (refreshedRelated.maxGen > gen) {
         gen = refreshedRelated.maxGen;
@@ -763,22 +1027,31 @@ export function createDocumentSync(options = {}) {
         }
       }
     }
-    if (activeResolver && typeof activeResolver.invalidate === 'function') {
-      for (let i = 0; i < related.targets.length; i += 1) {
+    // Include the structural invalidations themselves as invalidate targets:
+    // a refresh on a sibling/descendant must drop the parent/ancestor cache
+    // entries that carry the `:has()` / sibling-combinator match outcome.
+    const invalidateTargets = new Set(related.targets);
+    invalidateTargets.add(asmNode);
+    for (const t of Array.from(invalidateTargets)) {
+      if (pendingAffected.has(t)) {
+        const parent = parentElementOf(t);
+        if (parent) invalidateTargets.add(parent);
+        if (resolverNeedsHasContext()) {
+          for (const anc of ancestorElements(t, false)) invalidateTargets.add(anc);
+        }
+      }
+    }
+    if (activeResolver && typeof safeGet(activeResolver, 'invalidate') === 'function') {
+      for (const target of invalidateTargets) {
         try {
-          activeResolver.invalidate(related.targets[i]);
+          activeResolver.invalidate(target);
         } catch {
           // Best-effort cache invalidation.
         }
       }
-      try {
-        activeResolver.invalidate(asmNode);
-      } catch {
-        // Best-effort cache invalidation.
-      }
     }
     let record = null;
-    if (activeResolver && typeof activeResolver.resolveNode === 'function') {
+    if (activeResolver && typeof safeGet(activeResolver, 'resolveNode') === 'function') {
       try {
         record = activeResolver.resolveNode(asmNode, resolveOptions && typeof resolveOptions === 'object' ? resolveOptions : {});
       } catch {
@@ -786,19 +1059,21 @@ export function createDocumentSync(options = {}) {
       }
     }
     if (record !== null && record !== undefined) {
-      if (liveNode.styleRecord !== record) liveNode.styleRecord = record;
+      safeSet(liveNode, 'styleRecord', record);
       refreshedStyleGen.set(asmNode, gen);
       stats.styleRefreshes += 1;
       return record;
     }
     refreshedStyleGen.set(asmNode, gen);
-    if (hasRecord) return liveNode.styleRecord;
-    return liveNode.style && typeof liveNode.style === 'object' ? liveNode.style : null;
+    if (hasRecord) return existingRecord;
+    const style = safeGet(liveNode, 'style');
+    return style && typeof style === 'object' ? style : null;
   }
 
   /** Styles were resolved by a successful assembly frame: pending refresh markers clear. */
   function markStylesResolved() {
     dirtyStyleGen.clear();
+    pendingAffected.clear();
   }
 
   function dispose() {
@@ -807,6 +1082,7 @@ export function createDocumentSync(options = {}) {
     asmToLive = new WeakMap();
     paired = 0;
     dirtyStyleGen.clear();
+    pendingAffected.clear();
     styleEpoch = 0;
     stats.pairedNodes = 0;
   }
