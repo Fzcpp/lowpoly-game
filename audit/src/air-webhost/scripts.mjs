@@ -122,6 +122,28 @@
  *   cached error without refetching, and importers get a fresh MODULE_LOAD_ERROR
  *   naming their own specifier/importerUrl, so a failing URL is fetched once
  *   across direct src tags and module imports.
+ * - Classic (non-module) script evaluator meta carries
+ *   `importModuleDynamically(specifier[, options])`, a bridge that resolves the
+ *   specifier against the script URL (inline scripts use the document base URL)
+ *   and loads the target through the same module cache, link validation and
+ *   evaluation as module dynamic imports, returning a Promise for the target
+ *   namespace (with the same structured MODULE_* rejections and importer
+ *   attribution). Dynamic import in a classic script is otherwise the
+ *   evaluator's own concern: an evaluator that cannot perform dynamic imports
+ *   surfaces its own error (for example vm's
+ *   ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING) through the classic 'evaluate' error
+ *   report, and later scripts still run unless stopOnError is set.
+ * - A URL record is committed to one module type (JavaScript, or JSON when
+ *   requested with `type: "json"` or inferred from a `.json` pathname). A later
+ *   import of the same URL with a conflicting type is rejected instead of
+ *   silently reusing the record: static import/re-export edges fail with
+ *   MODULE_SYNTAX_ERROR at link time (phase module-syntax, naming the importer,
+ *   dependency URL and specifier) before any module in the graph evaluates, a
+ *   dynamic import rejects with a TypeError carrying code MODULE_SYNTAX_ERROR and
+ *   `dependencyUrl`, and a direct <script type="module" src> entry whose URL was
+ *   loaded as JSON reports the same conflict at phase module-syntax. Two requests
+ *   of the same type (including `.json` inference and an explicit json
+ *   attribute) keep sharing one record and one fetch.
  * - runScripts always returns a Promise. When every script/evaluator/loader is
  *   synchronous, classic scripts and lifecycle events complete before the call
  *   returns and the promise is already resolved; asynchronous steps continue via
@@ -1271,10 +1293,46 @@ export function createScriptRunner(context) {
       };
     }
 
-    function markJsonDependency(record, attributeType) {
-      if (attributeType === 'json' && record && !record.hasJsonValue) {
-        record.attributeType = 'json';
+    function attributeTypeConflictDetail(url, requestedType, actualType) {
+      if (requestedType === 'json') return `Module "${url}" is not of type "json"`;
+      if (actualType === 'json') {
+        return `Module "${url}" was already loaded as a JSON module and cannot be imported as JavaScript`;
       }
+      return `Module "${url}" is not of type "javascript"`;
+    }
+
+    function claimDependencyAttributeType(record, requestedType, info) {
+      const requested = requestedType === 'json' ? 'json' : null;
+      if (!record) return requested;
+      if (record.state === 'new' && record.attributeType === null) {
+        if (requested === 'json') record.attributeType = 'json';
+        return requested;
+      }
+      const actual = record.attributeType === 'json' ? 'json' : null;
+      if (actual === requested) return requested;
+      const detail = attributeTypeConflictDetail(record.url, requested, actual);
+      const specifier = info && info.specifier !== undefined ? info.specifier : undefined;
+      const importerUrl = info && info.importerUrl ? info.importerUrl : undefined;
+      if (info && info.dynamic) {
+        const conflict = dynamicImportTypeError(
+          detail,
+          importerUrl || record.url,
+          specifier === undefined ? record.url : specifier,
+        );
+        conflict.dependencyUrl = record.url;
+        throw conflict;
+      }
+      const importer = importerUrl || (info && info.contextUrl) || record.url;
+      throw createModuleError(
+        MODULE_ERROR_CODES.SYNTAX,
+        `${detail} (imported by ${importer})`,
+        {
+          moduleUrl: (info && info.contextUrl) || importer,
+          dependencyUrl: record.url,
+          importerUrl: importer,
+          specifier,
+        },
+      );
     }
 
     function finalizeJsonNamespace(record) {
@@ -1351,7 +1409,11 @@ export function createScriptRunner(context) {
             continue;
           }
           const dep = getOrCreateDependencyRecord(edge.url);
-          markJsonDependency(dep, edge.attributeType);
+          claimDependencyAttributeType(dep, edge.attributeType, {
+            specifier: edge.specifier,
+            importerUrl: record.url,
+            contextUrl: record.url,
+          });
           if (dep.state === 'new') {
             await prepareModuleRecord(dep, {
               specifier: edge.specifier,
@@ -1419,7 +1481,11 @@ export function createScriptRunner(context) {
       }
       const inferredJson = targetUrl.toLowerCase().split(/[?#]/, 1)[0].endsWith('.json');
       const dep = getOrCreateDependencyRecord(targetUrl);
-      if (attributeType === 'json' || inferredJson) markJsonDependency(dep, 'json');
+      claimDependencyAttributeType(dep, attributeType === 'json' || inferredJson ? 'json' : null, {
+        specifier: rawSpecifier,
+        importerUrl: importer,
+        dynamic: true,
+      });
       const edge = { specifier: rawSpecifier, url: targetUrl };
       if (dep.state === 'evaluated' && dep.namespace) return dep.namespace;
       if (dep.state === 'failed') throw moduleDependencyFailure(dep, importerRecord, edge);
@@ -1781,6 +1847,10 @@ export function createScriptRunner(context) {
         url,
         deferred: plan.deferred === true,
       };
+      if (plan.kind !== 'module') {
+        const importBase = plan.external ? url : documentBase;
+        meta.importModuleDynamically = (specifier, options) => loadDynamicModule(specifier, importBase, { url: importBase }, { index: plan.index }, options);
+      }
 
       function markExecuted() {
         entry.status = 'executed';
@@ -1843,6 +1913,19 @@ export function createScriptRunner(context) {
         meta.moduleUrl = moduleBase;
         if (plan.external) {
           const cached = moduleCache.get('url:' + moduleBase);
+          if (cached && cached.attributeType === 'json') {
+            const conflict = createModuleError(
+              MODULE_ERROR_CODES.SYNTAX,
+              `Module "${moduleBase}" was already loaded as a JSON module and cannot be run as a module script`,
+              { moduleUrl: moduleBase, dependencyUrl: moduleBase, importerUrl: moduleBase },
+            );
+            done(fail(plan, 'module-syntax', conflict, moduleBase, {
+              code: conflict.code,
+              src: moduleBase,
+              fields: moduleErrorFields(conflict),
+            }));
+            return;
+          }
           if (cached && cached.state === 'evaluated') {
             fillModuleEntry(entry, cached);
             markExecuted();
