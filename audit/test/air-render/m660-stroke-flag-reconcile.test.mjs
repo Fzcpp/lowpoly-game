@@ -183,9 +183,10 @@ test('M660 shader contract: stroke branch requires GLYPH kind, shadow branches p
   const strokeIdx = MAIN_FRAGMENT_SHADER.indexOf(strokeArm);
   assert.ok(outerIdx >= 0 && insetIdx >= 0 && strokeIdx > insetIdx && insetIdx > outerIdx,
     'shadow branches stay ahead of the stroke branch (slot-sharing contract)');
-  // The width slot is the inflation term: with the reconciled bit cleared this
+  // The width slot drives the contour band half-width: with the reconciled bit cleared this
   // arm is unreachable for zero-payload instances.
-  assert.ok(MAIN_FRAGMENT_SHADER.includes('float inflatedCov = clamp(texel.a + strokeW / sdfRadius * 0.5, 0.0, 1.0);'));
+  assert.ok(MAIN_FRAGMENT_SHADER.includes('float halfW = strokeW * 0.5;'));
+  assert.ok(MAIN_FRAGMENT_SHADER.includes('float strokeCov = clamp(0.5 - (abs(dist) - halfW) / soft, 0.0, 1.0);'));
 });
 
 test('M660 renderer (mock-GL): reconciled instances upload with order and batches intact', () => {
