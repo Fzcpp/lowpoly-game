@@ -21,12 +21,79 @@
  *
  * Pure Node 20 helper: the CDP client and session id are injected; no Chrome launch, no
  * timers beyond awaiting the injected CDP `Runtime.evaluate` / `Page.captureScreenshot`.
+ *
+ * Determinism gate (M738): captures of adaptive-quality games (boxhead-style
+ * `renderScale` × auto-quality tier ladders) vary with headless frame times, so
+ * `captureSampleScreenshot` can first run a `settleExpression` — an in-page poll
+ * that resolves only once the stage backing size has been stable across
+ * consecutive animation frames — and record the stage backing size it observed
+ * (`stageBacking`) alongside the PNG bytes. The settle poll is best-effort: a
+ * failing/absent expression is recorded in `errors` and capture proceeds, as
+ * before. The default settle waits for two identical consecutive `#air-canvas`
+ * backing reads (width/height) over at most ~30 frames; callers pin the game's
+ * quality settings via the runner page (`?pin-render-scale` /
+ * `?pin-auto-quality=0`) so the usual case settles on the first pair of reads.
  */
 
 export const DEFAULT_SCREENSHOT_WAIT_EXPRESSION =
   'new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))';
 
 export const DEFAULT_SCREEN_CANVAS_ID = 'air-canvas';
+
+/**
+ * In-page settle expression (M738): resolves with a JSON string
+ * `{ ok, stable, polls, stageBacking }` once the screen canvas backing size is
+ * identical across two consecutive animation frames (or after the poll budget
+ * is exhausted, with `stable: false`). `stageBacking` is the last *read*
+ * `{ width, height }` (both null when no canvas exists), so the caller can
+ * record the size the screenshot was taken at.
+ */
+export const DEFAULT_STAGE_SETTLE_EXPRESSION = [
+  'new Promise((resolve) => {',
+  '  let polls = 0;',
+  '  let prev = null;',
+  '  let last = { width: null, height: null };',
+  '  function readBacking() {',
+  '    const c = document.getElementById("air-canvas") || (document.querySelector ? document.querySelector("canvas") : null);',
+  '    const w = c && typeof c.width === "number" && c.width > 0 ? c.width : null;',
+  '    const h = c && typeof c.height === "number" && c.height > 0 ? c.height : null;',
+  '    return { width: w, height: h };',
+  '  }',
+  '  function tick() {',
+  '    polls += 1;',
+  '    last = readBacking();',
+  '    const stable = prev !== null && last.width === prev.width && last.height === prev.height;',
+  '    if (stable || polls >= 30) {',
+  '      resolve(JSON.stringify({ ok: true, stable, polls, stageBacking: last }));',
+  '      return;',
+  '    }',
+  '    prev = last;',
+  '    requestAnimationFrame(tick);',
+  '  }',
+  '  requestAnimationFrame(tick);',
+  '})',
+].join('\n');
+
+/** Parse a settle-expression result value into `{ stable, polls, stageBacking }` or null. */
+export function parseStageSettleResult(value) {
+  if (typeof value !== 'string' || value.length === 0) return null;
+  let parsed = null;
+  try {
+    parsed = JSON.parse(value);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== 'object') return null;
+  const backing = parsed.stageBacking && typeof parsed.stageBacking === 'object' ? parsed.stageBacking : null;
+  const num = (v) => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : null);
+  return {
+    stable: parsed.stable === true,
+    polls: typeof parsed.polls === 'number' && Number.isFinite(parsed.polls) ? parsed.polls : null,
+    stageBacking: backing
+      ? { width: num(backing.width), height: num(backing.height) }
+      : { width: null, height: null },
+  };
+}
 
 const PNG_DATA_URL_PREFIX = 'data:image/png;base64,';
 
@@ -83,6 +150,14 @@ export function buildCanvasDataUrlExpression(canvasId = DEFAULT_SCREEN_CANVAS_ID
  *   canvasFallback     evaluate the AIR canvas toDataURL fallback when CDP capture fails (default true)
  *   canvasId           preferred canvas id for the fallback (default 'air-canvas')
  *   waitExpression     custom rAF wait expression
+ *   settleExpression   in-page gate-settle expression run before the first capture and
+ *                      recorded (M738); pass `false` to skip, a string to override,
+ *                      default `DEFAULT_STAGE_SETTLE_EXPRESSION`
+ *
+ * Resolves `{ bytes, via, attempts, errors, stageBacking, settle }` where
+ * `stageBacking` is the settle poll's last read backing size
+ * (`{ width: null, height: null }` when the settle never ran or found no canvas)
+ * and `settle` is `{ stable, polls }` (`stable: null` when skipped/failed).
  */
 export async function captureSampleScreenshot(cdp, sessionId, options = {}) {
   const opts = options && typeof options === 'object' ? options : {};
@@ -98,8 +173,37 @@ export async function captureSampleScreenshot(cdp, sessionId, options = {}) {
   const waitExpression = typeof opts.waitExpression === 'string' && opts.waitExpression.length > 0
     ? opts.waitExpression
     : DEFAULT_SCREENSHOT_WAIT_EXPRESSION;
+  const settleExpression = opts.settleExpression === false
+    ? null
+    : (typeof opts.settleExpression === 'string' && opts.settleExpression.length > 0
+      ? opts.settleExpression
+      : DEFAULT_STAGE_SETTLE_EXPRESSION);
   const errors = [];
   let attempts = 0;
+  let stageBacking = { width: null, height: null };
+  let settle = { stable: null, polls: null };
+
+  async function runStageSettle() {
+    if (!settleExpression) return;
+    try {
+      const res = await cdp.send('Runtime.evaluate', {
+        expression: settleExpression,
+        awaitPromise: true,
+        returnByValue: true,
+      }, sessionId);
+      const raw = res && res.result && typeof res.result.value === 'string' ? res.result.value : null;
+      const parsed = parseStageSettleResult(raw);
+      if (parsed) {
+        stageBacking = parsed.stageBacking;
+        settle = { stable: parsed.stable, polls: parsed.polls };
+        if (!parsed.stable) errors.push('stage settle did not stabilize within poll budget');
+      } else {
+        errors.push('stage settle returned no parseable result');
+      }
+    } catch (err) {
+      errors.push(`stage settle failed: ${errorMessageOf(err)}`);
+    }
+  }
 
   async function waitPresentedFrame() {
     if (!waitFrames) return;
@@ -114,6 +218,7 @@ export async function captureSampleScreenshot(cdp, sessionId, options = {}) {
     }
   }
 
+  await runStageSettle();
   await waitPresentedFrame();
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
     attempts = attempt;
@@ -126,7 +231,7 @@ export async function captureSampleScreenshot(cdp, sessionId, options = {}) {
       const data = shotRes && typeof shotRes.data === 'string' ? shotRes.data : '';
       if (data) {
         const bytes = base64ToBytes(data);
-        if (bytes) return { bytes, via: 'cdp', attempts, errors };
+        if (bytes) return { bytes, via: 'cdp', attempts, errors, stageBacking, settle };
         errors.push('cdp capture returned undecodable base64');
       } else {
         errors.push('cdp capture returned no data');
@@ -156,7 +261,7 @@ export async function captureSampleScreenshot(cdp, sessionId, options = {}) {
         }
         if (parsed && parsed.ok === true) {
           const bytes = decodePngDataUrl(parsed.dataUrl);
-          if (bytes) return { bytes, via: 'canvas-toDataURL', attempts, errors };
+          if (bytes) return { bytes, via: 'canvas-toDataURL', attempts, errors, stageBacking, settle };
           errors.push('canvas toDataURL did not return non-empty PNG bytes');
         } else {
           errors.push(`canvas toDataURL unavailable${parsed && parsed.error ? `: ${parsed.error}` : ''}`);
@@ -169,5 +274,5 @@ export async function captureSampleScreenshot(cdp, sessionId, options = {}) {
     }
   }
 
-  return { bytes: null, via: null, attempts, errors };
+  return { bytes: null, via: null, attempts, errors, stageBacking, settle };
 }
