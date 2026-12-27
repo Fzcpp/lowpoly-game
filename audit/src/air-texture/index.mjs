@@ -6,6 +6,7 @@ export {
   ATLAS_DIRTY_DEFAULTS,
   normalizeDirtyRect,
   coalesceDirtyRects,
+  extractTightlyPackedSubRect,
   createAtlasUploadBatcher,
 } from './atlas-dirty.mjs';
 export {

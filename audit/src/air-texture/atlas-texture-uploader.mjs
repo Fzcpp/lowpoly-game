@@ -11,9 +11,13 @@
 //   reference to the CPU page pixel buffer. They are NOT uploaded per glyph;
 //   they flush together (<= maxRects, default 4 texSubImage2D rects) at:
 //     * sync() / flush() / flushBeforeDraw() (frame upload hook before draw);
-//     * textureManager.bindTexture(texId) / uploader.bindTexture(page, unit);
+//     * textureManager.bindTexture(texId) / uploader.bindTexture(pageOrIndex, unit)
+//       (page-based like getTexture; use uploader.bindTextureHandle(texId, unit)
+//       for raw textureManager texIds);
 //     * any GL draw call on the context (drawArrays / drawElements / instanced
-//       variants / readPixels) via draw hooks installed on gl.
+//       variants / readPixels) via opt-out draw hooks installed on gl — which
+//       save and restore unit 0's live TEXTURE_BINDING_2D around the flush so
+//       the draw still samples the texture the caller bound for it.
 // - Dirty rects intersect to page bounds, skip zero-area, merge when union
 //   area <= 1.5x sum of individual areas (or touching/overlapping), and merge
 //   closest rects greedily until <= maxRects (default 4). Each flushed rect is
@@ -48,23 +52,26 @@ function pageBytes(page) {
   return null;
 }
 
-function sameBytesInRect(a, strideA, b, strideB, rect) {
+function sameBytesInRect(a, strideA, b, strideB, rect, bpp = 1) {
   if (!a || !b) return false;
   for (let row = 0; row < rect.h; row += 1) {
-    const ra = (rect.y + row) * strideA + rect.x;
-    const rb = (rect.y + row) * strideB + rect.x;
-    for (let col = 0; col < rect.w; col += 1) {
+    const ra = (rect.y + row) * strideA + rect.x * bpp;
+    const rb = (rect.y + row) * strideB + rect.x * bpp;
+    const rowLen = rect.w * bpp;
+    for (let col = 0; col < rowLen; col += 1) {
       if (a[ra + col] !== b[rb + col]) return false;
     }
   }
   return true;
 }
 
-function copyRectInto(dst, dstStride, src, srcStride, rect) {
+function copyRectInto(dst, dstStride, src, srcStride, rect, bpp = 1) {
+  const rowBytes = rect.w * bpp;
   for (let row = 0; row < rect.h; row += 1) {
-    const s = (rect.y + row) * srcStride + rect.x;
-    const d = (rect.y + row) * dstStride + rect.x;
-    dst.set(src.subarray(s, s + rect.w), d);
+    const s = (rect.y + row) * srcStride + rect.x * bpp;
+    const d = (rect.y + row) * dstStride + rect.x * bpp;
+    if (s + rowBytes > src.length || d + rowBytes > dst.length) return;
+    dst.set(src.subarray(s, s + rowBytes), d);
   }
 }
 
@@ -160,6 +167,11 @@ export function createGlyphAtlasUploader(options = {}) {
     entry.dataRef = page.data || entry.dataRef || null;
   }
 
+  function pageIndexOfPage(page) {
+    if (!page || typeof page !== 'object') return null;
+    return Number.isInteger(page.pageIndex) && page.pageIndex >= 0 ? page.pageIndex : 0;
+  }
+
   function markPageFullDirty(pageIndex) {
     if (!Number.isInteger(pageIndex) || pageIndex < 0) return;
     const entry = pagesEntries.get(pageIndex);
@@ -170,6 +182,44 @@ export function createGlyphAtlasUploader(options = {}) {
     }
     fallbackRectsByPage.delete(pageIndex);
     explicitFullPages.add(pageIndex);
+  }
+
+  // Consume allocator-tracked dirty rects (glyph-page createGlyphPageAllocator)
+  // so raw blits and dirtyFull (clear/reset) are honored even if a reference to
+  // blit/clear was captured before wrapping. Returns true when full-page dirty
+  // was reported.
+  function consumePageAllocatorDirty(entry, pageSrc) {
+    if (!pageSrc || typeof pageSrc.consumeDirtyRects !== 'function') return false;
+    let rects = [];
+    try {
+      rects = pageSrc.consumeDirtyRects();
+    } catch (_err) {
+      return false;
+    }
+    if (!Array.isArray(rects) || rects.length === 0) return false;
+    for (const r of rects) {
+      if (!r || typeof r !== 'object') continue;
+      const w = Number(r.w !== undefined ? r.w : r.width);
+      const h = Number(r.h !== undefined ? r.h : r.height);
+      if (Number(r.x) === 0 && Number(r.y) === 0 && w >= entry.width && h >= entry.height) {
+        return true;
+      }
+    }
+    if (!explicitFullPages.has(entry.pageIndex)) {
+      for (const r of rects) {
+        if (!r || typeof r !== 'object') continue;
+        const rect = {
+          x: Number(r.x),
+          y: Number(r.y),
+          w: Number(r.w !== undefined ? r.w : r.width),
+          h: Number(r.h !== undefined ? r.h : r.height),
+        };
+        if (Number.isFinite(rect.x) && Number.isFinite(rect.y) && Number.isFinite(rect.w) && Number.isFinite(rect.h)) {
+          pushDirtyRect(entry.pageIndex, rect);
+        }
+      }
+    }
+    return false;
   }
 
   function pagePixelsSource(entry) {
@@ -198,15 +248,15 @@ export function createGlyphAtlasUploader(options = {}) {
       const pageSrc = pagePixelsSource(entry);
       const bytes = pageBytes(pageSrc);
       const bpp = entry.bytesPerPixel;
-      // Skip rects that didn't actually change pixels vs what GPU already has
-      // (e.g. duplicate addGlyph cache hit returns existing rect without writes).
+      // Skip rects that didn't actually change pixels vs already-uploaded or
+      // already-queued shadow (duplicate addGlyph cache hit writes nothing).
       if (bytes && entry.shadow) {
-        const pr = { x: clipped.x, y: clipped.y, w: clipped.w * bpp, h: clipped.h };
-        if (sameBytesInRect(bytes, entry.width * bpp, entry.shadow, entry.width * bpp, pr)) return;
-        // Update shadow right away: manager's queue now owns the dirty rect
-        // and flushes latest page.data at flush time.
-        copyRectInto(entry.shadow, entry.width * bpp, bytes, entry.width * bpp, pr);
-        updateBookkeeping(entry, pageSrc);
+        const pr = { x: clipped.x, y: clipped.y, w: clipped.w, h: clipped.h };
+        if (sameBytesInRect(bytes, entry.width, entry.shadow, entry.width, pr, bpp)) return;
+        // Manager's queue now owns this dirty rect and holds its exact bytes
+        // in its staging mirror; keep shadow in lockstep with queued bytes so
+        // duplicate notifications don't enqueue twice.
+        copyRectInto(entry.shadow, entry.width, bytes, entry.width, pr, bpp);
       }
       manager.queueAtlasUpdate(entry.texId, {
         x: clipped.x,
@@ -215,6 +265,7 @@ export function createGlyphAtlasUploader(options = {}) {
         h: clipped.h,
         page: pageSrc,
       });
+      updateBookkeeping(entry, pageSrc);
       return;
     }
 
@@ -281,11 +332,20 @@ export function createGlyphAtlasUploader(options = {}) {
     });
   }
   if (singlePage && typeof singlePage.blit === 'function') {
-    const idx = Number.isInteger(singlePage.pageIndex) ? singlePage.pageIndex : 0;
+    const idx = pageIndexOfPage(singlePage);
     wrapMethod(singlePage, 'blit', (result) => {
       if (result && typeof result === 'object') {
         pushDirtyRect(idx, { x: result.x, y: result.y, w: result.width, h: result.height });
       }
+    });
+    // P2-1: clear/reset zero the CPU page pixels and reset packing; they must
+    // replace pending sub-rects with a full page upload so stale glyph ink is
+    // removed from GPU rather than surviving outside the next small blit.
+    wrapMethod(singlePage, 'clear', () => {
+      markPageFullDirty(idx);
+    });
+    wrapMethod(singlePage, 'reset', () => {
+      markPageFullDirty(idx);
     });
   }
 
@@ -323,7 +383,13 @@ export function createGlyphAtlasUploader(options = {}) {
       width: entry.width,
       height: entry.height,
       data: bytes,
+      // Explicit full-page replacement (clear/eviction/invalidate/resize):
+      // upload exact full page in one call, replacing pending sub-rects.
+      coalesce: false,
     });
+    if (pageSrc && typeof pageSrc.consumeDirtyRects === 'function') {
+      try { pageSrc.consumeDirtyRects(); } catch (_err) { /* best-effort */ }
+    }
     totalFullUploads += 1;
     entry.lastReason = reason || 'full';
     entry.shadow = new Uint8Array(bytes.subarray(0, entry.byteLength));
@@ -334,15 +400,16 @@ export function createGlyphAtlasUploader(options = {}) {
 
   function syncExistingEntry(entry, pageSrc) {
     const pageIndex = entry.pageIndex;
-    const fullRequested = explicitFullPages.has(pageIndex) || pageWasResetOrEvicted(pageSrc, entry);
+    // Also honor allocator dirty rects (e.g. dirtyFull after clear/reset or
+    // blits performed via an unwrapped reference captured before uploader).
+    let allocatorFullDirty = false;
+    if (pageSrc && typeof pageSrc.consumeDirtyRects === 'function' && typeof manager.flushAtlasUploads === 'function') {
+      allocatorFullDirty = consumePageAllocatorDirty(entry, pageSrc);
+    }
+    const fullRequested = explicitFullPages.has(pageIndex) || allocatorFullDirty || pageWasResetOrEvicted(pageSrc, entry);
     if (fullRequested) {
       explicitFullPages.delete(pageIndex);
       fallbackRectsByPage.delete(pageIndex);
-      if (hasManagerQueue && typeof manager.flushAtlasUploads === 'function') {
-        // Drop stale queued sub-rects and replace with a single full upload:
-        // manager.updateSubTexture full upload clears pending batcher rects
-        // and uploads exact page bytes immediately.
-      }
       fullPageReplaces += 1;
       return uploadFullPageImmediate(entry, pageSrc, 'full-replace');
     }
@@ -485,10 +552,18 @@ export function createGlyphAtlasUploader(options = {}) {
     return { textureUploads: lastFlushUploads, uploaded: lastFlushUploads, bytes: lastFlushBytes };
   }
 
+  function resolvePageIndex(pageOrIndex) {
+    if (typeof pageOrIndex === 'number' && Number.isInteger(pageOrIndex)) return pageOrIndex;
+    if (pageOrIndex && typeof pageOrIndex === 'object' && Number.isInteger(pageOrIndex.pageIndex)) {
+      return pageOrIndex.pageIndex;
+    }
+    // Single-page allocator objects without pageIndex use page index 0.
+    if (singlePage && pageOrIndex === singlePage) return pageIndexOfPage(singlePage);
+    return null;
+  }
+
   function getTexture(pageOrIndex) {
-    const idx = typeof pageOrIndex === 'number'
-      ? pageOrIndex
-      : (pageOrIndex && Number.isInteger(pageOrIndex.pageIndex) ? pageOrIndex.pageIndex : null);
+    const idx = resolvePageIndex(pageOrIndex);
     if (idx === null) return null;
     const entry = pagesEntries.get(idx);
     if (!entry) return null;
@@ -502,18 +577,29 @@ export function createGlyphAtlasUploader(options = {}) {
     return null;
   }
 
-  // Bind-for-draw hook: flushes coalesced dirty rects BEFORE binding GL texture.
-  function bindTexture(pageOrTexId, unit) {
+  // Page-based bind-for-draw hook, consistent with getTexture(pageOrIndex):
+  // accepts a page index (0, 1, ...) or a page object ({ pageIndex }) — never a
+  // manager texId. Flushes coalesced dirty rects BEFORE binding GL texture.
+  // Use bindTextureHandle(texId, unit) for raw textureManager texIds.
+  function bindTexture(pageOrPageObj, unit) {
     if (disposed) return false;
-    // Direct page index bind: sync just that page entry (handles late adds + eviction)
-    // then flush any remaining manager queue and bind via manager.
-    const entry = typeof pageOrTexId === 'number' ? pagesEntries.get(pageOrTexId) : null;
+    const idx = resolvePageIndex(pageOrPageObj);
+    if (idx === null) return false;
     flush();
+    const entry = pagesEntries.get(idx);
+    if (!entry) return false;
     if (typeof manager.bindTexture === 'function') {
-      if (entry) return manager.bindTexture(entry.texId, unit);
-      return manager.bindTexture(pageOrTexId, unit);
+      return manager.bindTexture(entry.texId, unit);
     }
     return false;
+  }
+
+  function bindTextureHandle(texId, unit) {
+    if (disposed || typeof manager.bindTexture !== 'function') return false;
+    if (hasManagerQueue && typeof manager.flushAtlasUploads === 'function') {
+      try { manager.flushAtlasUploads(texId); } catch (_flushErr) { /* requireRecord throws inside bind below */ }
+    }
+    return manager.bindTexture(texId, unit);
   }
 
   const adapter = {
@@ -533,6 +619,7 @@ export function createGlyphAtlasUploader(options = {}) {
     flushBeforeDraw: flush,
     flushPendingUploads: flush,
     bindTexture,
+    bindTextureHandle,
     getTexture,
     textures: texturesFor,
     texturesFor,
@@ -630,13 +717,88 @@ export function createGlyphAtlasUploader(options = {}) {
 
   // Ensure pending dirty rects reach the GPU before ANY draw/present on the GL
   // context reads atlas textures — even for glyphs added after sync() or pages
-  // that need eviction full-upload replacement. Draw hooks also run via
-  // textureManager, which flushes its own queue (idempotent when already empty).
+  // that need eviction full-upload replacement.
+  // CRITICAL: these hooks run AFTER the renderer already bound the texture it
+  // wants to sample for this draw. Flushing binds atlas textures on unit 0, so
+  // we MUST save unit 0's live TEXTURE_BINDING_2D before flushing and restore
+  // it (reconciling manager bind cache) before invoking the real draw.
   const glRef = options.gl && (typeof options.gl === 'object' || typeof options.gl === 'function')
     ? options.gl
     : (manager && manager.gl && (typeof manager.gl === 'object' || typeof manager.gl === 'function') ? manager.gl : null);
+
+  function rawSaveUnitZeroBinding() {
+    if (!glRef) return { known: false, handle: null };
+    const TEXTURE0 = glRef.TEXTURE0 !== undefined ? glRef.TEXTURE0 : 0x84c0;
+    const ACTIVE_TEXTURE = glRef.ACTIVE_TEXTURE !== undefined ? glRef.ACTIVE_TEXTURE : 0x84e0;
+    const TEXTURE_BINDING_2D = glRef.TEXTURE_BINDING_2D !== undefined ? glRef.TEXTURE_BINDING_2D : 0x8069;
+    let prevActive = null;
+    try {
+      if (typeof glRef.getParameter === 'function') prevActive = glRef.getParameter(ACTIVE_TEXTURE);
+      if (prevActive !== null && prevActive !== TEXTURE0 && typeof glRef.activeTexture === 'function') {
+        glRef.activeTexture(TEXTURE0);
+      }
+      if (typeof glRef.getParameter !== 'function') return { known: false, handle: null };
+      const handle = glRef.getParameter(TEXTURE_BINDING_2D);
+      if (handle === null || typeof handle === 'object' || typeof handle === 'function') {
+        return { known: true, handle };
+      }
+      return { known: false, handle: null };
+    } catch (_err) {
+      return { known: false, handle: null };
+    } finally {
+      if (prevActive !== null && prevActive !== TEXTURE0 && typeof glRef.activeTexture === 'function') {
+        try { glRef.activeTexture(prevActive); } catch (_err) { /* best-effort */ }
+      }
+    }
+  }
+
+  function rawRestoreUnitZeroBinding(saved) {
+    if (!glRef || !saved || !saved.known) return;
+    const TEXTURE0 = glRef.TEXTURE0 !== undefined ? glRef.TEXTURE0 : 0x84c0;
+    const ACTIVE_TEXTURE = glRef.ACTIVE_TEXTURE !== undefined ? glRef.ACTIVE_TEXTURE : 0x84e0;
+    const TEXTURE_2D = glRef.TEXTURE_2D !== undefined ? glRef.TEXTURE_2D : 0x0de1;
+    let prevActive = null;
+    try {
+      if (typeof glRef.getParameter === 'function') prevActive = glRef.getParameter(ACTIVE_TEXTURE);
+      if (prevActive !== null && prevActive !== TEXTURE0 && typeof glRef.activeTexture === 'function') {
+        glRef.activeTexture(TEXTURE0);
+      }
+      if (typeof glRef.bindTexture === 'function') glRef.bindTexture(TEXTURE_2D, saved.handle);
+    } catch (_err) {
+      // best-effort restore
+    } finally {
+      if (prevActive !== null && prevActive !== TEXTURE0 && typeof glRef.activeTexture === 'function') {
+        try { glRef.activeTexture(prevActive); } catch (_err) { /* best-effort */ }
+      }
+    }
+  }
+
+  function saveUnitZeroForDraw() {
+    if (typeof manager.saveUploadContextForDraw === 'function') {
+      try { return { mode: 'ctx', saved: manager.saveUploadContextForDraw() }; } catch (_err) { /* fall through */ }
+    }
+    if (typeof manager.savePrimaryBinding === 'function') {
+      try { return { mode: 'mgr', saved: manager.savePrimaryBinding() }; } catch (_err) { /* fall through */ }
+    }
+    return { mode: 'raw', saved: rawSaveUnitZeroBinding() };
+  }
+
+  function restoreUnitZeroForDraw(token) {
+    if (!token) return;
+    if (token.mode === 'ctx' && typeof manager.restoreUploadContextForDraw === 'function') {
+      manager.restoreUploadContextForDraw(token.saved);
+      return;
+    }
+    if (token.mode === 'mgr' && typeof manager.restorePrimaryBinding === 'function') {
+      manager.restorePrimaryBinding(token.saved);
+      return;
+    }
+    rawRestoreUnitZeroBinding(token.saved);
+    if (typeof manager.invalidateUnitZeroBindingCache === 'function') manager.invalidateUnitZeroBindingCache();
+  }
+
   if (options.drawHook !== false && glRef) {
-    const names = ['drawArrays', 'drawElements', 'drawArraysInstanced', 'drawElementsInstanced', 'readPixels'];
+    const names = ['drawArrays', 'drawElements', 'drawArraysInstanced', 'drawElementsInstanced', 'drawRangeElements', 'readPixels'];
     for (const name of names) {
       let fn;
       try {
@@ -646,13 +808,24 @@ export function createGlyphAtlasUploader(options = {}) {
       }
       if (typeof fn !== 'function') continue;
       const wrapped = function atlasBeforeDrawFlush(...args) {
-        if (!inBeforeDraw) {
-          inBeforeDraw = true;
-          try {
-            flush();
-          } finally {
-            inBeforeDraw = false;
-          }
+        if (inBeforeDraw) return fn.apply(this, args);
+        inBeforeDraw = true;
+        let token = null;
+        try {
+          token = saveUnitZeroForDraw();
+          flush();
+        } catch (err) {
+          try { restoreUnitZeroForDraw(token); } catch (_restoreError) { /* best-effort */ }
+          inBeforeDraw = false;
+          throw err;
+        }
+        inBeforeDraw = false;
+        // Restore unit 0's bound texture BEFORE the real draw runs so this draw
+        // samples the texture the caller bound, not the last flushed atlas page.
+        try {
+          restoreUnitZeroForDraw(token);
+        } catch (_restoreError) {
+          // Never prevent draw on best-effort cache restore failure.
         }
         return fn.apply(this, args);
       };
