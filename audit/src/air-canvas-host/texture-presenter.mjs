@@ -925,24 +925,32 @@ export function createCanvasTexturePresenter(options = {}) {
   }
 
   function resolveBackendPrimaryElement(backend) {
-    if (!isObjectLike(backend)) return null;
+    // Returns { element, disposed }: `disposed` is true only when the backend
+    // rejected a lookup with DISPOSED (failures of other codes propagate).
+    // Callers may consult the last-known element cache only when disposed is
+    // true — a live backend with no elements left (e.g. after release) must
+    // behave like a never-used one and fail structured BACKING_UNAVAILABLE.
+    if (!isObjectLike(backend)) return { element: null, disposed: false };
+    let sawDisposed = false;
     if (typeof backend.getPrimaryElement === 'function') {
       try {
         const primary = backend.getPrimaryElement();
-        if (primary) return primary;
+        if (primary) return { element: primary, disposed: false };
       } catch (err) {
         if (!err || err.code !== CODES.DISPOSED) throw err;
+        sawDisposed = true;
       }
     }
     if (typeof backend.getCanvasElements === 'function') {
       try {
         const list = backend.getCanvasElements();
-        if (Array.isArray(list) && list.length > 0) return list[0];
+        if (Array.isArray(list) && list.length > 0) return { element: list[0], disposed: false };
       } catch (err) {
         if (!err || err.code !== CODES.DISPOSED) throw err;
+        sawDisposed = true;
       }
     }
-    return null;
+    return { element: null, disposed: sawDisposed };
   }
 
   function runUpload(target, optionsOrFrameId, multi) {
@@ -954,8 +962,13 @@ export function createCanvasTexturePresenter(options = {}) {
 
     const resolved = resolveInput(target, opts);
     if (resolved.backend && !resolved.element) {
-      resolved.element = resolveBackendPrimaryElement(resolved.backend)
-        || (isObjectLike(resolved.backend) ? lastKnownBackendElement.get(resolved.backend) : null)
+      // Backend shorthand: resolve the primary element, falling back to the
+      // last-known element only when the backend itself is DISPOSED (same
+      // gating as uploadAll). A live backend with no elements (e.g. after
+      // release) must not resurrect its record through the cache.
+      const primary = resolveBackendPrimaryElement(resolved.backend);
+      resolved.element = primary.element
+        || (primary.disposed && isObjectLike(resolved.backend) ? lastKnownBackendElement.get(resolved.backend) : null)
         || null;
       if (!resolved.element) {
         throw createCanvasHostError(

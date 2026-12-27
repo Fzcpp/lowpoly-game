@@ -260,6 +260,50 @@ test('M707 F3 disposed backend: uploadAll and descriptor backend shapes degrade 
   );
 });
 
+test('M707 F3 round-2: live-but-empty backend upload(backend) after release fails structured, never-resurrecting cache', () => {
+  const gl = createMockGL();
+  const factory = createFakeHostCanvasFactory();
+  const backend = createCanvasBackend({ createHostCanvas: factory });
+  const el = createVirtualCanvasElement({ width: 30, height: 20 });
+  backend.getContext(el, '2d');
+  const host = backend.getHostCanvas(el);
+  const presenter = createCanvasTexturePresenter({ gl });
+
+  const r1 = presenter.upload(el, { backend, frameId: 1 });
+  assert.equal(r1.reason, 'created');
+  assert.equal(gl.callsTo('texSubImage2D').length, 1);
+
+  // Release the only element: the backend is still LIVE but empty. The
+  // presenter has a cached element for this backend; the DISPOSED-only
+  // gating must keep the backend-shorthand upload from resurrecting it.
+  assert.equal(backend.release(el), true);
+  assert.equal(backend.getHostCanvas(el), null, 'released record is gone, so a silent success would prove cache revival');
+  assert.equal(backend.getStats().disposed, false, 'backend is live');
+
+  assert.throws(
+    () => presenter.upload(backend, { frameId: 2 }),
+    (err) => err.code === 'ERR_AIR_CANVAS_BACKING_UNAVAILABLE',
+    'live-but-empty backend shorthand fails structured rather than re-minting via the cache',
+  );
+  assert.equal(gl.callsTo('texSubImage2D').length, 1, 'failed shorthand uploads nothing');
+  assert.equal(backend.getHostCanvas(el), null, 'record was not resurrected by the failed upload');
+
+  // Explicit element uploads keep the base behavior: a live backend may
+  // re-mint the record for an explicitly passed element (getContext path).
+  const r2 = presenter.upload(el, { backend, frameId: 2 });
+  assert.equal(r2.uploaded, true, 'explicit element shape may re-mint through the live backend');
+  assert.notEqual(backend.getHostCanvas(el), null, 'explicit upload re-created the record');
+  assert.equal(r2.entryId, r1.entryId, 'explicit shape still shares the canonical entry');
+  assert.equal(gl.callsTo('texSubImage2D').length, 2);
+  assert.equal(gl.callsTo('texSubImage2D')[1].args[6], backend.getHostCanvas(el));
+
+  // And once the live backend holds the element again, shorthand works.
+  const r3 = presenter.upload(backend, { frameId: 3 });
+  assert.equal(r3.uploaded, true);
+  assert.equal(r3.entryId, r1.entryId);
+  assert.notEqual(backend.getHostCanvas(el), host, 'the explicit re-mint minted a fresh host backing');
+});
+
 test('M707 backend identity audit: canvas-backend markDirty/release also accept the minted host canvas', () => {
   const factory = createFakeHostCanvasFactory();
   const backend = createCanvasBackend({ createHostCanvas: factory });

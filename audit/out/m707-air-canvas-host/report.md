@@ -3,7 +3,8 @@
 Branch `feat/air-canvas-host-upload-canonicalization` (worktree `wt-707`, base
 `tower-base-20261224`). Scope touched: `audit/src/air-canvas-host/texture-presenter.mjs`,
 `audit/test/air-canvas-host/m694-remaining-gaps.test.mjs` (one stale expectation updated),
-`audit/test/air-canvas-host/m707-upload-canonicalization.test.mjs` (new, 11 tests), and
+`audit/test/air-canvas-host/m707-upload-canonicalization.test.mjs` (new, 12 tests after the
+round-2 P2-1 fix), and
 this report. `canvas-backend.mjs` is byte-identical to base (audited below, no change
 needed). Evidence is pure Node (no Chrome, no cargo, no npm install) from the worktree
 `audit/` dir; line refs are post-edit lines on this branch. Follows up M694 report F2/F3.
@@ -53,12 +54,17 @@ The one M694 test that pinned K4's failure expectation was updated to the new de
   a cached canvas, it returns the cached backing (`:801-804`). A live backend that returns
   null, or a non-DISPOSED error from any resolver, behaves exactly as before (cache never
   consulted; the error propagates; pinned by test).
-- `resolveBackendPrimaryElement` (`:927-945`) swallows only DISPOSED from
-  `getPrimaryElement()` / `getCanvasElements()`; `upload(backend)` and
-  `upload({ backend })` then fall back to `lastKnownBackendElement` (`:954-972`), and
-  `uploadAll(disposedBackend)` reuses that element instead of leaking DISPOSED
-  (`:2184-2208`). This also closes the residual DISPOSED leak noted in the M694 review
-  (backend-as-target shapes).
+- `resolveBackendPrimaryElement` (`:927-954`) swallows only DISPOSED from
+  `getPrimaryElement()` / `getCanvasElements()` and returns `{ element, disposed }`;
+  `upload(backend)` and `upload({ backend })` fall back to
+  `lastKnownBackendElement` **only when `disposed` is true** (`:963-985`), and
+  `uploadAll(disposedBackend)` reuses that element inside its DISPOSED catch
+  (`:2197-2221`). This also closes the residual DISPOSED leak noted in the M694 review
+  (backend-as-target shapes). Round-2 fix (rev2-m707-r1 P2-1): a live-but-empty
+  backend (e.g. after `backend.release(el)`) no longer resurrects its record through
+  the cache — the shorthand fails with structured
+  `ERR_AIR_CANVAS_BACKING_UNAVAILABLE`, matching the never-used case, while the
+  explicit `upload(el, { backend })` shape may still re-mint through the live backend.
 - After dispose the cached backing uploads through the existing M694 K3 path: syncElement
   and getDirtyVersion rejections are swallowed and dirty falls back to `always` (a dead
   backend cannot report versions), so each upload re-uploads the last-known canvas without
@@ -70,9 +76,15 @@ The one M694 test that pinned K4's failure expectation was updated to the new de
 
 - Baseline before edits: `node --test test/air-canvas-host/*.test.mjs` -> **228 pass /
   0 fail, exit 0**.
-- After edits: `node --test test/air-canvas-host/*.test.mjs` -> **239 pass / 0 fail,
-  exit 0** (228 baseline + 11 new in `m707-upload-canonicalization.test.mjs`; M694 test
-  count unchanged).
+- After the round-1 edits: `node --test test/air-canvas-host/*.test.mjs` -> **239 pass /
+  0 fail, exit 0** (228 baseline + 11 new). After the round-2 P2-1 fix:
+  `node --test test/air-canvas-host/*.test.mjs` -> **240 pass / 0 fail, exit 0**
+  (12 tests in `m707-upload-canonicalization.test.mjs`); focused file 12/12 exit 0.
+  Round-2 mutation teeth: dropping the `primary.disposed` gate in `runUpload` turns
+  exactly the new live-empty test red (11 pass / 1 fail, exit 1; `Missing expected
+  exception`), then restored byte-identical via `cmp`. Caller regression (round 2):
+  `air-web-boot` canvas-input + real-assembly + hygiene -> **18 pass / 0 fail,
+  exit 0**.
 - Caller regression: `node --test test/air-web-boot/canvas-input.test.mjs
   test/air-web-boot/real-assembly.test.mjs test/air-web-boot/hygiene.test.mjs` -> **18
   pass / 0 fail, exit 0**. `test/air-vnode/*.test.mjs test/air-texture/*.test.mjs` -> 454
