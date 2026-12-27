@@ -3,7 +3,11 @@
  *
  * serializeSvgNode turns an <svg> VNode subtree into a standalone SVG string:
  * xmlns is always present, viewBox is preserved, width/height come from the
- * options, then the root attributes, then the viewBox size. Presentation
+ * options, then the root attributes, then the viewBox size. Root inline
+ * width/height declarations are dropped when an option or an authored
+ * attribute already determines that dimension (inline CSS would otherwise
+ * override the baked standalone size); they survive only when neither
+ * exists. Presentation
  * attributes and sanitized inline style declarations are kept, and
  * `currentColor` paint values are baked to the element's effective color so
  * the string renders the same outside the host tree. An optional
@@ -1819,8 +1823,20 @@ function serializeElement(node, ctx, inheritedColor, depth, ancestors, isRoot) {
   }
 
   if (isRoot) {
+    const authoredWidth = attrs.has('width');
+    const authoredHeight = attrs.has('height');
     applyRootDim(attrs, 'width', ctx.width, ctx.derived.width);
     applyRootDim(attrs, 'height', ctx.height, ctx.derived.height);
+    for (const [dimName, dimOpt, dimAuthored] of [
+      ['width', ctx.width, authoredWidth],
+      ['height', ctx.height, authoredHeight],
+    ]) {
+      if ((dimOpt !== null && dimOpt !== undefined) || dimAuthored) {
+        finalInlineDecls = finalInlineDecls.filter(
+          (d) => d.prop.toLowerCase() !== dimName,
+        );
+      }
+    }
     if (ctx.color !== null
       && !attrs.has('color')
       && declValue(finalInlineDecls, 'color') === null
