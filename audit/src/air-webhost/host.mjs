@@ -27,7 +27,16 @@
  * never replaced by the service.
  */
 import { VEvent, addListener as addWindowListener, removeListener as removeWindowListener, dispatchTo as dispatchWindowTo } from '../air-vnode/events.mjs';
-import { VCustomEvent, VErrorEvent, bindWindowEventTarget } from './events.mjs';
+import {
+  VCustomEvent,
+  VErrorEvent,
+  VKeyboardEvent,
+  VMouseEvent,
+  VPointerEvent,
+  VUIEvent,
+  VWheelEvent,
+  bindWindowEventTarget,
+} from './events.mjs';
 import { createLocation } from './location.mjs';
 import { createHistory } from './history.mjs';
 import { resolveLocalStorage, resolveSessionStorage } from './storage.mjs';
@@ -272,6 +281,21 @@ export function createAirWebHost(options = {}) {
   const ErrorEventCtor = typeof options.ErrorEvent === 'function'
     ? options.ErrorEvent
     : (env.ErrorEvent && typeof env.ErrorEvent === 'function' ? env.ErrorEvent : VErrorEvent);
+  const UIEventCtor = typeof options.UIEvent === 'function'
+    ? options.UIEvent
+    : (env.UIEvent && typeof env.UIEvent === 'function' ? env.UIEvent : VUIEvent);
+  const MouseEventCtor = typeof options.MouseEvent === 'function'
+    ? options.MouseEvent
+    : (env.MouseEvent && typeof env.MouseEvent === 'function' ? env.MouseEvent : VMouseEvent);
+  const WheelEventCtor = typeof options.WheelEvent === 'function'
+    ? options.WheelEvent
+    : (env.WheelEvent && typeof env.WheelEvent === 'function' ? env.WheelEvent : VWheelEvent);
+  const KeyboardEventCtor = typeof options.KeyboardEvent === 'function'
+    ? options.KeyboardEvent
+    : (env.KeyboardEvent && typeof env.KeyboardEvent === 'function' ? env.KeyboardEvent : VKeyboardEvent);
+  const PointerEventCtor = typeof options.PointerEvent === 'function'
+    ? options.PointerEvent
+    : (env.PointerEvent && typeof env.PointerEvent === 'function' ? env.PointerEvent : VPointerEvent);
   const URLSearchParamsCtor = typeof options.URLSearchParams === 'function'
     ? options.URLSearchParams
     : (env.URLSearchParams && typeof env.URLSearchParams === 'function' ? env.URLSearchParams : VURLSearchParams);
@@ -684,6 +708,11 @@ export function createAirWebHost(options = {}) {
   win.Event = EventCtor;
   win.CustomEvent = CustomEventCtor;
   win.ErrorEvent = ErrorEventCtor;
+  win.UIEvent = UIEventCtor;
+  win.MouseEvent = MouseEventCtor;
+  win.WheelEvent = WheelEventCtor;
+  win.KeyboardEvent = KeyboardEventCtor;
+  win.PointerEvent = PointerEventCtor;
   win.ResizeObserver = ResizeObserverCtor;
   win.postMessage = selfPostMessage;
   win.close = closeWindow;
