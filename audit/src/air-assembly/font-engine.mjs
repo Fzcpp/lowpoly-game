@@ -140,6 +140,275 @@ function positiveNumber(value, fallback) {
   return Number.isFinite(n) && n > 0 ? n : fallback;
 }
 
+/* -------------------------------------------------------------------------- */
+/* Canvas / CSS font shorthand parsing (M1005)                                */
+/*                                                                            */
+/* Canvas 2D `ctx.font` and the CSS `font` shorthand share this grammar:      */
+/*   [style] [variant] [weight] <size>[/<line-height>] <family-list>          */
+/* e.g. `900 48px Bahnschrift, Arial Black, Microsoft YaHei, sans-serif`,     */
+/* `700 12px Cascadia Code, Consolas, monospace`,                             */
+/* `italic 600 14px/1.4 "Segoe UI", sans-serif`. The size token (px/em/rem/   */
+/* pt/%/bare number) is the anchor: everything before it is style/weight      */
+/* keywords, everything after it is the family list. The family tail is       */
+/* handed to the CSS family-list parser untouched, so quoted commas,          */
+/* quoted multi-word names and unquoted multi-word names (Microsoft YaHei,    */
+/* Arial Black, Cascadia Code) survive intact and no `/line-height` fragment  */
+/* can stick to the first family name.                                        */
+/* Face selection itself stays in air-font-stack / font-faces and follows     */
+/* CSS Fonts 4: target < 400 descends below then ascends above; target in     */
+/* [400, 500] ascends within [target, 500], then descends below target, then  */
+/* ascends above 500; target > 500 ascends at-or-above then descends. A       */
+/* missing italic/oblique face falls back to the normal face of the same      */
+/* family (never skipping the family); the raster descriptor then carries a   */
+/* synthetic slant flag so the host rasterizer can oblique the glyphs.        */
+/* -------------------------------------------------------------------------- */
+
+const FONT_SIZE_TOKEN_RE = /^(?:\d+(?:\.\d+)?|\.\d+)(?:px|em|rem|pt|%)?$/i;
+const FONT_WEIGHT_TOKEN_RE = /^\d+(?:\.\d+)?$/;
+
+// Split a shorthand pre-size segment into whitespace tokens without splitting
+// inside quotes (a quoted family name can never appear before the size, but
+// the guard keeps the tokenizer total on hostile input).
+function splitShorthandTokens(text) {
+  const tokens = [];
+  let current = '';
+  let quote = null;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (quote !== null) {
+      current += ch;
+      if (ch === '\\' && i + 1 < text.length) {
+        current += text[i + 1];
+        i += 1;
+      } else if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      current += ch;
+      continue;
+    }
+    if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f') {
+      if (current !== '') {
+        tokens.push(current);
+        current = '';
+      }
+      continue;
+    }
+    current += ch;
+  }
+  if (current !== '') tokens.push(current);
+  return tokens;
+}
+
+// Parse one canvas/CSS `font` shorthand body (`italic 600 14px/1.4 "Segoe UI", sans-serif`).
+// Returns { style, weight, sizePx, lineHeightPx, familyCss } or null when the text carries no
+// size token followed by a family list (the caller then keeps its legacy behavior). Size units
+// other than px/%-of-nothing resolve against the descriptor's default size for em/rem and the
+// CSS absolute-size anchor for pt; the game strings that reach this parser are px.
+export function parseFontShorthand(text, defaultSizePx = 16) {
+  if (typeof text !== 'string') return null;
+  const trimmed = text.trim();
+  if (!trimmed) return null;
+  const tokens = splitShorthandTokens(trimmed);
+  let sizeIndex = -1;
+  let sizeToken = null;
+  for (let i = 0; i < tokens.length; i += 1) {
+    // A size token may carry `/line-height` glued to it (`14px/1.4`, `12px/16px`).
+    const head = tokens[i].split('/')[0];
+    if (FONT_SIZE_TOKEN_RE.test(head) && /(?:px|em|rem|pt|%)$/i.test(head)) {
+      sizeIndex = i;
+      sizeToken = tokens[i];
+      break;
+    }
+  }
+  if (sizeIndex < 0) return null;
+  const slashAt = sizeToken.indexOf('/');
+  const sizePart = slashAt >= 0 ? sizeToken.slice(0, slashAt) : sizeToken;
+  const lineHeightPart = slashAt >= 0 ? sizeToken.slice(slashAt + 1) : '';
+  const fallbackSize = positiveNumber(defaultSizePx, 16);
+  const sizeMatch = /^(\d+(?:\.\d+)?|\.\d+)(px|em|rem|pt|%)?$/i.exec(sizePart);
+  if (!sizeMatch) return null;
+  let sizePx = Number(sizeMatch[1]);
+  const sizeUnit = (sizeMatch[2] || '').toLowerCase();
+  if (!Number.isFinite(sizePx) || sizePx <= 0) return null;
+  if (sizeUnit === 'em' || sizeUnit === 'rem') sizePx *= fallbackSize;
+  else if (sizeUnit === '%') sizePx = (sizePx / 100) * fallbackSize;
+  else if (sizeUnit === 'pt') sizePx *= 96 / 72;
+  let lineHeightPx = null;
+  if (lineHeightPart) {
+    const lhMatch = /^(\d+(?:\.\d+)?|\.\d+)(px|em|rem|pt|%)?$/i.exec(lineHeightPart);
+    if (lhMatch) {
+      let lh = Number(lhMatch[1]);
+      const lhUnit = (lhMatch[2] || '').toLowerCase();
+      if (Number.isFinite(lh) && lh > 0) {
+        if (lhUnit === 'em' || lhUnit === 'rem') lh *= sizePx;
+        else if (lhUnit === '%') lh = (lh / 100) * sizePx;
+        else if (lhUnit === 'pt') lh *= 96 / 72;
+        else if (lhUnit === '') lh *= sizePx;
+        if (Number.isFinite(lh) && lh > 0) lineHeightPx = lh;
+      }
+    }
+  }
+  let style = null;
+  let weight = null;
+  for (let i = 0; i < sizeIndex; i += 1) {
+    const token = tokens[i].toLowerCase();
+    if (token === 'italic') {
+      if (style === null) style = 'italic';
+      continue;
+    }
+    if (token === 'oblique') {
+      if (style === null) style = 'oblique';
+      // `oblique 10deg`: the angle is the following token, folded in below.
+      continue;
+    }
+    if (/^[+-]?\d+(?:\.\d+)?deg$/.test(token)) {
+      if (style === 'oblique') style = `oblique ${token}`;
+      continue;
+    }
+    if (token === 'normal') continue;
+    if (token === 'bold') {
+      if (weight === null) weight = 700;
+      continue;
+    }
+    if (token === 'bolder') {
+      if (weight === null) weight = 700;
+      continue;
+    }
+    if (token === 'lighter') {
+      if (weight === null) weight = 300;
+      continue;
+    }
+    if (FONT_WEIGHT_TOKEN_RE.test(token)) {
+      const n = Number(token);
+      if (Number.isFinite(n) && n >= 1 && n <= 1000 && weight === null) weight = n;
+      continue;
+    }
+    // font-stretch / font-variant keywords (condensed, small-caps, ...) do not
+    // affect face selection here; ignore them rather than failing the parse.
+  }
+  if (sizeIndex + 1 >= tokens.length) return null;
+  // Rebuild the family tail from the original text so quoted commas and
+  // original spacing reach parseFontFamilyList verbatim. The size token is
+  // located by scanning tokens in order, so track its end offset.
+  let cursor = 0;
+  let familyStart = -1;
+  for (let i = 0; i <= sizeIndex; i += 1) {
+    const at = trimmed.indexOf(tokens[i], cursor);
+    if (at < 0) return null;
+    cursor = at + tokens[i].length;
+    if (i === sizeIndex) familyStart = cursor;
+  }
+  const familyCss = trimmed.slice(familyStart).trim();
+  if (!familyCss) return null;
+  return { style, weight, sizePx, lineHeightPx, familyCss };
+}
+
+// Cheap pre-check: does this family-ish string carry a shorthand size token
+// before its family list? Used to decide whether the legacy family parse must
+// be replaced by the shorthand parse (a plain family name never matches once
+// its leading token is not a size, and digit-led unquoted names are invalid
+// CSS family idents anyway).
+function looksLikeFontShorthand(text) {
+  if (typeof text !== 'string') return false;
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  const head = trimmed.split(/\s+/)[0].split('/')[0];
+  if (FONT_SIZE_TOKEN_RE.test(head) && /(?:px|em|rem|pt|%)$/i.test(head)) return true;
+  const tokens = splitShorthandTokens(trimmed);
+  for (let i = 0; i < tokens.length; i += 1) {
+    const tokenHead = tokens[i].split('/')[0];
+    if (FONT_SIZE_TOKEN_RE.test(tokenHead) && /(?:px|em|rem|pt|%)$/i.test(tokenHead)) return true;
+    if (FONT_SIZE_TOKEN_RE.test(tokens[i])) continue;
+    const lower = tokens[i].toLowerCase();
+    if (lower === 'italic' || lower === 'oblique' || lower === 'normal' || lower === 'bold'
+      || lower === 'bolder' || lower === 'lighter') continue;
+    return false;
+  }
+  return false;
+}
+
+function shorthandFromStyleFields(s, defaultSizePx) {
+  const fontValue = safeGet(s, 'font', undefined);
+  if (typeof fontValue === 'string' && fontValue.trim() !== '') {
+    const parsed = parseFontShorthand(fontValue, defaultSizePx);
+    if (parsed) return parsed;
+  }
+  const fontSizeValue = safeGet(s, 'fontSize', undefined);
+  let sizeText = null;
+  if (typeof fontSizeValue === 'string' && fontSizeValue.trim() !== '') sizeText = fontSizeValue.trim();
+  else if (typeof fontSizeValue === 'number' && Number.isFinite(fontSizeValue) && fontSizeValue > 0) sizeText = `${fontSizeValue}px`;
+  if (sizeText !== null && sizeText.includes('/')) {
+    const familyValue = safeGet(s, 'family', undefined) !== undefined
+      ? safeGet(s, 'family', undefined)
+      : safeGet(s, 'fontFamily', undefined);
+    if (typeof familyValue === 'string' && familyValue.trim() !== '' && !looksLikeFontShorthand(familyValue)) {
+      const parsed = parseFontShorthand(`${sizeText} ${familyValue.trim()}`, defaultSizePx);
+      if (parsed) return parsed;
+    }
+  }
+  const shorthandCandidates = [
+    safeGet(s, 'family', undefined),
+    safeGet(s, 'fontFamily', undefined),
+  ];
+  for (const candidate of shorthandCandidates) {
+    if (typeof candidate === 'string' && looksLikeFontShorthand(candidate)) {
+      const parsed = parseFontShorthand(candidate, defaultSizePx);
+      if (parsed) return parsed;
+    }
+  }
+  return null;
+}
+
+function lineHeightPxFromStyle(s, shorthand, sizePx) {
+  if (shorthand && shorthand.lineHeightPx !== null && shorthand.lineHeightPx !== undefined) {
+    return shorthand.lineHeightPx;
+  }
+  const raw = safeGet(s, 'lineHeightPx', undefined);
+  const numeric = safeNumber(raw, NaN);
+  if (Number.isFinite(numeric) && numeric > 0) return numeric;
+  const rawLineHeight = safeGet(s, 'lineHeight', undefined);
+  if (typeof rawLineHeight === 'number' && Number.isFinite(rawLineHeight) && rawLineHeight > 0) {
+    return rawLineHeight <= 4 ? rawLineHeight * sizePx : rawLineHeight;
+  }
+  if (typeof rawLineHeight === 'string' && rawLineHeight.trim() !== '') {
+    const text = rawLineHeight.trim();
+    const match = /^(\d+(?:\.\d+)?|\.\d+)(px|em|rem|pt|%)?$/i.exec(text);
+    if (match) {
+      let lh = Number(match[1]);
+      const unit = (match[2] || '').toLowerCase();
+      if (Number.isFinite(lh) && lh > 0) {
+        if (unit === 'em' || unit === 'rem') lh *= sizePx;
+        else if (unit === '%') lh = (lh / 100) * sizePx;
+        else if (unit === 'pt') lh *= 96 / 72;
+        else if (unit === '') lh *= sizePx;
+        if (Number.isFinite(lh) && lh > 0) return lh;
+      }
+    }
+  }
+  return null;
+}
+
+// Normalize a requested style value to the descriptor's `style` field while
+// preserving an explicit oblique angle (`oblique 10deg` stays intact for the
+// shaper, which understands it) and mapping anything unrecognized to normal.
+export function normalizeRequestedFontStyle(value) {
+  if (typeof value !== 'string') return 'normal';
+  const text = value.trim().toLowerCase();
+  if (text === 'normal' || text === 'italic' || text === 'oblique') return text;
+  if (/^oblique\s+[+-]?\d+(?:\.\d+)?\s*deg$/.test(text)) return text;
+  if (/^[+-]?\d+(?:\.\d+)?\s*deg$/.test(text)) return `oblique ${text}`;
+  return 'normal';
+}
+
+function requestedStyleBase(style) {
+  const normalized = normalizeRequestedFontStyle(style);
+  return normalized.startsWith('oblique') ? 'oblique' : normalized;
+}
+
 // CSS font-weight coercion for descriptor requests: 'normal' -> 400, 'bold' -> 700, numeric
 // strings parse, variable-font ranges ('100 900') take their low bound. Anything else defaults
 // to 400 (never bold). Kept in sync with font-faces.mjs clampFontWeight / resources.mjs.
@@ -294,6 +563,8 @@ function safePlainCopy(source, excludeKeys) {
  */
 export function fontDescriptorFromStyle(style, defaultFamily = 'font', defaultSizePx = 16) {
   const s = style && typeof style === 'object' ? style : {};
+  const fallbackSize = positiveNumber(defaultSizePx, 16);
+  const shorthand = shorthandFromStyleFields(s, fallbackSize);
   let rawFamily;
   const fontFamilyList = safeGet(s, 'fontFamilyList', undefined);
   const familyList = safeGet(s, 'familyList', undefined);
@@ -306,34 +577,54 @@ export function fontDescriptorFromStyle(style, defaultFamily = 'font', defaultSi
     const familyCss = safeGet(s, 'familyCss', undefined);
     if (typeof fontFamilyCss === 'string' && fontFamilyCss.trim() !== '') rawFamily = fontFamilyCss;
     else if (typeof familyCss === 'string' && familyCss.trim() !== '') rawFamily = familyCss;
+    else if (shorthand) rawFamily = shorthand.familyCss;
     else {
       const family = safeGet(s, 'family', undefined);
       const fontFamily = safeGet(s, 'fontFamily', undefined);
       rawFamily = family !== undefined ? family : (fontFamily !== undefined ? fontFamily : safeGet(s, 'fontFamilyName', undefined));
     }
   }
+  if (shorthand && (rawFamily === undefined || rawFamily === null || rawFamily === '')) {
+    rawFamily = shorthand.familyCss;
+  }
   const parsedFamily = parseFamilyListInput(rawFamily);
   const family = parsedFamily ? parsedFamily.names[0] : defaultFamily;
   const rawSizePx = safeGet(s, 'sizePx', undefined);
   const rawFontSizePx = safeGet(s, 'fontSizePx', undefined);
   const rawFontSize = safeGet(s, 'fontSize', undefined);
-  const sizePx = positiveNumber(
-    rawSizePx !== undefined ? rawSizePx : (rawFontSizePx !== undefined ? rawFontSizePx : (rawFontSize !== undefined ? rawFontSize : defaultSizePx)),
-    defaultSizePx,
-  );
-  const weight = requestedWeightOf(s, 'weight', 'fontWeight', 400);
+  // A shorthand size is the same low-preference tier as a string fontSize:
+  // explicit numeric sizePx/fontSizePx wins, then a numeric fontSize, then the
+  // shorthand size, then a string fontSize, then the default.
+  let sizePx;
+  if (rawSizePx !== undefined) sizePx = positiveNumber(rawSizePx, fallbackSize);
+  else if (rawFontSizePx !== undefined) sizePx = positiveNumber(rawFontSizePx, fallbackSize);
+  else if (typeof rawFontSize === 'number') sizePx = positiveNumber(rawFontSize, shorthand ? shorthand.sizePx : fallbackSize);
+  else if (shorthand) sizePx = shorthand.sizePx;
+  else sizePx = positiveNumber(rawFontSize, fallbackSize);
+  const weight = (() => {
+    const explicit = requestedWeightOf(s, 'weight', 'fontWeight', -1);
+    if (explicit !== -1) return explicit;
+    if (shorthand && shorthand.weight !== null && shorthand.weight !== undefined) return shorthand.weight;
+    return 400;
+  })();
   const styleValue = safeGet(s, 'style', undefined);
   const fontStyleValue = safeGet(s, 'fontStyle', undefined);
-  const rawStyle = typeof styleValue === 'string' && styleValue
+  const explicitStyle = typeof styleValue === 'string' && styleValue
     ? styleValue
-    : (typeof fontStyleValue === 'string' && fontStyleValue ? fontStyleValue : 'normal');
+    : (typeof fontStyleValue === 'string' && fontStyleValue ? fontStyleValue : null);
+  const rawStyle = explicitStyle !== null
+    ? explicitStyle
+    : (shorthand && shorthand.style ? shorthand.style : 'normal');
+  const requestedStyle = normalizeRequestedFontStyle(rawStyle);
+  const lineHeightPx = lineHeightPxFromStyle(s, shorthand, sizePx);
   return {
     family,
     familyList: parsedFamily ? parsedFamily.names.slice() : null,
     familyCss: parsedFamily ? parsedFamily.css : null,
     weight,
-    style: rawStyle,
+    style: requestedStyle,
     sizePx,
+    lineHeightPx,
   };
 }
 
@@ -564,7 +855,27 @@ export function createAssemblyFontEngine(options = {}) {
         }
       }
     }
+    const shorthand = shorthandFromStyleFields(fontLike, defaultSizePx);
+    if (shorthand) return shorthand.familyCss;
     return rawFaceFamily(fontLike);
+  }
+
+  // Canonical requested style base for chain matching: an oblique angle
+  // descriptor (`oblique 10deg`) matches the oblique group in font-faces.
+  function matchStyleOf(spec) {
+    return requestedStyleBase(spec && spec.style);
+  }
+
+  // Synthetic slant is needed exactly when the requested style is italic or
+  // oblique but the matched face is upright: CSS Fonts then synthesizes the
+  // slant from the normal face instead of skipping to the next family.
+  function syntheticSlantFor(requestedStyle, chosenFace) {
+    const requested = requestedStyleBase(requestedStyle);
+    if (requested !== 'italic' && requested !== 'oblique') return false;
+    const chosenStyle = chosenFace && typeof chosenFace === 'object'
+      ? requestedStyleBase(chosenFace.style)
+      : 'normal';
+    return chosenStyle === 'normal';
   }
 
   function normalizeFaceCodePoint(value) {
@@ -699,7 +1010,7 @@ export function createAssemblyFontEngine(options = {}) {
     const chain = multiResolver.chainFor(
       rawFamily !== undefined ? rawFamily : spec.family,
       spec.weight,
-      spec.style,
+      matchStyleOf(spec),
     );
     return { spec, chain };
   }
@@ -714,9 +1025,13 @@ export function createAssemblyFontEngine(options = {}) {
       const chain = multiResolver.chainFor(
         rawFamily !== undefined ? rawFamily : spec.family,
         spec.weight,
-        spec.style,
+        matchStyleOf(spec),
       );
-      if (chain.length > 0) return multiResolver.descriptorOf(chain[0], spec.sizePx);
+      if (chain.length > 0) {
+        const descriptor = multiResolver.descriptorOf(chain[0], spec.sizePx);
+        if (syntheticSlantFor(spec.style, chain[0])) descriptor.syntheticSlant = true;
+        return descriptor;
+      }
       if (requested && passThroughUnknownFamily) {
         return { family: requested, weight: spec.weight, style: spec.style, sizePx: spec.sizePx };
       }
@@ -763,7 +1078,7 @@ export function createAssemblyFontEngine(options = {}) {
       return rasterCopy({ family: requested });
     }
     if (multiResolver) {
-      const chain = multiResolver.chainFor(rawFamily !== undefined ? rawFamily : spec.family, spec.weight, spec.style);
+      const chain = multiResolver.chainFor(rawFamily !== undefined ? rawFamily : spec.family, spec.weight, matchStyleOf(spec));
       if (chain.length === 0) {
         if (requested && passThroughUnknownFamily) {
           if (safeGet(input, 'family', undefined) === requested) return input;
@@ -785,21 +1100,27 @@ export function createAssemblyFontEngine(options = {}) {
       const inputWeight = requestedWeightOf(input, 'weight', 'fontWeight', -1);
       const rawInputStyle = safeGet(input, 'style', undefined);
       const inputStyle = typeof rawInputStyle === 'string' && rawInputStyle ? rawInputStyle.toLowerCase() : 'normal';
+      const syntheticSlant = syntheticSlantFor(spec.style, chosen);
       // A descriptor that only carries the weight as a CSS string ('normal'/'bold'/'700' under
       // fontWeight) must be rewritten with the numeric weight even when family/style already
       // match: passthrough callers and the glyph rasterizer key on `weight`, and a string there
       // used to select the wrong face bucket downstream (bold-like regular HUD text).
       const weightIsCssString = typeof safeGet(input, 'weight', undefined) === 'string'
         || typeof safeGet(input, 'fontWeight', undefined) === 'string';
-      if (!weightIsCssString && safeGet(input, 'family', undefined) === chosen.family && inputWeight === chosen.weight && inputStyle === chosen.style) {
+      const inputSyntheticSlant = safeGet(input, 'syntheticSlant', undefined) === true;
+      if (!weightIsCssString && !syntheticSlant && !inputSyntheticSlant
+        && safeGet(input, 'family', undefined) === chosen.family && inputWeight === chosen.weight && inputStyle === chosen.style) {
         return input;
       }
-      return rasterCopy({
+      const patch = {
         family: chosen.family,
         weight: chosen.weight,
         style: chosen.style,
         sizePx: resolvedSizePx,
-      });
+      };
+      if (syntheticSlant) patch.syntheticSlant = true;
+      else if (inputSyntheticSlant && requestedStyleBase(spec.style) !== 'normal') patch.syntheticSlant = true;
+      return rasterCopy(patch);
     }
     let family;
     if (requested && hasRegisteredFamily(requested)) family = requested;
@@ -1038,6 +1359,11 @@ export function createAssemblyFontEngine(options = {}) {
         ? topWordSpacing
         : (style ? safeGet(style, 'wordSpacing', undefined) : undefined);
       const wordSpacing = wordSpacingPx(rawWordSpacing, font.sizePx);
+      if (font.lineHeightPx !== null && font.lineHeightPx !== undefined
+        && safeGet(rawOpts, 'lineHeightPx', undefined) === undefined
+        && safeGet(rawOpts, 'lineHeight', undefined) === undefined) {
+        opts.lineHeightPx = font.lineHeightPx;
+      }
       if (opts.text !== undefined && opts.text !== null && typeof opts.text !== 'string') {
         try {
           opts.text = String(opts.text);
@@ -1068,9 +1394,13 @@ export function createAssemblyFontEngine(options = {}) {
       const font = layoutFontSpec(s);
       const fontSizePx = font.sizePx;
       const rawLineHeight = safeNumber(s.lineHeight, NaN);
+      const fontLineHeightPx = font.lineHeightPx !== null && font.lineHeightPx !== undefined
+        && Number.isFinite(Number(font.lineHeightPx)) && Number(font.lineHeightPx) > 0
+        ? Number(font.lineHeightPx)
+        : null;
       const lineHeightPx = Number.isFinite(rawLineHeight) && rawLineHeight > 0
         ? rawLineHeight
-        : fontSizePx * 1.2;
+        : (fontLineHeightPx !== null ? fontLineHeightPx : fontSizePx * 1.2);
       const letterSpacing = safeNumber(s.letterSpacing, 0);
       const wordSpacing = wordSpacingPx(s.wordSpacing, fontSizePx);
       const rawWhiteSpace = s.whiteSpace;
