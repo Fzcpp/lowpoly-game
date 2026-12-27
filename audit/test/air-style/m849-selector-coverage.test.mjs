@@ -92,6 +92,53 @@ test('M849 :has() relative anchors (descendant, child, next-sibling, general-sib
   assert.equal(matches(withX, 'div:has(em, strong)'), false);
 });
 
+test('M849 :has() multi-compound chains anchor every segment to the scope node', () => {
+  // '>' anchor: terminal element may sit below the first compound.
+  const gp = el('div');
+  const deep = el('div', { className: 'deep' });
+  const deepSpan = el('span');
+  append(gp, deep);
+  append(deep, deepSpan);
+  assert.equal(matches(gp, 'div:has(> .deep span)'), true);
+  assert.equal(matches(gp, 'div:has(> .deep > span)'), true);
+  assert.equal(matches(gp, 'div:has(> .deep > em)'), false);
+  assert.equal(matches(deep, 'div:has(> span)'), true);
+
+  // ' ' anchor: chain must stay inside the scope subtree; an ancestor above
+  // the scope never satisfies the first compound.
+  const outerDeep = el('div', { className: 'deep' });
+  const scope = el('div');
+  const scopeSpan = el('span');
+  append(outerDeep, scope);
+  append(scope, scopeSpan);
+  assert.equal(matches(scope, 'div:has(.deep span)'), false);
+  const innerDeep = el('div', { className: 'deep' });
+  append(scope, innerDeep);
+  append(innerDeep, el('span'));
+  assert.equal(matches(scope, 'div:has(.deep span)'), true);
+  assert.equal(matches(scope, 'div:has(.deep > span)'), true);
+
+  // '+' / '~' anchors: chain may descend into the sibling subtree.
+  const wrap = el('div');
+  const anchorEl = el('p');
+  const x = el('div', { className: 'x' });
+  const xSpan = el('span');
+  const gap = el('i');
+  const y = el('div', { className: 'y' });
+  append(wrap, anchorEl);
+  append(wrap, x);
+  append(x, xSpan);
+  append(wrap, gap);
+  append(wrap, y);
+  append(y, el('span'));
+  assert.equal(matches(anchorEl, ':has(+ .x span)'), true);
+  assert.equal(matches(anchorEl, ':has(+ .x > span)'), true);
+  assert.equal(matches(anchorEl, ':has(+ .y span)'), false);
+  assert.equal(matches(anchorEl, ':has(~ .y span)'), true);
+  assert.equal(matches(anchorEl, ':has(~ .y > span)'), true);
+  assert.equal(matches(anchorEl, ':has(~ .x > em)'), false);
+});
+
 test('M849 :nth-last-child / of-type family and :only-*/:first-of-type counting', () => {
   const parent = el('div');
   const p1 = el('p');

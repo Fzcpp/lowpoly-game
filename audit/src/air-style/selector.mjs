@@ -962,26 +962,73 @@ function isEmptyElement(node) {
 
 function matchHasRelative(relative, scope, pseudoStates) {
   const { anchor, selector } = relative;
-  if (anchor === '>') {
-    for (const kid of childElements(scope)) {
-      if (matchComplex(selector, kid, pseudoStates)) return true;
-    }
-    return false;
-  }
-  if (anchor === '+') {
-    const sib = nextElementSibling(scope);
-    return sib ? matchComplex(selector, sib, pseudoStates) : false;
-  }
-  if (anchor === '~') {
+  const parts = selector.kind === 'compound' ? [selector] : selector.parts;
+  const combinators = selector.kind === 'compound' ? [] : selector.combinators;
+  let candidates;
+  if (anchor === '+' || anchor === '~') {
+    candidates = [];
     let sib = nextElementSibling(scope);
-    while (sib) {
-      if (matchComplex(selector, sib, pseudoStates)) return true;
-      sib = nextElementSibling(sib);
+    if (anchor === '+') {
+      if (sib) candidates.push(sib, ...descendantsOf(sib));
+    } else {
+      while (sib) {
+        candidates.push(sib, ...descendantsOf(sib));
+        sib = nextElementSibling(sib);
+      }
+    }
+  } else {
+    candidates = descendantsOf(scope);
+  }
+  for (const cand of candidates) {
+    if (matchHasChainFrom(parts, combinators, parts.length - 1, cand, scope, anchor, pseudoStates)) return true;
+  }
+  return false;
+}
+
+function matchHasChainFrom(parts, combinators, index, node, scope, anchor, pseudoStates) {
+  if (!matchCompound(parts[index], node, pseudoStates)) return false;
+  if (index === 0) {
+    if (anchor === '>') return parentElement(node) === scope;
+    if (anchor === '+') return prevElementSibling(node) === scope;
+    if (anchor === '~') {
+      let prev = prevElementSibling(node);
+      while (prev) {
+        if (prev === scope) return true;
+        prev = prevElementSibling(prev);
+      }
+      return false;
+    }
+    let p = parentElement(node);
+    while (p) {
+      if (p === scope) return true;
+      p = parentElement(p);
     }
     return false;
   }
-  for (const desc of descendantsOf(scope)) {
-    if (matchComplex(selector, desc, pseudoStates)) return true;
+  const comb = combinators[index - 1];
+  if (comb === '>') {
+    const p = parentElement(node);
+    return p ? matchHasChainFrom(parts, combinators, index - 1, p, scope, anchor, pseudoStates) : false;
+  }
+  if (comb === ' ') {
+    let p = parentElement(node);
+    while (p) {
+      if (matchHasChainFrom(parts, combinators, index - 1, p, scope, anchor, pseudoStates)) return true;
+      p = parentElement(p);
+    }
+    return false;
+  }
+  if (comb === '+') {
+    const prev = prevElementSibling(node);
+    return prev ? matchHasChainFrom(parts, combinators, index - 1, prev, scope, anchor, pseudoStates) : false;
+  }
+  if (comb === '~') {
+    let prev = prevElementSibling(node);
+    while (prev) {
+      if (matchHasChainFrom(parts, combinators, index - 1, prev, scope, anchor, pseudoStates)) return true;
+      prev = prevElementSibling(prev);
+    }
+    return false;
   }
   return false;
 }
