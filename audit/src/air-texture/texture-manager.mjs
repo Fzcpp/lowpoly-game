@@ -44,16 +44,37 @@ function structuredError(Ctor, code, message, details) {
   return err;
 }
 
+function describeValue(value) {
+  // Error-message formatting must never throw on its own: a hostile
+  // toString/Symbol.toPrimitive getter would otherwise mask the documented
+  // validation error with a raw throw (M861).
+  try {
+    return String(value);
+  } catch (_describeError) {
+    return '<unreadable>';
+  }
+}
+
+const UNREADABLE_OPTION = Symbol('unreadable-option');
+
+function readOption(options, name) {
+  try {
+    return options[name];
+  } catch (_readError) {
+    return UNREADABLE_OPTION;
+  }
+}
+
 function requirePositiveInt(value, label) {
   if (!Number.isInteger(value) || value <= 0) {
-    throw new RangeError(`createTextureManager: ${label} must be a positive integer, got ${String(value)}`);
+    throw new RangeError(`createTextureManager: ${label} must be a positive integer, got ${describeValue(value)}`);
   }
   return value;
 }
 
 function requireNonNegInt(value, label) {
   if (!Number.isInteger(value) || value < 0) {
-    throw new RangeError(`createTextureManager: ${label} must be a non-negative integer, got ${String(value)}`);
+    throw new RangeError(`createTextureManager: ${label} must be a non-negative integer, got ${describeValue(value)}`);
   }
   return value;
 }
@@ -118,31 +139,51 @@ function keyMismatchError(key, field, requested, existing) {
   return structuredError(
     Error,
     'ERR_AIR_TEXTURE_KEY_MISMATCH',
-    `createTexture: key "${String(key)}" already exists with ${field}=${String(existing)}; requested ${field}=${String(requested)}`,
+    `createTexture: key "${describeValue(key)}" already exists with ${field}=${describeValue(existing)}; requested ${field}=${describeValue(requested)}`,
     { key, field, requested, existing },
   );
 }
 
 export function createTextureManager(options = {}) {
-  if (!isObjectLike(options) || !isObjectLike(options.gl)) {
+  // Guarded option reads (M861): a throwing options/gl getter must fail with
+  // the documented TypeError, not leak the raw getter throw.
+  const glOption = isObjectLike(options) ? readOption(options, 'gl') : undefined;
+  if (!isObjectLike(options) || !isObjectLike(glOption)) {
     throw new TypeError('createTextureManager: options.gl must be a WebGL2 context or compatible mock');
   }
-  const gl = options.gl;
+  const gl = glOption;
   for (const method of ['createTexture', 'texStorage2D', 'texSubImage2D', 'texParameteri', 'bindTexture']) {
-    if (typeof gl[method] !== 'function') {
+    let methodFn;
+    try {
+      methodFn = gl[method];
+    } catch (_methodReadError) {
+      methodFn = undefined;
+    }
+    if (typeof methodFn !== 'function') {
       throw new TypeError(`createTextureManager: gl.${method} must be a function`);
     }
   }
 
-  const maxTextureBytes = options.maxTextureBytes === undefined || options.maxTextureBytes === null
+  const maxTextureBytesOption = readOption(options, 'maxTextureBytes');
+  if (maxTextureBytesOption === UNREADABLE_OPTION) {
+    throw new RangeError('createTextureManager: maxTextureBytes must be a non-negative number');
+  }
+  const maxTextureBytes = maxTextureBytesOption === undefined || maxTextureBytesOption === null
     ? Infinity
-    : Number(options.maxTextureBytes);
+    : Number(maxTextureBytesOption);
   if (Number.isNaN(maxTextureBytes) || maxTextureBytes < 0) {
     throw new RangeError('createTextureManager: maxTextureBytes must be a non-negative number');
   }
 
   function constOf(name) {
-    const value = gl[name];
+    // A throwing GL constant getter degrades to the fallback constant
+    // (M861) instead of escaping construction raw.
+    let value;
+    try {
+      value = gl[name];
+    } catch (_constReadError) {
+      value = undefined;
+    }
     return value !== undefined && value !== null ? value : FALLBACK_GL[name];
   }
 
@@ -190,8 +231,18 @@ export function createTextureManager(options = {}) {
   let primaryBoundTexId = null;
   let lastKnownActiveEnum = null;
 
+  function glMethod(name) {
+    // A throwing GL method getter degrades like a missing method (M861):
+    // getParameter/activeTexture/pixelStorei are optional in this module.
+    try {
+      return gl[name];
+    } catch (_methodReadError) {
+      return undefined;
+    }
+  }
+
   function readActiveTextureEnum() {
-    if (typeof gl.getParameter !== 'function') return null;
+    if (typeof glMethod('getParameter') !== 'function') return null;
     if (ACTIVE_TEXTURE === undefined || ACTIVE_TEXTURE === null) return null;
     let value;
     try {
@@ -208,7 +259,8 @@ export function createTextureManager(options = {}) {
   // Explicitly selects TEXTURE0 + targetUnit, runs fn while that unit is active,
   // and restores the actual previously active unit on success and on exception.
   function withActiveUnit(targetUnit, fn) {
-    if (typeof gl.activeTexture !== 'function') {
+    const activeTextureFn = glMethod('activeTexture');
+    if (typeof activeTextureFn !== 'function') {
       if (targetUnit !== 0) {
         throw structuredError(
           Error,
@@ -228,7 +280,7 @@ export function createTextureManager(options = {}) {
     // assignment below was unreachable on throw but a stale non-null
     // value survived, letting a later restore target the wrong unit.
     try {
-      gl.activeTexture(targetEnum);
+      activeTextureFn.call(gl, targetEnum);
     } catch (switchError) {
       lastKnownActiveEnum = null;
       throw switchError;
@@ -245,7 +297,7 @@ export function createTextureManager(options = {}) {
     }
     if (restoreEnum !== null && restoreEnum !== targetEnum) {
       try {
-        gl.activeTexture(restoreEnum);
+        activeTextureFn.call(gl, restoreEnum);
         lastKnownActiveEnum = restoreEnum;
       } catch (restoreError) {
         // The restore switch failed: the active unit is now unknown, so
@@ -310,7 +362,7 @@ export function createTextureManager(options = {}) {
   // Pins the unpack state so uploads never inherit external skip/flip/premultiply
   // state (docs/07 §6.1): skip origin 0, no vertical flip, no premultiply, 1-byte alignment.
   function normalizeUnpackState() {
-    if (typeof gl.pixelStorei !== 'function') return;
+    if (typeof glMethod('pixelStorei') !== 'function') return;
     if (UNPACK_SKIP_PIXELS !== undefined && UNPACK_SKIP_PIXELS !== null) {
       gl.pixelStorei(UNPACK_SKIP_PIXELS, 0);
     }
@@ -337,8 +389,17 @@ export function createTextureManager(options = {}) {
       return byId.get(byKey.get(texIdOrKey)) || null;
     }
     if (isObjectLike(texIdOrKey)) {
-      if (texIdOrKey.texId !== undefined && byId.has(texIdOrKey.texId)) {
-        return byId.get(texIdOrKey.texId);
+      // Single guarded read (M861): a throwing texId getter resolves as
+      // unknown (has() false, release() no-op) instead of escaping every
+      // lookup; reading once also pins flip-flopping getters.
+      let embeddedTexId;
+      try {
+        embeddedTexId = texIdOrKey.texId;
+      } catch (_texIdReadError) {
+        embeddedTexId = undefined;
+      }
+      if (embeddedTexId !== undefined && byId.has(embeddedTexId)) {
+        return byId.get(embeddedTexId);
       }
       if (byHandle.has(texIdOrKey)) {
         return byId.get(byHandle.get(texIdOrKey));
@@ -350,7 +411,7 @@ export function createTextureManager(options = {}) {
   function requireRecord(texIdOrKey, operation) {
     const rec = resolveRecord(texIdOrKey);
     if (!rec) {
-      throw new Error(`createTextureManager.${operation}: unknown texture ${String(texIdOrKey)}`);
+      throw new Error(`createTextureManager.${operation}: unknown texture ${describeValue(texIdOrKey)}`);
     }
     return rec;
   }
@@ -389,7 +450,7 @@ export function createTextureManager(options = {}) {
     if (primaryBoundTexId === rec.texId) {
       primaryBoundTexId = null;
     }
-    if (typeof gl.deleteTexture === 'function') {
+    if (typeof glMethod('deleteTexture') === 'function') {
       gl.deleteTexture(rec.handle);
     }
     return true;
@@ -516,7 +577,7 @@ export function createTextureManager(options = {}) {
             }
           }
         }
-        if (typeof gl.deleteTexture === 'function') {
+        if (typeof glMethod('deleteTexture') === 'function') {
           try {
             gl.deleteTexture(handle);
           } catch (_deleteError) {
@@ -559,8 +620,16 @@ export function createTextureManager(options = {}) {
     },
 
     acquire(texIdOrKeyOrOptions) {
-      if (isObjectLike(texIdOrKeyOrOptions) && texIdOrKeyOrOptions.texId === undefined && texIdOrKeyOrOptions.width !== undefined) {
-        return api.createTexture(texIdOrKeyOrOptions);
+      // Guarded classification read (M861): a throwing texId/width getter
+      // routes to the record lookup (unknown texture) instead of escaping.
+      if (isObjectLike(texIdOrKeyOrOptions)) {
+        const embeddedTexId = readOption(texIdOrKeyOrOptions, 'texId');
+        const embeddedWidth = embeddedTexId === UNREADABLE_OPTION
+          ? UNREADABLE_OPTION
+          : readOption(texIdOrKeyOrOptions, 'width');
+        if (embeddedTexId === undefined && embeddedWidth !== undefined && embeddedWidth !== UNREADABLE_OPTION) {
+          return api.createTexture(texIdOrKeyOrOptions);
+        }
       }
       const rec = requireRecord(texIdOrKeyOrOptions, 'acquire');
       rec.refCount += 1;
