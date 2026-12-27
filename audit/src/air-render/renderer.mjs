@@ -411,7 +411,13 @@ function planItemHasOutline(item) {
 function planItemHasFormControl(item) {
   if (!item || typeof item !== 'object') return false;
   try {
-    if (expandFormControlSpecs(item).length > 1) return true;
+    const ex = expandFormControlSpecs(item);
+    if (ex.length > 1) return true;
+    // Single-instance expansions (checkbox/radio) replace the control-box
+    // item with one pure primitive copy rather than returning it verbatim;
+    // identity expansion (ex[0] === item) is a pure primitive or a
+    // non-painting declaration and falls through to the flag-word check.
+    if (ex.length === 1 && ex[0] !== item && ex[0] && ex[0].role === 'form-control') return true;
     const inner = item.fields && typeof item.fields === 'object' ? item.fields : null;
     const role = item.role !== undefined ? item.role : (inner ? inner.role : undefined);
     if (role !== 'form-control') return false;

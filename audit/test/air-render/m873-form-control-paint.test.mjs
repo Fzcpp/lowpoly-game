@@ -497,6 +497,85 @@ test('M873 drawPlan repack: pure role=form-control plan item packs as a primitiv
   assert.deepEqual(fetchInstancedAttribute(draws[0], LOC.aBorderColor, 0), [1, 0, 0, 1], 'dot color preserved');
 });
 
+test('M873 drawPlan repack: checkbox declaration (single instance) emits one primitive', () => {
+  // P2-1 (rev-m873-1r9l): a checkbox declaration expands to exactly 1
+  // instance, so the repack trigger must fire on the identity change,
+  // not only on length > 1 (range-style expansions).
+  const item = {
+    kind: RENDER_KIND.BOX,
+    role: 'background',
+    nodeId: 8734,
+    rect: [10, 10, 20, 20],
+    color: [1, 1, 1, 1],
+    extra: [0, 0, 0, 0],
+    flags: 0,
+    formControl: { kind: 'checkbox', checked: true, accentColor: [0, 1, 0, 1] },
+  };
+  const items = [item];
+  const packed = packItemsLike(items);
+  const plan = {
+    items,
+    count: items.length,
+    instances: packed.buffer,
+    texturePages: [0],
+    viewport: { width: 800, height: 600, scrollX: 0, scrollY: 0, dpr: 1 },
+  };
+  const gl = createMockGL2();
+  const tex = gl.createTexture();
+  const r = createWebGL2Renderer({ gl, width: 800, height: 600, textures: [tex] });
+  r.beginFrame({ plan, packed, viewport: plan.viewport });
+  const stats = r.drawPlan(plan, packed, { viewport: plan.viewport });
+  r.endFrame();
+
+  assert.equal(stats.instanceCount, 1, 'one checkbox item yields one primitive');
+  const draws = gl.state.draws.filter((d) => d.type === 'drawArraysInstanced');
+  assert.equal(draws.length, 1);
+  assert.equal(draws[0].instances, 1, 'draw issues 1 instance');
+  const params = fetchInstancedAttribute(draws[0], LOC.aParams, 0);
+  assert.equal(Math.round(params[3]) & INSTANCE_FLAGS.FORM_CONTROL, INSTANCE_FLAGS.FORM_CONTROL, 'repacked checkbox carries FORM_CONTROL');
+  assert.deepEqual(fetchInstancedAttribute(draws[0], LOC.aExtra, 0), [2, 1, 0, 0], 'checkbox slots [mode2, checked, 0, 0]');
+  assert.deepEqual(fetchInstancedAttribute(draws[0], LOC.aColor, 0), [0, 1, 0, 1], 'checked box base is the accent color');
+  assert.deepEqual(fetchInstancedAttribute(draws[0], LOC.aBorderColor, 0), [1, 1, 1, 1], 'check mark defaults to white on accent');
+});
+
+test('M873 drawPlan repack: radio declaration (single instance) emits one primitive', () => {
+  // P2-1 (rev-m873-1r9l): same single-instance trigger as checkbox.
+  const item = {
+    kind: RENDER_KIND.BOX,
+    role: 'background',
+    nodeId: 8735,
+    rect: [10, 10, 20, 20],
+    color: [1, 1, 1, 1],
+    extra: [0, 0, 0, 0],
+    flags: 0,
+    formControl: { kind: 'radio', checked: true, dotScale: 0.5, dotColor: [1, 0, 0, 1] },
+  };
+  const items = [item];
+  const packed = packItemsLike(items);
+  const plan = {
+    items,
+    count: items.length,
+    instances: packed.buffer,
+    texturePages: [0],
+    viewport: { width: 800, height: 600, scrollX: 0, scrollY: 0, dpr: 1 },
+  };
+  const gl = createMockGL2();
+  const tex = gl.createTexture();
+  const r = createWebGL2Renderer({ gl, width: 800, height: 600, textures: [tex] });
+  r.beginFrame({ plan, packed, viewport: plan.viewport });
+  const stats = r.drawPlan(plan, packed, { viewport: plan.viewport });
+  r.endFrame();
+
+  assert.equal(stats.instanceCount, 1, 'one radio item yields one primitive');
+  const draws = gl.state.draws.filter((d) => d.type === 'drawArraysInstanced');
+  assert.equal(draws.length, 1);
+  assert.equal(draws[0].instances, 1, 'draw issues 1 instance');
+  const params = fetchInstancedAttribute(draws[0], LOC.aParams, 0);
+  assert.equal(Math.round(params[3]) & INSTANCE_FLAGS.FORM_CONTROL, INSTANCE_FLAGS.FORM_CONTROL, 'repacked radio carries FORM_CONTROL');
+  assert.deepEqual(fetchInstancedAttribute(draws[0], LOC.aExtra, 0), [3, 1, 0.5, 0], 'radio slots [mode3, checked, dotScale, 0]');
+  assert.deepEqual(fetchInstancedAttribute(draws[0], LOC.aBorderColor, 0), [1, 0, 0, 1], 'dot color');
+});
+
 test('M873 drawPlan without formControl keeps one-to-one packing (no needless repack)', () => {
   const item = {
     kind: RENDER_KIND.BOX,
