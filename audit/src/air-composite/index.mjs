@@ -26,6 +26,7 @@ export {
   groupLayerShaderSources,
   normalizeLayerBlendMode,
   classifyLayerBlendMode,
+  normalizeBlendHook,
   normalizeMatrix2D,
   multiplyAffine2D,
   IDENTITY_MATRIX_2D,
