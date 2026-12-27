@@ -23,6 +23,8 @@ import {
   createFakeCdpFactory,
   createFakeChromeChild,
   createFakePageGlobals,
+  makePassingProbe,
+  makePassingSample,
 } from './fixtures.mjs';
 
 const PNG_BYTES = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 7, 8, 9]);
@@ -232,6 +234,21 @@ test('m566 screenshot: captureSampleInChrome retries an empty screenshot and ret
   const result = await captureWithFakeChrome(cdpFactory);
   assert.ok(result.screenshotBytes instanceof Uint8Array);
   assert.deepEqual([...result.screenshotBytes], [...PNG_BYTES]);
+  assert.equal(result.screenshot.via, 'cdp');
+  assert.equal(result.screenshot.attempts, 2);
+  assert.equal(result.screenshot.errors.length >= 1, true);
+  const report = buildSampleReport({
+    gameId: 'brick-breaker',
+    sample: result.sample,
+    probe: result.probe,
+    screenshotBytes: result.screenshotBytes,
+    screenshot: result.screenshot,
+    consoleMessages: result.consoleMessages,
+    pageErrors: result.pageErrors,
+  }, { minFrames: 3 });
+  assert.equal(report.screenshot.via, 'cdp');
+  assert.equal(report.screenshot.attempts, 2);
+  assert.equal(report.screenshot.errors.length >= 1, true);
 });
 
 test('m566 screenshot: captureSampleInChrome uses the canvas toDataURL fallback when CDP capture stays empty', async () => {
@@ -242,17 +259,36 @@ test('m566 screenshot: captureSampleInChrome uses the canvas toDataURL fallback 
   const result = await captureWithFakeChrome(cdpFactory);
   assert.ok(result.screenshotBytes instanceof Uint8Array);
   assert.deepEqual([...result.screenshotBytes], [...PNG_BYTES]);
+  assert.equal(result.screenshot.via, 'canvas-toDataURL', 'fallback rescue is recorded in the capture result');
+  assert.equal(result.screenshot.attempts, 2);
+  assert.equal(result.screenshot.errors.length >= 2, true);
+  const report = buildSampleReport({
+    gameId: 'brick-breaker',
+    sample: result.sample,
+    probe: result.probe,
+    screenshotBytes: result.screenshotBytes,
+    screenshot: result.screenshot,
+    consoleMessages: result.consoleMessages,
+    pageErrors: result.pageErrors,
+  }, { minFrames: 3 });
+  assert.equal(report.screenshot.via, 'canvas-toDataURL');
+  assert.equal(report.screenshot.attempts, 2);
+  assert.equal(report.screenshot.errors.length >= 2, true);
 });
 
 test('m566 screenshot: captureSampleInChrome leaves screenshotBytes null and the report fails closed when every path fails', async () => {
   const cdpFactory = createInterceptingCdpFactory(() => ({ data: '' }));
   const result = await captureWithFakeChrome(cdpFactory);
   assert.equal(result.screenshotBytes, null);
+  assert.equal(result.screenshot.via, null);
+  assert.equal(result.screenshot.attempts, 2);
+  assert.equal(result.screenshot.errors.length >= 3, true, 'both CDP attempts and the canvas fallback errors are recorded');
   const report = buildSampleReport({
     gameId: 'brick-breaker',
     sample: result.sample,
     probe: result.probe,
     screenshotBytes: result.screenshotBytes,
+    screenshot: result.screenshot,
     consoleMessages: result.consoleMessages,
     pageErrors: result.pageErrors,
     timedOut: result.timedOut,
@@ -260,6 +296,24 @@ test('m566 screenshot: captureSampleInChrome leaves screenshotBytes null and the
   assert.equal(report.pass, false);
   assert.ok(report.failedChecks.includes('screenshot'));
   assert.ok(report.reasons.some((reason) => /screenshot missing or empty/.test(reason)));
+  assert.equal(report.screenshot.via, null);
+  assert.equal(report.screenshot.attempts, 2);
+  assert.equal(report.screenshot.errors.length >= 3, true);
+});
+
+test('m566 screenshot: buildSampleReport defaults screenshot provenance when only bytes are supplied', () => {
+  const report = buildSampleReport({
+    gameId: 'brick-breaker',
+    sample: makePassingSample(),
+    probe: makePassingProbe(),
+    screenshotBytes: PNG_BYTES,
+    consoleMessages: [],
+    pageErrors: [],
+  }, { minFrames: 1 });
+  assert.equal(report.screenshot.present, true);
+  assert.equal(report.screenshot.via, null);
+  assert.equal(report.screenshot.attempts, 0);
+  assert.deepEqual(report.screenshot.errors, []);
 });
 
 // ---------------------------------------------------------------------------

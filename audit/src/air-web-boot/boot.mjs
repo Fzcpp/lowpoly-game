@@ -106,28 +106,44 @@
  *     Existing `<img src>` elements parsed before the loader was attached are re-primed so
  *     their loads start; vnode's `load` / `error` events, `naturalWidth` / `naturalHeight` and
  *     `doc._imageCache` behave as with a native document.
+ *   - The resolved document base URL is cached and invalidated only when a flushed dirty
+ *     record touches a `<base>` element or structural edits of `head`/`html`/`body`, after
+ *     scripts run, and at boot setup, so clean/idle frames never walk the DOM to re-resolve it.
  *   - Boot creates the air-svg resource registry over the live document with a `decodeImage`
  *     adapter (`env.createImageBitmap` over data-URL bytes, then `platform.decodeImage`, then
- *     `env.decodeImage`). The registry is refreshed when the live document flushes dirty
- *     records (and after scripts run); every registered pending `<svg>` entry is ensured so
- *     decoded entries appear in `registry.resourceMap` and the registry's dirty invalidation
- *     bumps versions / drops stale keys. `dispose()` disposes the registry and clears the doc
- *     loader.
+ *     `env.decodeImage`) and a lazy `resolveStyle` bridge that maps each live SVG node through
+ *     doc-sync to its paired assembly node and resolves it with the assembly StyleResolver
+ *     (so cascade `fill` / `stroke` / `color` / `currentColor` / opacity and their invalidation
+ *     signatures participate once the assembly exists; before that the registry sees inline
+ *     style / presentation attributes only). The registry is refreshed when the live document
+ *     flushes dirty records (and after scripts run), and pending `<svg>` entries are ensured
+ *     after the assembly is ready so decoded entries appear in `registry.resourceMap` and the
+ *     registry's dirty invalidation bumps versions / drops stale keys. `dispose()` disposes the
+ *     registry and clears the doc loader.
  *   - Resource map merge: the assembly reads `deps.resourceMap` live on every frame (captured
  *     once at creation), so boot passes its own live `Map` as `options.resourceMap`: seeded
  *     with caller entries (a Map is copied, never adopted; caller entries always win) and
- *     skipping keys reserved by `options.images` descriptors so decoded descriptor textures
- *     are not shadowed. When the assembly returns a different effective map (for example the
- *     merged container it creates when `options.images` descriptors exist), boot syncs the
- *     decoded document-image (`doc._imageCache`) and SVG registry resources into
- *     `handle.resourceMap` after assembly creation/ready and on every media settle / frame.
- *     Owned stale `svg:` keys are removed when the registry drops them. When the assembly
- *     exposes its texture pipeline (`handle.textureManager.createImageTexture`), each synced
- *     resource is uploaded there as an RGBA8 image texture on an allocated page id above the
- *     descriptor range and its `textureRef` / `page` are stamped onto the resource (and the
- *     SVG registry entry via `ensure(node, { textureRef, page })`), so render-plan image items
- *     bind the uploaded texture; an upload failure records the error and skips that resource
- *     instead of leaving a page-0 quad that fails the renderer closed.
+ *     skipping keys reserved by `options.images` descriptors — raw `src` / `aliases` and their
+ *     base-resolved URLs — so decoded descriptor textures are not shadowed or duplicated by
+ *     document images. When the assembly returns a different effective map (for example the
+ *     merged container it creates when `options.images` descriptors exist), boot syncs decoded
+ *     document-image resources (only `<img src>` values of currently connected images) and SVG
+ *     registry resources into `handle.resourceMap` after assembly creation/ready and on every
+ *     media settle / frame. Boot tracks which keys it owns by kind: stale SVG keys dropped by
+ *     the registry and document-image keys whose `<img src>` left the DOM are pruned from the
+ *     runtime map (the same src returning later reuses the cached resource / texture page).
+ *     When the assembly exposes its texture pipeline (`handle.textureManager.createImageTexture`),
+ *     each synced resource is uploaded there as an RGBA8 image texture on an allocated page id
+ *     above the descriptor range and its `textureRef` / `page` are stamped onto the resource
+ *     (and the SVG registry entry via `ensure(node, { textureRef, page })`); an upload failure
+ *     records the error and skips that resource instead of leaving a page-0 quad that fails the
+ *     renderer closed.
+ *   - Render reachability (M566 scope note): this wiring populates `resourceMap` for lookup
+ *     consumers. The AIR1 render plan currently emits image quads only for `<img>` /
+ *     `NODE_FLAGS.IS_IMAGE` nodes and CSS `background-image` resources, so an inline `<svg>`
+ *     resource is uploaded and visible in `resourceMap` but render-plan does not draw `<svg>`
+ *     nodes from it yet (tracked as a `tower.finding`); do not infer that inline SVG icons
+ *     render from the presence of SVG entries in `resourceMap`.
  *   - Frame gating: while any document image load or SVG ensure is in flight, `render()`
  *     returns `{ rendered: false, pending: true, reason: 'images-pending' }` without calling
  *     the assembly (matching the assembly's own pending-resource gate); once settled it marks
@@ -184,6 +200,7 @@ import { createAudioShim } from '../air-audio/index.mjs';
 import { createSvgResourceRegistry } from '../air-svg/index.mjs';
 import {
   createDocumentImageLoader,
+  createLiveSvgStyleBridge,
   createSvgImageDecoder,
   documentImageResource,
   resolveDocumentImageUrl,
@@ -201,6 +218,7 @@ import {
   isAirWebBootError,
 } from './errors.mjs';
 import {
+  attrOf,
   createResourceLoader,
   collectCssSources,
   collectScriptEntries,
@@ -210,6 +228,7 @@ import {
   isNodeConnected,
   isObjectLike,
   resolveDocumentBaseUrl,
+  tagLowerOf,
 } from './resources.mjs';
 import { createLayoutFeedback } from './layout.mjs';
 import { createDocumentSync } from './doc-sync.mjs';
@@ -553,6 +572,7 @@ export function createAirGameBoot(input = {}) {
   let docImageLoader = null;
   let svgRegistry = null;
   let svgDecoder = null;
+  let svgStyleBridge = null;
   let svgScanRoot = null;
   let svgEnsurePromises = new Map();
   const svgEnsureRejected = new Set();
@@ -561,9 +581,16 @@ export function createAirGameBoot(input = {}) {
   let bootResourceMap = null;
   let runtimeResourceMap = null;
   let reservedDescriptorKeys = new Set();
+  let resolvedDescriptorKeys = new Set();
   const docImageResourceCache = new Map();
-  const ownedResourceKeys = new Set();
+  const ownedResourceKinds = new Map();
   const syncedResources = new Map();
+  let liveDocImageScanNeeded = true;
+  let liveDocImageSrcs = new Set();
+  let cachedMediaBaseReady = false;
+  let cachedMediaBaseDoc = null;
+  let cachedMediaBaseUrlValue = null;
+  let mediaBaseUrlResolves = 0;
   let lastMediaPending = false;
   let mediaReadyDirty = false;
   let lastMediaSnapshot = null;
@@ -983,12 +1010,37 @@ export function createAirGameBoot(input = {}) {
 
   // ---- M566 document image loader + inline SVG resource registry wiring ----
 
+  // The resolved document base URL (<base href> aware) is cached: resolveDocumentBaseUrl walks
+  // the DOM, so clean/idle frames must never re-run it. The cache invalidates on boot setup,
+  // after scripts run, and when a flushed dirty record touches a <base> element or structural
+  // edits of head/html/body.
+  function invalidateMediaBaseUrlCache() {
+    cachedMediaBaseReady = false;
+    cachedMediaBaseDoc = null;
+    cachedMediaBaseUrlValue = null;
+  }
+
   function mediaBaseUrl() {
+    // Pending (unflushed) dirty records may include a <base> insertion/href change made
+    // synchronously by scripts before the next flush; only then re-walk the document.
+    let pendingDirty = false;
     try {
-      return resolveDocumentBaseUrl(doc, baseUrlResolved);
+      pendingDirty = Boolean(doc && typeof doc.hasPendingDirty === 'function' && doc.hasPendingDirty());
     } catch {
-      return baseUrlResolved;
+      pendingDirty = false;
     }
+    if (cachedMediaBaseReady && cachedMediaBaseDoc === doc && !pendingDirty) return cachedMediaBaseUrlValue;
+    mediaBaseUrlResolves += 1;
+    let value;
+    try {
+      value = resolveDocumentBaseUrl(doc, baseUrlResolved);
+    } catch {
+      value = baseUrlResolved;
+    }
+    cachedMediaBaseDoc = doc || null;
+    cachedMediaBaseUrlValue = typeof value === 'string' ? value : baseUrlResolved;
+    cachedMediaBaseReady = true;
+    return cachedMediaBaseUrlValue;
   }
 
   function primeDocumentImages() {
@@ -1022,6 +1074,9 @@ export function createAirGameBoot(input = {}) {
 
   function setupMediaResources() {
     if (!doc || typeof doc !== 'object') return;
+    invalidateMediaBaseUrlCache();
+    liveDocImageScanNeeded = true;
+    liveDocImageSrcs = new Set();
     docImageLoader = createDocumentImageLoader({
       env,
       platform: host,
@@ -1032,6 +1087,22 @@ export function createAirGameBoot(input = {}) {
     else doc._imageLoader = docImageLoader;
     primeDocumentImages();
     svgDecoder = createSvgImageDecoder({ env, platform: host });
+    // Lazy live->assembly style bridge: the registry scans live document nodes, while the
+    // assembly StyleResolver resolves the paired assembly nodes owned by doc-sync (created
+    // after this function runs), so both getters are read on every lookup.
+    svgStyleBridge = createLiveSvgStyleBridge({
+      getResolver: () => (handle && handle.styleResolver && typeof handle.styleResolver === 'object'
+        ? handle.styleResolver
+        : null),
+      mapNode: (liveNode) => (docSync && typeof docSync.resolveAssemblyNode === 'function'
+        ? docSync.resolveAssemblyNode(liveNode)
+        : null),
+      getResolveOptions: () => ({ viewport: currentAssemblyViewport() }),
+      resolveLiveStyle: (liveNode, resolver, resolveOptions) => (docSync
+        && typeof docSync.refreshLiveStyle === 'function'
+        ? docSync.refreshLiveStyle(liveNode, resolver, resolveOptions)
+        : null),
+    });
     try {
       // Scan-root wrapper: exposes the live documentElement/childNodes without onDirtyBatch or
       // ownerDocument, so the registry does not subscribe to the live document's dirty queue
@@ -1043,7 +1114,11 @@ export function createAirGameBoot(input = {}) {
         get documentElement() { return doc ? doc.documentElement : null; },
         get childNodes() { return doc ? doc.childNodes : []; },
       };
-      svgRegistry = createSvgResourceRegistry({ doc: svgScanRoot, decodeImage: svgDecoder });
+      svgRegistry = createSvgResourceRegistry({
+        doc: svgScanRoot,
+        decodeImage: svgDecoder,
+        resolveStyle: svgStyleBridge,
+      });
       boot.svgRegistry = svgRegistry;
     } catch (err) {
       svgRegistry = null;
@@ -1053,20 +1128,33 @@ export function createAirGameBoot(input = {}) {
     svgRefreshNeeded = true;
   }
 
+  function reserveDescriptorKey(raw) {
+    if (typeof raw !== 'string') return;
+    const trimmed = raw.trim();
+    if (trimmed === '') return;
+    reservedDescriptorKeys.add(raw);
+    reservedDescriptorKeys.add(trimmed);
+    const resolved = resolveDocumentImageUrl(trimmed, baseUrlResolved);
+    if (resolved) {
+      reservedDescriptorKeys.add(resolved);
+      resolvedDescriptorKeys.add(resolved);
+    }
+  }
+
   function prepareBootResourceMap() {
     bootResourceMap = seedBootResourceMap(options.resourceMap);
     reservedDescriptorKeys = new Set();
+    resolvedDescriptorKeys = new Set();
     if (options.images !== undefined && options.images !== null) {
       try {
         for (const descriptor of normalizeImageDescriptors(options.images)) {
-          if (typeof descriptor.src === 'string' && descriptor.src !== '') reservedDescriptorKeys.add(descriptor.src);
+          reserveDescriptorKey(descriptor.src);
           const aliases = Array.isArray(descriptor.aliases) ? descriptor.aliases : [];
-          for (const alias of aliases) {
-            if (typeof alias === 'string' && alias !== '') reservedDescriptorKeys.add(alias);
-          }
+          for (const alias of aliases) reserveDescriptorKey(alias);
         }
       } catch {
         reservedDescriptorKeys = new Set();
+        resolvedDescriptorKeys = new Set();
       }
     }
     boot.resourceMap = bootResourceMap;
@@ -1114,7 +1202,7 @@ export function createAirGameBoot(input = {}) {
     }
   }
 
-  function refreshSvgResources(force) {
+  function refreshSvgResources(force, deferEnsure) {
     if (!svgRegistry || mediaDisposed || svgRegistry.disposed === true) return;
     const rootChanged = Boolean(svgScanRoot && svgRegistry.doc !== svgScanRoot);
     if (force === true || svgRefreshNeeded || rootChanged) {
@@ -1128,7 +1216,9 @@ export function createAirGameBoot(input = {}) {
         if (!svgRegistry.entries.has(key)) svgEnsureRejected.delete(key);
       }
     }
-    ensureSvgResources();
+    // Before the assembly exists the style bridge resolves nothing, so decoding starts only
+    // after the post-assembly refresh (deferred here) to avoid un-styled double decodes.
+    if (deferEnsure !== true) ensureSvgResources();
   }
 
   function docResourceFor(cacheKey, key, entry) {
@@ -1140,17 +1230,21 @@ export function createAirGameBoot(input = {}) {
     return resource;
   }
 
-  function insertOwnedResource(target, key, resource) {
+  function insertOwnedResource(target, key, resource, kind) {
     if (!target || typeof key !== 'string' || key === '' || !resource) return false;
-    const owned = ownedResourceKeys.has(key);
+    const ownedKind = ownedResourceKinds.get(key);
+    const owned = ownedKind !== undefined;
     if (resourceTargetHas(target, key)) {
+      // Caller/assembly entries win unless boot owns the key; a key owned by one kind (svg vs
+      // document image) is not reclaimed by the other.
       if (!owned) return false;
+      if (ownedKind !== kind) return false;
       if (syncedResources.get(key) === resource) return false;
       resourceTargetDelete(target, key);
     }
     if (!resourceTargetSetIfAbsent(target, key, resource)) return false;
     const replaced = owned && syncedResources.get(key) !== resource;
-    ownedResourceKeys.add(key);
+    ownedResourceKinds.set(key, kind);
     syncedResources.set(key, resource);
     if (replaced) resourceStats.replaced += 1;
     return true;
@@ -1245,42 +1339,113 @@ export function createAirGameBoot(input = {}) {
     }
   }
 
+  // Live `<img src>` values of connected elements are cached and rescanned only after dirty
+  // records touching an image node or structure (child lists / subtree) flushed; clean or
+  // text-only frames reuse the set instead of walking the DOM.
+  const MEDIA_STRUCTURAL_MASK = DIRTY.CHILD_LIST | DIRTY.REMOVE | DIRTY.SUBTREE;
+
+  function recordsTouchDocImages(records) {
+    for (let i = 0; i < records.length; i += 1) {
+      const record = records[i];
+      const node = record && record.node ? record.node : null;
+      if (!node || node.nodeType !== 1) continue;
+      if (tagLowerOf(node) === 'img') return true;
+      const mask = typeof record.mask === 'number' && Number.isFinite(record.mask) ? record.mask : 0;
+      if ((mask & MEDIA_STRUCTURAL_MASK) !== 0) return true;
+    }
+    return false;
+  }
+
+  function recordsMayChangeMediaBase(records) {
+    for (let i = 0; i < records.length; i += 1) {
+      const record = records[i];
+      const node = record && record.node ? record.node : null;
+      if (!node || node.nodeType !== 1) continue;
+      const tag = tagLowerOf(node);
+      if (tag === 'base') return true;
+      const mask = typeof record.mask === 'number' && Number.isFinite(record.mask) ? record.mask : 0;
+      if ((mask & MEDIA_STRUCTURAL_MASK) !== 0 && (tag === 'head' || tag === 'html' || tag === 'body')) return true;
+    }
+    return false;
+  }
+
+  function refreshLiveDocImageSrcs() {
+    if (!liveDocImageScanNeeded) return liveDocImageSrcs;
+    liveDocImageScanNeeded = false;
+    const next = new Set();
+    if (doc) {
+      const stack = [doc];
+      while (stack.length > 0) {
+        const node = stack.pop();
+        if (!node || typeof node !== 'object') continue;
+        if (node.nodeType === 1 && tagLowerOf(node) === 'img') {
+          const src = attrOf(node, 'src');
+          if (typeof src === 'string' && src.trim() !== '') next.add(src);
+        }
+        const kids = node.childNodes;
+        if (kids && typeof kids.length === 'number') {
+          for (let i = 0; i < kids.length; i += 1) stack.push(kids[i]);
+        }
+      }
+    }
+    liveDocImageSrcs = next;
+    return next;
+  }
+
   function syncMediaResourceMap() {
     if (mediaDisposed || !runtimeResourceMap) return;
     const target = runtimeResourceMap;
     if (svgRegistry && svgRegistry.disposed !== true) {
       for (const [key, resource] of svgRegistry.resourceMap) {
         if (typeof key !== 'string' || key === '' || !resource) continue;
-        if (reservedDescriptorKeys.has(key)) continue;
+        if (reservedDescriptorKeys.has(key) || resolvedDescriptorKeys.has(key)) continue;
         if (!prepareResourceForRuntime(resource, key)) continue;
-        if (insertOwnedResource(target, key, resource)) resourceStats.syncedSvg += 1;
+        if (insertOwnedResource(target, key, resource, 'svg')) resourceStats.syncedSvg += 1;
         if (resourceTargetHas(target, key)) syncSvgEntryTexture(key, resource);
       }
-      for (const key of [...ownedResourceKeys]) {
-        if (!key.startsWith('svg:')) continue;
+      for (const key of [...ownedResourceKinds.keys()]) {
+        if (ownedResourceKinds.get(key) !== 'svg') continue;
         if (svgRegistry.resourceMap.has(key)) continue;
         if (resourceTargetDelete(target, key)) resourceStats.removed += 1;
-        ownedResourceKeys.delete(key);
+        ownedResourceKinds.delete(key);
         syncedResources.delete(key);
       }
     }
     const cache = doc && doc.imageCache instanceof Map
       ? doc.imageCache
       : (doc && doc._imageCache instanceof Map ? doc._imageCache : null);
+    const keepDoc = new Set();
     if (cache) {
-      const base = mediaBaseUrl();
-      for (const [key, entry] of cache) {
-        if (typeof key !== 'string' || key === '' || !entry) continue;
-        if (reservedDescriptorKeys.has(key)) continue;
-        const resource = docResourceFor(key, key, entry);
+      const srcs = refreshLiveDocImageSrcs();
+      const base = srcs.size > 0 ? mediaBaseUrl() : '';
+      for (const src of srcs) {
+        const entry = cache.get(src);
+        if (!entry) continue;
+        const resolved = base ? resolveDocumentImageUrl(src, base) : '';
+        const resolvedKey = resolved && resolved !== src ? resolved : '';
+        // A descriptor (raw src / alias) or its base-resolved URL already covers this image:
+        // skip the document-image resource entirely so it cannot shadow or duplicate it.
+        if (reservedDescriptorKeys.has(src)) continue;
+        if (resolvedKey && resolvedDescriptorKeys.has(resolvedKey)) continue;
+        const resource = docResourceFor(src, src, entry);
         if (!resource) continue;
-        if (!prepareResourceForRuntime(resource, key)) continue;
-        if (insertOwnedResource(target, key, resource)) resourceStats.syncedDoc += 1;
-        const resolved = resolveDocumentImageUrl(key, base);
-        if (resolved && resolved !== key && !reservedDescriptorKeys.has(resolved)) {
-          if (insertOwnedResource(target, resolved, resource)) resourceStats.syncedDoc += 1;
+        if (!prepareResourceForRuntime(resource, src)) continue;
+        keepDoc.add(src);
+        if (insertOwnedResource(target, src, resource, 'doc')) resourceStats.syncedDoc += 1;
+        if (resolvedKey) {
+          keepDoc.add(resolvedKey);
+          if (insertOwnedResource(target, resolvedKey, resource, 'doc')) resourceStats.syncedDoc += 1;
         }
       }
+    }
+    // Prune boot-owned document-image keys whose <img src> left the live document (vnode's
+    // imageCache is append-only, so kept entries would otherwise accumulate forever).
+    for (const key of [...ownedResourceKinds.keys()]) {
+      if (ownedResourceKinds.get(key) !== 'doc') continue;
+      if (keepDoc.has(key)) continue;
+      if (resourceTargetDelete(target, key)) resourceStats.removed += 1;
+      ownedResourceKinds.delete(key);
+      syncedResources.delete(key);
     }
   }
 
@@ -1329,8 +1494,18 @@ export function createAirGameBoot(input = {}) {
         decodedTotal: svgDecodedTotal,
         failedTotal: svgFailedTotal,
         lastError: lastSvgError,
+        // M566 populates resourceMap for lookup consumers; the AIR1 render plan does not
+        // emit image quads for inline <svg> nodes yet (tracked as a finding).
+        renderPlanSupported: false,
       },
       gatedFrames: stats.mediaGatedFrames,
+      baseUrl: {
+        url: cachedMediaBaseReady ? cachedMediaBaseUrlValue : null,
+        cached: cachedMediaBaseReady === true,
+        resolves: mediaBaseUrlResolves,
+        liveDocImages: liveDocImageSrcs.size,
+        scanPending: liveDocImageScanNeeded === true,
+      },
       resourceMap: {
         size: resourceTargetSize(runtimeResourceMap),
         syncedSvg: resourceStats.syncedSvg,
@@ -1372,6 +1547,8 @@ export function createAirGameBoot(input = {}) {
     if (result && result.records && result.records.length > 0) {
       markAssemblyDirtyRecords(result.records);
       svgRefreshNeeded = true;
+      if (recordsTouchDocImages(result.records)) liveDocImageScanNeeded = true;
+      if (recordsMayChangeMediaBase(result.records)) invalidateMediaBaseUrlCache();
     }
     return result;
   }
@@ -2061,6 +2238,12 @@ export function createAirGameBoot(input = {}) {
     svgEnsurePromises = new Map();
     svgEnsureRejected.clear();
     svgScanRoot = null;
+    svgStyleBridge = null;
+    liveDocImageScanNeeded = true;
+    liveDocImageSrcs = new Set();
+    ownedResourceKinds.clear();
+    syncedResources.clear();
+    invalidateMediaBaseUrlCache();
     bootTexturePageNext = 0;
     bootTexturePages.clear();
     if (docImageLoader) {
@@ -2316,6 +2499,8 @@ export function createAirGameBoot(input = {}) {
       throw airWebBootError(CODES.SCRIPT_ERROR, `air-web-boot: script execution failed: ${errorMessage(err)}`, { cause: err });
     }
     checkDisposed('scripts');
+    // Scripts may add or mutate a <base href>; recompute the cached document base lazily.
+    invalidateMediaBaseUrlCache();
     boot.scriptSummary = scriptSummary;
     for (const rec of (webhost.errors || [])) {
       pushError({
@@ -2387,7 +2572,9 @@ export function createAirGameBoot(input = {}) {
     boot.cssSources = cssSources.map((s) => ({ ...s }));
     boot.cssTexts = cssTexts.slice();
     boot.scriptElements = collectScriptEntries(doc);
-    refreshSvgResources(true);
+    // Register/scan inline SVG nodes now; decoding is deferred to the post-assembly refresh so
+    // the style bridge (live->assembly resolver) is present for the first baked raster.
+    refreshSvgResources(true, true);
 
     // 10. Mode resolution
     detectedMode = detectCanvasMode(doc, backend);

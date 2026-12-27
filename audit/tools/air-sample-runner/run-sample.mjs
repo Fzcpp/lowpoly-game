@@ -581,9 +581,31 @@ export function buildSampleReport(captured = {}, options = {}) {
   }
 
   const screenshotBytes = cap.screenshotBytes instanceof Uint8Array ? cap.screenshotBytes : null;
+  const shotMeta = isObjectLike(cap.screenshot) ? cap.screenshot : {};
+  const screenshotVia = typeof cap.screenshotVia === 'string'
+    ? cap.screenshotVia
+    : (typeof shotMeta.via === 'string' ? shotMeta.via : null);
+  const attemptsRaw = Number(cap.screenshotAttempts !== undefined ? cap.screenshotAttempts : shotMeta.attempts);
+  const screenshotAttempts = Number.isFinite(attemptsRaw) && attemptsRaw > 0 ? Math.trunc(attemptsRaw) : 0;
+  const errorsSource = Array.isArray(cap.screenshotErrors)
+    ? cap.screenshotErrors
+    : (Array.isArray(shotMeta.errors) ? shotMeta.errors : []);
+  const screenshotErrors = errorsSource.slice(0, 8).map((entry) => String(entry).slice(0, 240));
   const screenshot = screenshotBytes && screenshotBytes.byteLength > 0
-    ? { present: true, byteLength: screenshotBytes.byteLength }
-    : { present: false, byteLength: 0 };
+    ? {
+      present: true,
+      byteLength: screenshotBytes.byteLength,
+      via: screenshotVia,
+      attempts: screenshotAttempts,
+      errors: screenshotErrors,
+    }
+    : {
+      present: false,
+      byteLength: 0,
+      via: screenshotVia,
+      attempts: screenshotAttempts,
+      errors: screenshotErrors,
+    };
   if (!screenshot.present) {
     reasons.push('screenshot missing or empty (fail-closed)');
     failures.push('screenshot');
@@ -715,6 +737,7 @@ export async function captureSampleInChrome(options, deps = {}) {
     sample: null,
     probe: null,
     screenshotBytes: null,
+    screenshot: null,
     consoleMessages: [],
     pageErrors: [],
     chromeVersion: null,
@@ -878,14 +901,30 @@ export async function captureSampleInChrome(options, deps = {}) {
     partial.probe = probe;
 
     // Screenshot after a compositor-presented frame (retry + canvas toDataURL fallback).
+    // Capture provenance (`via`, `attempts`, `errors`) travels into the report so a fallback
+    // rescue or a fail-closed empty capture is auditable instead of silently swallowed.
     let screenshotBytes = null;
+    let screenshotMeta = { via: null, attempts: 0, errors: [] };
     try {
       const shot = await captureSampleScreenshot(cdp, sessionId);
       screenshotBytes = shot && shot.bytes instanceof Uint8Array && shot.bytes.byteLength > 0 ? shot.bytes : null;
-    } catch {
+      if (shot && typeof shot === 'object') {
+        screenshotMeta = {
+          via: typeof shot.via === 'string' ? shot.via : null,
+          attempts: typeof shot.attempts === 'number' && Number.isFinite(shot.attempts) ? shot.attempts : 0,
+          errors: Array.isArray(shot.errors) ? shot.errors.slice(0, 8) : [],
+        };
+      }
+    } catch (err) {
       screenshotBytes = null;
+      screenshotMeta = {
+        via: null,
+        attempts: 0,
+        errors: [err && err.message ? String(err.message) : String(err)],
+      };
     }
     partial.screenshotBytes = screenshotBytes;
+    partial.screenshot = screenshotMeta;
 
     // Re-poll the live sample after the screenshot wait so post-ready runtime failures
     // (e.g. a game loop that throws on a later frame) are collected before the report.
@@ -914,6 +953,7 @@ export async function captureSampleInChrome(options, deps = {}) {
       sample,
       probe,
       screenshotBytes,
+      screenshot: screenshotMeta,
       consoleMessages,
       pageErrors,
       timedOut,
@@ -928,6 +968,7 @@ export async function captureSampleInChrome(options, deps = {}) {
           sample: partial.sample ?? err.partial.sample ?? null,
           probe: partial.probe ?? err.partial.probe ?? null,
           screenshotBytes: partial.screenshotBytes ?? err.partial.screenshotBytes ?? null,
+          screenshot: partial.screenshot ?? err.partial.screenshot ?? null,
           consoleMessages: partial.consoleMessages.length ? [...partial.consoleMessages] : (err.partial.consoleMessages || []),
           pageErrors: partial.pageErrors.length ? [...partial.pageErrors] : (err.partial.pageErrors || []),
           chromeVersion: partial.chromeVersion ?? err.partial.chromeVersion ?? null,
@@ -1062,6 +1103,7 @@ export async function runSample(options = {}, deps = {}) {
       sample: (captured && captured.sample) || null,
       probe: (captured && captured.probe) || null,
       screenshotBytes: screenshotBytesOut,
+      screenshot: (captured && captured.screenshot) || null,
       consoleMessages: (captured && captured.consoleMessages) || [],
       pageErrors: (captured && captured.pageErrors) || [],
       timedOut: captured && captured.timedOut === true,
@@ -1077,6 +1119,7 @@ export async function runSample(options = {}, deps = {}) {
       sample: partial.sample || null,
       probe: partial.probe || null,
       screenshotBytes: partial.screenshotBytes || null,
+      screenshot: partial.screenshot || null,
       consoleMessages: Array.isArray(partial.consoleMessages) ? partial.consoleMessages : [],
       pageErrors: Array.isArray(partial.pageErrors) ? partial.pageErrors : [],
       timedOut: partial.timedOut === true,

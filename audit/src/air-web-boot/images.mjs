@@ -19,6 +19,12 @@
  * data URL decoder and rasterized through `env.createImageBitmap` (Blob when `env.Blob` exists),
  * then `platform.decodeImage`, then `env.decodeImage`, normalizing to `{ image, width, height }`.
  *
+ * `createLiveSvgStyleBridge({ getResolver, mapNode, getResolveOptions })` returns the lazy
+ * `resolveStyle` object passed to air-svg's registry: live SVG nodes are mapped to their
+ * paired assembly nodes and resolved through the current assembly StyleResolver (cascade
+ * fill / stroke / color / opacity and reset reads included), returning null before the
+ * assembly exists.
+ *
  * Resource-map helpers: `seedBootResourceMap` snapshots a user `options.resourceMap`
  * (Map / array-like / plain object) into a fresh live Map; `resourceTargetHas/Set/Delete/Size`
  * read and write either a Map or a plain object target (the assembly creates a merged plain
@@ -419,6 +425,127 @@ export function createSvgImageDecoder(options = {}) {
 
   decodeSvgImage.getStats = () => ({ ...stats });
   return decodeSvgImage;
+}
+
+/**
+ * Create the lazy `resolveStyle` bridge for air-svg's registry so inline SVG styles come from
+ * the live document's computed cascade.
+ *
+ * The registry scans the live document, while the AIR1 assembly StyleResolver resolves the
+ * paired assembly document, so the bridge translates each live node through `mapNode`
+ * (doc-sync pairing) before delegating to the current assembly resolver. The returned object
+ * matches air-svg's resolver-object shape:
+ *   - `resolveNode(liveNode)` resolves the paired assembly node and returns its StyleRecord;
+ *   - `_cache` is a Map (required by air-svg's resolver-entry reader) whose `get(liveNode)`
+ *     lazily resolves and returns the assembly resolver cache entry (`effective` declarations
+ *     drive cascade fill / stroke / color / opacity and reset reads);
+ *   - `_rules` exposes the assembly resolver rules for cascade candidate / reset reads.
+ * Before the assembly exists (or when a stub assembly has no style resolver) every lookup
+ * returns null, so the registry falls back to inline style / presentation attributes only and
+ * `refresh()` recomputes signatures (version bump) once the resolver appears.
+ */
+export function createLiveSvgStyleBridge(options = {}) {
+  const opts = isObjectLike(options) ? options : {};
+  const getResolver = typeof opts.getResolver === 'function' ? opts.getResolver : () => null;
+  const mapNode = typeof opts.mapNode === 'function' ? opts.mapNode : (node) => node;
+  const getResolveOptions = typeof opts.getResolveOptions === 'function' ? opts.getResolveOptions : () => undefined;
+  const resolveLiveStyle = typeof opts.resolveLiveStyle === 'function' ? opts.resolveLiveStyle : null;
+
+  function currentResolver() {
+    let resolver = null;
+    try { resolver = getResolver(); } catch { resolver = null; }
+    if (!resolver || (typeof resolver !== 'object' && typeof resolver !== 'function')) return null;
+    return typeof resolver.resolveNode === 'function' ? resolver : null;
+  }
+
+  function mapPaired(liveNode) {
+    if (!liveNode || typeof liveNode !== 'object') return null;
+    let mapped;
+    try { mapped = mapNode(liveNode); } catch { mapped = null; }
+    return mapped && typeof mapped === 'object' ? mapped : null;
+  }
+
+  function resolveOptions() {
+    let value;
+    try { value = getResolveOptions(); } catch { value = undefined; }
+    return isObjectLike(value) ? value : undefined;
+  }
+
+  function cachedEntry(resolver, asmNode) {
+    const cache = resolver ? resolver._cache : null;
+    if (!cache || typeof cache.get !== 'function') return undefined;
+    try {
+      const entry = cache.get(asmNode);
+      return entry === null || entry === undefined ? undefined : entry;
+    } catch {
+      return undefined;
+    }
+  }
+
+  // Prefer the injected live-style hook (boot wires doc-sync's refreshLiveStyle, which
+  // invalidates stale resolver entries for dirty nodes before resolving); fall back to a
+  // direct resolver call when the hook is absent or returns nothing.
+  function resolveRecord(liveNode, resolver, asmNode, options) {
+    if (resolveLiveStyle) {
+      try {
+        const record = resolveLiveStyle(liveNode, resolver, options);
+        if (record !== null && record !== undefined) return record;
+      } catch {
+        // Fall through to the direct resolver call.
+      }
+    }
+    try {
+      const record = resolver.resolveNode(asmNode, options);
+      return record === null || record === undefined ? null : record;
+    } catch {
+      return null;
+    }
+  }
+
+  function resolveEntry(liveNode) {
+    const resolver = currentResolver();
+    if (!resolver) return undefined;
+    const asmNode = mapPaired(liveNode);
+    if (!asmNode) return undefined;
+    const record = resolveRecord(liveNode, resolver, asmNode, resolveOptions());
+    if (!record) return undefined;
+    return cachedEntry(resolver, asmNode);
+  }
+
+  class LiveResolverEntryCache extends Map {
+    get(liveNode) {
+      const entry = resolveEntry(liveNode);
+      if (entry !== undefined) super.set(liveNode, entry);
+      return entry;
+    }
+
+    has(liveNode) {
+      return this.get(liveNode) !== undefined;
+    }
+  }
+
+  const entryCache = new LiveResolverEntryCache();
+
+  return {
+    get _rules() {
+      const resolver = currentResolver();
+      return resolver && Array.isArray(resolver._rules) ? resolver._rules : [];
+    },
+    get _cache() {
+      return entryCache;
+    },
+    resolveNode(liveNode) {
+      const resolver = currentResolver();
+      if (!resolver) return null;
+      const asmNode = mapPaired(liveNode);
+      if (!asmNode) return null;
+      const record = resolveRecord(liveNode, resolver, asmNode, resolveOptions());
+      if (record === null || record === undefined) return null;
+      const entry = cachedEntry(resolver, asmNode);
+      if (entry !== undefined) entryCache.set(liveNode, entry);
+      return record;
+    },
+  };
 }
 
 /**
