@@ -1021,6 +1021,7 @@ export function formatSampleHelp() {
     '  --steps-timeout-ms <ms>  Overall scripted-steps wall budget (default: 120000; per-step waits clamp to [0,120000])',
     '  --step-screenshot-settle-ms <ms> Wall settle before step screenshot checkpoints, fast path only (M978; default: 50; per-step settleMs overrides, bounded [0,10000])',
     '                           Step health is reported additively as report.steps / report.checkpoints / report.stepsPass (null when no steps ran); report.pass still reflects capture health only',
+    '                           eval steps: document = game virtual document, bare getComputedStyle = game virtual getComputedStyle, window = host (use bare getComputedStyle(el) or gameWindow.getComputedStyle(el) for virtual elements)',
     'Exit codes: 0 = sample ready, 1 = FAIL (fail-closed), 2 = usage/config refusal.',
   ].join('\n');
 }
@@ -2237,6 +2238,14 @@ export const STEP_SELECTOR_EXPRESSION = [
 // values pass through unchanged. The expression source is staged on
 // `window.__airSampleStepEvalExpr` so the generated function text carries
 // only fixed wrapper code (quote-safe for arbitrary user expressions).
+// M1067: bare `getComputedStyle` is shadowed by a wrapper parameter bound to
+// the game virtual window's `getComputedStyle` (falling back to
+// `boot.webhost.getComputedStyle` / `computedStyleService.getComputedStyle`
+// when `boot.window.getComputedStyle` is absent). Host `window` and
+// `globalThis` stay untouched, so `window.__airSample` reads keep working
+// and `window.getComputedStyle(...)` is never silently rebound; pass
+// `gameWindow.getComputedStyle(...)` (or bare `getComputedStyle(...)`) for
+// virtual elements explicitly.
 export const STEP_EVAL_WRAPPER_EXPRESSION = [
   // No outer JSON.stringify: the IIFE is async, so stringifying would
   // serialise the Promise itself to '{}'. CDP awaitPromise resolves the
@@ -2250,6 +2259,19 @@ export const STEP_EVAL_WRAPPER_EXPRESSION = [
   '  if (!doc && boot && boot.webhost && boot.webhost.window && boot.webhost.window.document) doc = boot.webhost.window.document;',
   '  if (!doc) doc = window.document;',
   '  const win = gameWindow;',
+  '  function pickVirtualGetComputedStyle() {',
+  '    if (gameWindow && typeof gameWindow.getComputedStyle === "function") return gameWindow.getComputedStyle.bind(gameWindow);',
+  '    if (boot && boot.webhost && typeof boot.webhost.getComputedStyle === "function") return boot.webhost.getComputedStyle.bind(boot.webhost);',
+  '    if (boot && boot.webhost && boot.webhost.computedStyleService && typeof boot.webhost.computedStyleService.getComputedStyle === "function") return boot.webhost.computedStyleService.getComputedStyle.bind(boot.webhost.computedStyleService);',
+  '    if (doc && doc.defaultView && typeof doc.defaultView.getComputedStyle === "function") return doc.defaultView.getComputedStyle.bind(doc.defaultView);',
+  '    return null;',
+  '  }',
+  '  const virtualGetComputedStyle = pickVirtualGetComputedStyle();',
+  '  function gameGetComputedStyle(el, pseudo) {',
+  '    if (virtualGetComputedStyle) return virtualGetComputedStyle(el, pseudo);',
+  '    if (typeof window.getComputedStyle === "function") return window.getComputedStyle(el, pseudo);',
+  '    throw new TypeError("no getComputedStyle available in page");',
+  '  }',
   '  function summarizeElement(el) {',
   '    try {',
   '      const cn = el.className;',
@@ -2267,8 +2289,8 @@ export const STEP_EVAL_WRAPPER_EXPRESSION = [
   '    try { return (typeof v.tagName === "string" && v.tagName.length > 0) || v.nodeType === 1; } catch (e) { return false; }',
   '  }',
   '  try {',
-  '    const fn = new Function("boot", "document", "gameWindow", "win", "return (" + window.__airSampleStepEvalExpr + "\\n);");',
-  '    let value = fn(boot, doc, gameWindow, win);',
+  '    const fn = new Function("boot", "document", "gameWindow", "win", "getComputedStyle", "return (" + window.__airSampleStepEvalExpr + "\\n);");',
+  '    let value = fn(boot, doc, gameWindow, win, gameGetComputedStyle);',
   '    if (value && (typeof value === "object" || typeof value === "function") && typeof value.then === "function") {',
   '      value = await value;',
   '    }',
@@ -2371,7 +2393,11 @@ function stepButtonsFor(actionType, button, explicitButtons) {
  * per-step `settleMs` → `ctx.stepScreenshotSettleMs` →
  * `DEFAULT_STEP_SCREENSHOT_SETTLE_MS` 50). `eval` steps run through
  * `STEP_EVAL_WRAPPER_EXPRESSION` (game-document binding, element-result
- * summaries, page throws as `ok:false` records).
+ * summaries, page throws as `ok:false` records). Bare `getComputedStyle`
+ * inside `eval` resolves to the game virtual window's `getComputedStyle`
+ * (M1067); `window` stays host so `window.getComputedStyle` is still host's
+ * (use bare `getComputedStyle(el)` or `gameWindow.getComputedStyle(el)`
+ * for virtual elements).
  *
  * M998: `advance` steps run `STEP_ADVANCE_EXPRESSION` (plan staged on
  * `window.__airSampleStepAdvance` / `...Until`): the page pump pauses the
