@@ -199,6 +199,57 @@ test('matching json requests share one record: inference, explicit attribute and
   env.host.dispose();
 });
 
+test('conflicting dynamic request against a failed JS record reports the type conflict, same-type reuses the cached failure', async () => {
+  const env = await runHtml(scriptForModule([
+    "window.__p = import('./bad.js').then(() => { window.__firstBad = true; }, () => {}).then(() =>",
+    "  import('./bad.js', { with: { type: 'json' } }).then(() => { window.__bad = true; }, (e) => {",
+    '    window.__conflict = { name: e.name, code: e.code, message: e.message, dependencyUrl: e.dependencyUrl, importerUrl: e.importerUrl, specifier: e.specifier };',
+    "    return import('./bad.js');",
+    '  }).then(() => { window.__sameTypeBad = true; }, (e) => {',
+    '    window.__cached = { code: e.code, message: e.message };',
+    '  }));',
+  ].join('\n')), {
+    'https://example.com/app/bad.js': "throw new Error('eval boom');",
+  });
+  assert.equal(env.win.__firstBad, undefined);
+  assert.equal(env.win.__bad, undefined);
+  assert.equal(env.win.__sameTypeBad, undefined);
+  assert.deepEqual({ ...env.win.__conflict }, {
+    name: 'TypeError',
+    code: MODULE_ERROR_CODES.SYNTAX,
+    message: 'Module "https://example.com/app/bad.js" is not of type "json"',
+    dependencyUrl: 'https://example.com/app/bad.js',
+    importerUrl: 'https://example.com/app/index.html',
+    specifier: './bad.js',
+  });
+  assert.equal(env.win.__cached.code, MODULE_ERROR_CODES.EVALUATE);
+  assert.match(env.win.__cached.message, /failed to evaluate: eval boom/);
+  assert.equal(env.loaded.filter((entry) => entry.url === 'https://example.com/app/bad.js').length, 1);
+  env.host.dispose();
+});
+
+test('conflicting dynamic JS request against a failed JSON-parse record reports the already-loaded-as-JSON conflict', async () => {
+  const env = await runHtml(scriptForModule([
+    "window.__p = import('./broken.js', { with: { type: 'json' } }).then(() => { window.__firstBad = true; }, () => {}).then(() =>",
+    "  import('./broken.js').then(() => { window.__bad = true; }, (e) => {",
+    '    window.__conflict = { name: e.name, code: e.code, message: e.message, dependencyUrl: e.dependencyUrl, importerUrl: e.importerUrl, specifier: e.specifier };',
+    '  }));',
+  ].join('\n')), {
+    'https://example.com/app/broken.js': '{invalid json',
+  });
+  assert.equal(env.win.__firstBad, undefined);
+  assert.equal(env.win.__bad, undefined);
+  const err = { ...env.win.__conflict };
+  assert.equal(err.name, 'TypeError');
+  assert.equal(err.code, MODULE_ERROR_CODES.SYNTAX);
+  assert.match(err.message, /Module "https:\/\/example\.com\/app\/broken\.js" was already loaded as a JSON module and cannot be imported as JavaScript/);
+  assert.equal(err.dependencyUrl, 'https://example.com/app/broken.js');
+  assert.equal(err.importerUrl, 'https://example.com/app/index.html');
+  assert.equal(err.specifier, './broken.js');
+  assert.equal(env.loaded.filter((entry) => entry.url === 'https://example.com/app/broken.js').length, 1);
+  env.host.dispose();
+});
+
 test('module script entry for a URL already loaded as JSON reports a module-syntax conflict', async () => {
   const env = await runHtml([
     scriptForModule("const ns = await import('./data.js', { with: { type: 'json' } }); window.__json = ns.default.a;"),

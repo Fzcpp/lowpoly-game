@@ -132,7 +132,12 @@
  *   evaluator's own concern: an evaluator that cannot perform dynamic imports
  *   surfaces its own error (for example vm's
  *   ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING) through the classic 'evaluate' error
- *   report, and later scripts still run unless stopOnError is set.
+ *   report, and later scripts still run unless stopOnError is set. Once the
+ *   host is disposed (the runner's `isDisposed` predicate, when supplied,
+ *   reports true), the classic bridge and module dynamic imports reject with
+ *   a structured MODULE_EVALUATE_ERROR ("host has been disposed") instead of
+ *   fetching or evaluating modules into the disposed host; an import already
+ *   executing is not cancelled, but no new fetch or evaluation starts.
  * - A URL record is committed to one module type (JavaScript, or JSON when
  *   requested with `type: "json"` or inferred from a `.json` pathname). A later
  *   import of the same URL with a conflicting type is rejected instead of
@@ -424,6 +429,9 @@ function failureAttributedToEntry(err, entryUrl) {
  * @param {(input: object) => object} context.reportError host error reporter (returns error record)
  * @param {Function} [context.defaultEvaluator]
  * @param {Function} [context.defaultLoadBytes]
+ * @param {(() => boolean)} [context.isDisposed] reports host disposal; once
+ *   true, dynamic imports (classic bridge and module `import()`) reject with
+ *   a structured MODULE_EVALUATE_ERROR instead of fetching/evaluating
  */
 export function createScriptRunner(context) {
   const ctx = context && typeof context === 'object' ? context : {};
@@ -436,6 +444,7 @@ export function createScriptRunner(context) {
   const reportError = typeof ctx.reportError === 'function' ? ctx.reportError : () => null;
   const defaultEvaluator = typeof ctx.defaultEvaluator === 'function' ? ctx.defaultEvaluator : null;
   const defaultLoadBytes = typeof ctx.defaultLoadBytes === 'function' ? ctx.defaultLoadBytes : null;
+  const isDisposed = typeof ctx.isDisposed === 'function' ? ctx.isDisposed : null;
 
   function resolveLoader(runOptions) {
     for (const candidate of [runOptions.loadBytes, runOptions.loadScript, runOptions.fetchBytes]) {
@@ -813,6 +822,7 @@ export function createScriptRunner(context) {
     }
 
     async function loadDynamicSourceModule(specifier, importerUrl, importerRecord, ownerContext) {
+      if (hostDisposed()) throw disposedDynamicImportError(specifier, importerUrl, importerRecord);
       const importer = typeof importerUrl === 'string' && importerUrl.length > 0
         ? importerUrl
         : (importerRecord && importerRecord.url ? importerRecord.url : '(unknown module)');
@@ -1442,14 +1452,49 @@ export function createScriptRunner(context) {
     }
 
     let dynamicQueue = Promise.resolve();
+
+    function hostDisposed() {
+      if (!isDisposed) return false;
+      try {
+        return isDisposed() === true;
+      } catch {
+        return false;
+      }
+    }
+
+    function disposedDynamicImportError(specifier, importerUrl, importerRecord) {
+      const importer = typeof importerUrl === 'string' && importerUrl.length > 0
+        ? importerUrl
+        : (importerRecord && importerRecord.url ? importerRecord.url : '(unknown module)');
+      let rawSpecifier;
+      try {
+        rawSpecifier = specifier === null || specifier === undefined ? '' : String(specifier);
+      } catch {
+        rawSpecifier = '';
+      }
+      return createModuleError(
+        MODULE_ERROR_CODES.EVALUATE,
+        `Module dynamic import "${rawSpecifier}" imported by ${importer} failed to evaluate: AirWebHost host has been disposed`,
+        {
+          moduleUrl: importer,
+          importerUrl: importer,
+          specifier: rawSpecifier === '' ? undefined : rawSpecifier,
+        },
+      );
+    }
+
     function enqueueDynamicImport(specifier, importerUrl, importerRecord, ownerContext, options) {
-      const run = () => loadDynamicModuleNow(specifier, importerUrl, importerRecord, ownerContext, options);
+      const run = () => {
+        if (hostDisposed()) throw disposedDynamicImportError(specifier, importerUrl, importerRecord);
+        return loadDynamicModuleNow(specifier, importerUrl, importerRecord, ownerContext, options);
+      };
       const result = dynamicQueue.then(run, run);
       dynamicQueue = result.catch(() => undefined);
       return result;
     }
 
     async function loadDynamicModule(specifier, importerUrl, importerRecord, ownerContext, options) {
+      if (hostDisposed()) throw disposedDynamicImportError(specifier, importerUrl, importerRecord);
       return enqueueDynamicImport(specifier, importerUrl, importerRecord, ownerContext, options);
     }
 
@@ -1488,6 +1533,7 @@ export function createScriptRunner(context) {
       });
       const edge = { specifier: rawSpecifier, url: targetUrl };
       if (dep.state === 'evaluated' && dep.namespace) return dep.namespace;
+      if (hostDisposed()) throw disposedDynamicImportError(specifier, importer, importerRecord);
       if (dep.state === 'failed') throw moduleDependencyFailure(dep, importerRecord, edge);
       try {
         if (dep.state === 'new') {
@@ -1499,6 +1545,7 @@ export function createScriptRunner(context) {
         }
         await visitModuleGraph(dep, ownerContext ? ownerContext.index : null);
         validateModuleLinks(dep, new Set());
+        if (hostDisposed()) throw disposedDynamicImportError(specifier, importer, importerRecord);
         const graphContext = ownerContext && ownerContext.entryRecord
           ? ownerContext
           : { index: ownerContext ? ownerContext.index : null, entryRecord: dep, entryMeta: {}, evaluatedOrder: [] };
