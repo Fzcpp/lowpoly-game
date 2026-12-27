@@ -29,10 +29,12 @@
  *   wx 宿主的 `createCanvas()` 首次调用返回屏幕画布，字形栅格化须优先
  *   `wx.createOffscreenCanvas()`（见 browser-glyph-rasterizer）。
  * - 错误形状统一（M632）：`fetchBytes` 的 fs/env.fetch/arrayBuffer 失败与
- *   `decodeImage` 的 fetch/blob/arrayBuffer/createImageBitmap 失败一律包成
- *   `BrowserHost: fetch failed for <url>: <msg>` / `BrowserHost: decodeImage ...`
- *   并保留 `.cause`；wx fs 的 `{errMsg,errCode}` 形状经 `describeError` 读出
- *   （不直接读 `err.message`，否则真实 wx 抛错会变成 `[object Object]`）。
+ *   `decodeImage` 的 fetch/blob/arrayBuffer/createImageBitmap/env.decodeImage
+ *   钩子失败一律包成 `BrowserHost: fetch failed for <url>: <msg>` /
+ *   `BrowserHost: decodeImage ...` 并保留 `.cause`（M648 补钩子腿与 nullish
+ *   response 腿）；wx fs 的 `{errMsg,errCode}` 形状经 `describeError` 读出
+ *   （不直接读 `err.message`，否则真实 wx 抛错会变成 `[object Object]`），
+ *   数值与字符串 `errCode` 均保留（M648：垫片自身用 `WX_SHIM_*` 字符串码）。
  *   `decodeImage` 要求宽高为正数（0 尺寸视为解码失败）。
  * - `onResize` 后端选择：ResizeObserver → window resize → wx.onWindowResize；
  *   RO 构造/observe 抛错回退下一后端，全部失败才抛首个 RO 错误。
@@ -40,7 +42,12 @@
  * - `host.dispose()`（M632，非契约方法，叠加于 13 方法之上）：取消本宿主
  *   `requestFrame` 发出的帧、解除全部 `onInput`/`onResize` 订阅、清空字形
  *   缓存；幂等，dispose 后订阅/取帧 fail-fast。`air-web-boot` 的 teardown
- *   已按 `dispose()`/`close()` 探测形状，此方法会被自动拾取。
+ *   已按 `dispose()`/`close()` 探测形状，此方法会被自动拾取。调用方回调
+ *   原样传入宿主 rAF（恒等性契约），已触发的帧 id 留在跟踪集中至
+ *   cancel/dispose，长驻宿主的帧 id 集随帧数线性增长（M648 登记）。
+ * - `createDocumentShim()` 无工厂时 fail-fast（M648 仅补错误提示）：真实虚拟
+ *   文档工厂在 air-vnode（`createDocument`/`createVirtualDocument`），由宿主
+ *   入口经参数或 `env.createDocument` 注入；本模块不直接依赖 air-vnode。
  */
 
 import { AUDIT_GLOBAL_NAME } from '../air-contracts/diagnostics-contract.mjs';
@@ -233,11 +240,22 @@ function withCause(error, cause) {
   return error;
 }
 
-/** `BrowserHost: fetch failed for <url>: <msg>` (+ ` (errCode N)` for wx fs shapes). */
+/**
+ * `BrowserHost: fetch failed for <url>: <msg>` (+ ` (errCode <code>)` for wx
+ * fs shapes). Accepts numeric errCodes and string codes alike: the wx shim's
+ * own fsError uses `WX_SHIM_*` strings, real wx uses numbers.
+ */
 function wrapFetchError(url, err) {
   let suffix = '';
-  if (err && typeof err === 'object' && typeof err.errCode === 'number' && Number.isFinite(err.errCode)) {
-    suffix = ` (errCode ${err.errCode})`;
+  if (err && typeof err === 'object') {
+    const code = err.errCode;
+    if ((typeof code === 'number' && Number.isFinite(code)) || (typeof code === 'string' && code.length > 0)) {
+      // Avoid duplicating a code already named in the message (shim Errors
+      // embed the code in errMsg but use a separate `code` property).
+      if (!describeError(err).includes(String(code))) {
+        suffix = ` (errCode ${code})`;
+      }
+    }
   }
   return withCause(new Error(`BrowserHost: fetch failed for ${url}: ${describeError(err)}${suffix}`), err);
 }
@@ -509,7 +527,13 @@ export function createBrowserHost(env, options) {
       throw new TypeError('BrowserHost.decodeImage requires a URL string or binary bytes');
     }
     if (typeof env.decodeImage === 'function') {
-      return normalizeDecoded(await env.decodeImage(srcOrBytes));
+      let hooked;
+      try {
+        hooked = await env.decodeImage(srcOrBytes);
+      } catch (err) {
+        throw wrapDecodeError(`env.decodeImage failed for ${isUrl ? srcOrBytes : 'binary input'}`, err);
+      }
+      return normalizeDecoded(hooked);
     }
     if (typeof env.createImageBitmap !== 'function') {
       // wx 宿主兜底：URL 经 wx.createImage 解码（字节输入无 URL 可设，仍 fail-fast；
@@ -531,7 +555,9 @@ export function createBrowserHost(env, options) {
       } catch (err) {
         throw wrapDecodeError(`fetch failed for ${srcOrBytes}`, err);
       }
-      if (!res) throw new Error(`BrowserHost: decodeImage fetch failed for ${srcOrBytes}`);
+      if (!res) {
+        throw wrapDecodeError(`fetch failed for ${srcOrBytes}`, 'env.fetch resolved without a response');
+      }
       if (res.ok === false) {
         throw new Error(`BrowserHost: decodeImage fetch failed (${res.status}) for ${srcOrBytes}`);
       }
@@ -586,7 +612,7 @@ export function createBrowserHost(env, options) {
     } catch (err) {
       throw wrapFetchError(url, err);
     }
-    if (!res) throw new Error(`BrowserHost: fetch failed for ${url}`);
+    if (!res) throw wrapFetchError(url, 'env.fetch resolved without a response');
     // ok === false 一律失败（含带 arrayBuffer 的真实 404/500 Response）；
     // 仅 ok 缺失（undefined，wx 风格非标准 Response）不判失败。
     if (res.ok === false) throw new Error(`BrowserHost: fetch failed (${res.status}) for ${url}`);
@@ -771,7 +797,7 @@ export function createBrowserHost(env, options) {
       ? env.createDocument
       : createDocumentFn;
     if (typeof factory !== 'function') {
-      throw new TypeError('BrowserHost.createDocumentShim requires the injected document factory function');
+      throw new TypeError('BrowserHost.createDocumentShim requires the injected document factory function (pass createDocumentShim(factory) or set env.createDocument)');
     }
     return factory(host);
   }

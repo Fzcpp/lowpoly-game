@@ -9,6 +9,11 @@
  * 屏幕画布，见 platform/wx/wx-env.mjs）；其不存在时才退 `wx.createCanvas()`，
  * 此时当前调用方均先经 getWebGL2Context() 取过屏幕画布，隔离栅格化安全；
  * 独立使用本栅格化器且宿主无 createOffscreenCanvas 时须留意此顺序。
+ * `env.createCanvas()` 腿（M648）：若其返回的 canvas 自报屏幕身份
+ * （`kind === 'screen'` 或 `_isScreen === true`，即 platform/wx ShimCanvas
+ * 形态）且 `wx.createOffscreenCanvas` 可用，则丢弃该屏幕画布改走 offscreen
+ * 腿——屏幕画布不得被当作字形栅格面改尺寸/绘字。未自报身份的 env 工厂
+ * 结果按既有顺序原样采用（浏览器注入工厂不受影响）。
  *
  * 位图约定：
  * - 每个字形位图是正方形 cell + 四周 padding：width = height = ceil(sizePx) + 2 * padding；
@@ -87,6 +92,15 @@ export function createGlyphRasterizer(options = {}) {
         canvas = doc.createElement('canvas');
       } else if (typeof env.createCanvas === 'function') {
         canvas = env.createCanvas();
+        // wx 宿主：env.createCanvas 若即 wx.createCanvas，首次调用返回屏幕
+        // 画布。canvas 自报屏幕身份（ShimCanvas 的 kind/_isScreen）且有
+        // offscreen 工厂时，丢弃该画布改走 offscreen 腿，避免改尺寸污染屏幕。
+        const selfReportsScreen = canvas && typeof canvas === 'object'
+          && (canvas.kind === 'screen' || canvas._isScreen === true);
+        if (selfReportsScreen
+          && env.wx && typeof env.wx === 'object' && typeof env.wx.createOffscreenCanvas === 'function') {
+          canvas = env.wx.createOffscreenCanvas({ width, height });
+        }
       } else if (env.wx && typeof env.wx === 'object' && typeof env.wx.createOffscreenCanvas === 'function') {
         canvas = env.wx.createOffscreenCanvas({ width, height });
       } else if (env.wx && typeof env.wx === 'object' && typeof env.wx.createCanvas === 'function') {
