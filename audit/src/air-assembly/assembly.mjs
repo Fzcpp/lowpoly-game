@@ -246,7 +246,17 @@ function sameViewport(a, b) {
 // must stay cheap and side-effect-free: never call `resolveNode` without the
 // current frame viewport (the M953 0x0-viewport cache-poisoning lesson), and
 // prefer read-only peeks (`_lookupSideEntry`, inline style, recovered
-// stylesheet rules) before any single-node refresh. The recovered raw text
+// stylesheet rules) before any single-node refresh. M1002 r2 bounds that
+// refresh: the runtime calls `deps.boxExtrasOf` once per node per frame
+// (per-frame cached) in its build phase, which runs AFTER its style/layout
+// phases — so on ordinary dirty frames the resolver has already recomputed
+// the entry and no refresh fires. The refresh only runs when the entry is
+// still missing at paint time (render-only frames skip style entirely, or
+// a subtree-only resolve pruned it). Each missing node resolves at most once
+// per assembly frame generation (a WeakMap generation stamp), so a frame
+// paints at most N refresh resolves for N missing nodes — linear in the
+// missing set, never re-resolving the same node within one frame. The
+// generation bumps on every `handle.renderFrame` entry. The recovered raw text
 // is re-parsed with the resolver's own `parseFilterList` (values.mjs), so
 // valid chains surface exactly as the resolver would emit them while
 // `none` / invalid values stay `[]`. When the winning declaration is the
@@ -531,10 +541,20 @@ function adaptBackdropFilterExtrasForPaint(extras, resolver, node, pseudo, recov
   try {
     if (extras && typeof extras !== 'object') return extras;
     const existing = extras ? backdropExtrasSafeGet(extras, 'backdropFilter') : { ok: true, value: null };
-    if (existing.ok && Array.isArray(existing.value) && existing.value.length > 0) return extras;
     if (!node || typeof node !== 'object') return extras;
     const isElement = typeof node.tagName === 'string' && node.tagName.length > 0 && node.tagName[0] !== '#';
     if (!isElement) return extras;
+    // M1002 r2: a dirty entry's cached extras predate its invalidation — a
+    // non-empty chain on the record is stale, not proof of the current
+    // computed value, so clean-entry pass-through must not short-circuit it.
+    let entryDirtyForPass = false;
+    try {
+      const passEntry = backdropLookupSideEntry(resolver, node, pseudo);
+      entryDirtyForPass = !!(passEntry && passEntry.dirty === true);
+    } catch {
+      entryDirtyForPass = false;
+    }
+    if (!entryDirtyForPass && existing.ok && Array.isArray(existing.value) && existing.value.length > 0) return extras;
 
     let entry = backdropLookupSideEntry(resolver, node, pseudo);
     // Missing entry (unresolved/pruned, or invalidated before its recompute):
@@ -546,15 +566,29 @@ function adaptBackdropFilterExtrasForPaint(extras, resolver, node, pseudo, recov
     // its batched invalidation (the clip recovery above keeps the same
     // read-only discipline). Dirty entries fall through to the live-inline
     // and stylesheet reads below, then to the proves-absent gate.
+    // M1002 r2: at most one refresh per node per assembly frame generation
+    // (deps.boxExtrasOf is normally called once per node per frame by the
+    // runtime, but a repeated call must not re-resolve). Frames without a
+    // generation stamp (direct unit calls) keep the plain one-shot refresh.
     if (!entry && resolver && typeof resolver === 'object') {
+      let alreadyRefreshed = false;
       try {
-        if (pseudo && typeof resolver.resolvePseudo === 'function') {
-          resolver.resolvePseudo(node, pseudo, { viewport });
-        } else if (!pseudo && typeof resolver.resolveNode === 'function') {
-          resolver.resolveNode(node, { viewport });
+        if (caches && caches.refreshStamp && typeof caches.refreshStamp.get === 'function'
+          && typeof caches.frameGeneration === 'number') {
+          alreadyRefreshed = caches.refreshStamp.get(node) === caches.frameGeneration;
+          if (!alreadyRefreshed) caches.refreshStamp.set(node, caches.frameGeneration);
         }
-      } catch { /* fall through to declaration recovery */ }
-      entry = backdropLookupSideEntry(resolver, node, pseudo);
+      } catch { alreadyRefreshed = false; }
+      if (!alreadyRefreshed) {
+        try {
+          if (pseudo && typeof resolver.resolvePseudo === 'function') {
+            resolver.resolvePseudo(node, pseudo, { viewport });
+          } else if (!pseudo && typeof resolver.resolveNode === 'function') {
+            resolver.resolveNode(node, { viewport });
+          }
+        } catch { /* fall through to declaration recovery */ }
+        entry = backdropLookupSideEntry(resolver, node, pseudo);
+      }
     }
 
     const rules = pseudo ? pseudoRecoveredRules : recoveredRules;
@@ -568,7 +602,17 @@ function adaptBackdropFilterExtrasForPaint(extras, resolver, node, pseudo, recov
     // whose invalidation has not been folded into the side cache yet —
     // the inline text is read straight off the node, so it cannot be
     // staler than the entry).
-    if (raw === null && entry && backdropEntryProvesAbsent(entry) && !pseudo) {
+    // M1002 r2: a dirty entry predates its invalidation, so its raw text (or
+    // its proves-absent snapshot) is stale by construction. Dirty entries
+    // skip both snapshot reads below and fall through to the live-inline /
+    // stylesheet recovery, which reads current declarations off the node.
+    let entryDirty = false;
+    try {
+      entryDirty = !!(entry && entry.dirty === true);
+    } catch {
+      entryDirty = false;
+    }
+    if (raw === null && entry && backdropEntryProvesAbsent(entry) && !entryDirty && !pseudo) {
       const live = backdropDeclarationFromNodeStyle(node) || backdropDeclarationFromAttribute(node);
       if (live === null) return extras;
       raw = live;
@@ -596,14 +640,32 @@ function adaptBackdropFilterExtrasForPaint(extras, resolver, node, pseudo, recov
     // its initial `none`) must not be re-parsed as a filter chain: an
     // inherited value comes from the ancestor chain, everything else
     // CSS-wide means no chain.
+    // M1002 r2: a DIRTY entry's raw text predates its invalidation, and an
+    // `inherit` fold reads the ANCESTOR entry — which a parent inline edit
+    // (the very edit that dirtied this entry via inherit-dirty) has already
+    // staled. When the entry is dirty, prefer the node's own live inline
+    // declaration when it already resolves the keyword (an explicit chain
+    // beats the stale ancestor snapshot); a live `inherit` still resolves
+    // against the ancestor entry, the freshest ancestor read available
+    // without a re-resolve.
     let inherited = false;
     if (raw !== null && raw.trim().toLowerCase() === 'inherit') {
       inherited = true;
-      raw = backdropInheritedRaw(resolver, node, pseudo);
+      let liveInline = null;
+      if (entryDirty && !pseudo) {
+        liveInline = backdropDeclarationFromNodeStyle(node) || backdropDeclarationFromAttribute(node);
+      }
+      if (liveInline !== null && liveInline.trim().toLowerCase() !== 'inherit'
+        && !isCssWideKeywordValue(liveInline)) {
+        raw = liveInline;
+        inherited = false;
+      } else {
+        raw = backdropInheritedRaw(resolver, node, pseudo);
+      }
     } else if (raw !== null && isCssWideKeywordValue(raw)) {
       return extras;
     }
-    if (raw === null && !inherited) {
+    if ((raw === null || entryDirty) && !inherited) {
       if (!pseudo) {
         raw = backdropDeclarationFromNodeStyle(node);
         if (raw === null) raw = backdropDeclarationFromAttribute(node);
@@ -1267,7 +1329,10 @@ export function createAir1RuntimeAssembly(options = {}) {
   // primary cascade.
   let recoveredBackdropRules = [];
   let recoveredPseudoBackdropRules = [];
-  const backdropExtrasCaches = { parseCache: new Map() };
+  // M1002 r2: bound the missing-entry refresh resolves — each node refreshes
+  // at most once per assembly frame generation (stamped in a WeakMap; the
+  // generation bumps per handle.renderFrame). See the adapter header.
+  const backdropExtrasCaches = { parseCache: new Map(), refreshStamp: new WeakMap(), frameGeneration: 0 };
   let styleResolver = null;
   let layoutEngine = null;
   let layoutHooks = null;
@@ -2410,6 +2475,9 @@ export function createAir1RuntimeAssembly(options = {}) {
 
     function renderFrame(timestamp) {
       if (disposed) return { rendered: false, reason: 'disposed' };
+      // M1002 r2: new assembly frame generation bounds missing-entry refresh
+      // resolves in deps.boxExtrasOf to one per node per frame.
+      backdropExtrasCaches.frameGeneration = (backdropExtrasCaches.frameGeneration || 0) + 1;
       if (typeof doc.flushDirtyBatch === 'function' && doc.dirtyPendingCount > 0) {
         doc.flushDirtyBatch();
       }

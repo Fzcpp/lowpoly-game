@@ -2,10 +2,16 @@
 // surface through the assembly `deps.boxExtrasOf` bridge (mirroring the M915
 // clip-path recovery), while `none` / invalid values stay `[]`.
 //
-// Mutation teeth: dropping the recovery adapter in `deps.boxExtrasOf` turns
-// the missing-entry, stale-inherit, and dirty-inline tests red (the resolver
-// alone returns null/`[]` there); widening recovery to invalid values turns
-// the invalid-stays-empty tests red.
+// Mutation teeth (M1002 r2, reviewer-verified): the happy-path tests pass on
+// base because the runtime recomputes entries before paint. The r2 tests
+// below drive the RUNTIME directly with render-only frames (no assembly
+// `handle.renderFrame` flush, no style pass), so the entry stays
+// missing/dirty at paint time and only the assembly adapter can surface the
+// chain. Replacing assembly.mjs with the tower-base version (or inserting an
+// early `return extras` in `adaptBackdropFilterExtrasForPaint`) turns the
+// missing-entry, dirty-inline, and proves-absent-live-inline r2 tests red;
+// widening recovery to invalid values turns the invalid-stays-empty tests
+// red. The perf test bounds missing-entry refresh resolves per frame.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
@@ -266,6 +272,154 @@ test('M1002 clip-path recovery and backdrop recovery compose on one element', as
     assert.equal(background.clipPath.type, 'polygon');
     assert.equal(background.clipPath.points.length, 4);
     assert.deepEqual(background.backdropFilter, [{ type: 'blur', value: 4 }]);
+  } finally {
+    closeHandle(handle);
+  }
+});
+
+test('M1002 r2 missing side entry at paint recovers via current-viewport refresh (render-only frame)', async () => {
+  const { handle, compositeCtxs } = build({
+    html: '<div id="host"><section class="screen" style="width:60px;height:40px;background:#102030"></section><div class="sib" style="width:10px;height:10px;background:#00ff00"></div></div>',
+    cssTexts: ['.screen { backdrop-filter: blur(5px); }'],
+  });
+  try {
+    assert.equal((await handle.ready).ok, true);
+    const plans = capturePlans(handle);
+    assert.equal(handle.renderFrame(10).rendered, true);
+    assert.equal(backdropCounts(plans, compositeCtxs).planBlurs, 1);
+
+    // Entry missing at paint time: a render-only runtime frame skips the
+    // style pass entirely, so nothing recomputes the deleted entry before
+    // deps.boxExtrasOf reads it (the assembly handle.renderFrame flush and
+    // the runtime style pass are both bypassed). Base (no adapter) reads
+    // null here and emits no blur; the adapter refreshes with the current
+    // viewport and recovers the stylesheet chain.
+    const resolver = handle.styleResolver;
+    const el = handle.doc.querySelector('.screen');
+    resolver._cache.delete(el);
+    assert.equal(resolver._lookupSideEntry(el), null, 'screen entry missing at paint');
+    assert.equal(resolver.getBoxExtras(el), null, 'direct resolver read loses the chain');
+    handle.runtime.markRenderOnlyDirty('m1002-r2-missing');
+    plans.length = 0;
+    compositeCtxs.length = 0;
+    const frame = handle.runtime.renderFrame(20);
+    assert.equal(frame.rendered, true);
+    assert.equal(frame.renderOnly, true);
+    const { planBlurs, compositeBlurs, background } = backdropCounts(plans, compositeCtxs);
+    assert.equal(planBlurs, 1, 'refreshed blur reaches the plan');
+    assert.equal(compositeBlurs, 1);
+    assert.deepEqual(background.backdropFilter, [{ type: 'blur', value: 5 }]);
+  } finally {
+    closeHandle(handle);
+  }
+});
+
+test('M1002 r2 dirty side entry with a live inline edit recovers the new chain at paint (render-only frame)', async () => {
+  const { handle, compositeCtxs } = build({
+    html: '<section class="screen" style="width:60px;height:40px;background:#102030"></section>',
+    cssTexts: ['.screen { backdrop-filter: blur(5px); }'],
+  });
+  try {
+    assert.equal((await handle.ready).ok, true);
+    const plans = capturePlans(handle);
+    assert.equal(handle.renderFrame(10).rendered, true);
+    assert.deepEqual(backdropCounts(plans, compositeCtxs).background.backdropFilter, [{ type: 'blur', value: 5 }]);
+
+    // Inline edit + explicit invalidation, then a render-only runtime frame:
+    // the side entry stays dirty (no style pass recomputes it), so the plain
+    // resolver read still serves the pre-edit chain. Only the adapter's live
+    // inline read surfaces blur(9px) at paint time.
+    const resolver = handle.styleResolver;
+    const el = handle.doc.querySelector('.screen');
+    el.style.backdropFilter = 'blur(9px)';
+    resolver.invalidate(el);
+    const entry = resolver._lookupSideEntry(el);
+    assert.ok(entry && entry.dirty === true, 'entry dirty at paint');
+    assert.deepEqual(resolver.getBoxExtras(el).backdropFilter, [{ type: 'blur', value: 5 }],
+      'plain resolver read is stale');
+    handle.runtime.markRenderOnlyDirty('m1002-r2-dirty-inline');
+    plans.length = 0;
+    compositeCtxs.length = 0;
+    const frame = handle.runtime.renderFrame(20);
+    assert.equal(frame.rendered, true);
+    assert.equal(frame.renderOnly, true);
+    const { planBlurs, background } = backdropCounts(plans, compositeCtxs);
+    assert.equal(planBlurs, 1);
+    assert.deepEqual(background.backdropFilter, [{ type: 'blur', value: 9 }]);
+  } finally {
+    closeHandle(handle);
+  }
+});
+
+test('M1002 r2 proves-absent live inline declaration surfaces its chain at paint (render-only frame)', async () => {
+  const { handle, compositeCtxs } = build({
+    html: '<section class="screen" style="width:60px;height:40px;background:#102030"></section>',
+    cssTexts: ['.screen { background: #102030; }'],
+  });
+  try {
+    assert.equal((await handle.ready).ok, true);
+    const plans = capturePlans(handle);
+    assert.equal(handle.renderFrame(10).rendered, true);
+    assert.equal(backdropCounts(plans, compositeCtxs).planBlurs, 0, 'no stylesheet backdrop-filter');
+
+    // The clean entry computed WITHOUT backdrop-filter (proves-absent), then
+    // a live inline declaration + invalidation leaves it dirty. On a
+    // render-only frame the adapter must surface the inline chain (the
+    // proves-absent live-inline exception) instead of trusting the stale
+    // clean snapshot; base has no such path and emits no blur.
+    const resolver = handle.styleResolver;
+    const el = handle.doc.querySelector('.screen');
+    el.style.backdropFilter = 'blur(7px)';
+    resolver.invalidate(el);
+    assert.ok(resolver._lookupSideEntry(el).dirty === true, 'entry dirty at paint');
+    handle.runtime.markRenderOnlyDirty('m1002-r2-proves-absent');
+    plans.length = 0;
+    compositeCtxs.length = 0;
+    const frame = handle.runtime.renderFrame(20);
+    assert.equal(frame.rendered, true);
+    assert.equal(frame.renderOnly, true);
+    const { planBlurs, background } = backdropCounts(plans, compositeCtxs);
+    assert.equal(planBlurs, 1, 'live inline chain surfaces');
+    assert.deepEqual(background.backdropFilter, [{ type: 'blur', value: 7 }]);
+  } finally {
+    closeHandle(handle);
+  }
+});
+
+test('M1002 r2 missing-entry refresh resolves stay linear (one per missing node per frame)', async () => {
+  let divs = '';
+  for (let i = 0; i < 30; i += 1) {
+    divs += `<div class="p${i}" style="width:10px;height:10px;background:#112233"></div>`;
+  }
+  const { handle, compositeCtxs } = build({
+    html: `<div id="host"><section class="screen" style="width:60px;height:40px;background:#102030"></section>${divs}</div>`,
+    cssTexts: ['.screen { backdrop-filter: blur(5px); }'],
+  });
+  try {
+    assert.equal((await handle.ready).ok, true);
+    const plans = capturePlans(handle);
+    assert.equal(handle.renderFrame(10).rendered, true);
+
+    const resolver = handle.styleResolver;
+    let resolveCalls = 0;
+    const originalResolve = resolver.resolveNode.bind(resolver);
+    resolver.resolveNode = function countedResolveNode(...args) {
+      resolveCalls += 1;
+      return originalResolve(...args);
+    };
+    // Every entry missing at paint: a render-only frame must refresh each
+    // missing node at most once (linear in the missing set, no re-resolve
+    // storm), and the stylesheet chain still surfaces.
+    resolver._cache.clear();
+    handle.runtime.markRenderOnlyDirty('m1002-r2-perf');
+    plans.length = 0;
+    compositeCtxs.length = 0;
+    resolveCalls = 0;
+    const frame = handle.renderFrame(20);
+    assert.equal(frame.rendered, true);
+    assert.ok(resolveCalls > 0, 'missing entries trigger refresh resolves');
+    assert.ok(resolveCalls <= 40, `refresh resolves bounded per frame, got ${resolveCalls}`);
+    assert.equal(backdropCounts(plans, compositeCtxs).planBlurs, 1);
   } finally {
     closeHandle(handle);
   }
