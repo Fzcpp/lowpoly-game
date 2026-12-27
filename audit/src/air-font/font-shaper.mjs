@@ -230,7 +230,7 @@ export function createFontShaper(options = {}) {
   const preExports = extractExports(options.exports || options.instance || (extractExports(options.shaperSource) ? options.shaperSource : null))
     || (options.shaper && options.shaper.exports ? options.shaper.exports : null);
   if (preExports) {
-    return new AirFontShaper(preExports);
+    return new AirFontShaper(preExports, options);
   }
 
   let wasmModule = null;
@@ -271,7 +271,7 @@ export function createFontShaper(options = {}) {
         throw new FontShaperError('injected WebAssemblyModule returned a Promise; use await createFontShaperAsync(...)', FONT_SHAPER_ERROR.ASYNC_INSTANTIATE_REQUIRED);
       }
       const directExports = resolveExportsFromResult(produced);
-      if (directExports) return new AirFontShaper(directExports);
+      if (directExports) return new AirFontShaper(directExports, options);
       wasmModule = produced;
     }
   }
@@ -291,7 +291,7 @@ export function createFontShaper(options = {}) {
     if (!exportsObj) {
       throw new FontShaperError('injected instantiate did not return wasm exports or an Instance', FONT_SHAPER_ERROR.WASM_INSTANTIATE_FAILED);
     }
-    return new AirFontShaper(exportsObj);
+    return new AirFontShaper(exportsObj, options);
   }
 
   if (!WA) {
@@ -320,7 +320,7 @@ export function createFontShaper(options = {}) {
     if (!instance) {
       throw new Error('WebAssembly.Instance constructor unavailable');
     }
-    return new AirFontShaper(instance.exports);
+    return new AirFontShaper(instance.exports, options);
   } catch (err) {
     throw new FontShaperError(`failed to instantiate wasm module: ${err && err.message ? err.message : String(err)}`, FONT_SHAPER_ERROR.WASM_INSTANTIATE_FAILED, { cause: err });
   }
@@ -335,7 +335,7 @@ export async function createFontShaperAsync(options = {}) {
     throw new FontShaperError('createFontShaperAsync expects an options object', FONT_SHAPER_ERROR.INVALID_WASM_SOURCE);
   }
   const preExports = extractExports(options.exports || options.instance);
-  if (preExports) return new AirFontShaper(preExports);
+  if (preExports) return new AirFontShaper(preExports, options);
 
   const WA = resolveGlobalWebAssembly(options);
   let source = options.wasmBytes !== undefined ? options.wasmBytes : options.WebAssemblyModule;
@@ -346,7 +346,7 @@ export async function createFontShaperAsync(options = {}) {
       const result = await options.instantiate(source, options.imports || {});
       const exportsObj = resolveExportsFromResult(result);
       if (!exportsObj) throw new Error('no exports in instantiate result');
-      return new AirFontShaper(exportsObj);
+      return new AirFontShaper(exportsObj, options);
     } catch (err) {
       if (err instanceof FontShaperError) throw err;
       throw new FontShaperError(`injected async instantiate failed: ${err && err.message ? err.message : String(err)}`, FONT_SHAPER_ERROR.WASM_INSTANTIATE_FAILED, { cause: err });
@@ -360,7 +360,7 @@ export async function createFontShaperAsync(options = {}) {
   try {
     if (isWasmModuleLike(source, WA)) {
       const instance = await WA.instantiate(source, options.imports || {});
-      return new AirFontShaper(instance.exports || instance);
+      return new AirFontShaper(instance.exports || instance, options);
     }
     if (source instanceof Uint8Array || source instanceof ArrayBuffer || ArrayBuffer.isView(source)) {
       const bytes = toUint8Array(source, 'wasmBytes');
@@ -368,11 +368,11 @@ export async function createFontShaperAsync(options = {}) {
         const result = await WA.instantiate(bytes, options.imports || {});
         const exportsObj = resolveExportsFromResult(result);
         if (!exportsObj) throw new Error('no exports in WebAssembly.instantiate result');
-        return new AirFontShaper(exportsObj);
+        return new AirFontShaper(exportsObj, options);
       }
       const mod = new WA.Module(bytes);
       const instance = new WA.Instance(mod, options.imports || {});
-      return new AirFontShaper(instance.exports);
+      return new AirFontShaper(instance.exports, options);
     }
   } catch (err) {
     throw new FontShaperError(`async wasm instantiation failed: ${err && err.message ? err.message : String(err)}`, FONT_SHAPER_ERROR.WASM_INSTANTIATE_FAILED, { cause: err });
