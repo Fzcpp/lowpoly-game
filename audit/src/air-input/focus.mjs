@@ -50,6 +50,17 @@
  *   dispatchEvent 抛错同样收敛（与 bridge 的 dispatchEventSafe 一致），保证序列完整。
  * - 本层只负责事件与 activeElement；`:focus` 等伪类对账（_pseudo）仍在调用方
  *   （bridge 的焦点通道 / vnode 节点 focus()），本助手不写伪类。
+ * - `focusElementProgrammatic(doc, el, options)`（M1052 程序化聚焦原语）：与节点
+ *   `el.focus(options)` 的规范口径对齐——`options` 为可选 FocusOptions 对象，
+ *   `undefined`/`null`/非对象安全（不抛 TypeError，未知键忽略）；不可聚焦
+ *   （disabled/hidden/display:none 经 `isExcluded` 命中、未接入文档）时不改变
+ *   `activeElement`、不派发事件并返回 false；`tabindex<0` 元素可编程聚焦；
+ *   `options.preventScroll === true` 时不做 scroll-into-view（且不调用元素
+ *   `scrollIntoView`，本层不擅自滚动），否则委托 `moveFocus` 后对文档内元素
+ *   调用其 `scrollIntoView`（宿主实现，抛错收敛）。返回是否真正切焦。
+ * - `blurActiveProgrammatic(doc)`（M1052）：把当前焦点元素失焦回
+ *   body/documentElement（与 `moveFocus(doc, null)` 同口径，含 blur/focusout
+ *   顺序）；焦点已在哨兵上时返回 false 不派发。
  */
 
 import { VEvent } from '../air-vnode/events.mjs';
@@ -907,4 +918,64 @@ export function moveFocus(doc, next, options = {}) {
     if (readActiveElement(doc) === expectedActive) writeActiveElement(doc, fallback);
   }
   return steps.length > 0;
+}
+
+/**
+ * FocusOptions 规范化（M1052）：`undefined`/`null`/非对象一律安全降级为缺省对象，
+ * 未知键忽略，`preventScroll` 仅 `=== true` 时为真（与 bridge 的
+ * `preventScrollOnFocus` 同口径）。不抛错：getter 抛错收敛为 false。
+ * @param {*} options
+ * @returns {{ preventScroll: boolean }}
+ */
+export function normalizeFocusOptions(options) {
+  if (!options || typeof options !== 'object') return { preventScroll: false };
+  let preventScroll = false;
+  try { preventScroll = options.preventScroll === true; } catch { preventScroll = false; }
+  return { preventScroll };
+}
+
+/**
+ * 程序化聚焦原语（M1052），对齐元素 `focus(options)` 的 FocusOptions 口径：
+ * options 可缺省/`null`/含未知键（不抛 TypeError）；`tabindex<0` 可聚焦；
+ * disabled/hidden（`isExcluded` 命中，含 display:none）或未接入文档时无副作用
+ * 返回 false。聚焦成功后：`preventScroll === true` 时不调用 `scrollIntoView`，
+ * 否则若元素有 `scrollIntoView` 方法则以 `{ block: 'nearest', inline: 'nearest' }`
+ * 调用（抛错收敛，与 bridge `scrollIntoViewForFocus` 的宿主钩子口径一致）。
+ * @param {object} doc
+ * @param {object|null} el
+ * @param {*} [options] FocusOptions 或缺省；透传给 `isFocusableElement` 的
+ *   `isExcluded` 经第三参数 `focusOptions` 同名键：当 options 含函数型
+ *   `isExcluded` 时一并透传（与 `moveFocus` 的 options 口径兼容）。
+ * @returns {boolean} 是否真正发生焦点切换
+ */
+export function focusElementProgrammatic(doc, el, options = undefined) {
+  if (!doc || typeof doc !== 'object') return false;
+  if (!isElementNode(el) || isFocusSentinel(el, doc)) return false;
+  const normalized = normalizeFocusOptions(options);
+  const passthrough = (options && typeof options === 'object' && typeof options.isExcluded === 'function')
+    ? options
+    : {};
+  let moved = false;
+  try { moved = moveFocus(doc, el, passthrough); } catch { moved = false; }
+  if (!moved) return false;
+  if (!normalized.preventScroll && typeof el.scrollIntoView === 'function') {
+    try { el.scrollIntoView({ block: 'nearest', inline: 'nearest' }); } catch { /* 宿主钩子抛错收敛 */ }
+  }
+  return true;
+}
+
+/**
+ * 程序化失焦原语（M1052）：当前真实焦点元素经 `moveFocus(doc, null)` 失焦回
+ * body/documentElement（blur/focusout 顺序与 M977 一致）；无真实焦点时
+ * 不派发事件并返回 false。焦点元素已被移除（脱离文档）时同样完成失焦收尾，
+ * 不把 `activeElement` 留在脱离节点上。
+ * @param {object} doc
+ * @returns {boolean} 是否发生失焦
+ */
+export function blurActiveProgrammatic(doc) {
+  if (!doc || typeof doc !== 'object') return false;
+  let prev = null;
+  try { prev = readActiveElement(doc); } catch { prev = null; }
+  if (!prev || isFocusSentinel(prev, doc)) return false;
+  try { return moveFocus(doc, null); } catch { return false; }
 }
