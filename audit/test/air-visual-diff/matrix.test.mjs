@@ -349,6 +349,60 @@ test('matrix: usage refusals write nothing and never capture (duplicates, report
   });
 });
 
+test('matrix: per-cell airRunnerReportPath override reaches runCompareFn and captureAirFn distinctly (G2)', async () => {
+  await withTempDir('air-visual-diff-matrix-', async (tmpDir) => {
+    const outDir = path.join(tmpDir, 'out', 'matrix');
+    const compareCalls = [];
+    const airReportPaths = [];
+    const fakeRunCompare = async (opts) => {
+      compareCalls.push({ gameId: opts.gameId, width: opts.width, airRunnerReportPath: opts.airRunnerReportPath, url: opts.url });
+      return { report: fakeCellReport({ gameId: opts.gameId }) };
+    };
+    const result = await runVisualDiffMatrix({
+      games: ['brick-breaker'],
+      viewports: ['1000x900@1', '800x600@1'],
+      outDir,
+      url: 'http://example.test/page',
+    }, { runCompareFn: fakeRunCompare });
+    assert.equal(result.exitCode, 0);
+    assert.equal(compareCalls.length, 2);
+    const expected = [
+      path.join(outDir, 'brick-breaker', '800x600@1', 'air-sample-report.json'),
+      path.join(outDir, 'brick-breaker', '1000x900@1', 'air-sample-report.json'),
+    ];
+    assert.deepEqual(compareCalls.map((c) => c.airRunnerReportPath), expected);
+    assert.notEqual(compareCalls[0].airRunnerReportPath, compareCalls[1].airRunnerReportPath);
+    assert.deepEqual(compareCalls.map((c) => c.url), ['http://example.test/page', 'http://example.test/page']);
+
+    // The override must also survive the real compare into the AIR capture.
+    airReportPaths.length = 0;
+    const viaCompare = await runVisualDiffMatrix({
+      games: ['brick-breaker'],
+      viewports: ['1000x900@1', '800x600@1'],
+      outDir,
+      ignoreBrowserLocks: true,
+    }, {
+      captureOriginalFn: async () => makeFakeCaptureResult(),
+      captureAirFn: async (opts) => { airReportPaths.push(opts.reportPath); return makeFakeAirCaptureResult(); },
+    });
+    assert.equal(viaCompare.exitCode, 0);
+    assert.deepEqual(airReportPaths, expected);
+  });
+});
+
+test('matrix: parseMatrixArgs positional outDir alias conflicts with --out-dir; help documents flags', () => {
+  assert.equal(parseMatrixArgs(['some/out']).outDir, 'some/out');
+  assert.throws(
+    () => parseMatrixArgs(['some/out', '--out-dir', 'other/out']),
+    /both given; pass only one/,
+  );
+  const help = formatMatrixHelp();
+  assert.ok(help.includes('--url'));
+  assert.ok(help.includes('--report'));
+  assert.ok(help.includes('--html'));
+  assert.ok(help.includes('Positional alias'));
+});
+
 test('matrix: 1500-cell plan + summary stays linear (no quadratic blowup)', () => {
   const games = Array.from({ length: 50 }, (_, i) => `game-${i}`);
   const viewports = Array.from({ length: 30 }, (_, i) => `${640 + i}x${480 + i}@1`);

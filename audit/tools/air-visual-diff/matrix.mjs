@@ -16,7 +16,10 @@
  *
  * Per-cell options (mutually exclusive, both fail closed):
  *   - Capture mode (default): every cell captures via the injected/default
- *     Chrome CDP + AIR sample runner. `--no-air` is forwarded.
+ *     Chrome CDP + AIR sample runner. `--no-air` and `--url` are forwarded
+ *     to every cell; each cell's AIR sample-runner report path is redirected
+ *     into its cell directory and forwarded with the compare call (the
+ *     runner's per-game default would collide across viewports).
  *   - Offline mode: `--pairs` JSON map `{"<gameId>|<W>x<H>@<dpr>": {"original": png, "air": png}}`
  *     (or a JSON file path via `--pairs-file`) supplies both screenshots per
  *     cell; cells missing from the map fail closed without launching Chrome.
@@ -221,14 +224,21 @@ export function resolveMatrixOutputPaths(options = {}, plan = null) {
   // In capture mode each cell's AIR sample-runner report is redirected into
   // its own cell directory (`air-sample-report.json`): the runner's default
   // per-game report path is shared across viewports of the same game and
-  // would otherwise collide (and silently overwrite) between cells.
+  // would otherwise collide (and silently overwrite) between cells. A
+  // caller-supplied `airRunnerReportPath` is honored as-is; with more than
+  // one cell every cell then claims the same target and the pre-flight
+  // collision guard refuses it (single-cell plans only).
   const captureMode = opts.noAir !== true && !opts.pairs && !opts.pairsFile;
   const cellPaths = cells.map((cell) => {
     const cellOutDir = path.join(outDir, cell.gameId, cell.label);
     const paths = resolveCompareOutputPaths({
       gameId: cell.gameId,
       outDir: cellOutDir,
-      ...(captureMode ? { airRunnerReportPath: path.join(cellOutDir, 'air-sample-report.json') } : {}),
+      ...(captureMode
+        ? { airRunnerReportPath: opts.airRunnerReportPath
+          ? path.resolve(opts.airRunnerReportPath)
+          : path.join(cellOutDir, 'air-sample-report.json') }
+        : {}),
     });
     return { cell, outDir: cellOutDir, paths };
   });
@@ -513,7 +523,7 @@ export async function runVisualDiffMatrix(options = {}, deps = {}) {
   const runCompareFn = (deps && typeof deps.runCompareFn === 'function') ? deps.runCompareFn : runVisualDiffCompare;
   const passthrough = {};
   for (const key of [
-    'gameDir', 'gamesRoot', 'chromePath', 'tolerance', 'tileSize', 'topRegions',
+    'gameDir', 'gamesRoot', 'url', 'chromePath', 'tolerance', 'tileSize', 'topRegions',
     'timeoutMs', 'settleMs', 'minFrames', 'waitForExpression', 'label', 'notes',
     'noAir', 'keepProfile', 'ignoreBrowserLocks', 'systemFonts', 'fontsDir',
     'env', 'existsSync', 'statSync', 'consoleErrorAllowlist', 'scriptErrors',
@@ -525,7 +535,12 @@ export async function runVisualDiffMatrix(options = {}, deps = {}) {
 
   const cellReports = [];
   const cellResults = [];
-  for (const { cell, outDir } of matrixPaths.cells) {
+  // Forward the resolved per-cell runner-report path with every cell's
+  // compare call. `resolveMatrixOutputPaths` already redirected it into the
+  // cell directory (capture mode only); without this override the compare
+  // re-resolves the shared per-game default for every viewport and the
+  // viewports of one game overwrite a single shared runner report.
+  for (const { cell, outDir, paths } of matrixPaths.cells) {
     const baseOptions = {
       ...passthrough,
       gameId: cell.gameId,
@@ -533,6 +548,7 @@ export async function runVisualDiffMatrix(options = {}, deps = {}) {
       height: cell.viewport.height,
       dpr: cell.viewport.dpr,
       outDir,
+      ...(paths.airRunnerReportPath ? { airRunnerReportPath: paths.airRunnerReportPath } : {}),
     };
     let result = null;
     let cellError = null;
@@ -663,7 +679,12 @@ export function parseMatrixArgs(argv = process.argv.slice(2)) {
   }
   if (positional.length > 0) options.positional = positional;
   if (options.maskRegions.length === 0) delete options.maskRegions;
-  if (options.positional && options.positional.length > 0 && !options.outDir) {
+  // The first positional is an alias for --out-dir (mirrors compare.mjs).
+  // Giving both is refused rather than silently ignoring one of them.
+  if (options.positional && options.positional.length > 0) {
+    if (options.outDir) {
+      throw new Error('positional outDir and --out-dir both given; pass only one');
+    }
     options.outDir = options.positional[0];
   }
   return options;
@@ -679,8 +700,12 @@ export function formatMatrixHelp() {
     '  --pairs <json>           Offline pairs JSON keyed by "<gameId>|<WxH@dpr>": {"brick-breaker|1000x900@1":{"original":png,"air":png}}',
     '  --pairs-file <file>      Offline pairs JSON file (same shape as --pairs)',
     '  --out-dir <dir>          Matrix output directory inside an out/ directory (default: out/air-visual-diff-matrix; reports/ and non-out paths refused)',
+    '  --report <file>          Matrix report JSON path (default: <out-dir>/matrix-report.json)',
+    '  --html <file>            Matrix HTML summary path (default: <out-dir>/matrix-report.html)',
+    '  <out-dir>                Positional alias for --out-dir (first positional only; refused when --out-dir is also given)',
     '  --game-dir <dir>         Explicit game site directory root for --games resolution',
     '  --games-root <dir>       Games root for --games resolution',
+    '  --url <url>              Explicit original page URL (forwarded to every cell\'s original capture; AIR still uses --games)',
     '  --chrome <path>          Chrome executable (default: $CHROME or platform default)',
     '  --tolerance <n>          Per-channel tolerance in [0, 255] (default: 0)',
     '  --tile-size <px>         Hotspot tile size (default: 128)',

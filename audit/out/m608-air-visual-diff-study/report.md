@@ -15,7 +15,7 @@ compare/diff evidence only; no new L3/L4 claim.
 | # | Gap | Evidence | Sev | Fix in scope |
 |---|-----|----------|-----|--------------|
 | G1 | No multi-game / multi-viewport matrix entry point exists. `compare.mjs` parses exactly one `--game` and one `--width/--height/--dpr` (`parseCompareArgs`, `runVisualDiffCompare` single `gameId` + single viewport) and writes one cell under `out/air-visual-diff/<game>/`. Parity sweeps across games/viewports require shell loops with no aggregated deterministic summary and no fail-closed matrix verdict. | `compare.mjs:310,324-326`, `resolveCompareOutputPaths:182-207` | P1 | **Yes** -- additive new module `tools/air-visual-diff/matrix.mjs` orchestrating the unmodified `runVisualDiffCompare` per cell. |
-| G2 | The AIR sample runner's default report path is per-game only (`out/air-sample-runner/<game>/report.json`, `resolveCompareOutputPaths:194-196`). Two viewports of the same game in capture mode would collide/overwrite (proven by first matrix test run: `assertComparePathsAllowed` collision refusal). | `compare.mjs:194-196,251-253` | P1 | **Yes** -- matrix redirects each capture cell's runner report to `<cell>/air-sample-report.json` via the existing `airRunnerReportPath` override; single-cell default behaviour unchanged. |
+| G2 | The AIR sample runner's default report path is per-game only (`out/air-sample-runner/<game>/report.json`, `resolveCompareOutputPaths:194-196`). Two viewports of the same game in capture mode would collide/overwrite (proven by first matrix test run: `assertComparePathsAllowed` collision refusal). | `compare.mjs:194-196,251-253` | P1 | **Yes** -- matrix resolves each capture cell's runner report to `<cell>/air-sample-report.json` (`resolveMatrixOutputPaths`) and forwards it with every compare call as `airRunnerReportPath` (`runVisualDiffMatrix`), which `compare.mjs` turns into the AIR capture's `reportPath`; a caller-supplied override is honored and shared multi-cell use is refused by the collision guard; single-cell default behaviour unchanged. Regression-covered: the redirect reaches both `runCompareFn` and `captureAirFn` distinctly per cell. |
 | G3 | Summary aggregation is per-cell only: `buildVisualDiffReport` emits `summary.identical/diffPixels/diffRatio/inkMass` for one capture; nothing rolls cells into totals (`totalDiffPixels`, worst cell, pass/fail counts) or a matrix-level HTML table. | `report.mjs:147-165` | P2 | **Yes** -- pure `buildMatrixSummary`/`buildMatrixHtmlReport` fold in `matrix.mjs`; per-cell schema untouched. |
 | G4 | Offline parity sweeps have no batch input shape: `--original/--air` accept exactly one pair (`compare.mjs:574-577` refuses half-pairs and cannot express many pairs). | `compare.mjs:315-316,574-577` | P2 | **Yes** -- `--pairs`/`--pairs-file` JSON map keyed `<gameId>|<WxH@dpr>`; missing key fails closed per cell; unknown/duplicate keys are usage refusals. |
 | G5 | Parallel execution would break slot discipline: capture holds one `.team/slots/` slot per compare run (`capture.mjs` header + `acquireBrowserSlot` reuse). A matrix must therefore run cells sequentially. | `capture.mjs:19-21` | info | Documented + implemented sequential; no concurrency added. |
@@ -46,7 +46,8 @@ compare/diff evidence only; no new L3/L4 claim.
    - `resolveMatrixOutputPaths`/`assertMatrixPathsAllowed` -- per-cell dirs
      `<outDir>/<gameId>/<WxH@dpr>/` + `matrix-report.json/html`; every target
      pre-flight guarded, collisions refused before capture.
-   - G2 fix: capture cells redirect the runner report per cell.
+   - G2 fix: capture cells resolve + forward the per-cell runner report
+     (`airRunnerReportPath` -> compare -> AIR capture `reportPath`).
    - `parseMatrixPairs` -- offline mode; key normalization, unknown-cell and
      duplicate-after-normalization refusals, missing pair fails closed.
    - `buildMatrixSummary`/`buildMatrixHtmlReport` -- deterministic
@@ -58,12 +59,14 @@ compare/diff evidence only; no new L3/L4 claim.
      (tolerance/tile/mask/no-air/timeouts/fonts/...) forwarded per cell.
    - CLI `matrix.mjs --games a,b --viewports 1000x900@1,800x600@1`
      exit 0 all-pass / 1 any-cell-fail / 2 usage refusal.
-2. New `test/air-visual-diff/matrix.test.mjs` (10 tests, hermetic fakes,
+2. New `test/air-visual-diff/matrix.test.mjs` (12 tests, hermetic fakes,
    no Chrome): validation edges, plan ordering, pairs parsing, summary
    determinism (reversed-input byte identity), capture-mode injection with
    byte-identical re-run, one-cell-failure continuation, offline
-   missing-pair fail-closed, usage refusals writing nothing, and a
-   1500-cell linear-time guard.
+   missing-pair fail-closed, usage refusals writing nothing, the G2
+   regression (per-cell runner-report override reaches `runCompareFn` and
+   `captureAirFn` distinctly; `--url` forwarded; positional/`--out-dir`
+   conflict refused), and a 1500-cell linear-time guard.
 
 ## Parity / honesty note
 
@@ -88,10 +91,11 @@ hermetically plus through the existing offline/capture test corpus.
 ## Verification
 
 - `node --test test/air-visual-diff/*.test.mjs` (worktree `audit/`):
-  **100/100 pass, exit 0** (90 pre-existing + 10 new matrix tests).
-- Mutation teeth: reverting the per-cell runner-report redirect (G2) turns
-  the capture-mode matrix test red with the collision refusal; removing the
-  missing-pair fail-closed branch turns the offline matrix test red.
+  **102/102 pass, exit 0** (90 pre-existing + 12 matrix tests).
+- Mutation teeth: dropping the per-cell `airRunnerReportPath` override
+  from the compare call turns the G2 regression test red (override
+  `undefined` at `runCompareFn`/`captureAirFn`); removing the missing-pair
+  fail-closed branch turns the offline matrix test red.
 - `git diff --stat` confined to `audit/tools/air-visual-diff/matrix.mjs`,
   `audit/test/air-visual-diff/matrix.test.mjs`,
   `audit/out/m608-air-visual-diff-study/report.md`.
