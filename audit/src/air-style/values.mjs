@@ -19,6 +19,7 @@ import { UNIT } from '../air-contracts/style-contract.mjs';
 import { isEasingToken, resolveEasing } from '../transition/easing.mjs';
 
 export const VAR_MAX_DEPTH = 10;
+const COLOR_MIX_MAX_DEPTH = VAR_MAX_DEPTH;
 
 const NUMBER_RE = /^[+-]?(?:\d+\.?\d*|\.\d+)$/;
 const FILTER_NUMBER_RE = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/;
@@ -402,7 +403,8 @@ function srgbLinearToGamma(clampedLinear) {
   return enc(clampedLinear);
 }
 
-function parseColorMix(text, currentColor) {
+function parseColorMix(text, currentColor, depth = 0) {
+  if (!(depth <= COLOR_MIX_MAX_DEPTH)) return null;
   const m = /^color-mix\(([\s\S]*)\)$/i.exec(String(text).trim());
   if (!m) return null;
   const inner = m[1].trim();
@@ -414,6 +416,9 @@ function parseColorMix(text, currentColor) {
   let interpolation = 'gamma';
   if (space === 'srgb') interpolation = 'gamma';
   else if (space === 'srgb-linear') interpolation = 'linear';
+  // Legacy gradient-path spellings (pre-M739): `in srgb linear` / `in srgb gamma`.
+  else if (space === 'srgb linear') interpolation = 'linear';
+  else if (space === 'srgb gamma') interpolation = 'gamma';
   else return null;
   rest = rest.slice(inMatch[0].length);
   const parts = splitTopLevel(rest, ',').map((p) => p.trim());
@@ -433,7 +438,7 @@ function parseColorMix(text, currentColor) {
       colorToken = tok;
     }
     if (colorToken === null) return null;
-    const color = parseColor(colorToken, currentColor);
+    const color = parseColor(colorToken, currentColor, depth + 1);
     if (!color) return null;
     if (percent !== null && !(percent >= 0)) return null;
     return { color, percent };
@@ -521,14 +526,14 @@ function parseSrgbColorFunction(text) {
  * @param {{r:number,g:number,b:number,a:number}|string|null} [currentColor]
  * @returns {{r:number,g:number,b:number,a:number}|null}
  */
-export function parseColor(text, currentColor = null) {
+export function parseColor(text, currentColor = null, mixDepth = 0) {
   if (typeof text !== 'string') return null;
   const trimmed = text.trim();
   if (!trimmed) return null;
   const lower = trimmed.toLowerCase();
   if (lower === 'currentcolor') {
     if (!currentColor) return null;
-    if (typeof currentColor === 'string') return parseColor(currentColor, null);
+    if (typeof currentColor === 'string') return parseColor(currentColor, null, mixDepth);
     if (typeof currentColor === 'object' && Number.isFinite(currentColor.r)) {
       return rgba(currentColor.r, currentColor.g, currentColor.b, currentColor.a === undefined ? 1 : currentColor.a);
     }
@@ -542,7 +547,7 @@ export function parseColor(text, currentColor = null) {
   if (/^oklch\(/i.test(trimmed)) return parseOklchColor(trimmed);
   if (/^lab\(/i.test(trimmed)) return parseLabColor(trimmed);
   if (/^lch\(/i.test(trimmed)) return parseLchColor(trimmed);
-  if (/^color-mix\(/i.test(trimmed)) return parseColorMix(trimmed, currentColor);
+  if (/^color-mix\(/i.test(trimmed)) return parseColorMix(trimmed, currentColor, mixDepth);
   if (/^color\(/i.test(trimmed)) return parseSrgbColorFunction(trimmed);
   const named = NAMED_COLORS[lower];
   if (named) return rgba(named[0] / 255, named[1] / 255, named[2] / 255, named[3]);
@@ -2873,11 +2878,16 @@ function clipPositionPx(item, axisBase, ctx, isX) {
 }
 
 function clipSideDistancePx(item, cx, cy, isX, ctx) {
-  const base = isX ? ctx.width : ctx.height;
-  const c = isX ? cx : cy;
   if (!item || item.type !== 'keyword') return null;
-  if (item.value === 'closest-side') return Math.min(c, base - c);
-  if (item.value === 'farthest-side') return Math.max(c, base - c);
+  if (item.value === 'closest-side' || item.value === 'farthest-side') {
+    if (isX === null) {
+      const distances = [cx, ctx.width - cx, cy, ctx.height - cy];
+      return item.value === 'closest-side' ? Math.min(...distances) : Math.max(...distances);
+    }
+    const base = isX ? ctx.width : ctx.height;
+    const c = isX ? cx : cy;
+    return item.value === 'closest-side' ? Math.min(c, base - c) : Math.max(c, base - c);
+  }
   if (item.value === 'closest-corner') {
     return Math.min(
       Math.hypot(cx, cy),
@@ -3052,7 +3062,11 @@ export function resolveClipPath(shape, box) {
           radius = Math.max(0, px);
         }
       } else if (item && item.type === 'keyword') {
-        radius = clipSideDistancePx(item, cx, cy, true, ctx);
+        // Circle radii are axis-agnostic: closest/farthest-side measure to the
+        // nearest/farthest edge in any dimension (isX null), unlike ellipse
+        // per-axis radii. Corner keywords already use all four corners.
+        const circleIsX = (item.value === 'closest-side' || item.value === 'farthest-side') ? null : true;
+        radius = clipSideDistancePx(item, cx, cy, circleIsX, ctx);
         if (radius === null) return null;
         radius = Math.max(0, radius);
       } else return null;

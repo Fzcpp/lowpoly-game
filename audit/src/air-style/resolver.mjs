@@ -282,7 +282,7 @@ import {
   splitValueTokens,
 } from './values.mjs';
 
-export { readStyleF32, readStyleI32, readStyleU32 };
+export { readStyleF32, readStyleI32, readStyleU32, resolveClipPath };
 
 const EMPTY_SHADOWS = Object.freeze([]);
 

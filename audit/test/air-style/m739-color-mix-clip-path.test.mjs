@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { StyleResolver } from '../../src/air-style/resolver.mjs';
+import { StyleResolver, resolveClipPath as resolveClipPathFromResolver } from '../../src/air-style/resolver.mjs';
 import {
   expandShorthand,
   parseColor,
@@ -212,11 +212,12 @@ test('M739 resolveClipPath circle/ellipse radii clamp negative calc to 0 and key
   closeNum(circ.radius, 50);
   closeNum(circ.centerX, 30);
   closeNum(circ.centerY, 40);
-  // keyword radii + calc position
+  // keyword radii + calc position (R1 P1-1: circle side distance is cross-axis;
+  // center on the top edge -> closest-side = 0, not the X distance 55)
   const kw = resolveClipPath(parseClipPath('circle(closest-side at calc(25% + 5px) top)'), { width: 200, height: 100 });
   closeNum(kw.centerX, 55);
   closeNum(kw.centerY, 0);
-  closeNum(kw.radius, 55);
+  closeNum(kw.radius, 0);
   const far = resolveClipPath(parseClipPath('ellipse(farthest-side farthest-side at 25% 25%)'), { width: 200, height: 100 });
   closeNum(far.radiusX, 150);
   closeNum(far.radiusY, 75);
@@ -242,6 +243,47 @@ test('M739 resolveClipPath fails safe on bad box/shape and resolver keeps calc c
   const resolved = resolveClipPath(extras.clipPath, { width: 200, height: 100 });
   closeNum(resolved.points[1].x, 191.68);
   closeNum(resolved.points[3].y, 91.68);
+});
+
+test('M739 R1 P1-1 circle side radii use cross-axis min/max (incl. default radius)', () => {
+  const box = { width: 200, height: 100 };
+  // center: distances 100/100 (x) and 50/50 (y) -> closest 50, farthest 100
+  closeNum(resolveClipPath(parseClipPath('circle(closest-side at center)'), box).radius, 50);
+  closeNum(resolveClipPath(parseClipPath('circle(farthest-side at center)'), box).radius, 100);
+  // at 50% 10%: distances 100/100 (x) and 10/90 (y) -> closest 10, farthest 100
+  closeNum(resolveClipPath(parseClipPath('circle(closest-side at 50% 10%)'), box).radius, 10);
+  closeNum(resolveClipPath(parseClipPath('circle(farthest-side at 50% 10%)'), box).radius, 100);
+  // default radius is closest-side: bare circle(at ...) and circle() affected too
+  closeNum(resolveClipPath(parseClipPath('circle(at center)'), box).radius, 50);
+  closeNum(resolveClipPath(parseClipPath('circle()'), box).radius, 50);
+  closeNum(resolveClipPath(parseClipPath('circle(at 50% 10%)'), box).radius, 10);
+  // off-center x binding for closest-side at top edge stays 0 (cy = 0)
+  closeNum(resolveClipPath(parseClipPath('circle(closest-side at 10% 0%)'), box).radius, 0);
+  // ellipse per-axis handling is unchanged: x farthest = max(100,100), y closest = min(10,90)
+  const ell = resolveClipPath(parseClipPath('ellipse(farthest-side closest-side at 50% 10%)'), box);
+  closeNum(ell.radiusX, 100);
+  closeNum(ell.radiusY, 10);
+  // corner keywords are axis-free and unchanged
+  closeNum(resolveClipPath(parseClipPath('circle(closest-corner at center)'), box).radius, Math.hypot(100, 50));
+  closeNum(resolveClipPath(parseClipPath('circle(farthest-corner at center)'), box).radius, Math.hypot(100, 50));
+});
+
+test('M739 R1 P1-2 resolveClipPath is exported from resolver.mjs', () => {
+  assert.equal(typeof resolveClipPathFromResolver, 'function');
+  assert.equal(resolveClipPathFromResolver, resolveClipPath);
+});
+
+test('M739 R1 nits: legacy srgb spellings kept, deep nesting fails safe', () => {
+  closeColor(parseColor('color-mix(in srgb gamma, red, blue)'), { r: 0.5, g: 0, b: 0.5, a: 1 });
+  const legacyLinear = parseColor('color-mix(in srgb linear, red, blue)');
+  const modernLinear = parseColor('color-mix(in srgb-linear, red, blue)');
+  assert.ok(legacyLinear);
+  closeColor(legacyLinear, modernLinear, 1e-9);
+  assert.ok(legacyLinear.r > 0.6);
+  // nesting beyond VAR_MAX_DEPTH (10) fails safe to null instead of unbounded recursion
+  let deep = 'red';
+  for (let i = 0; i < 30; i += 1) deep = `color-mix(in srgb, ${deep}, blue)`;
+  assert.equal(parseColor(deep), null);
 });
 
 test('M739 token helper: color-mix survives splitValueTokens as one token', () => {
