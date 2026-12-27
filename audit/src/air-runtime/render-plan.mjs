@@ -137,8 +137,11 @@
  *     cycle-relative scaled stops/radii. Axis-aligned linear gradients with 0 < period < 1 and a zero
  *     radius tile the box into repeated gradient quads in gradient-line start order (`tileIndex`,
  *     `tileCount`, `gradientRepeat: 'tiles'`): tiles are phased by the first stop (a partial
- *     preceding-cycle head tile `[0, pFirst)` when it is positive) with cycle-relative stops, and the
- *     remainder tile slices stops to its visible cycle fraction. Angled repeating gradients, rounded boxes
+ *     preceding-cycle head tile when the first-stop phase inside its cycle is positive) with
+ *     cycle-relative stops on cycle-aligned tiles and CSS-span slices on the rest (negative or
+ *     beyond-line first stops), and the remainder tile slices stops to its visible cycle fraction.
+ *     Slice endpoints resolve on the authored stops at the CSS cycle phase so hard-stop pairs on a cut
+ *     keep their interior color. Angled repeating gradients, rounded boxes
  *     (`radius` any > 0), and tile counts above `maxGradientRepeatTiles` (default 512, clamped to 4096)
  *     fall back to one `GRADIENT_REPEAT` item documented with `gradientRepeat: 'fallback'`,
  *     `gradientFallback` (`angled-repeating` / `rounded-corners` / `tile-budget` / `zero-period` /
@@ -1763,16 +1766,6 @@ function gradientColorAt(stops, pos) {
   return last.color.slice();
 }
 
-// Right-limit color at a slice start: the last stop of any duplicate-offset cluster at `pos` (the color
-// just inside the visible span), matching the shader's resolution of a position after the cluster.
-function gradientColorAfter(stops, pos) {
-  let color = null;
-  for (const stop of stops) {
-    if (stop.offset === pos) color = stop.color;
-  }
-  return color ? color.slice() : gradientColorAt(stops, pos);
-}
-
 // Re-maps the visible [0, fraction] portion of a normalized [0, 1] stop list onto [0, 1], adding an
 // interpolated endpoint stop and a leading stop at 0 when needed. Used for clipped/remainder gradient quads.
 // Two normalized offsets from independent float paths (stop fraction vs tile remainder) count as the
@@ -1800,6 +1793,15 @@ function sliceGradientStops(stops, fraction) {
   }
   if (out[0].offset > 0) out.unshift({ offset: 0, color: out[0].color.slice() });
   return out;
+}
+
+// Position of `pos` inside one repetition cycle, in [0, period): the CSS (§3.3) phase of a line position
+// whose cycle starts at `pFirst`. Cycle stops authored at the phase join (the last stop of one cycle and
+// the first stop of the next share a position) stay split there instead of leaking across the cut.
+function cyclePhasePosition(pos, pFirst, period) {
+  let phasePos = (pos - pFirst) % period;
+  if (phasePos < 0) phasePos += period;
+  return pFirst + phasePos;
 }
 
 // Repeating gradients allow stop positions outside [0, 1] (one period may exceed the gradient line and the
@@ -1986,14 +1988,47 @@ function sliceCycleWindow(stops, pFirst, period, lineStart, lineFraction) {
   const snappedEnd = snapToStop(endOffset);
   const inWindow = (stop) => stop.offset >= snappedStart - gradientOffsetEpsilon(stop.offset, snappedStart)
     && stop.offset <= snappedEnd + gradientOffsetEpsilon(stop.offset, snappedEnd);
-  const out = [{ offset: 0, color: gradientColorAfter(cycleStops, snappedStart) }];
+  // Endpoint colors resolve on the authored base stops at the CSS cycle phase, never on the generated
+  // list: float sorting can flip a hard-stop pair whose two offsets differ by an ulp (one from a px-length
+  // conversion, one from a cycle shift), which as the span-end color would paint a fade to the next
+  // segment. The wrap join keeps the adjacent cycle in the phase, so a span starting on the join (its
+  // authored position wraps to one period earlier) resolves inside the preceding cycle's last segment.
+  const baseColorAtPhase = (pos, atStart) => {
+    const phasePos = cyclePhasePosition(pos, pFirst, period);
+    const baseStops = stops.map((stop) => ({ offset: stop.offset, color: stop.color }));
+    const inCluster = (stop) => Math.abs(stop.offset - phasePos) <= gradientOffsetEpsilon(stop.offset, phasePos);
+    const cluster = baseStops.filter(inCluster);
+    if (cluster.length > 0) {
+      // A cut landing on a cycle join sits between the preceding cycle's last stop and this cycle's
+      // first stop, which share the position but not the color: the span start takes the right limit
+      // (this cycle's first stop), the span end the left limit (preceding cycle's last stop). The join
+      // phase-wraps to either pFirst or pFirst + period depending on float rounding, so test both.
+      const atJoin = Math.abs(phasePos - pFirst) <= gradientOffsetEpsilon(phasePos, pFirst)
+        || Math.abs(phasePos - (pFirst + period)) <= gradientOffsetEpsilon(phasePos, pFirst + period);
+      if (atJoin) {
+        return atStart
+          ? [{ offset: phasePos, color: baseStops[0].color }]
+          : [{ offset: phasePos, color: baseStops[baseStops.length - 1].color }];
+      }
+      return cluster;
+    }
+    // No base stop within an ulp here: field a one-stop cluster at the CSS color clamped to this cycle.
+    // phasePos only leaves [pFirst, pFirst+period] at the join, where the clamp yields the base ends.
+    const clamped = Math.min(pFirst + period, Math.max(pFirst, phasePos));
+    return [{ offset: phasePos, color: gradientColorAt(baseStops, clamped) }];
+  };
+  const startCluster = baseColorAtPhase(start, true);
+  const endCluster = baseColorAtPhase(endOffset, false);
+  // Start color is the right limit (cluster's last authored stop; the join case is already a single
+  // this-cycle-first stop), end color the left limit (cluster's first authored stop).
+  const out = [{ offset: 0, color: startCluster[startCluster.length - 1].color.slice() }];
   for (const stop of cycleStops) {
     if (!inWindow(stop)) continue;
     const local = (stop.offset - start) / fraction;
     if (local <= gradientOffsetEpsilon(local, 0) || local >= 1 - gradientOffsetEpsilon(local, 1)) continue;
     out.push({ offset: local, color: stop.color.slice() });
   }
-  out.push({ offset: 1, color: gradientColorAt(cycleStops, snappedEnd) });
+  out.push({ offset: 1, color: endCluster[0].color.slice() });
   return out;
 }
 
@@ -2008,9 +2043,15 @@ function planRepeatingGradientTiles(axis, rect, periodPx, phasePx, maxTiles) {
   if (!(axisSize > 0) || !Number.isFinite(axisSize)) return null;
   const phase = Number.isFinite(phasePx) ? phasePx : 0;
   const tol = Math.max(axisSize, periodPx) * 1e-12;
+  // Head is the first-stop phase inside its own cycle: a phase past one period (or past the whole axis)
+  // does not make the head a full period; the following tiles then slice their CSS span directly, so
+  // they stay painted correctly even when no tile starts cycle-aligned.
   let head = 0;
-  if (phase > tol && phase < periodPx - tol) head = phase;
-  else if (phase >= periodPx - tol) head = Math.min(periodPx, axisSize);
+  if (phase > tol) {
+    const phaseInCycle = phase % periodPx;
+    if (phaseInCycle > tol && phaseInCycle < periodPx - tol) head = phaseInCycle;
+    else if (phaseInCycle >= periodPx - tol) head = Math.min(periodPx, axisSize);
+  }
   const tiles = [];
   if (head > 0) {
     if (axisSize <= head + tol) {
@@ -3404,6 +3445,18 @@ export function buildRenderPlan(input = {}) {
       if (Math.abs(offset) <= 1e-9) offset = 0;
       return { offset: Math.min(1, Math.max(0, offset)), color: stop.color };
     });
+    // A full-period tile paints cycle-relative stops exactly only when its line start is congruent to
+    // pFirst modulo the period (the head plan phases tiles that way, but a negative or beyond-line first
+    // stop leaves every tile offset by the phase); otherwise the tile must slice its CSS span. Aligned
+    // tiles reuse the shared cycle-relative stop list so the gradient table dedupes them to one group.
+    const cycleAligned = (lineStart) => {
+      const phasePos = cyclePhasePosition(lineStart, pFirst, period);
+      const distance = Math.min(
+        Math.abs(phasePos - pFirst),
+        Math.abs(phasePos - (pFirst + period)),
+      );
+      return distance <= Math.max(gradientOffsetEpsilon(phasePos, pFirst), period * 1e-9);
+    };
     const tileCount = tilePlan.length;
     let firstIndex = -1;
     for (let tileIndex = 0; tileIndex < tileCount; tileIndex++) {
@@ -3414,7 +3467,7 @@ export function buildRenderPlan(input = {}) {
       const tileLineFraction = (alongY ? tile.rect.h : tile.rect.w) / axisLength;
       const tileStops = tile.fraction < 0
         ? sliceCycleWindow(stops, pFirst, period, tileLineStart, tileLineFraction)
-        : tile.fraction >= 1 - gradientOffsetEpsilon(tile.fraction, 1)
+        : tile.fraction >= 1 - gradientOffsetEpsilon(tile.fraction, 1) && cycleAligned(tileLineStart)
           ? fullStops.map((stop) => ({ offset: stop.offset, color: stop.color }))
           : sliceCycleWindow(stops, pFirst, period, tileLineStart, tileLineFraction);
       const itemIndex = emitGradientItem({ ...gradient, stops: tileStops }, {

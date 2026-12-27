@@ -69,8 +69,7 @@ function closeStops(item, offsets, colors) {
 // tile stops are checked as painted, not just as stored.
 function sampleTable(plan, item, t) {
   const data = plan.gradTable.data;
-  const base = item.kind === 3 || item.kind === 4 ? null : null;
-  void base;
+  void (item.kind === 3 || item.kind === 4 ? null : null);
   const stopBase = item.uvRect ? item.uvRect[0] : item.extra[1];
   const stopCount = item.uvRect ? item.uvRect[1] : item.extra[2];
   const fetch = (idx) => {
@@ -100,6 +99,22 @@ function tileAlphaAt(plan, item, localAlong) {
   return sampleTable(plan, item, localAlong)[3];
 }
 
+// Shader paint at a box pixel-centre x for a 90deg plan on a 100px-wide box: find the tile containing
+// x and evaluate at the tile-local t the shader computes (never a hand-shifted t).
+function paintAtX(plan, x) {
+  const item = plan.items.find((i) => x >= i.rect[0] && x < i.rect[0] + i.rect[2]);
+  assert.ok(item, `a tile contains x=${x}`);
+  return { item, color: sampleTable(plan, item, (x - item.rect[0]) / item.rect[2]) };
+}
+
+// CSS repeating-linear red->blue ramp at gradient-line position pos (period = last - first, wrapping
+// from the first stop in both directions per CSS Images 3 §3.3).
+function cssRedAt(pos, pFirst, period) {
+  let rel = (pos - pFirst) % period;
+  if (rel < 0) rel += period;
+  return 1 - rel / period;
+}
+
 test('repeating period is last minus first stop: red 20% blue 60% on a 100px box', () => {
   const plan = planFor('repeating-linear-gradient(90deg, red 20%, blue 60%)', { x: 0, y: 0, w: 100, h: 100 });
   assert.equal(plan.items.length, 3, '20px preceding-cycle head plus two 40px cycles');
@@ -112,6 +127,11 @@ test('repeating period is last minus first stop: red 20% blue 60% on a 100px box
   closeStops(plan.items[2], [0, 1], [[1, 0, 0, 1], [0, 0, 1, 1]]);
   assert.ok(plan.items.every((i) => i.gradientRepeat === 'tiles' && i.flags === 0));
   assert.equal(plan.backgroundLayers[0].layers[0].tileCount, 3);
+  for (const x of [0.5, 2, 23, 44, 80, 99.5]) {
+    const { color } = paintAtX(plan, x);
+    close(color[0], cssRedAt(x / 100, 0.2, 0.4), 1e-6, `x=${x} red`);
+    close(color[2], cssRedAt(x / 100, 0.2, 0.4) === 0 ? 1 : 1 - cssRedAt(x / 100, 0.2, 0.4), 1e-6, `x=${x} blue`);
+  }
 });
 
 test('repeating period is last minus first stop: red 10px blue 50px on a 100px box', () => {
@@ -127,17 +147,59 @@ test('repeating period is last minus first stop: red 10px blue 50px on a 100px b
   closeStops(plan.items[3], [0, 1], [[1, 0, 0, 1], [0.75, 0, 0.25, 1]]);
 });
 
-test('repeating negative first stop keeps its position: red -20% blue 30%', () => {
+test('repeating negative first stop keeps its position: red -20% blue 30% paints the CSS window', () => {
   const plan = planFor('repeating-linear-gradient(90deg, red -20%, blue 30%)', { x: 0, y: 0, w: 100, h: 100 });
   assert.equal(plan.items.length, 2, 'period is 50px (-20% to 30%), not 30px');
   assert.deepEqual(plan.items.map((i) => i.rect), [[0, 0, 50, 100], [50, 0, 50, 100]]);
-  // At x=0 we are 40% from red(-20%) to blue(30%): [0.6, 0, 0.4]. The tile stores the cycle-relative
-  // ramp starting at the cycle origin, so check the painted value through the gradient table.
-  closeStops(plan.items[0], [0, 1], [[1, 0, 0, 1], [0, 0, 1, 1]]);
-  // Tile 0 local t=0.4 on the shader ramp equals CSS x=0 color.
-  const painted = sampleTable(plan, plan.items[0], 0.4);
-  close(painted[0], 0.6 * 1, 1e-6);
-  close(painted[2], 0.4, 1e-6);
+  // Each tile carries its CSS window (wrap at x=30/80), not a cycle-relative ramp: at x=0 we are 40%
+  // from red(-20%) to blue(30%), so the tile starts at the 60/40 blend and wraps mid-tile.
+  closeStops(plan.items[0], [0, 0.6, 0.6, 1], [[0.6, 0, 0.4, 1], [0, 0, 1, 1], [1, 0, 0, 1], [0.6, 0, 0.4, 1]]);
+  // Tile-local shader paint: t=0 at x=0 and mid-tile positions, never a hand-shifted t.
+  const at0 = paintAtX(plan, 0.5);
+  close(at0.color[0], 0.59, 1e-6, 'x=0 paints 59% red (40% + half pixel)');
+  close(at0.color[2], 0.41, 1e-6);
+  const at80 = paintAtX(plan, 80.5);
+  close(at80.color[0], 0.99, 1e-6, 'x=80 is just past the second cycle wrap: near-pure red');
+  close(at80.color[2], 0.01, 1e-6);
+  for (const x of [0.5, 2, 23, 29.5, 30.5, 44, 50.5, 79.5, 99.5]) {
+    const { color } = paintAtX(plan, x);
+    const wantR = cssRedAt(x / 100, -0.2, 0.5);
+    close(color[0], wantR, 1e-6, `x=${x} red`);
+    close(color[2], 1 - wantR, 1e-6, `x=${x} blue`);
+    close(color[3], 1, 1e-6, `x=${x} alpha`);
+  }
+  // Exact tile starts (t=0) carry the window color, not cycle-relative red.
+  close(sampleTable(plan, plan.items[0], 0)[0], 0.6, 1e-6, 'tile 0 t=0 is the 60/40 blend');
+  close(sampleTable(plan, plan.items[1], 0)[0], 0.6, 1e-6, 'tile 1 t=0 is the 60/40 blend');
+  assert.ok(plan.items.every((i) => i.gradientRepeat === 'tiles' && i.flags === 0));
+});
+
+test('repeating stops entirely before the line keep their phase: red -80% blue -10%', () => {
+  const plan = planFor('repeating-linear-gradient(90deg, red -80%, blue -10%)', { x: 0, y: 0, w: 100, h: 100 });
+  assert.equal(plan.items.length, 2, 'one 70px window tile plus a 30px remainder');
+  assert.deepEqual(plan.items.map((i) => i.rect), [[0, 0, 70, 100], [70, 0, 30, 100]]);
+  for (const x of [0.5, 2, 23, 44, 50.5, 80, 99.5]) {
+    const { color } = paintAtX(plan, x);
+    const wantR = cssRedAt(x / 100, -0.8, 0.7);
+    close(color[0], wantR, 1e-6, `x=${x} red`);
+    close(color[2], 1 - wantR, 1e-6, `x=${x} blue`);
+  }
+  close(sampleTable(plan, plan.items[0], 0)[0], 6 / 7, 1e-6, 'x=0 is 1/7 from red toward blue');
+});
+
+test('repeating first stop beyond the line sizes the head by phase: red 90% blue 130%', () => {
+  const plan = planFor('repeating-linear-gradient(90deg, red 90%, blue 130%)', { x: 0, y: 0, w: 100, h: 100 });
+  // Phase 90px inside its 40px cycle is 10px: a 10px preceding-cycle head, then full/remainder tiles.
+  assert.deepEqual(plan.items.map((i) => i.rect), [[0, 0, 10, 100], [10, 0, 40, 100], [50, 0, 40, 100], [90, 0, 10, 100]]);
+  for (const x of [0.5, 2, 9.5, 10.5, 23, 44, 50.5, 80, 99.5]) {
+    const { color } = paintAtX(plan, x);
+    const wantR = cssRedAt(x / 100, 0.9, 0.4);
+    close(color[0], wantR, 1e-6, `x=${x} red`);
+    close(color[2], 1 - wantR, 1e-6, `x=${x} blue`);
+  }
+  close(sampleTable(plan, plan.items[0], 0)[0], 0.25, 1e-6, 'head starts 3/4 from blue to red');
+  close(sampleTable(plan, plan.items[2], 0)[0], 1, 1e-6, 'aligned full tile starts at red');
+  assert.ok(plan.items.every((i) => i.gradientRepeat === 'tiles' && i.flags === 0));
 });
 
 test('repeating period spanning the line clips with preceding-cycle phase: red 50% blue 150%', () => {
@@ -191,6 +253,52 @@ test('brick-breaker .crt 1px remainder stays solid at h=34 (shader-evaluated)', 
   close(tail.rect[3], 2, 1e-6);
   close(tileAlphaAt(flat, tail, 0.25), 0.12, 1e-6, '2px tail stays in the solid band');
   close(tileAlphaAt(flat, tail, 0.75), 0, 1e-6, '2px tail past 1px is transparent');
+});
+
+test('brick-breaker .crt remainder endpoints keep the hard-stop color at spot heights', () => {
+  const css = 'repeating-linear-gradient(0deg, rgba(0, 0, 0, .12) 0 1px, transparent 1px 3px)';
+  // CSS pixel-centre scanline alpha: distance from the bottom edge, repeating every 3px; the first
+  // 1px of each period is the .12 band, the rest transparent (0deg line runs bottom to top).
+  const wantAlpha = (h, y) => {
+    const mod = ((h - y) % 3 + 3) % 3;
+    return mod < 1 ? 0.12 : 0;
+  };
+  for (const h of [17, 41, 44, 46, 59]) {
+    const plan = planFor(css, { x: 0, y: 0, w: 200, h });
+    let maxErr = 0;
+    let worstY = null;
+    for (let yi = 0; yi < h; yi++) {
+      const y = yi + 0.5;
+      const tile = plan.items.find((i) => y >= i.rect[1] && y < i.rect[1] + i.rect[3]);
+      assert.ok(tile, `h=${h} y=${y} is covered`);
+      // 0deg: shader t runs from the tile's bottom edge (line start) to its top edge.
+      const t = ((tile.rect[1] + tile.rect[3]) - y) / tile.rect[3];
+      const err = Math.abs(tileAlphaAt(plan, tile, t) - wantAlpha(h, y));
+      if (err > maxErr) {
+        maxErr = err;
+        worstY = y;
+      }
+    }
+    assert.ok(maxErr <= 1e-6, `h=${h} worst alpha error ${maxErr} at y=${worstY}`);
+  }
+});
+
+test('brick-breaker .crt paints the CSS scanlines at every height 1..200', () => {
+  const css = 'repeating-linear-gradient(0deg, rgba(0, 0, 0, .12) 0 1px, transparent 1px 3px)';
+  const wantAlpha = (h, y) => {
+    const mod = ((h - y) % 3 + 3) % 3;
+    return mod < 1 ? 0.12 : 0;
+  };
+  for (let h = 1; h <= 200; h++) {
+    const plan = planFor(css, { x: 0, y: 0, w: 200, h });
+    for (let yi = 0; yi < h; yi++) {
+      const y = yi + 0.5;
+      const tile = plan.items.find((i) => y >= i.rect[1] && y < i.rect[1] + i.rect[3]);
+      assert.ok(tile, `h=${h} y=${y} is covered`);
+      const t = ((tile.rect[1] + tile.rect[3]) - y) / tile.rect[3];
+      close(tileAlphaAt(plan, tile, t), wantAlpha(h, y), 1e-6, `h=${h} y=${y}`);
+    }
+  }
 });
 
 test('1px hard-stop stripes stay solid on axis-aligned sizes h=5/w=5 for 0/90/180/270deg', () => {
