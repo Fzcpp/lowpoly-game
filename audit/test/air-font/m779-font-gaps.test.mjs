@@ -262,6 +262,63 @@ test('M779-r2: LB17 B2 SP* x B2 — spaces (and tabs) between dashes also forbid
   assertInvariants(words, 'lb17 words control');
 });
 
+test('M779-r3: LB17 B2 SP* x B2 — gaps of >=2 spaces/tabs stay whole in pre-wrap', () => {
+  const EM = '\u2014';
+  const TWO = '\u2e3a';
+  // Two spaces: probe before fix split ['aaaa— ', ' —bbbb'] inside the gap; the run
+  // now stays whole on line 2 at both widths (emergency first-opportunity overflow).
+  for (const w of [55, 60]) {
+    const r = layout(`aaaa${EM}  ${EM}bbbb`, { whiteSpace: 'pre-wrap', maxWidth: w });
+    assert.deepEqual(r.lines.map((l) => l.text), ['aaaa', `${EM}  ${EM}`, 'bbbb'], `2sp @${w}`);
+    assertInvariants(r, `lb17 r3 two-spaces @${w}`);
+  }
+  // Narrow width: still no split inside the gap (was ['aaaa','— ',' —','bbbb']).
+  const narrow = layout(`aaaa${EM}  ${EM}bbbb`, { whiteSpace: 'pre-wrap', maxWidth: 15 });
+  assert.deepEqual(narrow.lines.map((l) => l.text), ['aaaa', `${EM}  ${EM}`, 'bbbb']);
+  assertInvariants(narrow, 'lb17 r3 two-spaces narrow');
+
+  // Three spaces and mixed B2 pairs (EM x TWO-EM, TWO-EM x EM) likewise.
+  const three = layout(`aaaa${EM}   ${EM}bbbb`, { whiteSpace: 'pre-wrap', maxWidth: 55 });
+  assert.deepEqual(three.lines.map((l) => l.text), ['aaaa', `${EM}   ${EM}`, 'bbbb']);
+  assertInvariants(three, 'lb17 r3 three-spaces');
+  const mixedA = layout(`aaaa${EM}  ${TWO}bbbb`, { whiteSpace: 'pre-wrap', maxWidth: 55 });
+  assert.deepEqual(mixedA.lines.map((l) => l.text), ['aaaa', `${EM}  ${TWO}`, 'bbbb']);
+  assertInvariants(mixedA, 'lb17 r3 mixed EMxTWO 2sp');
+  const mixedB = layout(`aaaa${TWO}  ${EM}bbbb`, { whiteSpace: 'pre-wrap', maxWidth: 55 });
+  assert.deepEqual(mixedB.lines.map((l) => l.text), ['aaaa', `${TWO}  ${EM}`, 'bbbb']);
+  assertInvariants(mixedB, 'lb17 r3 mixed TWOxEM 2sp');
+});
+
+test('M779-r3: LB17 B2 SP* x B2 — space+tab and tab+tab gaps stay whole in pre-wrap', () => {
+  const EM = '\u2014';
+  // Legacy tab advances (tabSize 0, 10px steps) pin the boundaries exactly.
+  const spTab = layout(`aaaa${EM} \t${EM}bbbb`, { whiteSpace: 'pre-wrap', maxWidth: 60, tabSize: 0 });
+  assert.deepEqual(spTab.lines.map((l) => l.text), ['aaaa', `${EM} \t${EM}`, 'bbbb']);
+  assertInvariants(spTab, 'lb17 r3 space+tab');
+  const tabSp = layout(`aaaa${EM}\t ${EM}bbbb`, { whiteSpace: 'pre-wrap', maxWidth: 60, tabSize: 0 });
+  assert.deepEqual(tabSp.lines.map((l) => l.text), ['aaaa', `${EM}\t ${EM}`, 'bbbb']);
+  assertInvariants(tabSp, 'lb17 r3 tab+space');
+  const tabTab = layout(`aaaa${EM}\t\t${EM}bbbb`, { whiteSpace: 'pre-wrap', maxWidth: 70, tabSize: 0 });
+  assert.deepEqual(tabTab.lines.map((l) => l.text), ['aaaa', `${EM}\t\t${EM}`, 'bbbb']);
+  assertInvariants(tabTab, 'lb17 r3 tab+tab');
+
+  // Default tab stops: --- 'aaaa'(40) EM(50) ' '(54) tab->64 EM(74) --- the inside-gap
+  // boundaries (after EM, after space) must not win over before-dash either.
+  const stops = layout(`aaaa${EM} \t${EM}bbbb`, { whiteSpace: 'pre-wrap', maxWidth: 55 });
+  assert.deepEqual(stops.lines.map((l) => l.text), ['aaaa', `${EM} \t${EM}`, 'bbbb']);
+  assert.deepEqual(stops.lines[1].width, 42);
+  assertInvariants(stops, 'lb17 r3 space+tab stops');
+
+  // Negative controls with >=2 gaps: dash + gap + word still breaks after the gap,
+  // and word + gap + dash still breaks before the dash.
+  const ctlA = layout(`aaaa${EM}  bbbb`, { whiteSpace: 'pre-wrap', maxWidth: 55 });
+  assert.deepEqual(ctlA.lines.map((l) => l.text), [`aaaa${EM} `, ' bbbb']);
+  assertInvariants(ctlA, 'lb17 r3 control dash+gap+word');
+  const ctlB = layout(`aaaa  ${EM}bbbb`, { whiteSpace: 'pre-wrap', maxWidth: 55 });
+  assert.deepEqual(ctlB.lines.map((l) => l.text), ['aaaa  ', `${EM}bbbb`]);
+  assertInvariants(ctlB, 'lb17 r3 control word+gap+dash');
+});
+
 test('M779: justify in normal mode is unaffected by trailing-space handling (trimmed)', () => {
   // Regression pin: normal mode trims the break space, so M748 stretch still applies.
   const r = layout('aa bb cc dd ee', { maxWidth: 60, textAlign: 'justify' });

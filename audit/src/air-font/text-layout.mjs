@@ -569,10 +569,11 @@ function canBreakAtBoundary(items, i, preserveSpaces, tables) {
   // 把它替换为可见连字符字形；其余零宽格式符附着于前簇，不在其后制造折行。
   if (left.hidden && left.cp !== 0x00ad) return false;
   if (isSpaceLikeItem(left)) {
-    // LB17 B2 SP* × B2（空格/制表符是唯一间隔时）：前一个非空白字符也是 B2 时禁折。
-    if (isBreakBothCodePoint(right.cp)) {
-      const pj = prevNonSpaceBefore ? prevNonSpaceBefore[i] : -1;
-      if (pj >= 0 && isBreakBothCodePoint(items[pj].cp)) return false;
+    // LB17 B2 SP* × B2：间隔两侧首个非空白字符同为 B2 时，间隔内每个边界都禁折（不只最后一个空格）。
+    const pj = prevNonSpaceBefore ? prevNonSpaceBefore[i] : -1;
+    if (pj >= 0 && isBreakBothCodePoint(items[pj].cp)) {
+      const nj = nextNonSpaceFrom ? nextNonSpaceFrom[i + 1] : i + 1;
+      if (nj < items.length && isBreakBothCodePoint(items[nj].cp)) return false;
     }
     if (!preserveSpaces) return true; // 空格后允许断行（含折行时裁掉空格）
     // pre / pre-wrap：保留空格也必须跳过后续连续空白看首个有效字符，禁止下一行以空白 + 行首禁则标点开头；
