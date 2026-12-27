@@ -124,6 +124,7 @@ import {
   OVERFLOW,
   POSITION,
   STYLE_U32,
+  TEXT_ALIGN,
   UNIT,
   WHITE_SPACE,
   createStyleRecord,
@@ -930,6 +931,7 @@ function wrapFallbackText(env, text, style, record, maxWidth, baseHeight) {
 
 function measureText(env, node, maxWidth, styleOverride) {
   const wKey = widthCacheKey(maxWidth);
+  const unboundedKey = widthCacheKey(undefined);
   let byNode = env.measureCache.get(node);
   if (!byNode) {
     byNode = new Map();
@@ -942,8 +944,26 @@ function measureText(env, node, maxWidth, styleOverride) {
     ? styleOverride
     : getSnapshot(env, record == null ? null : record);
   if (typeof env.measureTextRun === 'function') env.measuredTextNodes.add(node);
-  let measured = measureRunRaw(env, text, style, record == null ? null : record, maxWidth);
-  if (Number.isFinite(maxWidth) && maxWidth > 0 && allowsSoftWrap(style.whiteSpace)
+  const softWrap = allowsSoftWrap(style.whiteSpace);
+  const bounded = Number.isFinite(maxWidth) && maxWidth >= 0;
+  // center/right/end 对齐即使在单行/不折行时也把 maxWidth 当作对齐盒宽度（字形 x 偏移与
+  // rect 宽随 maxWidth 变化），不能复用无界测量结果；left/start/justify 才可复用。
+  const align = style.textAlign;
+  const alignSensitive = align === TEXT_ALIGN.CENTER || align === TEXT_ALIGN.RIGHT || align === TEXT_ALIGN.END
+    || (typeof align === 'string' && /^(center|right|end)$/i.test(align.trim()));
+  // 无界测量已经覆盖：① white-space nowrap/pre 不允许软折行，maxWidth 不改变测量结果；
+  // ② 已有无界结果且单行宽度不超过 maxWidth，传入 maxWidth 不会折行也不改变结果。
+  // 两种情况都直接复用无界缓存，避免对同一文本节点重复调用昂贵的 measureTextRun（字形整形）。
+  if (bounded && !alignSensitive && (!softWrap || maxWidth > 0)) {
+    const base = byNode.get(unboundedKey);
+    if (base && (!softWrap || (base.lines.length <= 1 && base.width <= maxWidth + LAYOUT_EPS))) {
+      byNode.set(wKey, base);
+      return base;
+    }
+  }
+  const runMaxWidth = bounded && (softWrap || alignSensitive) ? maxWidth : undefined;
+  let measured = measureRunRaw(env, text, style, record == null ? null : record, runMaxWidth);
+  if (bounded && maxWidth > 0 && softWrap
     && measured.lines.length <= 1 && measured.width > maxWidth + LAYOUT_EPS) {
     const baseH = measured.height > 0 ? measured.height : estimateLineHeight(style);
     measured = wrapFallbackText(env, text, style, record == null ? null : record, maxWidth, baseH);

@@ -2039,6 +2039,11 @@ export function createAirGameBoot(input = {}) {
         const off = host.onResize((pushedViewport) => {
           if (disposed) return;
           const next = normalizeViewportInput(pushedViewport) || readPlatformViewport(host, viewport);
+          // ResizeObserver reports the observed screen canvas once on subscribe and again after
+          // applyScreenCanvasSizing touches its style; when the viewport already matches, rerunning
+          // the full layout pass and virtual resize dispatch is pure repeat work (and mutating the
+          // observed canvas inside the observer callback feeds resize-loop notifications).
+          if (next.width === viewport.width && next.height === viewport.height && next.dpr === viewport.dpr) return;
           viewport = { width: next.width, height: next.height, dpr: next.dpr };
           boot.viewport = { ...viewport };
           applyScreenCanvasSizing();
