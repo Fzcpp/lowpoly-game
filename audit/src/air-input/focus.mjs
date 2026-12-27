@@ -362,7 +362,7 @@ export function isLabelableElement(el) {
 export function isDisabledForInteraction(el) {
   if (!el || typeof el !== 'object' || el.nodeType !== 1) return false;
   if (isDisabledElement(el) || isInsideInert(el)) return true;
-  return isFormControlTag(el) && isDisabledFieldsetDescendant(el);
+  return isDisabledFieldsetDescendant(el);
 }
 
 function isRadioChecked(el) {

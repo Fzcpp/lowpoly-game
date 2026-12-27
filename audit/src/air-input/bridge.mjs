@@ -319,6 +319,7 @@ export function createAirInputBridge(options = {}) {
   const bridgeWithinNodes = new Set();
   // 最近一次桥驱动焦点的通道（'keyboard' | 'pointer'），决定 :focus-visible 模态。
   let lastFocusModality = 'keyboard';
+  let labelActivationDepth = 0;
   let focusObserverAttached = false;
   let syntheticFocusPairDepth = 0;
   let activeSet = new Set();
@@ -713,13 +714,15 @@ export function createAirInputBridge(options = {}) {
         bridgeWithinNodes.delete(node);
       }
     }
-    if (active && active !== doc.body && bridgeWithinNodes.size > 0) {
-      for (const node of withinChain) {
-        if (!bridgeWithinNodes.has(node)) {
-          setPseudo(node, 'focus-within', true);
-          bridgeWithinNodes.add(node);
-        }
+    for (const node of withinChain) {
+      if (!bridgeWithinNodes.has(node)) {
+        setPseudo(node, 'focus-within', true);
+        bridgeWithinNodes.add(node);
       }
+    }
+    if (active && active !== doc.body && bridgeVisibleNodes.size > 0
+      && !hasRingPseudo(active, 'focus-visible')) {
+      bridgeVisibleNodes.clear();
     }
     syncFocusObserver();
   }
@@ -1415,13 +1418,16 @@ export function createAirInputBridge(options = {}) {
   function focusOrBlurFromTarget(target) {
     // 与 nearestFocusable 相同的向上扫描，但在路径上遇到 `<label>` 时先聚焦其 labeled control（M671 LB-1）；
     // 若 target 位于 label 内其他可聚焦元素（如 label 内的 button）上，则优先该内层可聚焦元素。
+    // disabled fieldset 内（首 legend 外）的 label 不聚焦其 control（LB-3），继续向祖先找可聚焦元素。
     let cur = target;
     let guard = 0;
     while (cur && typeof cur === 'object' && cur.nodeType !== 9 && guard < 100000) {
       if (cur.nodeType === 1) {
         if (tagUpper(cur) === 'LABEL') {
           const control = labeledControlOf(cur);
-          if (control && connectedToDoc(control) && isFocusableElement(control, { isExcluded: isStyleExcluded })) {
+          if (control && connectedToDoc(control) && !isDisabledForInteraction(cur)
+            && !isDisabledForInteraction(control)
+            && isFocusableElement(control, { isExcluded: isStyleExcluded })) {
             return focusElement(control, null, 'pointer');
           }
           // label 无可用 labeled control：跳过 label 本身继续向祖先找可聚焦元素（保持旧行为）。
@@ -1498,24 +1504,13 @@ export function createAirInputBridge(options = {}) {
       if (countKeyboard) stats.keyboardClicks += 1;
       else stats.clicks += 1;
       if (ev.defaultPrevented) {
-        // legacy-canceled-activation 回滚。
+        // legacy-canceled-activation 回滚 checkedness。
         if (canPreToggle && type === 'checkbox') {
           setCheckedProperty(target, prevChecked);
         } else if (canPreToggle && type === 'radio' && radioMembers) {
-          if (prevRadioChecked) setCheckedProperty(prevRadioChecked, true);
-          else setCheckedProperty(target, false);
-          for (const m of radioMembers) {
-            if (m !== prevRadioChecked && m !== target && prevChecked && m === target) setCheckedProperty(m, true);
-          }
-          setRadioSelection(target, radioMembers);
-          // 上面 setRadioSelection(target) 会再置 target.checked=true：改为显式恢复目标 checked。
           setCheckedProperty(target, prevChecked);
-          if (!prevChecked && prevRadioChecked) setCheckedProperty(prevRadioChecked, true);
-          if (!prevChecked && !prevRadioChecked) {
-            for (const m of radioMembers) {
-              if (m !== target) setCheckedProperty(m, false);
-            }
-            setCheckedProperty(target, false);
+          for (const m of radioMembers) {
+            if (m !== target) setCheckedProperty(m, m === prevRadioChecked);
           }
         }
         return false;
@@ -1531,8 +1526,10 @@ export function createAirInputBridge(options = {}) {
         }
       }
       // label 激活行为：对非 interactive 后代的 label 点击聚焦并转发 click 到 labeled control。
-      const label = modality === 'label-internal' ? null : nearestLabelActivationTarget(target);
-      if (label && connectedToDoc(label)) {
+      const label = (modality === 'label-internal' || isDisabledForInteraction(target))
+        ? null
+        : nearestLabelActivationTarget(target);
+      if (label && connectedToDoc(label) && !isDisabledForInteraction(label)) {
         const control = labeledControlOf(label);
         if (control && control !== target && connectedToDoc(control) && !isDisabledForInteraction(control)) {
           if (isFocusableElement(control, { isExcluded: isStyleExcluded })) {
@@ -1706,9 +1703,7 @@ export function createAirInputBridge(options = {}) {
       metaKey: norm.metaKey,
       timeStamp,
     });
-    dispatchEventSafe(target, ev);
-    stats.clicks += 1;
-    return !ev.defaultPrevented;
+    return dispatchClickWithDefaultAction(target, ev, norm, 'pointer', 0, false);
   }
 
   // ---- 指针通道 ----
@@ -2359,9 +2354,48 @@ export function createAirInputBridge(options = {}) {
       timeStamp: norm.timeStamp,
       fromKeyboard: true,
     });
-    dispatchEventSafe(el, ev);
-    stats.keyboardClicks += 1;
-    return !ev.defaultPrevented;
+    return dispatchClickWithDefaultAction(el, ev, norm, 'keyboard', 0, true);
+  }
+
+  // 键盘通道模态提升（M671 FV-3）：桥驱动焦点的元素首次收到非修饰键 keydown 时
+  // 按 keyboard 模态补齐 :focus-visible（含文本类之外的普通按钮）。
+  function promoteKeyboardModality(el) {
+    if (!el || !bridgeFocusNodes.has(el)) return;
+    if (lastFocusModality === 'keyboard' && hasRingPseudo(el, 'focus-visible')) return;
+    lastFocusModality = 'keyboard';
+    syncFocusRingPseudos(el, 'keyboard');
+  }
+
+  function isRadioArrowKey(key) {
+    return key === 'ArrowDown' || key === 'ArrowRight' || key === 'ArrowUp' || key === 'ArrowLeft';
+  }
+
+  // Radio 方向键导航（M671 RK-1）：同组内按树序环绕到下一个可交互成员，聚焦并选中它，
+  // 变化时在新选成员上派发 input/change。无其他成员或移动失败时不动作。
+  function moveRadioSelectionByArrow(current, key) {
+    const forward = key === 'ArrowDown' || key === 'ArrowRight';
+    const members = collectRadioGroupMembers(current);
+    if (members.length < 2) return false;
+    const idx = members.indexOf(current);
+    if (idx < 0) return false;
+    let next = null;
+    for (let step = 1; step < members.length; step += 1) {
+      const cand = forward
+        ? members[(idx + step) % members.length]
+        : members[(((idx - step) % members.length) + members.length) % members.length];
+      if (!cand || cand === current) continue;
+      if (!connectedToDoc(cand) || isDisabledForInteraction(cand)) continue;
+      if (!isFocusableElement(cand, { isExcluded: isStyleExcluded })) continue;
+      next = cand;
+      break;
+    }
+    if (!next) return false;
+    const wasChecked = isNodeChecked(next);
+    focusElement(next, current, 'keyboard');
+    if (doc.activeElement !== next) return false;
+    const changed = setRadioSelection(next, members);
+    if (changed && !wasChecked && isNodeChecked(next)) fireInputAndChange(next);
+    return true;
   }
 
   function handleKey(norm, phase) {
@@ -2390,10 +2424,16 @@ export function createAirInputBridge(options = {}) {
     if (phase === 'keydown' && !ev.defaultPrevented) {
       if (norm.key === 'Tab') {
         if (moveFocusByTab(norm.shiftKey ? -1 : 1)) stats.tabMoves += 1;
+      } else if (isRadioArrowKey(norm.key) && activeFocusable
+        && inputTypeLower(active) === 'radio' && !norm.ctrlKey && !norm.altKey && !norm.metaKey) {
+        if (!moveRadioSelectionByArrow(active, norm.key)) promoteKeyboardModality(active);
       } else if (isActivationKey(norm.key, norm.code) && !norm.repeat) {
         if (activeFocusable && isActivatableElement(active)) {
           dispatchKeyboardClick(active, norm);
         }
+      } else if (norm.key && norm.key !== 'Shift' && norm.key !== 'Control'
+        && norm.key !== 'Alt' && norm.key !== 'Meta' && activeFocusable) {
+        promoteKeyboardModality(active);
       }
     }
     stats[phase] += 1;
