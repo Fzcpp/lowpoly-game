@@ -340,21 +340,22 @@ test('m847 ch empty nested font/metrics falls back to outer parentFontSize', () 
 });
 
 test('m847 logicalToPhysical maps sideways writing modes', () => {
-  // P2-2: sideways-* lines are vertical (inline axis top/bottom, block axis
-  // top-to-bottom per CSS Writing Modes 4). sideways-rl starts inline at
-  // top (ltr); sideways-lr starts inline at bottom (ltr).
+  // CSS Writing Modes 4 §3.2: sideways-rl shares vertical-rl's block axis
+  // (right-to-left), sideways-lr shares vertical-lr's (left-to-right);
+  // only the inline direction differs. sideways-rl starts inline at top
+  // (ltr); sideways-lr starts inline at bottom (ltr).
   assert.equal(logicalToPhysical('margin-inline-start', { writingMode: 'sideways-rl' }), 'margin-top');
   assert.equal(logicalToPhysical('margin-inline-end', { writingMode: 'sideways-rl' }), 'margin-bottom');
-  assert.equal(logicalToPhysical('margin-block-start', { writingMode: 'sideways-rl' }), 'margin-top');
-  assert.equal(logicalToPhysical('margin-block-end', { writingMode: 'sideways-rl' }), 'margin-bottom');
+  assert.equal(logicalToPhysical('margin-block-start', { writingMode: 'sideways-rl' }), 'margin-right');
+  assert.equal(logicalToPhysical('margin-block-end', { writingMode: 'sideways-rl' }), 'margin-left');
   assert.equal(logicalToPhysical('margin-inline-start', { writingMode: 'sideways-rl', direction: 'rtl' }), 'margin-bottom');
-  assert.equal(logicalToPhysical('margin-block-start', { writingMode: 'sideways-rl', direction: 'rtl' }), 'margin-top');
+  assert.equal(logicalToPhysical('margin-block-start', { writingMode: 'sideways-rl', direction: 'rtl' }), 'margin-right');
   assert.equal(logicalToPhysical('margin-inline-start', { writingMode: 'sideways-lr' }), 'margin-bottom');
   assert.equal(logicalToPhysical('margin-inline-end', { writingMode: 'sideways-lr' }), 'margin-top');
-  assert.equal(logicalToPhysical('margin-block-start', { writingMode: 'sideways-lr' }), 'margin-top');
-  assert.equal(logicalToPhysical('margin-block-end', { writingMode: 'sideways-lr' }), 'margin-bottom');
+  assert.equal(logicalToPhysical('margin-block-start', { writingMode: 'sideways-lr' }), 'margin-left');
+  assert.equal(logicalToPhysical('margin-block-end', { writingMode: 'sideways-lr' }), 'margin-right');
   assert.equal(logicalToPhysical('margin-inline-start', { writingMode: 'sideways-lr', direction: 'rtl' }), 'margin-top');
-  assert.equal(logicalToPhysical('margin-block-start', { writingMode: 'sideways-lr', direction: 'rtl' }), 'margin-top');
+  assert.equal(logicalToPhysical('margin-block-start', { writingMode: 'sideways-lr', direction: 'rtl' }), 'margin-left');
   // Vertical lines keep the inline/block sizes swapped.
   assert.equal(logicalToPhysical('inline-size', { writingMode: 'sideways-rl' }), 'height');
   assert.equal(logicalToPhysical('block-size', { writingMode: 'sideways-lr' }), 'width');
@@ -367,7 +368,7 @@ test('m847 logicalToPhysical maps sideways writing modes', () => {
     'margin-bottom': '1px', 'margin-top': '2px',
   });
   assert.deepEqual(expandLogicalShorthand('margin-block', '1px 2px', { writingMode: 'sideways-rl' }), {
-    'margin-top': '1px', 'margin-bottom': '2px',
+    'margin-right': '1px', 'margin-left': '2px',
   });
 });
 

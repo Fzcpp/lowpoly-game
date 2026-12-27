@@ -1393,9 +1393,11 @@ const LOGICAL_WRITING_MODES = new Set([
  * Resolve a logical property to its physical counterpart under a writing
  * context `{ writingMode, direction }` (both optional; defaults
  * `horizontal-tb` / `ltr`). Axis mapping follows CSS Writing Modes 4:
- * the block axis comes solely from `writing-mode` (`horizontal-tb` and
- * `sideways-*` progress top-to-bottom; `vertical-rl` right-to-left,
- * `vertical-lr` left-to-right) and the inline axis flips with `direction`
+ * the block axis comes solely from `writing-mode` (`horizontal-tb`
+ * top-to-bottom; `vertical-rl` and `sideways-rl` right-to-left;
+ * `vertical-lr` and `sideways-lr` left-to-right — sideways-* share the
+ * vertical-* block flow per §3.2 and differ only in typographic mode)
+ * and the inline axis flips with `direction`
  * (`horizontal-tb`: left/right; vertical lines: top/bottom, except
  * `sideways-lr` ltr which starts at the bottom). Unknown writing modes
  * and unknown properties (including already-physical ones) yield null.
@@ -1415,25 +1417,22 @@ export function logicalToPhysical(prop, ctx = {}) {
   const rtl = direction === 'rtl';
   const vertical = writingMode !== 'horizontal-tb';
   // [inline-start, inline-end, block-start, block-end] physical sides.
-  // Block axis comes solely from writing-mode: horizontal-tb and sideways-*
-  // progress top->bottom (sideways-* lines are vertical but glyphs stay in
-  // horizontal typographic mode, so block flow mirrors horizontal-tb);
-  // vertical-rl progresses right->left, vertical-lr left->right. Inline
-  // start flips with direction; its axis is horizontal for horizontal-tb,
-  // vertical (top-first, except sideways-lr which is bottom-first in ltr)
-  // otherwise.
+  // Block axis comes solely from writing-mode (CSS Writing Modes 4 §3.2):
+  // horizontal-tb top->bottom; vertical-rl and sideways-rl right->left;
+  // vertical-lr and sideways-lr left->right. Sideways-* differs from
+  // vertical-* only in inline direction: lines are vertical (top/bottom)
+  // with sideways-lr ltr bottom-first. Inline start flips with direction;
+  // its axis is horizontal for horizontal-tb, vertical otherwise.
   let sides;
   if (writingMode === 'horizontal-tb') {
     sides = rtl ? ['right', 'left', 'top', 'bottom'] : ['left', 'right', 'top', 'bottom'];
-  } else if (writingMode === 'vertical-rl') {
+  } else if (writingMode === 'vertical-rl' || writingMode === 'sideways-rl') {
     sides = rtl ? ['bottom', 'top', 'right', 'left'] : ['top', 'bottom', 'right', 'left'];
   } else if (writingMode === 'vertical-lr') {
     sides = rtl ? ['bottom', 'top', 'left', 'right'] : ['top', 'bottom', 'left', 'right'];
-  } else if (writingMode === 'sideways-rl') {
-    sides = rtl ? ['bottom', 'top', 'top', 'bottom'] : ['top', 'bottom', 'top', 'bottom'];
   } else {
-    // sideways-lr
-    sides = rtl ? ['top', 'bottom', 'top', 'bottom'] : ['bottom', 'top', 'top', 'bottom'];
+    // sideways-lr: same block axis as vertical-lr, inline flipped.
+    sides = rtl ? ['top', 'bottom', 'left', 'right'] : ['bottom', 'top', 'left', 'right'];
   }
   const [is, ie, bs, be] = sides;
   switch (p) {
