@@ -172,6 +172,18 @@
  *   `color` 为基色、`borderColor` 为 accent/标记色、`radius` 为控件圆角），
  *   或在控件盒 item 上携带 `formControl` 对象，renderer 的 repack
  *   （`planItemHasFormControl`）与本模块的组合展开保证它落屏。
+ * - 非均匀边框（M996，M967 §4 #4 / §5 #5）：盒形 spec 携带逐边宽度
+ *   `borderWidths: [top, right, bottom, left]`（CSS px；render-plan 的
+ *   style 级 4 元组）且四边不全相等时，`RenderBatcher.push` /
+ *   `groupInstances` / renderer repack 在打包前把描边展开：填充副本
+ *   （`borderWidth` 剥为 0、`extra` 归零）先行，随后每条非零边一条
+ *   纯填充条带副本（四角互不重叠切分，见 `expandPerSideBorderSpecs`），
+ *   边色仍走既有 `aBorderColor` 描边环通道（条带 `[borderColor]` 配
+ *   `extra[0] = 该边宽度`，半径取条带 rect 自身圆角）。匀边（四边相等，
+ *   含全零与标量 `borderWidth`）保持旧单实例 fast path 逐字不变；
+ *   160 字节实例步长与 shader 布局不变。四边皆零且标量亦零时不展开、
+ *   不改 `extra`（旧行为）。逐边色（`borderColors`）不在本模型内：
+ *   只有单色 `borderColor` 时展开，非单色模型保持单实例 fast path。
  */
 
 import {
@@ -3245,7 +3257,284 @@ export function expandShadowSpecs(spec) {
     }
     return outlined;
   }
-  return expandGlyphTextShadowSpecs(spec);
+  // M996: per-side border decomposition. In the no-shadow / no-outline
+  // path the expansion is [fill, ...edge strips]; with box-shadow copies
+  // above (box.length > 1) the shadow copies keep their uniform width and
+  // the strips ride the tail of the glyph expansion below — in practice a
+  // spec carrying `boxShadow` layers leaves the glyph path untouched, so
+  // per-side borders on those specs keep the uniform fast path. The
+  // terminal glyph expansion ends with the spec itself; splicing the edge
+  // strips after it paints them above the fill, beneath any later item.
+  const glyph = expandGlyphTextShadowSpecs(spec);
+  const sides = expandPerSideBorderSpecs(spec);
+  if (sides.length > 1) {
+    return [...glyph.map((item) => stripPerSideBorders(item)), ...sides.slice(1)];
+  }
+  return glyph;
+}
+
+// M996: per-side border widths for one box-family spec, normalized to
+// `[top, right, bottom, left]` CSS px (clamped >= 0), or null when the
+// spec takes the uniform fast path. Sources, in precedence order:
+// `borderWidths` (render-plan style 4-tuple; a bare number broadcasts),
+// then the per-side longhands `borderWidthTop/Right/Bottom/Left`, then
+// the scalar `borderWidth` (uniform by definition). The declared width
+// also accepts the plan `extra[0]` slot and a `0.5px` string width, but
+// both collapse to one scalar and read as uniform by design. A spec is
+// per-side only when the four widths are not all equal; four equal
+// numbers (including all zero) stay on the uniform fast path byte-for-
+// byte. Any non-finite / negative component clamps to 0; hostile getters
+// degrade to the fast path. Never throws.
+export function normalizePerSideBorderWidths(spec) {
+  try {
+    if (!spec || typeof spec !== 'object' || Array.isArray(spec) || ArrayBuffer.isView(spec)) return null;
+    const inner = spec.fields && typeof spec.fields === 'object' ? spec.fields : null;
+    const pick = (key) => {
+      if (hasOwn(spec, key) && spec[key] !== undefined) return spec[key];
+      if (inner && hasOwn(inner, key) && inner[key] !== undefined) return inner[key];
+      return undefined;
+    };
+    const clampSide = (raw) => Math.max(0, finiteOr(raw, 0));
+    let widths = null;
+    const rawWidths = pick('borderWidths');
+    if (Array.isArray(rawWidths) || ArrayBuffer.isView(rawWidths)) {
+      widths = [0, 1, 2, 3].map((i) => clampSide(rawWidths[i]));
+    } else if (typeof rawWidths === 'number' && Number.isFinite(rawWidths)) {
+      const v = clampSide(rawWidths);
+      widths = [v, v, v, v];
+    }
+    if (widths === null) {
+      const longhands = [pick('borderWidthTop'), pick('borderWidthRight'), pick('borderWidthBottom'), pick('borderWidthLeft')];
+      if (longhands.some((v) => v !== undefined)) {
+        widths = [
+          clampSide(longhands[0]),
+          clampSide(longhands[1]),
+          clampSide(longhands[2]),
+          clampSide(longhands[3]),
+        ];
+      }
+    }
+    if (widths === null) return null;
+    const [t, r, b, l] = widths;
+    if (t === r && r === b && b === l) return null;
+    if (!(t > 0) && !(r > 0) && !(b > 0) && !(l > 0)) return null;
+    return widths;
+  } catch (_e) {
+    return null;
+  }
+}
+
+function perSideSpecCtx(spec) {
+  const inner = spec.fields && typeof spec.fields === 'object' ? spec.fields : null;
+  const pick = (key) => {
+    if (hasOwn(spec, key) && spec[key] !== undefined) return spec[key];
+    if (inner && hasOwn(inner, key) && inner[key] !== undefined) return inner[key];
+    return undefined;
+  };
+  let kindRaw = pick('kind');
+  if (kindRaw === undefined) {
+    const params = pick('aParams');
+    kindRaw = params ? params[0] : undefined;
+  }
+  const kind = kindRaw !== undefined ? Math.round(finiteOr(kindRaw, RENDER_KIND.BOX)) : RENDER_KIND.BOX;
+  return { inner, pick, kind };
+}
+
+// M996: clone a spec with the per-side border declaration removed
+// (outer and fields-nested) and the uniform collapse cleared, so a
+// derived copy packs as a plain fill / pure strip and never re-expands.
+// Identity specs (non-objects / arrays / typed views) pass through.
+// Never throws.
+function stripPerSideBorders(spec) {
+  if (!spec || typeof spec !== 'object' || Array.isArray(spec) || ArrayBuffer.isView(spec)) return spec;
+  try {
+    const copy = { ...spec };
+    delete copy.borderWidths;
+    delete copy.borderWidthTop;
+    delete copy.borderWidthRight;
+    delete copy.borderWidthBottom;
+    delete copy.borderWidthLeft;
+    if (copy.fields && typeof copy.fields === 'object' && !Array.isArray(copy.fields) && !ArrayBuffer.isView(copy.fields)) {
+      const fieldsCopy = { ...copy.fields };
+      delete fieldsCopy.borderWidths;
+      delete fieldsCopy.borderWidthTop;
+      delete fieldsCopy.borderWidthRight;
+      delete fieldsCopy.borderWidthBottom;
+      delete fieldsCopy.borderWidthLeft;
+      if (fieldsCopy.borderWidth !== undefined) fieldsCopy.borderWidth = 0;
+      if (fieldsCopy.border !== undefined) delete fieldsCopy.border;
+      if (fieldsCopy.extra !== undefined) fieldsCopy.extra = [0, 0, 0, 0];
+      if (fieldsCopy.aExtra !== undefined) fieldsCopy.aExtra = [0, 0, 0, 0];
+      copy.fields = fieldsCopy;
+    }
+    if (copy.borderWidth !== undefined) copy.borderWidth = 0;
+    if (copy.border !== undefined) delete copy.border;
+    if (copy.extra !== undefined) copy.extra = [0, 0, 0, 0];
+    if (copy.aExtra !== undefined) copy.aExtra = [0, 0, 0, 0];
+    return copy;
+  } catch (_e) {
+    return spec;
+  }
+}
+
+// M996: expand one box-family spec carrying non-uniform per-side border
+// widths into `[fill, ...edge strips]`. The fill is the spec with the
+// border declaration stripped (uniform width 0, rect/radius/color/
+// matrix/clip untouched — the shader border ring stays inoperative
+// because `extra[0]` is 0). Each non-zero side then becomes a pure
+// strip copy: rect = that side's band, color = transparent, and the
+// border ring of the strip rect paints the side with the spec's single
+// borderColor (`extra[0]` = the side width, so the ring inner edge
+// lands exactly on the strip's inner boundary and the strip's own
+// fill stays transparent). Corner ownership is a non-overlapping
+// abutment: the top and bottom strips span the full box width (they own
+// the corners), and the left/right strips are inset between them, so
+// no fragment is ever covered by two strips and alpha can never
+// double-blend at a corner. Strip radii keep the outer corners' radius
+// (top strip TL/TR, bottom strip BR/BL, sides square) so a rounded
+// box's border still hugs the corner, and the ring shrinks the radius
+// by the side width on the outer corners exactly like the uniform
+// path. Uniform widths, non-box kinds, already-encoded shadow /
+// outline / form-control instances, prepacked arrays, and specs
+// without a resolvable rect pass through untouched (identity element).
+// Per-side colors (`borderColors`) are outside the single-color border
+// model shared with render-plan and the shader: their presence keeps
+// the uniform fast path instead of painting half the model. Never
+// throws.
+export function expandPerSideBorderSpecs(spec) {
+  if (!spec || typeof spec !== 'object' || Array.isArray(spec) || ArrayBuffer.isView(spec)) return [spec];
+  let widths = null;
+  let ctx = null;
+  try {
+    widths = normalizePerSideBorderWidths(spec);
+    if (!widths) return [spec];
+    ctx = perSideSpecCtx(spec);
+  } catch (_e) {
+    return [spec];
+  }
+  if (!ctx) return [spec];
+  const { inner, pick, kind } = ctx;
+  if (kind !== RENDER_KIND.BOX && kind !== 0
+    && kind !== RENDER_KIND.LINEAR_GRAD && kind !== RENDER_KIND.RADIAL_GRAD
+    && kind !== CONIC_GRAD_KIND) return [spec];
+  try {
+    if (pick('borderColors') !== undefined) return [spec];
+    if (pick('role') === 'form-control' || pick('role') === 'outline' || pick('role') === 'per-side-border') return [spec];
+    let flagsRaw = pick('flags');
+    if (flagsRaw === undefined) {
+      const params = pick('aParams');
+      flagsRaw = params ? finiteOr(params[3], 0) : 0;
+    }
+    const flags = sanitizeInstanceFlags(flagsRaw);
+    const guardMask = INSTANCE_FLAGS.OUTER_SHADOW | INSTANCE_FLAGS.INSET_SHADOW
+      | INSTANCE_FLAGS.OUTLINE | INSTANCE_FLAGS.FORM_CONTROL;
+    if ((flags & guardMask) !== 0) return [spec];
+    if (pick('outerShadow') === true || pick('insetShadow') === true) return [spec];
+    const shadowObj = pick('shadow');
+    if (shadowObj && typeof shadowObj === 'object') return [spec];
+    if (pick('boxShadow') !== undefined || pick('boxShadows') !== undefined) return [spec];
+    if (pick('outline') !== undefined || pick('outlines') !== undefined) return [spec];
+    if (pick('formControl') !== undefined) return [spec];
+  } catch (_e) {
+    return [spec];
+  }
+  let rect = null;
+  let radii = null;
+  try {
+    const posSizeRaw = pick('aPosSize');
+    const rectRaw = pick('rect');
+    if (posSizeRaw) {
+      rect = readVec4(posSizeRaw, [0, 0, 0, 0]);
+    } else if (rectRaw && typeof rectRaw.length === 'number') {
+      rect = readVec4(rectRaw, [0, 0, 0, 0]);
+    } else if (rectRaw && typeof rectRaw === 'object') {
+      rect = [
+        finiteOr(rectRaw.x, 0),
+        finiteOr(rectRaw.y, 0),
+        finiteOr(rectRaw.w !== undefined ? rectRaw.w : rectRaw.width, 0),
+        finiteOr(rectRaw.h !== undefined ? rectRaw.h : rectRaw.height, 0),
+      ];
+    } else {
+      rect = [
+        finiteOr(pick('x'), 0),
+        finiteOr(pick('y'), 0),
+        finiteOr(pick('w') !== undefined ? pick('w') : pick('width'), 0),
+        finiteOr(pick('h') !== undefined ? pick('h') : pick('height'), 0),
+      ];
+    }
+    radii = normalizeRadii(pick('radius') !== undefined ? pick('radius') : pick('radii'));
+  } catch (_e) {
+    return [spec];
+  }
+  if (!rect || !(rect[2] > 0) || !(rect[3] > 0)) return [spec];
+  const [topW, rightW, bottomW, leftW] = widths;
+  const [bx, by, bw, bh] = rect;
+  const sideH = Math.max(0, bh - topW - bottomW);
+  let fill = null;
+  try {
+    fill = stripPerSideBorders(spec);
+  } catch (_e) {
+    return [spec];
+  }
+  if (!fill || typeof fill !== 'object') return [spec];
+  const strips = [
+    topW > 0 ? { rect: [bx, by, bw, topW], radius: [radii[0], radii[1], 0, 0], width: topW } : null,
+    bottomW > 0 ? { rect: [bx, by + bh - bottomW, bw, bottomW], radius: [0, 0, radii[2], radii[3]], width: bottomW } : null,
+    leftW > 0 ? { rect: [bx, by + topW, leftW, sideH], radius: [0, 0, 0, 0], width: leftW } : null,
+    rightW > 0 ? { rect: [bx + bw - rightW, by + topW, rightW, sideH], radius: [0, 0, 0, 0], width: rightW } : null,
+  ].filter((s) => s && s.rect[2] > 0 && s.rect[3] > 0);
+  if (strips.length === 0) return [spec];
+  const borderColorRaw = pick('aBorderColor') !== undefined ? pick('aBorderColor') : pick('borderColor');
+  let borderColor = null;
+  try {
+    borderColor = borderColorRaw !== undefined ? parseColor(borderColorRaw) : null;
+  } catch (_e) {
+    borderColor = null;
+  }
+  const out = [fill];
+  for (const strip of strips) {
+    let copy = null;
+    try {
+      copy = { ...fill };
+    } catch (_e) {
+      return [spec];
+    }
+    if (copy === null || typeof copy !== 'object') return [spec];
+    copy.kind = RENDER_KIND.BOX;
+    copy.role = 'per-side-border';
+    copy.rect = strip.rect.slice();
+    if (copy.aPosSize !== undefined) copy.aPosSize = strip.rect.slice();
+    if (copy.radius !== undefined) copy.radius = strip.radius.slice();
+    if (copy.fields && typeof copy.fields === 'object' && !Array.isArray(copy.fields) && !ArrayBuffer.isView(copy.fields)) {
+      const fieldsCopy = { ...copy.fields };
+      fieldsCopy.rect = strip.rect.slice();
+      fieldsCopy.radius = strip.radius.slice();
+      fieldsCopy.color = [0, 0, 0, 0];
+      fieldsCopy.extra = [strip.width, 0, 0, 0];
+      fieldsCopy.aExtra = [strip.width, 0, 0, 0];
+      if (fieldsCopy.borderWidth !== undefined) fieldsCopy.borderWidth = strip.width;
+      if (borderColor) fieldsCopy.borderColor = borderColor.slice();
+      copy.fields = fieldsCopy;
+    }
+    copy.color = [0, 0, 0, 0];
+    if (copy.aColor !== undefined) copy.aColor = [0, 0, 0, 0];
+    copy.extra = [strip.width, 0, 0, 0];
+    copy.aExtra = [strip.width, 0, 0, 0];
+    copy.borderWidth = strip.width;
+    if (borderColor) copy.borderColor = borderColor.slice();
+    out.push(copy);
+  }
+  return out;
+}
+
+// M996: write one spec plus its per-side border edge strips (see
+// expandPerSideBorderSpecs) starting at instanceIndex; returns the next
+// free instance index. Routes through the combined expansion, so specs
+// carrying boxShadow / textShadow / outline layers compose with the
+// strips exactly like the other expansion writers. Uniform specs write
+// exactly one instance, byte-identical to writeRenderInstance.
+export function writeInstanceWithPerSideBorders(target, instanceIndex, spec, gradientTableBuilder, onSpecWritten, clipTableBuilder) {
+  return writeInstanceWithTextShadow(target, instanceIndex, spec, gradientTableBuilder, onSpecWritten, clipTableBuilder);
 }
 
 // M852 helper: clone a spec with every outline declaration removed (outer
