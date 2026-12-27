@@ -1737,7 +1737,8 @@ export function createAssemblyTexturePipeline(options = {}) {
         && prevRecord.flipY === normalizeBooleanVariant(decoded, ['flipY', 'flipYWebGL'], false)) {
         try {
           manager.updateSubTexture(prevRecord.texId, {
-            x: 0, y: 0, width: w, height: h, data: updPayload.data,
+            x: 0, y: 0, width: w, height: h,
+            data: applyPixelTransforms(updPayload.data, w, h, prevRecord.flipY, prevRecord.premultiply),
           });
         } catch (err) {
           throw airAssemblyError(

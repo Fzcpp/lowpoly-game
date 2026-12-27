@@ -345,6 +345,47 @@ test('P2-3: updateImageTexture on a shared record rebinds only the updated page'
   pipeline.dispose();
 });
 
+test('review P2-1: solo premultiply updateImageTexture uploads premultiplied pixels in place', () => {
+  const { pipeline, backend } = fakePipeline();
+  const page = IMAGE_PAGE_BASE + 2620;
+  const entry = pipeline.createImageTexture({
+    page, width: 1, height: 1, data: new Uint8Array([200, 100, 50, 128]), premultiply: true,
+  });
+  assert.deepEqual(Array.from(backend.textures.get(entry.texId).opts.data), [100, 50, 25, 128]);
+
+  const upd = new Uint8Array([100, 100, 100, 128]);
+  const updated = pipeline.updateImageTexture(page, { data: upd, width: 1, height: 1, premultiply: true });
+  assert.equal(updated.texId, entry.texId, 'solo record updates in place');
+  assert.deepEqual(
+    Array.from(backend.textures.get(entry.texId).lastUpdate.data),
+    [50, 50, 50, 128],
+    'in-place upload carries premultiplied pixels, not raw payload',
+  );
+  assert.deepEqual(Array.from(upd), [100, 100, 100, 128], 'caller buffer is not mutated');
+  pipeline.dispose();
+});
+
+test('review P2-1: solo flipY updateImageTexture uploads row-flipped pixels in place', () => {
+  const { pipeline, backend } = fakePipeline();
+  const page = IMAGE_PAGE_BASE + 2621;
+  const entry = pipeline.createImageTexture({
+    page, width: 1, height: 2,
+    data: new Uint8Array([10, 20, 30, 255, 40, 50, 60, 255]), flipY: true,
+  });
+  assert.deepEqual(Array.from(backend.textures.get(entry.texId).opts.data), [40, 50, 60, 255, 10, 20, 30, 255]);
+
+  const upd = new Uint8Array([70, 80, 90, 255, 100, 110, 120, 255]);
+  const updated = pipeline.updateImageTexture(page, { data: upd, width: 1, height: 2, flipY: true });
+  assert.equal(updated.texId, entry.texId, 'solo record updates in place');
+  assert.deepEqual(
+    Array.from(backend.textures.get(entry.texId).lastUpdate.data),
+    [100, 110, 120, 255, 70, 80, 90, 255],
+    'in-place upload carries flipped rows, not raw payload order',
+  );
+  assert.deepEqual(Array.from(upd), [70, 80, 90, 255, 100, 110, 120, 255], 'caller buffer is not mutated');
+  pipeline.dispose();
+});
+
 test('P2-4: identical concurrent same-page calls return the identical promise', async () => {
   const gate = createDeferred();
   const { pipeline } = fakePipeline({ decodeImage: () => gate.promise.then(() => ({ image: { id: 'p' }, width: 8, height: 8 })) });
