@@ -18,6 +18,9 @@
  * - 渐变 stops 满足 CSS Images §3.4.1：缺失位置在最近已指定邻居间均匀分布，位置单调不减钳制（不排序、不交换颜色）。
  * - 带 stops 且未给 stopBase 时，若有 GradientTableBuilder（RenderBatcher / groupInstances 内部自动提供）
  *   则 intern 进该表并把 stopBase 写入实例槽；`groupInstances` 返回 `gradTable`。
+ * - 单个渐变最多 intern/写入 `GRADIENT_TABLE_LAYOUT.MAX_STOPS`（64）个 stops（片元 shader 的
+ *   `sampleGradientPremul` 上限）：超长 stops 只保留经 CSS fixup 后的前缀，stopCount 槽位随之钳制，
+ *   保证表内容、槽位与 shader 读取一致；`normalizeStops` 本身仍接受任意长度。
  * - 阴影对象 `{ blur, spread, offsetX/offsetY 或 x/y, inset }` 通过 `resolveShadowEncoding` 映射到
  *   INSTANCE_FLAGS 与 aExtra；`aParams.w` 只允许低 6 位 INSTANCE_FLAGS，禁止把 style-contract
  *   `STYLE_U32.FLAGS` 原样拷入（见 shaders.mjs 说明与 sanitizeInstanceFlags）。
@@ -116,17 +119,28 @@ export function parseColor(input) {
     }
     const m = s.match(/^rgba?\(([^)]+)\)$/);
     if (m) {
-      const parts = m[1].split(/[\s,/]+/).filter(Boolean).map((token) => {
-        if (token.endsWith('%')) return (parseFloat(token) || 0) / 100;
-        return parseFloat(token);
+      const tokens = m[1].split(/[\s,/]+/).filter(Boolean);
+      if (tokens.length < 3) throw new RangeError(`parseColor: invalid functional color ${input}`);
+      // CSS Color 4: each channel scales by its own form, so mixed forms like
+      // rgb(255, 50%, 0) keep 255 on the 0..255 scale and 50% on the percent scale.
+      const channels = tokens.map((token) => {
+        const numeric = token.endsWith('%') ? token.slice(0, -1) : token;
+        const v = numeric === '' ? NaN : Number(numeric);
+        if (!Number.isFinite(v)) throw new RangeError(`parseColor: invalid functional color ${input}`);
+        return token.endsWith('%') ? v / 100 : v / 255;
       });
-      if (parts.length < 3) throw new RangeError(`parseColor: invalid functional color ${input}`);
-      const is255 = !m[1].includes('%');
+      let alpha = 1;
+      if (tokens.length > 3) {
+        const numeric = tokens[3].endsWith('%') ? tokens[3].slice(0, -1) : tokens[3];
+        const v = numeric === '' ? NaN : Number(numeric);
+        alpha = tokens[3].endsWith('%') ? v / 100 : v;
+      }
+      if (!Number.isFinite(alpha)) throw new RangeError(`parseColor: invalid functional color ${input}`);
       return [
-        clamp01(parts[0] / (is255 ? 255 : 1)),
-        clamp01(parts[1] / (is255 ? 255 : 1)),
-        clamp01(parts[2] / (is255 ? 255 : 1)),
-        clamp01(parts.length > 3 ? parts[3] : 1),
+        clamp01(channels[0]),
+        clamp01(channels[1]),
+        clamp01(channels[2]),
+        clamp01(alpha),
       ];
     }
   }
@@ -290,7 +304,10 @@ export class GradientTableBuilder {
   }
 
   addStops(stops) {
-    const normalized = normalizeStops(stops);
+    // The fragment shader samples at most MAX_STOPS stops per gradient
+    // (shaders.mjs sampleGradientPremul), so intern only the kept prefix:
+    // slot counts, table content and shader reads then agree by construction.
+    const normalized = normalizeStops(stops).slice(0, GRADIENT_TABLE_LAYOUT.MAX_STOPS);
     const key = stopsKey(normalized);
     const cached = this._map.get(key);
     if (cached !== undefined) return cached;
@@ -644,7 +661,7 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
   const internStops = () => {
     if (internedStopBase !== undefined) return;
     internedStopBase = gradientTableBuilder.addStops(stops);
-    internedStopCount = stops.length;
+    internedStopCount = Math.min(stops.length, GRADIENT_TABLE_LAYOUT.MAX_STOPS);
   };
   const resolveGradientStops = (slotBase, slotCount) => {
     let stopBase;
@@ -663,7 +680,9 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
     }
     return {
       stopBase: Math.max(0, Math.round(finiteOr(stopBase, 0))),
-      stopCount: Math.max(0, Math.round(finiteOr(stopCount, 0))),
+      // Clamp to what the shader can sample; explicit counts above the cap would
+      // otherwise read past the interned segment.
+      stopCount: Math.min(Math.max(0, Math.round(finiteOr(stopCount, 0))), GRADIENT_TABLE_LAYOUT.MAX_STOPS),
     };
   };
 
