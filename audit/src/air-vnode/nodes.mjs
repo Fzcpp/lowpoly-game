@@ -597,7 +597,31 @@ function isoYearHas53Weeks(year) {
 function isValidTimeString(s) {
   const m = /^(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?$/.exec(s);
   if (!m) return false;
-  return Number(m[1]) <= 23 && Number(m[2]) <= 59 && (m[3] === undefined || Number(m[3]) <= 59);
+  // M827：秒可为 60（闰秒，HTML valid time string 允许 60、且规范解析 60→59；
+  // 浏览器 value 串保留原样——vnode 串口径保留 '60'，parseDateValueMs 计算时折 59）。
+  return Number(m[1]) <= 23 && Number(m[2]) <= 59 && (m[3] === undefined || Number(m[3]) <= 60);
+}
+/** ISO 周日期 -> 该周周一（UTC 午夜毫秒）；非法返回 NaN（M827，week valueAsNumber/Date）。
+ *  yearWeek: 'YYYY-Www'（调用方已净化保证周数合法）。算法：1 月 4 日必属该年 W01，
+ *  回退到其所在周周一为 W01 周一，再加 (week-1)*7 天。 */
+function isoWeekMondayMs(year, week) {
+  const jan4 = Date.UTC(year, 0, 4);
+  const dow = new Date(jan4).getUTCDay(); // 0=Sun
+  const offsetToMonday = (dow + 6) % 7; // Mon=0
+  return jan4 - offsetToMonday * 86400000 + (week - 1) * 7 * 86400000;
+}
+/** UTC 毫秒 -> ISO 周串 'YYYY-Www'（该日所属 ISO 周年/周次；M827 week valueAsDate setter）。 */
+function isoWeekStringFromMs(ms) {
+  const d = new Date(ms);
+  const thursday = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()));
+  const dow = (thursday.getUTCDay() + 6) % 7; // Mon=0
+  thursday.setUTCDate(thursday.getUTCDate() - dow + 3); // 本周周四（ISO 年归属）
+  const isoYear = thursday.getUTCFullYear();
+  const jan4 = Date.UTC(isoYear, 0, 4);
+  const jan4Dow = (new Date(jan4).getUTCDay() + 6) % 7;
+  const w01Monday = jan4 - jan4Dow * 86400000;
+  const week = Math.floor((thursday.getTime() - 3 * 86400000 - w01Monday) / (7 * 86400000)) + 1;
+  return `${String(isoYear).padStart(4, '0')}-W${String(week).padStart(2, '0')}`;
 }
 /** range 默认步进基准的浮点属性解析复用 readFloatAttr；min/max/step 属性反射在 installInputSurface。 */
 function installGenericReflection(el) {
@@ -1480,10 +1504,10 @@ function installSelectSurface(el) {
  * input 扩展面（M689）：valueAsNumber/valueAsDate/min/max/step 属性反射 +
  * form 所有者 + 约束校验最小面。这些 IDL 仅 input 定义；select/textarea 的
  * checkValidity/validity 在 installValidationSurface；form 级在 installFormSurface。
- * valueAsNumber（M689）：number/range/time 取 Number(value)（空串 NaN），
- * date/month/week/datetime-local 按 UTC 午夜毫秒（time 按当日毫秒偏移，近似）；
+ * valueAsNumber（M689，M827 补 week）：number/range/time 取 Number(value)（空串 NaN），
+ * date/month/week/datetime-local 按 UTC 午夜毫秒（week 为该 ISO 周周一，time 按当日毫秒偏移）；
  * valueAsDate：date 家族取 Date(UTC 午夜)，其余 null。setter：有限数净化后写入
- * _value（number/range）；Date 写入 ISO 日期串（date/time/datetime-local 路径），
+ * _value（number/range）；Date 写入 ISO 日期串（date/time/datetime-local/month/week 路径，M827），
  * 非法值静默忽略（与浏览器 valueAsDate setter 的容忍度对齐的子集）。
  * min/max/step：number/range/date 家族才有意义，统一按字符串属性反射
  * （缺失 ''），step 缺失时 number/range 读 '1' 其余 ''。range 的 valueAsNumber
@@ -1499,17 +1523,23 @@ function parseDateValueMs(el, s) {
     const [y, mo] = s.split('-').map(Number);
     return Date.UTC(y, mo - 1, 1);
   }
+  if (type === 'week') {
+    const m = /^(\d{4,})-W(\d{2})$/.exec(s);
+    if (m) return isoWeekMondayMs(Number(m[1]), Number(m[2]));
+  }
   if (type === 'datetime-local') {
     const t = s.indexOf('T');
     if (t >= 0 && isValidDateString(s.slice(0, t)) && isValidTimeString(s.slice(t + 1))) {
       const [y, mo, d] = s.slice(0, t).split('-').map(Number);
       const tp = s.slice(t + 1).split(':');
-      return Date.UTC(y, mo - 1, d, Number(tp[0]), Number(tp[1]), Number(tp[2] || 0));
+      const sec = Math.min(Number(tp[2] || 0), 59); // 闰秒 60 折 59（M827）
+      return Date.UTC(y, mo - 1, d, Number(tp[0]), Number(tp[1]), sec);
     }
   }
   if (type === 'time' && isValidTimeString(s)) {
     const tp = s.split(':');
-    return ((Number(tp[0]) * 60 + Number(tp[1])) * 60 + Number(tp[2] || 0)) * 1000;
+    const sec = Math.min(Number(tp[2] || 0), 59); // 闰秒 60 折 59（M827）
+    return ((Number(tp[0]) * 60 + Number(tp[1])) * 60 + sec) * 1000;
   }
   return NaN;
 }
@@ -1547,13 +1577,16 @@ function installInputSurface(el) {
       },
       set(v) {
         const type = inputEffectiveType(this);
-        if (type !== 'date' && type !== 'time' && type !== 'datetime-local') return;
+        // M827：month/week 纳入 setter（此前静默 no-op），按 UTC 字段格式化。
+        if (type !== 'date' && type !== 'time' && type !== 'datetime-local' && type !== 'month' && type !== 'week') return;
         if (!(v instanceof Date) || !Number.isFinite(v.getTime())) return;
         const p2 = (n) => String(n).padStart(2, '0');
         const datePart = `${String(v.getUTCFullYear()).padStart(4, '0')}-${p2(v.getUTCMonth() + 1)}-${p2(v.getUTCDate())}`;
         const timePart = `${p2(v.getUTCHours())}:${p2(v.getUTCMinutes())}:${p2(v.getUTCSeconds())}`;
         if (type === 'date') this.value = datePart;
         else if (type === 'time') this.value = timePart;
+        else if (type === 'month') this.value = `${String(v.getUTCFullYear()).padStart(4, '0')}-${p2(v.getUTCMonth() + 1)}`;
+        else if (type === 'week') this.value = isoWeekStringFromMs(v.getTime());
         else this.value = `${datePart}T${timePart}`;
       },
     },
@@ -1596,14 +1629,17 @@ function enforceRadioGroupExclusivity(el) {
   if (!el || el._tagLower !== 'input' || inputEffectiveType(el) !== 'radio') return;
   const nameAttr = el._attrs.get('name');
   if (nameAttr === undefined || nameAttr === '') return;
+  // M827：无表单所有者的 radio 同样成组——WHATWG radio button group 按
+  // 「同一棵树（root node）+ 同一表单所有者（含 null）+ 同一 name」定义，
+  // ownerless 组内互斥；游离节点（root 为自身）单独成组不影响其它树。
   const owner = formOwnerOf(el);
-  if (owner === undefined || owner === null) return;
+  const ownerKey = owner === undefined || owner === null ? null : owner;
   const root = rootOfNode(el);
   const visit = (node) => {
     for (const c of node.childNodes || []) {
       if (c.nodeType === 1) {
         if (c !== el && c._tagLower === 'input' && inputEffectiveType(c) === 'radio'
-          && c._attrs.get('name') === nameAttr && formOwnerOf(c) === owner) {
+          && c._attrs.get('name') === nameAttr && (formOwnerOf(c) ?? null) === ownerKey) {
           if (c.checked) { c._checked = false; c._checkedDirty = true; c._enqueueDirty(DIRTY.ATTR); }
         }
         visit(c);
