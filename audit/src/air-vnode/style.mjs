@@ -10,8 +10,9 @@
  * 保留既有条目（CSSOM setProperty 语义）。CSS-wide 关键字恒接受；含
  * var()/env()/calc()/clamp()/min()/max()/attr()/fit-content() 调用的值
  * pass-through 接受；未登记属性、`--custom` 与未纳入注册表的复杂属性保持
- * 原样存储语义（permissive）。shorthand 展开时同样逐长手校验，任一 token
- * 非法整条 shorthand 忽略。shorthand（M664）：
+ * 原样存储语义（permissive）。shorthand 展开时先做整条声明的动态/CSS-wide
+ * pass-through（与长手同口径，含 var() 的 shorthand 不逐 token 校验），
+ * 静态 shorthand 则逐长手校验、任一 token 非法整条忽略。shorthand（M664）：
  * margin/padding/inset/border-width/border-style/border-color/
  * border-radius（box 四值）与 overflow（双轴）写入时按顶层空白切分展开为长手
  * 条目（优先级随展开条目），属性序落在首个被替换长手的条目位；token 数非法
@@ -36,7 +37,7 @@
  * 不改 ownKeys（仍只含已存条目的长手名）。
  */
 import { toCamelStyleProp, toKebabStyleProp } from './helpers.mjs';
-import { isValidLonghandValue } from './style-grammar.mjs';
+import { isValidLonghandValue, isDynamicDeclarationValue } from './style-grammar.mjs';
 
 function normalizePriority(p) {
   return String(p == null ? '' : p).trim().toLowerCase() === 'important' ? 'important' : '';
@@ -320,8 +321,12 @@ export class VStyleDeclaration {
   _expandForWrite(camelName, value, priority) {
     const expanded = expandShorthandValue(camelName, value);
     if (!expanded) return null;
-    for (const [name, v] of expanded) {
-      if (!isValidLonghandValue(name, v)) return null;
+    // 整条声明的动态/CSS-wide pass-through（与长手口径一致）：含 var()/calc()
+    // 等动态调用的 shorthand 不逐 token 校验，计算期再校验（M697 round-2）。
+    if (!isDynamicDeclarationValue(value)) {
+      for (const [name, v] of expanded) {
+        if (!isValidLonghandValue(name, v)) return null;
+      }
     }
     const prio = normalizePriority(priority);
     return expanded.map(([name, v]) => [name, v, prio]);

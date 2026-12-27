@@ -10,6 +10,12 @@
  *   include controls outside the form subtree (and exclude form="other").
  * - options / selectedOptions are stable-identity live collections that reflect
  *   DOM and selectedness mutations on references acquired earlier.
+ * Round-2 (rev2-m697-r1 P2-1): valid-value false rejections fixed — auto for
+ * alignSelf/justifySelf/placeSelf (initial values), adjacent transform
+ * functions without whitespace, flex-basis content keywords, CSS system
+ * colors, 3-token `display` list-item values, and shorthand wholesale
+ * dynamic pass-through aligned with longhands; regression tests cover the
+ * initial value of every registered property.
  * Note: M673 assertions that encoded the two deferred behaviors (fresh option
  * snapshot identity, permissive '/' token in margin shorthand) were updated in
  * m673-gap-fixes.test.mjs to the M697 contract.
@@ -19,6 +25,7 @@ import assert from 'node:assert/strict';
 import { createVirtualDocument, parseStyleTextToEntries } from '../../src/air-vnode/index.mjs';
 import {
   isValidLonghandValue, hasLonghandGrammar, LONGHAND_GRAMMAR_PROPERTIES,
+  isDynamicDeclarationValue,
 } from '../../src/air-vnode/style-grammar.mjs';
 
 test('longhand grammar: M689 C1 probes rejected; prior entries survive invalid writes', () => {
@@ -365,6 +372,154 @@ test('longhand grammar: cssText, style attribute and clone paths share validatio
   assert.equal(p.style.fill, 'url(data:image/png;base64,AAAA)');
   p.style.setProperty('constructor', 'not-a-grammar');
   assert.equal(p.style.getPropertyValue('constructor'), 'not-a-grammar');
+});
+
+test('round-2 P2-1 regression: valid values the registry used to drop silently', () => {
+  const doc = createVirtualDocument();
+  const el = doc.createElement('div');
+  // align-self / justify-self / place-self initial value `auto` (JS reset idiom).
+  el.style.alignSelf = 'auto';
+  assert.equal(el.style.alignSelf, 'auto');
+  el.style.justifySelf = 'auto';
+  assert.equal(el.style.justifySelf, 'auto');
+  el.style.placeSelf = 'auto';
+  assert.equal(el.style.placeSelf, 'auto');
+  el.style.placeSelf = 'center stretch';
+  assert.equal(el.style.placeSelf, 'center stretch');
+  el.style.alignSelf = 'banana';
+  assert.equal(el.style.alignSelf, 'auto');
+  // adjacent transform functions without whitespace (minified styles).
+  el.style.transform = 'translate(10px)rotate(45deg)';
+  assert.equal(el.style.transform, 'translate(10px)rotate(45deg)');
+  el.style.transform = 'translate3d(1px,2px,3px)scale(2)rotateX(10deg)';
+  assert.equal(el.style.transform, 'translate3d(1px,2px,3px)scale(2)rotateX(10deg)');
+  el.style.transform = 'translate(10px) banana(45deg)';
+  assert.equal(el.style.transform, 'translate3d(1px,2px,3px)scale(2)rotateX(10deg)');
+  el.style.transform = 'translate(10px)rotate(45deg';
+  assert.equal(el.style.transform, 'translate3d(1px,2px,3px)scale(2)rotateX(10deg)');
+  // flex-basis <width> keywords.
+  for (const kw of ['min-content', 'max-content', 'fit-content']) {
+    el.style.flexBasis = kw;
+    assert.equal(el.style.flexBasis, kw);
+  }
+  // CSS system colors (Color 4 set + CSS2 legacy set), case-insensitive.
+  for (const name of ['CanvasText', 'Canvas', 'Highlight', 'HighlightText', 'ButtonFace', 'FieldText', 'LinkText', 'MarkText', 'AccentColor']) {
+    el.style.color = name;
+    assert.equal(el.style.color, name);
+  }
+  el.style.backgroundColor = 'Highlight';
+  assert.equal(el.style.backgroundColor, 'Highlight');
+  el.style.outlineColor = 'CanvasText';
+  assert.equal(el.style.outlineColor, 'CanvasText');
+  el.style.borderTopColor = 'canvastext';
+  assert.equal(el.style.borderTopColor, 'canvastext');
+  // 3-token display values with list-item.
+  el.style.display = 'inline flow list-item';
+  assert.equal(el.style.display, 'inline flow list-item');
+  el.style.display = 'block flow list-item';
+  assert.equal(el.style.display, 'block flow list-item');
+  el.style.display = 'inline flow list-item banana';
+  assert.equal(el.style.display, 'block flow list-item');
+  // helper export: wholesale dynamic pass-through detection.
+  assert.equal(isDynamicDeclarationValue('var(--x) banana'), true);
+  assert.equal(isDynamicDeclarationValue('calc(1px + 2px) -5px'), true);
+  assert.equal(isDynamicDeclarationValue('"var(--x)"'), false);
+  assert.equal(isDynamicDeclarationValue('10px 20px'), false);
+  assert.equal(isDynamicDeclarationValue('inherit'), true);
+  assert.equal(isDynamicDeclarationValue(''), false);
+});
+
+test('round-2 P2-1 regression: shorthand wholesale dynamic pass-through aligns with longhands', () => {
+  const doc = createVirtualDocument();
+  const el = doc.createElement('div');
+  // Longhand pass-through accepts the dynamic declaration verbatim…
+  el.style.marginTop = 'var(--x) banana';
+  assert.equal(el.style.marginTop, 'var(--x) banana');
+  el.style.marginTop = '';
+  // …and the shorthand now expands whole instead of validating each token.
+  el.style.margin = 'var(--x) banana';
+  assert.equal(el.style.marginTop, 'var(--x)');
+  assert.equal(el.style.marginRight, 'banana');
+  assert.equal(el.style.marginBottom, 'var(--x)');
+  assert.equal(el.style.marginLeft, 'banana');
+  // CSS-wide shorthand passes through whole as well.
+  el.style.margin = 'inherit';
+  assert.equal(el.style.marginTop, 'inherit');
+  assert.equal(el.style.marginRight, 'inherit');
+  // Static invalid shorthands are still dropped whole.
+  const p = doc.createElement('div');
+  p.style.padding = '1px';
+  p.style.padding = '1px -1px';
+  assert.equal(p.style.paddingTop, '1px');
+  assert.equal(p.style.paddingRight, '1px');
+  // Dynamic shorthand preserves prior semantics through cssText too.
+  el.style.cssText = 'margin: var(--x) banana; width: 10px';
+  assert.equal(el.style.marginTop, 'var(--x)');
+  assert.equal(el.style.width, '10px');
+});
+
+test('round-2 P2-1 regression: initial value of every registered property is accepted', () => {
+  // CSS initial/inherited value per registered property (spec initial column;
+  // lineHeight/fontWeight/letterSpacing/wordSpacing/columnGap are `normal`,
+  // which is also their inherited keyword). Every entry must validate.
+  const INITIAL_VALUES = {
+    marginTop: '0', marginRight: '0', marginBottom: '0', marginLeft: '0',
+    top: 'auto', right: 'auto', bottom: 'auto', left: 'auto',
+    paddingTop: '0', paddingRight: '0', paddingBottom: '0', paddingLeft: '0',
+    width: 'auto', height: 'auto', inlineSize: 'auto', blockSize: 'auto',
+    minWidth: 'auto', minHeight: 'auto', minInlineSize: 'auto', minBlockSize: 'auto',
+    maxWidth: 'none', maxHeight: 'none', maxInlineSize: 'none', maxBlockSize: 'none',
+    borderTopWidth: 'medium', borderRightWidth: 'medium', borderBottomWidth: 'medium', borderLeftWidth: 'medium',
+    outlineWidth: 'medium', outlineOffset: '0',
+    borderTopLeftRadius: '0', borderTopRightRadius: '0', borderBottomRightRadius: '0', borderBottomLeftRadius: '0',
+    borderSpacing: '0', columnGap: 'normal', rowGap: 'normal',
+    columnWidth: 'auto', columnCount: 'auto',
+    letterSpacing: 'normal', wordSpacing: 'normal', verticalAlign: 'baseline',
+    fontSize: 'medium', lineHeight: 'normal', fontWeight: 'normal', fontStyle: 'normal',
+    flexGrow: '0', flexShrink: '1', flexBasis: 'auto',
+    order: '0', opacity: '1', zIndex: 'auto',
+    color: 'canvastext', backgroundColor: 'transparent',
+    borderTopColor: 'currentcolor', borderRightColor: 'currentcolor',
+    borderBottomColor: 'currentcolor', borderLeftColor: 'currentcolor',
+    textDecorationColor: 'currentcolor', textEmphasisColor: 'currentcolor', columnRuleColor: 'currentcolor',
+    caretColor: 'auto', accentColor: 'auto', outlineColor: 'auto',
+    display: 'inline', position: 'static', visibility: 'visible', pointerEvents: 'auto',
+    overflowX: 'visible', overflowY: 'visible', float: 'none', clear: 'none',
+    boxSizing: 'content-box', direction: 'ltr', textAlign: 'start', textAlignLast: 'auto',
+    textTransform: 'none', whiteSpace: 'normal', textOverflow: 'clip',
+    wordBreak: 'normal', overflowWrap: 'normal',
+    flexDirection: 'row', flexWrap: 'nowrap',
+    justifyContent: 'normal', justifyItems: 'legacy', justifySelf: 'auto',
+    alignItems: 'normal', alignContent: 'normal', alignSelf: 'auto',
+    placeItems: 'normal', placeSelf: 'auto', placeContent: 'normal',
+    borderTopStyle: 'none', borderRightStyle: 'none', borderBottomStyle: 'none', borderLeftStyle: 'none',
+    outlineStyle: 'none', textDecorationLine: 'none', textDecorationStyle: 'solid',
+    listStylePosition: 'outside', objectFit: 'fill', userSelect: 'auto', resize: 'none',
+    tableLayout: 'auto', borderCollapse: 'separate', emptyCells: 'show', captionSide: 'top',
+    writingMode: 'horizontal-tb', contain: 'none', isolation: 'auto',
+    mixBlendMode: 'normal', overflowAnchor: 'auto',
+    overscrollBehaviorX: 'auto', overscrollBehaviorY: 'auto',
+    touchAction: 'auto', scrollBehavior: 'auto', transformStyle: 'flat',
+    backfaceVisibility: 'visible', perspective: 'none', transform: 'none',
+    // `all` accepts only CSS-wide keywords, `initial` is its valid value.
+    all: 'initial',
+  };
+  assert.deepEqual(
+    [...LONGHAND_GRAMMAR_PROPERTIES].sort(),
+    Object.keys(INITIAL_VALUES).sort(),
+    'INITIAL_VALUES must cover every registered property exactly',
+  );
+  const doc = createVirtualDocument();
+  const el = doc.createElement('div');
+  for (const name of LONGHAND_GRAMMAR_PROPERTIES) {
+    const initial = INITIAL_VALUES[name];
+    assert.equal(
+      isValidLonghandValue(name, initial), true,
+      `${name} initial value ${JSON.stringify(initial)} must validate`,
+    );
+    el.style.setProperty(name.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`), initial);
+    assert.equal(el.style.getPropertyValue(name), initial, `${name} initial value must round-trip`);
+  }
 });
 
 test('external form= controls join formElementsOf/form.elements/length in tree order', () => {

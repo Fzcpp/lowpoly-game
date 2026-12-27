@@ -14,7 +14,8 @@
  *   （对应 CSS「含 var() 的声明解析期按语法合法处理、计算期再校验」的容错
  *   口径，同时保留 M664/M673 已锁定的 calc()/var() shorthand 行为）。
  * - 静态字面量按属性类别校验：长度/百分比（含负值策略与单位白名单）、
- *   颜色（命名色、hex、颜色函数）、整数/数字、关键字集合、transform 函数表、
+ *   颜色（命名色、系统色、hex、颜色函数）、整数/数字、关键字集合、
+ *   transform 函数表（函数间空白可选，相邻平衡函数即可）、
  *   圆角 1-2 token 等；多 token 单值槽（如 marginTop '10px 20px'）、
  *   未知关键字（marginTop 'banana'）、负值（width '-5px'）被拒绝。
  * - 值非法时返回 false，调用方（style.mjs）忽略整条声明并保留既有条目，
@@ -55,6 +56,16 @@ const NAMED_COLORS = new Set((
   + 'powderblue purple rebeccapurple red rosybrown royalblue saddlebrown salmon sandybrown '
   + 'seagreen seashell sienna silver skyblue slateblue slategray slategrey snow springgreen '
   + 'steelblue tan teal thistle tomato turquoise violet wheat white whitesmoke yellow yellowgreen'
+).split(' '));
+
+/** CSS 系统色（CSS Color 4 现行集 + CSS2 旧集），小写存储、大小写不敏感匹配。 */
+const SYSTEM_COLORS = new Set((
+  'accentcolor accentcolortext activetext buttonborder buttonface buttontext canvas canvastext '
+  + 'field fieldtext graytext highlight highlighttext linktext mark marktext selecteditem '
+  + 'selecteditemtext visitedtext activeborder activecaption appworkspace background buttonhighlight '
+  + 'buttonshadow captiontext inactiveborder inactivecaption inactivecaptiontext infobackground infotext '
+  + 'menu menutext scrollbar threeddarkshadow threedface threedhighlight threedlightshadow threedshadow '
+  + 'window windowframe windowtext'
 ).split(' '));
 
 const COLOR_FUNCTION_NAMES = new Set([
@@ -151,7 +162,7 @@ function tokenAngle(tok) {
 
 /** 整串是否为单个平衡括号的函数调用，且函数名在 names 中。 */
 function isSingleFunctionName(value, names) {
-  const m = /^([a-zA-Z-]+)\(/.exec(value);
+  const m = /^([a-zA-Z][a-zA-Z0-9-]*)\(/.exec(value);
   if (!m || !names.has(m[1].toLowerCase())) return false;
   let depth = 0;
   let quote = null;
@@ -173,7 +184,7 @@ function isSingleFunctionName(value, names) {
 function isColorValue(value) {
   const s = value.trim();
   const low = s.toLowerCase();
-  if (NAMED_COLORS.has(low) || low === 'transparent' || low === 'currentcolor') return true;
+  if (NAMED_COLORS.has(low) || SYSTEM_COLORS.has(low) || low === 'transparent' || low === 'currentcolor') return true;
   if (/^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/.test(s)) return true;
   return isSingleFunctionName(s, COLOR_FUNCTION_NAMES);
 }
@@ -181,9 +192,33 @@ function isColorValue(value) {
 function isTransformList(value) {
   const s = value.trim();
   if (s.toLowerCase() === 'none') return true;
-  const tokens = splitTokens(s);
-  if (tokens.length === 0) return false;
-  return tokens.every((t) => isSingleFunctionName(t, TRANSFORM_FUNCTION_NAMES));
+  // <transform-list> 由平衡函数串行组成，函数间空白可选（压缩样式常见粘连）。
+  let i = 0;
+  let count = 0;
+  while (i < s.length) {
+    while (i < s.length && /\s/.test(s[i])) i++;
+    if (i >= s.length) break;
+    const head = /^([a-zA-Z][a-zA-Z0-9-]*)\(/.exec(s.slice(i));
+    if (!head || !TRANSFORM_FUNCTION_NAMES.has(head[1].toLowerCase())) return false;
+    let depth = 0;
+    let quote = null;
+    let closed = false;
+    for (let j = i + head[1].length; j < s.length; j++) {
+      const c = s[j];
+      if (c === '\\') { j++; continue; }
+      if (quote) { if (c === quote) quote = null; continue; }
+      if (c === '"' || c === "'") { quote = c; continue; }
+      if (c === '(') depth++;
+      else if (c === ')') {
+        depth--;
+        if (depth === 0) { i = j + 1; closed = true; break; }
+        if (depth < 0) return false;
+      }
+    }
+    if (!closed) return false;
+    count++;
+  }
+  return count > 0;
 }
 
 function keywordsOnly(keywords, { min = 1, max = 1, exclusive = [] } = {}) {
@@ -327,7 +362,7 @@ defineGrammar(['flexGrow', 'flexShrink'], (v) => {
   const t = singleToken(v);
   return t !== null && tokenNumber(t, { negative: false });
 });
-defineGrammar('flexBasis', lengthPctOr(['auto', 'content'], { negative: false }));
+defineGrammar('flexBasis', lengthPctOr(['auto', 'content', 'min-content', 'max-content', 'fit-content'], { negative: false }));
 defineGrammar('order', (v) => {
   const t = singleToken(v);
   return t !== null && tokenInteger(t, { negative: true });
@@ -361,7 +396,7 @@ defineGrammar('display', keywordsOnly([
   'table-column', 'table-column-group', 'table-caption', 'ruby-base', 'ruby-text',
   'ruby-base-container', 'ruby-text-container', '-webkit-box', '-webkit-inline-box',
   '-webkit-flex', '-webkit-inline-flex', '-ms-flexbox', '-ms-inline-flexbox',
-], { min: 1, max: 2, exclusive: ['none', 'contents'] }));
+], { min: 1, max: 3, exclusive: ['none', 'contents'] }));
 defineGrammar('position', keywordsOnly(['static', 'relative', 'absolute', 'fixed', 'sticky', '-webkit-sticky']));
 defineGrammar('visibility', keywordsOnly(['visible', 'hidden', 'collapse']));
 defineGrammar('pointerEvents', keywordsOnly([
@@ -394,9 +429,10 @@ const ALIGN_KEYWORDS = [
   'space-evenly', 'safe', 'unsafe', 'anchor-center', 'legacy',
 ];
 defineGrammar([
-  'justifyContent', 'justifyItems', 'justifySelf', 'alignItems', 'alignContent', 'alignSelf',
-  'placeItems', 'placeSelf', 'placeContent',
+  'justifyContent', 'justifyItems', 'alignItems', 'alignContent', 'placeItems', 'placeContent',
 ], keywordsOnly(ALIGN_KEYWORDS, { min: 1, max: 3 }));
+// align-self/justify-self/place-self 的初始值是 auto（叠层对齐语法另含 normal）。
+defineGrammar(['justifySelf', 'alignSelf', 'placeSelf'], keywordsOnly(['auto', ...ALIGN_KEYWORDS], { min: 1, max: 3 }));
 const BORDER_STYLE_KEYWORDS = ['none', 'hidden', 'dotted', 'dashed', 'solid', 'double', 'groove', 'ridge', 'inset', 'outset'];
 defineGrammar(['borderTopStyle', 'borderRightStyle', 'borderBottomStyle', 'borderLeftStyle'], keywordsOnly(BORDER_STYLE_KEYWORDS));
 defineGrammar('outlineStyle', keywordsOnly(['auto', ...BORDER_STYLE_KEYWORDS]));
@@ -442,6 +478,21 @@ export const LONGHAND_GRAMMAR_PROPERTIES = Object.freeze([...GRAMMARS.keys()]);
 /** 该长手属性是否由本注册表显式校验（未登记属性按 permissive 契约接受）。 */
 export function hasLonghandGrammar(camelName) {
   return GRAMMARS.has(camelName);
+}
+
+const CSS_WIDE_RE = /^(?:inherit|initial|unset|revert|revert-layer)$/i;
+
+/**
+ * shorthand 声明的 wholesale 动态/CSS-wide pass-through 判定（与长手口径对齐）：
+ * 整值含未加引号的 var()/env()/calc()/clamp()/min()/max()/attr()/fit-content()
+ * 调用，或整值是 CSS-wide 关键字时，展开 token 不再逐项校验。
+ * 供 style.mjs 的 shorthand 写入路径（_expandForWrite）使用。
+ */
+export function isDynamicDeclarationValue(value) {
+  const trimmed = value == null ? '' : String(value).trim();
+  if (trimmed === '') return false;
+  if (CSS_WIDE_RE.test(trimmed)) return true;
+  return isDynamicValue(trimmed);
 }
 
 /**
