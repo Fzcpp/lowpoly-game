@@ -3721,18 +3721,6 @@ export function createAirGameBoot(input = {}) {
         boot.lastFrame = aborted;
         return aborted;
       }
-      // M810 r2 (P2-1): same disposed check, but placed before the
-      // end-of-tick fallback drain and the shared-GL accounting below. A
-      // game callback that disposed the boot inside the split drain was
-      // already covered by the check above when renderFrame returned; this
-      // second guard keeps any future code between the two checks (and the
-      // fallback drain itself) from flushing/counting on a disposed boot.
-      if (gameDrainConsumedInTick === null && resolvedMode === 'webgl2-3d' && disposed) {
-        presentError = null;
-        const aborted = buildAbortedFrameResult(frameIndex, ts, drain.invoked, uploadResult, 'disposed');
-        boot.lastFrame = aborted;
-        return aborted;
-      }
       if (presentError) {
         const err = presentError;
         presentError = null;
@@ -3745,6 +3733,17 @@ export function createAirGameBoot(input = {}) {
       if (gameDrainConsumedInTick === null && resolvedMode === 'webgl2-3d') {
         drain = gameFrameQueue ? gameFrameQueue.drain(ts) : { invoked: 0, errors: 0 };
         gameDrainConsumedInTick = drain;
+        // M810 r3 (P2-1 residual): the fallback drain's game callback may
+        // dispose the boot (drawPlan-less renderers rely on this drain point).
+        // Re-check before the rendered/shared-GL accounting below so a
+        // disposed boot never flushes or counts; the D3 aborted result
+        // carries the fallback drain count.
+        if (disposed) {
+          presentError = null;
+          const aborted = buildAbortedFrameResult(frameIndex, ts, drain.invoked, uploadResult, 'disposed');
+          boot.lastFrame = aborted;
+          return aborted;
+        }
       }
       const rendered = !!(assemblyResult && assemblyResult.rendered === true);
       if (rendered) {

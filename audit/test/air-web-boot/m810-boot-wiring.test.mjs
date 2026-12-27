@@ -431,6 +431,99 @@ test('webgl2-3d split drain: drawPlan-less renderer falls back to draining once 
   }
 });
 
+test('webgl2-3d fallback drain: dispose inside the end-of-tick drain aborts the tick (no shared-GL accounting)', async () => {
+  const events = [];
+  let bootRef = null;
+  let disposeCount = 0;
+  const evaluator = createRecordingEvaluator({
+    run(record) {
+      const win = record.win;
+      win.__gl = win.document.getElementById('gl') ? win.document.getElementById('gl').getContext('webgl2') : null;
+      win.requestAnimationFrame((ts) => {
+        events.push(`game@${ts}`);
+        bootRef.dispose();
+      });
+    },
+  });
+  // DrawPlan-less stub (no renderer.drawPlan): the deferred drain has no
+  // split point to consume it, so it runs in render()'s end-of-tick fallback.
+  const factory = async (assemblyOptions) => {
+    const doc = buildDocumentFromHtml(typeof assemblyOptions.html === 'string' ? assemblyOptions.html : '');
+    const renderer = {
+      beginFrame() { events.push('beginFrame'); return renderer; },
+      endFrame() { events.push('endFrame'); },
+      dispose() { events.push('rendererDispose'); },
+    };
+    return {
+      doc,
+      renderer,
+      record: { options: assemblyOptions, renderFrameCalls: [] },
+      layoutEngine: {
+        layoutTree() {
+          return {
+            nodes: new Map([
+              [doc.documentElement, { x: 0, y: 0, w: 800, h: 600 }],
+              [doc.body, { x: 0, y: 0, w: 800, h: 600 }],
+            ]),
+            source: 'm810-fallback-dispose',
+            stats: {},
+          };
+        },
+      },
+      renderFrame(ts) {
+        events.push('renderFrame');
+        renderer.beginFrame({ timestamp: ts });
+        renderer.endFrame({ timestamp: ts });
+        return { rendered: true, instanceCount: 1, drawCalls: 1 };
+      },
+      getStats() { return {}; },
+      diagnostics() { return {}; },
+      ready: Promise.resolve({ ok: true }),
+      dispose() { disposeCount += 1; events.push('assemblyDispose'); renderer.dispose(); },
+    };
+  };
+  const envBundle = createFakeEnv();
+  const boot = createAirGameBoot({
+    env: envBundle.env,
+    baseUrl: undefined,
+    options: {
+      html: GL_HTML,
+      mode: 'webgl2-3d',
+      notifyResizeOnInit: false,
+      evaluator: evaluator.evaluate,
+      deps: { createAssembly: factory },
+    },
+  });
+  bootRef = boot;
+  try {
+    await boot.init();
+    assert.equal(boot.mode, 'webgl2-3d');
+    events.length = 0;
+    const result = boot.render(16);
+    assert.equal(result.rendered, false, 'dispose during the fallback drain aborts the frame (D3), no rendered:true');
+    assert.equal(result.reason, 'disposed');
+    assert.equal(result.drainedCallbacks, 1, 'the fallback drain ran the disposing callback exactly once');
+    assert.deepEqual(
+      events,
+      ['renderFrame', 'beginFrame', 'endFrame', 'game@16', 'assemblyDispose', 'rendererDispose'],
+      'drawPlan-less frame completes, then the fallback game callback disposes the boot synchronously',
+    );
+    assert.equal(disposeCount, 1, 'assembly disposed exactly once inside the fallback callback');
+    const frames = boot.getDiagnostics().frames;
+    assert.equal(frames.sharedGlFrames, 0, 'no shared-GL frame counted on a disposed boot');
+    assert.equal(frames.renderedFrames, 0, 'the aborted tick is not counted as rendered');
+    // A second render on the disposed boot fails closed without re-draining.
+    assert.throws(
+      () => boot.render(32),
+      (err) => err && err.code === 'AIR_WEB_BOOT_DISPOSED',
+      'render() after dispose throws instead of draining again',
+    );
+    assert.equal(boot.frameQueue.getStats().pending, 0, 'no double drain after dispose');
+  } finally {
+    try { boot.dispose(); } catch { /* already disposed */ }
+  }
+});
+
 test('canvas2d keeps the immediate pre-assembly drain (split-drain is webgl2-3d only)', async () => {
   const events = [];
   const envBundle = createFakeEnv();
