@@ -30,7 +30,12 @@
  *     game's virtual document `boot.window.document` — host `window` stays
  *     bound unchanged so `__airSample` host reads keep working; element
  *     results serialize to a `{tagName,id,textContent,className}` summary,
- *     never `'{}'`) / `preset` (storage seeded
+ *     never `'{}'`) / `advance` (M998 deterministic virtual-clock frame
+ *     pump: `{type:'advance', frames?, frameMs?, ms?, simTime?, until?,
+ *     maxFrames?}` advances the game virtual clock by exactly `frameMs`
+ *     per simulated frame and drains the game's rAF queue, independent of
+ *     SwiftShader wall render speed; records `framesRun`/`simNowMs`/
+ *     `untilMet`) / `preset` (storage seeded
  *     before navigation + before game scripts). Step failures never throw the run: they
  *     are recorded per-step and surfaced as the additive `report.steps` /
  *     `report.checkpoints` / `report.stepsPass` fields (`null` when no steps were
@@ -88,6 +93,11 @@ import {
   STEP_SCREENSHOT_SETTLE_MAX_MS as IMPORTED_STEP_SCREENSHOT_SETTLE_MAX_MS,
 } from './screenshot.mjs';
 import { resolveCdpWebSocketCtor } from './ws-client.mjs';
+import {
+  resolveAdvancePlan,
+  STEP_ADVANCE_EXPRESSION,
+  STEP_ADVANCE_MAX_FRAMES_CAP,
+} from './step-clock.mjs';
 import {
   resolveChromePath,
   buildChromeArgs,
@@ -310,6 +320,18 @@ export const CHECKPOINTS_DIR_NAME = 'checkpoints';
 export const STEP_SCREENSHOT_SETTLE_MAX_MS = IMPORTED_STEP_SCREENSHOT_SETTLE_MAX_MS;
 export const DEFAULT_STEP_SCREENSHOT_SETTLE_MS = IMPORTED_DEFAULT_STEP_SCREENSHOT_SETTLE_MS;
 
+// M998: deterministic virtual-clock frame advance (`advance` step). Pure
+// plan/expression logic lives in `step-clock.mjs`; these caps are re-exported
+// here so step consumers see one `run-sample.mjs` surface (same doctrine as
+// the M978 screenshot-settle constants above).
+export { resolveAdvancePlan, STEP_ADVANCE_EXPRESSION } from './step-clock.mjs';
+export {
+  STEP_ADVANCE_DEFAULT_FRAME_MS,
+  STEP_ADVANCE_DEFAULT_MAX_FRAMES,
+  STEP_ADVANCE_MAX_FRAMES_CAP,
+  STEP_ADVANCE_MAX_MS_CAP,
+} from './step-clock.mjs';
+
 function safeStepField(obj, key) {
   try {
     return obj != null ? obj[key] : undefined;
@@ -408,7 +430,7 @@ export function checkpointPathForName(outDir, name) {
   return target;
 }
 
-const VALID_STEP_TYPES = new Set(['wait', 'click', 'pointer', 'key', 'wheel', 'screenshot', 'eval', 'preset']);
+const VALID_STEP_TYPES = new Set(['wait', 'click', 'pointer', 'key', 'wheel', 'screenshot', 'eval', 'preset', 'advance']);
 const POINTER_STEP_ACTIONS = new Set(['down', 'move', 'up', 'cancel']);
 const KEY_STEP_ACTIONS = new Set(['down', 'up', 'press']);
 const POINTER_TYPES = new Set(['mouse', 'pen', 'touch']);
@@ -450,6 +472,14 @@ export function sanitizeStep(raw, index) {
   const rawObj = isObjectLike(raw) && !Array.isArray(raw) ? raw : {};
   let type = '';
   try { type = typeof rawObj.type === 'string' ? rawObj.type.trim().toLowerCase() : ''; } catch { type = ''; }
+  // M998: `action: "advance"` is accepted as an alias discriminator when no
+  // (valid) `type` is present — `pointer`/`key` steps already use `action`
+  // as their sub-discriminator, so `advance` follows that convention.
+  if (!VALID_STEP_TYPES.has(type)) {
+    let actionType = '';
+    try { actionType = typeof rawObj.action === 'string' ? rawObj.action.trim().toLowerCase() : ''; } catch { actionType = ''; }
+    if (actionType === 'advance') type = 'advance';
+  }
   if (!VALID_STEP_TYPES.has(type)) {
     return { ok: false, error: `step ${index}: unsupported type ${JSON.stringify(type || null)}` };
   }
@@ -515,6 +545,23 @@ export function sanitizeStep(raw, index) {
   } else if (type === 'eval') {
     const expr = safeStepField(raw, 'expr');
     step.expr = typeof expr === 'string' ? expr.slice(0, STEP_EVAL_MAX_CHARS) : '';
+  } else if (type === 'advance') {
+    // M998: deterministic virtual-clock frame advance. The raw field values
+    // ride along for `resolveAdvancePlan` (which owns clamping/derivation);
+    // `until` is bounded exactly like an `eval` expression. Hostile getters
+    // degrade per-field via `safeStepField` (only non-objects throw there,
+    // and that is caught).
+    step.frames = safeStepField(raw, 'frames');
+    step.frameMs = safeStepField(raw, 'frameMs');
+    step.stepMs = safeStepField(raw, 'stepMs');
+    step.ms = safeStepField(raw, 'ms');
+    step.simTime = safeStepField(raw, 'simTime');
+    step.maxFrames = safeStepField(raw, 'maxFrames');
+    const untilRaw = safeStepField(raw, 'until');
+    step.until = typeof untilRaw === 'string' && untilRaw.length > 0
+      ? untilRaw.slice(0, STEP_EVAL_MAX_CHARS)
+      : null;
+    step.action = 'advance';
   } else if (type === 'preset') {
     const preset = safeStepField(raw, 'preset');
     const source = isObjectLike(preset) && !Array.isArray(preset) ? preset : raw;
@@ -674,6 +721,16 @@ export function shapeStepResult(entry = {}) {
   if (typeof e.stepSettleMs === 'number' && Number.isFinite(e.stepSettleMs) && e.stepSettleMs >= 0) {
     out.stepSettleMs = Math.round(e.stepSettleMs);
   }
+  // M998 additive: deterministic advance evidence (`framesRun` simulated
+  // frames actually pumped, final virtual `simNowMs`, whether the `until`
+  // predicate stopped the step early).
+  if (typeof e.framesRun === 'number' && Number.isFinite(e.framesRun) && e.framesRun >= 0) {
+    out.framesRun = Math.trunc(e.framesRun);
+  }
+  if (typeof e.simNowMs === 'number' && Number.isFinite(e.simNowMs)) {
+    out.simNowMs = Math.round(e.simNowMs);
+  }
+  if (typeof e.untilMet === 'boolean') out.untilMet = e.untilMet;
   return out;
 }
 
@@ -2294,6 +2351,14 @@ function stepButtonsFor(actionType, button, explicitButtons) {
  * `DEFAULT_STEP_SCREENSHOT_SETTLE_MS` 50). `eval` steps run through
  * `STEP_EVAL_WRAPPER_EXPRESSION` (game-document binding, element-result
  * summaries, page throws as `ok:false` records).
+ *
+ * M998: `advance` steps run `STEP_ADVANCE_EXPRESSION` (plan staged on
+ * `window.__airSampleStepAdvance` / `...Until`): the page pump scrubs the
+ * boot virtual clock by exactly `frameMs` per frame and drains the game
+ * rAF queue, flushing microtasks between frames; the optional `until`
+ * predicate sees the same game virtual document/window binding as `eval`
+ * and stops the step early (bounded by `maxFrames`, default 600).
+ * Results record `framesRun` / `simNowMs` / `untilMet`.
  */
 export async function executeRunnerSteps(ctx = {}, sanitizedSteps = [], startedAt) {
   const c = isObjectLike(ctx) ? ctx : {};
@@ -2567,6 +2632,71 @@ export async function executeRunnerSteps(ctx = {}, sanitizedSteps = [], startedA
           continue;
         }
         finishStep(index, 'eval', true, { result: boundStepEvalResult(value), elapsedMs: elapsed() });
+      } else if (step.type === 'advance') {
+        // M998: deterministic virtual-clock frame pump. The plan resolves
+        // frames/frameMs/ms/maxFrames/until (see step-clock.mjs); the page
+        // expression scrubs `boot.setVirtualTime(start + (i+1)*frameMs)` and
+        // drains `boot.frameQueue` per frame, so game `update(dt)` sees
+        // exactly `frameMs` regardless of SwiftShader wall speed.
+        const plan = resolveAdvancePlan(step);
+        const budget = plan.until !== null
+          ? Math.min(Math.max(plan.frames, 0) > 0 ? plan.frames : plan.maxFrames, plan.maxFrames)
+          : plan.frames;
+        const cappedBudget = Math.min(budget, STEP_ADVANCE_MAX_FRAMES_CAP);
+        let advRes = null;
+        let advError = null;
+        try {
+          await cdp.send('Runtime.evaluate', {
+            expression: `window.__airSampleStepAdvance = ${JSON.stringify({ frames: plan.frames, frameMs: plan.frameMs, ms: plan.ms, maxFrames: plan.maxFrames, budget: cappedBudget })};`,
+            returnByValue: true,
+          }, sessionId);
+          await cdp.send('Runtime.evaluate', {
+            expression: `window.__airSampleStepAdvanceUntil = ${JSON.stringify(plan.until)};`,
+            returnByValue: true,
+          }, sessionId);
+          advRes = await cdp.send('Runtime.evaluate', {
+            expression: STEP_ADVANCE_EXPRESSION,
+            awaitPromise: true,
+            returnByValue: true,
+          }, sessionId);
+        } catch (err) {
+          advError = err;
+        }
+        if (advError) {
+          finishStep(index, 'advance', false, { error: String(advError.message || advError).slice(0, 500), elapsedMs: elapsed() });
+          continue;
+        }
+        const advDetails = advRes && isObjectLike(advRes.exceptionDetails) ? advRes.exceptionDetails : null;
+        if (advDetails) {
+          const ex = isObjectLike(advDetails.exception) ? advDetails.exception : null;
+          const msg = (ex && typeof ex.description === 'string' && ex.description) || advDetails.text || 'page exception';
+          finishStep(index, 'advance', false, { error: String(msg).slice(0, 500), elapsedMs: elapsed() });
+          continue;
+        }
+        const advValue = advRes && advRes.result ? advRes.result.value : null;
+        if (!advValue || typeof advValue !== 'object') {
+          finishStep(index, 'advance', false, { error: 'advance pump returned no result', elapsedMs: elapsed() });
+          continue;
+        }
+        const framesRun = typeof advValue.framesRun === 'number' && Number.isFinite(advValue.framesRun)
+          ? Math.trunc(advValue.framesRun) : 0;
+        const simNowMs = typeof advValue.simNowMs === 'number' && Number.isFinite(advValue.simNowMs)
+          ? advValue.simNowMs : null;
+        const untilMet = advValue.untilMet === true;
+        const untilError = typeof advValue.untilError === 'string' && advValue.untilError.length > 0
+          ? advValue.untilError : null;
+        const detail = `advanced ${framesRun} frame(s) x ${plan.frameMs}ms`
+          + (untilMet ? ' (until met)' : '');
+        if (advValue.ok === true) {
+          finishStep(index, 'advance', true, {
+            detail, framesRun, simNowMs, untilMet, elapsedMs: elapsed(),
+          });
+        } else {
+          finishStep(index, 'advance', false, {
+            error: untilError || (typeof advValue.error === 'string' ? advValue.error : 'advance pump failed'),
+            detail, framesRun, simNowMs, untilMet, elapsedMs: elapsed(),
+          });
+        }
       } else {
         finishStep(index, step.type, false, { error: `unsupported step type ${step.type}`, elapsedMs: elapsed() });
       }
