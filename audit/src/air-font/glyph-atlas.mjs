@@ -257,6 +257,27 @@ function fontKeyCandidates(font, cp) {
   return cands;
 }
 
+// Four-phase (1/4px) subpixel candidates, mirroring the bake key format
+// `${prefix}|${cp}|p${phase}` (tools/air-font-bake/atlas-plan.mjs). Only
+// generated when emitGlyphQuads runs with phases:4, so default lookups stay
+// byte-identical to the phase-less candidates above.
+function fontKeyCandidatesForPhase(font, cp, phase) {
+  const base = fontKeyCandidates(font, cp);
+  const out = [];
+  for (const b of base) out.push(`${b}|p${phase}`);
+  return out;
+}
+
+// Skia-style 1/4px quantization (same formula as atlas-plan selectPhase):
+// q = round(penX * 4); phase = ((q % 4) + 4) % 4. penX here is the device-px
+// pen position the caller passes via glyph.x / glyph.penX (block-relative).
+function phaseForPenX(penX) {
+  const pen = Number(penX);
+  if (!Number.isFinite(pen)) return 0;
+  const q = Math.round(pen * 4);
+  return ((q % 4) + 4) % 4;
+}
+
 function resolvePlatformAdvance(raster, font, cp, extra) {
   const finite = (v) => v !== undefined && v !== null && Number.isFinite(Number(v));
   if (finite(extra.advancePx)) return { advancePx: Number(extra.advancePx), advanceSource: 'option' };
@@ -893,6 +914,9 @@ export function createGlyphAtlas(options = {}) {
  *     字符串项按字体族名归一为 `{ family }`（空串与空对象跳过），每项仍走精确 font key 查找，绝不回退裸 codePoint。
  *     显式 glyph.key 与 keyResolver 优先于 font/fallbackFonts：给出 keyResolver 时解析键未命中即 missing，
  *     不会再尝试 fallbackFonts（需要回退时请勿传 keyResolver，或在解析器内自行包含回退候选）。
+ *   - phases:4（默认 1）：按字形笔位（glyph.x，设备像素）以 Skia 1/4 量化选相位，
+ *     只查烘焙键 `${fontKey}|${cp}|p${phase}`（无回退到其它相位/无相位键），
+ *     供四相位预置图集（tools/air-font-bake/atlas-plan）直接消费；缺相位即 missing。
  *   - 无 font：接受 glyph.char、单字符键、数字 codePoint、`cp:<codePoint>` 约定的 codePoint 键。
  *   - 位图左上角：quadLeft = penScreenX + penOffsetX（常规字形 penOffsetX = bearingX；平台栅格化字形 = -anchorX），
  *     quadTop = baselineScreenY - baselineY。
@@ -926,7 +950,11 @@ export function emitGlyphQuads(options = {}) {
     advanceMissing = false,
     fallbackFonts = [],
     textStroke,
+    phases = 1,
   } = options || {};
+  // Only phases:4 switches to subpixel phase keys (bake `|p{phase}` suffix);
+  // every other value keeps the historical phase-less lookup byte-identical.
+  const fourPhase = phases === 4;
 
   const quads = [];
   if (!atlas || typeof atlas.getGlyph !== 'function' || !Array.isArray(lines)) return quads;
@@ -973,13 +1001,24 @@ export function emitGlyphQuads(options = {}) {
         resolvedKey = keyResolver(g, line, font);
         info = resolvedKey !== undefined && resolvedKey !== null ? atlas.getGlyph(resolvedKey) : null;
       } else {
-        info = findGlyphForCodePoint(atlas, g, cp, font);
+        // phases:4 selects the subpixel variant by the glyph pen position
+        // (glyph.x block-relative, or glyph.penX when present); x is quantized
+        // exactly like atlas-plan selectPhase. The quad geometry itself is
+        // unchanged: the baked phase cell already carries its pen offset.
+        let glyphPhase;
+        if (fourPhase && font && typeof font === 'object') {
+          const penForPhase = g.penX !== undefined && Number.isFinite(Number(g.penX))
+            ? Number(g.penX)
+            : (g.x !== undefined ? Number(g.x) : 0);
+          glyphPhase = phaseForPenX(penForPhase);
+        }
+        info = findGlyphForCodePoint(atlas, g, cp, font, glyphPhase);
         // 加法式回退：主 font 未命中时依次尝试 fallbackFonts（精确 key 命中优先，仍不回退裸 codePoint）
         if (!info && Array.isArray(fallbackFonts)) {
           for (const rawFb of fallbackFonts) {
             const fbFont = normalizeFallbackFont(rawFb);
             if (!fbFont || fbFont === font) continue;
-            info = findGlyphForCodePoint(atlas, g, cp, fbFont);
+            info = findGlyphForCodePoint(atlas, g, cp, fbFont, glyphPhase);
             if (info) break;
           }
         }
@@ -1097,15 +1136,18 @@ function normalizeFallbackFont(fb) {
   return fb;
 }
 
-function findGlyphForCodePoint(atlas, g, cp, font) {
+function findGlyphForCodePoint(atlas, g, cp, font, phase) {
   if (font && typeof font === 'object') {
     if (cp === undefined) return null;
-    for (const k of fontKeyCandidates(font, cp)) {
+    const candidates = phase === undefined || phase === null
+      ? fontKeyCandidates(font, cp)
+      : fontKeyCandidatesForPhase(font, cp, phase);
+    for (const k of candidates) {
       const info = atlas.getGlyph(k);
       if (info) return info;
     }
     // 显式指定 font 但图集里没有该 font/size 的字形：返回 null 交由 skipMissing 处理，
-    // 绝不按裸 codePoint 回退到其它字号或字体的字形。
+    // 绝不按裸 codePoint 回退到其它字号或字体的字形；相位模式下同样不回退其它相位。
     return null;
   }
   if (cp === undefined) {

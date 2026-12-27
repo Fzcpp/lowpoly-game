@@ -116,8 +116,22 @@ function normalizePhases(value) {
   return raw;
 }
 
+// Bake-side key normalization must match the runtime canonical form
+// (src/air-font glyph-atlas fontFields/normalizeAtlasWeight): 'bold'->700,
+// 'normal'->400, style trimmed+lowercased to its first word ('oblique 20deg'
+// -> 'oblique'), family trimmed. Canonical inputs are byte-identical, so
+// existing manifests' keys do not change; raw inputs ('ITALIC', 'bold')
+// previously produced keys the runtime could never hit.
 function normalizeWeight(value) {
   const raw = value === undefined ? 400 : value;
+  if (typeof raw === 'string') {
+    const w = raw.trim().toLowerCase();
+    if (w === 'normal') return 400;
+    if (w === 'bold') return 700;
+    const n = Number(w);
+    if (Number.isFinite(n) && n > 0) return n;
+    throw new AtlasPlanError(`weight must be a positive finite number, got ${String(raw)}`, ATLAS_PLAN_ERROR.INVALID_OPTION, { option: 'weight' });
+  }
   const num = Number(raw);
   if (!Number.isFinite(num) || num <= 0) {
     throw new AtlasPlanError(`weight must be a positive finite number, got ${String(raw)}`, ATLAS_PLAN_ERROR.INVALID_OPTION, { option: 'weight' });
@@ -127,17 +141,17 @@ function normalizeWeight(value) {
 
 function normalizeStyle(value) {
   if (value === undefined || value === null) return 'normal';
-  if (typeof value !== 'string' || value.length === 0) {
+  if (typeof value !== 'string' || value.trim().length === 0) {
     throw new AtlasPlanError(`style must be a non-empty string, got ${String(value)}`, ATLAS_PLAN_ERROR.INVALID_OPTION, { option: 'style' });
   }
-  return value;
+  return value.trim().toLowerCase().split(/\s+/)[0];
 }
 
 function normalizeFamily(value) {
-  if (typeof value !== 'string' || value.length === 0) {
+  if (typeof value !== 'string' || value.trim().length === 0) {
     throw new AtlasPlanError('family must be a non-empty string', ATLAS_PLAN_ERROR.INVALID_OPTION, { option: 'family' });
   }
-  return value;
+  return value.trim();
 }
 
 function normalizeOnOverflow(value) {
