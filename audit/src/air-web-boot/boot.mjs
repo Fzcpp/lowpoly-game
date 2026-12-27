@@ -5585,6 +5585,23 @@ export function createAirGameBoot(input = {}) {
       viewport: viewportWithSafeArea(),
       baseUrl: baseUrlResolved,
       loadBytes: (url, meta) => loader.loadScriptBytes(url, meta),
+      // M991: the window computed-style surface on live (virtual) nodes must
+      // reflect the external `<link>` cascade, not only `<style>` texts +
+      // UA/inline values. The host's computed-style service consults two
+      // lazy hooks: one adopts the assembly resolver (which owns every
+      // fetched link text in document order, media included) as soon as the
+      // assembly handle exists, and `mapComputedNode` pairs each live node
+      // with its assembly counterpart via doc-sync — the same lazy pairing
+      // the SVG style bridge uses. Until the assembly exists the service
+      // keeps its owned fallback resolver, which now also consumes the
+      // fetched `cssTexts` list via `getComputedCssTexts()` below.
+      [`get${'Computed'}StyleResolver`]: () => (handle && handle.styleResolver && typeof handle.styleResolver === 'object'
+        ? handle.styleResolver
+        : null),
+      mapComputedNode: (liveNode) => (docSync && typeof docSync.resolveAssemblyNode === 'function'
+        ? docSync.resolveAssemblyNode(liveNode)
+        : null),
+      getComputedCssTexts: () => cssTexts.slice(),
     };
     // M640: pin the webhost clock to the boot clock so game timers,
     // `performance.now()` and the frame tick share one instant. A caller
