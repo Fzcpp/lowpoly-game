@@ -21,12 +21,11 @@ import {
   createFakeCdpFactory,
   createFakeSlot,
   makeFakeCaptureResult,
-  makeFakeAirCaptureResult,
   makeOriginalTiny,
-  makePassingSample,
+  makePngBytes,
 } from './fixtures.mjs';
 
-function fakeDeps(overrides = {}) {
+function fastDeps(overrides = {}) {
   return {
     spawn: () => createFakeChromeChild(),
     fetch: () => Promise.resolve({ ok: true, json: () => Promise.resolve({ Browser: 'Chrome/159.0' }) }),
@@ -125,13 +124,19 @@ test('capture: capturePageInChrome drives fake CDP end-to-end (navigate → scre
 
 test('capture: capturePageInChrome collects console/page errors through CDP events', async () => {
   const cdpFactory = createFakeCdpFactory({
-    onSend: (client, method) => {
+    onSend: (client, method, params, sessionId) => {
       if (method === 'Page.navigate') {
-        client.emit('Page.loadEventFired', {});
-        client.emit('Runtime.consoleAPICalled', { type: 'error', args: [{ value: 'synthetic console error' }] });
+        client.emit('Page.loadEventFired', {}, sessionId);
+        client.emit('Runtime.consoleAPICalled', { type: 'error', args: [{ value: 'synthetic console error' }] }, sessionId);
         client.emit('Runtime.exceptionThrown', {
           exceptionDetails: { text: 'Uncaught synthetic', exception: { description: 'TypeError: synthetic boom' } },
-        });
+        }, sessionId);
+        // Events from another session must not leak into this page's evidence.
+        client.emit('Runtime.consoleAPICalled', { type: 'error', args: [{ value: 'other session error' }] }, 'other-session');
+        client.emit('Runtime.exceptionThrown', {
+          exceptionDetails: { text: 'other', exception: { description: 'TypeError: other session' } },
+        }, 'other-session');
+        client.emit('Log.entryAdded', { entry: { level: 'error', text: 'other log error' } }, 'other-session');
       }
     },
   });
@@ -293,16 +298,52 @@ test('capture: startOriginalSiteServer serves the entry and blocks traversal', a
     const home = await fetch(`${server.url}/`);
     assert.equal(home.status, 200);
     assert.match(await home.text(), /title/);
+    const literalIndex = await fetch(`${server.url}/index.html`);
+    assert.equal(literalIndex.status, 200);
+    assert.match(await literalIndex.text(), /title/);
     const script = await fetch(`${server.url}/game.js`);
     assert.equal(script.status, 200);
     assert.match(await script.text(), /__x/);
     const traversal = await fetch(`${server.url}/%2e%2e/secret.txt`);
-    assert.equal(traversal.status, 404);
+    assert.notEqual(traversal.status, 200);
     const post = await fetch(`${server.url}/`, { method: 'POST' });
     assert.equal(post.status, 405);
   } finally {
     await server.close();
     fs.rmSync(siteDir, { recursive: true, force: true });
+  }
+});
+
+test('capture: startOriginalSiteServer serves /index.html literally and resolves directory root via entry file', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'air-visual-diff-index-'));
+  const gameDir = path.join(root, 'brick-breaker', 'site');
+  fs.mkdirSync(gameDir, { recursive: true });
+  fs.writeFileSync(path.join(root, 'brick-breaker', 'lowpoly.json'), JSON.stringify({ entry: 'game.html' }), 'utf8');
+  fs.writeFileSync(path.join(gameDir, 'game.html'), '<!doctype html><title>GAME-ENTRY</title>', 'utf8');
+  fs.writeFileSync(path.join(gameDir, 'index.html'), '<!doctype html><title>LITERAL-INDEX</title>', 'utf8');
+  // Explicit entryFile forces the entry to game.html while /index.html stays literal.
+  const server = await startOriginalSiteServer({ gameDir, entryFile: path.join(gameDir, 'game.html') });
+  try {
+    const rootRes = await fetch(`${server.url}/`);
+    assert.equal(rootRes.status, 200);
+    assert.match(await rootRes.text(), /GAME-ENTRY/);
+    const indexRes = await fetch(`${server.url}/index.html`);
+    assert.equal(indexRes.status, 200);
+    assert.match(await indexRes.text(), /LITERAL-INDEX/);
+  } finally {
+    await server.close();
+  }
+  fs.rmSync(path.join(gameDir, 'index.html'));
+  const server2 = await startOriginalSiteServer({ gameDir });
+  try {
+    const indexRes = await fetch(`${server2.url}/index.html`);
+    assert.equal(indexRes.status, 404);
+    const rootRes = await fetch(`${server2.url}/`);
+    assert.equal(rootRes.status, 200);
+    assert.match(await rootRes.text(), /GAME-ENTRY/);
+  } finally {
+    await server2.close();
+    fs.rmSync(root, { recursive: true, force: true });
   }
 });
 
@@ -324,15 +365,272 @@ test('capture: resolveOriginalEntryFile prefers index.html, then lowpoly entry, 
   }
 });
 
-test('capture: fake CDP screenshot fixture round-trips to the tiny image', () => {
-  const bytes = encodePng(makeOriginalTiny());
-  const decoded = decodePng(bytes);
+test('capture: capturePageInChrome rejects Page.navigate errorText instead of screenshotting an error page', async () => {
+  const cdpFactory = createFakeCdpFactory({
+    navigateResult: { frameId: 'frame-main', errorText: 'net::ERR_CONNECTION_REFUSED' },
+  });
+  await assert.rejects(
+    () => capturePageInChrome({
+      chromePath: 'C:/fake/chrome.exe',
+      url: 'http://127.0.0.1:9/',
+      timeoutMs: 5000,
+      settleMs: 0,
+    }, fastDeps({ cdpFactory })),
+    (err) => {
+      assert.match(err.message, /net::ERR_CONNECTION_REFUSED/);
+      assert.equal(err.code, 'NAVIGATION_ERROR');
+      assert.ok(err.partial && typeof err.partial === 'object');
+      return true;
+    },
+  );
+});
+
+test('capture: captureOriginalScreenshot fails closed on Page.navigate errorText through real capturePageInChrome', async () => {
+  const cdpFactory = createFakeCdpFactory({
+    navigateResult: { frameId: 'frame-main', errorText: 'net::ERR_CONNECTION_REFUSED' },
+  });
+  const result = await captureOriginalScreenshot({
+    gameId: 'brick-breaker',
+    gameDir: '/fake/games/brick-breaker/site',
+    width: 8,
+    height: 8,
+    existsSync: () => true,
+    statSync: () => ({ isFile: () => true }),
+    env: {},
+  }, {
+    acquireBrowserSlot: async () => createFakeSlot(),
+    startOriginalSiteServer: async () => ({ url: 'http://127.0.0.1:0', close: async () => {} }),
+    captureFn: (opts) => capturePageInChrome(opts, {
+      spawn: () => createFakeChromeChild(),
+      fetch: () => Promise.resolve({ ok: true, json: () => Promise.resolve({ Browser: 'Chrome/159.0' }) }),
+      cdpFactory,
+      sleep: (ms) => new Promise((r) => setTimeout(r, Math.min(ms, 5))),
+      WebSocket: class FakeWebSocket {},
+    }),
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.screenshotBytes, null);
+  assert.match(result.error, /navigation failed: net::ERR_CONNECTION_REFUSED/);
+});
+
+test('capture: capturePageInChrome attributes load events to this page session and main frame', async () => {
+  const cdpFactory = createFakeCdpFactory({
+    navigateResult: { frameId: 'frame-main' },
+    onSend: (client, method, params, sessionId) => {
+      if (method === 'Page.navigate') {
+        // Other-session and sub-frame loads must not satisfy the main-frame wait.
+        client.emit('Page.loadEventFired', {}, 'other-session');
+        client.emit('Page.loadEventFired', { frameId: 'frame-child' }, sessionId);
+      }
+    },
+  });
+  const result = await capturePageInChrome({
+    chromePath: 'C:/fake/chrome.exe',
+    url: 'http://127.0.0.1:0/',
+    timeoutMs: 200,
+    settleMs: 0,
+  }, fastDeps({ cdpFactory }));
+  assert.equal(result.timedOut, true);
+
+  const cdpFactory2 = createFakeCdpFactory({
+    navigateResult: { frameId: 'frame-main' },
+    onSend: (client, method, params, sessionId) => {
+      if (method === 'Page.navigate') {
+        client.emit('Page.loadEventFired', {}, 'other-session');
+        client.emit('Page.loadEventFired', { frameId: 'frame-child' }, sessionId);
+        client.emit('Page.loadEventFired', { frameId: 'frame-main' }, sessionId);
+      }
+    },
+  });
+  const result2 = await capturePageInChrome({
+    chromePath: 'C:/fake/chrome.exe',
+    url: 'http://127.0.0.1:0/',
+    timeoutMs: 200,
+    settleMs: 0,
+  }, fastDeps({ cdpFactory: cdpFactory2 }));
+  assert.equal(result2.timedOut, false);
+  assert.ok(result2.screenshotBytes && result2.screenshotBytes.byteLength > 0);
+});
+
+test('capture: capturePageInChrome ignores load events fired before navigation starts', async () => {
+  const cdpFactory = createFakeCdpFactory({
+    onSend: (client, method) => {
+      if (method === 'Emulation.setDeviceMetricsOverride') {
+        client.emit('Page.loadEventFired', {}, 'fake-session-1');
+      }
+    },
+  });
+  const result = await capturePageInChrome({
+    chromePath: 'C:/fake/chrome.exe',
+    url: 'http://127.0.0.1:0/',
+    timeoutMs: 200,
+    settleMs: 0,
+  }, fastDeps({ cdpFactory }));
+  assert.equal(result.timedOut, true);
+});
+
+test('capture: captureOriginalScreenshot fails closed on page errors, timeout, console errors, or capture not ok', async () => {
+  const base = {
+    gameId: 'brick-breaker',
+    gameDir: '/fake/games/brick-breaker/site',
+    width: 8,
+    height: 8,
+    existsSync: () => true,
+    statSync: () => ({ isFile: () => true }),
+    env: {},
+  };
+  const fakeDepsFor = (captureResult) => ({
+    acquireBrowserSlot: async () => createFakeSlot(),
+    startOriginalSiteServer: async () => ({ url: 'http://127.0.0.1:0', close: async () => {} }),
+    captureFn: async () => captureResult,
+  });
+
+  const pageErrors = await captureOriginalScreenshot(base, fakeDepsFor({
+    ...makeFakeCaptureResult(),
+    pageErrors: [{ text: 'TypeError: boom' }],
+  }));
+  assert.equal(pageErrors.ok, false);
+  assert.equal(pageErrors.screenshotBytes, null);
+  assert.match(pageErrors.error, /page errors/);
+  assert.equal(pageErrors.pageErrors.length, 1);
+
+  const timedOut = await captureOriginalScreenshot(base, fakeDepsFor({
+    ...makeFakeCaptureResult(),
+    timedOut: true,
+  }));
+  assert.equal(timedOut.ok, false);
+  assert.equal(timedOut.screenshotBytes, null);
+  assert.match(timedOut.error, /timed out/);
+  assert.equal(timedOut.timedOut, true);
+
+  const consoleError = await captureOriginalScreenshot(base, fakeDepsFor({
+    ...makeFakeCaptureResult(),
+    consoleMessages: [{ type: 'error', text: 'Uncaught ReferenceError: nope' }],
+  }));
+  assert.equal(consoleError.ok, false);
+  assert.equal(consoleError.screenshotBytes, null);
+  assert.match(consoleError.error, /console errors/);
+
+  const allowlisted = await captureOriginalScreenshot(base, fakeDepsFor({
+    ...makeFakeCaptureResult(),
+    consoleMessages: [{ type: 'error', text: 'Failed to load resource: 404 favicon.ico' }],
+  }));
+  assert.equal(allowlisted.ok, true);
+
+  const notOk = await captureOriginalScreenshot(base, fakeDepsFor({
+    ...makeFakeCaptureResult(),
+    ok: false,
+    error: 'CDP crashed mid-way',
+  }));
+  assert.equal(notOk.ok, false);
+  assert.equal(notOk.screenshotBytes, null);
+  assert.match(notOk.error, /CDP crashed mid-way/);
+});
+
+test('capture: captureAirSampleScreenshot deletes stale screenshot and rejects failed runs', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'air-visual-diff-air-'));
+  try {
+    const shotPath = path.join(tmpDir, 'out', 'air', 'air.png');
+    const reportPath = path.join(tmpDir, 'out', 'air', 'report.json');
+    fs.mkdirSync(path.dirname(shotPath), { recursive: true });
+    const staleBytes = makePngBytes(8, 8, () => [255, 0, 255, 255]);
+    fs.writeFileSync(shotPath, staleBytes);
+
+    const refused = await captureAirSampleScreenshot({
+      gameId: 'brick-breaker',
+      screenshotPath: shotPath,
+    }, {
+      runSampleFn: async () => ({
+        exitCode: 1,
+        screenshotPath: shotPath,
+        reportPath,
+        report: { pass: false, screenshot: { present: false, byteLength: 0 } },
+      }),
+    });
+    assert.equal(refused.ok, false);
+    assert.equal(refused.screenshotBytes, null);
+    assert.match(refused.error, /exit 1/);
+    // Stale bytes from an earlier run were removed before the runner started.
+    assert.equal(fs.existsSync(shotPath), false);
+
+    const bytes = encodePng(makeOriginalTiny());
+    const passFalse = await captureAirSampleScreenshot({
+      gameId: 'brick-breaker',
+      screenshotPath: shotPath,
+    }, {
+      runSampleFn: async () => {
+        fs.writeFileSync(shotPath, bytes);
+        return {
+          exitCode: 0,
+          screenshotPath: shotPath,
+          reportPath,
+          report: { pass: false, screenshot: { present: true, byteLength: bytes.byteLength } },
+        };
+      },
+    });
+    assert.equal(passFalse.ok, false);
+    assert.equal(passFalse.screenshotBytes, null);
+    assert.match(passFalse.error, /pass !== true/);
+
+    const mismatch = await captureAirSampleScreenshot({
+      gameId: 'brick-breaker',
+      screenshotPath: shotPath,
+    }, {
+      runSampleFn: async () => {
+        fs.writeFileSync(shotPath, bytes);
+        return {
+          exitCode: 0,
+          screenshotPath: shotPath,
+          reportPath,
+          report: { pass: true, screenshot: { present: true, byteLength: bytes.byteLength + 7 } },
+        };
+      },
+    });
+    assert.equal(mismatch.ok, false);
+    assert.equal(mismatch.screenshotBytes, null);
+    assert.match(mismatch.error, /byteLength mismatch/);
+
+    const otherShot = path.join(tmpDir, 'out', 'air', 'other.png');
+    fs.writeFileSync(otherShot, bytes);
+    const wrongPath = await captureAirSampleScreenshot({
+      gameId: 'brick-breaker',
+      screenshotPath: shotPath,
+    }, {
+      runSampleFn: async () => ({
+        exitCode: 0,
+        screenshotPath: otherShot,
+        reportPath,
+        report: { pass: true, screenshot: { present: true, byteLength: bytes.byteLength } },
+      }),
+    });
+    assert.equal(wrongPath.ok, false);
+    assert.equal(wrongPath.screenshotBytes, null);
+    assert.match(wrongPath.error, /path mismatch/);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('capture: capturePageInChrome returns the exact screenshot bytes served by CDP', async () => {
+  const customBytes = makePngBytes(8, 8, (x, y) => [x * 8, y * 8, 77, 255]);
+  const cdpFactory = createFakeCdpFactory({
+    screenshotBytes: customBytes,
+    onSend: (client, method, params, sessionId) => {
+      if (method === 'Page.navigate') client.emit('Page.loadEventFired', {}, sessionId);
+    },
+  });
+  const result = await capturePageInChrome({
+    chromePath: 'C:/fake/chrome.exe',
+    url: 'http://127.0.0.1:0/',
+    timeoutMs: 5000,
+    settleMs: 0,
+  }, fastDeps({ cdpFactory }));
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.screenshotBytes, customBytes);
+  const decoded = decodePng(result.screenshotBytes);
   assert.equal(decoded.width, 8);
-  assert.equal(decoded.height, 8);
-  // Pixel (1,1) is white in the tiny fixture.
+  // Pixel (1,1) encodes [8, 8, 77, 255].
   const at = (1 * 8 + 1) * 4;
-  assert.equal(decoded.data[at], 255);
-  assert.equal(decoded.data[at + 1], 255);
-  void makePassingSample;
-  void fakeDeps;
+  assert.equal(decoded.data[at], 8);
+  assert.equal(decoded.data[at + 2], 77);
 });

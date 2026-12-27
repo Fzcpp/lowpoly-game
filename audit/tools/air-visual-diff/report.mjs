@@ -75,13 +75,17 @@ function formatRatio(value) {
 /**
  * Build the deterministic `air-visual-diff/1` report.
  *
- * `input`: `{ original, air, diff, originalBytes, airBytes, meta }` where
- * `original`/`air` are decoded images (or null), `originalBytes`/`airBytes`
+ * `input`: `{ original, air, diff, originalBytes, airBytes, meta, extraReasons }`
+ * where `original`/`air` are decoded images (or null), `originalBytes`/`airBytes`
  * are the PNG byte inputs (any view/ArrayBuffer; omitted when images are used),
- * `diff` is the `computeVisualDiff` result, and `meta` carries caller labels:
- * `{ gameId, viewport: { width, height, dpr }, label, notes, capture }`.
- * Missing pieces are recorded as `null` summaries and grow `reasons`; the
- * report never invents numbers.
+ * `diff` is the `computeVisualDiff` result, `meta` carries caller labels:
+ * `{ gameId, viewport, requestedViewport, label, notes, capture }`, and
+ * `extraReasons` folds compare-level failure reasons into `reasons`.
+ * `viewport` records the actual pixel dimensions of the diffed images (with
+ * `dpr` when known); `requestedViewport` records the requested capture
+ * viewport (`null` in offline mode) so a default/requested viewport is never
+ * reported as if it were the image size. Missing pieces are recorded as `null`
+ * summaries and grow `reasons`; the report never invents numbers.
  */
 export function buildVisualDiffReport(input = {}) {
   const src = isObjectLike(input) ? input : {};
@@ -97,14 +101,34 @@ export function buildVisualDiffReport(input = {}) {
   if (!diff) reasons.push('diff result missing (fail-closed)');
   if (!originalImage && !originalBytes) reasons.push('original image missing (fail-closed)');
   if (!airImage && !airBytes) reasons.push('air image missing (fail-closed)');
+  const extraReasons = Array.isArray(src.extraReasons) ? src.extraReasons : [];
+  for (const reason of extraReasons) {
+    if (typeof reason === 'string' && reason.length > 0 && !reasons.includes(reason)) reasons.push(reason);
+  }
 
-  const viewport = isObjectLike(meta.viewport)
+  const metaViewport = isObjectLike(meta.viewport) ? meta.viewport : null;
+  let actualWidth = null;
+  let actualHeight = null;
+  if (diff && typeof diff.width === 'number' && typeof diff.height === 'number') {
+    actualWidth = diff.width;
+    actualHeight = diff.height;
+  } else if (originalImage || airImage) {
+    const img = originalImage || airImage;
+    actualWidth = typeof img.width === 'number' ? img.width : null;
+    actualHeight = typeof img.height === 'number' ? img.height : null;
+  }
+  const viewport = {
+    width: actualWidth !== null ? actualWidth : (metaViewport && typeof metaViewport.width === 'number' ? metaViewport.width : null),
+    height: actualHeight !== null ? actualHeight : (metaViewport && typeof metaViewport.height === 'number' ? metaViewport.height : null),
+    dpr: metaViewport && typeof metaViewport.dpr === 'number' ? metaViewport.dpr : null,
+  };
+  const requestedViewport = isObjectLike(meta.requestedViewport)
     ? {
-      width: typeof meta.viewport.width === 'number' ? meta.viewport.width : null,
-      height: typeof meta.viewport.height === 'number' ? meta.viewport.height : null,
-      dpr: typeof meta.viewport.dpr === 'number' ? meta.viewport.dpr : null,
+      width: typeof meta.requestedViewport.width === 'number' ? meta.requestedViewport.width : null,
+      height: typeof meta.requestedViewport.height === 'number' ? meta.requestedViewport.height : null,
+      dpr: typeof meta.requestedViewport.dpr === 'number' ? meta.requestedViewport.dpr : null,
     }
-    : { width: diff ? diff.width : null, height: diff ? diff.height : null, dpr: null };
+    : null;
 
   let overlaySummary = { present: false, byteLength: 0, sha256: null };
   if (originalImage && airImage) {
@@ -147,6 +171,7 @@ export function buildVisualDiffReport(input = {}) {
     gameId: typeof meta.gameId === 'string' && meta.gameId ? meta.gameId : null,
     label: typeof meta.label === 'string' && meta.label ? meta.label : null,
     viewport,
+    requestedViewport,
     images: {
       original: byteSummary(originalBytes) ,
       air: byteSummary(airBytes),
@@ -161,8 +186,18 @@ export function buildVisualDiffReport(input = {}) {
         regions: Array.isArray(diff.mask.regions) ? diff.mask.regions.map((r) => ({ ...r, visible: { ...r.visible } })) : [],
         maskedPixels: diff.mask.maskedPixels ?? 0,
         maskedDiffPixels: diff.mask.maskedDiffPixels ?? 0,
+        maskedMaxChannelDiff: diff.mask.maskedMaxChannelDiff ?? 0,
+        maskedMeanAbsDiff: diff.mask.maskedMeanAbsDiff ?? 0,
+        maskedInkMass: diff.mask.maskedInkMass ?? 0,
       }
-      : { regions: [], maskedPixels: 0, maskedDiffPixels: 0 },
+      : {
+        regions: [],
+        maskedPixels: 0,
+        maskedDiffPixels: 0,
+        maskedMaxChannelDiff: 0,
+        maskedMeanAbsDiff: 0,
+        maskedInkMass: 0,
+      },
     capture: isObjectLike(meta.capture) ? meta.capture : null,
     notes: typeof meta.notes === 'string' && meta.notes ? meta.notes : null,
     reasons,
@@ -233,6 +268,7 @@ export function buildVisualDiffHtmlReport(input = {}) {
       ['tileSize', formatNumber(summary.tileSize)],
       ['maskedPixels', formatNumber(summary.maskedPixels)],
       ['maskedDiffPixels', formatNumber(summary.maskedDiffPixels)],
+      ['maskedMaxChannelDiff', formatNumber(report.mask.maskedMaxChannelDiff)],
       ['identical', summary.identical ? 'yes' : 'no'],
     ]
     : [['summary', 'missing']];

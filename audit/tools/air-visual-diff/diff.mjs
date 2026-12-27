@@ -76,8 +76,9 @@ export function normalizeImageInput(input, label = 'image') {
 
 /**
  * Normalize one mask region `{ x, y, width, height }` (numbers, integerized).
- * Negative origins are clamped to 0 and non-positive sizes rejected before
- * clipping; clipping to image bounds happens in `clipMaskRegions`.
+ * Origin may be negative or outside the image; clipping happens in
+ * `clipMaskRegions`, which intersects `[x, x+width) x [y, y+height)` with the
+ * image instead of shifting the rectangle into bounds.
  */
 export function normalizeMaskRegion(region, label = 'mask region') {
   if (!isObjectLike(region) || Array.isArray(region)) {
@@ -93,7 +94,7 @@ export function normalizeMaskRegion(region, label = 'mask region') {
   if (width <= 0 || height <= 0) {
     throw new RangeError(`${label} width/height must be positive, got ${width}x${height}`);
   }
-  return { x: Math.max(0, x), y: Math.max(0, y), width, height };
+  return { x, y, width, height };
 }
 
 /**
@@ -137,27 +138,35 @@ export function parseMaskRegions(raw) {
 }
 
 /**
- * Clip normalized mask regions to the image rectangle. Regions that fall
- * entirely outside (after clamping) are kept with `clipped: true` and a
- * zero-size visible rect so reports stay explicit instead of dropping them.
+ * Clip normalized mask regions to the image rectangle by intersecting the
+ * requested `[x, x+width) x [y, y+height)` with `[0, width) x [0, height)`.
+ * Regions (or parts of regions) that fall outside are kept with a zero-size
+ * visible rect instead of being dropped, and `clipped` is `true` whenever the
+ * visible rect differs from the requested rect — including partial clipping
+ * and negative origins.
  */
 export function clipMaskRegions(regions, width, height) {
   const list = Array.isArray(regions) ? regions : [];
   return list.map((region) => {
     const r = normalizeMaskRegion(region);
-    const x0 = Math.min(r.x, width);
-    const y0 = Math.min(r.y, height);
-    const x1 = Math.min(r.x + r.width, width);
-    const y1 = Math.min(r.y + r.height, height);
-    const clipped = x1 <= x0 || y1 <= y0;
+    const requestedX1 = r.x + r.width;
+    const requestedY1 = r.y + r.height;
+    const x0 = Math.max(0, r.x);
+    const y0 = Math.max(0, r.y);
+    const x1 = Math.min(width, requestedX1);
+    const y1 = Math.min(height, requestedY1);
+    const visibleWidth = Math.max(0, x1 - x0);
+    const visibleHeight = Math.max(0, y1 - y0);
+    const clipped = x0 !== r.x || y0 !== r.y || x1 !== requestedX1 || y1 !== requestedY1;
+    const visible = visibleWidth === 0 || visibleHeight === 0
+      ? { x: Math.min(x0, width), y: Math.min(y0, height), width: 0, height: 0 }
+      : { x: x0, y: y0, width: visibleWidth, height: visibleHeight };
     return {
       x: r.x,
       y: r.y,
       width: r.width,
       height: r.height,
-      visible: clipped
-        ? { x: x0, y: y0, width: 0, height: 0 }
-        : { x: x0, y: y0, width: x1 - x0, height: y1 - y0 },
+      visible,
       clipped,
     };
   });
@@ -181,9 +190,14 @@ function maskGrid(width, height, clippedRegions) {
  * `options`: `{ tolerance = 0, tileSize = 128, topRegions = 8, maskRegions = [] }`.
  * Returns a deterministic plain object: overall counts/ratios, bounding box of
  * differing (unmasked) pixels, `tiles` (row-major grid, each tile carries its
- * pixel rect plus diff counts), `topRegions` (diff tiles sorted by diffPixels
- * desc, then inkMass desc, then row/col asc — ties never left to input order),
- * and `mask` accounting (`regions` clipped, `maskedPixels`, `maskedDiffPixels`).
+ * pixel rect plus diff counts over unmasked pixels), `topRegions` (diff tiles
+ * sorted by diffPixels desc, then maxChannelDiff desc, then inkMass desc, then
+ * row/col/index asc — ties never left to input order), and `mask` accounting
+ * (`regions` clipped, `maskedPixels`, `maskedDiffPixels`, `maskedMaxChannelDiff`,
+ * `maskedMeanAbsDiff`, `maskedInkMass`). Masked pixels are excluded from every
+ * counted statistic (`diffPixels`, `maxChannelDiff`, `meanAbsDiff`, `inkMass`,
+ * tile `diffRatio`/`maxChannelDiff`), so `inkMass` never exceeds 1 and all
+ * counted numbers are derived from unmasked pixels only.
  * Identical inputs always produce deep-equal output.
  */
 export function computeVisualDiff(originalInput, airInput, options = {}) {
@@ -224,6 +238,7 @@ export function computeVisualDiff(originalInput, airInput, options = {}) {
         diffPixels: 0,
         maskedPixels: 0,
         maskedDiffPixels: 0,
+        maskedMaxChannelDiff: 0,
         maxChannelDiff: 0,
         sumMaxDiff: 0,
       });
@@ -236,6 +251,9 @@ export function computeVisualDiff(originalInput, airInput, options = {}) {
   let maxChannelDiff = 0;
   let sumMaxDiff = 0;
   let sumAbsDiff = 0;
+  let maskedMaxChannelDiff = 0;
+  let maskedSumMaxDiff = 0;
+  let maskedSumAbsDiff = 0;
   let minX = Infinity;
   let minY = Infinity;
   let maxX = -1;
@@ -258,21 +276,27 @@ export function computeVisualDiff(originalInput, airInput, options = {}) {
       const tile = tiles[tileRowBase + Math.floor(x / tileSize)];
       const isMasked = mask ? mask[y * width + x] === 1 : false;
       tile.totalPixels += 1;
-      tile.maskedPixels += isMasked ? 1 : 0;
+      if (isMasked) {
+        maskedPixels += 1;
+        tile.maskedPixels += 1;
+        if (pixelMax > tile.maskedMaxChannelDiff) tile.maskedMaxChannelDiff = pixelMax;
+        if (pixelMax > maskedMaxChannelDiff) maskedMaxChannelDiff = pixelMax;
+        maskedSumMaxDiff += pixelMax;
+        maskedSumAbsDiff += pixelSum;
+        if (isDiff) {
+          maskedDiffPixels += 1;
+          tile.maskedDiffPixels += 1;
+        }
+        continue;
+      }
       if (pixelMax > tile.maxChannelDiff) tile.maxChannelDiff = pixelMax;
+      tile.sumMaxDiff += pixelMax;
       sumMaxDiff += pixelMax;
       sumAbsDiff += pixelSum;
       if (pixelMax > maxChannelDiff) maxChannelDiff = pixelMax;
-      if (isMasked) {
-        maskedPixels += 1;
-        tile.maskedDiffPixels += isDiff ? 1 : 0;
-        if (isDiff) maskedDiffPixels += 1;
-        continue;
-      }
       if (isDiff) {
         diffPixels += 1;
         tile.diffPixels += 1;
-        tile.sumMaxDiff += pixelMax;
         if (x < minX) minX = x;
         if (y < minY) minY = y;
         if (x > maxX) maxX = x;
@@ -283,31 +307,41 @@ export function computeVisualDiff(originalInput, airInput, options = {}) {
 
   const countedPixels = totalPixels - maskedPixels;
   const inkMass = countedPixels === 0 ? 0 : sumMaxDiff / (255 * countedPixels);
+  const meanAbsDiff = countedPixels === 0 ? 0 : sumAbsDiff / (countedPixels * 4);
+  const maskedMeanAbsDiff = maskedPixels === 0 ? 0 : maskedSumAbsDiff / (maskedPixels * 4);
+  const maskedInkMass = maskedPixels === 0 ? 0 : maskedSumMaxDiff / (255 * maskedPixels);
   const diffBoundingBox = diffPixels === 0
     ? null
     : { x: minX, y: minY, width: maxX - minX + 1, height: maxY - minY + 1, minX, minY, maxX, maxY };
 
-  const shapedTiles = tiles.map((tile) => ({
-    index: tile.index,
-    column: tile.column,
-    row: tile.row,
-    x: tile.x,
-    y: tile.y,
-    width: tile.width,
-    height: tile.height,
-    totalPixels: tile.totalPixels,
-    diffPixels: tile.diffPixels,
-    diffRatio: tile.totalPixels === 0 ? 0 : tile.diffPixels / tile.totalPixels,
-    maskedPixels: tile.maskedPixels,
-    maskedDiffPixels: tile.maskedDiffPixels,
-    maxChannelDiff: tile.maxChannelDiff,
-  }));
+  const shapedTiles = tiles.map((tile) => {
+    const tileCounted = tile.totalPixels - tile.maskedPixels;
+    return {
+      index: tile.index,
+      column: tile.column,
+      row: tile.row,
+      x: tile.x,
+      y: tile.y,
+      width: tile.width,
+      height: tile.height,
+      totalPixels: tile.totalPixels,
+      countedPixels: tileCounted,
+      diffPixels: tile.diffPixels,
+      diffRatio: tileCounted === 0 ? 0 : tile.diffPixels / tileCounted,
+      inkMass: tileCounted === 0 ? 0 : tile.sumMaxDiff / (255 * tileCounted),
+      maskedPixels: tile.maskedPixels,
+      maskedDiffPixels: tile.maskedDiffPixels,
+      maskedMaxChannelDiff: tile.maskedMaxChannelDiff,
+      maxChannelDiff: tile.maxChannelDiff,
+    };
+  });
 
   const topRegions = shapedTiles
     .filter((tile) => tile.diffPixels > 0)
     .sort((a, b) => (
       (b.diffPixels - a.diffPixels)
       || (b.maxChannelDiff - a.maxChannelDiff)
+      || (b.inkMass - a.inkMass)
       || (a.row - b.row)
       || (a.column - b.column)
       || (a.index - b.index)
@@ -343,9 +377,13 @@ export function computeVisualDiff(originalInput, airInput, options = {}) {
     maskedPixels,
     maskedDiffPixels,
     maxChannelDiff,
-    meanAbsDiff: totalPixels === 0 ? 0 : sumAbsDiff / (totalPixels * 4),
+    meanAbsDiff,
     sumMaxDiff,
     inkMass,
+    maskedMaxChannelDiff,
+    maskedSumMaxDiff,
+    maskedMeanAbsDiff,
+    maskedInkMass,
     diffBoundingBox,
     tiles: shapedTiles,
     topRegions,
@@ -353,6 +391,9 @@ export function computeVisualDiff(originalInput, airInput, options = {}) {
       regions: clippedRegions,
       maskedPixels,
       maskedDiffPixels,
+      maskedMaxChannelDiff,
+      maskedMeanAbsDiff,
+      maskedInkMass,
     },
     gateStats,
   };

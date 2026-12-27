@@ -145,9 +145,9 @@ export function createFakeCdpClient(options = {}) {
       listeners.get(event).add(fn);
       return () => listeners.get(event).delete(fn);
     },
-    emit(event, params) {
+    emit(event, params, sessionId) {
       const set = listeners.get(event);
-      if (set) for (const fn of set) fn(params || {});
+      if (set) for (const fn of set) fn(params || {}, sessionId);
     },
     close() {
       client.closed = true;
@@ -164,8 +164,9 @@ export function createFakeCdpClient(options = {}) {
         case 'Runtime.enable':
         case 'Log.enable':
         case 'Emulation.setDeviceMetricsOverride':
-        case 'Page.navigate':
           return {};
+        case 'Page.navigate':
+          return options.navigateResult ? { ...options.navigateResult } : {};
         case 'Runtime.evaluate': {
           const expr = String(params.expression || '');
           if (expr.includes('requestAnimationFrame')) {
@@ -175,7 +176,7 @@ export function createFakeCdpClient(options = {}) {
         }
         case 'Page.captureScreenshot': {
           if (options.emitLoadOnScreenshot === true) {
-            client.emit('Page.loadEventFired', {});
+            client.emit('Page.loadEventFired', {}, 'fake-session-1');
           }
           return { data: screenshotB64 };
         }

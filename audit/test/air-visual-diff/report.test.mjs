@@ -140,3 +140,58 @@ test('report: HTML escapes injected label text', () => {
   assert.ok(!html.includes('<script>x</script>'));
   assert.ok(html.includes('&lt;script&gt;'));
 });
+
+test('report: viewport reflects actual image size while requestedViewport keeps the capture request', () => {
+  const input = makeReportInput();
+  input.meta = {
+    ...input.meta,
+    viewport: { width: 1000, height: 900, dpr: 2 },
+    requestedViewport: { width: 1000, height: 900, dpr: 2 },
+  };
+  const report = buildVisualDiffReport(input);
+  assert.deepEqual(report.viewport, { width: 8, height: 8, dpr: 2 });
+  assert.deepEqual(report.requestedViewport, { width: 1000, height: 900, dpr: 2 });
+  assert.equal(buildVisualDiffReport(makeReportInput()).requestedViewport, null);
+});
+
+test('report: mask disclosure fields flow from diff.mask and summary excludes masked diffs', () => {
+  const original = makeOriginalTiny();
+  const air = makeAirTiny();
+  const diff = computeVisualDiff(original, air, {
+    tileSize: 4,
+    maskRegions: [{ x: 5, y: 5, width: 1, height: 1 }],
+  });
+  const report = buildVisualDiffReport({
+    original,
+    air,
+    originalBytes: encodePng(original),
+    airBytes: encodePng(air),
+    diff,
+    meta: { gameId: 'brick-breaker', viewport: { width: 8, height: 8, dpr: 1 } },
+  });
+  assert.equal(report.summary.diffPixels, 0);
+  assert.equal(report.summary.maxChannelDiff, 0);
+  assert.equal(report.summary.inkMass, 0);
+  assert.equal(report.summary.maskedPixels, 1);
+  assert.equal(report.summary.maskedDiffPixels, 1);
+  assert.equal(report.mask.maskedPixels, 1);
+  assert.equal(report.mask.maskedDiffPixels, 1);
+  assert.equal(report.mask.maskedMaxChannelDiff, 255);
+  assert.equal(report.mask.maskedInkMass, 1);
+  assert.equal(report.mask.regions.length, 1);
+  assert.equal(report.mask.regions[0].clipped, false);
+  // Masked diffs still mean the run is not identical.
+  assert.equal(report.summary.identical, false);
+  assert.equal(report.pass, true);
+});
+
+test('report: extraReasons fold compare-level failures into reasons/pass and HTML', () => {
+  const input = makeReportInput();
+  input.extraReasons = ['original capture failed: timed out'];
+  const report = buildVisualDiffReport(input);
+  assert.equal(report.pass, false);
+  assert.equal(report.ok, false);
+  assert.deepEqual(report.reasons, ['original capture failed: timed out']);
+  const html = buildVisualDiffHtmlReport(input);
+  assert.ok(html.includes('original capture failed: timed out'));
+});

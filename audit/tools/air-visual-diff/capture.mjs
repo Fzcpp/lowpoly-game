@@ -48,8 +48,34 @@ export const CAPTURE_SCHEMA = 'air-visual-diff-capture/1';
 export const DEFAULT_CAPTURE_TIMEOUT_MS = 30000;
 export const DEFAULT_PAGE_SETTLE_MS = 1500;
 export const DEFAULT_VIEWPORT = Object.freeze({ width: 1000, height: 900, dpr: 1 });
+/**
+ * Console-error policy: console errors fail closed like uncaught page errors,
+ * except entries whose text matches one of these explicit allowlist patterns
+ * (default: favicon fetch noise only). Override per call with
+ * `options.consoleErrorAllowlist`.
+ */
+export const DEFAULT_CONSOLE_ERROR_ALLOWLIST = Object.freeze([/favicon\.ico/i]);
 
 const CAPTURE_TEMP_PREFIX = 'air-visual-diff-';
+
+/**
+ * Return the console error entries that are NOT explicitly allowlisted.
+ * Entries without a `type` are treated as error-level (CDP capture only
+ * records error-level console/log entries).
+ */
+export function filterDisallowedConsoleErrors(consoleMessages, allowlist = DEFAULT_CONSOLE_ERROR_ALLOWLIST) {
+  const list = Array.isArray(consoleMessages) ? consoleMessages : [];
+  const patterns = Array.isArray(allowlist) ? allowlist : DEFAULT_CONSOLE_ERROR_ALLOWLIST;
+  return list.filter((entry) => {
+    if (entry && typeof entry === 'object' && typeof entry.type === 'string' && entry.type !== 'error') return false;
+    const text = entry && typeof entry === 'object'
+      ? String(entry.text !== undefined ? entry.text : (entry.message !== undefined ? entry.message : JSON.stringify(entry)))
+      : String(entry);
+    return !patterns.some((pattern) => (
+      pattern instanceof RegExp ? pattern.test(text) : (typeof pattern === 'string' && pattern.length > 0 && text.includes(pattern))
+    ));
+  });
+}
 
 function isObjectLike(v) {
   return v !== null && typeof v === 'object';
@@ -66,13 +92,46 @@ function positiveNumber(raw, fallback) {
 }
 
 /**
+ * Canonicalize a path for guards: resolve the deepest existing ancestor with
+ * native `realpath` (which expands Windows 8.3 short names via
+ * `GetFinalPathNameByHandleW`, plus junctions/symlinks) and re-append the
+ * not-yet-existing tail. Falls back to JS `realpathSync` when the native
+ * variant is unavailable/unusable.
+ */
+export function canonicalizePathForGuardNative(targetPath) {
+  const resolved = path.resolve(String(targetPath));
+  let current = resolved;
+  const tail = [];
+  for (;;) {
+    try {
+      const real = typeof fs.realpathSync.native === 'function'
+        ? fs.realpathSync.native(current)
+        : fs.realpathSync(current);
+      return tail.length > 0 ? path.join(real, ...tail.reverse()) : real;
+    } catch {
+      try {
+        const real = fs.realpathSync(current);
+        return tail.length > 0 ? path.join(real, ...tail.reverse()) : real;
+      } catch {
+        const parent = path.dirname(current);
+        if (parent === current) return resolved;
+        tail.push(path.basename(current));
+        current = parent;
+      }
+    }
+  }
+}
+
+/**
  * Output-path guard for visual-diff artifacts. Delegates to the sample
  * runner's `assertReportPathAllowed` (reports/ refusal case-insensitive,
- * `out/` requirement, symlink/junction canonicalization, protected-input
- * refusal) with this tool's protected input dirs layered on top.
+ * `out/` requirement, protected-input refusal) after native-realpath
+ * canonicalization (symlinks, junctions and Windows 8.3 short names), with
+ * this tool's protected input dirs layered on top.
  */
 export function assertVisualDiffPathAllowed(targetPath, options = {}) {
-  return assertReportPathAllowed(targetPath, {
+  const canonical = canonicalizePathForGuardNative(targetPath);
+  return assertReportPathAllowed(canonical, {
     protectedDirs: protectedVisualDiffInputDirs(options),
   });
 }
@@ -98,7 +157,7 @@ export function protectedVisualDiffInputDirs(options = {}, gameId = options.game
   for (const sub of ['src', 'crates', 'tools', 'test', 'reports', 'docs']) {
     dirs.push(path.resolve(AUDIT_ROOT, sub));
   }
-  return [...new Set(dirs.map((d) => path.resolve(d)))];
+  return [...new Set(dirs.map((d) => canonicalizePathForGuardNative(d)))];
 }
 
 /**
@@ -171,8 +230,9 @@ function isPathInsideDir(baseDir, candidatePath) {
 /**
  * Minimal loopback static server for the original game site. Serves only
  * files inside `rootDir` (realpath-verified, no traversal), GET/HEAD only,
- * `cache-control: no-store`. `/` resolves the entry file chosen by
- * `resolveOriginalEntryFile`.
+ * `cache-control: no-store`. Directory requests (`/` and paths ending in a
+ * slash) resolve the entry file chosen by `resolveOriginalEntryFile`;
+ * `/index.html` is served as the literal file inside the site.
  */
 export async function startOriginalSiteServer(options = {}) {
   const host = options.host || '127.0.0.1';
@@ -210,7 +270,8 @@ export async function startOriginalSiteServer(options = {}) {
         return;
       }
       let filePath;
-      if (pathname === '/' || pathname === '/index.html' || pathname.endsWith('/')) {
+      if (pathname === '/' || pathname.endsWith('/')) {
+        // Directory requests resolve the entry file; `/index.html` is a literal file.
         const rel = pathname === '/' ? '' : pathname.replace(/^\/+/, '');
         filePath = rel ? path.join(rootDir, rel, path.basename(entryFile)) : entryFile;
       } else {
@@ -477,25 +538,63 @@ export async function capturePageInChrome(options, deps = {}) {
 
     const consoleMessages = partial.consoleMessages;
     const pageErrors = partial.pageErrors;
+    // Flattened CDP events carry the target sessionId; browser-target events
+    // (no sessionId) and events from other sessions must not leak into this page.
+    const isPageSession = (eventSessionId) => !(
+      typeof eventSessionId === 'string' && eventSessionId.length > 0 && eventSessionId !== sessionId
+    );
     let loadFired = false;
+    let navigationStarted = false;
+    let mainFrameId = null;
+    const pendingLoadFrameIds = [];
     let resolveLoad;
     const loadPromise = new Promise((resolve) => { resolveLoad = resolve; });
-    cdp.on('Runtime.consoleAPICalled', (p) => {
+    const tryResolveLoad = () => {
+      if (loadFired) return;
+      if (mainFrameId === null) {
+        // Untagged load events (fakes without frameId) satisfy the wait; tagged
+        // events wait until the main frame id is known.
+        if (pendingLoadFrameIds.some((id) => !id)) {
+          loadFired = true;
+          resolveLoad();
+        }
+        return;
+      }
+      if (pendingLoadFrameIds.some((id) => id && id === mainFrameId)) {
+        loadFired = true;
+        resolveLoad();
+      }
+    };
+    cdp.on('Runtime.consoleAPICalled', (p, eventSessionId) => {
+      if (!isPageSession(eventSessionId)) return;
       const msg = normalizeConsoleMessage(p);
       if (msg.type === 'error') consoleMessages.push(msg);
     });
-    cdp.on('Runtime.exceptionThrown', (p) => {
+    cdp.on('Runtime.exceptionThrown', (p, eventSessionId) => {
+      if (!isPageSession(eventSessionId)) return;
       pageErrors.push(normalizePageError(p));
     });
-    cdp.on('Log.entryAdded', (p) => {
+    cdp.on('Log.entryAdded', (p, eventSessionId) => {
+      if (!isPageSession(eventSessionId)) return;
       const entry = (p && p.entry) || {};
       if (entry.level === 'error') {
         consoleMessages.push({ type: 'error', text: entry.text || 'log error' });
       }
     });
-    cdp.on('Page.loadEventFired', () => {
-      loadFired = true;
-      resolveLoad();
+    cdp.on('Page.frameNavigated', (p, eventSessionId) => {
+      if (!isPageSession(eventSessionId)) return;
+      const frame = p && p.frame;
+      if (frame && typeof frame.id === 'string' && !frame.parentId) {
+        mainFrameId = frame.id;
+        tryResolveLoad();
+      }
+    });
+    cdp.on('Page.loadEventFired', (p, eventSessionId) => {
+      if (!navigationStarted) return;
+      if (!isPageSession(eventSessionId)) return;
+      const eventFrameId = p && typeof p.frameId === 'string' && p.frameId.length > 0 ? p.frameId : null;
+      pendingLoadFrameIds.push(eventFrameId);
+      tryResolveLoad();
     });
 
     await cdp.send('Page.enable', {}, sessionId);
@@ -503,9 +602,24 @@ export async function capturePageInChrome(options, deps = {}) {
     await cdp.send('Log.enable', {}, sessionId);
     await cdp.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: dpr, mobile: false }, sessionId);
 
-    await cdp.send('Page.navigate', { url: targetUrl }, sessionId);
+    navigationStarted = true;
+    const navResult = await cdp.send('Page.navigate', { url: targetUrl }, sessionId);
+    if (navResult && typeof navResult.frameId === 'string' && navResult.frameId) mainFrameId = navResult.frameId;
+    if (navResult && typeof navResult.errorText === 'string' && navResult.errorText.length > 0) {
+      const navErr = new Error(`navigation failed: ${navResult.errorText} (${targetUrl})`);
+      navErr.code = 'NAVIGATION_ERROR';
+      navErr.partial = {
+        ...partial,
+        consoleMessages: [...consoleMessages],
+        pageErrors: [...pageErrors],
+        stderrTail: stderrText.slice(-400),
+      };
+      throw navErr;
+    }
+    tryResolveLoad();
 
-    // Wait for load (best-effort: some pages stream forever), then settle.
+    // Wait for the main-frame load event (best-effort: some pages stream
+    // forever), then settle.
     const loadWaitMs = Math.min(timeoutMs, 10000);
     let timedOut = false;
     if (!loadFired) {
@@ -536,10 +650,12 @@ export async function capturePageInChrome(options, deps = {}) {
     partial.screenshotBytes = screenshotBytes;
 
     return {
+      ok: true,
       chromePath: options.chromePath,
       chromeVersion,
       chromeArgs,
       url: targetUrl,
+      mainFrameId,
       screenshotBytes,
       consoleMessages,
       pageErrors,
@@ -597,7 +713,8 @@ export async function captureOriginalScreenshot(options = {}, deps = {}) {
   let slot = null;
   const fail = (error, partial = {}) => ({
     ok: false,
-    screenshotBytes: partial.screenshotBytes || null,
+    // Fail-closed: a failed capture never hands back screenshot bytes for diffing.
+    screenshotBytes: null,
     url: partial.url || null,
     entryFile: partial.entryFile || null,
     chromeVersion: partial.chromeVersion || null,
@@ -656,19 +773,45 @@ export async function captureOriginalScreenshot(options = {}, deps = {}) {
       timeoutMs,
     }, deps);
 
-    const screenshotBytes = captured && captured.screenshotBytes instanceof Uint8Array
+    const partialEvidence = {
+      url,
+      entryFile,
+      chromeVersion: captured ? captured.chromeVersion : null,
+      consoleMessages: captured && Array.isArray(captured.consoleMessages) ? captured.consoleMessages : [],
+      pageErrors: captured && Array.isArray(captured.pageErrors) ? captured.pageErrors : [],
+      timedOut: captured ? captured.timedOut === true : false,
+    };
+    const failClosedReasons = [];
+    if (!isObjectLike(captured)) {
+      failClosedReasons.push('capture returned no result');
+    } else {
+      if (captured.ok !== true) failClosedReasons.push(`capture not ok: ${captured.error || 'ok !== true'}`);
+      if (partialEvidence.timedOut) failClosedReasons.push('page load timed out');
+      if (partialEvidence.pageErrors.length > 0) {
+        const first = partialEvidence.pageErrors[0];
+        const text = first && typeof first === 'object'
+          ? String(first.text !== undefined ? first.text : (first.message !== undefined ? first.message : JSON.stringify(first)))
+          : String(first);
+        failClosedReasons.push(`page errors (${partialEvidence.pageErrors.length}): ${text.slice(0, 240)}`);
+      }
+      const disallowedConsoleErrors = filterDisallowedConsoleErrors(
+        partialEvidence.consoleMessages,
+        opts.consoleErrorAllowlist,
+      );
+      if (disallowedConsoleErrors.length > 0) {
+        const first = disallowedConsoleErrors[0];
+        const text = first && typeof first === 'object' ? String(first.text !== undefined ? first.text : first.message || '') : String(first);
+        failClosedReasons.push(`console errors (${disallowedConsoleErrors.length}): ${text.slice(0, 240)}`);
+      }
+    }
+    const screenshotBytes = captured && captured.ok !== false
+      && captured.screenshotBytes instanceof Uint8Array
       && captured.screenshotBytes.byteLength > 0
       ? captured.screenshotBytes
       : null;
-    if (!screenshotBytes) {
-      return fail(new Error('screenshot missing or empty (fail-closed)'), {
-        url,
-        entryFile,
-        chromeVersion: captured ? captured.chromeVersion : null,
-        consoleMessages: captured ? captured.consoleMessages : [],
-        pageErrors: captured ? captured.pageErrors : [],
-        timedOut: captured ? captured.timedOut : false,
-      });
+    if (!screenshotBytes) failClosedReasons.push('screenshot missing or empty (fail-closed)');
+    if (failClosedReasons.length > 0) {
+      return fail(new Error(failClosedReasons.join('; ')), partialEvidence);
     }
 
     return {
@@ -677,9 +820,10 @@ export async function captureOriginalScreenshot(options = {}, deps = {}) {
       url,
       entryFile,
       chromeVersion: captured.chromeVersion || null,
-      consoleMessages: captured.consoleMessages || [],
-      pageErrors: captured.pageErrors || [],
-      timedOut: captured.timedOut === true,
+      consoleMessages: partialEvidence.consoleMessages,
+      pageErrors: partialEvidence.pageErrors,
+      timedOut: false,
+      consoleErrors: [],
       error: null,
     };
   } catch (err) {
@@ -701,11 +845,38 @@ export async function captureOriginalScreenshot(options = {}, deps = {}) {
  * `tools/air-sample-runner/run-sample.mjs` (never edited here); the runner
  * enforces its own `out/`-only + `reports/`-refusal guard on its outputs.
  * `deps.runSampleFn` allows pure tests to inject a fake runner.
+ *
+ * Stale-screenshot protection: any pre-existing file at the requested
+ * `options.screenshotPath` is deleted (after the visual-diff path guard
+ * accepts it) before the runner starts, and bytes are accepted only when the
+ * runner exits 0 with `report.pass === true`, `report.screenshot.present ===
+ * true`, the returned path matches the requested screenshot path, and the
+ * on-disk byteLength matches the report — so a failed run can never be diffed
+ * against an earlier run's `air.png`.
  */
 export async function captureAirSampleScreenshot(options = {}, deps = {}) {
   const opts = isObjectLike(options) ? options : {};
   const gameId = opts.gameId ? validateGameId(String(opts.gameId)) : 'brick-breaker';
   const runSampleFn = deps.runSampleFn || runSample;
+  const requestedScreenshotPath = typeof opts.screenshotPath === 'string' && opts.screenshotPath.trim() !== ''
+    ? path.resolve(opts.screenshotPath)
+    : null;
+  if (requestedScreenshotPath) {
+    let guardOk = false;
+    try {
+      assertVisualDiffPathAllowed(requestedScreenshotPath, {
+        gameId,
+        gameDir: opts.gameDir,
+        gamesRoot: opts.gamesRoot,
+      });
+      guardOk = true;
+    } catch {
+      guardOk = false;
+    }
+    if (guardOk) {
+      try { fs.rmSync(requestedScreenshotPath, { force: true }); } catch { /* best-effort stale cleanup */ }
+    }
+  }
   const result = await runSampleFn({
     ...opts,
     gameId,
@@ -713,32 +884,55 @@ export async function captureAirSampleScreenshot(options = {}, deps = {}) {
     height: positiveInt(opts.height, DEFAULT_VIEWPORT.height),
     dpr: positiveNumber(opts.dpr, DEFAULT_VIEWPORT.dpr),
   }, deps);
+  const exitCode = result && typeof result.exitCode === 'number' ? result.exitCode : 1;
+  const report = result && isObjectLike(result.report) ? result.report : null;
+  const reportPass = report ? report.pass === true : false;
+  const reportScreenshot = report && isObjectLike(report.screenshot) ? report.screenshot : null;
+  const reportedScreenshotPath = result && typeof result.screenshotPath === 'string' && result.screenshotPath.trim() !== ''
+    ? path.resolve(result.screenshotPath)
+    : null;
+  const pathMatches = requestedScreenshotPath === null
+    ? true
+    : (reportedScreenshotPath !== null
+      && reportedScreenshotPath.toLowerCase() === requestedScreenshotPath.toLowerCase());
+
   let screenshotBytes = null;
-  if (result && typeof result.screenshotPath === 'string' && fs.existsSync(result.screenshotPath)) {
+  let error = null;
+  if (exitCode !== 0) {
+    error = `air sample runner failed (exit ${exitCode})`;
+  } else if (!report) {
+    error = 'air sample report missing (fail-closed)';
+  } else if (!reportPass) {
+    error = 'air sample report pass !== true (fail-closed)';
+  } else if (!reportScreenshot || reportScreenshot.present !== true) {
+    error = 'air sample report screenshot missing (present !== true, fail-closed)';
+  } else if (!pathMatches) {
+    error = `air sample screenshot path mismatch: expected ${requestedScreenshotPath}, got ${reportedScreenshotPath}`;
+  } else if (!reportedScreenshotPath || !fs.existsSync(reportedScreenshotPath)) {
+    error = 'air sample screenshot missing (fail-closed)';
+  } else {
     try {
-      const buf = fs.readFileSync(result.screenshotPath);
-      screenshotBytes = buf.byteLength > 0 ? new Uint8Array(buf) : null;
-    } catch {
-      screenshotBytes = null;
+      const buf = fs.readFileSync(reportedScreenshotPath);
+      if (buf.byteLength <= 0) {
+        error = 'air sample screenshot empty (fail-closed)';
+      } else if (typeof reportScreenshot.byteLength === 'number' && reportScreenshot.byteLength !== buf.byteLength) {
+        error = `air sample screenshot byteLength mismatch: report ${reportScreenshot.byteLength}, file ${buf.byteLength} (stale or truncated, fail-closed)`;
+      } else {
+        screenshotBytes = new Uint8Array(buf);
+      }
+    } catch (err) {
+      error = `air sample screenshot unreadable: ${err && err.message ? err.message : String(err)}`;
     }
   }
-  if (!screenshotBytes && result && result.report) {
-    const reportScreenshot = result.report.screenshot;
-    if (reportScreenshot && reportScreenshot.present === true) {
-      // Bytes were written by the runner but not readable here; stay explicit.
-      screenshotBytes = null;
-    }
-  }
+
   return {
-    ok: Boolean(result && result.exitCode === 0 && screenshotBytes),
-    exitCode: result ? result.exitCode : 1,
+    ok: exitCode === 0 && reportPass && Boolean(screenshotBytes),
+    exitCode,
     screenshotBytes,
     screenshotPath: result ? result.screenshotPath : null,
     reportPath: result ? result.reportPath : null,
-    report: result ? result.report : null,
-    error: result && result.exitCode !== 0
-      ? `air sample runner failed (exit ${result.exitCode})`
-      : (screenshotBytes ? null : 'air sample screenshot missing (fail-closed)'),
+    report,
+    error,
   };
 }
 
