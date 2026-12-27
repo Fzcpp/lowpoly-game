@@ -90,3 +90,42 @@ screenshot capture API itself (host/compositor scope).
   9/9 exit 0). Mutation teeth: removing the clamp/pin/dispose turns the
   new m640 tests red (verified during development: 7 legacy tests went
   red when init-time ticks poisoned explicit timestamps, then green).
+
+## Review r1 fixes (885f392a -> fix-then-merge, P2 x2)
+
+P2-1 (G3 mark unproven + rewind scrub unmarked): the G3 gate in
+`boot.mjs` (dom-ui virtual branch) now marks STYLE root dirty on any
+changed tick instant (`ts !== lastVirtualStyleTick`), not only strict
+forward moves, so a deliberate `setVirtualTime` rewind re-resolves style
+at the rewound instant before the assembly frame instead of hitting the
+runtime clean shortcut; identical-instant idle frames stay clean. The
+m640 virtual-boot test now attaches a recording `runtime.handleDirty`
+(plus `styleResolver`, the stub's missing production shape) and asserts
+delivery: exactly one record, root node, STYLE-only mask, snapshotted
+inside `onRenderFrame` (mark-before-frame ordering), for forward ticks
+and the 1040->900 rewind scrub, and zero records on the identical tick.
+
+P2-2 (live-mode clock contract divergences in `createBootClock`):
+(a) post-dispose `now()` is frozen at the instant captured by
+`dispose()` (last tick, else one final source read, else seed/0) in both
+modes - live reads no longer follow a moving source after teardown, and
+`getStats().timestamp` freezes with them; (b) live `setTime` fails closed
+("setVirtualTime requires a virtual boot clock"): it no longer half-pins
+(nothing to pin - reads stay pass-through) while arming the tick floor,
+so a rejected scrub neither counts (`scrubs` stays 0) nor poisons the
+next explicit tick; virtual clocks scrub as before; (c) any finite tick
+timestamp (including negatives) is honored verbatim as the tick
+candidate, restoring the pre-M640 `render(ts)` pass-through
+(`typeof number && Number.isFinite`); the monotonic clamp still applies
+against an established tick instant, and the seed alone never floors the
+first explicit tick. Source readings likewise accept any finite value.
+Each case is pinned by new unit tests (`r1 P2-2a/b/c`) plus a live-boot
+integration test (`setVirtualTime` rejection + `render(-16)` pass-through)
+and the post-dispose diagnostics timestamp assertion.
+
+Post-r1 [T]: m640 file 14/14 exit 0; full `test/air-web-boot/*.test.mjs`
+194/194 exit 0 (190 prior + 4 new r1 cases). Mutation teeth [T]:
+disabling the G3 mark turns the virtual-boot test red (0 delivered where
+1 asserted); reverting the gate to strict-forward (`ts >`) reddens only
+the rewind-scrub assertion; removing the dispose freeze turns the
+P2-2a test red. All mutations restored, suite re-verified green.

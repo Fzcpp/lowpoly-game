@@ -115,18 +115,22 @@ export function resolveInitialViewport(viewportOption, host) {
  * frame timestamp and the present step. Modes:
  *  - `live` (default): `now()` always reads the injected source (deps/host/
  *    env chain owned by boot), so existing callers observe identical values;
- *    `tick(ts)` still records the instant and clamps it to be non-decreasing
- *    via an internal floor that only applies once a tick has happened -
- *    before the first tick `now()` is a pure pass-through.
+ *    `tick(ts)` still records the instant and clamps it against the last
+ *    tick instant once a tick has happened - before the first tick `now()`
+ *    is a pure pass-through and the seed does not floor the first explicit
+ *    tick. `setTime` is virtual-only: in live mode it fails closed instead
+ *    of half-pinning reads while arming the tick floor (M640 r1).
  *  - `virtual` (`options.virtualTime`): `now()` returns the pinned tick
  *    instant without consulting the source, so screenshot/present harnesses
  *    can scrub deterministically. `setTime(ts)` rewinds deliberately.
- * `tick(ts?)` with a finite non-negative `ts` uses it; otherwise the source
- * value is used when readable, else the last instant. Backwards movement is
- * clamped to the last instant (counted in `clampedTicks`); `setTime` is the
- * only API that may move backwards. `dispose()` is idempotent: afterwards
- * `tick`/`setTime` throw and `now()` keeps returning the last instant so
- * post-dispose diagnostics stay readable.
+ * `tick(ts?)` with any finite `ts` (including negative values, matching the
+ * pre-M640 `render(ts)` pass-through) uses it verbatim as the candidate;
+ * otherwise the source value is used when readable, else the last instant.
+ * Backwards movement from an established tick instant is clamped to that
+ * instant (counted in `clampedTicks`); `setTime` is the only API that may
+ * move backwards. `dispose()` is idempotent: afterwards `tick`/`setTime`
+ * throw and `now()` keeps returning the instant captured at dispose in
+ * both modes, so post-dispose diagnostics stay readable and stable.
  */
 export function createBootClock(options = {}) {
   const opts = options && typeof options === 'object' ? options : {};
@@ -138,6 +142,7 @@ export function createBootClock(options = {}) {
   let current = seed;
   let hasTicked = false;
   let disposed = false;
+  let frozenAtDispose = null;
   let ticks = 0;
   let clampedTicks = 0;
   let scrubs = 0;
@@ -146,13 +151,17 @@ export function createBootClock(options = {}) {
     if (!source) return null;
     try {
       const v = source();
-      return typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : null;
+      return typeof v === 'number' && Number.isFinite(v) ? v : null;
     } catch {
       return null;
     }
   }
 
   function now() {
+    // Post-dispose reads are frozen at the dispose instant in both modes
+    // (M640 r1): live mode must stop consulting the source here or
+    // diagnostics silently drift after teardown.
+    if (disposed) return frozenAtDispose === null ? 0 : frozenAtDispose;
     if (virtual) return current === null ? (readSource() ?? 0) : current;
     // Live mode stays a pure pass-through (pre-M640 semantics): every read
     // consults the source chain, and the tick floor below only clamps
@@ -170,7 +179,11 @@ export function createBootClock(options = {}) {
   function tick(timestamp) {
     assertAlive('tick');
     let candidate = null;
-    if (typeof timestamp === 'number' && Number.isFinite(timestamp) && timestamp >= 0) {
+    // Any finite caller timestamp is honored verbatim, including negatives:
+    // pre-M640 `render(ts)` passed `typeof number && Number.isFinite(ts)`
+    // straight through, and the clock preserves that contract instead of
+    // silently substituting the source for negative inputs (M640 r1).
+    if (typeof timestamp === 'number' && Number.isFinite(timestamp)) {
       candidate = timestamp;
     } else if (virtual) {
       // Pinned mode: a tick without an explicit instant keeps the current
@@ -181,11 +194,11 @@ export function createBootClock(options = {}) {
     }
     const previous = current;
     if (candidate === null) candidate = previous === null ? 0 : previous;
-    // The monotonic floor compares explicit tick instants only: a source
-    // reading taken before any tick (init-time layout/resize passes consult
-    // the source freely) must not poison a later caller-supplied timestamp.
-    // In live mode an explicit timestamp below the floor therefore still
-    // wins when no explicit tick has happened yet.
+    // The monotonic floor compares tick instants only (never a bare seed):
+    // a source reading taken before any tick (init-time layout/resize
+    // passes consult the source freely) must not poison a later
+    // caller-supplied timestamp. In live mode an explicit timestamp below
+    // the seed therefore still wins when no tick has happened yet.
     if (previous !== null && hasTicked && candidate < previous) {
       clampedTicks += 1;
       candidate = previous;
@@ -202,6 +215,13 @@ export function createBootClock(options = {}) {
 
   function setTime(timestamp) {
     assertAlive('setTime');
+    // Virtual-only scrub (M640 r1): arming the floor in live mode while
+    // reads stay pass-through made `now()` ignore the scrub yet poison the
+    // next explicit tick. Fail closed so callers opt into virtualTime to
+    // pin reads instead of observing a half-scrubbed clock.
+    if (!virtual) {
+      throw new Error('air-web-boot: setVirtualTime requires a virtual boot clock (options.virtualTime); live now() is a pass-through and cannot be scrubbed');
+    }
     if (typeof timestamp !== 'number' || !Number.isFinite(timestamp) || timestamp < 0) {
       throw new RangeError(`air-web-boot: setVirtualTime requires a finite non-negative timestamp, got ${String(timestamp)}`);
     }
@@ -218,6 +238,12 @@ export function createBootClock(options = {}) {
 
   function dispose() {
     if (disposed) return { disposed: true, alreadyDisposed: true };
+    // Capture the last instant before freezing: the ticked value when one
+    // exists, else a single final read (source-backed in live mode, pinned
+    // value when virtual), else the seed/0 fallback.
+    frozenAtDispose = current !== null
+      ? current
+      : (readSource() ?? (seed === null ? 0 : seed));
     disposed = true;
     return { disposed: true, alreadyDisposed: false };
   }

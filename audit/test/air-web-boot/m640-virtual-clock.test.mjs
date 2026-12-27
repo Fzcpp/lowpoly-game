@@ -1,17 +1,23 @@
 // M640 boot virtual clock / animation tick / present / dispose (pure Node):
 // - createBootClock: live pass-through vs virtual pinning, monotonic clamp,
-//   deliberate scrub via setTime, dispose semantics.
+//   deliberate scrub via setTime, dispose semantics (M640 r1 contract:
+//   post-dispose reads frozen in both modes, live setTime fails closed,
+//   any finite tick timestamp incl. negatives passes through verbatim).
 // - createFrameQueue: dispose fails registrations closed, drain is inert.
 // - createBootPlatform: now() delegates to the supplied clock.
 // - Boot integration (stub assembly): render timestamps reach rAF drains,
 //   the assembly and present hooks as one instant; virtual mode pins the
-//   webhost clock (performance.now) and re-marks style on advancing dom-ui
-//   ticks; live mode keeps values and the clean shortcut; dispose tears
-//   down clock + queue and fails setVirtualTime closed.
+//   webhost clock (performance.now) and marks STYLE dirty on any changed
+//   dom-ui tick instant (forward advance and rewind scrub alike, asserted
+//   through a recording runtime.handleDirty with the root node + STYLE
+//   mask delivered before the assembly frame); live mode keeps values and
+//   the clean shortcut; dispose tears down clock + queue and fails
+//   setVirtualTime closed.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { createAirGameBoot } from '../../src/air-web-boot/index.mjs';
+import { DIRTY } from '../../src/air-contracts/vnode-contract.mjs';
 import {
   createBootClock,
   createBootPlatform,
@@ -69,6 +75,47 @@ test('m640 clock dispose is idempotent and reads stay available', () => {
   assert.throws(() => clock.tick(43), /disposed/);
   assert.throws(() => clock.setTime(43), /disposed/);
   assert.equal(clock.getStats().disposed, true);
+});
+
+test('m640 clock post-dispose live now() is frozen at the last instant (r1 P2-2a)', () => {
+  let source = 42;
+  const clock = createBootClock({ now: () => source });
+  clock.tick(42);
+  clock.dispose();
+  source = 9999;
+  assert.equal(clock.now(), 42, 'live post-dispose reads must not follow the source');
+  assert.equal(clock.getStats().timestamp, 42, 'diagnostics timestamp freezes with now()');
+  assert.equal(clock.getStats().lastTickTimestamp, 42);
+  // Dispose before any tick freezes at the final source read, then stops following it.
+  const unticked = createBootClock({ now: () => source });
+  unticked.dispose();
+  source = 7;
+  assert.equal(unticked.now(), 9999, 'freeze captures one final read at dispose, never later source movement');
+});
+
+test('m640 clock live setTime fails closed without poisoning ticks (r1 P2-2b)', () => {
+  let source = 7;
+  const clock = createBootClock({ now: () => source });
+  assert.throws(() => clock.setTime(1000), /virtual boot clock/);
+  assert.equal(clock.now(), 7, 'a rejected scrub must not pin or floor live reads');
+  assert.deepEqual(clock.tick(16), { timestamp: 16, advanced: true, deltaMs: 0 }, 'no floor is armed by the rejected scrub');
+  assert.equal(clock.getStats().scrubs, 0, 'rejected scrub is not counted');
+});
+
+test('m640 clock negative finite tick timestamps pass through verbatim (r1 P2-2c)', () => {
+  let source = 55;
+  const live = createBootClock({ now: () => source });
+  assert.deepEqual(live.tick(-16), { timestamp: -16, advanced: true, deltaMs: 0 }, 'live mode honors a negative first tick like pre-M640 render(ts)');
+  source = 100;
+  assert.deepEqual(live.tick(), { timestamp: 100, advanced: true, deltaMs: 116 }, 'source-driven tick still follows the source when readable');
+  assert.deepEqual(live.tick(-5), { timestamp: 100, advanced: false, deltaMs: 0 }, 'a negative candidate below the established floor clamps like any rewind');
+  assert.equal(live.getStats().clampedTicks, 1);
+
+  const virt = createBootClock({ now: () => 100, virtual: true, startTime: 100 });
+  virt.tick();
+  assert.deepEqual(virt.tick(-5), { timestamp: 100, advanced: false, deltaMs: 0 }, 'virtual mode clamps a negative candidate against the ticked floor');
+  const fresh = createBootClock({ now: () => 100, virtual: true, startTime: 100 });
+  assert.deepEqual(fresh.tick(-5), { timestamp: -5, advanced: false, deltaMs: -105 }, 'before the first tick the seed does not floor an explicit negative candidate');
 });
 
 test('m640 frame queue dispose drops pending callbacks and rejects new ones', () => {
@@ -133,32 +180,67 @@ test('m640 live boot shares one tick instant across rAF, assembly and diagnostic
   }
 });
 
-test('m640 virtual boot pins webhost performance.now and marks style on advancing dom-ui ticks', async () => {
-  const dirty = [];
+test('m640 virtual boot pins webhost performance.now and marks style on changed dom-ui ticks (r1 P2-1)', async () => {
+  const frameSnapshots = [];
   const { boot, createAssembly } = stubBoot(
     { virtualTime: 1000, mode: 'dom-ui' },
     {
       onRenderFrame(timestamp, handle) {
-        dirty.push({ timestamp, records: handle.record.dirtyRecords });
+        // Snapshot delivery at frame time: proves the STYLE mark ran BEFORE
+        // the assembly frame, not after it returned.
+        frameSnapshots.push({ timestamp, delivered: handle.record.dirtyRecords.slice() });
       },
     },
   );
   try {
     await boot.init();
     const handle = createAssembly.instances[0];
+    // The stub assembly has no runtime/styleResolver: attach the production
+    // shape (recording runtime + resolver) so the G3 gate is reachable and
+    // every dirty delivery is assertable. Without this the gate is blind.
     handle.styleResolver = {};
+    handle.record.dirtyRecords = [];
+    handle.runtime = {
+      handleDirty(records) {
+        handle.record.dirtyRecords.push(...records);
+      },
+    };
     boot.window.performance.now();
     assert.equal(boot.window.performance.now(), 1000, 'webhost performance.now reads the pinned clock');
     assert.equal(boot.now(), 1000);
+
+    const assertStyleMark = (snapshot, label) => {
+      assert.equal(snapshot.delivered.length, 1, `${label}: exactly one dirty record delivered before the frame`);
+      const [record] = snapshot.delivered;
+      assert.equal(record.node, handle.root, `${label}: mark targets the root node`);
+      assert.equal(record.mask & DIRTY.STYLE, DIRTY.STYLE, `${label}: STYLE bit set (mask ${record.mask})`);
+      assert.equal(record.mask, DIRTY.STYLE, `${label}: STYLE-only mask, no widening`);
+    };
+
     boot.setVirtualTime(1040);
     const advanced = boot.render();
     assert.equal(advanced.timestamp, 1040);
     assert.equal(handle.record.renderFrameCalls.at(-1), 1040);
+    assertStyleMark(frameSnapshots.at(-1), 'forward tick 1000->1040');
     assert.equal(boot.window.performance.now(), 1040, 'performance.now follows the scrubbed tick');
+
+    handle.record.dirtyRecords.length = 0;
+    const idle = boot.render();
+    assert.equal(idle.timestamp, 1040);
+    assert.deepEqual(frameSnapshots.at(-1).delivered, [], 'identical-instant idle frame delivers no mark');
+    assert.equal(handle.record.dirtyRecords.length, 0);
+
+    boot.setVirtualTime(900);
+    const rewound = boot.render();
+    assert.equal(rewound.timestamp, 900);
+    assertStyleMark(frameSnapshots.at(-1), 'rewind scrub 1040->900');
+    assert.equal(handle.record.dirtyRecords.length, 1);
+    assert.equal(boot.window.performance.now(), 900, 'performance.now follows the rewound tick');
+
     const stats = boot.getDiagnostics().clock;
     assert.equal(stats.virtual, true);
-    assert.equal(stats.scrubs, 1);
-    assert.equal(stats.timestamp, 1040);
+    assert.equal(stats.scrubs, 2);
+    assert.equal(stats.timestamp, 900);
   } finally {
     boot.dispose();
   }
@@ -200,6 +282,7 @@ test('m640 dispose tears down clock and queue and fails setVirtualTime closed', 
   assert.equal(boot.getDiagnostics().clock.disposed, true, 'diagnostics keep the disposed clock snapshot');
   assert.equal(boot.getDiagnostics().frameQueue.disposed, true);
   assert.equal(boot.now(), 3000, 'now() stays readable after dispose');
+  assert.equal(boot.getDiagnostics().clock.timestamp, 3000, 'post-dispose diagnostics timestamp is the frozen instant');
   assert.throws(
     () => boot.setVirtualTime(4000),
     (err) => err.code === 'AIR_WEB_BOOT_DISPOSED',
@@ -208,6 +291,22 @@ test('m640 dispose tears down clock and queue and fails setVirtualTime closed', 
   assert.throws(() => queue.add(() => { ran += 1; }), /disposed/);
   assert.equal(ran, 0, 'queued rAF callbacks never run after dispose');
   assert.equal(boot.dispose().alreadyDisposed, true, 'dispose stays idempotent');
+});
+
+test('m640 live boot setVirtualTime fails closed and negative render stamps pass through (r1 P2-2b/c)', async () => {
+  const { boot } = stubBoot();
+  try {
+    await boot.init();
+    assert.equal(boot.getDiagnostics().clock.virtual, false);
+    assert.throws(() => boot.setVirtualTime(1000), /virtual boot clock/);
+    assert.equal(boot.getDiagnostics().clock.scrubs, 0, 'rejected live scrub is not counted');
+    // Pre-M640 render(ts) passed any finite ts through verbatim, negatives included.
+    const negative = boot.render(-16);
+    assert.equal(negative.timestamp, -16, 'live render(-16) passes the finite negative stamp through');
+    assert.equal(boot.lastFrame.timestamp, -16);
+  } finally {
+    boot.dispose();
+  }
 });
 
 test('m640 invalid virtualTime and clock options fail closed at factory time', () => {

@@ -11,16 +11,21 @@
  * present step and the input bridge. Default mode is live: `now()` passes the
  * injected source chain through (`options.clock` -> `options.now` -> `deps.now`
  * -> host -> env performance) exactly as before, while `tick()` additionally
- * records the instant and clamps rewinding candidates. `options.virtualTime`
+ * records the instant and clamps rewinding candidates. Any finite caller
+ * `render(ts)` (including negative values, matching the pre-M640
+ * pass-through) is honored verbatim as the tick candidate. `options.virtualTime`
  * (number seed or `true`) pins the clock so screenshot/present harnesses can
  * scrub deterministically: `boot.setVirtualTime(ts)` is the only
- * backwards-moving API and `boot.now()` / `boot.getVirtualTime()` read the
- * pinned instant. In virtual dom-ui mode an advancing tick marks the root
- * STYLE dirty before the assembly frame so time-based styling re-resolves
- * instead of hitting the runtime clean shortcut; live mode is unchanged.
- * Diagnostics expose `clock` stats; `dispose()` disposes the clock and the
- * frame queue (post-dispose registrations fail closed, `boot.now()` keeps
- * reporting the final instant).
+ * backwards-moving API (in live mode it fails closed instead of
+ * half-scrubbing pass-through reads) and `boot.now()` / `boot.getVirtualTime()`
+ * read the pinned instant. In virtual dom-ui mode any changed tick instant
+ * (forward advance or deliberate rewind scrub) marks the root STYLE dirty
+ * before the assembly frame so time-based styling re-resolves at the new
+ * instant instead of hitting the runtime clean shortcut; identical-instant
+ * idle frames and live mode are unchanged. Diagnostics expose `clock`
+ * stats; `dispose()` disposes the clock and the frame queue (post-dispose
+ * registrations fail closed, `boot.now()` keeps reporting the instant
+ * frozen at dispose in both modes).
  *
  * Boot sequence (`init()`):
  *   1. Resolve the host platform (`options.host` or air-platform BrowserHost over `env`).
@@ -846,8 +851,9 @@ export function createAirGameBoot(input = {}) {
   }
 
   // Advance the boot clock for one frame tick and return the tick instant.
-  // A finite non-negative caller timestamp wins; otherwise the source chain
-  // is consulted (live mode) or the pinned instant is kept (virtual mode).
+  // Any finite caller timestamp (including negative values, pre-M640
+  // pass-through semantics) is the tick candidate; otherwise the source
+  // chain is consulted (live mode) or the pinned instant is kept (virtual).
   function tickClock(timestamp) {
     return ensureBootClock().tick(timestamp).timestamp;
   }
@@ -2729,14 +2735,15 @@ export function createAirGameBoot(input = {}) {
       if (resolvedMode === 'dom-ui' && bootClock && bootClock.isVirtual()
         && typeof handle.styleResolver === 'object' && handle.styleResolver !== null) {
         // M640 G3 (virtual mode only): a pinned-clock dom-ui frame whose
-        // instant visibly advanced must re-resolve style at the new time so
-        // time-based styling can advance instead of short-circuiting to the
-        // runtime `clean` result. Live mode keeps the clean shortcut: the
-        // host clock advances on every query there, so unconditional marking
-        // would force full style work on every idle frame. The mark runs
-        // only when time actually moved since the previous presented tick.
-        const clockStats = bootClock.getStats();
-        if (clockStats.hasTicked && (lastVirtualStyleTick === null || ts > lastVirtualStyleTick)) {
+        // instant changed since the previous presented tick must re-resolve
+        // style at the new time so time-based styling can advance (or be
+        // rewound for a screenshot scrub) instead of short-circuiting to
+        // the runtime `clean` result. Live mode keeps the clean shortcut:
+        // the host clock advances on every query there, so unconditional
+        // marking would force full style work on every idle frame. The mark
+        // runs on any instant change - forward or rewind (M640 r1); an
+        // identical-instant idle frame stays clean.
+        if (lastVirtualStyleTick === null || ts !== lastVirtualStyleTick) {
           markRootDirty();
         }
         lastVirtualStyleTick = ts;
