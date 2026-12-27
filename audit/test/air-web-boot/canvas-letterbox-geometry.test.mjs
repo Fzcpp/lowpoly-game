@@ -18,6 +18,13 @@
 //   - The owning virtual canvas's width/height writes sync the native
 //     backing size (Chrome element semantics for Three.js setSize).
 //   - Full-viewport (non-letterbox) games are unchanged: identity mapping.
+//   - (r2) The viewport/scissor proxy is removed on dispose — originals
+//     restored, markers cleared — and `endFrame`'s snapshot restore runs
+//     through the bypass so the already-mapped native game viewport
+//     (snapshot via getParameter) is re-installed verbatim, never
+//     double-mapped. Game `gl.scissor` maps like `viewport`; AIR's own
+//     scissor stays verbatim. `screenCanvas` diagnostics keep the
+//     pre-M990 shape (no `letterbox` key) when no mapping exists.
 //
 // Pure Node (stub assembly + mock GL); no Chrome required.
 
@@ -95,6 +102,8 @@ function airViewportStubFactory(gl, boxes) {
       beginFrame() { return renderer; },
       drawPlan() {
         gl.viewport(0, 0, VP.width, VP.height);
+        // M990 r2: replay AIR's own `_applyBatchScissor` verbatim call too.
+        gl.scissor(0, 0, VP.width, VP.height);
         return { drawCalls: 1, instanceCount: 1 };
       },
       endFrame() {},
@@ -140,9 +149,11 @@ function airViewportStubFactory(gl, boxes) {
 function letterboxBoot(extra = {}) {
   const envBundle = createFakeEnv({ width: VP.width, height: VP.height, dpr: VP.dpr });
   const evaluator = glSetupEvaluator();
-  const stub = extra.stub || (extra.airViewport
-    ? airViewportStubFactory(envBundle.gl, { stage: LETTERBOX, hud: { x: 10, y: 20, w: 200, h: 30 } })
-    : stubWithBoxes({ stage: LETTERBOX, hud: { x: 10, y: 20, w: 200, h: 30 } }));
+  const stub = typeof extra.stubFactory === 'function'
+    ? extra.stubFactory(envBundle.gl)
+    : (extra.stub || (extra.airViewport
+      ? airViewportStubFactory(envBundle.gl, { stage: LETTERBOX, hud: { x: 10, y: 20, w: 200, h: 30 } })
+      : stubWithBoxes({ stage: LETTERBOX, hud: { x: 10, y: 20, w: 200, h: 30 } })));
   const boot = createAirGameBoot({
     env: envBundle.env,
     baseUrl: undefined,
@@ -301,7 +312,7 @@ test('m990: non-letterbox full-viewport game is unchanged (identity mapping, ver
     assert.equal(screen.width, 1000);
     assert.equal(screen.height, 900);
     const info = boot.getDiagnostics().screenCanvas;
-    assert.equal(info.letterbox, null, 'full-viewport game reports no letterbox mapping');
+    assert.equal('letterbox' in info, false, 'full-viewport game keeps the pre-M990 diagnostics shape (no letterbox key)');
     const gl = envBundle.gl;
     gl.clearCallLog();
     gl.viewport(0, 0, 1000, 900);
@@ -355,7 +366,7 @@ test('m990: canvas2d mode is untouched (no letterbox mapping, no proxy)', async 
     await boot.init();
     assert.equal(boot.mode, 'canvas2d');
     const info = boot.getDiagnostics().screenCanvas;
-    assert.equal(info.letterbox, null, 'canvas2d reports no letterbox mapping');
+    assert.equal('letterbox' in info, false, 'canvas2d keeps the pre-M990 diagnostics shape (no letterbox key)');
     assert.equal(envBundle.gl.viewport.__airViewportProxyState, undefined, 'no viewport proxy installed');
     const canvas = boot.doc.getElementById('game');
     canvas.width = 111;
@@ -363,6 +374,152 @@ test('m990: canvas2d mode is untouched (no letterbox mapping, no proxy)', async 
     // 2d backings are host-canvas sized on next getContext, not the screen canvas.
     assert.equal(envBundle.screenCanvas.width, 320);
     assert.equal(envBundle.screenCanvas.height, 240);
+  } finally {
+    boot.dispose();
+  }
+});
+
+// --- r2 review fixes (rev-m990-x775 P1-1/P1-2, P2-1/P2-2) ---
+
+// Renderer stub mirroring the real renderer's M989/M990 contract:
+// beginFrame snapshots the live GL viewport/scissor via getParameter;
+// drawPlan replays AIR's own viewport+scissor calls; endFrame restores
+// the snapshot values (the boot must run that restore through the
+// letterbox bypass, or the native rect double-maps).
+function snapshotRendererStubFactory(gl, boxes) {
+  const stateless = airViewportStubFactory(gl, boxes);
+  return async function createAssembly(assemblyOptions) {
+    const handle = await stateless(assemblyOptions);
+    const renderer = handle.renderer;
+    let saved = null;
+    renderer.beginFrame = () => {
+      saved = {
+        viewport: gl.getParameter(gl.VIEWPORT),
+        scissor: gl.getParameter(gl.SCISSOR_BOX),
+      };
+      return renderer;
+    };
+    renderer.drawPlan = () => {
+      gl.viewport(0, 0, VP.width, VP.height);
+      gl.scissor(0, 0, VP.width, VP.height);
+      // Game rAF queued during evaluator setup runs inside the split
+      // drain; replay its pre-frame setSize viewport+scissor there so the
+      // tick exercises drain mapping + overlay bypass + endFrame restore.
+      gl.viewport(0, 0, 1000, 750);
+      gl.scissor(0, 0, 1000, 750);
+      return { drawCalls: 1, instanceCount: 1 };
+    };
+    renderer.endFrame = () => {
+      if (!saved) return;
+      const [vx, vy, vw, vh] = saved.viewport;
+      gl.viewport(vx, vy, vw, vh);
+      const [sx, sy, sw, sh] = saved.scissor;
+      gl.scissor(sx, sy, sw, sh);
+    };
+    return handle;
+  };
+}
+
+test('m990 r2 P1-1: dispose restores original viewport/scissor and clears proxy markers', async () => {
+  const { boot, envBundle } = letterboxBoot();
+  const gl = envBundle.gl;
+  const originalViewport = gl.viewport;
+  const originalScissor = gl.scissor;
+  try {
+    await boot.init();
+    assert.notEqual(gl.viewport, originalViewport, 'proxy installed during boot');
+    assert.ok(gl.viewport.__airViewportProxyState, 'viewport proxy marker present');
+    assert.ok(gl.scissor.__airScissorProxyState, 'scissor proxy marker present');
+    assert.equal(boot.doc._canvasSizeHook.__airLetterboxHook, true, 'doc size hook installed');
+  } finally {
+    boot.dispose();
+  }
+  assert.equal(gl.viewport, originalViewport, 'dispose restores the original viewport');
+  assert.equal(gl.scissor, originalScissor, 'dispose restores the original scissor');
+  assert.equal(gl.__airViewportProxyState, undefined, 'viewport proxy marker cleared');
+  assert.equal(gl.__airScissorProxyState, undefined, 'scissor proxy marker cleared');
+  assert.equal(boot.doc._canvasSizeHook, undefined, 'doc canvas-size hook detached on dispose');
+  // Post-dispose calls are verbatim again (no stale letterbox mapping).
+  gl.clearCallLog();
+  gl.viewport(0, 0, 1000, 750);
+  assert.deepEqual(viewportCalls(gl), [[0, 0, 1000, 750]]);
+});
+
+test('m990 r2 P1-2: endFrame snapshot restore is bypassed (no double-map); next game draw without viewport() lands 1:1', async () => {
+  const { boot, envBundle } = letterboxBoot({
+    stubFactory: (gl) => snapshotRendererStubFactory(gl, { stage: LETTERBOX, hud: { x: 10, y: 20, w: 200, h: 30 } }),
+  });
+  try {
+    await boot.init();
+    const gl = envBundle.gl;
+    // Game sets its viewport once (virtual backing px) BEFORE the frame,
+    // as Three.js does on setSize: proxy-mapped to the native rect.
+    gl.viewport(0, 0, 1000, 750);
+    assert.deepEqual(gl.state.viewport, [0, 75, 1000, 750]);
+    gl.scissor(0, 0, 1000, 750);
+    assert.deepEqual(gl.state.scissor, [0, 75, 1000, 750]);
+
+    // One boot tick: beginFrame snapshots [0,75,1000,750]; the drain runs
+    // the game rAF (viewport set again, mapped); AIR overlay passes stay
+    // verbatim; endFrame must restore the SNAPSHOT verbatim through the
+    // bypass — a proxied restore would re-map the native rect to y=150
+    // (double-mapped by the letterbox offset).
+    gl.clearCallLog();
+    assert.equal(boot.render(16).rendered, true);
+    assert.deepEqual(gl.state.viewport, [0, 75, 1000, 750],
+      'endFrame restored the snapshot viewport verbatim');
+    assert.deepEqual(gl.state.scissor, [0, 75, 1000, 750],
+      'endFrame restored the snapshot scissor verbatim');
+    const calls = viewportCalls(gl);
+    assert.ok(calls.some((c) => c[0] === 0 && c[1] === 0 && c[2] === 1000 && c[3] === 900),
+      `AIR overlay viewport stayed verbatim (got ${JSON.stringify(calls)})`);
+    assert.equal(calls.some((c) => c[1] === 150), false,
+      `no double-mapped restore (got ${JSON.stringify(calls)})`);
+
+    // Second game draw WITHOUT re-calling viewport() (Three only calls it
+    // on resize): the restored native viewport must still be the
+    // letterbox rect, so the pass lands 1:1 at screen center (500,450).
+    const [rx, ry, rw, rh] = gl.state.viewport;
+    assert.equal(900 - (ry + rh / 2), 450, 'game center still maps to screen CSS y=450');
+    assert.equal(rx + rw / 2, 500, 'game center still maps to screen CSS x=500');
+  } finally {
+    boot.dispose();
+  }
+});
+
+test('m990 r2 P2-1/P2-2: game scissor maps into the letterbox rect; AIR scissor stays verbatim', async () => {
+  const { boot, envBundle } = letterboxBoot({ airViewport: true });
+  try {
+    await boot.init();
+    const gl = envBundle.gl;
+    const scissorCalls = () => gl.callsOf('scissor').map((args) => [...args]);
+
+    // Game scissor in virtual backing px (GL bottom-up): full backing,
+    // sub-rect, and x-offset cases all land in the letterbox sub-rect.
+    gl.clearCallLog();
+    gl.scissor(0, 0, 1000, 750);
+    assert.deepEqual(scissorCalls(), [[0, 75, 1000, 750]], 'full-backing game scissor maps 1:1');
+    gl.clearCallLog();
+    gl.scissor(100, 150, 400, 300);
+    assert.deepEqual(scissorCalls(), [[100, 225, 400, 300]], 'sub-rect game scissor maps with GL flip');
+    gl.clearCallLog();
+    gl.viewport(0, 0, 1000, 750);
+    gl.scissor(0, 0, 1000, 750);
+    assert.deepEqual(gl.state.scissor, [0, 75, 1000, 750]);
+    assert.deepEqual(gl.state.viewport, [0, 75, 1000, 750]);
+    assert.equal(900 - gl.state.scissor[1], 825, 'scissor bottom edge at canvas bottom CSS 825');
+    assert.equal(900 - (gl.state.scissor[1] + gl.state.scissor[3]), 75, 'scissor top edge at canvas top CSS 75');
+
+    // AIR's own pass (inside the wrapped drawPlan) scissoring the full
+    // viewport must arrive verbatim so HUD bars are never clipped by a
+    // game scissor left mapped — and vice versa, the game scissor after
+    // the tick is still letterbox-mapped.
+    gl.clearCallLog();
+    assert.equal(boot.render(16).rendered, true);
+    assert.ok(scissorCalls().some((c) => c[0] === 0 && c[1] === 0 && c[2] === 1000 && c[3] === 900),
+      `AIR scissor arrived verbatim through drawPlan (got ${JSON.stringify(scissorCalls())})`);
+    gl.scissor(0, 0, 1000, 750);
+    assert.deepEqual(scissorCalls().at(-1), [0, 75, 1000, 750], 'game scissor still mapped after the tick');
   } finally {
     boot.dispose();
   }

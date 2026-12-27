@@ -1883,6 +1883,13 @@ export function createAirGameBoot(input = {}) {
     } catch {
       // Best-effort restore.
     }
+    try {
+      if (record.wrappedEndFrame && record.renderer && record.renderer.endFrame === record.wrappedEndFrame) {
+        record.renderer.endFrame = record.originalEndFrame;
+      }
+    } catch {
+      // Best-effort restore.
+    }
   }
 
   function resolveHostOptions() {
@@ -1927,8 +1934,23 @@ export function createAirGameBoot(input = {}) {
   //     pass through untouched. AIR's own overlay passes are untouched too:
   //     the proxy is disarmed for exactly the calls AIR issues itself (its
   //     viewport() calls arrive through the same patched function — a bypass
-  //     flag distinguishes them), and `_restoreContextState` re-installs the
-  //     game's saved viewport verbatim through the bypass.
+  //     flag distinguishes them). The renderer's `_restoreContextState` also
+  //     re-installs the game's saved viewport — the snapshot
+  //     (`getParameter(VIEWPORT)` at beginFrame) holds the already-mapped
+  //     native rect, so that restore must bypass too: boot wraps the
+  //     renderer's `endFrame` in the same bypass, and AIR's own
+  //     `_applyBatchScissor` calls (inside drawPlan) are bypassed likewise.
+  //   - `gl.scissor` gets the identical treatment (same mapping, same
+  //     FBO/bypass/identity rules): a game scissor test denominates its box
+  //     in virtual backing px, and the native clip must land on the
+  //     letterbox sub-rect, not on viewport px.
+  //   - The proxy is an installer-owned patch on the shared/host context:
+  //     `dispose()` (or a failed init's cleanup) restores the original
+  //     `viewport`/`scissor`, clears the markers, and drops the doc
+  //     `_canvasSizeHook`, so a later owner of the same context never
+  //     inherits a stale mapping. Install is identity-guarded, so a second
+  //     boot on the same context reuses the one live proxy instead of
+  //     stacking a second wrap.
   //   - `canvas.width/height` writes on the owning virtual canvas sync the
   //     native backing size (via the doc-level `_canvasSizeHook` installed
   //     below): the native canvas takes the virtual backing size exactly like
@@ -2052,6 +2074,9 @@ export function createAirGameBoot(input = {}) {
     if (typeof original !== 'function') return null;
     const state = {
       original,
+      originalScissor: null,
+      wrappedScissor: null,
+      gl: null,
       bypass: false,
       mapping: null,
       nativeW: 0,
@@ -2085,20 +2110,114 @@ export function createAirGameBoot(input = {}) {
       const nh = Math.round(Number(h) * m.ratioY);
       return original.call(this, nx, ny, nw, nh);
     };
+    // Scissor twin of the viewport proxy (same mapping/FBO/bypass rules):
+    // a game scissor box denominates in virtual backing px, so the native
+    // clip must translate into the letterbox sub-rect exactly like the
+    // viewport — unproxied, a scissored pass would clip against
+    // full-viewport native coordinates and bleed into the HUD bars.
+    let originalScissor = null;
+    try {
+      originalScissor = gl.scissor;
+    } catch {
+      originalScissor = null;
+    }
+    let wrappedScissor = null;
+    if (typeof originalScissor === 'function') {
+      wrappedScissor = function airScissorProxy(x, y, w, h) {
+        if (state.bypass || typeof originalScissor !== 'function') return originalScissor.call(this, x, y, w, h);
+        if (!letterboxOwner) return originalScissor.call(this, x, y, w, h);
+        const m = refreshLetterboxMapping(state.nativeW, state.nativeH);
+        if (!m) return originalScissor.call(this, x, y, w, h);
+        let boundFbo = undefined;
+        let fboBinding = undefined;
+        try {
+          fboBinding = gl.FRAMEBUFFER_BINDING;
+          boundFbo = typeof gl.getParameter === 'function' && fboBinding !== undefined ? gl.getParameter(fboBinding) : undefined;
+        } catch {
+          boundFbo = undefined;
+        }
+        if (boundFbo !== null && boundFbo !== undefined) return originalScissor.call(this, x, y, w, h);
+        const nx = Math.round(m.offsetXPx + Number(x) * m.ratioX);
+        const nw = Math.round(Number(w) * m.ratioX);
+        const ny = Math.round(m.nativeH - m.offsetYPx - m.rectHPx + Number(y) * m.ratioY);
+        const nh = Math.round(Number(h) * m.ratioY);
+        return originalScissor.call(this, nx, ny, nw, nh);
+      };
+      try {
+        Object.defineProperty(wrappedScissor, '__airScissorProxyState', { value: state, configurable: true, enumerable: false });
+      } catch { /* marker is best-effort */ }
+    }
+    state.originalScissor = originalScissor;
+    state.wrappedScissor = wrappedScissor;
+    state.gl = gl;
     try {
       Object.defineProperty(wrapped, '__airViewportProxyState', { value: state, configurable: true, enumerable: false });
       gl.viewport = wrapped;
     } catch {
       return null;
     }
+    if (wrappedScissor) {
+      try {
+        gl.scissor = wrappedScissor;
+      } catch {
+        try { gl.viewport = original; } catch { /* best-effort rollback */ }
+        return null;
+      }
+    }
     try {
       Object.defineProperty(gl, '__airViewportProxyState', { value: state, configurable: true, enumerable: false });
     } catch {
       try { gl.__airViewportProxyState = state; } catch { /* non-extensible context object */ }
     }
+    try {
+      Object.defineProperty(gl, '__airScissorProxyState', { value: state, configurable: true, enumerable: false });
+    } catch {
+      try { gl.__airScissorProxyState = state; } catch { /* non-extensible context object */ }
+    }
     state.result = { installed: true };
     glViewportProxyState = state;
     return state;
+  }
+
+  // Undo installGlViewportProxy on the GL it owns: restore the original
+  // viewport/scissor (only while our wrapper is still installed — a later
+  // owner may have replaced it), clear the context markers, and drop this
+  // boot's view of the mapping. Called from dispose/cleanup so a shared or
+  // hosted context never keeps the letterbox mapping after this boot ends.
+  function restoreGlViewportProxy() {
+    const state = glViewportProxyState;
+    if (!state) return false;
+    glViewportProxyState = null;
+    const gl = state.gl;
+    if (!gl) return false;
+    let restored = false;
+    try {
+      if (typeof gl.viewport === 'function'
+        && gl.viewport.__airViewportProxyState === state
+        && typeof state.original === 'function') {
+        gl.viewport = state.original;
+        restored = true;
+      }
+    } catch { /* best-effort restore */ }
+    try {
+      if (state.wrappedScissor && typeof gl.scissor === 'function'
+        && gl.scissor.__airScissorProxyState === state
+        && typeof state.originalScissor === 'function') {
+        gl.scissor = state.originalScissor;
+        restored = true;
+      }
+    } catch { /* best-effort restore */ }
+    try {
+      if (gl.__airViewportProxyState === state) delete gl.__airViewportProxyState;
+    } catch { /* non-configurable marker: leave it */ }
+    try {
+      if (gl.__airScissorProxyState === state) delete gl.__airScissorProxyState;
+    } catch { /* non-configurable marker: leave it */ }
+    if (sharedGlState && sharedGlState.gl === gl) sharedGlState.gl = null;
+    letterboxOwner = null;
+    letterboxRect = null;
+    state.mapping = null;
+    return restored;
   }
 
   // Refresh the proxy mapping from the current owner rect + backing sizes.
@@ -2250,7 +2369,11 @@ export function createAirGameBoot(input = {}) {
       } catch { /* keep last known rect */ }
       letterbox = refreshLetterboxMapping(width, height);
     }
-    const info = { width, height, cssWidth, cssHeight, dpr, cssApplied, letterbox: letterbox ? { ...letterbox } : null };
+    // M990 P2-3: the `letterbox` key joins the diagnostics shape only when
+    // a mapping exists, so non-shared/full-viewport consumers keep the
+    // pre-M990 {width,height,cssWidth,cssHeight,dpr,cssApplied} shape.
+    const info = { width, height, cssWidth, cssHeight, dpr, cssApplied };
+    if (letterbox) info.letterbox = { ...letterbox };
     boot.screenCanvasSize = info;
     return info;
   }
@@ -3756,6 +3879,8 @@ export function createAirGameBoot(input = {}) {
       wrappedBegin: null,
       originalDrawPlan: typeof renderer.drawPlan === 'function' ? renderer.drawPlan : null,
       wrappedDrawPlan: null,
+      originalEndFrame: typeof renderer.endFrame === 'function' ? renderer.endFrame : null,
+      wrappedEndFrame: null,
     };
 
     // Present the game canvas texture and isolate the renderer's per-frame GL state caches. The
@@ -3783,6 +3908,25 @@ export function createAirGameBoot(input = {}) {
     };
     renderer.beginFrame = wrapped;
     rendererHookRecord.wrappedBegin = wrapped;
+
+    // M990 P1-2: `endFrame` runs the renderer's `_restoreContextState`,
+    // which re-installs the beginFrame snapshot's viewport/scissor. The
+    // snapshot holds native (already letterbox-mapped) values read via
+    // `getParameter`, so the restore must bypass the viewport/scissor
+    // proxy — otherwise the native rect is re-interpreted as virtual
+    // backing px and double-maps (the restored GL viewport shifts by the
+    // letterbox offset). Wrap endFrame in the same bypass drawPlan uses;
+    // restoreRendererHooks unwraps it on dispose.
+    if (rendererHookRecord.originalEndFrame) {
+      const originalEndFrame = rendererHookRecord.originalEndFrame;
+      const wrappedEndFrame = function endFrameWithLetterboxBypass(...args) {
+        return withViewportProxyBypassed(() => originalEndFrame.apply(this, args));
+      };
+      try {
+        renderer.endFrame = wrappedEndFrame;
+        rendererHookRecord.wrappedEndFrame = wrappedEndFrame;
+      } catch { /* read-only endFrame host: hooks leave it untouched */ }
+    }
 
     if (!needsPresent && !needsSplitDrain) return;
     const originalDrawPlan = rendererHookRecord.originalDrawPlan;
@@ -5163,6 +5307,18 @@ export function createAirGameBoot(input = {}) {
       attempt('layout', () => layout.detach());
     }
     attempt('rendererHooks', restoreRendererHooks);
+    // M990 P1-1: restore the shared-context viewport/scissor proxy this
+    // boot installed (after renderer hooks, so no frame path can re-arm
+    // it), and detach the doc-level canvas-size hook pointing at this
+    // disposed boot.
+    attempt('canvasLetterboxProxy', restoreGlViewportProxy);
+    try {
+      if (doc && doc._canvasSizeHook && doc._canvasSizeHook.__airLetterboxHook === true) {
+        try { delete doc._canvasSizeHook; } catch { /* read-only doc host */ }
+      }
+    } catch { /* best-effort detach */ }
+    letterboxOwner = null;
+    letterboxRect = null;
     if (presenter) {
       const pr = presenter;
       presenter = null;
@@ -5379,7 +5535,13 @@ export function createAirGameBoot(input = {}) {
     // onVirtualCanvasSizeWrite). Fail-soft: a document that cannot take the
     // hook field simply never syncs.
     try {
-      doc._canvasSizeHook = (el) => onVirtualCanvasSizeWrite(el);
+      const hook = (el) => onVirtualCanvasSizeWrite(el);
+      // M990 P1-1: tagged (non-enumerable) so dispose can detach exactly
+      // this boot's hook without disturbing another owner's field.
+      try {
+        Object.defineProperty(hook, '__airLetterboxHook', { value: true, configurable: true, enumerable: false });
+      } catch { /* marker is best-effort */ }
+      doc._canvasSizeHook = hook;
     } catch { /* read-only document host */ }
 
     // 5. Layout feedback provider
