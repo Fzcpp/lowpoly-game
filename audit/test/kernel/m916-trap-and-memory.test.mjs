@@ -204,6 +204,66 @@ test('M916 memory.grow detaches stale views but fresh reads re-read memory.buffe
   }
 });
 
+test('M916 throwing audit_line_output_stride surfaces as coded WASM_TRAP; next delta Full-heals', async (t) => {
+  if (!existsSync(WASM_PATH)) { t.skip('dist wasm unavailable'); return; }
+  const session = await createAuditKernelSession(wasmBytes());
+  try {
+    assert.equal(session.mountTree('t', flexDescriptor()).status, AUDIT_STATUS_OK);
+    const realApi = session.exports;
+    let throwsLeft = 1;
+    session.exports = {
+      ...realApi,
+      audit_line_output_stride: () => {
+        if (throwsLeft > 0) {
+          throwsLeft -= 1;
+          throw new RangeError('audit_line_output_stride detached (simulated trap)');
+        }
+        return realApi.audit_line_output_stride();
+      },
+    };
+    assert.throws(
+      () => session.updateDelta('t', { nodes: [{ key: 'a', style: { width: '99px', height: '40px' } }] }),
+      (err) => err && err.name === 'AuditKernelSessionError' && err.code === 'WASM_TRAP'
+        && err.status === AUDIT_STATUS_PROTOCOL_ERROR && err.cause instanceof RangeError,
+      'trapping line getter must be a coded WASM_TRAP, not a raw RangeError',
+    );
+
+    session.exports = realApi;
+    // The line getter runs inside _makeResult; the WASM_TRAP flows through
+    // updateDelta's catch, which forces live=false + intern rollback. The
+    // next delta therefore rebuilds through a canonical Full (heal), and
+    // the trapped-result patch width 99 never surfaces as live geometry.
+    assert.equal(session.sessionInfo('t').live, false, 'trapped _makeResult must mark the tree not-live');
+    const next = session.updateDelta('t', { nodes: [{ key: 'a', style: { width: '81px', height: '40px' } }] });
+    assert.equal(next.status, AUDIT_STATUS_OK);
+    assert.equal(next.kind, 'full');
+    assert.equal(widthAt(next, 'a'), 81);
+    assert.equal(widthAt(next, 'b'), 80);
+    assert.equal(session.sessionInfo('t').live, true);
+
+    // Heal parity: a WASM_TRAP-surfacing _makeResult must not wedge the
+    // session — subsequent deltas under a persistent trapping stub keep
+    // throwing coded errors, and the session recovers with real exports.
+    session.exports = {
+      ...realApi,
+      audit_line_output_stride: () => { throw new RangeError('still trapped'); },
+    };
+    assert.throws(
+      () => session.updateDelta('t', { nodes: [{ key: 'a', style: { width: '88px', height: '40px' } }] }),
+      (err) => err && err.code === 'WASM_TRAP',
+      'persistent line-getter trap must stay coded',
+    );
+    assert.equal(session.sessionInfo('t').live, false, 'persistent trap must keep the tree not-live');
+    session.exports = realApi;
+    const healed = session.updateDelta('t', { nodes: [{ key: 'a', style: { width: '77px', height: '40px' } }] });
+    assert.equal(healed.status, AUDIT_STATUS_OK);
+    assert.equal(widthAt(healed, 'a'), 77);
+    assert.equal(session.sessionInfo('t').live, true);
+  } finally {
+    session.disposeAll();
+  }
+});
+
 test('M916 trapping audit_session_free still removes the JS record (no leaked treeKey)', async (t) => {
   if (!existsSync(WASM_PATH)) { t.skip('dist wasm unavailable'); return; }
   const session = await createAuditKernelSession(wasmBytes());

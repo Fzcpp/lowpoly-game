@@ -1023,13 +1023,13 @@ function emptyLineSoa(available) {
 function readLineOutputSoa(api, status, keyByNodeId) {
   if (!hasLineOutputExports(api)) return emptyLineSoa(false);
   if (status !== AUDIT_STATUS_OK) return emptyLineSoa(true);
-  const stride = api.audit_line_output_stride() >>> 0;
-  const lineCount = api.audit_line_output_count() >>> 0;
+  const stride = _callWasm(api, api.audit_line_output_stride, [], 'audit_line_output_stride') >>> 0;
+  const lineCount = _callWasm(api, api.audit_line_output_count, [], 'audit_line_output_count') >>> 0;
   if (lineCount === 0) return emptyLineSoa(true);
   if (stride !== AUDIT_LINE_STRIDE) {
     throw new AuditKernelSessionError(`audit_line_output_stride() must be ${AUDIT_LINE_STRIDE}, got ${stride}`, { code: 'WASM_ABI', status });
   }
-  const ptr = api.audit_line_output_ptr() >>> 0;
+  const ptr = _callWasm(api, api.audit_line_output_ptr, [], 'audit_line_output_ptr') >>> 0;
   const byteLength = lineCount * stride * 4;
   const buffer = api.memory && api.memory.buffer;
   if (!buffer || ptr % 4 !== 0 || ptr + byteLength > buffer.byteLength) {
