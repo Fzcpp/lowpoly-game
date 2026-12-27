@@ -127,11 +127,107 @@
 //   the raw context, and when two backends share one raw context an
 //   enhanceContext owner upgrades the shared tracking state (seeded from
 //   the host) for every owner, surfaced truthfully via getStats().
+// - Shadow rendering (M980): this backend never synthesizes shadow draws.
+//   shadowBlur/shadowColor/shadowOffsetX/Y are forwarded verbatim to the
+//   host 2D context, which draws the shadow behind the shape (source-over
+//   with the shadowColor alpha) per the HTML Canvas spec — the host maps
+//   shadowBlur to a Gaussian standard deviation of shadowBlur / 2, the
+//   same convention the AIR composite blur path uses (sigma = blurPx / 2
+//   feeding buildSeparableKernel in air-composite/blur.mjs, and
+//   sigma = blurPx * 0.5 in the air-render shadow shaders). The exported
+//   shadowBlurSigma / shadowHaloExtent helpers pin that conversion
+//   (halo = 3 * sigma) so downstream consumers never apply a second /2.
+//   Shadow offsets forward verbatim in user space: the backend never
+//   scales them by the current transform (the host applies them per spec,
+//   unaffected by CTM scale/rotation), and the M943 dirty accounting
+//   faults 'full' for any active shadow so a sub-rect upload can never
+//   clip the blurred halo. With enhanceContext, shadowColor is tracked
+//   alongside shadowBlur/shadowOffsetX/Y (seeded from the host, validated
+//   with parseShadowColorAlpha — invalid writes are ignored per spec and
+//   the color string forwards verbatim, alpha untouched), saved/restored
+//   with the stack, and written back to the host on restore so tracked
+//   and host state stay in sync even with hosts lacking a save stack.
 
 import { CANVAS_HOST_ERROR_CODES as CODES, createCanvasHostError } from './errors.mjs';
 
 export const CANVAS_DEFAULT_WIDTH = 300;
 export const CANVAS_DEFAULT_HEIGHT = 150;
+
+// ---- M980 shadowBlur sigma contract (pure helpers, never throw) ----
+// The HTML Canvas spec defines shadow rendering with
+// `let sigma be shadowBlur / 2` and a Gaussian blur of that standard
+// deviation. Every downstream AIR consumer already speaks that language:
+// air-composite/blur.mjs and filter-exec.mjs derive
+// `sigma = blurPx / 2` for buildSeparableKernel(sigma, radius), and the
+// air-render OUTER/INSET shadow shaders use `sigma = blurPx * 0.5` with a
+// tail truncated at +-3 sigma. ShadowBlur therefore forwards to the host
+// 2D context VERBATIM (the host applies the /2 itself); these helpers pin
+// the conversion so no consumer applies a second /2 (which would make
+// glow halos twice as tight) or none at all (twice as wide).
+export function shadowBlurSigma(shadowBlur) {
+  try {
+    const n = Number(shadowBlur);
+    return Number.isFinite(n) && n > 0 ? n / 2 : 0;
+  } catch {
+    return 0;
+  }
+}
+
+// Blurred-shadow reach beyond the offset shadow shape: the Gaussian tail
+// the composite/shader paths truncate at 3 sigma (radiusCap = ceil(3*sigma)).
+export function shadowHaloExtent(shadowBlur) {
+  return 3 * shadowBlurSigma(shadowBlur);
+}
+
+// Parse a CSS color's alpha channel for the enhanced shadowColor tracker.
+// Returns the alpha in [0, 1] for rgba()/rgb() with an alpha argument,
+// #rgb/#rgba/#rrggbb/#rrggbbaa hex, and the named colors this backend
+// treats as fully transparent ('' / 'transparent' / rgba(0,0,0,0) /
+// #00000000, mirroring contextHasShadowOrFilter). Opaque named colors and
+// every other parseable opaque form return 1. Anything unparseable
+// (hostile toString, non-string, malformed) returns NaN so callers apply
+// the spec ignore rule instead of guessing. Alpha is reported exactly as
+// written — never forced to 1 — because the shadow composites source-over
+// with this alpha (a forced 1 would double-brighten light glow colors).
+export function parseShadowColorAlpha(color) {
+  try {
+    if (typeof color !== 'string') return NaN;
+    const s = color.trim().toLowerCase();
+    if (s === '') return 0;
+    if (s === 'transparent') return 0;
+    if (s.startsWith('#')) {
+      const hex = s.slice(1);
+      if (!/^[0-9a-f]+$/.test(hex)) return NaN;
+      if (hex.length === 3 || hex.length === 6) return 1;
+      if (hex.length === 4) return parseInt(hex[3], 16) / 15;
+      if (hex.length === 8) return parseInt(hex.slice(6, 8), 16) / 255;
+      return NaN;
+    }
+    const fn = /^rgba?\(([^)]*)\)$/.exec(s);
+    if (fn) {
+      const parts = fn[1].split(/[\s,/]+/).filter(Boolean);
+      if (parts.length !== 3 && parts.length !== 4) return NaN;
+      for (let i = 0; i < 3; i += 1) {
+        const channel = parts[i].endsWith('%') ? parseFloat(parts[i]) : Number(parts[i]);
+        if (!Number.isFinite(channel)) return NaN;
+      }
+      if (parts.length === 3) return 1;
+      const alphaRaw = parts[3];
+      if (alphaRaw.endsWith('%')) {
+        const pct = parseFloat(alphaRaw);
+        return Number.isFinite(pct) ? Math.min(1, Math.max(0, pct / 100)) : NaN;
+      }
+      const alpha = Number(alphaRaw);
+      return Number.isFinite(alpha) ? Math.min(1, Math.max(0, alpha)) : NaN;
+    }
+    // Any other non-empty identifier (named color / currentColor / system
+    // keyword): the host parser owns the verdict. Report opaque (1) only
+    // for a plain identifier token; anything else is unparseable here.
+    return /^[a-z][a-z0-9-]*$/.test(s) ? 1 : NaN;
+  } catch {
+    return NaN;
+  }
+}
 
 const CANVAS_TAGS = new Set(['canvas', '#canvas']);
 
@@ -500,6 +596,10 @@ function registerWrappedOwner(context, owner) {
     shadowBlur: 0,
     shadowOffsetX: 0,
     shadowOffsetY: 0,
+    // M980: shadowColor tracked verbatim (never normalized, alpha never
+    // forced to 1) so save/restore and write-back keep host and tracked
+    // state in sync; the spec default is transparent black.
+    shadowColor: 'rgba(0, 0, 0, 0)',
     composite: 'source-over',
     // M943: transform matrix tracked purely from method arguments so dirty
     // tracking never calls host getTransform()/measureText() (which would
@@ -715,6 +815,7 @@ function registerWrappedOwner(context, owner) {
           shadowBlur: state.shadowBlur,
           shadowOffsetX: state.shadowOffsetX,
           shadowOffsetY: state.shadowOffsetY,
+          shadowColor: state.shadowColor,
           composite: state.composite,
         });
         return callEnhanced(name, args);
@@ -733,7 +834,12 @@ function registerWrappedOwner(context, owner) {
           state.shadowBlur = snap.shadowBlur;
           state.shadowOffsetX = snap.shadowOffsetX;
           state.shadowOffsetY = snap.shadowOffsetY;
+          state.shadowColor = snap.shadowColor;
           state.composite = snap.composite;
+          // M980 write-back: hosts without a save stack (or shared-wrapper
+          // co-owners) would keep the post-save shadow state otherwise;
+          // guarded so a throwing host setter never breaks restore.
+          writeShadowStateToHost(context, state);
         }
         return result;
       };
@@ -837,6 +943,13 @@ function registerWrappedOwner(context, owner) {
         const cur = readStateProp(target, prop);
         return typeof cur === 'string' && VALID_COMPOSITE_OPS.has(cur) ? cur : state.composite;
       }
+      // M980: tracked shadowColor answers verbatim (alpha untouched); the
+      // host value wins only when it is a parseable color string, so a
+      // host that normalized the write still reports its own form.
+      if (state.enhance && prop === 'shadowColor') {
+        const cur = readStateProp(target, prop);
+        return typeof cur === 'string' && !Number.isNaN(parseShadowColorAlpha(cur)) ? cur : state.shadowColor;
+      }
       const value = readStateProp(target, prop);
       if (typeof value !== 'function') return value;
       if (state.enhance) {
@@ -911,6 +1024,18 @@ function registerWrappedOwner(context, owner) {
         try { target[prop] = value; } catch { /* tracked value still answers */ }
         return true;
       }
+      // M980: shadowColor is a string state prop with the spec ignore rule
+      // (unparseable writes — non-string, hostile toString — are ignored,
+      // never thrown); valid writes forward VERBATIM so the rgba alpha
+      // reaches the host exactly as written (never forced to 1, never
+      // premultiplied twice — the host composites source-over with it).
+      if (state.enhance && prop === 'shadowColor') {
+        if (typeof value !== 'string') return true;
+        if (Number.isNaN(parseShadowColorAlpha(value))) return true;
+        state.shadowColor = value;
+        try { target[prop] = value; } catch { /* tracked value still answers */ }
+        return true;
+      }
       target[prop] = value;
       return true;
     },
@@ -980,6 +1105,10 @@ function seedEnhancedStateFromHost(state, context) {
   state.shadowBlur = sb >= 0 ? sb : 0;
   state.shadowOffsetX = num('shadowOffsetX', 0);
   state.shadowOffsetY = num('shadowOffsetY', 0);
+  // M980: seed the tracked shadowColor verbatim from the host (guarded
+  // read; a non-string host value keeps the transparent default).
+  const hostShadowColor = readStateProp(context, 'shadowColor');
+  state.shadowColor = typeof hostShadowColor === 'string' ? hostShadowColor : 'rgba(0, 0, 0, 0)';
   state.dashOffset = num('lineDashOffset', 0);
   const comp = readStateProp(context, 'globalCompositeOperation');
   state.composite = typeof comp === 'string' && VALID_COMPOSITE_OPS.has(comp) ? comp : 'source-over';
@@ -1018,6 +1147,15 @@ const VALID_COMPOSITE_OPS = new Set([
 const NUMERIC_STATE_PROPS = new Set([
   'globalAlpha', 'lineWidth', 'shadowBlur', 'shadowOffsetX', 'shadowOffsetY', 'lineDashOffset',
 ]);
+
+// M980: push the tracked shadow quad back to the host after restore
+// (values forward verbatim; guarded so a throwing host setter is a no-op).
+function writeShadowStateToHost(context, state) {
+  try { context.shadowBlur = state.shadowBlur; } catch { /* tracked value still answers */ }
+  try { context.shadowOffsetX = state.shadowOffsetX; } catch { /* tracked value still answers */ }
+  try { context.shadowOffsetY = state.shadowOffsetY; } catch { /* tracked value still answers */ }
+  try { context.shadowColor = state.shadowColor; } catch { /* tracked value still answers */ }
+}
 
 function isIdentityMatrix(m) {
   return m[0] === 1 && m[1] === 0 && m[2] === 0 && m[3] === 1 && m[4] === 0 && m[5] === 0;
