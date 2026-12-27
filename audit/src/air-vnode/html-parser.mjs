@@ -1,8 +1,9 @@
 /**
  * 轻量 HTML 解析器（纯 JS，无 DOM 依赖）。
  * 支持：doctype 跳过、注释（含 <!-->/<!--->/--!>  abruptly-closed 形态）、
- * 引号/无引号属性、自闭合（HTML 非 void 元素忽略 `/` 保持打开，SVG 外来
- * 内容遵从 `/>`；void 标签永不入栈）、HTML void 结束标签（`</br>`→`<br>`、
+ * 引号/无引号属性、自闭合（HTML 非 void 元素按锁定宽容契约遵从 `/>` 立即
+ * 关闭（M1027 Option A，见自闭合分支注释），SVG 外来内容同样遵从 `/>`；
+ * void 标签永不入栈）、HTML void 结束标签（`</br>`→`<br>`、
  * 其余丢弃）、游离 `</p>` 插入空 `<p></p>`、重复属性首者胜、
  * rawtext（script/style，内容不转义不解码）、RCDATA（textarea/title，解码实体但不解析标签；
  * 二者仅限 HTML 上下文，SVG 子树内按普通元素解析）、
@@ -335,18 +336,38 @@ export function parseHtmlFragment(html, options = {}) {
         append(top(), makeElement(ownerDocument, 'br', false));
         continue;
       }
-      // Stray </p> with no p in button scope inserts an empty <p></p>.
+      // HTML5 "in body" </p>: "If the stack of open elements does not have
+      // a p element in button scope, then insert an HTML element for a
+      // 'p' start tag token with no attributes. Close a p element."
+      // Button scope (WHATWG 13.2.4.2): walking down from the current
+      // node, the target node itself matches first; a scoping element
+      // (applet/caption/html/marquee/object/table/td/template/th/button)
+      // reached BEFORE any p fails the search. So inside `<button>` (or
+      // `<p><button>`) no p is in button scope: a phantom empty <p></p>
+      // is inserted at the current position and immediately closed,
+      // leaving the outer p/button open. Chrome div.innerHTML/DOMParser
+      // and parse5's hasInButtonScope/pEndTagInBody agree on this.
       if (name === 'p' && !currentSvg()) {
-        let inScope = false;
+        let hitBarrier = false;
+        let inButtonScope = false;
         for (let k = stack.length - 1; k >= 1; k--) {
           const t = stack[k]._tagLower;
-          if (t === 'p') { inScope = true; break; }
-          if (IMPLIED_CLOSE_BARRIERS.get('p').has(t)) break;
+          if (t === 'p') { inButtonScope = true; break; }
+          if (IMPLIED_CLOSE_BARRIERS.get('p').has(t)) { hitBarrier = true; break; }
         }
-        if (!inScope) {
+        if (!inButtonScope) {
+          // No p in button scope — whether the walk hit a scoping barrier
+          // (hitBarrier) or reached the stack bottom: insert the phantom
+          // empty <p></p> here; the "close a p element" step pops it, so
+          // it never stays on the stack. (Three-outcome spell-out: found
+          // p → fall through to the generic close; barrier → still
+          // insert here per spec, NOT ignore the end tag.)
+          void hitBarrier;
           append(top(), makeElement(ownerDocument, 'p', false));
           continue;
         }
+        // p in button scope: fall through to the generic close below,
+        // which pops the nearest <p> and everything above it.
       }
       // 回退到最近的同名打开元素并连同其上层一并关闭；找不到则忽略。
       for (let k = stack.length - 1; k >= 1; k--) {

@@ -94,6 +94,83 @@ test('M1027 stray-end: </p> with no p in scope inserts an empty <p></p>', () => 
   assert.deepEqual(childNames(closed), ['P', 'P']);
 });
 
+// Review round-1 P2 (rev-m1027-v842): the stray-</p> branch must NOT treat
+// a `<button>` (or other button-scope scoping element) barrier as "ignore
+// the end tag", nor close an outer p across the barrier. WHATWG "in body"
+// </p>: "If the stack ... does not have a p element in button scope, then
+// insert an HTML element for a 'p' start tag token ... Close a p element."
+// Button scope fails when a scoping element is reached BEFORE any p
+// walking down from the current node — so inside `<button>` (with or
+// without an outer p below it) the phantom empty p IS inserted at the
+// current position and the outer elements stay open. Verified against
+// Chrome (div.innerHTML + DOMParser document parse) and parse5
+// (parseFragment / parse, hasInButtonScope + pEndTagInBody): both agree
+// `<button></p></button>` → button[p[]] and
+// `<p>a<button>b</p>c</button>` → p[a, button[b, p[], c]].
+// The fix keeps that observable behavior but distinguishes the three
+// outcomes explicitly (found p / barrier / stack bottom) so the barrier
+// case can never silently swallow the end tag.
+test('M1027 stray-end (P2 regression): <button></p></button> inserts phantom p INSIDE button, ignores nothing', () => {
+  const frag = parseHtmlFragment('<button></p></button>');
+  assert.deepEqual(childNames(frag), ['BUTTON']);
+  const button = frag.firstChild;
+  assert.deepEqual([...button.childNodes].map((n) => n.nodeName), ['P']);
+  assert.equal(button.firstChild.childNodes.length, 0);
+  assert.equal(frag.querySelector('p').tagName, 'P');
+});
+
+test('M1027 stray-end (P2 regression): <p>a<button>b</p>c</button> — outer p NOT closed across button barrier', () => {
+  const frag = parseHtmlFragment('<p>a<button>b</p>c</button>');
+  assert.deepEqual(childNames(frag), ['P']);
+  const p = frag.firstChild;
+  assert.equal(p.childNodes[0].data, 'a');
+  const button = p.childNodes[1];
+  assert.equal(button.tagName, 'BUTTON');
+  // Phantom p inserted inside the button; "c" stays inside the button
+  // because the outer p/button were never closed by this </p>.
+  assert.deepEqual(
+    [...button.childNodes].map((n) => (n.nodeType === 3 ? `#text(${n.data})` : n.nodeName)),
+    ['#text(b)', 'P', '#text(c)'],
+  );
+  assert.equal(button.childNodes[1].childNodes.length, 0);
+  // Exactly two p elements: the outer one and the phantom inside button
+  // (NOT a new top-level sibling — the outer p was never closed).
+  assert.equal(frag.querySelectorAll('p').length, 2);
+  assert.equal(button.querySelector('p').tagName, 'P');
+});
+
+test('M1027 stray-end (P2 companions): p closed normally inside button; explicit close after button does close outer p', () => {
+  // p inside button is IN button scope → </p> closes it, no phantom, y sibling.
+  const inner = parseHtmlFragment('<button><p>x</p>y</button>');
+  assert.deepEqual(childNames(inner), ['BUTTON']);
+  assert.deepEqual([...inner.firstChild.childNodes].map((n) => n.nodeName), ['P', '#text']);
+  assert.equal(inner.firstChild.firstChild.textContent, 'x');
+  assert.equal(inner.firstChild.childNodes[1].data, 'y');
+  // Outer p closed by a LATER explicit </p> after </button>: no phantom.
+  const outer = parseHtmlFragment('<p>a<button>b</button>c</p>d');
+  assert.equal(outer.childNodes[0].nodeName, 'P');
+  assert.equal(outer.childNodes[0].textContent, 'abc');
+  assert.equal(outer.childNodes[1].data, 'd');
+  assert.equal(outer.querySelectorAll('p').length, 1);
+  // Double stray: first </p> closes, second inserts one phantom.
+  const dbl = parseHtmlFragment('<p>a</p></p>');
+  assert.deepEqual(childNames(dbl), ['P', 'P']);
+  assert.equal(dbl.childNodes[0].textContent, 'a');
+  assert.equal(dbl.childNodes[1].childNodes.length, 0);
+  // Other scoping barriers behave like button (phantom inside, no close-out).
+  const obj = parseHtmlFragment('<p>a<object>b</p>c</object>');
+  assert.deepEqual(childNames(obj), ['P']);
+  assert.deepEqual(
+    [...obj.firstChild.childNodes[1].childNodes].map((n) => (n.nodeType === 3 ? `#text(${n.data})` : n.nodeName)),
+    ['#text(b)', 'P', '#text(c)'],
+  );
+  const td = parseHtmlFragment('<table><tr><td></p></td></tr></table>');
+  assert.equal(td.querySelector('td > p').childNodes.length, 0);
+  // Non-barrier parents still insert (div case) — covered above, kept explicit.
+  const inDiv = parseHtmlFragment('<div>a</p>b</div>');
+  assert.deepEqual([...inDiv.firstChild.childNodes].map((n) => n.nodeName), ['#text', 'P', '#text']);
+});
+
 test('M1027 leading-lf: textarea/title/pre drop exactly one leading LF', () => {
   assert.equal(parseHtmlFragment('<textarea>\nhello</textarea>').firstChild.textContent, 'hello');
   assert.equal(parseHtmlFragment('<textarea>\n\nhello</textarea>').firstChild.textContent, '\nhello');
