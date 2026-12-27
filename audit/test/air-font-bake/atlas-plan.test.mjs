@@ -691,6 +691,60 @@ test('createAtlasFromManifest rebuilds preset pages with exact metrics and coord
   assert.throws(() => createAtlasFromManifest({ glyphs: [] }), TypeError);
 });
 
+test('createAtlasFromManifest rejects orphan-page glyphs instead of silently dropping them (M589 G1)', () => {
+  const manifest = {
+    schema: ATLAS_PLAN_SCHEMA,
+    kind: 'glyph-atlas-plan',
+    phases: 1,
+    pageWidth: 256,
+    pageHeight: 256,
+    padding: 2,
+    maxPages: 16,
+    fontKey: {
+      family: 'T', weight: 400, style: 'normal', sizePx: 20, dpr: 1,
+      rasterSizePx: 20, keyPrefix: 'T|400|normal|20', fontHash: 1, unitsPerEm: 1000,
+    },
+    pages: [{ pageIndex: 0, width: 256, height: 256, format: 'r8', glyphCount: 2 }],
+    glyphs: [
+      {
+        codePoint: 65, char: 'A', phase: 0, key: 'T|65', page: 0, x: 2, y: 2, w: 10, h: 10,
+        u0: 2 / 256, v0: 2 / 256, u1: 12 / 256, v1: 12 / 256,
+        offsetX: -1, offsetY: -12, baseline: 12, bearingX: -1, bearingY: 12,
+        advancePx: 12, advanceCssPx: 12, phaseOffsetPx: 0,
+      },
+      {
+        codePoint: 66, char: 'B', phase: 0, key: 'T|66', page: 9, x: 2, y: 2, w: 10, h: 10,
+        u0: 2 / 256, v0: 2 / 256, u1: 12 / 256, v1: 12 / 256,
+        offsetX: -1, offsetY: -12, baseline: 12, bearingX: -1, bearingY: 12,
+        advancePx: 12, advanceCssPx: 12, phaseOffsetPx: 0,
+      },
+    ],
+  };
+  assert.throws(
+    () => createAtlasFromManifest(manifest),
+    (err) => {
+      assert.ok(err instanceof AtlasPlanError);
+      assert.equal(err.code, ATLAS_PLAN_ERROR.INVALID_OPTION);
+      assert.equal(err.errorCode, 'invalid-option');
+      assert.equal(err.codePoint, 66);
+      assert.equal(err.key, 'T|66');
+      assert.equal(err.page, 9);
+      return true;
+    },
+  );
+
+  // 同一 manifest 的合法条目在无孤儿时行为不变（页与字形数与坐标逐项保留）。
+  const valid = { ...manifest, pages: [
+    { pageIndex: 0, width: 256, height: 256, format: 'r8', glyphCount: 1 },
+    { pageIndex: 9, width: 256, height: 256, format: 'r8', glyphCount: 1 },
+  ] };
+  const atlas = createAtlasFromManifest(valid);
+  assert.equal(atlas.pageCount, 2);
+  assert.equal(atlas.size, 2);
+  assert.equal(atlas.getGlyph('T|65').pageIndex, 0);
+  assert.equal(atlas.getGlyph('T|66').pageIndex, 1);
+});
+
 test('buildRasterRequests derives in-cell pen positions for every phase entry', async () => {
   const manifest = await plan({ phases: 4, codePoints: [65] });
   const requests = buildRasterRequests(manifest);
