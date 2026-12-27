@@ -785,12 +785,45 @@ function finiteNonNegativeNumber(value) {
   return Number.isFinite(n) && n >= 0 ? n : 0;
 }
 
+// Hostile-input safe read (side-records M804 safeGet convention): a throwing
+// getter on an untrusted bag/face must degrade to the documented fallback
+// instead of propagating out of the never-throws helpers below.
+function safeGet(obj, key) {
+  try {
+    return obj[key];
+  } catch (_e) {
+    return undefined;
+  }
+}
+
 function chWidthOfMetricsBag(bag) {
   if (!bag || typeof bag !== 'object') return null;
   for (const key of ['chWidth', 'chWidthPx', 'ch']) {
-    if (bag[key] !== undefined) return finiteNonNegativeNumber(bag[key]);
+    const value = safeGet(bag, key);
+    if (value !== undefined) return finiteNonNegativeNumber(value);
   }
   return null;
+}
+
+function isProviderLike(obj) {
+  return obj !== null && typeof obj === 'object'
+    && (typeof safeGet(obj, 'getAdvance') === 'function'
+      || typeof safeGet(obj, 'getMetrics') === 'function');
+}
+
+// Face size in px, mirroring layoutText's own chain
+// (`font.sizePx ?? font.fontSize`, text-layout.mjs layoutText entry): callers
+// from the style layer pass `fontSize`, so ignoring it silently measured at
+// the 16px default. String forms ('20px') go through parsePxNumber.
+function faceSizePx(faceSpec) {
+  const sizePxRaw = safeGet(faceSpec, 'sizePx');
+  const fontSizePxRaw = safeGet(faceSpec, 'fontSizePx');
+  const fontSizeRaw = safeGet(faceSpec, 'fontSize');
+  const raw = sizePxRaw !== undefined ? sizePxRaw
+    : (fontSizePxRaw !== undefined ? fontSizePxRaw
+      : (fontSizeRaw !== undefined ? fontSizeRaw : 16));
+  const sizePx = parsePxNumber(raw, 16, 16, false);
+  return Number.isFinite(sizePx) && sizePx > 0 ? sizePx : 16;
 }
 
 function advanceOfReader(reader, cp) {
@@ -821,13 +854,11 @@ export function chUnitAdvancePx(providerOrMetrics, face) {
   if (typeof providerOrMetrics === 'number') return finiteNonNegativeNumber(providerOrMetrics);
   if (!providerOrMetrics || typeof providerOrMetrics !== 'object') return 0;
   const bagWidth = chWidthOfMetricsBag(providerOrMetrics);
-  if (bagWidth !== null
-    && typeof providerOrMetrics.getAdvance !== 'function'
-    && typeof providerOrMetrics.getMetrics !== 'function') {
+  if (bagWidth !== null && !isProviderLike(providerOrMetrics)) {
     return bagWidth;
   }
   const faceSpec = face && typeof face === 'object' ? face : {};
-  const sizePx = Number(faceSpec.sizePx !== undefined ? faceSpec.sizePx : (faceSpec.fontSizePx !== undefined ? faceSpec.fontSizePx : 16));
+  const sizePx = faceSizePx(faceSpec);
   try {
     const reader = makeMetricReader(providerOrMetrics, { ...faceSpec, sizePx: Number.isFinite(sizePx) && sizePx > 0 ? sizePx : 16 });
     return advanceOfReader(reader, 0x30);
@@ -846,20 +877,42 @@ export function chUnitAdvancePx(providerOrMetrics, face) {
 export function tabularNumericAdvancePx(providerOrMetrics, face) {
   if (!providerOrMetrics || (typeof providerOrMetrics !== 'object' && typeof providerOrMetrics !== 'number')) return 0;
   const faceSpec = face && typeof face === 'object' ? face : {};
-  if (Array.isArray(faceSpec.fontVariantNumeric)
-    && faceSpec.fontVariantNumeric.map((t) => String(t).trim().toLowerCase()).includes('proportional-nums')) {
-    return chUnitAdvancePx(providerOrMetrics, faceSpec);
-  }
+  const declared = safeGet(faceSpec, 'fontVariantNumeric');
+  const normalized = parseFontVariantNumericKeywords(declared);
   const tabularFace = { ...faceSpec };
-  if (!isTabularNumeric(tabularFace.fontVariantNumeric)) {
-    tabularFace.fontVariantNumeric = Array.isArray(tabularFace.fontVariantNumeric)
-      ? [...tabularFace.fontVariantNumeric, 'tabular-nums']
-      : ['tabular-nums'];
+  if (normalized !== null) {
+    // Normalized path: declared keywords (string form, 'pnum'/'tnum' aliases,
+    // combined strings, case variants) become the canonical lowercase array
+    // before anything reaches the provider. A lone 'normal' (the resolver
+    // default shape) is dropped — 'normal' is only valid alone, so
+    // ['normal', 'tabular-nums'] would be an invalid combination.
+    if (normalized.includes('proportional-nums')) {
+      // proportional-nums wins: tabular does not apply (CSS Fonts 4 invalid
+      // combination); measure the plain zero advance on the normalized face.
+      tabularFace.fontVariantNumeric = normalized;
+      return chUnitAdvancePx(providerOrMetrics, tabularFace);
+    }
+    tabularFace.fontVariantNumeric = (normalized.length === 1 && normalized[0] === 'normal')
+      ? ['tabular-nums']
+      : (normalized.includes('tabular-nums') ? normalized : [...normalized, 'tabular-nums']);
+  } else if (declared !== undefined && declared !== null) {
+    // Unparseable declaration (unknown keyword, conflict pair, non-string
+    // items, ...): degrade without silently discarding declared keywords —
+    // append 'tabular-nums' to the raw array so the provider still sees the
+    // caller's declaration, or fall back to the plain ch advance for
+    // non-array shapes.
+    if (Array.isArray(declared)) {
+      tabularFace.fontVariantNumeric = [...declared.map((t) => String(t)), 'tabular-nums'];
+    } else {
+      return chUnitAdvancePx(providerOrMetrics, faceSpec);
+    }
+  } else {
+    tabularFace.fontVariantNumeric = ['tabular-nums'];
   }
-  if (typeof providerOrMetrics !== 'object' || typeof providerOrMetrics.getAdvance !== 'function') {
+  if (typeof providerOrMetrics !== 'object' || typeof safeGet(providerOrMetrics, 'getAdvance') !== 'function') {
     return chUnitAdvancePx(providerOrMetrics, tabularFace);
   }
-  const sizePx = Number(tabularFace.sizePx !== undefined ? tabularFace.sizePx : (tabularFace.fontSizePx !== undefined ? tabularFace.fontSizePx : 16));
+  const sizePx = faceSizePx(tabularFace);
   try {
     const reader = makeMetricReader(providerOrMetrics, { ...tabularFace, sizePx: Number.isFinite(sizePx) && sizePx > 0 ? sizePx : 16 });
     let max = 0;

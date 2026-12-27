@@ -225,6 +225,92 @@ test('M855: chLengthToPx resolves Nch/Npx/bare numbers and refuses unusable unit
   assert.equal(chLengthToPx(Number.NaN, 8), null);
 });
 
+test('M855 (rev-m855-r1 P2-1): tabularNumericAdvancePx normalizes the provider-visible face for every declared shape', () => {
+  const cases = [
+    // String 'proportional-nums' must take the documented fallback (no sweep,
+    // face forwarded normalized) — the old code dropped it and injected tabular.
+    { face: { fontVariantNumeric: 'proportional-nums' }, expected: ['proportional-nums'], calls: [0x30] },
+    // String 'slashed-zero' must survive: tabular is measured *with* it applied.
+    { face: { fontVariantNumeric: 'slashed-zero' }, expected: ['slashed-zero', 'tabular-nums'], sweep: true },
+    // 'pnum' alias resolves to 'proportional-nums' so the fallback triggers.
+    { face: { fontVariantNumeric: ['pnum'] }, expected: ['proportional-nums'], calls: [0x30] },
+    { face: { fontVariantNumeric: 'pnum' }, expected: ['proportional-nums'], calls: [0x30] },
+    // Resolver default ['normal'] is only valid alone: dropped before appending.
+    { face: { fontVariantNumeric: ['normal'] }, expected: ['tabular-nums'], sweep: true },
+    { face: { fontVariantNumeric: 'normal' }, expected: ['tabular-nums'], sweep: true },
+    // Combined string and case variants forward the normalized array shape.
+    { face: { fontVariantNumeric: 'tabular-nums slashed-zero' }, expected: ['tabular-nums', 'slashed-zero'], sweep: true },
+    { face: { fontVariantNumeric: ['TABULAR-NUMS'] }, expected: ['tabular-nums'], sweep: true },
+    { face: { fontVariantNumeric: 'tnum slashed-zero' }, expected: ['tabular-nums', 'slashed-zero'], sweep: true },
+    { face: { fontVariantNumeric: ['slashed-zero'] }, expected: ['slashed-zero', 'tabular-nums'], sweep: true },
+    // Undeclared face defaults to ['tabular-nums'].
+    { face: {}, expected: ['tabular-nums'], sweep: true },
+  ];
+  for (const { face, expected, calls, sweep } of cases) {
+    const p = makeProvider();
+    const label = JSON.stringify(face.fontVariantNumeric);
+    assert.equal(tabularNumericAdvancePx(p, { sizePx: 16, ...face }), 8, `${label}: max digit advance`);
+    assert.ok(p.faces.length > 0, `${label}: provider was queried`);
+    for (const seen of p.faces) {
+      assert.deepEqual(seen.fontVariantNumeric, expected, `${label}: provider-visible face normalized`);
+    }
+    if (calls) assert.deepEqual(p.calls, calls, `${label}: proportional path measures only the zero glyph`);
+    if (sweep) assert.equal(p.calls.filter((cp) => cp >= 0x30 && cp <= 0x39).length, 10, `${label}: full digit sweep`);
+  }
+  // Unparseable declarations degrade without discarding declared keywords:
+  // raw array tokens survive (stringified) with 'tabular-nums' appended.
+  const raw = makeProvider();
+  assert.equal(tabularNumericAdvancePx(raw, { sizePx: 16, fontVariantNumeric: ['bogus-nums'] }), 8);
+  for (const seen of raw.faces) {
+    assert.deepEqual(seen.fontVariantNumeric, ['bogus-nums', 'tabular-nums']);
+  }
+  // Non-array unparseable declarations fall back to the plain ch advance.
+  const plain = makeProvider();
+  assert.equal(tabularNumericAdvancePx(plain, { sizePx: 16, fontVariantNumeric: 'bogus-nums' }), 8);
+  assert.deepEqual(plain.calls, [0x30], 'no sweep on the unparseable-string fallback');
+});
+
+test('M855 (rev-m855-r1 P2-2): helpers never throw on hostile throwing getters', () => {
+  // Throwing chWidth getter on a metrics bag (read sat outside the try/catch).
+  const hostileBag = {};
+  Object.defineProperty(hostileBag, 'chWidth', { get() { throw new Error('boom'); } });
+  assert.equal(chUnitAdvancePx(hostileBag), 0);
+  assert.equal(tabularNumericAdvancePx(hostileBag), 0);
+  // Throwing getAdvance getter: provider detection must not propagate either.
+  const hostileProvider = {};
+  Object.defineProperty(hostileProvider, 'getAdvance', { get() { throw new Error('boom'); } });
+  assert.equal(chUnitAdvancePx(hostileProvider, { sizePx: 16 }), 0);
+  assert.equal(tabularNumericAdvancePx(hostileProvider, { sizePx: 16 }), 0);
+  // Throwing fontVariantNumeric getter on the face.
+  const hostileFace = {};
+  Object.defineProperty(hostileFace, 'fontVariantNumeric', { get() { throw new Error('boom'); } });
+  const p = makeProvider();
+  assert.doesNotThrow(() => tabularNumericAdvancePx(p, hostileFace));
+  assert.equal(tabularNumericAdvancePx(makeProvider(), hostileFace), 8, 'degrades to a plain tabular measurement');
+  // Throwing sizePx getter on the face.
+  const hostileSize = {};
+  Object.defineProperty(hostileSize, 'sizePx', { get() { throw new Error('boom'); } });
+  assert.equal(chUnitAdvancePx(makeProvider(), hostileSize), 8);
+  assert.equal(tabularNumericAdvancePx(makeProvider(), hostileSize), 8);
+});
+
+test('M855: chUnitAdvancePx honours the fontSize alias like layoutText does', () => {
+  const sizes = [];
+  const scaled = {
+    getAdvance(face, cp) { sizes.push(face.sizePx); return face.sizePx; },
+    getMetrics() { return { ascent: 12, descent: 4 }; },
+  };
+  assert.equal(chUnitAdvancePx(scaled, { fontSize: 20 }), 20, 'fontSize alias reaches the provider as sizePx');
+  assert.equal(chUnitAdvancePx(scaled, { fontSize: '24px' }), 24);
+  assert.equal(chUnitAdvancePx(scaled, { sizePx: 18, fontSize: 20 }), 18, 'sizePx wins over fontSize');
+  assert.equal(tabularNumericAdvancePx(scaled, { fontSize: 22 }), 22);
+  // The digit sweep queries the provider once per digit (plus reader probes),
+  // so assert the observed sizes rather than an exact call sequence.
+  assert.ok(sizes.length >= 4);
+  assert.deepEqual(sizes.slice(0, 3), [20, 24, 18]);
+  assert.ok(sizes.slice(3).every((s) => s === 22), 'tabular sweep measured at fontSize 22');
+});
+
 test('M855: helpers are exported from the air-font barrel with the documented shapes', () => {
   for (const name of [
     'chUnitAdvancePx', 'chLengthToPx', 'tabularNumericAdvancePx',
