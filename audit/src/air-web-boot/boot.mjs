@@ -1928,6 +1928,29 @@ export function createAirGameBoot(input = {}) {
     return info;
   }
 
+  // M989: rewind a renderer's native GL state to its cached pre-AIR snapshot
+  // on the shared WebGL2 context. The built-in renderer exposes
+  // restoreRendererContextState() (non-consuming: the beginFrame snapshot
+  // stays owned by endFrame); a foreign renderer without that method gets a
+  // best-effort VAO unbind so its instance VAO can never stay ambient-bound
+  // across the game drain. Never throws into the frame loop.
+  function restoreRendererContextState(renderer) {
+    if (!renderer || typeof renderer !== 'object') return false;
+    try {
+      if (typeof renderer.restoreRendererContextState === 'function') {
+        return renderer.restoreRendererContextState() === true;
+      }
+      const gl = sharedGlState.gl;
+      if (gl && typeof gl.bindVertexArray === 'function') {
+        gl.bindVertexArray(null);
+        return true;
+      }
+      return false;
+    } catch {
+      return false;
+    }
+  }
+
   function resetRendererFrameCaches(renderer) {
     if (!renderer || typeof renderer !== 'object') return false;
     try {
@@ -1936,8 +1959,10 @@ export function createAirGameBoot(input = {}) {
       if ('_frameProgram' in renderer) renderer._frameProgram = null;
       if ('_frameTexture' in renderer) renderer._frameTexture = null;
       if ('_frameGradTexture' in renderer) renderer._frameGradTexture = null;
+      if ('_frameClipTexture' in renderer) renderer._frameClipTexture = null;
       if ('_samplersProgram' in renderer) renderer._samplersProgram = null;
       if ('_uniformsDirty' in renderer) renderer._uniformsDirty = true;
+      if ('_foreignDirty' in renderer) renderer._foreignDirty = true;
       if ('_scissorOn' in renderer) renderer._scissorOn = false;
       // M864 r2 (P2-1): re-baseline the renderer's clip-stat bookmark
       // (_trackInstanceClips _lastClip/_hasLastClip) exactly as
@@ -3493,6 +3518,14 @@ export function createAirGameBoot(input = {}) {
     // Cache reset mirrors the canvas2d present isolation because the game
     // pass binds its own program/VAO/uniforms on the shared context.
     function drainGameAtSplitPoint(timestamp) {
+      // M989: bracket the game drain with a native-GL restore on the shared
+      // context. Before: AIR's prefix drawPlan left its instance VAO/state
+      // bound; rewind to the pre-AIR snapshot so the game's Three.js pass
+      // never observes AIR's VAO (loc 1..10 divisor 1) as current. After:
+      // the game pass rebound its own VAO/program/textures; rewind again so
+      // the AIR suffix drawPlan starts from the exact pre-AIR state. Errors
+      // from the drain itself are recorded exactly as before.
+      if (!disposed) restoreRendererContextState(renderer);
       try {
         if (activeFrameDrain && typeof activeFrameDrain.drain === 'function') {
           activeFrameDrain.drain(timestamp);
@@ -3505,7 +3538,10 @@ export function createAirGameBoot(input = {}) {
         // the renderer hooks and disposed the handle synchronously; touching
         // the renderer's frame-cache reset here would run boot machinery on
         // the torn-down renderer. Skip it once disposed.
-        if (!disposed) resetRendererFrameCaches(renderer);
+        if (!disposed) {
+          restoreRendererContextState(renderer);
+          resetRendererFrameCaches(renderer);
+        }
       }
     }
 
