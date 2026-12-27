@@ -167,9 +167,89 @@ function viewportFieldsDiffer(prev, next) {
   return false;
 }
 
+const RealDate = globalThis.Date;
+const DEFAULT_VIRTUAL_TIME_ORIGIN = 1767225600000;
+
 function finiteClock(value) {
-  const n = Number(value);
-  return Number.isFinite(n) ? n : null;
+  try {
+    const n = Number(value);
+    return Number.isFinite(n) ? n : null;
+  } catch {
+    return null;
+  }
+}
+
+function hasCallableNow(source) {
+  if (!source) return false;
+  if (typeof source === 'function') return true;
+  if (typeof source !== 'object') return false;
+  try {
+    return typeof source.now === 'function';
+  } catch {
+    return false;
+  }
+}
+
+function safeProperty(source, key) {
+  try {
+    return source ? source[key] : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Subclass of the native Date whose zero-arg construction and static now()
+ * read the host virtual timeline (timeOrigin + monotonic now()). Explicit
+ * constructor args behave like native Date, and invalid/hostile args yield
+ * an Invalid Date instance instead of throwing. Subclassing keeps
+ * Object.getPrototypeOf(Ctor) === RealDate, real Date internal slots,
+ * `instanceof` against both Ctor and RealDate, and untouched RealDate.prototype.
+ */
+function createVirtualDateCtor(epochNow) {
+  return class AirVirtualDate extends RealDate {
+    constructor(...args) {
+      const target = typeof new.target === 'function' ? new.target : AirVirtualDate;
+      if (args.length === 0) {
+        try {
+          return Reflect.construct(RealDate, [epochNow()], target);
+        } catch {
+          // fall through to safe Invalid Date construction
+        }
+      } else {
+        try {
+          return Reflect.construct(RealDate, args, target);
+        } catch {
+          // Symbol/BigInt/throwing coercion args never escape as throws
+        }
+      }
+      try {
+        return Reflect.construct(RealDate, [NaN], target);
+      } catch {
+        return Reflect.construct(RealDate, [NaN]);
+      }
+    }
+
+    static now() {
+      return epochNow();
+    }
+
+    static parse(value) {
+      try {
+        return RealDate.parse(value);
+      } catch {
+        return NaN;
+      }
+    }
+
+    static UTC(...args) {
+      try {
+        return RealDate.UTC(...args);
+      } catch {
+        return NaN;
+      }
+    }
+  };
 }
 
 export function createAirWebHost(options = {}) {
@@ -184,28 +264,77 @@ export function createAirWebHost(options = {}) {
   const platform = options.platform && typeof options.platform === 'object' ? options.platform : null;
   const scheduler = options.scheduler && typeof options.scheduler === 'object' ? options.scheduler : null;
 
-  let virtualNow = 0;
+  // Clock chain (shared by performance.now, timers and virtual Date):
+  // options.clock (fn or .now()) -> platform.now -> scheduler.now ->
+  // env.performance.now -> virtualNow fallback (0 unless options.virtualTime
+  // is a finite seed). An injected clock source or options.virtualTime
+  // activates the virtual timeline (timeOrigin + resolveNow()); with none of
+  // those configured the host keeps native real Date semantics.
+  const optionClock = safeProperty(options, 'clock');
+  const optionVirtualTime = safeProperty(options, 'virtualTime');
+  const virtualTimeSeed = finiteClock(optionVirtualTime);
+  const customClockActive = hasCallableNow(optionClock)
+    || optionVirtualTime === true
+    || (typeof optionVirtualTime === 'number' && virtualTimeSeed !== null)
+    || hasCallableNow(platform)
+    || hasCallableNow(scheduler)
+    || hasCallableNow(safeProperty(env, 'performance'));
+
+  let virtualNow = typeof optionVirtualTime === 'number' && virtualTimeSeed !== null ? virtualTimeSeed : 0;
+  function callNowMethod(source) {
+    try {
+      if (!source || typeof source.now !== 'function') return null;
+      return finiteClock(source.now());
+    } catch {
+      return null;
+    }
+  }
   function resolveNow() {
-    if (options.clock !== undefined && options.clock !== null) {
+    if (optionClock !== undefined && optionClock !== null) {
       let candidate = null;
-      if (typeof options.clock === 'function') candidate = finiteClock(options.clock());
-      else if (typeof options.clock === 'object' && typeof options.clock.now === 'function') candidate = finiteClock(options.clock.now());
+      try {
+        if (typeof optionClock === 'function') candidate = finiteClock(optionClock());
+        else if (typeof optionClock === 'object') candidate = callNowMethod(optionClock);
+      } catch {
+        candidate = null;
+      }
       if (candidate !== null) return candidate;
     }
-    if (platform && typeof platform.now === 'function') {
-      const value = finiteClock(platform.now());
-      if (value !== null) return value;
-    }
-    if (scheduler && typeof scheduler.now === 'function') {
-      const value = finiteClock(scheduler.now());
-      if (value !== null) return value;
-    }
-    if (env.performance && typeof env.performance.now === 'function') {
-      const value = finiteClock(env.performance.now());
-      if (value !== null) return value;
-    }
+    const fromPlatform = callNowMethod(platform);
+    if (fromPlatform !== null) return fromPlatform;
+    const fromScheduler = callNowMethod(scheduler);
+    if (fromScheduler !== null) return fromScheduler;
+    const fromEnvPerf = callNowMethod(safeProperty(env, 'performance'));
+    if (fromEnvPerf !== null) return fromEnvPerf;
     return virtualNow;
   }
+
+  const explicitTimeOrigin = finiteClock(safeProperty(options, 'timeOrigin'));
+  const clockTimeOrigin = typeof optionClock === 'object' && optionClock !== null
+    ? finiteClock(safeProperty(optionClock, 'timeOrigin'))
+    : null;
+  const envPerfTimeOrigin = customClockActive
+    ? finiteClock(safeProperty(safeProperty(env, 'performance'), 'timeOrigin'))
+    : null;
+  const virtualTimeOrigin = explicitTimeOrigin !== null
+    ? explicitTimeOrigin
+    : (clockTimeOrigin !== null
+      ? clockTimeOrigin
+      : (envPerfTimeOrigin !== null ? envPerfTimeOrigin : DEFAULT_VIRTUAL_TIME_ORIGIN));
+  const defaultTimeOrigin = (() => {
+    const epoch = finiteClock(RealDate.now());
+    const offset = finiteClock(resolveNow());
+    const origin = (epoch !== null ? epoch : DEFAULT_VIRTUAL_TIME_ORIGIN) - (offset !== null ? offset : 0);
+    return Number.isFinite(origin) ? origin : DEFAULT_VIRTUAL_TIME_ORIGIN;
+  })();
+
+  function virtualEpochNow() {
+    const offset = finiteClock(resolveNow());
+    const value = virtualTimeOrigin + (offset !== null ? offset : 0);
+    return Number.isFinite(value) ? value : virtualTimeOrigin;
+  }
+
+  const dateCtor = customClockActive ? createVirtualDateCtor(virtualEpochNow) : RealDate;
 
   function trySet(target, key, value) {
     if (!target || typeof target !== 'object') return;
@@ -585,6 +714,13 @@ export function createAirWebHost(options = {}) {
 
   const navigatorObj = collectNavigatorSource(env, options);
   const performanceObj = { now: () => resolveNow() };
+  Object.defineProperty(performanceObj, 'timeOrigin', {
+    enumerable: true,
+    configurable: true,
+    get() {
+      return customClockActive ? virtualTimeOrigin : defaultTimeOrigin;
+    },
+  });
 
   const postedMessages = [];
   const selfMessages = [];
@@ -703,6 +839,7 @@ export function createAirWebHost(options = {}) {
     win.cancelAnimationFrame = timerService.cancelAnimationFrame;
   }
   win.performance = performanceObj;
+  win.Date = dateCtor;
   win.navigator = navigatorObj;
   win.console = hostConsole;
   win.Event = EventCtor;
@@ -884,6 +1021,7 @@ export function createAirWebHost(options = {}) {
     requestAnimationFrame: timerService.requestAnimationFrame,
     cancelAnimationFrame: timerService.cancelAnimationFrame,
     performance: performanceObj,
+    Date: dateCtor,
     navigator: navigatorObj,
     screen: screenObj,
     visualViewport: visualViewportObj,

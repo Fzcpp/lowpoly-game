@@ -5,7 +5,9 @@
  *   (plus requestFrame/cancelFrame when present) so tests and hosts control
  *   time deterministically; setInterval re-arms a fresh timeout after each tick.
  * - Default: a queue driven by the virtual clock. Deadlines are always computed
- *   and compared with now() (never a rAF frame timestamp). When the platform
+ *   and compared with now() (never a rAF frame timestamp). The host passes the
+ *   same resolveNow used by performance.now and virtual Date.now, so timer
+ *   deadlines and Date.now advance on one shared timeline. When the platform
  *   offers requestFrame, frames pump due timers. When requestFrame is absent,
  *   an injected host timer (env.setTimeout fallback) pumps the queue instead.
  * - Timers are bounded: an interval re-arms from the current time so a delayed
@@ -16,8 +18,12 @@
  */
 
 function normalizeDelay(delay) {
-  const n = Number(delay);
-  return Number.isFinite(n) && n > 0 ? n : 0;
+  try {
+    const n = Number(delay);
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  } catch {
+    return 0;
+  }
 }
 
 function pickFunction(...candidates) {
