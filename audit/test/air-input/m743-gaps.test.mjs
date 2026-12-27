@@ -12,6 +12,10 @@
  * order, pseudo-before-events ordering, capture-retained hover without spurious
  * boundary churn, touch suppression, explicit-mouse-channel boundaries,
  * disconnect cleanup leaves, and the focus-visible matches() contract.
+ * R1 (round-1 review P2-1/P2-2): the synthesized mouse boundary family honors the
+ * compatMouse opt-out and the per-press compatSuppressed latch (pointerdown
+ * preventDefault) like dispatchCompatMouse does; explicit-mouse channel stays
+ * direct dispatch; mouse boundary events carry no pointerId/pointerType.
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -263,6 +267,85 @@ test('M743 F2: programmatic focus() before any input still matches :focus-visibl
   assert.equal(b1._hasPseudo('focus-visible'), false);
   // bridge still usable after external churn:
   assert.equal(bridge.getState().disposed, false);
+});
+
+test('M743 R1: compatMouse:false suppresses the synthesized mouse boundary family on the pointer channel, pointer family and explicit-mouse direct dispatch unaffected', () => {
+  const { d, bridge } = scene('<div id="c"><button id="b1">1</button><button id="b2">2</button></div>', (doc) => {
+    const c = doc.getElementById('c'); const b1 = doc.getElementById('b1'); const b2 = doc.getElementById('b2');
+    return rectMap([[c, rect(0, 0, 200, 60)], [b1, rect(0, 0, 80, 30)], [b2, rect(100, 0, 80, 30)]]);
+  }, { compatMouse: false });
+  const c = d.getElementById('c'); const b1 = d.getElementById('b1'); const b2 = d.getElementById('b2');
+  const log = [];
+  collectBoundary([b1, b2, c], log);
+  bridge.handleInput(pm(20, 10));
+  // pointer-enter/over fire; the synthesized mouse family does not (opt-out honored).
+  assert.ok(log.some(([t, id]) => t === 'pointerenter' && id === 'b1'), 'pointerenter still dispatches');
+  assert.equal(log.filter(([t]) => t.startsWith('mouse')).length, 0, 'no synthesized mouse boundary events with compatMouse:false');
+  assert.equal(bridge.getState().stats.compatMouse, 0);
+  log.length = 0;
+  bridge.handleInput(pm(120, 10));
+  assert.deepEqual(log.filter(([t]) => t.startsWith('mouse')), [], 'pointer-channel move stays mouse-family-free');
+  assert.ok(log.some(([t, id]) => t === 'pointerenter' && id === 'b2'), 'pointer boundaries still fire on sibling move');
+  // explicit mouse channel is direct dispatch: boundaries fire in both families
+  // even with compatMouse:false (the flag gates only synthesized events).
+  log.length = 0;
+  bridge.handleInput({ type: 'mousemove', x: 20, y: 10, timeStamp: 1010 });
+  const types = [...new Set(log.map(([t]) => t))].sort();
+  assert.deepEqual(types, ['mouseenter', 'mouseleave', 'mouseout', 'mouseover', 'pointerenter', 'pointerleave', 'pointerout', 'pointerover'],
+    'explicit mouse input dispatches both boundary families regardless of compatMouse');
+});
+
+test('M743 R1-suppressed: preventDefault-ed pointerdown latches compatSuppressed — move/up boundaries skip the mouse family, pointer family intact', () => {
+  const { d, bridge } = scene('<div id="c"><button id="b1">1</button><button id="b2">2</button></div>', (doc) => {
+    const c = doc.getElementById('c'); const b1 = doc.getElementById('b1'); const b2 = doc.getElementById('b2');
+    return rectMap([[c, rect(0, 0, 200, 60)], [b1, rect(0, 0, 80, 30)], [b2, rect(100, 0, 80, 30)]]);
+  });
+  const b1 = d.getElementById('b1'); const b2 = d.getElementById('b2');
+  const log = [];
+  collectBoundary([b1, b2], log);
+  // pointerdown on b1 with preventDefault → compatSuppressed latch set for this press.
+  b1.addEventListener('pointerdown', (e) => e.preventDefault());
+  bridge.handleInput({ type: 'pointerdown', x: 20, y: 10, button: 0, buttons: 1, pointerId: 1, pointerType: 'mouse', timeStamp: 1000 });
+  assert.equal(bridge.getState().stats.compatMouse, 0, 'mousedown synthesis suppressed');
+  // down-time boundaries were already dispatched before the latch could exist
+  // (main event not yet dispatched) — both families present, pointer intact.
+  assert.ok(log.some(([t, id]) => t === 'mouseenter' && id === 'b1'), 'down boundary precedes the latch (unavoidable, pre-main-event sync)');
+  assert.ok(log.some(([t, id]) => t === 'pointerenter' && id === 'b1'));
+  log.length = 0;
+  bridge.handleInput(pm(120, 10));
+  assert.equal(log.filter(([t]) => t.startsWith('mouse')).length, 0, 'move boundaries skip mouse family while suppressed');
+  assert.ok(log.some(([t, id]) => t === 'pointerenter' && id === 'b2'), 'pointer boundaries keep firing while suppressed');
+  assert.equal(bridge.getState().stats.compatMouse, 0, 'mousemove synthesis suppressed too');
+  assert.equal(b2._hasPseudo('hover'), true);
+  // up also respects the latch (press record is pre-read before deletion).
+  log.length = 0;
+  bridge.handleInput({ type: 'pointerup', x: 120, y: 10, button: 0, buttons: 0, pointerId: 1, pointerType: 'mouse', timeStamp: 1010 });
+  assert.equal(log.filter(([t]) => t.startsWith('mouse')).length, 0, 'up boundaries skip mouse family while suppressed');
+  assert.equal(bridge.getState().stats.compatMouse, 0, 'mouseup synthesis suppressed');
+  // latch is per-press: a fresh pointermove after up synthesizes mouse boundaries again.
+  log.length = 0;
+  bridge.handleInput(pm(20, 10));
+  assert.ok(log.some(([t, id]) => t === 'mouseenter' && id === 'b1'), 'next press-free move synthesizes mouse boundaries again');
+  assert.ok(bridge.getState().stats.compatMouse > 0, 'compat mousemove resumes');
+});
+
+test('M743 R1-pen-fields: mouse boundary events carry no pointerId/pointerType; pointer events keep them', () => {
+  const { d, bridge } = scene('<div id="c"><button id="b1">1</button></div>', (doc) => {
+    const c = doc.getElementById('c'); const b1 = doc.getElementById('b1');
+    return rectMap([[c, rect(0, 0, 200, 60)], [b1, rect(0, 0, 80, 30)]]);
+  });
+  const b1 = d.getElementById('b1');
+  const seen = [];
+  for (const t of ['pointerenter', 'mouseenter', 'pointerover', 'mouseover']) {
+    b1.addEventListener(t, (e) => seen.push([t, e.pointerId, e.pointerType]));
+  }
+  bridge.handleInput(pm(20, 10, { pointerId: 9, pointerType: 'pen' }));
+  assert.deepEqual(seen, [
+    ['pointerenter', 9, 'pen'],
+    ['mouseenter', undefined, undefined],
+    ['pointerover', 9, 'pen'],
+    ['mouseover', undefined, undefined],
+  ]);
 });
 
 test('M743 F3: matches() for :hover/:focus-visible does not depend on dispatch path warm-up', () => {

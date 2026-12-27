@@ -94,6 +94,11 @@
  *   与主事件的先后为 out/leave 先行、enter/over 随主事件后至（与浏览器 `pointerout`
  *   先于 `pointermove` 一致）。入链/离链祖先的 enter/leave 按树序（自顶向下 enters、
  *   自底向上 leaves）；`disconnect/dispose` 清空通道时补发 leaves。
+ *   兼容 mouse 边界族与主兼容鼠标事件同口径合成（M743-R1）：指针通道仅当
+ *   `pointerType` 为 mouse/pen、`compatMouse!==false` 且本次按压未被
+ *   `compatSuppressed`（主 `pointerdown` 已 `preventDefault`）时派发；显式
+ *   `mouse*` 通道为直派，不受该开关/抑制影响。pointer 族在鼠标/笔通道始终派发。
+ *   兼容 mouse 边界事件不携带 `pointerId`/`pointerType`（与 `dispatchCompatMouse` 一致）。
  * - active：所有按下中的指针/鼠标按压目标祖先链并集同步 `:active`；按压释放/取消/断开时回收。
  * - focus：主按键（button 0 或触摸）`pointerdown`/`mousedown` 未被阻止时，把焦点移到命中目标的最近可聚焦
  *   祖先（含自身），无则让当前焦点元素失焦；派发 `blur`/`focus`（不冒泡、不可取消）并同步 `:focus`。
@@ -593,6 +598,12 @@ export function createAirInputBridge(options = {}) {
   // 顺序与浏览器一致：out（旧目标，冒泡）→ leave（离链自底向上）→ enter（入链
   // 自顶向下）→ over（新目标，冒泡）。两族均为 bubbles 语义按类型区分、cancelable=false。
   // 仅在 pseudo/chain 落定之后派发；目标未变时为无操作。
+  // M743-R1：兼容 mouse 族与 dispatchCompatMouse 同口径——仅当 pointerType 为
+  // mouse/pen、compatMouse 未关闭、且本次按压未被 suppression（pointerdown 已
+  // preventDefault）时才合成；显式鼠标通道（channel:'mouse'）为直接派发，不受
+  // compatMouse 开关与按压抑制影响。pointer 族在鼠标/笔通道始终派发（触摸改写为
+  // mouse 的收口补发除外，见 syncHoverBoundary）。兼容 mouse 事件不携带
+  // pointerId/pointerType（与 dispatchCompatMouse 一致）。
   function dispatchHoverBoundary(prevChain, nextChain, info) {
     if (boundaryDepth >= 8) return;
     const prevTarget = prevChain.length ? prevChain[0] : null;
@@ -602,25 +613,33 @@ export function createAirInputBridge(options = {}) {
     const nextSet = new Set(nextChain);
     const leaves = prevChain.filter((n) => !nextSet.has(n));
     const enters = nextChain.filter((n) => !prevSet.has(n)).reverse();
+    const pointerInfo = info || {};
+    const mouseInfo = { ...pointerInfo };
+    delete mouseInfo.pointerId;
+    delete mouseInfo.pointerType;
+    const emitPointer = pointerInfo.pointerType !== 'touch';
+    const emitMouse = pointerInfo.channel === 'mouse'
+      || (isMouseCompatiblePointer(pointerInfo.pointerType, compatEnabled)
+        && pointerInfo.compatSuppressed !== true);
     boundaryDepth += 1;
     try {
       if (prevTarget) {
-        dispatchEventSafe(prevTarget, buildEvent('pointerout', { bubbles: true, cancelable: false, ...info, relatedTarget: nextTarget }));
-        dispatchEventSafe(prevTarget, buildEvent('mouseout', { bubbles: true, cancelable: false, ...info, relatedTarget: nextTarget }));
+        if (emitPointer) dispatchEventSafe(prevTarget, buildEvent('pointerout', { bubbles: true, cancelable: false, ...pointerInfo, relatedTarget: nextTarget }));
+        if (emitMouse) dispatchEventSafe(prevTarget, buildEvent('mouseout', { bubbles: true, cancelable: false, ...mouseInfo, relatedTarget: nextTarget }));
         for (const n of leaves) {
           if (!connectedToDoc(n)) continue;
-          dispatchEventSafe(n, buildEvent('pointerleave', { bubbles: false, cancelable: false, ...info, relatedTarget: nextTarget }));
-          dispatchEventSafe(n, buildEvent('mouseleave', { bubbles: false, cancelable: false, ...info, relatedTarget: nextTarget }));
+          if (emitPointer) dispatchEventSafe(n, buildEvent('pointerleave', { bubbles: false, cancelable: false, ...pointerInfo, relatedTarget: nextTarget }));
+          if (emitMouse) dispatchEventSafe(n, buildEvent('mouseleave', { bubbles: false, cancelable: false, ...mouseInfo, relatedTarget: nextTarget }));
         }
       }
       if (nextTarget) {
         for (const n of enters) {
           if (!connectedToDoc(n)) continue;
-          dispatchEventSafe(n, buildEvent('pointerenter', { bubbles: false, cancelable: false, ...info, relatedTarget: prevTarget }));
-          dispatchEventSafe(n, buildEvent('mouseenter', { bubbles: false, cancelable: false, ...info, relatedTarget: prevTarget }));
+          if (emitPointer) dispatchEventSafe(n, buildEvent('pointerenter', { bubbles: false, cancelable: false, ...pointerInfo, relatedTarget: prevTarget }));
+          if (emitMouse) dispatchEventSafe(n, buildEvent('mouseenter', { bubbles: false, cancelable: false, ...mouseInfo, relatedTarget: prevTarget }));
         }
-        dispatchEventSafe(nextTarget, buildEvent('pointerover', { bubbles: true, cancelable: false, ...info, relatedTarget: prevTarget }));
-        dispatchEventSafe(nextTarget, buildEvent('mouseover', { bubbles: true, cancelable: false, ...info, relatedTarget: prevTarget }));
+        if (emitPointer) dispatchEventSafe(nextTarget, buildEvent('pointerover', { bubbles: true, cancelable: false, ...pointerInfo, relatedTarget: prevTarget }));
+        if (emitMouse) dispatchEventSafe(nextTarget, buildEvent('mouseover', { bubbles: true, cancelable: false, ...mouseInfo, relatedTarget: prevTarget }));
       }
     } finally {
       boundaryDepth -= 1;
@@ -629,6 +648,10 @@ export function createAirInputBridge(options = {}) {
 
   // 推进已派发链到有效 hover 链（鼠标通道无活动触摸时可见链即鼠标链；
   // 触摸主导时可见链是触摸链，不推进——触摸无悬停边界事件，仅补发 leaves 清空）。
+  // info 携带 channel（'pointer'|'mouse'）与按压的 compatSuppressed 闩锁，
+  // 由 dispatchHoverBoundary 据此决定兼容 mouse 族是否合成（调用点在主事件
+  // 派发前同步边界时，按压闩锁尚未落定——pointerdown 为新建按压，其 compatSuppressed
+  // 此刻恒 false；move/up/cancel 经 getPress 读同一按压表项）。
   function syncHoverBoundary(info) {
     const boundaryInfo = info && info.pointerType === 'touch'
       ? { ...info, pointerType: 'mouse' }
@@ -645,6 +668,15 @@ export function createAirInputBridge(options = {}) {
     if (prev.length === next.length && prev.every((n, i) => n === next[i])) return;
     dispatchHoverBoundary(prev, next, boundaryInfo);
     boundaryChain = next;
+  }
+
+  // 当前 pointer 族按压的兼容 mouse 抑制闩锁（无按压则 false）。仅指针通道
+  // move/up/cancel 用：pointerdown 同步边界发生在按压落定之后、主事件派发之前，
+  // 此时新建按压的闩锁恒为 false（主事件 preventDefault 尚未知），与 dispatchCompatMouse
+  // 在 pointerdown 后才读闩锁的时序一致——down 的边界 mouse 族不可抑制。
+  function compatSuppressedFor(pointerId) {
+    const press = state.presses.get(`p:${pointerId}`);
+    return !!(press && press.compatSuppressed);
   }
 
   function latestTouchHoverTarget() {
@@ -2019,7 +2051,7 @@ export function createAirInputBridge(options = {}) {
       mouseHoverChain = hit ? elementChainOf(hit.target) : [];
     }
     applyEffectiveHover();
-    syncHoverBoundary({ x, y, pointerId, pointerType, timeStamp: norm.timeStamp, ctrlKey: norm.ctrlKey, shiftKey: norm.shiftKey, altKey: norm.altKey, metaKey: norm.metaKey });
+    syncHoverBoundary({ channel: 'pointer', x, y, pointerId, pointerType, compatSuppressed: press.compatSuppressed, timeStamp: norm.timeStamp, ctrlKey: norm.ctrlKey, shiftKey: norm.shiftKey, altKey: norm.altKey, metaKey: norm.metaKey });
     recomputeActiveChain();
     ensureCaptureApiOnPath(target);
     const ev = buildEvent('pointerdown', {
@@ -2081,7 +2113,7 @@ export function createAirInputBridge(options = {}) {
       mouseHoverChain = hoverTarget ? elementChainOf(hoverTarget) : [];
       applyEffectiveHover();
     }
-    syncHoverBoundary({ x, y, pointerId, pointerType, timeStamp: norm.timeStamp, ctrlKey: norm.ctrlKey, shiftKey: norm.shiftKey, altKey: norm.altKey, metaKey: norm.metaKey });
+    syncHoverBoundary({ channel: 'pointer', x, y, pointerId, pointerType, compatSuppressed: compatSuppressedFor(pointerId), timeStamp: norm.timeStamp, ctrlKey: norm.ctrlKey, shiftKey: norm.shiftKey, altKey: norm.altKey, metaKey: norm.metaKey });
     let buttons = norm.buttons;
     if (buttons === null) buttons = press ? press.buttons : 0;
     if (press) {
@@ -2195,7 +2227,8 @@ export function createAirInputBridge(options = {}) {
       mouseHoverChain = hit ? elementChainOf(hit.target) : [];
       applyEffectiveHover();
     }
-    syncHoverBoundary({ x, y, pointerId, pointerType, timeStamp: norm.timeStamp, ctrlKey: norm.ctrlKey, shiftKey: norm.shiftKey, altKey: norm.altKey, metaKey: norm.metaKey });
+    // 注：压表项已在上文删除，抑制闩锁经下方预读的 press 传入。
+    syncHoverBoundary({ channel: 'pointer', x, y, pointerId, pointerType, compatSuppressed: !!(press && press.compatSuppressed), timeStamp: norm.timeStamp, ctrlKey: norm.ctrlKey, shiftKey: norm.shiftKey, altKey: norm.altKey, metaKey: norm.metaKey });
     recomputeActiveChain();
     if (isMouseCompatiblePointer(pointerType, compatEnabled) && press && !press.compatSuppressed) {
       dispatchCompatMouse('mouseup', target, { x, y, button, buttons, norm, pointerType });
@@ -2258,7 +2291,7 @@ export function createAirInputBridge(options = {}) {
       mouseHoverChain = hit ? elementChainOf(hit.target) : [];
       applyEffectiveHover();
     }
-    syncHoverBoundary({ x, y, pointerId, pointerType, timeStamp: norm.timeStamp, ctrlKey: norm.ctrlKey, shiftKey: norm.shiftKey, altKey: norm.altKey, metaKey: norm.metaKey });
+    syncHoverBoundary({ channel: 'pointer', x, y, pointerId, pointerType, compatSuppressed: !!(press && press.compatSuppressed), timeStamp: norm.timeStamp, ctrlKey: norm.ctrlKey, shiftKey: norm.shiftKey, altKey: norm.altKey, metaKey: norm.metaKey });
     recomputeActiveChain();
     stats.pointercancel += 1;
     recordLastEvent('pointercancel', { x, y, timeStamp: norm.timeStamp, pointerId, pointerType });
@@ -2302,7 +2335,7 @@ export function createAirInputBridge(options = {}) {
     state.presses.set(key, press);
     mouseHoverChain = hit ? elementChainOf(hit.target) : [];
     applyEffectiveHover();
-    syncHoverBoundary({ x, y, pointerId: 1, pointerType: 'mouse', timeStamp: norm.timeStamp, ctrlKey: norm.ctrlKey, shiftKey: norm.shiftKey, altKey: norm.altKey, metaKey: norm.metaKey });
+    syncHoverBoundary({ channel: 'mouse', x, y, pointerId: 1, pointerType: 'mouse', timeStamp: norm.timeStamp, ctrlKey: norm.ctrlKey, shiftKey: norm.shiftKey, altKey: norm.altKey, metaKey: norm.metaKey });
     recomputeActiveChain();
     const ev = buildEvent('mousedown', {
       bubbles: true,
@@ -2339,7 +2372,7 @@ export function createAirInputBridge(options = {}) {
     const target = hit ? hit.target : rootElement();
     mouseHoverChain = hit ? elementChainOf(hit.target) : [];
     applyEffectiveHover();
-    syncHoverBoundary({ x, y, pointerId: 1, pointerType: 'mouse', timeStamp: norm.timeStamp, ctrlKey: norm.ctrlKey, shiftKey: norm.shiftKey, altKey: norm.altKey, metaKey: norm.metaKey });
+    syncHoverBoundary({ channel: 'mouse', x, y, pointerId: 1, pointerType: 'mouse', timeStamp: norm.timeStamp, ctrlKey: norm.ctrlKey, shiftKey: norm.shiftKey, altKey: norm.altKey, metaKey: norm.metaKey });
     const buttons = norm.buttons !== null ? norm.buttons : mouseButtonsMask();
     for (const press of state.presses.values()) {
       if (press.channel !== 'mouse') continue;
@@ -2782,7 +2815,9 @@ export function createAirInputBridge(options = {}) {
     applyEffectiveHover();
     if (boundaryChain.length) {
       // disconnect/dispose 清空 hover：补发 leaves 收口已派发边界（M743）。
-      dispatchHoverBoundary(boundaryChain, [], { pointerId: 1, pointerType: 'mouse', timeStamp: now() });
+      // 显式 mouse 通道标记：收口残余边界两族照常派发（直派语义，不受 compatMouse
+      // 开关影响——开关只约束指针通道的合成族）。
+      dispatchHoverBoundary(boundaryChain, [], { channel: 'mouse', pointerId: 1, pointerType: 'mouse', timeStamp: now() });
       boundaryChain = [];
     }
     recomputeActiveChain();
