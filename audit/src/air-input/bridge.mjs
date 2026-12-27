@@ -108,10 +108,13 @@
  *   （新焦点元素祖先链）；失焦时对称清除。`:focus-visible` 挂在桥自己的焦点伪类通道上
  *   （同 setPseudoState / 同一跟踪集合对账），不改 air-vnode 查询侧 fallback
  *   （`:focus`/` :focus-visible` 均回退 activeElement）。
- *   已知简化：模态由「最近一次桥驱动焦点通道」决定（Tab=键盘、指针按压=指针），不模拟
- *   全局键盘/指针模态的跨源切换；textarea/select/contenteditable 指针聚焦按文本类为真。
+ *   模态 latch（M698 收口 M687 G1）：文档级 latch 由任意桥输入通道更新
+ *   （keydown/keyup=键盘、pointer/mouse/wheel=指针，触摸经指针映射；初始键盘，
+ *   对齐浏览器初始模态）。外部程序化 `node.focus()` 的 `:focus-visible` 在
+ *   reconcile 时按 latch 合成（键盘模态或文本类控件为真，指针模态为假），
+ *   不再恒无；textarea/select/contenteditable 指针聚焦按文本类为真。
  *   M687 补齐：目标即当前焦点元素时按本次通道模态对账（含指针重按已键盘聚焦元素的降级），
- *   非修饰键/激活键 keydown 在桥驱动焦点元素上提升键盘模态；外部程序化 focus 的模态仍未知。
+ *   非修饰键/激活键 keydown 在焦点元素上提升键盘模态（含外部聚焦元素）。
  * - 伪类同步一律走 `doc.setPseudoState(node, name, active)`（入队 `DIRTY.PSEUDO_CLASS` 脏位），
  *   hover/active 仅在集合进出时调用；`:focus` 的清除通知例外（见上）。
  * - scroll-into-view（M662）：桥驱动焦点（Tab 与指针按压）落地后，把新焦点元素滚动到其
@@ -320,7 +323,10 @@ export function createAirInputBridge(options = {}) {
   // M662 焦点环：桥自己设置过 focus-visible/focus-within 的元素（与 focus 同集合对账）。
   const bridgeVisibleNodes = new Set();
   const bridgeWithinNodes = new Set();
-  // 最近一次桥驱动焦点的通道（'keyboard' | 'pointer'），决定 :focus-visible 模态。
+  // 文档级输入模态 latch（M698）：任何桥输入通道（键盘 down/up、指针/鼠标/触摸
+  // down/move、滚轮）更新它，决定外部程序化 focus() 的 :focus-visible 合成；
+  // 桥自有焦点切换继续用其通道（与 latch 同口径）。初始 'keyboard'（浏览器
+  // 初始为键盘模态，用户尚未用指针交互前程序化 focus 显示焦点环）。
   let lastFocusModality = 'keyboard';
   let labelActivationDepth = 0;
   let focusObserverAttached = false;
@@ -700,16 +706,27 @@ export function createAirInputBridge(options = {}) {
         bridgeFocusNodes.delete(node);
       }
     }
-    // :focus-visible 只挂在真实 activeElement 上（外部 focus() 漂移后立即清除）。
     for (const node of [...bridgeVisibleNodes]) {
       if (node !== active) {
         setPseudo(node, 'focus-visible', false);
         bridgeVisibleNodes.delete(node);
       }
     }
+    // 外部程序化 focus() 的 :focus-visible 合成（M698，M687 G1 收口）：activeElement
+    // 不在桥可见集合内时按当前文档模态 latch 判定（键盘模态/文本类控件为真）并置位；
+    // 模态在指针侧且非文本类则确保清除。仅对真实 activeElement 置位。
+    if (active && active !== doc.body && !bridgeVisibleNodes.has(active)) {
+      if (shouldShowFocusVisible(active, lastFocusModality)) {
+        if (!hasRingPseudo(active, 'focus-visible')) setPseudo(active, 'focus-visible', true);
+        bridgeVisibleNodes.add(active);
+      } else if (hasRingPseudo(active, 'focus-visible')) {
+        setPseudo(active, 'focus-visible', false);
+      }
+    }
     // :focus-within 无模态属性（规范只取决于 activeElement 祖先链）：与真实 activeElement
     // 祖先链精确 diff 同步——外部 node.focus() 换到同容器内其他节点时也清掉旧链上残留、
-    // 补上真实新祖先链，不再保留「仍相交」的旧集合（M671）。仍不合成外部 focus 的 :focus-visible。
+    // 补上真实新祖先链，不再保留「仍相交」的旧集合（M671）；外部 focus 的
+    // :focus-visible 由上段按模态 latch 合成（M698）。
     const withinChain = new Set(active ? elementChainOf(active) : []);
     for (const node of [...bridgeWithinNodes]) {
       if (!withinChain.has(node)) {
@@ -722,10 +739,6 @@ export function createAirInputBridge(options = {}) {
         setPseudo(node, 'focus-within', true);
         bridgeWithinNodes.add(node);
       }
-    }
-    if (active && active !== doc.body && bridgeVisibleNodes.size > 0
-      && !hasRingPseudo(active, 'focus-visible')) {
-      bridgeVisibleNodes.clear();
     }
     syncFocusObserver();
   }
@@ -1729,6 +1742,7 @@ export function createAirInputBridge(options = {}) {
 
   // ---- 指针通道 ----
   function handlePointerDown(norm) {
+    lastFocusModality = 'pointer';
     const { pointerId, pointerType } = pointerIdentity(norm, 'mouse');
     state.pointerTypes.set(pointerId, pointerType);
     const key = `p:${pointerId}`;
@@ -1815,6 +1829,7 @@ export function createAirInputBridge(options = {}) {
   }
 
   function handlePointerMove(norm) {
+    lastFocusModality = 'pointer';
     const { pointerId, pointerType } = pointerIdentity(norm, 'mouse');
     state.pointerTypes.set(pointerId, pointerType);
     const key = `p:${pointerId}`;
@@ -1879,6 +1894,7 @@ export function createAirInputBridge(options = {}) {
   }
 
   function handlePointerUp(norm) {
+    lastFocusModality = 'pointer';
     const { pointerId, pointerType } = pointerIdentity(norm, 'mouse');
     state.pointerTypes.set(pointerId, pointerType);
     const key = `p:${pointerId}`;
@@ -2025,6 +2041,7 @@ export function createAirInputBridge(options = {}) {
   }
 
   function handleMouseDown(norm) {
+    lastFocusModality = 'pointer';
     const button = norm.button;
     if (consumeDuplicateMouse('mousedown', norm, button)) return false;
     const key = mouseDownPressKey(button);
@@ -2083,6 +2100,7 @@ export function createAirInputBridge(options = {}) {
   }
 
   function handleMouseMove(norm) {
+    lastFocusModality = 'pointer';
     const button = norm.button;
     if (consumeDuplicateMouse('mousemove', norm, button)) return false;
     const resolved = resolveHit(norm);
@@ -2256,6 +2274,7 @@ export function createAirInputBridge(options = {}) {
 
   // ---- 滚轮 ----
   function handleWheel(norm) {
+    lastFocusModality = 'pointer';
     const resolved = resolveHit(norm);
     const hit = resolved.hit;
     const x = resolved.x;
@@ -2381,10 +2400,21 @@ export function createAirInputBridge(options = {}) {
   // 键盘通道模态提升（M671 FV-3）：桥驱动焦点的元素首次收到非修饰键 keydown 时
   // 按 keyboard 模态补齐 :focus-visible（含文本类之外的普通按钮）。
   function promoteKeyboardModality(el) {
-    if (!el || !bridgeFocusNodes.has(el)) return;
+    if (!el || typeof el !== 'object') return;
+    if (!bridgeFocusNodes.has(el) && activeElementNode() !== el) return;
     if (lastFocusModality === 'keyboard' && hasRingPseudo(el, 'focus-visible')) return;
     lastFocusModality = 'keyboard';
-    syncFocusRingPseudos(el, 'keyboard');
+    // 外部聚焦元素（M698）：不经桥 :focus 跟踪集合，仅同步可见环；:focus-within
+    // 链由 reconcile 的 activeElement 链路维护。
+    if (bridgeFocusNodes.has(el)) {
+      syncFocusRingPseudos(el, 'keyboard');
+    } else if (!hasRingPseudo(el, 'focus-visible')) {
+      setPseudo(el, 'focus-visible', true);
+      bridgeVisibleNodes.add(el);
+    } else {
+      bridgeVisibleNodes.add(el);
+    }
+    syncFocusObserver();
   }
 
   function isRadioArrowKey(key) {
@@ -2420,6 +2450,7 @@ export function createAirInputBridge(options = {}) {
   }
 
   function handleKey(norm, phase) {
+    if (phase === 'keydown') lastFocusModality = 'keyboard';
     const active = activeElementNode();
     const activeFocusable = !!(active
       && active !== doc.body
