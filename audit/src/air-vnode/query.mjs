@@ -425,8 +425,13 @@ function splitTopLevel(text, sep) {
   out.push(cur);
   return out;
 }
+/** DOMString 转换（WebIDL）：null→"null"、undefined→"undefined"，不匹配而非空选择器抛错。 */
+function toSelectorString(selector) {
+  if (typeof selector === 'symbol') throw new SelectorSyntaxError('selector must not be a Symbol', selector);
+  return String(selector);
+}
 export function parseSelectorGroup(selector) {
-  const s = String(selector == null ? '' : selector).trim();
+  const s = toSelectorString(selector).trim();
   if (!s) throw new SelectorSyntaxError('selector must not be empty', selector);
   return splitTopLevel(s, ',').map((part) => {
     const t = part.trim();
@@ -488,7 +493,7 @@ function compileIdList(groups) {
   return ids.length ? ids : null;
 }
 export function compileSelector(selector) {
-  const key = String(selector == null ? '' : selector);
+  const key = toSelectorString(selector);
   const cached = COMPILED_SELECTOR_CACHE.get(key);
   if (cached) return cached;
   let groups;
@@ -1095,6 +1100,13 @@ export function queryOne(root, selector, includeRoot) {
   if (compiled.idList && compiled.idList.length === 1 && isDocumentScope(root, includeRoot)) {
     return queryDocumentById(root, compiled.idList[0]);
   }
+  if (compiled.idList && compiled.idList.length > 1) {
+    // 文档级 id 列表的 querySelector 取树序首个命中（不得按选择器列表序走 id 索引）。
+    for (const el of collectElements(root, includeRoot)) {
+      if (compiled.idList.includes(readAttr(el, 'id'))) return el;
+    }
+    return null;
+  }
   const groups = compiled.groups;
   for (const el of collectElements(root, includeRoot)) {
     if (matchesAnyGroup(el, groups, root)) return el;
@@ -1102,12 +1114,33 @@ export function queryOne(root, selector, includeRoot) {
   return null;
 }
 export function matchesElement(el, selector, scopeRoot = el) {
+  if (!isElement(el)) {
+    // 非元素恒不匹配；选择器仍须求值以便无效语法抛错（与 DOM 一致）。
+    compileSelector(selector);
+    return false;
+  }
   const compiled = compileSelector(selector);
   if (compiled.idList) {
-    if (!isElement(el)) return false;
     const id = readAttr(el, 'id');
     return compiled.idList.includes(id);
   }
   return matchesAnyGroup(el, compiled.groups, scopeRoot);
+}
+/** closest 助手（nodes.mjs 调用）：自 el 起沿祖先链逐个以元素自身为作用域求值
+ *  matches —— 规范的 :scope 指向被测元素而非调用起点（el.closest(':scope') 命中起点自身，
+ *  祖先候选的 :scope 亦为该祖先）；选择器预编译一次，无效语法在遍历前抛错，
+ *  与 Element.matches 对同一选择器的抛错口径一致。 */
+export function closestMatch(el, selector) {
+  const compiled = compileSelector(selector);
+  let cur = el;
+  while (cur && cur.nodeType === 1) {
+    if (compiled.idList) {
+      if (compiled.idList.includes(readAttr(cur, 'id'))) return cur;
+    } else if (matchesAnyGroup(cur, compiled.groups, cur)) {
+      return cur;
+    }
+    cur = cur.parentNode;
+  }
+  return null;
 }
 export { STRUCTURAL_PSEUDOS, STATE_PSEUDOS };
