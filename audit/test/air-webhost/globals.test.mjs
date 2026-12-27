@@ -1256,3 +1256,74 @@ test('M787: dispose disconnects ResizeObservers and suppresses pending reports',
   assert.doesNotThrow(() => ro.unobserve(app));
   assert.doesNotThrow(() => ro.disconnect());
 });
+
+test('M787: disconnect then re-observe resumes virtual size-change reporting', async () => {
+  const doc = buildDocumentFromHtml('<html><body><div id="app"></div></body></html>');
+  const host = createAirWebHost({ doc, viewport: { width: 800, height: 600, dpr: 1 } });
+  const win = host.window;
+  const app = doc.getElementById('app');
+  let width = 100;
+  let height = 100;
+  app.getBoundingClientRect = () => ({
+    x: 0, y: 0, top: 0, left: 0, right: width, bottom: height, width, height,
+  });
+
+  const calls = [];
+  const ro = new win.ResizeObserver((entries) => {
+    calls.push(entries.map((e) => [e.contentRect.width, e.contentRect.height]));
+  });
+  ro.observe(app);
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.deepEqual(calls, [[[100, 100]]]);
+
+  ro.disconnect();
+  width = 150;
+  height = 150;
+  host.resize({ width: 150, height: 150, dpr: 1 });
+  assert.deepEqual(calls, [[[100, 100]]], 'disconnected observer stays silent');
+
+  ro.observe(app);
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.deepEqual(calls, [[[100, 100]], [[150, 150]]], 're-observe delivers a fresh initial entry');
+
+  width = 200;
+  height = 200;
+  host.resize({ width: 200, height: 200, dpr: 1 });
+  assert.deepEqual(
+    calls,
+    [[[100, 100]], [[150, 150]], [[200, 200]]],
+    'host resize after re-observe reports again (M787 r1 P1)',
+  );
+
+  ro.disconnect();
+  host.dispose();
+});
+
+test('M787: host resize before the initial microtask does not double-report the same size', async () => {
+  const doc = buildDocumentFromHtml('<html><body><div id="app"></div></body></html>');
+  const host = createAirWebHost({ doc, viewport: { width: 800, height: 600, dpr: 1 } });
+  const win = host.window;
+  const app = doc.getElementById('app');
+  let width = 100;
+  let height = 100;
+  app.getBoundingClientRect = () => ({
+    x: 0, y: 0, top: 0, left: 0, right: width, bottom: height, width, height,
+  });
+
+  const calls = [];
+  const ro = new win.ResizeObserver((entries) => {
+    calls.push(entries.map((e) => [e.contentRect.width, e.contentRect.height]));
+  });
+  ro.observe(app);
+  width = 200;
+  height = 200;
+  host.resize({ width: 200, height: 200, dpr: 1 });
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.deepEqual(calls, [[[200, 200]]], 'resize-time entry alone, no duplicate pending initial');
+
+  ro.disconnect();
+  host.dispose();
+});

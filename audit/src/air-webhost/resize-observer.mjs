@@ -169,6 +169,7 @@ export function createResizeObserverService(options = {}) {
       }
       if (isHostDisposed()) return;
       this._disconnected = false;
+      active.add(this);
       if (this._nativeTargets.has(target) || this._virtualTargets.has(target) || this._virtualOverflow.has(target)) {
         return;
       }
@@ -222,6 +223,7 @@ export function createResizeObserverService(options = {}) {
           last.height = size.height;
           last.left = size.left;
           last.top = size.top;
+          last.pending = false;
           changed.push(virtualEntry(target, size));
         }
       }
