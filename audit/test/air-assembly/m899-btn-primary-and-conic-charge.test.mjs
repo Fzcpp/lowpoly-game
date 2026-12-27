@@ -18,6 +18,7 @@ import assert from 'node:assert/strict';
 import { RENDER_KIND } from '../../src/air-contracts/instance-layout.mjs';
 import { createAir1RuntimeAssembly } from '../../src/air-assembly/assembly.mjs';
 import {
+  CONIC_PAINT_UNSUPPORTED_TYPE,
   adaptBackgroundLayersForPaint,
   attachConicParamsToLayers,
 } from '../../src/air-assembly/background-layers-adapter.mjs';
@@ -200,6 +201,98 @@ test('M899 adapter leaves non-conic lists by reference even when vars are suppli
   const list = [linear];
   assert.equal(adaptBackgroundLayersForPaint(list, new Map([['--charge', '40%']])), list);
   assert.equal(attachConicParamsToLayers(list, { '--charge': '40%' }), list);
+});
+
+// P2-1 (rev-m899-r1): the conic-stamp path must keep the module's
+// never-throws contract on hostile shapes — (1) a throwing index getter
+// before a conic layer (ensureOut must not re-read it), (2) a throwing
+// stops element / color-channel getter inside a conic gradient. Mirrors
+// the m724 hostile probes, extended through both adapter entry points.
+
+test('M899-r2 attachConicParamsToLayers never throws on a throwing index getter before a conic marker', () => {
+  const hostile = [];
+  Object.defineProperty(hostile, '0', {
+    configurable: true,
+    get() { throw new Error('boom0'); },
+  });
+  hostile[1] = {
+    type: 'conic-gradient',
+    gradient: { type: 'conic', stops: [{ color: { r: 1, g: 0, b: 0, a: 1 }, position: '40%' }] },
+  };
+
+  const stamped = attachConicParamsToLayers(hostile);
+  assert.equal(stamped.length, 2, 'hostile index keeps its slot instead of truncating');
+  assert.deepEqual(stamped[0], { type: CONIC_PAINT_UNSUPPORTED_TYPE, gradient: null });
+  assert.equal(stamped[1].type, CONIC_PAINT_UNSUPPORTED_TYPE);
+  assert.deepEqual(stamped[1].conicStops.map((s) => s.offset), [0.4]);
+  assert.equal(stamped[1].conicResolved, true);
+
+  // Same shape through the frame-path entry point.
+  const hostileGradient = [];
+  Object.defineProperty(hostileGradient, '0', {
+    configurable: true,
+    get() { throw new Error('boom0'); },
+  });
+  hostileGradient[1] = {
+    type: 'gradient',
+    gradient: { type: 'conic', stops: [{ color: { r: 1, g: 0, b: 0, a: 1 }, position: '40%' }] },
+  };
+  const adapted = adaptBackgroundLayersForPaint(hostileGradient);
+  assert.equal(adapted.length, 2);
+  assert.deepEqual(adapted[0], { type: CONIC_PAINT_UNSUPPORTED_TYPE, gradient: null });
+  assert.deepEqual(adapted[1].conicStops.map((s) => s.offset), [0.4]);
+});
+
+test('M899-r2 adapter never throws on a throwing stops element getter (conicStops degrade per-stop)', () => {
+  const stops = [];
+  Object.defineProperty(stops, '0', {
+    configurable: true,
+    get() { throw new Error('boomstop'); },
+  });
+  stops[1] = { color: { r: 0, g: 0, b: 1, a: 1 }, position: '50%' };
+  const layer = { type: 'gradient', gradient: { type: 'conic', stops } };
+
+  const adapted = adaptBackgroundLayersForPaint([layer]);
+  assert.equal(adapted[0].type, CONIC_PAINT_UNSUPPORTED_TYPE);
+  assert.equal(adapted[0].conicStops.length, 2);
+  assert.deepEqual(adapted[0].conicStops[0], { offset: null, color: [0, 0, 0, 1] }, 'unreadable stop degrades, index kept');
+  assert.deepEqual(adapted[0].conicStops[1], { offset: 0.5, color: [0, 0, 1, 1] }, 'readable sibling still stamps');
+  assert.equal(adapted[0].conicResolved, true);
+
+  const stamped = attachConicParamsToLayers([{ type: 'conic-gradient', gradient: layer.gradient }]);
+  assert.equal(stamped[0].conicStops.length, 2);
+  assert.deepEqual(stamped[0].conicStops[0], { offset: null, color: [0, 0, 0, 1] });
+  assert.equal(stamped[0].conicStops[1].offset, 0.5);
+});
+
+test('M899-r2 adapter never throws on throwing stop-color channels or a throwing layer spread', () => {
+  const colorHostile = {
+    type: 'conic-gradient',
+    gradient: {
+      type: 'conic',
+      stops: [{
+        color: { get r() { throw new Error('boomcolor'); }, g: 0, b: 0, a: 1 },
+        position: '25%',
+      }],
+    },
+  };
+  const stampedColor = attachConicParamsToLayers([colorHostile]);
+  assert.equal(stampedColor[0].conicStops[0].offset, 0.25);
+  assert.deepEqual(stampedColor[0].conicStops[0].color, [0, 0, 0, 1], 'throwing channel falls back, others still read');
+
+  const spreadHostile = {
+    type: 'conic-gradient',
+    gradient: { type: 'conic', stops: [{ color: { r: 1, g: 0, b: 0, a: 1 }, position: '10%' }] },
+  };
+  Object.defineProperty(spreadHostile, 'extra', {
+    enumerable: true,
+    configurable: true,
+    get() { throw new Error('boomspread'); },
+  });
+  const stampedSpread = attachConicParamsToLayers([spreadHostile]);
+  assert.equal(stampedSpread[0].type, CONIC_PAINT_UNSUPPORTED_TYPE);
+  assert.deepEqual(stampedSpread[0].conicStops.map((s) => s.offset), [0.1]);
+  assert.deepEqual(stampedSpread[0].conicStops[0].color, [1, 0, 0, 1]);
 });
 
 // ---------------------------------------------------------------------------

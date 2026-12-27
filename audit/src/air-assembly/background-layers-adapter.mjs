@@ -31,7 +31,12 @@
  *   null extras, index reads that throw before the first rewrite still
  *   preserve entry indexes, and a list whose `length` cannot be read
  *   collapses to a single marker entry instead of passing its layers
- *   through unadapted.
+ *   through unadapted. The M899 conic-stamp path (`attachConicParamsToLayers`)
+ *   honors the same contract (P2-1): prior hostile slots fill with the safe
+ *   marker instead of being re-read, stops/colors are read per element via
+ *   safeGet (a throwing element/channel degrades that stop only), the layer
+ *   spread is guarded, and the entry point itself is wrapped so nothing
+ *   propagates into the frame path.
  * - `adaptBoxExtrasForPaint` applies the same guard to a BoxExtras record's
  *   `backgroundLayers` (and its `background_layers` alias, including when
  *   the primary field is present but null): the render plan
@@ -172,8 +177,10 @@ function concreteConicStopOffset(stop, vars) {
     if (typeof candidate === 'number') return Number.isFinite(candidate) ? candidate : null;
     if (typeof candidate === 'string') return fromToken(candidate);
     if (candidate && typeof candidate === 'object') {
-      const value = candidate.value;
-      const unit = typeof candidate.unit === 'string' ? candidate.unit.toLowerCase() : null;
+      const valueRead = safeGet(candidate, 'value');
+      const unitRead = safeGet(candidate, 'unit');
+      const value = valueRead.ok ? valueRead.value : undefined;
+      const unit = unitRead.ok && typeof unitRead.value === 'string' ? unitRead.value.toLowerCase() : null;
       if (typeof value !== 'number' || !Number.isFinite(value) || unit === null) return null;
       if (unit === '%') return value / 100;
       if (unit === 'deg') return value / 360;
@@ -193,18 +200,54 @@ function concreteConicStopOffset(stop, vars) {
   return null;
 }
 
+function safeStopsLength(stops) {
+  try {
+    const len = stops.length;
+    return typeof len === 'number' && Number.isFinite(len) && len > 0 ? len : 0;
+  } catch {
+    return 0;
+  }
+}
+
 function conicStopOffsets(gradient, vars) {
   const stops = safeGet(gradient, 'stops');
-  if (!stops.ok || !Array.isArray(stops.value)) return [];
+  if (!stops.ok || !safeIsArray(stops.value)) return [];
+  const list = stops.value;
   const offsets = [];
-  for (const stop of stops.value) {
-    if (!stop || typeof stop !== 'object') {
+  for (let index = 0; index < safeStopsLength(list); index += 1) {
+    const read = safeGet(list, index);
+    if (!read.ok || !read.value || typeof read.value !== 'object') {
       offsets.push(null);
       continue;
     }
-    offsets.push(concreteConicStopOffset(stop, vars));
+    offsets.push(concreteConicStopOffset(read.value, vars));
   }
   return offsets;
+}
+
+function conicStopColor(stop) {
+  let color = [0, 0, 0, 1];
+  if (!stop || typeof stop !== 'object') return color;
+  const colorRead = safeGet(stop, 'color');
+  const raw = colorRead.ok ? colorRead.value : null;
+  if (raw && typeof raw === 'object') {
+    const channel = (value, fallback) => {
+      const n = typeof value === 'number' ? value : Number(value);
+      if (!Number.isFinite(n)) return fallback;
+      return Math.min(1, Math.max(0, n));
+    };
+    const r = safeGet(raw, 'r');
+    const g = safeGet(raw, 'g');
+    const b = safeGet(raw, 'b');
+    const a = safeGet(raw, 'a');
+    color = [
+      r.ok ? channel(r.value, 0) : 0,
+      g.ok ? channel(g.value, 0) : 0,
+      b.ok ? channel(b.value, 0) : 0,
+      a.ok ? channel(a.value, 1) : 1,
+    ];
+  }
+  return color;
 }
 
 /**
@@ -226,6 +269,14 @@ function conicStopOffsets(gradient, vars) {
  * @returns {Array<object>|*}
  */
 export function attachConicParamsToLayers(layers, vars) {
+  try {
+    return attachConicParamsToLayersInner(layers, vars);
+  } catch {
+    return layers;
+  }
+}
+
+function attachConicParamsToLayersInner(layers, vars) {
   if (!safeIsArray(layers)) return layers;
   let length;
   try {
@@ -233,19 +284,21 @@ export function attachConicParamsToLayers(layers, vars) {
   } catch {
     return layers;
   }
+  if (typeof length !== 'number' || !Number.isFinite(length) || length < 0) return layers;
   let out = null;
   const ensureOut = (upto) => {
     if (out !== null) return;
     out = [];
     for (let j = 0; j < upto; j += 1) {
       const prior = safeGet(layers, j);
-      out.push(prior.ok ? prior.value : layers[j]);
+      out.push(prior.ok ? prior.value : { type: CONIC_PAINT_UNSUPPORTED_TYPE, gradient: null });
     }
   };
   for (let i = 0; i < length; i += 1) {
     const read = safeGet(layers, i);
     if (!read.ok) {
-      if (out !== null) out.push(null);
+      ensureOut(i);
+      out.push({ type: CONIC_PAINT_UNSUPPORTED_TYPE, gradient: null });
       continue;
     }
     const layer = read.value;
@@ -253,56 +306,61 @@ export function attachConicParamsToLayers(layers, vars) {
       if (out !== null) out.push(layer);
       continue;
     }
-    const type = safeGet(layer, 'type').value;
-    const gradient = safeGet(layer, 'gradient').value;
-    const isMarker = type === CONIC_PAINT_UNSUPPORTED_TYPE;
-    const isConicGradient = type === 'gradient' && gradient && typeof gradient === 'object'
-      && ['type', 'kind', 'gradientType'].some((field) => {
-        const value = safeGet(gradient, field).value;
-        return typeof value === 'string' && value.trim().toLowerCase() === 'conic';
-      });
-    if (!isMarker && !isConicGradient) {
-      if (out !== null) out.push(layer);
-      continue;
-    }
-    if (!gradient || typeof gradient !== 'object') {
-      if (out !== null) out.push(layer);
-      continue;
-    }
-    const offsets = conicStopOffsets(gradient, vars);
-    const stopsRaw = safeGet(gradient, 'stops');
-    const rawStops = stopsRaw.ok && Array.isArray(stopsRaw.value) ? stopsRaw.value : [];
-    const conicStops = offsets.map((offset, index) => {
-      const stop = rawStops[index];
-      let color = [0, 0, 0, 1];
-      if (stop && typeof stop === 'object') {
-        const raw = safeGet(stop, 'color').value;
-        if (raw && typeof raw === 'object') {
-          const channel = (value, fallback) => {
-            const n = typeof value === 'number' ? value : Number(value);
-            if (!Number.isFinite(n)) return fallback;
-            return Math.min(1, Math.max(0, n));
-          };
-          color = [
-            channel(raw.r, 0),
-            channel(raw.g, 0),
-            channel(raw.b, 0),
-            channel(raw.a, 1),
-          ];
-        }
+    // One hostile layer must not abort the stamp for its siblings: degrade
+    // that entry to the unsupported marker and keep scanning (index kept).
+    try {
+      const typeRead = safeGet(layer, 'type');
+      const gradientRead = safeGet(layer, 'gradient');
+      const type = typeRead.ok ? typeRead.value : undefined;
+      const gradient = gradientRead.ok ? gradientRead.value : null;
+      const isMarker = type === CONIC_PAINT_UNSUPPORTED_TYPE;
+      const isConicGradient = type === 'gradient' && gradient && typeof gradient === 'object'
+        && GRADIENT_KIND_FIELDS.some((field) => {
+          const valueRead = safeGet(gradient, field);
+          const value = valueRead.ok ? valueRead.value : undefined;
+          return isConicKindValue(value);
+        });
+      if (!isMarker && !isConicGradient) {
+        if (out !== null) out.push(layer);
+        continue;
       }
-      return { offset, color };
-    });
-    if (conicStops.length === 0) {
-      if (out !== null) out.push(layer);
-      continue;
+      if (!gradient || typeof gradient !== 'object') {
+        if (out !== null) out.push(layer);
+        continue;
+      }
+      const offsets = conicStopOffsets(gradient, vars);
+      const stopsRead = safeGet(gradient, 'stops');
+      const rawStops = stopsRead.ok && safeIsArray(stopsRead.value) ? stopsRead.value : [];
+      const conicStops = offsets.map((offset, index) => {
+        const stopRead = safeGet(rawStops, index);
+        const stop = stopRead.ok ? stopRead.value : null;
+        return { offset, color: conicStopColor(stop) };
+      });
+      if (conicStops.length === 0) {
+        if (out !== null) out.push(layer);
+        continue;
+      }
+      ensureOut(i);
+      let stamped;
+      try {
+        stamped = {
+          ...layer,
+          conicStops,
+          ...(offsets.some((offset) => offset !== null) ? { conicResolved: true } : {}),
+        };
+      } catch {
+        stamped = {
+          type: CONIC_PAINT_UNSUPPORTED_TYPE,
+          gradient,
+          conicStops,
+          ...(offsets.some((offset) => offset !== null) ? { conicResolved: true } : {}),
+        };
+      }
+      out.push(stamped);
+    } catch {
+      ensureOut(i);
+      out.push({ type: CONIC_PAINT_UNSUPPORTED_TYPE, gradient: null });
     }
-    ensureOut(i);
-    out.push({
-      ...layer,
-      conicStops,
-      ...(offsets.some((offset) => offset !== null) ? { conicResolved: true } : {}),
-    });
   }
   return out === null ? layers : out;
 }
