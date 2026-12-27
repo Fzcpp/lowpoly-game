@@ -1,5 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import vm from 'node:vm';
+
+import { createAirWebHost } from '../../src/air-webhost/index.mjs';
 
 import {
   DEFAULT_RESOURCE_CONCURRENCY,
@@ -324,6 +327,7 @@ test('usedFamilies, families, filter, and skipUnreferenced options filter unused
   assert.deepEqual(used.map((f) => f.family), ['Microsoft YaHei', 'Segoe UI', 'Segoe UI']);
   assert.equal(used.length, 3);
   assert.equal(used.skipped.filter((s) => s.reason === 'unreferenced-family').length, 4);
+  assert.equal(used.failed, 0, 'usedFamilies-filtered faces are skips, not failures');
   // msyh.ttc + segoeui.ttf + segoeuib.ttf = 3 distinct files fetched, zero SimHei/Bahnschrift/Consolas files.
   assert.deepEqual(fetched.sort(), [
     'https://games.test/fonts/msyh.ttc',
@@ -473,7 +477,11 @@ test('legacy createResourceLoader behavior preserved: precedence, return types, 
   assert.deepEqual(Array.from(await scriptOnly.loadScriptBytes('u')), [77]);
   const textOnly = createResourceLoader({ fetchText: () => 'var ok = 1;' });
   assert.ok(textOnly.hasAnyLoader());
-  assert.equal(new TextDecoder().decode(await textOnly.loadScriptBytes('u')), 'var ok = 1;');
+  // Base contract: fetchText-sourced script data stays a string end-to-end
+  // (`loadedValueToScriptData` returns strings unchanged); callers decode it.
+  const textScript = await textOnly.loadScriptBytes('u');
+  assert.equal(typeof textScript, 'string');
+  assert.equal(textScript, 'var ok = 1;');
   assert.equal(await textOnly.fetchText('u'), 'var ok = 1;');
 
   const noLoader = createResourceLoader({});
@@ -516,3 +524,271 @@ test('legacy createResourceLoader behavior preserved: precedence, return types, 
 function nonLoaderCall(loader) {
   return loader.fetchBytes('https://x.test/403.ttf');
 }
+
+// ---------------------------------------------------------------------------
+// M950 r1 review regressions (P1-1 / P1-2 / P1-3 / P2-1 / P2-2 / P2-3)
+// ---------------------------------------------------------------------------
+
+const WASM_ANSWER = Uint8Array.from([
+  0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+  0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7f,
+  0x03, 0x02, 0x01, 0x00,
+  0x07, 0x0a, 0x01, 0x06, 0x61, 0x6e, 0x73, 0x77, 0x65, 0x72, 0x00, 0x00,
+  0x0a, 0x06, 0x01, 0x04, 0x00, 0x41, 0x2a, 0x0b,
+]);
+
+function wasmResponse(bytes) {
+  const copy = new Uint8Array(bytes.length);
+  copy.set(bytes);
+  return {
+    ok: true,
+    status: 200,
+    headers: { get: (k) => (String(k).toLowerCase() === 'content-type' ? 'application/wasm' : null) },
+    arrayBuffer: () => Promise.resolve(copy.buffer),
+    text: () => Promise.resolve(''),
+  };
+}
+
+test('P1-1: loader.loadScriptBytes preserves Response Content-Type so Wasm source imports work through boot wiring', async () => {
+  const loader = createResourceLoader({ fetchBytes: async () => wasmResponse(WASM_ANSWER) });
+  const direct = await loader.loadScriptBytes('https://example.com/app/wasm-binary');
+  assert.equal(typeof direct.arrayBuffer, 'function', 'Response-like passes through untouched (base contract)');
+  assert.equal(direct.headers.get('content-type'), 'application/wasm');
+
+  const doc = buildDocumentFromHtml(
+    '<!DOCTYPE html><html><head></head><body>'
+      + '<script type="module">'
+      + 'window.__p = import.source("./wasm-binary");'
+      + 'window.__p.then((m) => { window.__answer = WebAssembly.Module.exports(m)[0].name; }, (e) => { window.__answer = "err:" + e.message; });'
+      + 'export const v = 1;'
+      + '</script></body></html>',
+  );
+  const host = createAirWebHost({ doc, viewport: { width: 800, height: 600, dpr: 1 }, baseUrl: 'https://example.com/app/index.html' });
+  const context = vm.createContext(host.window);
+  const evaluator = (code, _ctx, meta) => vm.runInContext(code, context, { filename: meta && meta.moduleUrl ? meta.moduleUrl : undefined });
+  try {
+    const summary = await host.runScripts({
+      evaluator,
+      loadBytes: (url, meta) => loader.loadScriptBytes(url, meta),
+    });
+    assert.equal(summary.failed, 0, JSON.stringify(summary.errors));
+    await tick(10);
+    assert.equal(host.window.__answer, 'answer');
+  } finally {
+    host.dispose();
+  }
+});
+
+test('P1-2: legacy precedence/return shapes match base exactly (fetchText never falls back to loadScriptBytes; strings stay strings)', async () => {
+  // only loadScriptBytes: fetchText must reject and never call it (base behavior)
+  let scriptCalls = 0;
+  const scriptOnly = createResourceLoader({
+    loadScriptBytes: async () => { scriptCalls += 1; return new Uint8Array([65]); },
+  });
+  await assert.rejects(scriptOnly.fetchText('https://x.test/only-script'), /no fetchText\/fetchBytes\/env\.fetch loader available/);
+  assert.equal(scriptCalls, 0);
+  // ...while fetchBytes/loadScriptBytes do use it (base precedence)
+  assert.deepEqual(Array.from(await scriptOnly.fetchBytes('https://x.test/a')), [65]);
+  assert.deepEqual(Array.from(await scriptOnly.loadScriptBytes('https://x.test/a')), [65]);
+  assert.equal(scriptCalls, 2);
+
+  // only fetchText (strings): fetchBytes/loadScriptBytes return the string unchanged
+  const textOnly = createResourceLoader({ fetchText: async () => 'var x = 1;' });
+  const b = await textOnly.fetchBytes('u');
+  assert.equal(typeof b, 'string');
+  assert.equal(b, 'var x = 1;');
+  const s = await textOnly.loadScriptBytes('u2');
+  assert.equal(typeof s, 'string');
+  assert.equal(s, 'var x = 1;');
+  assert.equal(await textOnly.fetchText('u'), 'var x = 1;');
+
+  // only fetchBytes returning Response-like: loadScriptBytes passes it through
+  const resp = wasmResponse(WASM_ANSWER);
+  const bytesOnly = createResourceLoader({ fetchBytes: async () => resp });
+  assert.equal(await bytesOnly.loadScriptBytes('https://x.test/w'), resp);
+  assert.equal(await bytesOnly.fetchBytes('https://x.test/w2'), resp);
+  // fetchText decodes the same Response body to text (base loadedValueToText path)
+  const asResp = createResourceLoader({ fetchBytes: async () => okResponse(new Uint8Array([104, 105])) });
+  assert.equal(await asResp.fetchText('https://x.test/t'), 'hi');
+});
+
+test('P1-3 + P2-2: loadFontFaces forwards resolveStyle/getStyle/resolveFontFamily; generic-only doc with skipUnreferenced loads nothing', async () => {
+  const fetched = [];
+  const fetchBytes = async (url) => { fetched.push(url); return new Uint8Array([1]); };
+  const manifest = [
+    { family: 'Segoe UI', file: 'segoeui.ttf' },
+    { family: 'SimHei', file: 'simhei.ttf' },
+  ];
+
+  const doc = buildDocumentFromHtml('<html><body><div id="d">hello</div></body></html>');
+  const segoeOnly = await loadFontFaces(manifest, {
+    fetchBytes,
+    baseUrl: BASE,
+    skipUnreferenced: true,
+    doc,
+    resolveStyle: (el) => (el.id === 'd' ? { fontFamily: 'Segoe UI' } : null),
+    cache: false,
+  });
+  assert.deepEqual(segoeOnly.map((f) => f.family), ['Segoe UI']);
+  assert.deepEqual(fetched, ['https://games.test/fonts/segoeui.ttf']);
+  assert.equal(segoeOnly.skipped.length, 1);
+  assert.equal(segoeOnly.skipped[0].reason, 'unreferenced-family');
+  assert.equal(segoeOnly.failed, 0);
+
+  // getStyle alias forwards too
+  fetched.length = 0;
+  const viaGetStyle = await loadFontFaces(manifest, {
+    fetchBytes,
+    baseUrl: BASE,
+    skipUnreferenced: true,
+    doc,
+    getStyle: (el) => (el.id === 'd' ? { fontFamily: 'SimHei' } : null),
+    cache: false,
+  });
+  assert.deepEqual(viaGetStyle.map((f) => f.family), ['SimHei']);
+
+  // resolveFontFamily hook forwards too
+  fetched.length = 0;
+  const viaHook = await loadFontFaces(manifest, {
+    fetchBytes,
+    baseUrl: BASE,
+    skipUnreferenced: true,
+    doc,
+    resolveFontFamily: (el) => (el.id === 'd' ? 'Segoe UI' : null),
+    cache: false,
+  });
+  assert.deepEqual(viaHook.map((f) => f.family), ['Segoe UI']);
+
+  // P2-2: generic-only page + skipUnreferenced => zero custom fonts fetched
+  fetched.length = 0;
+  const genericDoc = buildDocumentFromHtml('<html><body><div style="font-family: sans-serif">plain</div></body></html>');
+  const genericOnly = await loadFontFaces(manifest, {
+    fetchBytes,
+    baseUrl: BASE,
+    skipUnreferenced: true,
+    doc: genericDoc,
+    cache: false,
+  });
+  assert.equal(genericOnly.length, 0);
+  assert.equal(fetched.length, 0, 'no font URL fetched for generic-only page');
+  assert.equal(genericOnly.skipped.length, 2);
+  assert.ok(genericOnly.skipped.every((x) => x.reason === 'unreferenced-family'));
+
+  // filterFontFaceDescriptors directly: empty derived set with skipFlag filters all
+  assert.equal(filterFontFaceDescriptors(manifest, { skipUnreferenced: true, doc: genericDoc }).length, 0);
+});
+
+test('P2-1: maxBytes enforced per caller (cache hit, dedup, descriptor-vs-batch minimum) for fonts and loader', async () => {
+  // --- fonts: cache hit respects stricter later limit ---
+  let fontCalls = 0;
+  const bigBytes = new Uint8Array(2048);
+  const fontFetch = async () => { fontCalls += 1; return okResponse(bigBytes); };
+  const entry = [{ family: 'Big', url: 'https://cdn.test/big.ttf' }];
+  const firstLoad = await loadFontFaces(entry, { fetch: fontFetch, maxBytes: 10000 });
+  assert.equal(firstLoad.length, 1);
+  assert.equal(fontCalls, 1);
+  const cachedStrict = await loadFontFaces(entry, { fetch: fontFetch, maxBytes: 100 });
+  assert.equal(cachedStrict.length, 0, 'cache hit must still enforce current caller maxBytes');
+  assert.equal(cachedStrict.failed, 1);
+  assert.equal(cachedStrict.skipped[0].reason, 'too-large');
+  assert.equal(cachedStrict.errors[0].code, 'RESOURCE_TOO_LARGE');
+  assert.equal(cachedStrict.errors[0].maxBytes, 100);
+  assert.equal(fontCalls, 1, 'served from cache, no second fetch');
+
+  // --- fonts: descriptor maxBytes larger than batch maxBytes => batch (minimum) wins ---
+  const descLoose = await loadFontFaces(
+    [{ family: 'Big2', url: 'https://cdn.test/big2.ttf', maxBytes: 999999 }],
+    { fetch: fontFetch, maxBytes: 100, cache: false },
+  );
+  assert.equal(descLoose.length, 0);
+  assert.equal(descLoose.errors[0].maxBytes, 100);
+
+  // --- fonts: concurrent same-URL with different limits: strict caller fails, loose succeeds ---
+  const concurrent = await loadFontFaces(
+    [
+      { family: 'Loose', url: 'https://cdn.test/shared.ttf', maxBytes: 10000 },
+      { family: 'Strict', url: 'https://cdn.test/shared.ttf', maxBytes: 100 },
+    ],
+    { fetch: fontFetch, cache: false },
+  );
+  assert.deepEqual(concurrent.map((f) => f.family), ['Loose']);
+  assert.equal(concurrent.failed, 1);
+  assert.equal(fontCalls, 3, 'one shared fetch for the concurrent pair (big, big2, shared)');
+
+  // --- loader: concurrent fetchBytes with different meta limits ---
+  const loader = createResourceLoader({ fetchBytes: async () => new Uint8Array(10) });
+  const settled = await Promise.allSettled([
+    loader.fetchBytes('https://cdn.test/ten', { maxBytes: 1000 }),
+    loader.fetchBytes('https://cdn.test/ten', { maxBytes: 1 }),
+  ]);
+  assert.equal(settled[0].status, 'fulfilled');
+  assert.equal(settled[1].status, 'rejected');
+  assert.equal(settled[1].reason.code, 'RESOURCE_TOO_LARGE');
+  assert.equal(settled[1].reason.maxBytes, 1);
+
+  // loader config maxBytes also applies per caller
+  const capped = createResourceLoader({ fetchBytes: async () => new Uint8Array(50), maxBytes: 10 });
+  await assert.rejects(capped.fetchBytes('https://cdn.test/fifty'), (err) => err && err.code === 'RESOURCE_TOO_LARGE' && err.maxBytes === 10);
+});
+
+test('P2-3: errors stay in descriptor order aligned with skipped; filter-only skips labeled filtered-out; diagnostics consistent', async () => {
+  // Deferred failures completing out of order must still report in index order.
+  const gates = new Map();
+  const fetchBytes = (url) => {
+    const d = deferred();
+    gates.set(url, d);
+    return d.promise;
+  };
+  const batch = loadFontFaces(
+    [
+      { family: 'SlowFail0', url: 'https://cdn.test/s0.ttf' },
+      { family: 'FastFail1', url: 'https://cdn.test/s1.ttf' },
+      { family: 'Good2', url: 'https://cdn.test/g2.ttf' },
+    ],
+    { fetchBytes, cache: false },
+  );
+  await tick(20);
+  gates.get('https://cdn.test/s1.ttf').reject(new Error('fail-1'));
+  await tick(4);
+  gates.get('https://cdn.test/s0.ttf').reject(new Error('fail-0'));
+  gates.get('https://cdn.test/g2.ttf').resolve(new Uint8Array([9]));
+  const faces = await batch;
+  assert.deepEqual(faces.map((f) => f.family), ['Good2']);
+  assert.equal(faces.failed, 2);
+  assert.deepEqual(faces.skipped.map((x) => x.index), [0, 1]);
+  assert.deepEqual(faces.errors.map((e) => e.message), ['fail-0', 'fail-1']);
+  assert.equal(faces.errors[0], faces.skipped[0].error);
+  assert.equal(faces.errors[1], faces.skipped[1].error);
+
+  // Custom filter without usedFamilies/skipUnreferenced => reason filtered-out, not unreferenced-family
+  const filteredOnly = await loadFontFaces(
+    [
+      { family: 'KeepMe', url: 'https://cdn.test/keep.ttf' },
+      { family: 'DropMe', url: 'https://cdn.test/drop.ttf' },
+    ],
+    { fetchBytes: async () => new Uint8Array([1]), filter: (face) => face.family === 'KeepMe', cache: false },
+  );
+  assert.deepEqual(filteredOnly.map((f) => f.family), ['KeepMe']);
+  assert.equal(filteredOnly.skipped.length, 1);
+  assert.equal(filteredOnly.skipped[0].reason, 'filtered-out');
+  assert.equal(filteredOnly.failed, 0);
+
+  // Bare URL strings in an array are invalid descriptors (documented behavior)
+  const bareUrls = await loadFontFaces(['/a.ttf', '/b.ttf'], {
+    fetchBytes: async () => new Uint8Array([1]),
+    cache: false,
+  });
+  assert.equal(bareUrls.length, 0);
+  assert.equal(bareUrls.failed, 2);
+  assert.ok(bareUrls.skipped.every((x) => x.reason === 'invalid-entry'));
+
+  // loadImageBatch settle:false throws (as implemented and now documented)
+  await assert.rejects(
+    loadImageBatch(['https://cdn.test/missing.png'], {
+      fetchBytes: async () => { throw new Error('img boom'); },
+      settle: false,
+      cache: false,
+    }),
+    /img boom/,
+  );
+});

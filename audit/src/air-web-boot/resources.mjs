@@ -16,10 +16,14 @@
  *   are not parsed twice).
  *
  * Bounded-concurrency and lazy font-face helpers (M950):
- * - `createResourceLoader`: deduplicates concurrent identical-URL byte/script/text
- *   fetches via an in-flight Promise map cleared on settle (failures retryable),
- *   returning non-shared byte buffers per caller. Return shape and loader precedence
- *   are unchanged.
+ * - `createResourceLoader`: deduplicates concurrent identical-URL raw fetches via
+ *   an in-flight Promise map cleared on settle (failures retryable), then applies
+ *   the exact legacy precedence + `loadedValueToText` / `loadedValueToScriptData`
+ *   normalization per caller, so `Response`-like script results keep their
+ *   `Content-Type` header (Wasm source-phase imports) and string `fetchText`
+ *   results stay strings. An optional `maxBytes` cap (config `maxBytes` and/or
+ *   per-call `meta.maxBytes`, enforced per caller with the stricter limit) is the
+ *   only added failure mode.
  * - `mapWithConcurrency(items, worker, { concurrency = 6, required = false })`:
  *   bounded parallel worker pool with input-ordered results and per-item failure
  *   isolation (`{ status: 'fulfilled' | 'rejected', ... }`); `required: true`
@@ -295,7 +299,7 @@ export function createResourceLoader(config) {
   const scriptBytesFn = typeof safeGet(opts, 'loadScriptBytes') === 'function' ? safeGet(opts, 'loadScriptBytes') : null;
   const envFetchFn = env && typeof safeGet(env, 'fetch') === 'function' ? safeGet(env, 'fetch').bind(env) : null;
   const envFetch = envFetchFn ? (url, meta) => envFetchFn(url, meta) : null;
-  const maxBytes = positiveLimit(safeGet(opts, 'maxBytes'));
+  const loaderMaxBytes = positiveLimit(safeGet(opts, 'maxBytes'));
   const calls = { text: 0, bytes: 0, script: 0 };
   const inFlight = new Map();
 
@@ -303,6 +307,9 @@ export function createResourceLoader(config) {
     return Boolean(fetchTextFn || fetchBytesFn || scriptBytesFn || envFetch);
   }
 
+  // In-flight dedup applies to the raw fetcher promise only; legacy
+  // normalization (`loadedValueToText` / `loadedValueToScriptData`) runs per
+  // caller afterwards, so return types and Response pass-through match base.
   function dedup(key, produce) {
     const existing = inFlight.get(key);
     if (existing) return existing;
@@ -315,73 +322,85 @@ export function createResourceLoader(config) {
     return pending;
   }
 
-  function runTextFetch(url) {
-    if (fetchTextFn) return Promise.resolve().then(() => fetchTextFn(url)).then((v) => loadedValueToText(v, url));
-    if (fetchBytesFn) return Promise.resolve().then(() => fetchBytesFn(url)).then(async (v) => {
-      if (isResponseLike(v)) return bytesToText(await responseToBytes(v, url, maxBytes));
-      if (isBytesLike(v)) {
-        const bytes = copyToUint8Array(v);
-        assertWithinByteLimit(bytes.byteLength, url, maxBytes);
-        return bytesToText(bytes);
-      }
-      return loadedValueToText(v, url);
-    });
-    if (envFetch) return Promise.resolve().then(() => envFetch(url)).then((v) => loadedValueToText(v, url));
-    return Promise.reject(new Error(`no fetchText/fetchBytes/env.fetch loader available for ${url}`));
+  function metaMaxBytes(meta) {
+    if (!isObjectLike(meta)) return null;
+    let found = null;
+    for (const key of ['maxBytes', 'maxFontBytes']) {
+      const v = positiveLimit(safeGet(meta, key));
+      if (v !== null) found = found === null ? v : Math.min(found, v);
+    }
+    return found;
   }
 
-  function runByteFetch(url, meta, kind) {
-    const maxForMeta = (meta && positiveLimit(meta.maxBytes)) || maxBytes;
-    const produce = () => {
-      let p;
-      if (scriptBytesFn && (kind === 'script' || !fetchBytesFn)) p = Promise.resolve().then(() => scriptBytesFn(url, meta));
-      else if (fetchBytesFn) p = Promise.resolve().then(() => fetchBytesFn(url, meta));
-      else if (scriptBytesFn) p = Promise.resolve().then(() => scriptBytesFn(url, meta));
-      else if (fetchTextFn) p = Promise.resolve().then(() => fetchTextFn(url));
-      else if (envFetch) p = Promise.resolve().then(() => envFetch(url, meta));
-      else return Promise.reject(new Error(kind === 'script'
-        ? `no script loader available for ${url}`
-        : `no fetchBytes/fetchText/env.fetch loader available for ${url}`));
-      return p.then((v) => {
-        if (isResponseLike(v)) return responseToBytes(v, url, maxForMeta);
-        if (typeof v === 'string') {
-          const bytes = utf8Encode(v);
-          assertWithinByteLimit(bytes.byteLength, url, maxForMeta);
-          return bytes;
-        }
-        const copy = copyToUint8Array(v);
-        if (copy) {
-          assertWithinByteLimit(copy.byteLength, url, maxForMeta);
-          return copy;
-        }
-        loadedValueToScriptData(v, url);
-        throw new Error(`unsupported script payload for ${url}`);
-      });
-    };
-    return dedup(`${kind === 'script' ? 's' : 'b'}:${url}`, produce).then((bytes) => copyToUint8Array(bytes));
+  function effectiveLoaderMax(meta) {
+    let found = loaderMaxBytes;
+    const m = metaMaxBytes(meta);
+    if (m !== null) found = found === null ? m : Math.min(found, m);
+    return found;
+  }
+
+  // Per-caller post-normalization cap: the shared raw fetch is never aborted
+  // or rejected for another caller's stricter limit. Byte-like results are
+  // copied per caller only when the raw value came from the shared in-flight
+  // map (`shared === true`), which preserves mutation isolation without
+  // changing the single-caller legacy return value.
+  function enforceScriptByteLimit(value, url, meta, shared) {
+    const limit = effectiveLoaderMax(meta);
+    if (limit === null) return value;
+    if (typeof value === 'string') {
+      assertWithinByteLimit(utf8Encode(value).byteLength, url, limit);
+      return value;
+    }
+    if (isBytesLike(value)) {
+      const copy = copyToUint8Array(value);
+      if (copy) {
+        assertWithinByteLimit(copy.byteLength, url, limit);
+        return shared ? new Uint8Array(copy) : value;
+      }
+    }
+    return value;
+  }
+
+  function copySharedScriptValue(value) {
+    if (typeof value === 'string' || isResponseLike(value)) return value;
+    const copy = copyToUint8Array(value);
+    return copy || value;
   }
 
   async function fetchText(url) {
     calls.text += 1;
-    if (fetchTextFn || (!fetchBytesFn && !scriptBytesFn)) {
-      return dedup(`t:${url}`, () => runTextFetch(url));
-    }
-    const bytes = await runByteFetch(url, undefined, 'text');
-    return bytesToText(bytes);
+    let value;
+    if (fetchTextFn) value = await dedup(`t:${url}`, () => fetchTextFn(url));
+    else if (fetchBytesFn) value = await dedup(`b:${url}`, () => fetchBytesFn(url));
+    else if (envFetch) value = await dedup(`e:${url}`, () => envFetch(url));
+    else throw new Error(`no fetchText/fetchBytes/env.fetch loader available for ${url}`);
+    return loadedValueToText(value, url);
   }
 
   async function fetchBytes(url, meta) {
     calls.bytes += 1;
-    return runByteFetch(url, meta, 'bytes');
+    let value;
+    let shared = false;
+    if (fetchBytesFn) { value = await dedup(`b:${url}`, () => fetchBytesFn(url, meta)); shared = true; }
+    else if (scriptBytesFn) { value = await dedup(`s:${url}`, () => scriptBytesFn(url, meta)); shared = true; }
+    else if (fetchTextFn) value = await dedup(`t:${url}`, () => fetchTextFn(url));
+    else if (envFetch) { value = await dedup(`e:${url}`, () => envFetch(url, meta)); shared = true; }
+    else throw new Error(`no fetchBytes/fetchText/env.fetch loader available for ${url}`);
+    const normalized = loadedValueToScriptData(value, url);
+    return enforceScriptByteLimit(shared ? copySharedScriptValue(normalized) : normalized, url, meta, shared);
   }
 
   async function loadScriptBytes(url, meta) {
     calls.script += 1;
-    if (scriptBytesFn || fetchBytesFn || !fetchTextFn) {
-      return runByteFetch(url, meta, 'script');
-    }
-    const text = await fetchText(url);
-    return utf8Encode(text);
+    let value;
+    let shared = false;
+    if (scriptBytesFn) { value = await dedup(`s:${url}`, () => scriptBytesFn(url, meta)); shared = true; }
+    else if (fetchBytesFn) { value = await dedup(`b:${url}`, () => fetchBytesFn(url, meta)); shared = true; }
+    else if (fetchTextFn) value = await dedup(`t:${url}`, () => fetchTextFn(url));
+    else if (envFetch) { value = await dedup(`e:${url}`, () => envFetch(url, meta)); shared = true; }
+    else throw new Error(`no script loader available for ${url}`);
+    const normalized = loadedValueToScriptData(value, url);
+    return enforceScriptByteLimit(shared ? copySharedScriptValue(normalized) : normalized, url, meta, shared);
   }
 
   return {
@@ -397,8 +416,8 @@ export function createResourceLoader(config) {
  * Bounded-concurrency mapper. `worker(item, index)` may be sync or async.
  * Returns a Promise of an array in input order. Never rejects when
  * `options.required === false` (default): failed slots resolve to
- * `{ status: 'rejected', reason }` unless `settle: false` or `raw: true`
- * (see below). With `settle: false` or `required: true`, rejects on the first
+ * `{ status: 'rejected', reason }`. With `settle: false` or `required: true`,
+ * rejects on the first
  * failure (after in-flight workers settle) for fail-closed callers.
  */
 export function mapWithConcurrency(items, worker, options = {}) {
@@ -967,8 +986,9 @@ export function filterFontFaceDescriptors(entries, options = {}) {
   if ((usedSpec === undefined || usedSpec === null) && skipFlag) {
     const docLike = safeGet(opts, 'doc') || safeGet(opts, 'document') || safeGet(opts, 'root') || safeGet(opts, 'realDocument');
     if (docLike) {
-      const derived = collectUsedFontFamilies(docLike, opts);
-      if (derived.length > 0) usedSpec = derived;
+      // A doc was inspected: even an empty derived list is authoritative
+      // (e.g. generic-only text needs zero custom font files).
+      usedSpec = collectUsedFontFamilies(docLike, opts);
     }
   }
 
@@ -1105,9 +1125,35 @@ function normalizeFontSourceInput(source, options) {
   return { sourceSpec, opts };
 }
 
+function fontMetaMaxBytes(meta) {
+  if (!isObjectLike(meta)) return null;
+  let found = null;
+  for (const key of ['maxBytes', 'maxFontBytes']) {
+    const v = positiveLimit(safeGet(meta, key));
+    if (v !== null) found = found === null ? v : Math.min(found, v);
+  }
+  return found;
+}
+
+function fontEffectiveMaxBytes(meta, opts, fallback) {
+  let found = fontMetaMaxBytes(meta);
+  for (const source of [opts]) {
+    for (const key of ['maxBytes', 'maxFontBytes']) {
+      const v = positiveLimit(safeGet(source, key));
+      if (v !== null) found = found === null ? v : Math.min(found, v);
+    }
+  }
+  if (found === null) found = fallback;
+  return found;
+}
+
+function assertFontWithinLimit(bytes, url, maxBytes) {
+  assertWithinByteLimit(bytes && bytes.byteLength, url, maxBytes);
+  return bytes;
+}
+
 async function fetchFontBytesShared(url, meta, opts, dedupState) {
-  const metaMax = isObjectLike(meta) ? (positiveLimit(safeGet(meta, 'maxBytes')) || positiveLimit(safeGet(meta, 'maxFontBytes'))) : null;
-  const maxBytes = metaMax || positiveLimit(safeGet(opts, 'maxBytes')) || positiveLimit(safeGet(opts, 'maxFontBytes')) || DEFAULT_MAX_FONT_BYTES;
+  const callerMax = fontEffectiveMaxBytes(meta, opts, DEFAULT_MAX_FONT_BYTES);
   const useCache = safeGet(opts, 'cache') !== false;
   const fetchBytesFn = typeof safeGet(opts, 'fetchBytes') === 'function' ? safeGet(opts, 'fetchBytes') : null;
   const fetchFn = typeof safeGet(opts, 'fetch') === 'function' ? safeGet(opts, 'fetch') : envFetchGetter(safeGet(opts, 'env'));
@@ -1119,10 +1165,11 @@ async function fetchFontBytesShared(url, meta, opts, dedupState) {
   const explicitBucket = safeGet(opts, '__byteCache');
   const bucket = useCache ? (explicitBucket || cacheBucketFor(fetchKey)) : null;
 
-  if (dedupState && dedupState.bytePromises.has(url)) return dedupState.bytePromises.get(url);
+  if (dedupState && dedupState.bytePromises.has(url)) {
+    return dedupState.bytePromises.get(url).then((bytes) => assertFontWithinLimit(bytes, url, callerMax));
+  }
   if (bucket && bucket.has(url)) {
-    const cached = bucket.get(url);
-    return Promise.resolve(cached);
+    return Promise.resolve(assertFontWithinLimit(bucket.get(url), url, callerMax));
   }
 
   // Defer fetcher invocation by one microtask so the in-flight entry is placed
@@ -1141,7 +1188,7 @@ async function fetchFontBytesShared(url, meta, opts, dedupState) {
     if (typeof value === 'string') {
       throw makeResourceError('RESOURCE_INVALID_PAYLOAD', `font fetch returned text string instead of bytes for ${url}`, { url });
     }
-    const bytes = await responseToBytes(value, url, maxBytes);
+    const bytes = await responseToBytes(value, url, callerMax);
     if (bytes.byteLength === 0) {
       throw makeResourceError('RESOURCE_INVALID_PAYLOAD', `empty font payload for ${url}`, { url });
     }
@@ -1165,7 +1212,9 @@ async function fetchFontBytesShared(url, meta, opts, dedupState) {
 /**
  * Load font face descriptors (or a manifest URL / `{ fonts: [...] }` manifest
  * object) into `fontFaces`-compatible `{ family, bytes, weight, style, faceIndex }`
- * records.
+ * records. An array of bare URL strings is NOT accepted as descriptors
+ * (each string entry is reported `invalid-entry`); pass `{ family, url }`
+ * descriptors or a manifest URL instead.
  *
  * Safe defaults without caller plumbing:
  *  - bounded-concurrency parallel fetches (default concurrency 6);
@@ -1271,12 +1320,20 @@ export async function loadFontFaces(source, options = undefined) {
     root: opts.root,
     realDocument: opts.realDocument,
     sideTables: opts.sideTables,
+    resolveStyle: opts.resolveStyle,
+    getStyle: opts.getStyle,
+    resolveFontFamily: opts.resolveFontFamily,
     filter: wrappedFilter,
   });
   const keptSet = new Set(filteredPairs.map((p) => p.index));
+  const skipFlag = opts.skipUnreferenced === true || opts.referencedOnly === true || opts.lazy === true;
+  const hasUsedSpec = opts.usedFamilies !== undefined && opts.usedFamilies !== null
+    || opts.families !== undefined && opts.families !== null
+    || skipFlag && Boolean(opts.doc || opts.document || opts.root || opts.realDocument);
+  const filterOnlyReason = hasUsedSpec ? 'unreferenced-family' : 'filtered-out';
   for (let i = 0; i < entries.length; i += 1) {
     if (!keptSet.has(i)) {
-      skipped.push({ index: i, family: faceFamilyOf(entries[i]) || null, reason: 'unreferenced-family' });
+      skipped.push({ index: i, family: faceFamilyOf(entries[i]) || null, reason: hasUsedSpec || skipFlag ? filterOnlyReason : 'filtered-out' });
     }
   }
 
@@ -1344,7 +1401,10 @@ export async function loadFontFaces(source, options = undefined) {
   for (const size of bytesPerUrl.values()) bytesFetched += size;
 
   skipped.push(...skippedLocal);
-  errors.push(...errorsLocal);
+  // Keep `.errors` in descriptor order so `errors[i]` lines up with the
+  // i-th failed entry of the index-sorted `.skipped` list below.
+  skippedLocal.sort((a, b) => (a.index || 0) - (b.index || 0));
+  errors.push(...skippedLocal.map((entry) => entry.error).filter((err) => err !== undefined));
   const orderedFaces = [];
   for (const pair of filteredPairs) {
     const face = loadedByIndex.get(pair.index);
@@ -1355,7 +1415,7 @@ export async function loadFontFaces(source, options = undefined) {
   const result = attachBatchMetadata(orderedFaces, {
     skipped,
     errors,
-    failed: skipped.filter((s) => s.reason !== 'unreferenced-family').length,
+    failed: skipped.filter((s) => s.reason !== 'unreferenced-family' && s.reason !== 'filtered-out').length,
     requested: totalEntries,
     files: fetchedUrls.size,
     bytesFetched,
@@ -1372,8 +1432,9 @@ export const loadFontFaceManifest = loadFontFaces;
  * and optional per-item failure isolation. Returns an Array of
  * `{ url, bytes, ok: true, index }` in input order (failures omitted unless
  * `options.settle === true`, which emits `{ url, ok: false, error, index }`);
- * throws on failure when `options.required === true` or `options.settle === false`
- * with `options.failClosed === true`.
+ * throws on failure when `options.required === true`,
+ * `options.failClosed === true`, a source item is `required: true`, or
+ * `options.settle === false`.
  */
 export async function loadImageBatch(sources, options = {}) {
   const opts = isObjectLike(options) ? options : {};
