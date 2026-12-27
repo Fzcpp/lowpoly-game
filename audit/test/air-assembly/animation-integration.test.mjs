@@ -143,6 +143,47 @@ test('m656 vendor-prefixed and camelCase keyframe declaration keys normalize to 
   assert.equal(parseKeyframes('@keyframes s { from { -webkit-transform: translateX(0px) } }')[0].frames[0].declarations.transform, 'translateX(0px)');
 });
 
+test('m656 all-caps keyframe property names animate through the sampler', () => {
+  const css = '@keyframes caps { from { OPACITY: 0; Background-Color: rgb(255, 0, 0) }'
+    + ' to { OPACITY: 1; Background-Color: rgb(0, 0, 255) } } .a { animation: caps 2s linear; }';
+  const { resolver } = wireResolver(css);
+  const frames = resolver.getKeyframes('caps');
+  assert.deepEqual(Object.keys(frames[0].declarations).sort(), ['background-color', 'opacity']);
+  assert.equal(frames[0].declarations.opacity, '0');
+  const sampled = sampleAnimatedStyle({
+    style: { opacity: 1, bgColor: [1, 0, 0, 1], animation: 'caps 2s linear' },
+    keyframesOf: (name) => resolver.getKeyframes(name),
+    timeMs: 1000,
+  });
+  assert.ok(sampled, 'OPACITY keyframe must reach the sampler as opacity');
+  close(sampled.opacity, 0.5, 1e-6, '2s linear OPACITY midpoint');
+  assert.deepEqual(sampled.bgColor, [0.5, 0, 0.5, 1]);
+
+  // Structured registration takes the same path.
+  const structured = new StyleResolver();
+  structured.setKeyframes([{
+    name: 'caps2',
+    frames: [
+      { offset: 0, declarations: { OPACITY: '0' } },
+      { offset: 1, declarations: { OPACITY: '1' } },
+    ],
+  }]);
+  assert.deepEqual(Object.keys(structured.getKeyframes('caps2')[0].declarations), ['opacity']);
+  const caps2 = sampleAnimatedStyle({
+    style: { opacity: 1, animation: 'caps2 1s linear' },
+    keyframesOf: (name) => structured.getKeyframes(name),
+    timeMs: 500,
+  });
+  assert.ok(caps2, 'structured OPACITY keyframe must reach the sampler');
+  close(caps2.opacity, 0.5);
+
+  // The CSS-string parse path normalizes identically.
+  assert.equal(
+    parseKeyframes('@keyframes c { from { OPACITY: 0 } }')[0].frames[0].declarations.opacity,
+    '0',
+  );
+});
+
 test('m656 assembly samples CSS keyframes against the frame timestamp end to end', () => {
   const { gl, handle } = buildAssembly([FADE_CSS]);
   try {

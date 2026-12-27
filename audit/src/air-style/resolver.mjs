@@ -631,7 +631,10 @@ function normalizePropertyName(prop) {
   let p = String(prop).trim();
   if (!p) return '';
   if (p.startsWith('--')) return p;
-  p = p.replace(/[A-Z]/g, (m) => `-${m.toLowerCase()}`).toLowerCase();
+  // Camel split only at real word boundaries (lower/digit -> upper, acronym -> word);
+  // a dash per capital would mangle all-caps names like OPACITY into p-a-c-i-t-y.
+  // Lowercase afterwards: CSS property names are ASCII case-insensitive.
+  p = p.replace(/([a-z0-9])([A-Z])/g, '$1-$2').replace(/([A-Z]+)([A-Z][a-z])/g, '$1-$2').toLowerCase();
   p = p.replace(/^-(webkit|moz|ms|o)-/, '').replace(/^(webkit|moz|ms|o)-/, '');
   return p;
 }
