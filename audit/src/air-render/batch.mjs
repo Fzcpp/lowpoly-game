@@ -1327,8 +1327,13 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
   const paramsRaw = pick('aParams');
   const kindFromParams = paramsRaw ? finiteOr(paramsRaw[0], RENDER_KIND.BOX) : undefined;
   const kindExplicit = pick('kind');
+  // M900 fix: a string kind carrier 'conic' (plan-item / M854 shape) must not
+  // fall through finiteOr -> BOX; map it to the conic kind explicitly.
+  const kindIsConicString = typeof kindExplicit === 'string'
+    && kindExplicit.trim().toLowerCase() === 'conic';
   let kind;
-  if (typeof kindExplicit === 'string') {
+  if (kindIsConicString) kind = CONIC_GRAD_KIND;
+  else if (typeof kindExplicit === 'string') {
     // M873: a string kind alias ('range'/'checkbox'/'radio' from a
     // formControl declaration that leaked onto a spec) is not a numeric
     // RENDER_KIND; treat it as BOX so control primitives pack correctly

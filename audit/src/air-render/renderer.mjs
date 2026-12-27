@@ -325,7 +325,6 @@ function planItemRequiresCanonicalization(item) {
   // reads 'conic') with no pre-interned stopBase must repack so its stops are
   // interned and its from/center packed; already-packed conic instances
   // (numeric kind 10 with interned slots) keep the direct path untouched.
-  if (planItemHasConicGradient(item)) return true;
   // M700 R2 (rev2 P2-2): a GLYPH plan item carrying text-shadow layers must
   // go through the repack path so `_repackLegacyPlanItems` expands it into
   // shadow copies + fill instead of silently dropping the layers.
@@ -367,20 +366,25 @@ function planItemHasConicGradient(item) {
       if (inner && Object.prototype.hasOwnProperty.call(inner, key) && inner[key] !== undefined) return inner[key];
       return undefined;
     };
-    let isConic = false;
     const kind = pick('kind');
-    if (kind !== undefined && Math.round(finiteNumber(kind, NaN)) === CONIC_GRAD_KIND) isConic = true;
-    if (!isConic) {
-      const gradient = pick('gradient');
-      if (gradient && typeof gradient === 'object' && !Array.isArray(gradient) && !ArrayBuffer.isView(gradient)) {
-        const carriers = [gradient.kind, gradient.type, gradient.gradientType];
-        for (const value of carriers) {
-          if (typeof value === 'string' && value.trim().toLowerCase() === 'conic') { isConic = true; break; }
-        }
-        if (isConic && gradient.stopBase !== undefined) return false;
+    const gradient = pick('gradient');
+    const gradObj = gradient && typeof gradient === 'object' && !Array.isArray(gradient) && !ArrayBuffer.isView(gradient)
+      ? gradient : null;
+    // A pre-interned stopBase on either carrier means stops are already
+    // packed; the numeric-kind path below must honor it too (a kind-10 item
+    // carrying an interned gradient must not force a repack).
+    if (pick('stopBase') !== undefined) return false;
+    if (gradObj && gradObj.stopBase !== undefined) return false;
+    if (kind !== undefined && (kind === 'conic'
+      || (typeof kind === 'string' && kind.trim().toLowerCase() === 'conic')
+      || Math.round(finiteNumber(kind, NaN)) === CONIC_GRAD_KIND)) return true;
+    if (gradObj) {
+      const carriers = [gradObj.kind, gradObj.type, gradObj.gradientType];
+      for (const value of carriers) {
+        if (typeof value === 'string' && value.trim().toLowerCase() === 'conic') return true;
       }
     }
-    return isConic;
+    return false;
   } catch (_e) {
     return false;
   }

@@ -23,7 +23,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { createMockGL2 } from './mock-gl.mjs';
+import { createMockGL2, fetchInstancedAttribute } from './mock-gl.mjs';
 import {
   MAIN_FRAGMENT_SHADER,
   CONIC_GRAD_KIND,
@@ -64,6 +64,19 @@ function closeTo(actual, expected, eps = 1e-9) {
 test('M900 shader carries the conic branch wired to the grad table', () => {
   closeTo(CONIC_GRAD_KIND, 10);
   assert.equal(CONTRACT_KIND.CONIC_GRAD, CONIC_GRAD_KIND);
+  // M900 fix (center convention): the packer stores an absolute offset from
+  // the box top-left in aExtra.yz and the shader converts the center-origin
+  // vLocalPx back to a top-left origin before subtracting that center. The
+  // old `halfSize + vExtra.yz` form double-counted the default center
+  // (w/2, h/2 -> rendered at (w, h)), so pin both the shader form and the
+  // end-to-end numeric result: a default center packs [w/2, h/2] and the
+  // fragment at the box center sits on the gradient center (rel = 0).
+  assert.ok(
+    MAIN_FRAGMENT_SHADER.includes('vec2 localCss = vLocalPx / max(uDpr, 0.0001) + vHalfSizePx / max(uDpr, 0.0001);'),
+    'conic shader converts vLocalPx to a top-left origin',
+  );
+  assert.ok(MAIN_FRAGMENT_SHADER.includes('vec2 center = vExtra.yz;'), 'conic center is the packed absolute offset');
+  assert.ok(!MAIN_FRAGMENT_SHADER.includes('vHalfSizePx / max(uDpr, 0.0001) + vExtra.yz'), 'no double-counted half-size center');
   assert.equal(CONTRACT_KIND.BOX, RENDER_KIND.BOX);
   assert.equal(CONTRACT_KIND.LINEAR_GRAD, RENDER_KIND.LINEAR_GRAD);
   assert.equal(CONTRACT_KIND.RADIAL_GRAD, RENDER_KIND.RADIAL_GRAD);
@@ -324,6 +337,94 @@ test('M900 charge-orb sector: conic stops render a filled sector via the repack 
     'renderer bound a grad-table texture for the conic batch',
   );
   r.endFrame();
+});
+
+test('M900 fix: conic center packs from the top-left and lands on the fragment center', () => {
+  // Default (CSS) center = box center: packed absolute offset [w/2, h/2].
+  const defBuilder = new GradientTableBuilder();
+  const def = createInstanceFields({
+    kind: CONTRACT_KIND.CONIC_GRAD, x: 0, y: 0, w: 100, h: 60, stops: STOPS,
+  }, defBuilder);
+  assert.deepEqual(def.aExtra, [0, 50, 30, 0]);
+  // Explicit top-left-relative center is packed verbatim (no half-size add).
+  const expBuilder = new GradientTableBuilder();
+  const exp = createInstanceFields({
+    kind: CONTRACT_KIND.CONIC_GRAD, x: 0, y: 0, w: 100, h: 60,
+    fromAngleDeg: 30, centerX: 25, centerY: 10, stops: STOPS,
+  }, expBuilder);
+  assert.deepEqual(exp.aExtra, [30, 25, 10, 0]);
+  // End-to-end numeric check of the shader's coordinate conversion: for the
+  // default center, the fragment at the box center (localCss = 0 in the
+  // center-origin frame, i.e. top-left coords [w/2, h/2]) has rel = 0 and
+  // takes the exact-center t branch; top-middle maps to t = 0 (from = 0).
+  const w = 100, h = 60;
+  const [cx, cy] = def.aExtra.slice(1, 3);
+  closeTo(conicGradientT(w / 2 - cx, h / 2 - cy, def.aExtra[0]), 0.5);
+  closeTo(conicGradientT(w / 2 - cx, 0 - cy, def.aExtra[0]), 0);
+  closeTo(conicGradientT(w - cx, h / 2 - cy, def.aExtra[0]), 0.25);
+  // A string kind carrier 'conic' must not degrade to BOX.
+  const strBuilder = new GradientTableBuilder();
+  const strKind = createInstanceFields({
+    kind: 'conic', x: 0, y: 0, w: 40, h: 40, fromAngleDeg: 90, stops: STOPS,
+  }, strBuilder);
+  assert.equal(Math.round(strKind.aParams[0]), CONTRACT_KIND.CONIC_GRAD);
+  assert.deepEqual(strKind.aExtra, [90, 20, 20, 0]);
+});
+
+test('M900 fix: renderer repacks an un-interned conic plan item and binds the grad table', () => {
+  // Drive the real plan-item path (plan.items + packed buffer, as
+  // packRenderPlan emits) instead of the pre-batched RenderBatcher output:
+  // the item carries raw stops with no stopBase, so drawPlan must repack,
+  // intern the stops, and issue one conic instance sampling uGradTable.
+  const gl = createMockGL2();
+  const tex = gl.createTexture();
+  const r = createWebGL2Renderer({ gl, width: 200, height: 200, textures: [tex] });
+  const item = {
+    kind: CONTRACT_KIND.CONIC_GRAD,
+    role: 'background',
+    rect: [20, 20, 60, 60],
+    radius: [30, 30, 30, 30],
+    gradient: {
+      kind: 'conic',
+      fromAngleDeg: 0,
+      stops: [
+        { offset: 0, color: [0, 0, 0, 0] },
+        { offset: 0.7, color: [0, 0, 0, 0] },
+        { offset: 0.7, color: [1, 0.6, 0, 1] },
+        { offset: 1, color: [1, 0.6, 0, 1] },
+      ],
+    },
+  };
+  const items = [item];
+  // A pre-packed placeholder buffer (kind 10 declared, zeroed slots): the
+  // repack classification keys off the plan items, so this only needs to
+  // satisfy drawPlan's count/length contract.
+  const zero = new Float32Array(INSTANCE_STRIDE_FLOATS);
+  const plan = {
+    items,
+    count: 1,
+    instances: zero,
+    viewport: { width: 200, height: 200, scrollX: 0, scrollY: 0, dpr: 1 },
+  };
+  const packed = { instances: zero, instanceCount: 1 };
+  r.beginFrame({ plan, packed, viewport: plan.viewport });
+  const stats = r.drawPlan(plan, packed, { viewport: plan.viewport });
+  r.endFrame();
+  assert.equal(stats.instanceCount, 1);
+  assert.equal(stats.drawCalls, 1);
+  const draws = gl.state.draws.filter((d) => d.type === 'drawArraysInstanced');
+  assert.equal(draws.length, 1);
+  assert.equal(draws[0].instances, 1);
+  const loc = Object.fromEntries(INSTANCE_ATTRIBS.map((a) => [a.name, a.location]));
+  const kind = fetchInstancedAttribute(draws[0], loc.aParams, 0);
+  assert.equal(Math.round(kind[0]), CONTRACT_KIND.CONIC_GRAD, 'repacked instance carries the conic kind');
+  const extra = fetchInstancedAttribute(draws[0], loc.aExtra, 0);
+  // Default center of the 60x60 rect, from = 0: [0, 30, 30, 0].
+  assert.deepEqual(extra, [0, 30, 30, 0]);
+  assert.ok(
+    gl.callsOf('bindTexture').some((args) => args[1] && args[1] !== null),
+    'renderer bound a grad-table texture for the repacked conic batch',
+  );
 });
 
 test('M900 non-conic gradient packing is unchanged (linear/radial regression)', () => {
