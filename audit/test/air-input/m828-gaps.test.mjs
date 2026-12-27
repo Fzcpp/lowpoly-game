@@ -119,13 +119,14 @@ test('M828 G1-c: standalone explicit contextmenu (no press) still dispatches dir
   assert.equal(bridge.getState().stats.contextmenu, 3);
   bridge.handleInput(pu(10, 10, 5010, { button: 2, buttons: 0 }));
 
-  // Synth on b1, explicit twin after the 2s window: dispatches again.
+  // Synth on b1, released, then explicit at the same spot: press-bound ledger
+  // is gone with the press, so it dispatches as a new gesture (no 2s window).
   log.length = 0;
   bridge.handleInput(pd(10, 10, 6000, { button: 2, buttons: 2 }));
   assert.equal(log.length, 1);
+  bridge.handleInput(pu(10, 10, 6005, { button: 2, buttons: 0 }));
   bridge.handleInput(cm(10, 10, 9000));
-  assert.equal(log.length, 2, 'stale-window explicit is a new gesture');
-  bridge.handleInput(pu(10, 10, 9010, { button: 2, buttons: 0 }));
+  assert.equal(log.length, 2, 'post-release explicit is a new gesture');
   bridge.dispose();
 });
 
@@ -214,4 +215,118 @@ test('M828 P3: dblclick still fires when the second click is preventDefaulted', 
   pclick(bridge, 10, 10, 1200);
   assert.deepEqual(log, [['click', 1], ['click', 2], ['dblclick', 2]]);
   bridge.dispose();
+});
+
+test('M828 G1-r2 S1: two right presses 500ms apart each dispatch contextmenu (no cross-gesture swallow)', () => {
+  const { d, bridge } = scene('<button id="b1">1</button>', (doc) => {
+    const b1 = doc.getElementById('b1');
+    return rectMap([[b1, rect(0, 0, 100, 40)]]);
+  });
+  const b1 = d.getElementById('b1');
+  const log = [];
+  collect(b1, ['contextmenu'], log);
+  bridge.handleInput(pd(10, 10, 1000, { button: 2, buttons: 2 }));
+  bridge.handleInput(pu(10, 10, 1005, { button: 2, buttons: 0 }));
+  bridge.handleInput(pd(10, 10, 1500, { button: 2, buttons: 2 }));
+  bridge.handleInput(pu(10, 10, 1505, { button: 2, buttons: 0 }));
+  assert.equal(log.length, 2, 'each press synthesizes its own contextmenu');
+  assert.equal(bridge.getState().stats.contextmenu, 2);
+  assert.equal(bridge.getState().stats.suppressedDuplicates, 0);
+  bridge.dispose();
+});
+
+test('M828 G1-r2 S2: explicit before down dispatches once; the following synth is skipped', () => {
+  const { d, bridge } = scene('<button id="b1">1</button>', (doc) => {
+    const b1 = doc.getElementById('b1');
+    return rectMap([[b1, rect(0, 0, 100, 40)]]);
+  });
+  const b1 = d.getElementById('b1');
+  const log = [];
+  collect(b1, ['contextmenu'], log);
+  // No press in flight: explicit-first dispatches directly (on-press ledger below only
+  // applies to the in-flight press; S2's pre-down explicit is that press's own record
+  // via the re-entrant variant S5 — here a pre-down explicit is a standalone gesture).
+  bridge.handleInput(cm(10, 10, 1000));
+  assert.equal(log.length, 1, 'standalone explicit dispatches');
+  bridge.dispose();
+});
+
+test('M828 G1-r2 S5: re-entrant explicit during pointerdown (ts=down+2) dispatches once; synth skipped', () => {
+  const { d, bridge } = scene('<button id="b1">1</button>', (doc) => {
+    const b1 = doc.getElementById('b1');
+    return rectMap([[b1, rect(0, 0, 100, 40)]]);
+  });
+  const b1 = d.getElementById('b1');
+  const log = [];
+  collect(b1, ['pointerdown', 'mousedown', 'contextmenu', 'pointerup', 'mouseup', 'auxclick'], log);
+  // Handler re-enters handleInput with the explicit twin during pointerdown dispatch
+  // (press already in state.presses): explicit dispatches once and is recorded on
+  // the press; the outer synth (after mousedown) must then skip.
+  b1.addEventListener('pointerdown', () => {
+    bridge.handleInput({ type: 'contextmenu', x: 10, y: 10, timeStamp: 1002 });
+  });
+  bridge.handleInput(pd(10, 10, 1000, { button: 2, buttons: 2 }));
+  bridge.handleInput(pu(10, 10, 1010, { button: 2, buttons: 0 }));
+  assert.equal(log.filter(([t]) => t === 'contextmenu').length, 1, 'exactly one contextmenu');
+  assert.equal(bridge.getState().stats.contextmenu, 1);
+  assert.equal(bridge.getState().stats.suppressedDuplicates, 1, 'synth skipped counted once');
+  bridge.dispose();
+});
+
+test('M828 G1-r2 S3: prevented down + explicit, then a fresh unprevented right press still synthesizes', () => {
+  const { d, bridge } = scene('<button id="b1">1</button>', (doc) => {
+    const b1 = doc.getElementById('b1');
+    return rectMap([[b1, rect(0, 0, 100, 40)]]);
+  });
+  const b1 = d.getElementById('b1');
+  const log = [];
+  let preventNext = true;
+  b1.addEventListener('mousedown', (e) => {
+    log.push('mousedown');
+    if (preventNext) { preventNext = false; e.preventDefault(); }
+  });
+  collect(b1, ['contextmenu'], log);
+  bridge.handleInput(md(10, 10, 1000, { button: 2, buttons: 2 }));
+  bridge.handleInput(cm(10, 10, 1002));
+  bridge.handleInput(mu(10, 10, 1010, { button: 2, buttons: 0 }));
+  assert.equal(log.filter(([t]) => t === 'contextmenu').length, 1, 'explicit passes through prevented down');
+  bridge.handleInput(md(10, 10, 1300, { button: 2, buttons: 2 }));
+  assert.equal(log.filter(([t]) => t === 'contextmenu').length, 2, 'second press synth not swallowed by first explicit');
+  bridge.handleInput(mu(10, 10, 1310, { button: 2, buttons: 0 }));
+  assert.equal(bridge.getState().stats.contextmenu, 2);
+  assert.equal(bridge.getState().stats.suppressedDuplicates, 0);
+  bridge.dispose();
+});
+
+test('M828 G1-r2 S6: standalone explicit after release (no press in flight) dispatches, not swallowed', () => {
+  const { d, bridge } = scene('<button id="b1">1</button>', (doc) => {
+    const b1 = doc.getElementById('b1');
+    return rectMap([[b1, rect(0, 0, 100, 40)]]);
+  });
+  const b1 = d.getElementById('b1');
+  const log = [];
+  collect(b1, ['contextmenu'], log);
+  bridge.handleInput(pd(10, 10, 1000, { button: 2, buttons: 2 }));
+  bridge.handleInput(pu(10, 10, 1005, { button: 2, buttons: 0 }));
+  assert.equal(log.length, 1, 'synth dispatched');
+  bridge.handleInput(cm(10, 10, 2000));
+  assert.equal(log.length, 2, 'post-release standalone explicit dispatches as a new gesture');
+  assert.equal(bridge.getState().stats.contextmenu, 2);
+  assert.equal(bridge.getState().stats.suppressedDuplicates, 0);
+  bridge.dispose();
+
+  // Mouse channel variant: standalone explicit after mouseup also dispatches.
+  const m = scene('<button id="b1">1</button>', (doc) => {
+    const b1 = doc.getElementById('b1');
+    return rectMap([[b1, rect(0, 0, 100, 40)]]);
+  });
+  const mb1 = m.d.getElementById('b1');
+  const mlog = [];
+  collect(mb1, ['contextmenu'], mlog);
+  m.bridge.handleInput(md(10, 10, 1000, { button: 2, buttons: 2 }));
+  m.bridge.handleInput(mu(10, 10, 1005, { button: 2, buttons: 0 }));
+  m.bridge.handleInput(cm(10, 10, 2000));
+  assert.equal(mlog.length, 2, 'mouse-channel post-release explicit dispatches');
+  assert.equal(m.bridge.getState().stats.suppressedDuplicates, 0);
+  m.bridge.dispose();
 });

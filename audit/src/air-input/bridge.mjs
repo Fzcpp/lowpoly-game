@@ -383,13 +383,14 @@ export function createAirInputBridge(options = {}) {
   // 双击/辅助点击在 click 之后按规范次序补发（detail 2 / 任意键），并带
   // 上次可点击按压的 button 与落点。
   let lastClickButton = null;
-  // M828：右键按压的 contextmenu 合成去重（同一按压至多合成一次）：
-  // pointerdown/mousedown 合成后记下 (channel, target/coord, timeStamp)；随后
-  // 到达的显式 contextmenu 输入若与未消费记录同目标、2s 窗口内、坐标 8px 内
-  // 则视为宿主重复投递而吞掉（计入 suppressedDuplicates）。显式先行（活动
-  // 右键按压存在）时同样记账，紧随的合成跳过——两序均只派发一次。无活动
-  // 按压的 contextmenu 直派不记账（独立显式投递语义不变）。
-  const synthContextMenuPresses = new Map();
+  // M828（rev round2 改 bind-to-press）：contextmenu 合成去重按「按压」绑定，
+  // 不按 channel+2s 窗——旧按 channel 一条记录的账本会把 2s 内的独立右击
+  // 手势误吞（S1/S3/S6 回归）。改为账本条目挂在按压对象上：
+  // ctxMenuDelivered（本按压的 contextmenu 已派发过，合成/显式任一序）、
+  // ctxMenuUnmatchedExplicit（按压在表时显式先派发的记录，紧随合成跳过）。
+  // 按压释放/取消（pointerup/mouseup/pointercancel）即随 state.presses 删除
+  // 一并失效，发布后的独立显式 contextmenu 不再被旧记录吞掉。
+  const CTX_MENU_DEDUP_MAX_PX = 8;
   // M722：外部程序化 focus()/blur() 的追踪态（收口 bridge.mjs 旧「已知边界」）。
   // lastExternalFocusOwner：桥外最后观察到的真实焦点归属者（元素或 body/null），
   // 用于在捕获阶段为外部 focus/blur 补 relatedTarget 并在派发后合成冒泡对偶。
@@ -2173,6 +2174,8 @@ export function createAirInputBridge(options = {}) {
       moved: false,
       defaultPrevented: false,
       compatSuppressed: false,
+      ctxMenuDelivered: false,
+      ctxMenuUnmatchedExplicit: null,
     };
     state.presses.set(key, press);
     if (pointerType === 'touch') {
@@ -2208,7 +2211,7 @@ export function createAirInputBridge(options = {}) {
       dispatchCompatMouse('mousedown', target, { x, y, button, buttons, norm, pointerType });
     }
     if (!ev.defaultPrevented && button === 2 && pointerType !== 'touch') {
-      dispatchContextMenu(target, { x, y, buttons, norm, pointerId, pointerType });
+      dispatchContextMenu(target, { x, y, buttons, norm, pointerId, pointerType, press });
     }
     if (!ev.defaultPrevented && button === 0) {
       focusOrBlurFromTarget(target);
@@ -2463,6 +2466,8 @@ export function createAirInputBridge(options = {}) {
       moved: false,
       defaultPrevented: false,
       compatSuppressed: false,
+      ctxMenuDelivered: false,
+      ctxMenuUnmatchedExplicit: null,
     };
     state.presses.set(key, press);
     mouseHoverChain = hit ? elementChainOf(hit.target) : [];
@@ -2486,7 +2491,7 @@ export function createAirInputBridge(options = {}) {
     dispatchEventSafe(target, ev);
     press.defaultPrevented = ev.defaultPrevented === true;
     if (!ev.defaultPrevented && button === 2) {
-      dispatchContextMenu(target, { x, y, buttons, norm });
+      dispatchContextMenu(target, { x, y, buttons, norm, press });
     }
     if (!ev.defaultPrevented && button === 0) focusOrBlurFromTarget(target);
     stats.mousedown += 1;
@@ -2705,37 +2710,22 @@ export function createAirInputBridge(options = {}) {
     return !ev.defaultPrevented;
   }
 
-  // M828：contextmenu 合成去重窗口/半径（与 click 链同风格的常量口径）。
-  const CONTEXT_MENU_DEDUP_WINDOW_MS = 2000;
-  const CONTEXT_MENU_DEDUP_MAX_PX = 8;
-  function contextMenuDedupKey(channel) {
-    return channel === 'pointer' ? 'p' : 'm';
-  }
-  function rememberSynthContextMenu(channel, target, x, y, timeStamp) {
-    const key = contextMenuDedupKey(channel);
-    if (synthContextMenuPresses.size >= 64 && !synthContextMenuPresses.has(key)) {
-      const oldest = synthContextMenuPresses.keys().next().value;
-      if (oldest !== undefined) synthContextMenuPresses.delete(oldest);
-    }
-    synthContextMenuPresses.set(key, { target, x, y, timeStamp });
-  }
-  function matchSynthContextMenu(channel, target, x, y, timeStamp, allowFuture) {
-    const rec = synthContextMenuPresses.get(contextMenuDedupKey(channel));
-    if (!rec || rec.target !== target) return false;
-    const dt = timeStamp - rec.timeStamp;
-    const lo = allowFuture ? -CONTEXT_MENU_DEDUP_WINDOW_MS : 0;
-    if (dt < lo || dt > CONTEXT_MENU_DEDUP_WINDOW_MS) return false;
-    return distanceBetween(rec.x, rec.y, x, y) <= CONTEXT_MENU_DEDUP_MAX_PX;
-  }
-  function dropSynthContextMenu(channel) {
-    synthContextMenuPresses.delete(contextMenuDedupKey(channel));
+  // M828 rev round2：contextmenu 去重按压绑定（见上方 state 声明处注释）。
+  // 显式先行记录挂在按压对象上（ctxMenuUnmatchedExplicit），紧随的合成据此
+  // 跳过——对称于 synth→explicit，无 dt 窗口语义（按压在表即同一手势）。
+  function unmatchedExplicitMatchesPress(press, target, x, y) {
+    const rec = press && press.ctxMenuUnmatchedExplicit;
+    if (!rec) return false;
+    return rec.target === target
+      && distanceBetween(rec.x, rec.y, x, y) <= CTX_MENU_DEDUP_MAX_PX;
   }
   function dispatchContextMenu(target, info) {
     const { norm } = info;
     // M828：同一按压已由宿主显式 contextmenu 派发过时跳过合成（反序去重）。
-    const channel = info.channel || (info.pointerId !== undefined ? 'pointer' : 'mouse');
-    if (matchSynthContextMenu(channel, target, info.x, info.y, norm.timeStamp, false)) {
-      dropSynthContextMenu(channel);
+    // info.press 为当前按压对象（pointer/mouse down 时已注册）。
+    if (info.press && unmatchedExplicitMatchesPress(info.press, target, info.x, info.y)) {
+      info.press.ctxMenuUnmatchedExplicit = null;
+      info.press.ctxMenuDelivered = true;
       stats.suppressedDuplicates += 1;
       return null;
     }
@@ -2758,8 +2748,8 @@ export function createAirInputBridge(options = {}) {
     const ev = buildEvent('contextmenu', init);
     dispatchEventSafe(target, ev);
     stats.contextmenu += 1;
-    // M828：合成派发后记账，紧随的宿主显式 contextmenu 同目标同窗口内吞掉。
-    rememberSynthContextMenu(channel, target, info.x, info.y, norm.timeStamp);
+    // M828：本按压的 contextmenu 已派发——紧随的显式孪生据此吞掉（按压释放即失效）。
+    if (info.press) info.press.ctxMenuDelivered = true;
     return ev;
   }
 
@@ -2769,33 +2759,25 @@ export function createAirInputBridge(options = {}) {
     const x = resolved.x;
     const y = resolved.y;
     const target = hit ? hit.target : rootElement();
-    // M828 G1：显式 contextmenu 与紧邻的合成（右键 down 后同目标/同窗口/近坐标）
-    // 是同一手势的重复投递（宿主转发原生 contextmenu、桥又在 down 合成一次）
-    // ——吞掉显式一条，保合成序不变。无合成在途的独立显式 contextmenu 仍直派
-    // （M618 G5 口径不变）；显式先行且有活动右键按压时记账，紧随的合成跳过
-    // （dispatchContextMenu 反序分支）。
-    const hasPointer2 = [...state.presses.values()].some((p) => p.button === 2 && p.channel === 'pointer');
-    const hasMouse2 = [...state.presses.values()].some((p) => p.button === 2 && p.channel === 'mouse');
-    const hitChannel = hasPointer2 ? 'pointer' : hasMouse2 ? 'mouse' : null;
-    let swallowed = false;
-    if (hitChannel && matchSynthContextMenu(hitChannel, target, x, y, norm.timeStamp, true)) {
-      dropSynthContextMenu(hitChannel);
-      stats.suppressedDuplicates += 1;
-      swallowed = true;
-    } else {
-      const other = hitChannel === 'pointer' ? 'mouse' : 'pointer';
-      if (matchSynthContextMenu(other, target, x, y, norm.timeStamp, true)) {
-        dropSynthContextMenu(other);
-        stats.suppressedDuplicates += 1;
-        swallowed = true;
-      }
+    // M828 G1（rev round2 按压绑定）：显式 contextmenu 与合成是同一手势的
+    // 重复投递（宿主转发原生 contextmenu、桥又在 down 合成一次）——按在表
+    // 右键按压判定：按压已派发过本手势的 contextmenu（synth 在前）则吞显式；
+    // 显式先行（按压在表、无合成在途）则直派并记账到按压上，紧随的合成跳过
+    // （dispatchContextMenu 反序分支）。无活动右键按压的独立显式直派不记账
+    // （M618 G5 口径不变；按压释放后记录随 press 删除作废，不再跨手势误吞）。
+    // 目标/坐标须与按压落点同目标、8px 内，异目标/异点显式是新对手势直派。
+    let ownerPress = null;
+    for (const p of state.presses.values()) {
+      if (p.button !== 2) continue;
+      if (p.downTarget !== target) continue;
+      if (distanceBetween(p.downX, p.downY, x, y) > CTX_MENU_DEDUP_MAX_PX) continue;
+      ownerPress = p;
+      break;
     }
-    if (swallowed) {
+    if (ownerPress && ownerPress.ctxMenuDelivered) {
+      stats.suppressedDuplicates += 1;
       recordLastEvent('contextmenu', { x, y, timeStamp: norm.timeStamp });
       return true;
-    }
-    if (hitChannel) {
-      rememberSynthContextMenu(hitChannel, target, x, y, norm.timeStamp);
     }
     const buttons = norm.buttons !== null ? norm.buttons : 2;
     const init = {
@@ -2817,6 +2799,11 @@ export function createAirInputBridge(options = {}) {
     const ev = buildEvent('contextmenu', init);
     dispatchEventSafe(target, ev);
     stats.contextmenu += 1;
+    // M828：活动按压内的显式直派记账到按压上——紧随的合成跳过（反序去重）。
+    if (ownerPress) {
+      ownerPress.ctxMenuDelivered = true;
+      ownerPress.ctxMenuUnmatchedExplicit = { target, x, y };
+    }
     recordLastEvent('contextmenu', { x, y, timeStamp: norm.timeStamp });
     return !ev.defaultPrevented;
   }
@@ -3021,7 +3008,6 @@ export function createAirInputBridge(options = {}) {
     state.implicitSuppressed.clear();
     state.pointerTypes.clear();
     state.duplicateMouse.clear();
-    synthContextMenuPresses.clear();
     state.lastClick = null;
     // M799 round2：断开/销毁时 Space 待激活一并作废（与指针按压同口径），
     // 随下方 recomputeActiveChain 回收键盘 :active 链。
