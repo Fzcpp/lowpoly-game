@@ -365,6 +365,15 @@ test('grid track rejection matrix mirrors the producer grammar', () => {
   assert.equal(bad({ type: 'minmax', min: { type: 'fit-content', value: { type: 'length', unit: 'px', value: 1 } }, max: { type: 'auto' } }), true);
   assert.equal(bad({ type: 'fit-content', value: { type: 'auto' } }), true);
   assert.equal(bad({ type: 'repeat', count: 0, tracks: [{ type: 'auto' }] }), true);
+  // repeat count canonical form (P2-1): producer accepts digits-only text and
+  // emits Number(...), so the record layer requires a numeric positive integer;
+  // '2' / '2.0' text counts and 2.5 are rejected, real producer output passes.
+  assert.equal(bad({ type: 'repeat', count: '2', tracks: [{ type: 'auto' }] }), true, 'string count is not the producer record shape');
+  assert.equal(bad({ type: 'repeat', count: '2.0', tracks: [{ type: 'auto' }] }), true);
+  assert.equal(bad({ type: 'repeat', count: 2.5, tracks: [{ type: 'auto' }] }), true);
+  assert.equal(validateGridStyleRecord({ templateColumns: [{ type: 'repeat', count: 2, tracks: [{ type: 'auto' }] }] }).ok, true, 'canonical integer count from the producer passes');
+  assert.equal(parseGridTrackList('repeat(2.0, 1fr)', { kind: 'template' }), null, 'producer rejects non-digit count text before Number()');
+  assert.equal(parseGridTrackList('repeat(2, 1fr)', { kind: 'template' })[0].count, 2);
   assert.equal(bad({ type: 'repeat', count: 2, tracks: [] }), true);
   assert.equal(bad({ type: 'repeat', count: 2, tracks: [{ type: 'line-names', names: ['a'] }] }), true, 'repeat body needs a non-line-names track');
   assert.equal(bad({ type: 'repeat', count: 2, tracks: [{ type: 'repeat', count: 1, tracks: [{ type: 'auto' }] }] }), true, 'nested repeat rejected upstream');
@@ -403,6 +412,7 @@ test('grid track rejection matrix mirrors the producer grammar', () => {
   assert.equal(validateGridStyleRecord({ templateColumns: [autoRepeat, { type: 'repeat', count: 2, tracks: [{ type: 'auto' }] }] }).ok, false, 'non-fixed repeat alongside auto-repeat rejected');
   assert.equal(validateGridStyleRecord({ templateColumns: [autoRepeat, { type: 'repeat', count: 2, tracks: [{ type: 'length', unit: 'px', value: 10 }] }, { type: 'line-names', names: ['x'] }] }).ok, true);
   assert.equal(validateGridStyleRecord({ templateColumns: [autoRepeat, { type: 'repeat', count: 2, tracks: [{ type: 'length', unit: 'px', value: 10 }] }, { type: 'auto' }] }).ok, false, 'auto track alongside auto-repeat rejected even with a fixed repeat present');
+  assert.equal(bad({ type: 'repeat', count: '2', tracks: [{ type: 'length', unit: 'px', value: 10 }] }), true, 'string count is also non-canonical inside a fixed-repeat sibling slot');
   assert.equal(validateGridStyleRecord({ templateColumns: [{ ...autoRepeat }, { type: 'repeat', count: 'auto-fill', tracks: [{ type: 'length', unit: 'px', value: 10 }] }] }).ok, false, 'at most one auto-repeat');
 });
 

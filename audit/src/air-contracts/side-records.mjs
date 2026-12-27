@@ -39,6 +39,10 @@
  *   calc 表达式校验语法合法且非 provablyNegative（本模块不能反向依赖 air-style，
  *   故内置等价解析器）；对齐字段按属性各自的允许关键字校验；四条 grid line
  *   校验 normalizeGridLine 的规范输出；autoFlow 只接受解析器规范输出短语。
+ *   repeat count 只接受规范整数数值的正整数（或 'auto-fill'/'auto-fit'）：
+ *   生产方对文本的 digits-only 约束（repeat(2.0, …) 被拒）发生在 values.mjs
+ *   解析阶段，记录层数值 2.0 与 2 同值同形，按服务产出规范整数接受；字符串
+ *   形 count（如 '2'）不接受。
  *
  * 诚实缺口（本任务不做，后续任务另立）：
  * - @keyframes 规则目前在 air-assembly css-text 的提取阶段被跳过并计数，
@@ -822,11 +826,21 @@ function isFixedSizeTrack(track) {
   return false;
 }
 
+/**
+ * repeat count 的规范整数形：JS 数值须为有限正整数。生产方 parseGridTrackList
+ * 只接受纯数字文本（`^\+?\d+$`）并用 Number(...) 转成数值，因此记录层只认
+ * 数值正整数——'2'、'2.0'、2.5 一律拒绝；数值 2.0 与 2 在 JS 中是同一个值，
+ * 无法也无需在记录层区分（其文本拒绝发生在 values.mjs 解析文本时）。
+ */
+function isCanonicalRepeatCount(count) {
+  return typeof count === 'number' && Number.isInteger(count) && count >= 1;
+}
+
 function isFixedRepeatTrack(track) {
   if (trackTypeOf(track) !== 'repeat') return false;
   const count = safeField(track, 'count');
   if (count === 'auto-fill' || count === 'auto-fit') return false;
-  if (!Number.isInteger(count) || count < 1) return false;
+  if (!isCanonicalRepeatCount(count)) return false;
   const tracks = safeField(track, 'tracks');
   if (!safeIsArray(tracks)) return false;
   const length = safeArrayLength(tracks);
@@ -962,8 +976,8 @@ function validateTrack(track, label, errors, opts) {
       const count = countRes.ok ? countRes.value : undefined;
       const autoRepeat = count === 'auto-fill' || count === 'auto-fit';
       if (!countRes.ok) errors.push(`${label}.count could not be read`);
-      else if (!(autoRepeat || (Number.isInteger(count) && count >= 1))) {
-        errors.push(`${label}.count must be an integer >= 1, 'auto-fill', or 'auto-fit', got ${describeValue(count)}`);
+      else if (!(autoRepeat || isCanonicalRepeatCount(count))) {
+        errors.push(`${label}.count must be a canonical integer >= 1 (numeric, not '2' or '2.0'), 'auto-fill', or 'auto-fit', got ${describeValue(count)}`);
       }
       const tracksRes = safeGet(track, 'tracks');
       if (!tracksRes.ok) errors.push(`${label}.tracks could not be read`);
