@@ -1143,10 +1143,19 @@ export function createScriptRunner(context) {
     }
 
     async function loadDynamicModuleNow(specifier, importerUrl, importerRecord, ownerContext, options) {
-      const rawSpecifier = specifier === null || specifier === undefined ? '' : String(specifier);
       const importer = typeof importerUrl === 'string' && importerUrl.length > 0
         ? importerUrl
         : (importerRecord && importerRecord.url ? importerRecord.url : '(unknown module)');
+      let rawSpecifier;
+      try {
+        rawSpecifier = specifier === null || specifier === undefined ? '' : String(specifier);
+      } catch (err) {
+        throw createModuleError(
+          MODULE_ERROR_CODES.RESOLVE,
+          `Module specifier imported by ${importer} could not be resolved: ${errorText(err)}`,
+          { importerUrl: importer, moduleUrl: importer, cause: err },
+        );
+      }
       const attributeType = dynamicImportAttributeType(options, importer, rawSpecifier);
       let targetUrl;
       try {
