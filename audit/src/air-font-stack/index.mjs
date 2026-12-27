@@ -52,6 +52,8 @@ export const FONT_STACK_ERROR = Object.freeze({
   UNSUPPORTED_CMAP: 'AIR_FONT_STACK_UNSUPPORTED_CMAP',
   CMAP_UNAVAILABLE: 'AIR_FONT_STACK_CMAP_UNAVAILABLE',
   FONT_LOAD_FAILED: 'AIR_FONT_STACK_FONT_LOAD_FAILED',
+  INVALID_RANGES: 'AIR_FONT_STACK_INVALID_RANGES',
+  INVALID_TEXT: 'AIR_FONT_STACK_INVALID_TEXT',
 });
 
 export class FontStackError extends Error {
@@ -141,6 +143,107 @@ function normalizeCodePoint(value) {
     );
   }
   return value;
+}
+
+/* -------------------------------------------------------------------------- */
+/* CJK fallback order + coverage ranges (M913)                                */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Default CJK fallback family order for hosts whose primary face lacks CJK
+ * coverage: Windows YaHei first, then the Noto CJK faces, PingFang, and the
+ * bundled CJK system faces. Hosts append their own manifest/system faces
+ * after this list when they resolve a chain explicitly.
+ */
+export const CJK_FALLBACK_FAMILIES = Object.freeze([
+  'Microsoft YaHei',
+  'Microsoft YaHei UI',
+  'Noto Sans CJK SC',
+  'Noto Sans SC',
+  'PingFang SC',
+  'SimHei',
+  'SimSun',
+  'NSimSun',
+  'FangSong',
+]);
+
+/**
+ * Code point ranges that must route to a CJK-capable face when the primary
+ * face does not cover them: CJK ideographs, CJK punctuation/symbols, fullwidth
+ * forms, kana, hangul and CJK extensions. Used only to pick fallback faces;
+ * coverage itself is always decided by the selected face cmap.
+ */
+export const CJK_CODE_POINT_RANGES = Object.freeze([
+  [0x2e80, 0x2fff],
+  [0x3000, 0x303f],
+  [0x3040, 0x30ff],
+  [0x3100, 0x312f],
+  [0x31a0, 0x31ff],
+  [0x3300, 0x33ff],
+  [0x3400, 0x4dbf],
+  [0x4e00, 0x9fff],
+  [0xa000, 0xa4cf],
+  [0xa960, 0xa97f],
+  [0xac00, 0xd7a3],
+  [0xf900, 0xfaff],
+  [0xfe10, 0xfe1f],
+  [0xfe30, 0xfe4f],
+  [0xfe50, 0xfe6f],
+  [0xff00, 0xff65],
+  [0x16fe0, 0x16fff],
+  [0x17000, 0x18aff],
+  [0x1b000, 0x1b2fb],
+  [0x20000, 0x2fa1f],
+  [0x30000, 0x323af],
+].map((range) => Object.freeze(range)));
+
+/** True when `cp` is a Unicode scalar in one of the CJK ranges above. Never throws. */
+export function isCjkCodePoint(cp) {
+  if (typeof cp !== 'number' || !Number.isInteger(cp) || cp < 0 || cp > 0x10ffff
+    || (cp >= 0xd800 && cp <= 0xdfff)) return false;
+  for (const [lo, hi] of CJK_CODE_POINT_RANGES) {
+    if (cp >= lo && cp <= hi) return true;
+    if (cp < lo) return false;
+  }
+  return false;
+}
+
+function normalizeCodePointRanges(value, optionName) {
+  if (!Array.isArray(value)) {
+    throw fontStackError(FONT_STACK_ERROR.INVALID_RANGES, `${optionName} must be an array of [lo, hi] ranges`, { valueType: typeof value });
+  }
+  const out = [];
+  for (let i = 0; i < value.length; i += 1) {
+    const entry = value[i];
+    if (!Array.isArray(entry) || entry.length !== 2) {
+      throw fontStackError(FONT_STACK_ERROR.INVALID_RANGES, `${optionName}[${i}] must be a [lo, hi] pair`, { index: i });
+    }
+    const lo = normalizeCodePoint(entry[0]);
+    const hi = normalizeCodePoint(entry[1]);
+    if (lo > hi) {
+      throw fontStackError(FONT_STACK_ERROR.INVALID_RANGES, `${optionName}[${i}] lo must not exceed hi`, { index: i, lo, hi });
+    }
+    out.push(Object.freeze([lo, hi]));
+  }
+  out.sort((a, b) => (a[0] - b[0]) || (a[1] - b[1]));
+  for (let i = 1; i < out.length; i += 1) {
+    if (out[i][0] < out[i - 1][1]) {
+      throw fontStackError(FONT_STACK_ERROR.INVALID_RANGES, `${optionName} ranges must not overlap`, { index: i });
+    }
+  }
+  return Object.freeze(out);
+}
+
+function inRanges(ranges, cp) {
+  let lo = 0;
+  let hi = ranges.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    if (cp < ranges[mid][0]) hi = mid - 1;
+    else if (cp > ranges[mid][1]) lo = mid + 1;
+    else return true;
+  }
+  return false;
 }
 
 function toFontBytes(value) {
@@ -450,6 +553,15 @@ export const WINDOWS_FONT_CATALOG = Object.freeze({
   ]),
   NSimSun: Object.freeze([
     catalogFace('NSimSun', 'simsun.ttc', 1, 400),
+  ]),
+  'Noto Sans CJK SC': Object.freeze([
+    catalogFace('Noto Sans CJK SC', 'NotoSansCJKsc-Regular.otf', 0, 400),
+  ]),
+  'Noto Sans SC': Object.freeze([
+    catalogFace('Noto Sans SC', 'NotoSansSC-Regular.otf', 0, 400),
+  ]),
+  'PingFang SC': Object.freeze([
+    catalogFace('PingFang SC', 'PingFang.ttc', 0, 400),
   ]),
   'Segoe UI': Object.freeze([
     catalogFace('Segoe UI', 'segoeui.ttf', 0, 400),
@@ -951,6 +1063,14 @@ export function createFontStack(options = {}) {
   const loadFontBytes = options.loadFontBytes === undefined ? null : options.loadFontBytes;
   const cmapDetector = options.cmapDetector === undefined ? null : options.cmapDetector;
 
+  const cjkRanges = options.cjkCodePointRanges !== undefined
+    ? normalizeCodePointRanges(options.cjkCodePointRanges, 'createFontStack: cjkCodePointRanges')
+    : CJK_CODE_POINT_RANGES;
+  // Append CJK faces in coverage lookups (forCodePoint / resolve /
+  // segmentRuns) by default; plain resolveChain keeps the exact CSS list
+  // contract pinned by the generic-literal suites. Pass
+  // cjkAutoFallback: false to restrict coverage lookups to the CSS list.
+  const cjkAutoFallback = options.cjkAutoFallback !== false;
   const genericMap = new Map(Object.entries(GENERIC_FONT_FAMILIES));
   if (options.genericFamilies !== undefined) {
     if (!isPlainObject(options.genericFamilies)) {
@@ -1099,6 +1219,16 @@ export function createFontStack(options = {}) {
     );
   }
 
+  function appendFamilyFace(chain, seen, lookup, weight, style) {
+    const familyFaces = facesByFamily.get(lookup.trim().toLowerCase());
+    if (!familyFaces || familyFaces.length === 0) return;
+    const best = matchFontFace(familyFaces, { weight, style });
+    if (best !== null && !seen.has(best)) {
+      seen.add(best);
+      chain.push(best);
+    }
+  }
+
   function resolveChain(cssFamilyList, matchOptions = {}) {
     const opts = matchOptions === undefined ? {} : matchOptions;
     if (!isPlainObject(opts)) {
@@ -1111,16 +1241,44 @@ export function createFontStack(options = {}) {
     const seen = new Set();
     for (const { name: rawName, generic: mayResolveGeneric } of names) {
       const generic = mayResolveGeneric ? (genericMap.get(rawName.trim().toLowerCase()) ?? null) : null;
-      const lookup = generic === null ? rawName : generic;
-      const familyFaces = facesByFamily.get(lookup.trim().toLowerCase());
-      if (!familyFaces || familyFaces.length === 0) continue;
-      const best = matchFontFace(familyFaces, { weight, style });
-      if (best !== null && !seen.has(best)) {
-        seen.add(best);
-        chain.push(best);
-      }
+      appendFamilyFace(chain, seen, generic === null ? rawName : generic, weight, style);
     }
     return chain;
+  }
+
+  // Coverage chain: CSS list faces first, then the CJK fallback order
+  // (skipping faces already present). Used by forCodePoint / resolve /
+  // segmentRuns so a primary face without CJK coverage still routes CJK
+  // code points to a CJK face present in the pool.
+  function coverageChain(cssFamilyList, matchOptions) {
+    const chain = resolveChain(cssFamilyList, matchOptions);
+    if (!cjkAutoFallback) return chain;
+    const opts = matchOptions === undefined ? {} : matchOptions;
+    if (opts.noCjkAutoFallback) return chain;
+    const seen = new Set(chain);
+    for (const family of CJK_FALLBACK_FAMILIES) {
+      appendFamilyFace(chain, seen, family, opts.weight === undefined ? 400 : normalizeWeight(opts.weight), opts.style === undefined ? 'normal' : normalizeStyle(opts.style));
+    }
+    return chain;
+  }
+
+  // Coverage verdict cache (M913): cmap probes are pure per (face, <=cp) on
+  // the same face bytes, so cache true/false only (never failures, never
+  // promises). Bounds map growth per face to cmap-chunk granularity.
+  const coverageCache = new WeakMap();
+  const COVERAGE_CACHE_LIMIT = 4096;
+  function cachedCoverage(face, cp) {
+    let byCp = coverageCache.get(face);
+    if (!byCp) {
+      byCp = new Map();
+      coverageCache.set(face, byCp);
+    }
+    if (byCp.has(cp)) return byCp.get(cp);
+    const hit = lookupCoverage(face, cp);
+    if (isThenable(hit)) return hit;
+    byCp.set(cp, hit === true);
+    if (byCp.size > COVERAGE_CACHE_LIMIT) byCp.clear();
+    return hit === true;
   }
 
   function hasCodePoint(face, codePoint) {
@@ -1128,22 +1286,155 @@ export function createFontStack(options = {}) {
       throw fontStackError(FONT_STACK_ERROR.INVALID_FACE, 'hasCodePoint: face must be a face object');
     }
     const cp = normalizeCodePoint(codePoint);
-    return lookupCoverage(face, cp);
+    return cachedCoverage(face, cp);
+  }
+
+  // Decode text into code points once, rejecting lone surrogates (carrying
+  // their UTF-16 index) instead of silently substituting U+FFFD.
+  function decodeTextCodePoints(text) {
+    if (typeof text !== 'string') {
+      throw fontStackError(FONT_STACK_ERROR.INVALID_TEXT, 'segmentRuns: text must be a string', { valueType: typeof text });
+    }
+    const points = [];
+    for (let i = 0; i < text.length;) {
+      const unit = text.charCodeAt(i);
+      if (unit >= 0xd800 && unit <= 0xdbff) {
+        const next = i + 1 < text.length ? text.charCodeAt(i + 1) : 0;
+        if (next < 0xdc00 || next > 0xdfff) {
+          throw fontStackError(FONT_STACK_ERROR.INVALID_TEXT, `segmentRuns: lone surrogate at UTF-16 index ${i}`, { index: i, codeUnit: unit });
+        }
+        const cp = text.codePointAt(i);
+        points.push({ codePoint: cp, index: i, length: 2 });
+        i += 2;
+      } else if (unit >= 0xdc00 && unit <= 0xdfff) {
+        throw fontStackError(FONT_STACK_ERROR.INVALID_TEXT, `segmentRuns: lone surrogate at UTF-16 index ${i}`, { index: i, codeUnit: unit });
+      } else {
+        points.push({ codePoint: unit, index: i, length: 1 });
+        i += 1;
+      }
+    }
+    return points;
+  }
+
+  function pickForCodePoint(chain, cp) {
+    const visit = (index) => {
+      if (index >= chain.length) return null;
+      const face = chain[index];
+      const hit = cachedCoverage(face, cp);
+      if (isThenable(hit)) return hit.then((covered) => (covered ? face : visit(index + 1)));
+      return hit ? face : visit(index + 1);
+    };
+    return visit(0);
+  }
+
+  /**
+   * Resolve the first covering face for one code point over an ordered chain
+   * (synchronous, or a Promise when byte loading / the detector is async).
+   * Returns null when no face covers it; `fallbackFace` (default: chain head)
+   * is returned only when explicitly requested via { fallback: true }.
+   */
+  function resolve(cssFamilyList, matchOptions, codePoint, resolveOptions = {}) {
+    const cp = normalizeCodePoint(codePoint);
+    const opts = resolveOptions === undefined ? {} : resolveOptions;
+    if (!isPlainObject(opts)) {
+      throw fontStackError(FONT_STACK_ERROR.INVALID_OPTIONS, 'resolve: options must be a plain object');
+    }
+    const chain = coverageChain(cssFamilyList, matchOptions);
+    const picked = pickForCodePoint(chain, cp);
+    if (isThenable(picked)) {
+      return picked.then((face) => {
+        if (face !== null) return face;
+        return opts.fallback === true ? (chain[0] ?? null) : null;
+      });
+    }
+    if (picked !== null) return picked;
+    return opts.fallback === true ? (chain[0] ?? null) : null;
+  }
+
+  /**
+   * Group consecutive code points by their first covering face in the
+   * resolved chain. Async only when byte loading / the detector is async;
+   * each async step attaches its handler exactly once. Unknown coverage
+   * (unsupported cmap / unavailable bytes) is treated as covered by the
+   * chain head, so segmentation never throws on hostile bytes.
+   */
+  function segmentRuns(cssFamilyList, matchOptions, text) {
+    const points = decodeTextCodePoints(text);
+    if (points.length === 0) return [];
+    const chain = coverageChain(cssFamilyList, matchOptions);
+    const head = chain.length > 0 ? chain[0] : null;
+    const unknownCovers = new Set();
+    const verdict = (face, cp) => {
+      try {
+        return cachedCoverage(face, cp);
+      } catch (err) {
+        const code = err && err.code;
+        if (code === FONT_STACK_ERROR.UNSUPPORTED_CMAP || code === FONT_STACK_ERROR.INVALID_FONT_BYTES
+          || code === FONT_STACK_ERROR.CMAP_UNAVAILABLE || code === FONT_STACK_ERROR.INVALID_FACE
+          || code === FONT_STACK_ERROR.FONT_LOAD_FAILED) {
+          unknownCovers.add(face);
+          return true;
+        }
+        throw err;
+      }
+    };
+    const visit = (pointIndex) => {
+      if (pointIndex >= points.length) return [];
+      const { codePoint: cp, index, length } = points[pointIndex];
+      const probe = (faceIndex) => {
+        if (faceIndex >= chain.length) return { face: head, covered: false };
+        const face = chain[faceIndex];
+        const hit = verdict(face, cp);
+        if (isThenable(hit)) {
+          return hit.then((covered) => (covered ? { face, covered: true } : probe(faceIndex + 1)));
+        }
+        return hit ? { face, covered: true } : probe(faceIndex + 1);
+      };
+      const picked = probe(0);
+      const finish = (outcome) => {
+        const face = outcome ? outcome.face : head;
+        const covered = outcome ? outcome.covered : head !== null;
+        const run = {
+          text: text.slice(index, index + length),
+          start: index,
+          end: index + length,
+          codePoints: [cp],
+          face,
+          fontId: face ? faceKeyOf(face) : null,
+          covered,
+          cjk: inRanges(cjkRanges, cp),
+        };
+        const tail = visit(pointIndex + 1);
+        const drain = (tailRuns) => {
+          const next = tailRuns.length > 0 ? tailRuns[0] : null;
+          if (next && next.face === face && next.covered === covered) {
+            next.text = run.text + next.text;
+            next.start = index;
+            next.codePoints = [cp, ...next.codePoints];
+            return tailRuns;
+          }
+          return [run, ...tailRuns];
+        };
+        if (isThenable(tail)) return tail.then(drain);
+        return drain(tail);
+      };
+      return isThenable(picked) ? picked.then(finish) : finish(picked);
+    };
+    return visit(0);
+  }
+
+  function faceKeyOf(face) {
+    const family = typeof face.family === 'string' ? face.family.trim() : '';
+    const weight = face.weight !== undefined ? face.weight : 400;
+    const style = typeof face.style === 'string' ? face.style : 'normal';
+    const faceIndex = face.faceIndex !== undefined ? face.faceIndex : 0;
+    return `${family}|${weight}|${style}|${faceIndex}`;
   }
 
   function forCodePoint(cssFamilyList, matchOptions, codePoint) {
     const cp = normalizeCodePoint(codePoint);
-    const chain = resolveChain(cssFamilyList, matchOptions);
-    const visit = (index) => {
-      if (index >= chain.length) return null;
-      const face = chain[index];
-      const covered = lookupCoverage(face, cp);
-      if (isThenable(covered)) {
-        return covered.then((hit) => (hit ? face : visit(index + 1)));
-      }
-      return covered ? face : visit(index + 1);
-    };
-    return visit(0);
+    const chain = coverageChain(cssFamilyList, matchOptions);
+    return pickForCodePoint(chain, cp);
   }
 
   return {
@@ -1151,5 +1442,7 @@ export function createFontStack(options = {}) {
     resolveChain,
     hasCodePoint,
     forCodePoint,
+    resolve,
+    segmentRuns,
   };
 }
