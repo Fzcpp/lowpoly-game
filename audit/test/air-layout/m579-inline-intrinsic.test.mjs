@@ -233,3 +233,142 @@ test('M579 perf guard: 400-item min-content grid intrinsic evaluation stays line
   assert.equal(res.nodes.get(grid).w, 5);
   assert.ok(elapsed < 3000, `grid intrinsic took ${elapsed}ms`);
 });
+
+// M579 round 2 regressions: blockified flex/grid/abs items keep width/min/max
+// in intrinsic contributions (CSS2 §10.3.7 / Grid §12.4.1), and vertical
+// padding/border on non-replaced inlines is visual overflow only (§9.4.2).
+
+test('M579 R2: definite grid tracks honor display:inline item width (auto/max-content/min-content, no overlap)', () => {
+  for (const tracks of ['auto auto', 'max-content max-content', 'min-content min-content']) {
+    const i1 = el({ display: 'inline', width: 100 }, [el({ width: 30, height: 10 })]);
+    const i2 = el({ display: 'inline', width: 80 }, [el({ width: 20, height: 10 })]);
+    const grid = el({ display: 'grid' }, [i1, i2]);
+    const root = el({ width: 400 }, [grid]);
+    const res = layout(root, {
+      getGridStyle: (n) => (n === grid ? { gridTemplateColumns: tracks, justifyContent: 'start' } : null),
+    });
+    const b1 = res.nodes.get(i1);
+    const b2 = res.nodes.get(i2);
+    assert.equal(b1.w, 100, tracks);
+    assert.equal(b2.w, 80, tracks);
+    assert.equal(b1.x, 0, tracks);
+    assert.equal(b2.x, 100, tracks);
+    assert.ok(b1.x + b1.w <= b2.x, `${tracks}: tracks must not overlap`);
+  }
+});
+
+test('M579 R2: shrink-to-fit auto grid honors display:inline item width without overlap', () => {
+  const i1 = el({ display: 'inline', width: 100 }, [el({ width: 30, height: 10 })]);
+  const i2 = el({ display: 'inline', width: 80 }, [el({ width: 20, height: 10 })]);
+  const grid = el({ display: 'grid', width: 50 }, [i1, i2]);
+  const root = el({ width: 400 }, [grid]);
+  const res = layout(root, {
+    getGridStyle: (n) => (n === grid ? { gridTemplateColumns: 'auto auto', justifyContent: 'start' } : null),
+  });
+  const b1 = res.nodes.get(i1);
+  const b2 = res.nodes.get(i2);
+  assert.equal(b1.w, 100);
+  assert.equal(b2.w, 80);
+  assert.equal(b2.x, 100);
+  assert.ok(b1.x + b1.w <= b2.x);
+});
+
+test('M579 R2: inline-flex width auto keeps blockified display:inline item width as flex base', () => {
+  const inner = el({ width: 30, height: 12 });
+  const item = el({ display: 'inline', width: 150 }, [inner]);
+  const iflex = el({ display: 'inline-flex' }, [item]);
+  const root = el({ width: 800 }, [iflex]);
+  const res = layout(root);
+  assert.equal(res.nodes.get(iflex).w, 150);
+  assert.equal(res.nodes.get(item).w, 150);
+  assert.equal(res.nodes.get(iflex).h, 12);
+});
+
+test('M579 R2: inline-flex column honors display:inline item width in intrinsic and cross sizing', () => {
+  const inner = el({ width: 30, height: 12 });
+  const item = el({ display: 'inline', width: 150 }, [inner]);
+  const iflex = el({ display: 'inline-flex', flexDirection: 'column' }, [item]);
+  const root = el({ width: 800 }, [iflex]);
+  const res = layout(root);
+  assert.equal(res.nodes.get(iflex).w, 150);
+  assert.equal(res.nodes.get(item).w, 150);
+});
+
+test('M579 R2: min-content of a flex container keeps blockified display:inline item width', () => {
+  const inner = el({ width: 30, height: 12 });
+  const item = el({ display: 'inline', width: 150 }, [inner]);
+  const flex = el({ display: 'flex' }, [item]);
+  const grid = el({ display: 'grid' }, [flex]);
+  const root = el({ width: 400 }, [grid]);
+  const res = layout(root, {
+    getGridStyle: (n) => (n === grid ? { gridTemplateColumns: 'min-content', justifyContent: 'start' } : null),
+  });
+  assert.equal(res.nodes.get(grid).w, 400);
+  assert.equal(res.nodes.get(flex).w, 150);
+  assert.equal(res.nodes.get(item).w, 150);
+});
+
+test('M579 R2: abspos display:inline is blockified for min-width', () => {
+  const inner = el({ width: 30, height: 10 });
+  const abs = el({ display: 'inline', position: 'absolute', left: 0, top: 20, minWidth: 90 }, [inner]);
+  const root = el({ position: 'relative', width: 200, height: 100 }, [abs]);
+  const res = layout(root);
+  assert.equal(res.nodes.get(abs).w, 90);
+  assert.equal(res.nodes.get(abs).y, 20);
+});
+
+test('M579 R2: inline borderTop does not offset children or overlap following block', () => {
+  const inner = el({ display: 'inline-block', width: 50, height: 20 });
+  const span = el({ display: 'inline', borderTop: 10 }, [inner]);
+  const after = el({ width: 100, height: 30 });
+  const root = el({ width: 200 }, [span, after]);
+  const res = layout(root);
+  const sb = res.nodes.get(span);
+  const ib = res.nodes.get(inner);
+  const ab = res.nodes.get(after);
+  assert.equal(sb.y, 0);
+  assert.equal(sb.h, 20);
+  assert.equal(sb.contentY, 0);
+  assert.equal(sb.contentH, 20);
+  assert.equal(ib.y, 0);
+  assert.equal(ab.y, 20);
+  assert.ok(ib.y + ib.h <= ab.y);
+  assert.equal(res.nodes.get(root).h, 50);
+});
+
+test('M579 R2: wrapped line after inline borderTop does not overlap preceding line', () => {
+  const m = charMeasurer(10, 20);
+  const tB = text('B');
+  const tAA = text('AA');
+  const span = el({ display: 'inline', borderTop: 20 }, [tAA]);
+  const tC = text('C');
+  const root = el({ width: 25 }, [tB, span, tC]);
+  const res = layout(root, { measureTextRun: m });
+  const sb = res.nodes.get(span);
+  assert.equal(sb.y, 20);
+  assert.equal(sb.h, 20);
+  assert.equal(sb.contentY, 20);
+  assert.equal(sb.contentH, 20);
+  assert.equal(res.nodes.get(tAA).y, 20);
+  assert.equal(res.nodes.get(tC).y, 40);
+  assert.equal(res.nodes.get(root).h, 60);
+});
+
+test('M579 R2: inline borderTop/borderBottom and vertical padding stay visual overflow', () => {
+  const inner = el({ width: 50, height: 12 });
+  const span = el({ display: 'inline', borderTop: 10, borderBottom: 6, paddingTop: 4, paddingBottom: 3, paddingLeft: 5 }, [inner]);
+  const after = el({ display: 'inline-block', width: 10, height: 10 });
+  const root = el({ width: 200 }, [span, after]);
+  const res = layout(root);
+  const sb = res.nodes.get(span);
+  const ib = res.nodes.get(inner);
+  assert.equal(sb.w, 55);
+  assert.equal(sb.h, 12);
+  assert.equal(sb.contentY, 0);
+  assert.equal(sb.contentH, 12);
+  assert.equal(ib.x, 5);
+  assert.equal(ib.y, 0);
+  assert.equal(ib.w, 50);
+  assert.equal(res.nodes.get(after).y, 0);
+  assert.equal(res.nodes.get(root).h, 12);
+});
