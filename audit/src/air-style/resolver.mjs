@@ -296,7 +296,8 @@ import {
   writeStyleU32,
 } from '../air-contracts/style-contract.mjs';
 import { DIRTY } from '../air-contracts/vnode-contract.mjs';
-import { getSafeAreaInsets, resolveSafeAreaLengthPx } from '../viewport-env/env-state.mjs';
+import { resolveSafeAreaLengthPx } from '../viewport-env/env-state.mjs';
+import { beginSafeAreaPass, endSafeAreaPass, getSafeAreaInsets } from '../viewport-env/safe-area.mjs';
 import {
   compareSpecificity,
   getAttribute,
@@ -785,26 +786,123 @@ function aspectRatioEquals(actual, target) {
   return Math.abs(actual - target) <= 1e-9 * Math.max(1, Math.abs(target));
 }
 
+const ZERO_SAFE_AREA = Object.freeze({ top: 0, right: 0, bottom: 0, left: 0 });
+const normalizeViewportMemo = new WeakMap();
+
+function readMediaScalar(source, camelKey, kebabKey) {
+  if (!source || typeof source !== 'object') return undefined;
+  try {
+    const a = source[camelKey];
+    if (a !== undefined) return a;
+    return kebabKey !== camelKey ? source[kebabKey] : a;
+  } catch {
+    return undefined;
+  }
+}
+
+function readReducedMotionRaw(s) {
+  if (!s || typeof s !== 'object') return undefined;
+  try {
+    let rm = s.prefersReducedMotion;
+    if (rm === undefined) rm = s['prefers-reduced-motion'];
+    if (rm === undefined) rm = s.reducedMotion;
+    return rm;
+  } catch {
+    return undefined;
+  }
+}
+
+function snapshotViewportSources(refs) {
+  const fields = [];
+  for (let i = 0; i < refs.length; i++) {
+    const s = refs[i];
+    if (!s || typeof s !== 'object') {
+      fields.push(undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined);
+      continue;
+    }
+    fields.push(
+      s.width,
+      s.height,
+      readMediaScalar(s, 'pointer', 'pointer'),
+      readMediaScalar(s, 'pointerCoarse', 'pointer-coarse'),
+      readMediaScalar(s, 'hover', 'hover'),
+      readMediaScalar(s, 'anyPointer', 'any-pointer'),
+      readMediaScalar(s, 'anyHover', 'any-hover'),
+      readMediaScalar(s, 'aspectRatio', 'aspect-ratio'),
+      readReducedMotionRaw(s),
+    );
+  }
+  return fields;
+}
+
+function viewportSnapshotMatches(refs, fields) {
+  for (let i = 0; i < refs.length; i++) {
+    const s = refs[i];
+    const idx = i * 9;
+    if (!s || typeof s !== 'object') continue;
+    if (
+      s.width !== fields[idx] || s.height !== fields[idx + 1]
+      || readMediaScalar(s, 'pointer', 'pointer') !== fields[idx + 2]
+      || readMediaScalar(s, 'pointerCoarse', 'pointer-coarse') !== fields[idx + 3]
+      || readMediaScalar(s, 'hover', 'hover') !== fields[idx + 4]
+      || readMediaScalar(s, 'anyPointer', 'any-pointer') !== fields[idx + 5]
+      || readMediaScalar(s, 'anyHover', 'any-hover') !== fields[idx + 6]
+      || readMediaScalar(s, 'aspectRatio', 'aspect-ratio') !== fields[idx + 7]
+      || readReducedMotionRaw(s) !== fields[idx + 8]
+    ) return false;
+  }
+  return true;
+}
+
 function normalizeViewport(viewport, mediaSources) {
-  const v = viewport && typeof viewport === 'object' ? viewport : {};
-  // Nested `viewport.env` / `viewport.media` duck-types join the source
-  // chain below the viewport's own fields but above the resolver-level
-  // `options.env` / `options.media` sources.
+  if (!viewport || typeof viewport !== 'object') {
+    return buildNormalizedViewport({}, viewport, []);
+  }
+  const v = viewport;
   let nestedEnv;
   let nestedMedia;
-  try { nestedEnv = v.env; } catch { nestedEnv = undefined; }
-  try { nestedMedia = v.media; } catch { nestedMedia = undefined; }
-  const envSource = mediaSources && typeof mediaSources === 'object' ? mediaSources.env : undefined;
-  const mediaSource = mediaSources && typeof mediaSources === 'object' ? mediaSources.media : undefined;
-  const sources = [v, nestedEnv, nestedMedia, envSource, mediaSource]
-    .filter((s) => s && typeof s === 'object');
+  let envSource;
+  let mediaSource;
+  try {
+    nestedEnv = v.env;
+    nestedMedia = v.media;
+    envSource = mediaSources && typeof mediaSources === 'object' ? mediaSources.env : undefined;
+    mediaSource = mediaSources && typeof mediaSources === 'object' ? mediaSources.media : undefined;
+  } catch {
+    return buildNormalizedViewport(v, viewport, [v]);
+  }
+  const cached = normalizeViewportMemo.get(v);
+  if (cached && cached.envSource === envSource && cached.mediaSource === mediaSource) {
+    if (
+      nestedEnv === cached.refs[1] && nestedMedia === cached.refs[2]
+      && getSafeAreaInsets(viewport) === cached.saRef
+      && viewportSnapshotMatches(cached.refs, cached.fields)
+    ) {
+      return cached.result;
+    }
+  }
+  const refs = [v, nestedEnv, nestedMedia, envSource, mediaSource];
+  const sources = refs.filter((s) => s && typeof s === 'object');
+  const result = buildNormalizedViewport(v, viewport, sources);
+  normalizeViewportMemo.set(v, {
+    envSource,
+    mediaSource,
+    saRef: result.safeAreaInsets,
+    refs,
+    fields: snapshotViewportSources(refs),
+    result,
+  });
+  return result;
+}
+
+function buildNormalizedViewport(v, viewport, sources) {
   let width = 0;
   let height = 0;
   try { width = Number.isFinite(Number(v.width)) ? Number(v.width) : 0; } catch { width = 0; }
   try { height = Number.isFinite(Number(v.height)) ? Number(v.height) : 0; } catch { height = 0; }
   const safeAreaInsets = viewport && typeof viewport === 'object'
     ? getSafeAreaInsets(viewport)
-    : Object.freeze({ top: 0, right: 0, bottom: 0, left: 0 });
+    : ZERO_SAFE_AREA;
   const pointer = normalizePointerFromSources(sources);
   const hover = normalizeHoverFromSources(sources);
   const anyPointerRaw = normalizePointerValue(mediaFieldValue(sources, 'anyPointer', 'any-pointer'));
@@ -825,6 +923,10 @@ function normalizeViewport(viewport, mediaSources) {
     // (aspect features fail closed at the call site).
     aspectRatio: aspectRaw !== null && aspectRaw > 0 ? aspectRaw : (height > 0 ? width / height : null),
   };
+}
+
+function viewportMediaKey(vp) {
+  return `${vp.width}|${vp.height}|${vp.prefersReducedMotion}|${vp.pointer}|${vp.hover}|${vp.anyPointer}|${vp.anyHover}|${vp.aspectRatio}`;
 }
 
 const SAFE_AREA_ENV_CALL_RE = /(?:^|[^A-Za-z0-9_-])env\s*\(/i;
@@ -863,16 +965,54 @@ function resolveEnvLengthPx(raw, parentFontSize, rootFontSize, viewport, percent
  * @param {{width:number,height:number,prefersReducedMotion?:string|boolean,pointer?:string,hover?:string,anyPointer?:string,anyHover?:string,aspectRatio?:number|string,env?:object,media?:object}} [viewport]
  * @returns {boolean}
  */
-export function matchesMedia(media, viewport) {
-  if (media === null || media === undefined || media === '') return true;
-  const vp = normalizeViewport(viewport);
-  if (Array.isArray(media)) return media.some((m) => matchesMedia(m, vp));
-  if (typeof media === 'object') return matchesMediaObject(media, vp);
-  if (typeof media !== 'string') return false;
+const MEDIA_RESULT_MEMO_LIMIT = 4096;
+const standaloneMediaStringMemo = new Map();
+const standaloneMediaObjMemo = new WeakMap();
+
+function matchMediaStringUncached(media, vp) {
   for (const group of media.split(',')) {
     if (matchMediaGroup(group, vp)) return true;
   }
   return false;
+}
+
+function matchesMediaResolved(media, vp, vpKey, stringMemo, objMemo) {
+  if (media === null || media === undefined || media === '') return true;
+  if (Array.isArray(media)) {
+    for (let i = 0; i < media.length; i++) {
+      if (matchesMediaResolved(media[i], vp, vpKey, stringMemo, objMemo)) return true;
+    }
+    return false;
+  }
+  if (typeof media === 'string') {
+    if (stringMemo) {
+      const key = `${vpKey}|${media}`;
+      const hit = stringMemo.get(key);
+      if (hit !== undefined) return hit;
+      const result = matchMediaStringUncached(media, vp);
+      if (stringMemo.size >= MEDIA_RESULT_MEMO_LIMIT) stringMemo.clear();
+      stringMemo.set(key, result);
+      return result;
+    }
+    return matchMediaStringUncached(media, vp);
+  }
+  if (typeof media === 'object') {
+    if (objMemo) {
+      const hit = objMemo.get(media);
+      if (hit && hit.vpKey === vpKey) return hit.result;
+      const result = matchesMediaObject(media, vp);
+      objMemo.set(media, { vpKey, result });
+      return result;
+    }
+    return matchesMediaObject(media, vp);
+  }
+  return false;
+}
+
+export function matchesMedia(media, viewport) {
+  if (media === null || media === undefined || media === '') return true;
+  const vp = normalizeViewport(viewport);
+  return matchesMediaResolved(media, vp, viewportMediaKey(vp), standaloneMediaStringMemo, standaloneMediaObjMemo);
 }
 
 function matchesMediaObject(media, vp) {
@@ -931,7 +1071,19 @@ const MEDIA_HOVER_RE = /^\(\s*(hover|any-hover)\s*:\s*(hover|none)\s*\)$/;
 const MEDIA_ASPECT_RE = /^\(\s*(min-aspect-ratio|max-aspect-ratio|aspect-ratio)\s*:\s*([0-9]*\.?[0-9]+\s*(?:\/\s*[0-9]*\.?[0-9]+)?)\s*\)$/;
 const MEDIA_DIMENSION_RE = /^\(\s*(min-width|max-width|min-height|max-height|width|height)\s*:\s*([0-9]*\.?[0-9]+)(px)?\s*\)$/;
 
+const matchMediaGroupMemo = new Map();
+
 function matchMediaGroup(group, vp) {
+  const key = `${viewportMediaKey(vp)}|${group}`;
+  const hit = matchMediaGroupMemo.get(key);
+  if (hit !== undefined) return hit;
+  const result = matchMediaGroupCompute(group, vp);
+  if (matchMediaGroupMemo.size >= 4096) matchMediaGroupMemo.clear();
+  matchMediaGroupMemo.set(key, result);
+  return result;
+}
+
+function matchMediaGroupCompute(group, vp) {
   const trimmed = group.trim();
   if (!trimmed) return false;
   const parts = trimmed.split(/\s+and\s+/i);
@@ -2818,12 +2970,26 @@ function writeColor(rec, baseSlot, color) {
   writeStyleF32(rec, baseSlot + 3, color.a);
 }
 
+function ruleMatchesMediaForCtx(rule, ctx) {
+  const rm = rule.media;
+  if (rm === null || rm === undefined || rm === '') return true;
+  const vpKey = ctx.vpMediaKey;
+  const cache = ctx.ruleMediaMemo;
+  if (cache) {
+    const hit = cache.get(rule);
+    if (hit !== undefined && hit.vpKey === vpKey) return hit.matched;
+  }
+  const matched = matchesMediaResolved(rm, ctx.viewport, vpKey, null, ctx.mediaObjMemo);
+  if (cache) cache.set(rule, { vpKey, matched });
+  return matched;
+}
+
 function collectMatchingDeclarations(resolver, node, ctx, out) {
   const rules = resolver._rules;
   const pseudoStates = ctx.pseudoStates;
   for (let i = 0; i < rules.length; i++) {
     const rule = rules[i];
-    if (rule.media !== null && !matchesMedia(rule.media, ctx.viewport)) continue;
+    if (rule.media !== null && !ruleMatchesMediaForCtx(rule, ctx)) continue;
     const m = matchSelector(rule.ast, node, pseudoStates);
     if (!m.matched) continue;
     const spec = m.specificity;
@@ -2848,7 +3014,7 @@ function collectPseudoDeclarations(resolver, node, pseudoElement, ctx, out) {
   for (let i = 0; i < rules.length; i++) {
     const rule = rules[i];
     if (rule.pseudoElement !== pseudoElement) continue;
-    if (rule.media !== null && !matchesMedia(rule.media, ctx.viewport)) continue;
+    if (rule.media !== null && !ruleMatchesMediaForCtx(rule, ctx)) continue;
     const m = matchPseudoElementSelector(rule.ast, node, pseudoElement, pseudoStates);
     if (!m.matched) continue;
     const spec = m.specificity;
@@ -2888,7 +3054,266 @@ function decomposeLinearCalc(expression, baseCtx) {
   return { pct, px: v0 };
 }
 
+const ENUM_PROTO_CLEAN = Object.keys(Object.prototype).length === 0;
+const hasOwnPropFn = Object.prototype.hasOwnProperty;
+
+function captureBagSnap(bag) {
+  if (!bag || typeof bag !== 'object') return null;
+  const keys = [];
+  const vals = [];
+  for (const k in bag) {
+    if (!ENUM_PROTO_CLEAN && !hasOwnPropFn.call(bag, k)) continue;
+    const val = bag[k];
+    if (val === null || val === undefined || typeof val === 'function' || typeof val === 'object') continue;
+    keys.push(k);
+    vals.push(val);
+  }
+  return { keys, vals };
+}
+
+function bagSnapMatches(bag, snap) {
+  if (!snap) return true;
+  if (!bag || typeof bag !== 'object') return false;
+  let i = 0;
+  for (const k in bag) {
+    if (!ENUM_PROTO_CLEAN && !hasOwnPropFn.call(bag, k)) continue;
+    const val = bag[k];
+    if (val === null || val === undefined || typeof val === 'function' || typeof val === 'object') continue;
+    if (i >= snap.keys.length || snap.keys[i] !== k || snap.vals[i] !== val) return false;
+    i += 1;
+  }
+  return i === snap.keys.length;
+}
+
+function captureNodeInputs(node) {
+  if (!node || typeof node !== 'object') return null;
+  try {
+    const style = node.style;
+    const snap = {
+      tag: typeof node.tagName === 'string' ? node.tagName : '',
+      cls: typeof node.className === 'string' ? node.className : '',
+      id: node.id !== null && typeof node.id === 'object' ? undefined : node.id,
+      idObj: node.id !== null && typeof node.id === 'object',
+      flags: (node.hidden === true ? 1 : 0) | (node.disabled === true ? 2 : 0) | (node.checked === true ? 4 : 0),
+      parentEl: isElementNode(node.parentNode) ? node.parentNode : null,
+      styleStr: typeof style === 'string' ? style : null,
+      cssText: style && typeof style === 'object' && typeof style.cssText === 'string' ? style.cssText : null,
+      styleKeys: null,
+      styleVals: null,
+      styleImps: null,
+      bag: null,
+      hasBag: false,
+      attrRef: null,
+      attrKeys: null,
+      attrVals: null,
+      attrMapSize: -1,
+      attrMapKeys: null,
+      attrMapVals: null,
+      pseudoArr: null,
+      kidsLen: Array.isArray(node.childNodes) ? node.childNodes.length : -1,
+    };
+    if (style && typeof style === 'object') {
+      const keys = [];
+      const vals = [];
+      const imps = [];
+      for (const k in style) {
+        if (!ENUM_PROTO_CLEAN && !hasOwnPropFn.call(style, k)) continue;
+        if (k === 'cssText' || k === 'length' || k === 'node') continue;
+        const raw = style[k];
+        if (raw === null || raw === undefined || typeof raw === 'function') continue;
+        if (k === '_values') {
+          snap.bag = captureBagSnap(raw);
+          snap.hasBag = true;
+          continue;
+        }
+        if (typeof raw === 'object') {
+          if (raw.value === undefined || raw.value === null) continue;
+          keys.push(k);
+          vals.push(raw.value);
+          imps.push(raw.important === true);
+        } else {
+          keys.push(k);
+          vals.push(raw);
+          imps.push(false);
+        }
+      }
+      snap.styleKeys = keys;
+      snap.styleVals = vals;
+      snap.styleImps = imps;
+    }
+
+    const attrs = node.attributes;
+    if (attrs && typeof attrs === 'object') {
+      snap.attrRef = attrs;
+      if (typeof attrs.forEach === 'function' && typeof attrs.get === 'function') {
+        snap.attrMapSize = attrs.size;
+        const mk = [];
+        const mv = [];
+        attrs.forEach((v, k) => {
+          if (v !== null && typeof v === 'object' || typeof v === 'function') return;
+          mk.push(k);
+          mv.push(v);
+        });
+        snap.attrMapKeys = mk;
+        snap.attrMapVals = mv;
+      } else {
+        const aKeys = [];
+        const aVals = [];
+        for (const k in attrs) {
+          if (!ENUM_PROTO_CLEAN && !hasOwnPropFn.call(attrs, k)) continue;
+          const v = attrs[k];
+          if (v !== null && typeof v === 'object' || typeof v === 'function') continue;
+          aKeys.push(k);
+          aVals.push(v);
+        }
+        snap.attrKeys = aKeys;
+        snap.attrVals = aVals;
+      }
+    }
+
+    if (node._pseudo && typeof node._pseudo.forEach === 'function') {
+      const ps = [];
+      node._pseudo.forEach((p) => ps.push(p));
+      ps.sort();
+      snap.pseudoArr = ps;
+    }
+    return snap;
+  } catch {
+    return null;
+  }
+}
+
+let mapCheckKeys = null;
+let mapCheckVals = null;
+let mapCheckIdx = 0;
+let mapCheckOk = false;
+
+function mapAttrCheckVisitor(v, k) {
+  if (!mapCheckOk) return;
+  if (v !== null && typeof v === 'object' || typeof v === 'function') return;
+  const i = mapCheckIdx;
+  mapCheckIdx += 1;
+  if (i >= mapCheckKeys.length || mapCheckKeys[i] !== k || mapCheckVals[i] !== v) {
+    mapCheckOk = false;
+  }
+}
+
+function nodeMatchesInputs(node, snap) {
+  if (!snap || !node || typeof node !== 'object') return false;
+  try {
+    if (node.tagName !== snap.tag || node.className !== snap.cls) return false;
+    if (snap.idObj || node.id !== snap.id) return false;
+    const flags = (node.hidden === true ? 1 : 0) | (node.disabled === true ? 2 : 0) | (node.checked === true ? 4 : 0);
+    if (flags !== snap.flags) return false;
+    const pEl = isElementNode(node.parentNode) ? node.parentNode : null;
+    if (pEl !== snap.parentEl) return false;
+
+    const style = node.style;
+    if (typeof style === 'string') {
+      if (snap.styleStr !== style) return false;
+    } else if (style && typeof style === 'object') {
+      if (snap.styleStr !== null) return false;
+      if (snap.cssText !== (typeof style.cssText === 'string' ? style.cssText : null)) return false;
+      const keys = snap.styleKeys || [];
+      const vals = snap.styleVals || [];
+      const imps = snap.styleImps || [];
+      let i = 0;
+      for (const k in style) {
+        if (!ENUM_PROTO_CLEAN && !hasOwnPropFn.call(style, k)) continue;
+        if (k === 'cssText' || k === 'length' || k === 'node') continue;
+        const raw = style[k];
+        if (raw === null || raw === undefined || typeof raw === 'function') continue;
+        if (k === '_values') {
+          if (!snap.hasBag || !bagSnapMatches(raw, snap.bag)) return false;
+          continue;
+        }
+        if (typeof raw === 'object') {
+          if (raw.value === undefined || raw.value === null) continue;
+          if (i >= keys.length || keys[i] !== k || vals[i] !== raw.value || imps[i] !== (raw.important === true)) return false;
+        } else {
+          if (i >= keys.length || keys[i] !== k || vals[i] !== raw || imps[i] !== false) return false;
+        }
+        i += 1;
+      }
+      if (i !== keys.length) return false;
+    } else {
+      if (snap.styleKeys && snap.styleKeys.length > 0) return false;
+      if (snap.hasBag || snap.cssText !== null) return false;
+    }
+
+    const attrs = node.attributes;
+    if (snap.attrMapSize >= 0) {
+      if (!attrs || attrs !== snap.attrRef || attrs.size !== snap.attrMapSize) return false;
+      const prevKeys = mapCheckKeys;
+      const prevVals = mapCheckVals;
+      const prevIdx = mapCheckIdx;
+      const prevOk = mapCheckOk;
+      try {
+        mapCheckKeys = snap.attrMapKeys;
+        mapCheckVals = snap.attrMapVals;
+        mapCheckIdx = 0;
+        mapCheckOk = true;
+        attrs.forEach(mapAttrCheckVisitor);
+        return mapCheckOk && mapCheckIdx === mapCheckKeys.length;
+      } finally {
+        mapCheckKeys = prevKeys;
+        mapCheckVals = prevVals;
+        mapCheckIdx = prevIdx;
+        mapCheckOk = prevOk;
+      }
+    } else if (snap.attrKeys) {
+      if (attrs !== snap.attrRef || !attrs || typeof attrs !== 'object') return false;
+      const aKeys = snap.attrKeys;
+      const aVals = snap.attrVals;
+      let j = 0;
+      for (const k in attrs) {
+        if (!ENUM_PROTO_CLEAN && !hasOwnPropFn.call(attrs, k)) continue;
+        const v = attrs[k];
+        if (v !== null && typeof v === 'object' || typeof v === 'function') continue;
+        if (j >= aKeys.length || aKeys[j] !== k || aVals[j] !== v) return false;
+        j += 1;
+      }
+      if (j !== aKeys.length) return false;
+    } else if (attrs && typeof attrs === 'object') {
+      for (const k in attrs) {
+        if (!ENUM_PROTO_CLEAN && !hasOwnPropFn.call(attrs, k)) continue;
+        const v = attrs[k];
+        if (v === null || typeof v === 'object' || typeof v === 'function') continue;
+        return false;
+      }
+    }
+
+    if (snap.pseudoArr) {
+      const ps = node._pseudo;
+      if (!ps || typeof ps.has !== 'function' || ps.size !== snap.pseudoArr.length) return false;
+      for (let i = 0; i < snap.pseudoArr.length; i++) if (!ps.has(snap.pseudoArr[i])) return false;
+    } else if (node._pseudo && typeof node._pseudo.size === 'number' && node._pseudo.size > 0) {
+      return false;
+    }
+
+    const kids = Array.isArray(node.childNodes) ? node.childNodes.length : -1;
+    return kids === snap.kidsLen;
+  } catch {
+    return false;
+  }
+}
+
+function nodePseudoKeyFast(pseudoStates, node, ctx) {
+  if (pseudoStates === undefined || pseudoStates === null) return '';
+  if (ctx && ctx.pseudoKeyMap) {
+    const hit = ctx.pseudoKeyMap.get(node);
+    if (hit !== undefined) return hit;
+  }
+  const key = resolvePseudoStates(pseudoStates, node).join(' ');
+  if (ctx) {
+    if (!ctx.pseudoKeyMap) ctx.pseudoKeyMap = new Map();
+    ctx.pseudoKeyMap.set(node, key);
+  }
+  return key;
+}
+
 function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudoElement = null) {
+  if (resolver._computeSpy) resolver._computeSpy(node, pseudoElement);
   const viewport = ctx.viewport;
   const table = resolver._tables;
   const rec = createStyleRecord();
@@ -3591,6 +4016,18 @@ export class StyleResolver {
     this._tables = createSideTables();
     this._styles = null;
     this._keyframes = new Map();
+    this._generation = 1;
+    this._lastContextKey = null;
+    this._entryMemo = new Map();
+    this._mediaCache = new Map();
+    this._ruleMediaMemo = new WeakMap();
+    this._mediaObjMemo = new WeakMap();
+    this._contextMemo = new Map();
+    this._preparedMemo = new WeakMap();
+    this._negPseudoMemo = new Map();
+    this._passDepth = 0;
+    this._queryCtx = null;
+    this._queryCtxBusy = false;
     this.stats = { recomputedCount: 0, cacheHitCount: 0 };
   }
 
@@ -3695,6 +4132,8 @@ export class StyleResolver {
     this._cache.clear();
     this._pseudoCache.clear();
     this._tables = createSideTables();
+    this._lastContextKey = null;
+    this._bumpGeneration();
     return this;
   }
 
@@ -3767,15 +4206,7 @@ export class StyleResolver {
       && !Array.isArray(pseudoElementOrOptions)
     ) {
       if (!isElementNode(node)) return null;
-      const prepared = this._prepareContext(pseudoElementOrOptions);
-      const styles = this._styles || (this._styles = new Map());
-      const ctx = {
-        ...prepared,
-        styles,
-        counters: { recomputed: 0, cacheHits: 0, recomputedNodes: [] },
-        visited: new Set(),
-      };
-      const entry = this._resolveNodeEntry(node, ctx);
+      const entry = this._resolveEntryWithOptions(node, pseudoElementOrOptions);
       return entry ? entry.flexBasis : null;
     }
     const entry = this._lookupSideEntry(node, pseudoElementOrOptions);
@@ -3802,15 +4233,7 @@ export class StyleResolver {
       && !Array.isArray(pseudoElementOrOptions)
     ) {
       if (!isElementNode(node)) return null;
-      const prepared = this._prepareContext(pseudoElementOrOptions);
-      const styles = this._styles || (this._styles = new Map());
-      const ctx = {
-        ...prepared,
-        styles,
-        counters: { recomputed: 0, cacheHits: 0, recomputedNodes: [] },
-        visited: new Set(),
-      };
-      const entry = this._resolveNodeEntry(node, ctx);
+      const entry = this._resolveEntryWithOptions(node, pseudoElementOrOptions);
       return entry ? (entry.calcLengths || null) : null;
     }
     const entry = this._lookupSideEntry(node, pseudoElementOrOptions);
@@ -3845,15 +4268,7 @@ export class StyleResolver {
       && !Array.isArray(pseudoElementOrOptions)
     ) {
       if (!isElementNode(node)) return null;
-      const prepared = this._prepareContext(pseudoElementOrOptions);
-      const styles = this._styles || (this._styles = new Map());
-      const ctx = {
-        ...prepared,
-        styles,
-        counters: { recomputed: 0, cacheHits: 0, recomputedNodes: [] },
-        visited: new Set(),
-      };
-      const entry = this._resolveNodeEntry(node, ctx);
+      const entry = this._resolveEntryWithOptions(node, pseudoElementOrOptions);
       return entry ? entry.marginAuto : null;
     }
     const entry = this._lookupSideEntry(node, pseudoElementOrOptions);
@@ -4004,15 +4419,7 @@ export class StyleResolver {
       && !Array.isArray(pseudoElementOrOptions)
     ) {
       if (!isElementNode(node)) return null;
-      const prepared = this._prepareContext(pseudoElementOrOptions);
-      const styles = this._styles || (this._styles = new Map());
-      const ctx = {
-        ...prepared,
-        styles,
-        counters: { recomputed: 0, cacheHits: 0, recomputedNodes: [] },
-        visited: new Set(),
-      };
-      const entry = this._resolveNodeEntry(node, ctx);
+      const entry = this._resolveEntryWithOptions(node, pseudoElementOrOptions);
       if (!entry) return null;
       return {
         boxShadow: cloneShadowLayers(entry.boxShadow || EMPTY_SHADOWS),
@@ -4163,6 +4570,7 @@ export class StyleResolver {
   invalidateAll() {
     this._cache.clear();
     this._pseudoCache.clear();
+    this._bumpGeneration();
     return this;
   }
 
@@ -4173,39 +4581,247 @@ export class StyleResolver {
     return this;
   }
 
+  get generation() {
+    return this._generation;
+  }
+
+  beginResolvePass() {
+    this._enterPass();
+    return this;
+  }
+
+  endResolvePass() {
+    this._leavePass();
+    return this;
+  }
+
+  runInResolvePass(fn) {
+    this._enterPass();
+    try {
+      return typeof fn === 'function' ? fn(this) : undefined;
+    } finally {
+      this._leavePass();
+    }
+  }
+
+  _enterPass() {
+    if (this._passDepth === 0) beginSafeAreaPass();
+    this._passDepth += 1;
+  }
+
+  _leavePass() {
+    if (this._passDepth > 0) {
+      this._passDepth -= 1;
+      if (this._passDepth === 0) endSafeAreaPass();
+    }
+  }
+
+  _bumpGeneration() {
+    this._generation += 1;
+    this._entryMemo.clear();
+    this._mediaCache.clear();
+    this._ruleMediaMemo = new WeakMap();
+    this._mediaObjMemo = new WeakMap();
+    this._contextMemo.clear();
+    this._preparedMemo = new WeakMap();
+    this._negPseudoMemo.clear();
+  }
+
+  _createCallContext(options) {
+    const prepared = this._prepareContext(options);
+    return {
+      viewport: prepared.viewport,
+      pseudoStates: prepared.pseudoStates,
+      contextKey: prepared.contextKey,
+      vpMediaKey: prepared.vpMediaKey,
+      styles: this._styles || (this._styles = new Map()),
+      counters: { recomputed: 0, cacheHits: 0, recomputedNodes: [] },
+      visited: null,
+      mediaCache: this._mediaCache,
+      ruleMediaMemo: this._ruleMediaMemo,
+      mediaObjMemo: this._mediaObjMemo,
+      pseudoKeyMap: null,
+    };
+  }
+
+  _acquireQueryContext(options) {
+    if (this._queryCtxBusy) return { ctx: this._createCallContext(options), pooled: false };
+    let ctx = this._queryCtx;
+    if (!ctx) {
+      ctx = this._createCallContext(options);
+      this._queryCtx = ctx;
+    }
+    const prepared = this._prepareContext(options);
+    ctx.viewport = prepared.viewport;
+    ctx.pseudoStates = prepared.pseudoStates;
+    ctx.contextKey = prepared.contextKey;
+    ctx.vpMediaKey = prepared.vpMediaKey;
+    ctx.styles = this._styles || (this._styles = new Map());
+    ctx.counters.recomputed = 0;
+    ctx.counters.cacheHits = 0;
+    ctx.counters.recomputedNodes.length = 0;
+    ctx.visited = null;
+    ctx.mediaCache = this._mediaCache;
+    ctx.ruleMediaMemo = this._ruleMediaMemo;
+    ctx.mediaObjMemo = this._mediaObjMemo;
+    if (ctx.pseudoKeyMap) ctx.pseudoKeyMap.clear();
+    this._queryCtxBusy = true;
+    return { ctx, pooled: true };
+  }
+
+  _releaseQueryContext(ctx, pooled) {
+    if (pooled && ctx === this._queryCtx) {
+      this._queryCtxBusy = false;
+      ctx.pseudoStates = null;
+      if (ctx.pseudoKeyMap) ctx.pseudoKeyMap.clear();
+    }
+  }
+
+  _computeEntryMemoized(node, parentEntry, ctx, pseudoKey, pseudoElement = null, knownSnap) {
+    const pseudoTag = pseudoElement || '';
+    const parentFp = parentEntry ? parentEntry.inheritedFingerprint : '';
+    const stateKey = `${ctx.contextKey}|${pseudoKey}|${parentFp}`;
+    const snap = knownSnap !== undefined ? knownSnap : captureNodeInputs(node);
+    const childrenRef = Array.isArray(node.childNodes) ? node.childNodes : null;
+
+    const byNode = this._entryMemo.get(node);
+    if (byNode && snap) {
+      const byPseudo = byNode.get(pseudoTag);
+      if (byPseudo) {
+        const hit = byPseudo.get(stateKey);
+        if (
+          hit
+          && !hit.dirty
+          && hit.parentEntry === parentEntry
+          && hit.childrenRef === childrenRef
+          && nodeMatchesInputs(node, hit.inputSnap)
+        ) {
+          return hit;
+        }
+      }
+    }
+
+    const entry = computeElementEntry(this, node, parentEntry, ctx, pseudoKey, pseudoElement);
+    entry.inputSnap = snap;
+    entry.childrenRef = childrenRef;
+
+    if (snap) {
+      let targetNode = byNode;
+      if (!targetNode) {
+        targetNode = new Map();
+        if (this._entryMemo.size >= 8192) this._entryMemo.clear();
+        this._entryMemo.set(node, targetNode);
+      }
+      let byPseudo = targetNode.get(pseudoTag);
+      if (!byPseudo) {
+        byPseudo = new Map();
+        targetNode.set(pseudoTag, byPseudo);
+      }
+      if (byPseudo.size >= 32) byPseudo.clear();
+      byPseudo.set(stateKey, entry);
+    }
+    return entry;
+  }
+
   _prepareContext(options) {
     const opts = options && typeof options === 'object' ? options : {};
     // M848: `env` / `media` duck-types on the resolve options feed the
     // pointer/hover/any/aspect media state (viewport fields win).
-    const viewport = normalizeViewport(opts.viewport, { env: opts.env, media: opts.media });
+    const envRef = opts.env;
+    const mediaRef = opts.media;
+    const vpObj = opts.viewport;
     const pseudoStates = opts.pseudoStates !== undefined ? opts.pseudoStates : null;
+    const canMemoVp = vpObj !== null && typeof vpObj === 'object';
+
+    const vpEntries = canMemoVp ? this._preparedMemo.get(vpObj) : undefined;
+    if (vpEntries) {
+      for (let i = 0; i < vpEntries.length; i++) {
+        const cand = vpEntries[i];
+        if (cand.envRef === envRef && cand.mediaRef === mediaRef && cand.pseudoStates === pseudoStates) {
+          const vpNow = normalizeViewport(vpObj, { env: envRef, media: mediaRef });
+          if (vpNow === cand.rawViewport) {
+            if (this._lastContextKey !== null && this._lastContextKey !== cand.contextKey) {
+              this._bumpGeneration();
+            }
+            this._lastContextKey = cand.contextKey;
+            return cand.prepared;
+          }
+          break;
+        }
+      }
+    }
+
+    const viewport = normalizeViewport(vpObj, { env: envRef, media: mediaRef });
     const sa = viewport.safeAreaInsets;
     const aspectKey = viewport.aspectRatio === null ? 'null' : String(viewport.aspectRatio);
     const contextKey = `${viewport.width}x${viewport.height}|${sa.top},${sa.right},${sa.bottom},${sa.left}|${viewport.prefersReducedMotion}|${viewport.pointer}|${viewport.hover}|${viewport.anyPointer}|${viewport.anyHover}|${aspectKey}|${this._defaultFontSize}|${pseudoFingerprint(pseudoStates)}`;
-    return { viewport, pseudoStates, contextKey };
+    if (this._lastContextKey !== null && this._lastContextKey !== contextKey) {
+      this._bumpGeneration();
+    }
+    this._lastContextKey = contextKey;
+    const memoHit = this._contextMemo.get(contextKey);
+    let prepared;
+    if (memoHit) {
+      prepared = { viewport: memoHit.viewport, pseudoStates, contextKey, vpMediaKey: memoHit.vpMediaKey };
+    } else {
+      const vpMediaKey = viewportMediaKey(viewport);
+      prepared = { viewport, pseudoStates, contextKey, vpMediaKey };
+      if (this._contextMemo.size >= 128) this._contextMemo.clear();
+      this._contextMemo.set(contextKey, { viewport, vpMediaKey });
+    }
+    if (canMemoVp) this._storePreparedMemo(vpObj, envRef, mediaRef, pseudoStates, viewport, contextKey, prepared);
+    return prepared;
+  }
+
+  _storePreparedMemo(vpObj, envRef, mediaRef, pseudoStates, rawViewport, contextKey, prepared) {
+    let list = this._preparedMemo.get(vpObj);
+    if (!list) {
+      list = [];
+      this._preparedMemo.set(vpObj, list);
+    }
+    if (list.length >= 8) list.shift();
+    list.push({ envRef, mediaRef, pseudoStates, rawViewport, contextKey, prepared });
+  }
+
+  _resolveEntryWithOptions(node, options) {
+    this._enterPass();
+    const acq = this._acquireQueryContext(options);
+    try {
+      return this._resolveNodeEntry(node, acq.ctx);
+    } finally {
+      this._releaseQueryContext(acq.ctx, acq.pooled);
+      this._leavePass();
+    }
   }
 
   _resolveElementInternal(node, parentEntry, ctx) {
-    const pseudoKey = resolvePseudoStates(ctx.pseudoStates, node).join(' ');
-    const expectedParentFingerprint = parentEntry ? parentEntry.inheritedFingerprint : '';
     const cached = this._cache.get(node);
     if (
-      cached &&
-      !cached.dirty &&
-      cached.contextKey === ctx.contextKey &&
-      cached.pseudoKey === pseudoKey &&
-      cached.parentFingerprint === expectedParentFingerprint
+      cached
+      && !cached.dirty
+      && cached.contextKey === ctx.contextKey
+      && cached.parentFingerprint === (parentEntry ? parentEntry.inheritedFingerprint : '')
     ) {
-      ctx.counters.cacheHits += 1;
-      this.stats.cacheHitCount += 1;
-      ctx.styles.set(node, cached.record);
-      ctx.visited.add(node);
-      return cached;
+      const pseudoKey = nodePseudoKeyFast(ctx.pseudoStates, node, ctx);
+      if (cached.pseudoKey === pseudoKey) {
+        if (nodeMatchesInputs(node, cached.inputSnap)) {
+          ctx.counters.cacheHits += 1;
+          this.stats.cacheHitCount += 1;
+          ctx.styles.set(node, cached.record);
+          if (ctx.visited) ctx.visited.add(node);
+          return cached;
+        }
+        this.invalidate(node);
+      } else {
+        this._bumpGeneration();
+      }
     }
-    const entry = computeElementEntry(this, node, parentEntry, ctx, pseudoKey);
+    const pseudoKey = nodePseudoKeyFast(ctx.pseudoStates, node, ctx);
+    const snap = captureNodeInputs(node);
+    const entry = this._computeEntryMemoized(node, parentEntry, ctx, pseudoKey, null, snap);
     this._cache.set(node, entry);
     ctx.styles.set(node, entry.record);
-    ctx.visited.add(node);
+    if (ctx.visited) ctx.visited.add(node);
     ctx.counters.recomputed += 1;
     this.stats.recomputedCount += 1;
     ctx.counters.recomputedNodes.push(node);
@@ -4238,43 +4854,67 @@ export class StyleResolver {
    * @returns {{styles: Map<object, object>, sideTables: object, recomputedCount: number, cacheHitCount: number, recomputedNodes: object[]}}
    */
   resolveTree(root, options = {}) {
-    const prepared = this._prepareContext(options);
-    const styles = new Map();
-    this._styles = styles;
-    const ctx = {
-      ...prepared,
-      styles,
-      counters: { recomputed: 0, cacheHits: 0, recomputedNodes: [] },
-      visited: new Set(),
-    };
-    if (root) this._walk(root, null, ctx);
-    for (const node of Array.from(this._cache.keys())) {
-      if (!ctx.visited.has(node)) this._cache.delete(node);
+    this._enterPass();
+    try {
+      const prepared = this._prepareContext(options);
+      const styles = new Map();
+      this._styles = styles;
+      const ctx = {
+        viewport: prepared.viewport,
+        pseudoStates: prepared.pseudoStates,
+        contextKey: prepared.contextKey,
+        vpMediaKey: prepared.vpMediaKey,
+        styles,
+        counters: { recomputed: 0, cacheHits: 0, recomputedNodes: [] },
+        visited: new Set(),
+        mediaCache: this._mediaCache,
+        ruleMediaMemo: this._ruleMediaMemo,
+      ruleMediaMemo: this._ruleMediaMemo,
+        mediaObjMemo: this._mediaObjMemo,
+        pseudoKeyMap: null,
+      };
+      if (root) this._walk(root, null, ctx);
+      for (const node of Array.from(this._cache.keys())) {
+        if (!ctx.visited.has(node)) this._cache.delete(node);
+      }
+      for (const node of Array.from(this._pseudoCache.keys())) {
+        if (!ctx.visited.has(node)) this._pseudoCache.delete(node);
+      }
+      return {
+        styles,
+        sideTables: sideTablesView(this._tables),
+        recomputedCount: ctx.counters.recomputed,
+        cacheHitCount: ctx.counters.cacheHits,
+        recomputedNodes: ctx.counters.recomputedNodes,
+      };
+    } finally {
+      this._leavePass();
     }
-    for (const node of Array.from(this._pseudoCache.keys())) {
-      if (!ctx.visited.has(node)) this._pseudoCache.delete(node);
-    }
-    return {
-      styles,
-      sideTables: sideTablesView(this._tables),
-      recomputedCount: ctx.counters.recomputed,
-      cacheHitCount: ctx.counters.cacheHits,
-      recomputedNodes: ctx.counters.recomputedNodes,
-    };
   }
 
   _resolveNodeEntry(node, ctx) {
+    if (!node || typeof node !== 'object') return null;
     const chain = [];
-    const seen = new Set();
     let cur = node;
-    while (cur && !seen.has(cur)) {
-      seen.add(cur);
+    let guard = 0;
+    while (cur && typeof cur === 'object' && guard < 100000) {
       if (isElementNode(cur)) chain.push(cur);
       cur = cur.parentNode;
+      guard += 1;
+    }
+    if (guard >= 100000) {
+      chain.length = 0;
+      const seen = new Set();
+      let c = node;
+      while (c && !seen.has(c)) {
+        seen.add(c);
+        if (isElementNode(c)) chain.push(c);
+        c = c.parentNode;
+      }
     }
     chain.reverse();
     let entry = null;
-    for (const n of chain) entry = this._resolveElementInternal(n, entry, ctx);
+    for (let i = 0; i < chain.length; i++) entry = this._resolveElementInternal(chain[i], entry, ctx);
     return entry;
   }
 
@@ -4287,23 +4927,23 @@ export class StyleResolver {
    * @returns {object|null} the node's StyleRecord (`{buffer,f32,u32,i32}`)
    */
   resolveNode(node, options = {}) {
-    const prepared = this._prepareContext(options);
-    const styles = this._styles || (this._styles = new Map());
-    const ctx = {
-      ...prepared,
-      styles,
-      counters: { recomputed: 0, cacheHits: 0, recomputedNodes: [] },
-      visited: new Set(),
-    };
-    const entry = this._resolveNodeEntry(node, ctx);
-    return entry ? entry.record : null;
+    if (!node || typeof node !== 'object') return null;
+    this._enterPass();
+    const acq = this._acquireQueryContext(options);
+    try {
+      const entry = this._resolveNodeEntry(node, acq.ctx);
+      return entry ? entry.record : null;
+    } finally {
+      this._releaseQueryContext(acq.ctx, acq.pooled);
+      this._leavePass();
+    }
   }
 
   _hasMatchingPseudoRule(node, pseudoElement, ctx) {
     for (let i = 0; i < this._pseudoRules.length; i++) {
       const rule = this._pseudoRules[i];
       if (rule.pseudoElement !== pseudoElement) continue;
-      if (rule.media !== null && !matchesMedia(rule.media, ctx.viewport)) continue;
+      if (rule.media !== null && !ruleMatchesMediaForCtx(rule, ctx)) continue;
       if (matchPseudoElementSelector(rule.ast, node, pseudoElement, ctx.pseudoStates).matched) return true;
     }
     return false;
@@ -4331,39 +4971,64 @@ export class StyleResolver {
     const wanted = normalizePseudoElement(pseudoElement);
     if (wanted === null) return null;
     if (!this._pseudoRules.some((rule) => rule.pseudoElement === wanted)) return null;
-    const prepared = this._prepareContext(options);
-    const styles = this._styles || (this._styles = new Map());
-    const ctx = {
-      ...prepared,
-      styles,
-      counters: { recomputed: 0, cacheHits: 0, recomputedNodes: [] },
-      visited: new Set(),
-    };
-    const elementEntry = this._resolveNodeEntry(node, ctx);
-    if (!elementEntry) return null;
-    if (!this._hasMatchingPseudoRule(node, wanted, ctx)) return null;
-    const pseudoKey = resolvePseudoStates(ctx.pseudoStates, node).join(' ');
-    let byPseudo = this._pseudoCache.get(node);
-    if (!byPseudo) {
-      byPseudo = new Map();
-      this._pseudoCache.set(node, byPseudo);
+    this._enterPass();
+    const acq = this._acquireQueryContext(options);
+    try {
+      const ctx = acq.ctx;
+      const elementEntry = this._resolveNodeEntry(node, ctx);
+      if (!elementEntry) return null;
+      const pseudoKey = nodePseudoKeyFast(ctx.pseudoStates, node, ctx);
+      const parentFp = elementEntry.inheritedFingerprint;
+      const byPseudoExisting = this._pseudoCache.get(node);
+      const cached = byPseudoExisting ? byPseudoExisting.get(wanted) : null;
+      if (
+        cached
+        && !cached.dirty
+        && cached.contextKey === ctx.contextKey
+        && cached.pseudoKey === pseudoKey
+        && cached.parentFingerprint === parentFp
+        && cached.pseudoElement === wanted
+        && nodeMatchesInputs(node, cached.inputSnap)
+      ) {
+        this.stats.cacheHitCount += 1;
+        return cached;
+      }
+
+      const nodeSnap = captureNodeInputs(node);
+      const negKey = nodeSnap ? `${ctx.contextKey}|${pseudoKey}` : null;
+      if (negKey !== null) {
+        const byPseudoNeg = this._negPseudoMemo.get(node);
+        if (byPseudoNeg) {
+          const rec = byPseudoNeg.get(wanted);
+          if (rec && rec.key === negKey && nodeMatchesInputs(node, rec.snap)) return null;
+        }
+      }
+      if (!this._hasMatchingPseudoRule(node, wanted, ctx)) {
+        if (negKey !== null && nodeSnap) {
+          let byPseudoNeg = this._negPseudoMemo.get(node);
+          if (!byPseudoNeg) {
+            byPseudoNeg = new Map();
+            if (this._negPseudoMemo.size >= 8192) this._negPseudoMemo.clear();
+            this._negPseudoMemo.set(node, byPseudoNeg);
+          }
+          byPseudoNeg.set(wanted, { key: negKey, snap: nodeSnap });
+        }
+        return null;
+      }
+
+      const entry = this._computeEntryMemoized(node, elementEntry, ctx, pseudoKey, wanted, nodeSnap);
+      let byPseudo = byPseudoExisting;
+      if (!byPseudo) {
+        byPseudo = new Map();
+        this._pseudoCache.set(node, byPseudo);
+      }
+      byPseudo.set(wanted, entry);
+      this.stats.recomputedCount += 1;
+      return entry;
+    } finally {
+      this._releaseQueryContext(acq.ctx, acq.pooled);
+      this._leavePass();
     }
-    const cached = byPseudo.get(wanted);
-    if (
-      cached &&
-      !cached.dirty &&
-      cached.contextKey === ctx.contextKey &&
-      cached.pseudoKey === pseudoKey &&
-      cached.parentFingerprint === elementEntry.inheritedFingerprint &&
-      cached.pseudoElement === wanted
-    ) {
-      this.stats.cacheHitCount += 1;
-      return cached;
-    }
-    const entry = computeElementEntry(this, node, elementEntry, ctx, pseudoKey, wanted);
-    byPseudo.set(wanted, entry);
-    this.stats.recomputedCount += 1;
-    return entry;
   }
 
   /**
@@ -4377,15 +5042,7 @@ export class StyleResolver {
    */
   getRootFontSize(node, options = {}) {
     if (!isElementNode(node)) return this._defaultFontSize;
-    const prepared = this._prepareContext(options);
-    const styles = this._styles || (this._styles = new Map());
-    const ctx = {
-      ...prepared,
-      styles,
-      counters: { recomputed: 0, cacheHits: 0, recomputedNodes: [] },
-      visited: new Set(),
-    };
-    const entry = this._resolveNodeEntry(node, ctx);
+    const entry = this._resolveEntryWithOptions(node, options);
     if (!entry || !Number.isFinite(entry.rootFontSizeForChildren)) return this._defaultFontSize;
     return entry.rootFontSizeForChildren;
   }
@@ -4420,6 +5077,7 @@ export class StyleResolver {
       const kids = Array.isArray(n.childNodes) ? n.childNodes : [];
       for (const c of kids) if (isElementNode(c)) stack.push(c);
     }
+    this._bumpGeneration();
     return count;
   }
 
@@ -4429,7 +5087,7 @@ export class StyleResolver {
       for (const c of kids) if (isElementNode(c)) this._traverseDirty(c, parentEntry, ctx);
       return null;
     }
-    const pseudoKey = resolvePseudoStates(ctx.pseudoStates, node).join(' ');
+    const pseudoKey = nodePseudoKeyFast(ctx.pseudoStates, node, ctx);
     const expectedParentFingerprint = parentEntry ? parentEntry.inheritedFingerprint : '';
     const cached = this._cache.get(node);
     if (
@@ -4439,12 +5097,16 @@ export class StyleResolver {
       cached.pseudoKey === pseudoKey &&
       cached.parentFingerprint === expectedParentFingerprint
     ) {
-      ctx.counters.cacheHits += 1;
-      this.stats.cacheHitCount += 1;
-      ctx.styles.set(node, cached.record);
-      return cached;
+      if (nodeMatchesInputs(node, cached.inputSnap)) {
+        ctx.counters.cacheHits += 1;
+        this.stats.cacheHitCount += 1;
+        ctx.styles.set(node, cached.record);
+        return cached;
+      }
+      this.invalidate(node);
     }
-    const entry = computeElementEntry(this, node, parentEntry, ctx, pseudoKey);
+    const snap = captureNodeInputs(node);
+    const entry = this._computeEntryMemoized(node, parentEntry, ctx, pseudoKey, null, snap);
     this._cache.set(node, entry);
     ctx.styles.set(node, entry.record);
     ctx.counters.recomputed += 1;
@@ -4469,12 +5131,28 @@ export class StyleResolver {
    * @returns {{styles: Map<object, object>, sideTables: object, recomputedCount: number, cacheHitCount: number, recomputedNodes: object[]}}
    */
   resolveDirty(dirtyNodes, options = {}) {
+    this._enterPass();
+    try {
+      return this._resolveDirtyInner(dirtyNodes, options);
+    } finally {
+      this._leavePass();
+    }
+  }
+
+  _resolveDirtyInner(dirtyNodes, options) {
     const prepared = this._prepareContext(options);
     const styles = this._styles || (this._styles = new Map());
     const ctx = {
-      ...prepared,
+      viewport: prepared.viewport,
+      pseudoStates: prepared.pseudoStates,
+      contextKey: prepared.contextKey,
+      vpMediaKey: prepared.vpMediaKey,
       styles,
       counters: { recomputed: 0, cacheHits: 0, recomputedNodes: [] },
+      mediaCache: this._mediaCache,
+      ruleMediaMemo: this._ruleMediaMemo,
+      mediaObjMemo: this._mediaObjMemo,
+      pseudoKeyMap: null,
     };
     const list = Array.isArray(dirtyNodes) ? dirtyNodes : (dirtyNodes ? [dirtyNodes] : []);
     const starts = new Set();
