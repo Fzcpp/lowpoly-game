@@ -382,6 +382,60 @@ test('fallback wrap: nowrap and pre never soft-wrap an overlong run', () => {
   }
 });
 
+test('inline wrap after inline sibling: wrapped lines 2..N anchor at container start and fit (fallback)', () => {
+  const ib = el({ display: 'inline-block', width: 30, height: 20 });
+  const t = text('aa bbbbbbbbbbbbbbbbb');
+  const root = el({ width: 100 }, [ib, t]);
+  const res = layout(root, { measureTextRun: charMeasurer(10, 20) });
+  assert.deepEqual(rect(res, ib), [0, 0, 30, 20]);
+  const tb = res.nodes.get(t);
+  assert.deepEqual([tb.x, tb.y, tb.w, tb.h], [30, 0, 100, 60]);
+  assert.deepEqual(tb.lines, [
+    { x: 30, y: 0, w: 20, h: 20 },
+    { x: 0, y: 20, w: 100, h: 20 },
+    { x: 0, y: 40, w: 70, h: 20 },
+  ]);
+  for (const line of tb.lines) {
+    assert.ok(line.x >= 0 && line.x + line.w <= 100, `line ${JSON.stringify(line)} must fit in 100px container`);
+  }
+  const line1 = tb.lines[0];
+  assert.ok(line1.x >= 30, 'line 1 must start after the preceding inline-block');
+  assert.equal(res.nodes.get(root).h, 60);
+});
+
+test('inline wrap after inline sibling: host multi-line lines 2..N anchor at container start and fit', () => {
+  const measureTextRun = (input) => {
+    if (input.text === 'wrapped label') {
+      return {
+        width: 95,
+        height: 40,
+        lines: [
+          { x: 0, y: 0, w: 50, h: 20 },
+          { x: 0, y: 20, w: 95, h: 20 },
+        ],
+      };
+    }
+    return { width: input.text.length * 10, height: 20 };
+  };
+  const ib = el({ display: 'inline-block', width: 30, height: 20 });
+  const t = text('wrapped label');
+  const tail = el({ display: 'inline-block', width: 20, height: 10 });
+  const root = el({ width: 100 }, [ib, t, tail]);
+  const res = layout(root, { measureTextRun });
+  assert.deepEqual(rect(res, ib), [0, 0, 30, 20]);
+  const tb = res.nodes.get(t);
+  assert.deepEqual(tb.lines, [
+    { x: 30, y: 0, w: 50, h: 20 },
+    { x: 0, y: 20, w: 95, h: 20 },
+  ]);
+  for (const line of tb.lines) {
+    assert.ok(line.x >= 0 && line.x + line.w <= 100, `line ${JSON.stringify(line)} must fit in 100px container`);
+  }
+  assert.deepEqual([tb.x, tb.y, tb.w, tb.h], [30, 0, 95, 40]);
+  assert.deepEqual(rect(res, tail), [0, 40, 20, 10]);
+  assert.equal(res.nodes.get(root).h, 50);
+});
+
 test('fallback wrap: no measureTextRun uses the deterministic estimate and wraps', () => {
   const t = text('abcdefgh', { fontSize: 16, lineHeight: 20 });
   const root = el({ width: 40 }, [t]);

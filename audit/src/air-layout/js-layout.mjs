@@ -47,7 +47,8 @@
  *   决定：回调返回 `{ width, height, lines?: [{x,y,w,h}] }`，`lines` 为相对文本节点盒子左上角的行框，
  *   引擎按节点位置平移后写入该文本节点 `LayoutBox.lines`（绝对坐标）。行内格式化时 `maxWidth` 与
  *   `availableWidth` 均传入包含块 content 宽度（`ctx.width`）；回调返回多行 `lines` 时直接采用该
- *   分行结果定位文本盒，后续行内项从最后一行末尾继续排布。若回调未折行（仅 1 行）且宽度超出
+ *   分行结果定位文本盒：第一行相对节点第一行起始位置放置，其后各行相对包含块行内起点（`ctx.left`）
+ *   放置，后续行内项从最后一行末尾继续排布。若回调未折行（仅 1 行）且宽度超出
  *   `maxWidth`，且 `white-space` 允许软折行（normal / pre-wrap / pre-line），引擎按换行机会
  *   （空白、CJK 字符边界与必要时的硬切分）回退拆行并回填 `lines`；nowrap / pre 不软折行。
  *   未注入回调时使用确定性回退估算（width = text.length * fontSize * 0.5，
@@ -967,7 +968,13 @@ function measureTextItem(env, item, maxWidth) {
   return measureText(env, item.node, maxWidth, item.S || undefined);
 }
 
-function createTextBox(env, node, x, y, measured, clipOwner) {
+function createTextBox(env, node, x, y, measured, clipOwner, lineAnchorX) {
+  const lines = measured.lines.map((l, i) => ({
+    x: (i === 0 || lineAnchorX == null) ? x + l.x : lineAnchorX + l.x,
+    y: y + l.y,
+    w: l.w,
+    h: l.h,
+  }));
   const box = {
     node,
     x, y,
@@ -977,7 +984,7 @@ function createTextBox(env, node, x, y, measured, clipOwner) {
     contentY: y,
     contentW: measured.width,
     contentH: measured.height,
-    lines: measured.lines.map((l) => ({ x: x + l.x, y: y + l.y, w: l.w, h: l.h })),
+    lines,
     clipOwner: clipOwner || null,
     clipsSelf: false,
     paddingBox: [x, y, measured.width, measured.height],
@@ -1272,12 +1279,14 @@ function layoutInlineRun(env, items, ctx) {
     const x = ctx.left + startCursorX + ml;
     const y = itemBaseY + mt;
     if (item.kind === 'text') {
-      const box = createTextBox(env, item.node, x, y, measured, ctx.clipOwner);
+      const box = createTextBox(env, item.node, x, y, measured, ctx.clipOwner, ctx.left);
       const lastLine = measured.lines.length ? measured.lines[measured.lines.length - 1] : null;
       const textBottom = y + Math.max(box.h, lastLine ? lastLine.y + lastLine.h : 0);
       if (textBottom > lineBottom) lineBottom = textBottom;
       if (lastLine) {
-        cursorX = startCursorX + lastLine.x + lastLine.w;
+        cursorX = box.lines.length && measured.lines.length > 1
+          ? (box.lines[box.lines.length - 1].x - ctx.left) + lastLine.w
+          : startCursorX + lastLine.x + lastLine.w;
         itemBaseY = y + lastLine.y;
       } else {
         cursorX = startCursorX + measured.width;
