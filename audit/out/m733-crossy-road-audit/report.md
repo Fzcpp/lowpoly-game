@@ -49,7 +49,7 @@ browser was launched, so all pixel/parity outcomes are 【未证实待验】.
 | Panel/card gradients: radial highlight + linear wash, 2 layers (`styles.css:307-308,229-230`); menu-screen 90deg linear wash (`styles.css:296`) | `air-style` `parseGradient`/`parseBackgroundImageLayers` + `air-runtime` background layers (M574) + `air-render` batch instancing | Covered 【代码实证】 — multi-layer gradients paint bottom-to-top; px/% stops resolve |
 | Road-stripes `::after`: repeating-linear-gradient 90deg, px stops 0/26/44/70px + solid `#4b5059` (`styles.css:313-324`) | `air-style` pseudo resolution + layer parser; `air-runtime` repeating tiles (`gradientRepeat: 'tiles'`); `air-assembly` `pseudoBackgroundLayersOf` wiring (`assembly.mjs:774-775`) | Covered with a fidelity caveat — see [P1] |
 | `box-shadow` (hard offset + soft large blur), `text-shadow` on logo/buttons (`styles.css:309,340,257`) | `air-style` shadow side tables; `air-render` shadow instances | Covered 【代码实证】 |
-| `backdrop-filter: blur(4-5px)` on shop/tutorial/records/pause/over scrims (`styles.css:466,615,723`) | `air-style` filter parsing → `air-runtime` `BACKDROP_BLUR` items → `air-composite` default pipeline (`assembly.mjs:134`) | Covered mechanically — composite must run after the game pass; see [P1] |
+| `backdrop-filter: blur(4-5px)` on shop/tutorial/records/boot-error/pause/over scrims (`styles.css:466,615,723`) | `air-style` filter parsing → `air-runtime` `BACKDROP_BLUR` items → `air-composite` default pipeline (`assembly.mjs:134`) | Covered mechanically — composite must run after the game pass; see [P1] |
 | `filter: brightness/saturate` (disabled button), `drop-shadow` + `grayscale(...)` (shop thumbs) (`styles.css:251,560,582`) | `air-style` `parseFilterList`; `air-render` filter islands | Covered 【代码实证】 |
 | Fonts: system stacks only, no `@font-face` (`styles.css:18-20`) | `air-font` / `air-font-stack` | Covered 【代码实证】 — no webfont fetch, no media-gate contribution from CSS |
 | WebGL2 shared context, preserved buffer, per-frame flush | `air-web-boot` (`BOOT_WEBGL2_CONTEXT_ATTRIBUTES`, M609) + sample runner (`?preserve-drawing-buffer=1`) | Covered after the [P0] fix below |
@@ -90,7 +90,7 @@ still honored; game `true` passes through).
 ### [P1] Modal backdrop blur depends on composite ordering over the 3D pass
 
 The main menu itself uses no `backdrop-filter` 【代码实证】, so the menu
-steady-state is unaffected. Shop/tutorial/records/pause/over scrims do
+steady-state is unaffected. Shop/tutorial/records/boot-error/pause/over scrims do
 (`styles.css:466,615,723`). Mechanically the chain exists:
 `air-runtime` emits `BACKDROP_BLUR` items, `air-render` skips them,
 and the assembly's default `air-composite` pipeline consumes them
