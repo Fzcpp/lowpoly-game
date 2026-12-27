@@ -28,11 +28,28 @@ import {
   STYLE_U32_KIND,
   STYLE_FIELD_ENUM,
   TEXT_ALIGN,
+  GRID_AUTO_FLOW,
+  GRID_TRACK_KIND,
   TEXT_TRANSFORM,
+  TRANSFORM_ORIGIN,
   UNIT,
   VISIBILITY,
   WHITE_SPACE,
 } from './style-contract.mjs';
+import {
+  ANIMATION_FIELDS,
+  BOX_EXTRAS_FIELDS,
+  GRID_STYLE_FIELDS,
+  TEXT_STROKE_COLOR_FIELDS,
+  TEXT_STROKE_FIELDS,
+  TRANSFORM_ORIGIN_BOX_EXTRAS_FIELD,
+  TRANSFORM_ORIGIN_FIELDS,
+  validateAnimationRecord,
+  validateBoxExtrasRecord,
+  validateGridStyleRecord,
+  validateTextStrokeRecord,
+  validateTransformOriginRecord,
+} from './side-records.mjs';
 import { INSTANCE_ATTRIBS, INSTANCE_STRIDE_BYTES, INSTANCE_STRIDE_FLOATS, QUAD_ATTRIB, RENDER_KIND } from './instance-layout.mjs';
 import { PLATFORM_METHODS } from './platform-contract.mjs';
 import { AUDIT_ENGINE_TAG, AUDIT_GLOBAL_NAME } from './diagnostics-contract.mjs';
@@ -93,9 +110,33 @@ export function validateAllContracts() {
   for (const [name, en] of Object.entries({
     DISPLAY, POSITION, UNIT, OVERFLOW, FLEX_DIRECTION, FLEX_WRAP, ALIGN, JUSTIFY,
     TEXT_ALIGN, WHITE_SPACE, TEXT_TRANSFORM, VISIBILITY, POINTER_EVENTS, BOX_SIZING, BORDER_STYLE,
+    TRANSFORM_ORIGIN, GRID_AUTO_FLOW, GRID_TRACK_KIND,
   })) {
     checkEnumFromZero(en, name, errors);
   }
+
+  // 旁路侧表 shape 契约（text-stroke / animation / transform-origin / grid）：
+  // 只校验字段集自洽与四个校验器对各自默认形的接受度，真实记录仍由调用方校验。
+  for (const [name, fields] of Object.entries({
+    TEXT_STROKE_FIELDS, TEXT_STROKE_COLOR_FIELDS, ANIMATION_FIELDS,
+    TRANSFORM_ORIGIN_FIELDS, GRID_STYLE_FIELDS,
+  })) {
+    if (new Set(fields).size !== fields.length) errors.push(`${name} has duplicate field names`);
+    for (const field of fields) {
+      if (typeof field !== 'string' || field === '') errors.push(`${name} has a non-string or empty field name`);
+    }
+  }
+  if (!BOX_EXTRAS_FIELDS.includes('textStroke') || !BOX_EXTRAS_FIELDS.includes('animation')) {
+    errors.push('BOX_EXTRAS_FIELDS must declare textStroke and animation');
+  }
+  if (TRANSFORM_ORIGIN_BOX_EXTRAS_FIELD !== 'transformOrigin' || BOX_EXTRAS_FIELDS.includes(TRANSFORM_ORIGIN_BOX_EXTRAS_FIELD)) {
+    errors.push('TRANSFORM_ORIGIN_BOX_EXTRAS_FIELD must be the additive transformOrigin slot outside BOX_EXTRAS_FIELDS');
+  }
+  if (!validateTextStrokeRecord({ width: 1, color: { r: 0, g: 0, b: 0, a: 1 } }).ok) errors.push('validateTextStrokeRecord rejects its canonical shape');
+  if (!validateAnimationRecord({ name: 'fade', duration: 1 }).ok) errors.push('validateAnimationRecord rejects its canonical shape');
+  if (!validateTransformOriginRecord({ kind: 'center' }).ok) errors.push('validateTransformOriginRecord rejects kind center');
+  if (!validateGridStyleRecord({ templateColumns: [{ type: 'length', unit: 'px', value: 100 }] }).ok) errors.push('validateGridStyleRecord rejects its canonical shape');
+  if (!validateBoxExtrasRecord({ animation: 'fade 1s' }).ok) errors.push('validateBoxExtrasRecord rejects the verbatim animation string form');
 
   const styleIndices = Object.values(STYLE_U32);
   if (styleIndices.length !== STYLE_STRIDE_U32) {
