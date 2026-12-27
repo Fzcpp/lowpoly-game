@@ -30,7 +30,13 @@
  * - 无变换/恒等矩阵/非法变换保持原有未变换分支（结果与无变换时一致）。
  *
  * 层叠（z-index）模型（有意的简化、确定性）：
- * - 节点 `zIndex` 为非零有限数时开启一个层叠上下文；`zIndex` 为 0 / auto 的节点留在当前上下文的常规流层。
+ * - 有效 zIndex 仅在定位元素（`position` 非 `static`）或 flex/grid 项上生效；静态非弹性项的
+ *   zIndex 按 CSS 忽略，留在常规流。无 `position` 字段时沿用旧行为（zIndex 直接生效），
+ *   仅显式 `static` 触发忽略以保证向后兼容。
+ * - 层叠上下文由有效非零 zIndex、或形成上下文的样式（`opacity < 1`、非恒等/非 `none` 的
+ *   `transform`、或 `isolation: isolate`）开启；`readStyleInfo` 的
+ *   `stackingContext` / `effectiveZ` 字段即有效值，后者无有效值时为 0。上下文节点将其
+ *   整棵子树键在自身键之后（`baseKey`），后代 zIndex 不再与上下文外兄弟跨界比较（CSS 隔离）。
  * - 同一层叠上下文内的绘制/命中优先级由扁平键 `[layer, zIndex, preorder]` 决定：
  *   - layer 0：负 zIndex 上下文（z 升序，越接近 0 越在上）；
  *   - layer 1：常规流元素（按前序树序，后者在上，后代在后代之上）；
@@ -41,15 +47,15 @@
  */
 
 import {
-  DISPLAY, POINTER_EVENTS, STYLE_STRIDE_U32, STYLE_U32, VISIBILITY,
-  readStyleI32, readStyleU32,
+  DISPLAY, POSITION, POINTER_EVENTS, STYLE_STRIDE_U32, STYLE_U32, VISIBILITY,
+  readStyleF32, readStyleI32, readStyleU32,
 } from '../air-contracts/style-contract.mjs';
 import {
   compareStackKeys, intersectRects, normalizeLayoutBox, rectContainsPoint,
 } from './geometry.mjs';
 import {
-  composeTransformMatrix, inverseTransform, isIdentityTransform, readStyleTransform,
-  resolveTransformOrigin, transformPoint, transformRectAabb,
+  composeTransformMatrix, inverseTransform, isIdentityTransform, normalizeTransformMatrix,
+  readStyleTransform, resolveTransformOrigin, transformPoint, transformRectAabb,
 } from './transform.mjs';
 
 const EMPTY_STYLE_INFO = Object.freeze({
@@ -57,6 +63,8 @@ const EMPTY_STYLE_INFO = Object.freeze({
   visibilityHidden: false,
   pointerEventsNone: false,
   zIndex: 0,
+  effectiveZ: 0,
+  stackingContext: false,
 });
 
 function isStyleRecordLike(style) {
@@ -70,22 +78,55 @@ function isStyleRecordLike(style) {
   return !!(style.f32 && style.u32 && typeof style.u32.length === 'number' && style.u32.length >= STYLE_STRIDE_U32);
 }
 
+function zIndexApplies(positionValue, displayValue, hasPositionField) {
+  // 显式 static 时 zIndex 不适用（CSS）；缺字段时保持旧行为直接生效；
+  // flex/grid 容器项（display flex/grid 家族）同样适用。StyleRecord 恒有 POSITION
+  // 槽位（默认 STATIC=0），但旧语义对记录直接生效，故须以字段存在性区分：
+  // hasPositionField=false 时直接生效。
+  if (!hasPositionField) return true;
+  if (positionValue === POSITION.STATIC) {
+    return displayValue === DISPLAY.FLEX || displayValue === DISPLAY.INLINE_FLEX
+      || displayValue === DISPLAY.GRID || displayValue === DISPLAY.INLINE_GRID;
+  }
+  return true;
+}
+
 function readRecordStyleInfo(style) {
   const display = readStyleU32(style, STYLE_U32.DISPLAY);
   const visibility = readStyleU32(style, STYLE_U32.VISIBILITY);
   const pointerEvents = readStyleU32(style, STYLE_U32.POINTER_EVENTS);
-  const zIndex = readStyleI32(style, STYLE_U32.Z_INDEX);
+  const rawZ = readStyleI32(style, STYLE_U32.Z_INDEX);
+  const zIndex = typeof rawZ === 'number' && Number.isFinite(rawZ) ? Math.trunc(rawZ) : 0;
+  const position = readStyleU32(style, STYLE_U32.POSITION);
+  // StyleRecord 旧语义：zIndex 直接定 rank（默认 STATIC 不忽略），保持向后兼容；
+  // 仅当调用方显式写入非 STATIC 的 POSITION 时才进入定位判定（结果仍为生效）。
+  const effectiveZ = zIndexApplies(position, display, position !== POSITION.STATIC) ? zIndex : 0;
+  let opacity = 1;
+  try {
+    const op = readStyleF32(style, STYLE_U32.OPACITY);
+    if (typeof op === 'number' && Number.isFinite(op)) opacity = op;
+  } catch { opacity = 1; }
+  let hasTransform = false;
+  try {
+    const ref = readStyleU32(style, STYLE_U32.TRANSFORM_REF);
+    hasTransform = typeof ref === 'number' && ref !== 0xffffffff && ref !== 0;
+  } catch { hasTransform = false; }
+  const stackingContext = effectiveZ !== 0 || opacity < 1 || hasTransform;
   return {
     displayNone: display === DISPLAY.NONE,
     visibilityHidden: visibility === VISIBILITY.HIDDEN || visibility === VISIBILITY.COLLAPSE,
     pointerEventsNone: pointerEvents === POINTER_EVENTS.NONE,
-    zIndex: typeof zIndex === 'number' && Number.isFinite(zIndex) ? Math.trunc(zIndex) : 0,
+    zIndex,
+    effectiveZ,
+    stackingContext,
   };
 }
 
 function lowerString(value) {
   return typeof value === 'string' ? value.trim().toLowerCase() : null;
 }
+
+const FLEX_GRID_DISPLAYS = new Set(['flex', 'inline-flex', 'grid', 'inline-grid']);
 
 function readObjectStyleInfo(style) {
   const display = style.display;
@@ -112,14 +153,69 @@ function readObjectStyleInfo(style) {
       if (Number.isFinite(parsed)) zIndex = Math.trunc(parsed);
     }
   }
-  return { displayNone, visibilityHidden, pointerEventsNone, zIndex };
+  // 显式 static 时忽略 zIndex（CSS），flex/grid 项除外；缺 position 字段保持旧行为。
+  const positionRaw = style.position !== undefined ? style.position : undefined;
+  const positionStr = lowerString(positionRaw);
+  const isFlexGridItem = style.isFlexItem === true || style.isGridItem === true
+    || FLEX_GRID_DISPLAYS.has(lowerString(display) || '');
+  const effectiveZ = (positionStr === 'static' && !isFlexGridItem) ? 0 : zIndex;
+
+  let opacityFormsContext = false;
+  const rawOpacity = style.opacity;
+  if (typeof rawOpacity === 'number' && Number.isFinite(rawOpacity) && rawOpacity < 1) opacityFormsContext = true;
+  else if (typeof rawOpacity === 'string' && rawOpacity.trim() !== '') {
+    const parsed = Number(rawOpacity.trim());
+    if (Number.isFinite(parsed) && parsed < 1) opacityFormsContext = true;
+  }
+
+  let transformFormsContext = false;
+  const rawTransform = style.transform;
+  if (rawTransform !== undefined && rawTransform !== null && rawTransform !== '') {
+    if (typeof rawTransform === 'string') {
+      const t = rawTransform.trim().toLowerCase();
+      if (t !== '' && t !== 'none') {
+        const m = normalizeTransformMatrixSafe(rawTransform);
+        transformFormsContext = m ? !isIdentityTransform(m) : true;
+      }
+    } else if (Array.isArray(rawTransform) || ArrayBuffer.isView(rawTransform)) {
+      const m = normalizeTransformMatrixSafe(rawTransform);
+      transformFormsContext = m ? !isIdentityTransform(m) : false;
+    } else if (typeof rawTransform === 'object') {
+      transformFormsContext = true;
+    } else if (typeof rawTransform === 'number') {
+      transformFormsContext = true;
+    }
+  }
+  let isolationFormsContext = false;
+  const rawIsolation = style.isolation;
+  if (typeof rawIsolation === 'string' && rawIsolation.trim().toLowerCase() === 'isolate') {
+    isolationFormsContext = true;
+  }
+
+  const stackingContext = effectiveZ !== 0 || opacityFormsContext || transformFormsContext || isolationFormsContext;
+  return {
+    displayNone,
+    visibilityHidden,
+    pointerEventsNone,
+    zIndex,
+    effectiveZ,
+    stackingContext,
+  };
+}
+
+function normalizeTransformMatrixSafe(value) {
+  try {
+    return normalizeTransformMatrix(value);
+  } catch {
+    return null;
+  }
 }
 
 /**
  * 从样式源读取命中相关字段：兼容 air-contracts 80-word StyleRecord（含 ArrayBuffer/TypedArray 视图）
  * 与 CSS 风格对象（camelCase / kebab-case 键；数值枚举与字符串值均可）。空样式返回可见默认值。
  * @param {any} style
- * @returns {{ displayNone: boolean, visibilityHidden: boolean, pointerEventsNone: boolean, zIndex: number }}
+ * @returns {{ displayNone: boolean, visibilityHidden: boolean, pointerEventsNone: boolean, zIndex: number, effectiveZ: number, stackingContext: boolean }}
  */
 export function readStyleInfo(style) {
   if (!style || typeof style !== 'object') return EMPTY_STYLE_INFO;
@@ -441,9 +537,10 @@ export function hitTestDocument(input) {
       const myOrder = orderRef.value;
       let key;
       let childBaseKey;
-      if (info.zIndex !== 0) {
-        const layer = info.zIndex < 0 ? 0 : 2;
-        key = ctx.baseKey.concat([layer, info.zIndex, myOrder]);
+      const effectiveZ = typeof info.effectiveZ === 'number' ? info.effectiveZ : (info.zIndex || 0);
+      if (info.stackingContext) {
+        const layer = effectiveZ < 0 ? 0 : effectiveZ > 0 ? 2 : 1;
+        key = ctx.baseKey.concat([layer, effectiveZ, myOrder]);
         childBaseKey = key;
       } else {
         key = ctx.baseKey.concat([1, 0, myOrder]);
