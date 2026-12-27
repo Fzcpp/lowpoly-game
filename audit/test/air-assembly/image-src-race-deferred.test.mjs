@@ -99,7 +99,8 @@ test('M1050 stale A rejection after B loaded fires no error and keeps B complete
   assert.equal(img.complete, true);
   assert.equal(img.naturalWidth, 40);
   assert.equal(img.naturalHeight, 41);
-  await img.decode(), 'current B decode still resolves';
+  await img.decode();
+  assert.equal(img.naturalWidth, 40, 'current B decode still resolves');
 });
 
 test('M1050 src cleared mid-flight: late completion dropped, empty state, pending slot freed for next load', async () => {
@@ -249,7 +250,7 @@ test('M1050 superseded decode() waiter rejects once; new decode() tracks the cur
   assert.equal(img.naturalWidth, 55);
 });
 
-test('M1050 reassigning src inside the load handler settles A waiter BEFORE the handler runs (M984 contract)', async () => {
+test('M1050 reassigning src inside the load handler: A waiter resolves (not rejected as superseded)', async () => {
   const { pendingBySrc, loadImage } = deferredLoader();
   const img = createImageElementLike({ loadImage });
   const events = [];
@@ -272,11 +273,14 @@ test('M1050 reassigning src inside the load handler settles A waiter BEFORE the 
   await tick();
   assert.equal(img.src, 'b.png');
   assert.equal(img.complete, false, 'B load started by the handler must be pending, not clobbered by A settlement');
-  // A's decode() waiter was settled (resolved) by A's own successful load
-  // before consumers were notified; the handler's src swap must not
-  // retroactively reject it as "superseded". M984 never pinned settle order
-  // vs handlers, but rejecting an already-loaded image's waiter would break
-  // `await img.decode()` in the canonical onload-swap pattern.
+  // A's decode() waiter must RESOLVE from A's own successful load: the
+  // handler's src swap starts a new generation and must not retroactively
+  // reject this loaded image's waiter as "superseded" — rejecting it would
+  // break `await img.decode()` in the canonical onload-swap pattern.
+  // (Settle order vs handler dispatch is unobservable either way — promise
+  // reactions are microtask-deferred — so this asserts the outcome, not
+  // the ordering; the base code already honored it via the
+  // `status === 'pending'` supersede guard.)
   assert.equal(waiterState, 'resolved');
 
   await flushMicrotasks();
