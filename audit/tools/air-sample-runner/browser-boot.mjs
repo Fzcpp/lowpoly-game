@@ -77,14 +77,44 @@ function snapPinnableRenderScale(value) {
   return snapped === undefined ? null : snapped;
 }
 
+// Stage canvas ids preferred by `readStageBackingSize` (M738 round 2): a
+// game-owned renderer canvas on the real page (`#stage` for boxhead) beats
+// the AIR host canvas (`#air-canvas`), whose backing only reflects the
+// boot-time screen size. When neither preferred id is sized, the largest
+// visible canvas wins; visibility uses the same rect + computed-style check
+// as the zero-DOM probe below.
+const STAGE_BACKING_CANVAS_IDS = Object.freeze(['stage', 'air-canvas']);
+
 /**
- * Live stage backing size read from the real screen canvas (`#air-canvas`):
- * `{ width, height, clientWidth, clientHeight }` with finite-or-null values,
- * or `null` when no canvas exists yet. Unlike the boot's `screenCanvasSize`
- * snapshot (sized once at boot), this reads the canvas's *current* backing
- * store, so a game that resized its stage after boot (boxhead
- * `renderer.setSize` / auto-quality pixel-ratio changes) is reported at the
- * size the screenshot actually captured.
+ * Pick the stage canvas for a backing read (shared by `readStageBackingSize`
+ * and the zero-DOM probe's `stageBacking`, M738 round 2): preferred id
+ * (`#stage`, then `#air-canvas`) with a sized backing, else the largest
+ * visible sized canvas, else null. `sized` is `width > 0 && height > 0`.
+ */
+function pickStageCanvas(canvases, doc) {
+  const sized = (c) => c && typeof c.width === 'number' && Number.isFinite(c.width) && c.width > 0
+    && typeof c.height === 'number' && Number.isFinite(c.height) && c.height > 0;
+  for (const id of STAGE_BACKING_CANVAS_IDS) {
+    const found = (canvases || []).find((c) => c && String(c.id) === id && sized(c));
+    if (found) return found;
+  }
+  let best = null;
+  for (const canvas of canvases || []) {
+    if (!sized(canvas) || !isVisiblyRendered(canvas, doc)) continue;
+    if (!best || canvas.width * canvas.height > best.width * best.height) best = canvas;
+  }
+  return best;
+}
+
+/**
+ * Live stage backing size read from the real stage canvas (`#stage` when a
+ * game-owned renderer canvas exists, else `#air-canvas`, else the largest
+ * visible canvas): `{ width, height, clientWidth, clientHeight, canvasId }`
+ * with finite-or-null values, or `null` when no canvas exists yet. Unlike the
+ * boot's `screenCanvasSize` snapshot (sized once at boot), this reads the
+ * canvas's *current* backing store, so a game that resized its stage after
+ * boot (boxhead `renderer.setSize` / auto-quality pixel-ratio changes) is
+ * reported at the size the screenshot actually captured.
  */
 export function readStageBackingSize(documentRef) {
   const doc = documentRef;
@@ -95,7 +125,7 @@ export function readStageBackingSize(documentRef) {
   } catch {
     return null;
   }
-  let canvas = canvases.find((c) => c && String(c.id) === 'air-canvas') || canvases[0] || null;
+  const canvas = pickStageCanvas(canvases, doc);
   if (!canvas) return null;
   const num = (v) => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : null);
   return {
@@ -103,6 +133,7 @@ export function readStageBackingSize(documentRef) {
     height: num(canvas.height),
     clientWidth: num(canvas.clientWidth),
     clientHeight: num(canvas.clientHeight),
+    canvasId: canvas.id !== undefined && canvas.id !== null && String(canvas.id) !== '' ? String(canvas.id) : null,
   };
 }
 
@@ -696,6 +727,22 @@ export function collectPageDomEvidence(documentRef) {
     probe.canvasId = screenCanvas.id;
     probe.canvasVisible = screenCanvas.visible === true;
   }
+  // Stage backing (M738 round 2): the same picker as `readStageBackingSize`
+  // (`#stage`, then `#air-canvas`, then the largest visible canvas), so this
+  // evidence describes the game's renderer canvas rather than always the
+  // AIR host canvas, which cannot observe render-scale/tier resizes.
+  const stageCanvas = pickStageCanvas(canvases, doc);
+  probe.stageBacking = stageCanvas
+    ? {
+      width: Number(stageCanvas.width) || 0,
+      height: Number(stageCanvas.height) || 0,
+      clientWidth: Number(stageCanvas.clientWidth) || 0,
+      clientHeight: Number(stageCanvas.clientHeight) || 0,
+      canvasId: stageCanvas.id !== undefined && stageCanvas.id !== null && String(stageCanvas.id) !== ''
+        ? String(stageCanvas.id)
+        : null,
+    }
+    : null;
 
   const bodyElements = [];
   if (doc.body && typeof doc.body === 'object') collectElements(doc.body, bodyElements);
@@ -711,6 +758,7 @@ export function collectPageDomEvidence(documentRef) {
 }
 
 function zeroDomFromProbe(probe) {
+  const stage = probe && isObjectLike(probe.stageBacking) ? probe.stageBacking : null;
   return {
     pass: probe.visibleNonCanvasCount === 0 && probe.canvasCount >= 1,
     canvasCount: probe.canvasCount,
@@ -719,12 +767,17 @@ function zeroDomFromProbe(probe) {
     visibleNonCanvas: probe.visibleNonCanvas.slice(),
     canvasId: probe.canvasId,
     canvasVisible: probe.canvasVisible,
-    stageBacking: probe.canvas
+    // Stage backing comes from the same picker as `readStageBackingSize`
+    // (M738 round 2), so the probe and the exported read cannot diverge.
+    // `width`/`height` are recorded 0-or-null verbatim; shaping in run-sample
+    // treats 0 as absent, same as before.
+    stageBacking: stage
       ? {
-        width: typeof probe.canvas.width === 'number' && Number.isFinite(probe.canvas.width) ? probe.canvas.width : null,
-        height: typeof probe.canvas.height === 'number' && Number.isFinite(probe.canvas.height) ? probe.canvas.height : null,
-        clientWidth: typeof probe.canvas.clientWidth === 'number' && Number.isFinite(probe.canvas.clientWidth) ? probe.canvas.clientWidth : null,
-        clientHeight: typeof probe.canvas.clientHeight === 'number' && Number.isFinite(probe.canvas.clientHeight) ? probe.canvas.clientHeight : null,
+        width: typeof stage.width === 'number' && Number.isFinite(stage.width) ? stage.width : null,
+        height: typeof stage.height === 'number' && Number.isFinite(stage.height) ? stage.height : null,
+        clientWidth: typeof stage.clientWidth === 'number' && Number.isFinite(stage.clientWidth) ? stage.clientWidth : null,
+        clientHeight: typeof stage.clientHeight === 'number' && Number.isFinite(stage.clientHeight) ? stage.clientHeight : null,
+        canvasId: typeof stage.canvasId === 'string' && stage.canvasId !== '' ? stage.canvasId : null,
       }
       : null,
   };

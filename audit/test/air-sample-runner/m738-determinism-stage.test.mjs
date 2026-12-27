@@ -12,6 +12,7 @@ import {
   captureSampleScreenshot,
   parseStageSettleResult,
   DEFAULT_STAGE_SETTLE_EXPRESSION,
+  DEFAULT_STAGE_CANVAS_IDS,
 } from '../../tools/air-sample-runner/screenshot.mjs';
 import {
   parseSampleArgs,
@@ -29,6 +30,7 @@ import {
   bootSampleInPage,
   applyQualityPinToVirtualWindow,
   readStageBackingSize,
+  collectPageDomEvidence,
 } from '../../tools/air-sample-runner/browser-boot.mjs';
 import {
   createFakeBootFactory,
@@ -231,7 +233,7 @@ function settleCdp({ settleValue, settleThrows = false } = {}) {
 test('m738 settle: parseStageSettleResult shapes stable/backing, junk stays null-safe', () => {
   assert.deepEqual(
     parseStageSettleResult(JSON.stringify({ ok: true, stable: true, polls: 2, stageBacking: { width: 700, height: 525 } })),
-    { stable: true, polls: 2, stageBacking: { width: 700, height: 525 } },
+    { stable: true, polls: 2, stageBacking: { width: 700, height: 525, canvasId: null } },
   );
   assert.deepEqual(
     parseStageSettleResult('not json'),
@@ -239,20 +241,26 @@ test('m738 settle: parseStageSettleResult shapes stable/backing, junk stays null
   );
   assert.deepEqual(
     parseStageSettleResult(JSON.stringify({ stable: false, polls: 30, stageBacking: { width: 0, height: -5 } })),
-    { stable: false, polls: 30, stageBacking: { width: null, height: null } },
+    { stable: false, polls: 30, stageBacking: { width: null, height: null, canvasId: null } },
+  );
+  // Round-2 canvasId: the settle records which canvas it observed.
+  assert.deepEqual(
+    parseStageSettleResult(JSON.stringify({ ok: true, stable: true, polls: 2, stageBacking: { width: 700, height: 525, canvasId: 'stage' } })),
+    { stable: true, polls: 2, stageBacking: { width: 700, height: 525, canvasId: 'stage' } },
   );
   assert.match(DEFAULT_STAGE_SETTLE_EXPRESSION, /air-canvas/);
   assert.match(DEFAULT_STAGE_SETTLE_EXPRESSION, /requestAnimationFrame/);
+  assert.deepEqual([...DEFAULT_STAGE_CANVAS_IDS], ['stage', 'air-canvas']);
 });
 
 test('m738 settle: capture runs the settle poll first and records stageBacking + settle verdict', async () => {
   const cdp = settleCdp({
-    settleValue: JSON.stringify({ ok: true, stable: true, polls: 3, stageBacking: { width: 700, height: 525 } }),
+    settleValue: JSON.stringify({ ok: true, stable: true, polls: 3, stageBacking: { width: 700, height: 525, canvasId: 'stage' } }),
   });
   const shot = await captureSampleScreenshot(cdp, 'sess');
   assert.ok(shot.bytes instanceof Uint8Array);
   assert.equal(shot.via, 'cdp');
-  assert.deepEqual(shot.stageBacking, { width: 700, height: 525 });
+  assert.deepEqual(shot.stageBacking, { width: 700, height: 525, canvasId: 'stage' });
   assert.deepEqual(shot.settle, { stable: true, polls: 3 });
   assert.equal(shot.errors.length, 0);
   // Settle ran before any screenshot attempt.
@@ -279,8 +287,188 @@ test('m738 settle: unstable or failing settle is recorded but capture still succ
 
   const skipped = await captureSampleScreenshot(settleCdp({}), 'sess', { settleExpression: false });
   assert.ok(skipped.bytes instanceof Uint8Array);
-  assert.deepEqual(skipped.stageBacking, { width: null, height: null });
+  assert.deepEqual(skipped.stageBacking, { width: null, height: null, canvasId: null });
   assert.deepEqual(skipped.settle, { stable: null, polls: null });
+});
+
+// ---------------------------------------------------------------------------
+// Round 2 (rev-m738-r1 p2-1/p2-2): null backing is never stable; the settle
+// and backing reads observe the game stage canvas (`#stage`), not only the
+// AIR host canvas (`#air-canvas`).
+// ---------------------------------------------------------------------------
+
+// Run the in-page settle expression against a fake document/rAF world: the
+// expression source is the shipped constant, so these tests exercise the real
+// poll logic (including the null-equality path) rather than a re-implementation.
+function runSettleExpression({ canvasesById = {}, allCanvases = [], rafQueue = null } = {}) {
+  const queue = rafQueue || [];
+  const document = {
+    getElementById: (id) => (Object.prototype.hasOwnProperty.call(canvasesById, id) ? canvasesById[id] : null),
+    querySelectorAll: (sel) => (sel === 'canvas' ? allCanvases : []),
+    querySelector: (sel) => (sel === 'canvas' ? (allCanvases[0] || null) : null),
+  };
+  const requestAnimationFrame = (cb) => { queue.push(cb); return queue.length; };
+  let settledValue = null;
+  const promise = new Function('document', 'requestAnimationFrame', `return (${DEFAULT_STAGE_SETTLE_EXPRESSION});`)(
+    document,
+    requestAnimationFrame,
+  );
+  promise.then((v) => { settledValue = v; });
+  return {
+    queue,
+    async drain(maxTicks = 80) {
+      for (let i = 0; i < maxTicks && queue.length > 0; i += 1) {
+        const cb = queue.shift();
+        cb();
+        // Flush the promise resolution microtask between ticks.
+        await Promise.resolve();
+      }
+      await Promise.resolve();
+      await Promise.resolve();
+      return settledValue === null ? null : JSON.parse(settledValue);
+    },
+  };
+}
+
+function fakeCanvas({ id = '', width = 0, height = 0, clientWidth = 0, clientHeight = 0, rect = null } = {}) {
+  return {
+    id,
+    width,
+    height,
+    clientWidth: clientWidth || width,
+    clientHeight: clientHeight || height,
+    getBoundingClientRect: () => rect || { width: clientWidth || width, height: clientHeight || height },
+  };
+}
+
+test('m738 r2 settle: no canvas ever appears -> stable=false after the poll budget, never true on null===null', async () => {
+  const world = runSettleExpression();
+  const result = await world.drain(40);
+  assert.ok(result, 'settle expression must resolve');
+  assert.equal(result.ok, true);
+  assert.equal(result.stable, false);
+  assert.equal(result.polls, 30);
+  assert.deepEqual(result.stageBacking, { width: null, height: null, canvasId: null });
+});
+
+test('m738 r2 settle: canvas appears late -> settles on the real backing once two reads agree', async () => {
+  const stage = fakeCanvas({ id: 'stage', width: 0, height: 0 });
+  const world = runSettleExpression({
+    canvasesById: { stage },
+    allCanvases: [stage],
+  });
+  // First tick reads the 0x0 canvas (null backing); then the game sizes it.
+  world.queue.shift()();
+  stage.width = 700;
+  stage.height = 525;
+  const result = await world.drain(40);
+  assert.ok(result, 'settle expression must resolve');
+  assert.equal(result.stable, true);
+  assert.equal(result.polls, 3);
+  assert.deepEqual(result.stageBacking, { width: 700, height: 525, canvasId: 'stage' });
+});
+
+test('m738 r2 settle: prefers #stage over #air-canvas even when the host canvas already exists', async () => {
+  const airCanvas = fakeCanvas({ id: 'air-canvas', width: 1000, height: 900, clientWidth: 1000, clientHeight: 900 });
+  const stage = fakeCanvas({ id: 'stage', width: 700, height: 525, clientWidth: 1000, clientHeight: 750 });
+  const world = runSettleExpression({
+    canvasesById: { stage, 'air-canvas': airCanvas },
+    allCanvases: [airCanvas, stage],
+  });
+  const result = await world.drain(40);
+  assert.ok(result, 'settle expression must resolve');
+  assert.equal(result.stable, true);
+  assert.deepEqual(result.stageBacking, { width: 700, height: 525, canvasId: 'stage' });
+});
+
+test('m738 r2 settle: a still-resizing stage reports stable=false at budget exhaustion', async () => {
+  const airCanvas = fakeCanvas({ id: 'air-canvas', width: 1000, height: 900, clientWidth: 1000, clientHeight: 900 });
+  const stage = fakeCanvas({ id: 'stage', width: 700, height: 525, clientWidth: 1000, clientHeight: 750 });
+  const world = runSettleExpression({
+    canvasesById: { stage, 'air-canvas': airCanvas },
+    allCanvases: [airCanvas, stage],
+  });
+  // Resize the stage between every pair of reads so no two consecutive reads agree.
+  let ticks = 0;
+  while (world.queue.length > 0 && ticks < 40) {
+    const cb = world.queue.shift();
+    stage.width = 700 + ticks;
+    cb();
+    ticks += 1;
+    await Promise.resolve();
+  }
+  await Promise.resolve();
+  await Promise.resolve();
+  const result = await world.drain(5);
+  assert.ok(result, 'settle expression must resolve');
+  assert.equal(result.stable, false);
+  assert.equal(result.polls, 30);
+  assert.equal(result.stageBacking.canvasId, 'stage');
+});
+
+test('m738 r2 settle: largest visible canvas wins when neither preferred id is sized', async () => {
+  const small = fakeCanvas({ id: 'small', width: 100, height: 100 });
+  const big = fakeCanvas({ id: 'big', width: 800, height: 600 });
+  const hidden = fakeCanvas({ id: 'hidden', width: 2000, height: 2000, rect: { width: 0, height: 0 } });
+  const world = runSettleExpression({
+    canvasesById: {},
+    allCanvases: [small, hidden, big],
+  });
+  const result = await world.drain(40);
+  assert.ok(result, 'settle expression must resolve');
+  assert.equal(result.stable, true);
+  assert.deepEqual(result.stageBacking, { width: 800, height: 600, canvasId: 'big' });
+});
+
+test('m738 r2 settle: parseStageSettleResult never reports stable=true on null backing', () => {
+  const parsed = parseStageSettleResult(JSON.stringify({
+    ok: true, stable: true, polls: 2, stageBacking: { width: null, height: null, canvasId: null },
+  }));
+  assert.equal(parsed.stable, false);
+  assert.deepEqual(parsed.stageBacking, { width: null, height: null, canvasId: null });
+});
+
+test('m738 r2 stage: readStageBackingSize prefers #stage, then #air-canvas, then the largest visible canvas', () => {
+  const stage = fakeCanvas({ id: 'stage', width: 700, height: 525, clientWidth: 1000, clientHeight: 750 });
+  const airCanvas = fakeCanvas({ id: 'air-canvas', width: 1000, height: 900, clientWidth: 1000, clientHeight: 900 });
+  const docWith = (canvases) => ({
+    getElementsByTagName: (tag) => (String(tag).toLowerCase() === 'canvas' ? canvases : []),
+  });
+
+  // boxhead shape: host canvas first in document order, game stage second.
+  assert.deepEqual(readStageBackingSize(docWith([airCanvas, stage])), {
+    width: 700, height: 525, clientWidth: 1000, clientHeight: 750, canvasId: 'stage',
+  });
+  // No stage canvas: host canvas still reported.
+  assert.deepEqual(readStageBackingSize(docWith([airCanvas])), {
+    width: 1000, height: 900, clientWidth: 1000, clientHeight: 900, canvasId: 'air-canvas',
+  });
+  // 0x0 stage canvas is not sized: falls through to the host canvas.
+  const unsizedStage = fakeCanvas({ id: 'stage', width: 0, height: 0 });
+  assert.equal(readStageBackingSize(docWith([unsizedStage, airCanvas])).canvasId, 'air-canvas');
+  // Neither preferred id sized: largest visible canvas wins, hidden canvases ignored.
+  const small = fakeCanvas({ id: 'small', width: 100, height: 100 });
+  const big = fakeCanvas({ id: 'big', width: 800, height: 600 });
+  const hidden = fakeCanvas({ id: 'hidden', width: 2000, height: 2000, rect: { width: 0, height: 0 } });
+  assert.deepEqual(readStageBackingSize(docWith([small, hidden, big])), {
+    width: 800, height: 600, clientWidth: 800, clientHeight: 600, canvasId: 'big',
+  });
+});
+
+test('m738 r2 stage: collectPageDomEvidence stageBacking prefers #stage while canvas evidence stays #air-canvas', () => {
+  const stage = fakeCanvas({ id: 'stage', width: 700, height: 525, clientWidth: 1000, clientHeight: 750 });
+  const airCanvas = fakeCanvas({ id: 'air-canvas', width: 1000, height: 900, clientWidth: 1000, clientHeight: 900 });
+  const doc = {
+    body: { children: [airCanvas, stage] },
+    getElementsByTagName: (tag) => (String(tag).toLowerCase() === 'canvas' ? [airCanvas, stage] : []),
+  };
+  const probe = collectPageDomEvidence(doc);
+  // Zero-DOM evidence unchanged: the host canvas is still the screen canvas.
+  assert.equal(probe.canvasId, 'air-canvas');
+  assert.equal(probe.canvasCount, 2);
+  assert.deepEqual(probe.stageBacking, {
+    width: 700, height: 525, clientWidth: 1000, clientHeight: 750, canvasId: 'stage',
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -299,7 +487,7 @@ test('m738 stage: readStageBackingSize reads the live #air-canvas backing, not t
     },
   };
   assert.deepEqual(readStageBackingSize(doc), {
-    width: 700, height: 525, clientWidth: 1000, clientHeight: 750,
+    width: 700, height: 525, clientWidth: 1000, clientHeight: 750, canvasId: 'air-canvas',
   });
   assert.equal(readStageBackingSize(null), null);
   assert.equal(readStageBackingSize({ getElementsByTagName: () => [] }), null);
@@ -313,7 +501,7 @@ function sampleWithStage({ bootWidth = 1000, bootHeight = 900, liveWidth = 700, 
   };
   const zeroDom = {
     ...base.zeroDom,
-    stageBacking: { width: liveWidth, height: liveHeight, clientWidth: 1000, clientHeight: 750 },
+    stageBacking: { width: liveWidth, height: liveHeight, clientWidth: 1000, clientHeight: 750, canvasId: 'stage' },
   };
   return { ...base, diagnostics, zeroDom };
 }
@@ -328,8 +516,10 @@ test('m738 stage diagnostics: boot vs live backing + resizedAfterBoot are surfac
     liveHeight: 525,
     liveClientWidth: 1000,
     liveClientHeight: 750,
+    liveCanvasId: 'stage',
     settleWidth: null,
     settleHeight: null,
+    settleCanvasId: null,
     resizedAfterBoot: true,
   });
 
@@ -358,7 +548,7 @@ test('m738 report: stage evidence + screenshot stageBacking/settle + qualityPin 
   const sample = {
     ...sampleWithStage(),
     qualityPin: { renderScale: 1, autoQuality: false },
-    stageBacking: { width: 700, height: 525 },
+    stageBacking: { width: 700, height: 525, canvasId: 'stage' },
   };
   const report = buildSampleReport({
     gameId: 'boxhead',
@@ -370,7 +560,7 @@ test('m738 report: stage evidence + screenshot stageBacking/settle + qualityPin 
       via: 'cdp',
       attempts: 1,
       errors: [],
-      stageBacking: { width: 700, height: 525 },
+      stageBacking: { width: 700, height: 525, canvasId: 'stage' },
       settle: { stable: true, polls: 3 },
     },
     consoleMessages: [],
@@ -383,7 +573,9 @@ test('m738 report: stage evidence + screenshot stageBacking/settle + qualityPin 
   assert.equal(report.diagnostics.stage.resizedAfterBoot, true);
   assert.equal(report.diagnostics.stage.settleWidth, 700);
   assert.equal(report.diagnostics.stage.settleHeight, 525);
-  assert.deepEqual(report.screenshot.stageBacking, { width: 700, height: 525 });
+  assert.equal(report.diagnostics.stage.settleCanvasId, 'stage');
+  assert.equal(report.diagnostics.stage.liveCanvasId, 'stage');
+  assert.deepEqual(report.screenshot.stageBacking, { width: 700, height: 525, canvasId: 'stage' });
   assert.equal(report.screenshot.settleStable, true);
   assert.equal(report.screenshot.settlePolls, 3);
 

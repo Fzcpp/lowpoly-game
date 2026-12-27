@@ -29,9 +29,11 @@
  * consecutive animation frames — and record the stage backing size it observed
  * (`stageBacking`) alongside the PNG bytes. The settle poll is best-effort: a
  * failing/absent expression is recorded in `errors` and capture proceeds, as
- * before. The default settle waits for two identical consecutive `#air-canvas`
- * backing reads (width/height) over at most ~30 frames; callers pin the game's
- * quality settings via the runner page (`?pin-render-scale` /
+ * before. The default settle waits for two identical consecutive stage
+ * backing reads (width/height) over at most ~30 frames; the stage canvas is
+ * `#stage` (a game-owned renderer canvas on the real page) when present and
+ * sized, else `#air-canvas`, else the largest visible canvas. Callers pin the
+ * game's quality settings via the runner page (`?pin-render-scale` /
  * `?pin-auto-quality=0`) so the usual case settles on the first pair of reads.
  */
 
@@ -40,29 +42,62 @@ export const DEFAULT_SCREENSHOT_WAIT_EXPRESSION =
 
 export const DEFAULT_SCREEN_CANVAS_ID = 'air-canvas';
 
+// Stage canvas ids watched by the settle poll (M738 round 2): the game's own
+// renderer canvas can live outside the virtual document — boxhead prepends a
+// `renderer.domElement` with `id = 'stage'` to the real body — so `#stage` is
+// preferred over the AIR host canvas `#air-canvas`, which only reflects the
+// boot-time screen size and would settle instantly while the game's backing
+// (renderScale × auto-quality tier) is still moving.
+export const DEFAULT_STAGE_CANVAS_IDS = ['stage', 'air-canvas'];
+
 /**
  * In-page settle expression (M738): resolves with a JSON string
- * `{ ok, stable, polls, stageBacking }` once the screen canvas backing size is
+ * `{ ok, stable, polls, stageBacking }` once the stage canvas backing size is
  * identical across two consecutive animation frames (or after the poll budget
- * is exhausted, with `stable: false`). `stageBacking` is the last *read*
- * `{ width, height }` (both null when no canvas exists), so the caller can
- * record the size the screenshot was taken at.
+ * is exhausted, with `stable: false`). The stage canvas is `#stage` (a
+ * game-owned renderer canvas on the real page) when present and sized, else
+ * `#air-canvas`, else the largest visible canvas — the AIR host canvas alone
+ * would settle instantly at boot size while the game's own backing
+ * (renderScale × auto-quality tier) is still moving. `stageBacking` is the
+ * last *read* `{ width, height, canvasId }` (width/height null when no canvas
+ * exists; null backing never reports stable), so the caller can record the
+ * size the screenshot was taken at.
  */
 export const DEFAULT_STAGE_SETTLE_EXPRESSION = [
   'new Promise((resolve) => {',
   '  let polls = 0;',
   '  let prev = null;',
-  '  let last = { width: null, height: null };',
+  '  let last = { width: null, height: null, canvasId: null };',
+  '  function pickCanvas() {',
+  '    const ids = ["stage", "air-canvas"];',
+  '    for (let i = 0; i < ids.length; i += 1) {',
+  '      const c = document.getElementById(ids[i]);',
+  '      if (c && typeof c.width === "number" && c.width > 0 && typeof c.height === "number" && c.height > 0) return c;',
+  '    }',
+  '    const all = document.querySelectorAll ? document.querySelectorAll("canvas") : [];',
+  '    let best = null;',
+  '    for (let i = 0; i < all.length; i += 1) {',
+  '      const c = all[i];',
+  '      if (!c || typeof c.width !== "number" || !(c.width > 0) || typeof c.height !== "number" || !(c.height > 0)) continue;',
+  '      const r = typeof c.getBoundingClientRect === "function" ? c.getBoundingClientRect() : { width: c.clientWidth || 0, height: c.clientHeight || 0 };',
+  '      if (!r || !(r.width > 0) || !(r.height > 0)) continue;',
+  '      if (!best || c.width * c.height > best.width * best.height) best = c;',
+  '    }',
+  '    return best;',
+  '  }',
   '  function readBacking() {',
-  '    const c = document.getElementById("air-canvas") || (document.querySelector ? document.querySelector("canvas") : null);',
+  '    const c = pickCanvas();',
   '    const w = c && typeof c.width === "number" && c.width > 0 ? c.width : null;',
   '    const h = c && typeof c.height === "number" && c.height > 0 ? c.height : null;',
-  '    return { width: w, height: h };',
+  '    return { width: w, height: h, canvasId: c && c.id ? String(c.id) : null };',
   '  }',
   '  function tick() {',
   '    polls += 1;',
   '    last = readBacking();',
-  '    const stable = prev !== null && last.width === prev.width && last.height === prev.height;',
+  '    // Null backing never counts as stable (M738 round 2): two consecutive',
+  '    // no-canvas reads must not resolve as a settled capture.',
+  '    const stable = prev !== null && last.width !== null && last.height !== null',
+  '      && last.width === prev.width && last.height === prev.height;',
   '    if (stable || polls >= 30) {',
   '      resolve(JSON.stringify({ ok: true, stable, polls, stageBacking: last }));',
   '      return;',
@@ -87,11 +122,19 @@ export function parseStageSettleResult(value) {
   const backing = parsed.stageBacking && typeof parsed.stageBacking === 'object' ? parsed.stageBacking : null;
   const num = (v) => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : null);
   return {
-    stable: parsed.stable === true,
+    // A null backing can never be a settled stage (M738 round 2), even if a
+    // caller-supplied expression claims otherwise.
+    stable: parsed.stable === true && num(backing && backing.width) !== null && num(backing && backing.height) !== null,
     polls: typeof parsed.polls === 'number' && Number.isFinite(parsed.polls) ? parsed.polls : null,
     stageBacking: backing
-      ? { width: num(backing.width), height: num(backing.height) }
-      : { width: null, height: null },
+      ? {
+        width: num(backing.width),
+        height: num(backing.height),
+        canvasId: typeof backing.canvasId === 'string' && backing.canvasId.length > 0
+          ? backing.canvasId
+          : null,
+      }
+      : { width: null, height: null, canvasId: null },
   };
 }
 
@@ -156,8 +199,9 @@ export function buildCanvasDataUrlExpression(canvasId = DEFAULT_SCREEN_CANVAS_ID
  *
  * Resolves `{ bytes, via, attempts, errors, stageBacking, settle }` where
  * `stageBacking` is the settle poll's last read backing size
- * (`{ width: null, height: null }` when the settle never ran or found no canvas)
- * and `settle` is `{ stable, polls }` (`stable: null` when skipped/failed).
+ * (`{ width: null, height: null, canvasId: null }` when the settle never ran
+ * or found no canvas) and `settle` is `{ stable, polls }`
+ * (`stable: null` when skipped/failed).
  */
 export async function captureSampleScreenshot(cdp, sessionId, options = {}) {
   const opts = options && typeof options === 'object' ? options : {};
@@ -180,7 +224,7 @@ export async function captureSampleScreenshot(cdp, sessionId, options = {}) {
       : DEFAULT_STAGE_SETTLE_EXPRESSION);
   const errors = [];
   let attempts = 0;
-  let stageBacking = { width: null, height: null };
+  let stageBacking = { width: null, height: null, canvasId: null };
   let settle = { stable: null, polls: null };
 
   async function runStageSettle() {

@@ -560,13 +560,17 @@ function shapeImageResourcesSummary(imageResources) {
 
 /**
  * Shape the live stage backing evidence (M738): the boot-time `screenCanvas`
- * snapshot (`diagnostics.screenCanvas.width/height`, `round(viewport × dpr)`),
- * the zero-DOM probe's current canvas backing (`zeroDom.stageBacking`, read at
- * refresh time), and the screenshot settle poll's last read
- * (`captured.stageBacking`, the size the PNG was taken at). All recorded-only;
- * absent/junk values stay null, never fabricated, and a mismatch between the
- * boot snapshot and the live backing is visible instead of silently absorbed
- * by a later CDP downscale.
+ * snapshot (`diagnostics.screenCanvas.width/height`, `round(viewport × dpr)`;
+ * the AIR host canvas at boot size), the zero-DOM probe's current stage canvas
+ * backing (`zeroDom.stageBacking`, read at refresh time; `#stage` when a
+ * game-owned renderer canvas exists, else `#air-canvas`, else the largest
+ * visible canvas since M738 round 2), and the screenshot settle poll's last
+ * read (`captured.stageBacking`, the size the PNG was taken at, with the
+ * `canvasId` it observed). All recorded-only; absent/junk values stay null,
+ * never fabricated, and a mismatch between the boot snapshot and the live
+ * backing is visible instead of silently absorbed by a later CDP downscale.
+ * Comparing `boot*` (host canvas) against `live*`/`settle*` (game stage
+ * canvas) shows a resize whenever the game renderer diverges from boot size.
  */
 function shapeStageSummary(diag, sampleZeroDom, capturedStageBacking) {
   const boot = diag && isObjectLike(diag.screenCanvas) ? diag.screenCanvas : null;
@@ -576,12 +580,22 @@ function shapeStageSummary(diag, sampleZeroDom, capturedStageBacking) {
   const bootW = boot ? num(boot.width) : null;
   const bootH = boot ? num(boot.height) : null;
   const live = probe
-    ? { width: num(probe.width), height: num(probe.height), clientWidth: num(probe.clientWidth), clientHeight: num(probe.clientHeight) }
+    ? {
+      width: num(probe.width),
+      height: num(probe.height),
+      clientWidth: num(probe.clientWidth),
+      clientHeight: num(probe.clientHeight),
+      canvasId: typeof probe.canvasId === 'string' && probe.canvasId.length > 0 ? probe.canvasId : null,
+    }
     : null;
   const liveW = live ? live.width : null;
   const liveH = live ? live.height : null;
   const settleBacking = settle
-    ? { width: num(settle.width), height: num(settle.height) }
+    ? {
+      width: num(settle.width),
+      height: num(settle.height),
+      canvasId: typeof settle.canvasId === 'string' && settle.canvasId.length > 0 ? settle.canvasId : null,
+    }
     : null;
   const resizedAfterBoot = bootW !== null && liveW !== null && bootH !== null && liveH !== null
     ? (bootW !== liveW || bootH !== liveH)
@@ -594,8 +608,10 @@ function shapeStageSummary(diag, sampleZeroDom, capturedStageBacking) {
     liveHeight: liveH,
     liveClientWidth: live ? live.clientWidth : null,
     liveClientHeight: live ? live.clientHeight : null,
+    liveCanvasId: live ? live.canvasId : null,
     settleWidth: settleBacking ? settleBacking.width : null,
     settleHeight: settleBacking ? settleBacking.height : null,
+    settleCanvasId: settleBacking ? settleBacking.canvasId : null,
     resizedAfterBoot,
   };
 }
@@ -822,8 +838,11 @@ export function buildSampleReport(captured = {}, options = {}) {
         ? {
           width: finiteOrNull(screenshotStageBacking.width),
           height: finiteOrNull(screenshotStageBacking.height),
+          canvasId: typeof screenshotStageBacking.canvasId === 'string' && screenshotStageBacking.canvasId.length > 0
+            ? screenshotStageBacking.canvasId
+            : null,
         }
-        : { width: null, height: null },
+        : { width: null, height: null, canvasId: null },
       settleStable: screenshotSettle && typeof screenshotSettle.stable === 'boolean'
         ? screenshotSettle.stable
         : null,
@@ -841,8 +860,11 @@ export function buildSampleReport(captured = {}, options = {}) {
         ? {
           width: finiteOrNull(screenshotStageBacking.width),
           height: finiteOrNull(screenshotStageBacking.height),
+          canvasId: typeof screenshotStageBacking.canvasId === 'string' && screenshotStageBacking.canvasId.length > 0
+            ? screenshotStageBacking.canvasId
+            : null,
         }
-        : { width: null, height: null },
+        : { width: null, height: null, canvasId: null },
       settleStable: screenshotSettle && typeof screenshotSettle.stable === 'boolean'
         ? screenshotSettle.stable
         : null,
@@ -1161,7 +1183,7 @@ export async function captureSampleInChrome(options, deps = {}) {
     // Capture provenance (`via`, `attempts`, `errors`) travels into the report so a fallback
     // rescue or a fail-closed empty capture is auditable instead of silently swallowed.
     let screenshotBytes = null;
-    let screenshotMeta = { via: null, attempts: 0, errors: [], stageBacking: { width: null, height: null }, settle: { stable: null, polls: null } };
+    let screenshotMeta = { via: null, attempts: 0, errors: [], stageBacking: { width: null, height: null, canvasId: null }, settle: { stable: null, polls: null } };
     try {
       const shot = await captureSampleScreenshot(cdp, sessionId);
       screenshotBytes = shot && shot.bytes instanceof Uint8Array && shot.bytes.byteLength > 0 ? shot.bytes : null;
@@ -1170,7 +1192,7 @@ export async function captureSampleInChrome(options, deps = {}) {
           via: typeof shot.via === 'string' ? shot.via : null,
           attempts: typeof shot.attempts === 'number' && Number.isFinite(shot.attempts) ? shot.attempts : 0,
           errors: Array.isArray(shot.errors) ? shot.errors.slice(0, 8) : [],
-          stageBacking: isObjectLike(shot.stageBacking) ? shot.stageBacking : { width: null, height: null },
+          stageBacking: isObjectLike(shot.stageBacking) ? shot.stageBacking : { width: null, height: null, canvasId: null },
           settle: isObjectLike(shot.settle) ? shot.settle : { stable: null, polls: null },
         };
       }
@@ -1180,7 +1202,7 @@ export async function captureSampleInChrome(options, deps = {}) {
         via: null,
         attempts: 0,
         errors: [err && err.message ? String(err.message) : String(err)],
-        stageBacking: { width: null, height: null },
+        stageBacking: { width: null, height: null, canvasId: null },
         settle: { stable: null, polls: null },
       };
     }
