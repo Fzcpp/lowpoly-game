@@ -991,7 +991,8 @@ function isSafeDataImageUrl(value) {
 function isSafeDataFontUrl(value) {
   const t = normalizeUrlProbe(value);
   if (!/^data:(?:font\/|application\/(?:font-|x-font-))[^;,]+(?:;[^;,]*)*;/i.test(t)
-    && !/^data:(?:font\/|application\/(?:font-|x-font-))[^;,]+(?:;[^;,]*)*$/i.test(t)) {
+    && !/^data:(?:font\/|application\/(?:font-|x-font-))[^;,]+(?:;[^;,]*)*$/i.test(t)
+    && !/^data:(?:font\/|application\/(?:font-|x-font-))[^;,]+(?:;[^;,]*)*,/i.test(t)) {
     return false;
   }
   return !/[\s"'()<>\\]/.test(t);
