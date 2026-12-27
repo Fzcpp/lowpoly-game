@@ -8,7 +8,14 @@
 // normalizeTransformOriginRecord (keyword strings kept verbatim, missing
 // axis filled with '50%', numeric pixels kept). Axis rules follow the
 // normalize channel grammar (x: left|right|center, y: top|bottom|center),
-// which is a superset of the resolver folded output.
+// which is a superset of the resolver folded output. Two parity limits are
+// pinned explicitly (review round 1): math tokens mirror the resolver only
+// for length-result expressions — unitless calc results (calc(100),
+// clamp(1,2,3), calc(1 + 2)) are rejected here although the resolver keeps
+// them, because CSS length-percentage cannot be a bare number and the
+// consumer (resolveOriginAxisPx) falls back to the default origin for
+// them; and the normalize channel's pixel-axes + z hybrid
+// ({x:10,y:20,z:'5px'} / z:null) is accepted (pixel axes + valid z token).
 // (2) Resolved polygon points / circle+ellipse centers accepted undeclared
 // fields in strict mode while the resolved inset rect rejected them.
 // (3) Over-inset resolved rects (negative w/h) stay legal: the assembly
@@ -60,9 +67,19 @@ test('M833 resolver parseTransformOrigin outputs strict-validate (folded keyword
     const record = { transformOrigin: parsed };
     assert.deepEqual(validateBoxExtrasRecord(record, { strict: true }), { ok: true, errors: [] }, `${css} -> ${JSON.stringify(parsed)}`);
     assert.equal(validateBoxExtrasRecord({ transformOrigin: viaResolver }, { strict: true }).ok, true, css);
-    // normalized channel keeps these shapes too (normalizeBoxExtras routes
+      // normalized channel keeps these shapes too (normalizeBoxExtras routes
     // the token form through normalizeTransformOriginRecord)
     assert.equal(validateBoxExtrasRecord(normalizeBoxExtras({ transformOrigin: parsed }), { strict: true }).ok, true, `normalized ${css}`);
+  }
+  // Parity limit (F2): the resolver also keeps unitless calc results as
+  // length tokens (checkMathExpressionValid has no kind gate), but they are
+  // invalid CSS length-percentages and the consumer falls back to the
+  // default origin for them, so the contract rejects them on purpose.
+  for (const css of ['calc(100) 50%', 'clamp(1,2,3) 50%', 'calc(1 + 2) 50%', '10px 20px calc(100)']) {
+    const parsed = parseTransformOrigin(css);
+    assert.ok(parsed, `resolver keeps unitless calc token: ${css}`);
+    assert.equal(validateBoxExtrasRecord({ transformOrigin: parsed }, { strict: true }).ok, false, `${css} -> ${JSON.stringify(parsed)} must fail`);
+    assert.equal(validateBoxExtrasRecord({ transformOrigin: parsed }).ok, false, `${css} must fail in non-strict mode too`);
   }
 });
 
@@ -75,8 +92,9 @@ test('M833 normalizeTransformOriginRecord keyword/pixel outputs strict-validate;
     assert.equal(validateBoxExtrasRecord({ transformOrigin: normalized }, { strict: true }).ok, true, css);
   }
   // object channel: keyword/length strings and numeric pixels pass through;
-  // a missing axis is filled with '50%'
-  for (const raw of [{ x: 10, y: 20 }, { x: 'left', y: 'top' }, { x: 'left' }, { y: 'top' }, { x: -10, y: 120 }]) {
+  // a missing axis is filled with '50%'; a string/null z is kept verbatim, so
+  // pixel axes + valid z is a producer-emitted hybrid (F1) the contract accepts
+  for (const raw of [{ x: 10, y: 20 }, { x: 'left', y: 'top' }, { x: 'left' }, { y: 'top' }, { x: -10, y: 120 }, { x: 10, y: 20, z: '5px' }, { x: 10, y: 20, z: null }]) {
     const normalized = normalizeTransformOriginRecord(raw);
     assert.ok(normalized, JSON.stringify(raw));
     assert.equal(validateBoxExtrasRecord({ transformOrigin: normalized }, { strict: true }).ok, true, JSON.stringify(raw));
@@ -108,11 +126,19 @@ test('M833 token-form rejection matrix mirrors the producer grammars', () => {
     { x: 'calc(100% - 10px)', y: '50%' },
     { x: 'clamp(10px,50%,100px)', y: '50%', z: 'calc(1px + 2px)' },
     { x: 10, y: 20 },
+    { x: 10, y: 20, z: '5px' }, // pixel-axes + z hybrid (F1): normalize keeps z verbatim
+    { x: 10, y: 20, z: null },
+    { x: 10, y: 20, z: 'calc(1px + 2px)' },
   ]) {
     assert.equal(validateBoxExtrasRecord({ transformOrigin: good }, { strict: true }).ok, true, JSON.stringify(good));
   }
   assert.equal(validateBoxExtrasRecord({ transformOrigin: null }, { strict: true }).ok, true);
   assert.equal(validateBoxExtrasRecord({}).ok, true);
+  // the pixel+z hybrid (F1) also survives the full normalizeBoxExtras channel
+  assert.deepEqual(normalizeBoxExtras({ transformOrigin: { x: 10, y: 20, z: '5px' } }).transformOrigin, { x: 10, y: 20, z: '5px' });
+  assert.equal(validateBoxExtrasRecord(normalizeBoxExtras({ transformOrigin: { x: 10, y: 20, z: '5px' } }), { strict: true }).ok, true);
+  assert.equal(normalizeTransformOriginRecord({ x: 10, y: 20, z: 5 }), null, 'numeric z normalizes away to null');
+  assert.equal(validateBoxExtrasRecord({ transformOrigin: null }, { strict: true }).ok, true);
 
   const rejections = [
     { x: 'bogus', y: 'junk', z: 'nope' },
@@ -122,6 +148,10 @@ test('M833 token-form rejection matrix mirrors the producer grammars', () => {
     { x: '1e2px', y: '0%' },
     { x: '10', y: '20' }, // bare non-zero numbers: parseLength rejects them too
     { x: 'calc(garbage)', y: '50%' },
+    { x: 'calc(100)', y: '50%' }, // unitless calc result (F2): resolver keeps it, contract rejects
+    { x: 'clamp(1,2,3)', y: '50%' },
+    { x: 'calc(1 + 2)', y: '50%' },
+    { x: '10px', y: '20px', z: 'calc(100)' },
     { x: 'calc(100%-10px)', y: '50%' }, // resolver hasSpacedCalcOps rejects unspaced calc +/-
     { x: 'calc(100% +10px)', y: '50%' },
     { x: 'calc(100%+ 10px)', y: '50%' },
@@ -147,8 +177,24 @@ test('M833 token-form rejection matrix mirrors the producer grammars', () => {
     assert.equal(r.ok, false, `${JSON.stringify(bad)} must fail`);
     assert.match(r.errors.join(' '), /transformOrigin/);
   }
+  // hybrid rejections: bad z points at z (not at the pixel axes as tokens),
+  // validateTransformOriginRecord stays pixel-only and rejects z strictly
+  for (const bad of [
+    { x: 10, y: 20, z: 'bogus' },
+    { x: 10, y: 20, z: 'center' },
+    { x: 10, y: 20, z: 5 },
+    { x: 10, y: 20, z: 'calc(100)' },
+  ]) {
+    const r = validateBoxExtrasRecord({ transformOrigin: bad }, { strict: true });
+    assert.equal(r.ok, false, JSON.stringify(bad));
+    assert.match(r.errors.join(' '), /transformOrigin\.z/, `${JSON.stringify(bad)} -> ${r.errors.join(' ')}`);
+    assert.doesNotMatch(r.errors.join(' '), /position token/, `${JSON.stringify(bad)} must not call pixel axes bad tokens`);
+  }
+  assert.equal(validateBoxExtrasRecord({ transformOrigin: { x: 10, y: 20, z: '5px' }, bogus: 1 }, { strict: true }).ok, false, 'strict still closes the hybrid shape');
+  assert.equal(validateBoxExtrasRecord({ transformOrigin: { x: 'left', y: 20, z: '5px' } }, { strict: true }).ok, false, 'token/pixel axis mix still rejects');
   // the pixel-only validator keeps rejecting every token form
   assert.equal(validateTransformOriginRecord({ x: '0%', y: '0%', z: null }).ok, false);
+  assert.equal(validateTransformOriginRecord({ x: 10, y: 20, z: '5px' }, { strict: true }).ok, false, 'pixel-only validator stays {x,y}-only');
   assert.equal(validateTransformOriginRecord({ x: 'left', y: 'top' }).ok, false);
   // hostile token reads fail closed, never throw
   const bomb = { x: 'left', y: 'top' };

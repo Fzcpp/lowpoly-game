@@ -46,15 +46,25 @@
  *   只校验该解析结果 `{ x, y }`，不把原始输入形当记录。BoxExtras 内的
  *   transformOrigin 有两条存活通道：resolver parseTransformOrigin 的标记形
  *   `{ x, y, z }`（关键字折叠为 0%/50%/100%，长度标记原样保留在 x/y，
- *   z 必须为长度标记或 null——M833 起按长度形校验，与生产方同型）与
+ *   z 必须为长度标记或 null——M833 起按长度形校验）与
  *   air-runtime normalizeTransformOriginRecord 的归一化形（字符串输入经
  *   位置拆分后关键字原样保留左/top 等、单 token 时另一轴填 '50%'；对象
- *   输入的关键字/长度串与数值像素都会原样存活、缺轴填 '50%'）。两条通道的
+ *   输入的关键字/长度串与数值像素都会原样存活、缺轴填 '50%'、字符串/null
+ *   的 z 原样保留）。两条通道的
  *   并集即本契约的 token 形：x/y 须为长度标记或轴合法关键字（x 轴允许
  *   left/right/center，y 轴允许 top/bottom/center，center 双轴皆可），
- *   z 出现时须为长度标记或 null；与像素形是两个不同槽位，BoxExtras 校验
- *   同时接受两形且两轴必须同为字符串形或同为数值形，
- *   validateTransformOriginRecord 保持像素形专用（向后兼容）。
+ *   z 出现时须为长度标记或 null。像素轴与长度形 z 的杂交 `{ 数值 x, 数值 y,
+ *   z }` 是归一化通道的真实输出（数值像素原样存活 + z 透传；消费侧对数值
+ *   像素逐字解析、对 z 忽略），故一并接受（M833 复审 F1）；token/pixel 轴
+ *   混形（任一轴字符串、另一轴数值）仍拒绝。validateTransformOriginRecord
+ *   保持像素 `{ x, y }` 专用（向后兼容）。数学标记须为长度结果（M833 复审
+ *   F2）：resolver 的 checkMathExpressionValid 对无单位 calc 结果
+ *   （`calc(100)`、`clamp(1,2,3)`）只查 evaluateCalc 有限数值、不查 kind，
+ *   故 parseTransformOrigin 会把它们原样保留为 x/y/z——但其在 CSS 中无效
+ *   （<length-percentage> 不能是裸数）且消费侧 resolveOriginAxisPx 的 token
+ *   语法仅含 px/%/关键字、无单位 calc 回退默认原点，故本契约拒绝无单位
+ *   结果的数学标记，这是与生产方保留行为的已知有意分歧（镜像到长度 kind
+ *   结果为止）。
  * - grid：air-style resolver 的 buildGridStyle 产物，经 getGridStyle 暴露；
  *   air-layout 消费的是 air-assembly adaptGridStyleRecord 转序列化后的原始
  *   CSS 声明形，本契约只管结构化形，串形由适配器负责。轨道语法逐条镜像
@@ -744,12 +754,17 @@ const TRANSFORM_ORIGIN_Y_KEYWORDS = Object.freeze(['top', 'bottom', 'center']);
  * transform-origin 标记轴是否为生产方可能输出的位置标记（M833）：resolver
  * parseTransformOrigin 把关键字折叠为 0%/50%/100% 后输出的只有长度标记
  * （含 calc()/clamp()/min()/max() 数学标记，calc 内部 +/- 必须空格分隔、
- * 与生产方 hasSpacedCalcOps 同型）；air-runtime
+ * 与生产方 hasSpacedCalcOps 同型；仅长度 kind 结果，见下）；air-runtime
  * normalizeTransformOriginRecord 对字符串输入保留关键字原形（左/右/上/下/
- * center，大小写原样）。两条通道并集即：长度标记（数值+px/%/em/rem/vw/vh
- * 或裸 0，单位大小写不敏感、与生产方 parseLength 同型）或本轴关键字
- * （大小写不敏感，center 双轴皆可）。裸非零数字串、deg 等非长度单位、
- * 另一轴关键字（x 轴的 top/bottom 与 y 轴的 left/right）都拒绝。
+ * center，大小写原样）。非数学长度标记与生产方 parseLength 同型（数值+
+ * px/%/em/rem/vw/vh 或裸 0，单位大小写不敏感），数学标记镜像到长度结果为
+ * 止：resolver checkMathExpressionValid 只查 evaluateCalc 有限数值、不查
+ * kind，无单位 calc 结果（calc(100)、clamp(1,2,3)、calc(1 + 2)）会被
+ * parseTransformOrigin 原样保留，但 CSS 无效且消费侧
+ * resolveOriginAxisPx（px/%/关键字语法）回退默认原点，故契约拒绝之
+ * （M833 复审 F2，已知有意分歧）。或本轴关键字（大小写不敏感，center 双轴
+ * 皆可）。裸非零数字串、deg 等非长度单位、另一轴关键字（x 轴的
+ * top/bottom 与 y 轴的 left/right）都拒绝。
  */
 function checkMathSpacedCalcOps(token) {
   let depth = 0;
@@ -774,7 +789,9 @@ function isTransformOriginLengthToken(token) {
   const low = token.toLowerCase();
   if (low.startsWith('calc(') || low.startsWith('clamp(') || low.startsWith('min(') || low.startsWith('max(')) {
     // 生产方保留数学标记原形（含大小写与内部空格）；calc 的 +/- 空格规则
-    // 与 math 合法性逐形镜像（objectPosition 的 math 分支同型，另加空格规则）。
+    // 与生产方 hasSpacedCalcOps 同型。checkMathExpressionLocal 额外要求
+    // 长度 kind 结果：resolver 仅查有限数值、无单位 calc 结果也被保留，
+    // 但 CSS 无效且消费侧回退默认原点，故按长度结果镜像（F2）。
     return checkMathSpacedCalcOps(token) && checkMathExpressionLocal(token).valid;
   }
   return parseObjectPositionLengthToken(token);
@@ -795,15 +812,25 @@ function isTransformOriginZToken(value) {
   return isTransformOriginLengthToken(value);
 }
 
+function boxExtrasOriginZError(zRes) {
+  if (!zRes.ok) return 'boxExtras.transformOrigin.z could not be read';
+  if (zRes.value !== undefined && zRes.value !== null && !isTransformOriginZToken(zRes.value)) {
+    return `boxExtras.transformOrigin.z must be a length token string or null, got ${describeValue(zRes.value)}`;
+  }
+  return null;
+}
+
 /**
  * BoxExtras 内 transformOrigin 的双形校验（内部）：resolver
  * parseTransformOrigin 的标记形 `{ x, y, z }` 与 air-runtime
  * normalizeTransformOriginRecord 的归一化形（关键字保留原形、缺轴填
- * '50%'、数值像素原样存活）都接受，须按轴校验标记合法性（M833）；
- * air-input 解析后的像素形 `{ x, y }` 由 validateTransformOriginInner
- * 把关。两轴必须同形：任一轴为字符串即走标记形并要求另一轴同为合法
- * 字符串标记（混形由标记形分支拒绝），z 出现时只允许在标记形下且须为
- * 长度标记或 null。null / undefined 表示未声明。
+ * '50%'、数值像素原样存活、字符串/null 的 z 透传）都接受，须按轴校验
+ * 标记合法性（M833）；air-input 解析后的像素形 `{ x, y }` 由
+ * validateTransformOriginInner 把关。两轴必须同形：任一轴为字符串即走
+ * 标记形并要求另一轴同为合法字符串标记（token/pixel 轴混形由标记形分支
+ * 拒绝）；归一化通道的杂交形（数值像素两轴 + 长度标记/null 的 z）独立
+ * 接受（F1）：像素轴由像素分支校验、z 按长度标记校验，两分支错误不混报。
+ * null / undefined 表示未声明。
  */
 function validateBoxExtrasTransformOriginInner(record, strict) {
   if (record === null || record === undefined) return { ok: true, errors: [] };
@@ -816,10 +843,24 @@ function validateBoxExtrasTransformOriginInner(record, strict) {
   const xIsString = xRes.ok && typeof xRes.value === 'string';
   const yIsString = yRes.ok && typeof yRes.value === 'string';
   const hasZ = zRes.ok && zRes.value !== undefined;
-  const looksLikeTokens = xIsString || yIsString || hasZ;
-  if (!looksLikeTokens) {
+  if (!xIsString && !yIsString && !hasZ) {
     const result = validateTransformOriginInner(record, strict);
     return { ok: result.ok, errors: result.errors.map((e) => `boxExtras.${e}`) };
+  }
+  const xIsPixel = xRes.ok && isFiniteNumber(xRes.value);
+  const yIsPixel = yRes.ok && isFiniteNumber(yRes.value);
+  if (xIsPixel && yIsPixel && !xIsString && !yIsString) {
+    // 杂交形（F1）：归一化通道的真实输出——数值像素原样存活 + z 透传
+    // （消费侧对数值像素逐字解析、对 z 忽略，见
+    // normalizeTransformOriginRecord / resolveOriginAxisPx）。像素轴按
+    // validateTransformOriginInner 口径（仅有限数，strict 下按 {x,y} 闭合；
+    // z 为已声明合法字段故改按 {x,y,z} 闭合），z 按长度标记校验；
+    // 轴或 z 不合法时报错指向对应字段形，不把像素误报为 token。
+    const errs = [];
+    checkUnknownFields(record, BOX_EXTRAS_ORIGIN_FIELDS, 'boxExtras.transformOrigin', strict, errs);
+    const zError = boxExtrasOriginZError(zRes);
+    if (zError) errs.push(zError);
+    return { ok: errs.length === 0, errors: errs };
   }
   const errs = [];
   checkUnknownFields(record, BOX_EXTRAS_ORIGIN_FIELDS, 'boxExtras.transformOrigin', strict, errs);
@@ -830,11 +871,8 @@ function validateBoxExtrasTransformOriginInner(record, strict) {
       errs.push(`boxExtras.transformOrigin.${axis} must be a '${axis}'-axis position token (length token or ${axis === 'x' ? TRANSFORM_ORIGIN_X_KEYWORDS.join('|') : TRANSFORM_ORIGIN_Y_KEYWORDS.join('|')}), got ${describeValue(r.value)}`);
     }
   }
-  if (!zRes.ok) {
-    errs.push('boxExtras.transformOrigin.z could not be read');
-  } else if (zRes.value !== undefined && zRes.value !== null && !isTransformOriginZToken(zRes.value)) {
-    errs.push(`boxExtras.transformOrigin.z must be a length token string or null, got ${describeValue(zRes.value)}`);
-  }
+  const zError = boxExtrasOriginZError(zRes);
+  if (zError) errs.push(zError);
   return { ok: errs.length === 0, errors: errs };
 }
 

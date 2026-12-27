@@ -31,16 +31,38 @@ channel emits. The two real channels were probed end to end:
 
 Fix (`src/air-contracts/side-records.mjs`): token axes now mirror the union
 of both channels — length token (number + `px|%|em|rem|vw|vh` or bare `0`,
-unit case-insensitive, no exponent part, exactly like producer
-`parseLength`; or `calc()/clamp()/min()/max()` with the local interval math
-checker plus the resolver's spaced-calc-ops rule) or same-axis keyword
-(x: `left|right|center`, y: `top|bottom|center`, case-insensitive; center
-on both axes), no padding. `z` must be a length token or null. Two axes
-must be the same form: any string axis routes to the token branch and the
-other axis must be a valid token too (mixed token/pixel rejected, as
-before). Pixel form still routes to `validateTransformOriginInner`
-unchanged; `validateTransformOriginRecord` stays pixel-only. Bare non-zero
-number strings (`'10'`) reject, matching producer `parseLength`.
+unit case-insensitive, no exponent part, matching producer
+`parseLength` for non-math tokens; or `calc()/clamp()/min()/max()` with the
+local interval math checker plus the resolver's spaced-calc-ops rule,
+mirrored for length-result expressions only — see the round-2 note below)
+or same-axis keyword (x: `left|right|center`, y: `top|bottom|center`,
+case-insensitive; center on both axes), no padding. `z` must be a length
+token or null. Two axes must be the same form: any string axis routes to
+the token branch and the other axis must be a valid token too (mixed
+token/pixel rejected, as before). Pixel form still routes to
+`validateTransformOriginInner` unchanged; `validateTransformOriginRecord`
+stays pixel-only. Bare non-zero number strings (`'10'`) reject, matching
+producer `parseLength`.
+
+Round 2 (review rev-m833-r1 F1/F2):
+
+- F1 (pixel+z hybrid): the normalize channel also emits
+  `{x:10,y:20,z:'5px'}` / `{x:10,y:20,z:null}` (numeric pixels pass through,
+  string/null `z` kept verbatim; `{z:5}` normalizes away to null), which the
+  round-1 contract rejected with pixel axes mislabelled as bad tokens. The
+  hybrid now validates on a dedicated branch: both pixel axes finite (the
+  `validateTransformOriginInner` rule) plus `z` a length token or null, with
+  strict closure against `['x','y','z']`; a bad `z` errors at `z` only.
+  Token/pixel axis mixes still reject. `validateTransformOriginRecord`
+  stays pixel-only (`{x,y}`).
+- F2 (unitless calc): the resolver's `checkMathExpressionValid` has no kind
+  gate, so `parseTransformOrigin('calc(100) 50%')`, `clamp(1,2,3)` and
+  `calc(1 + 2)` reach records verbatim. The contract keeps rejecting them
+  (option (a) from the review): bare numbers are invalid CSS
+  length-percentages and consumer `resolveOriginAxisPx` falls back to the
+  default origin for them. The header, JSDoc and test comments now claim
+  parity only up to length-result math tokens, and the unitless forms are
+  pinned in the rejection matrix (x/y and `z`, both modes).
 
 ### G2 — resolved polygon points / circle+ellipse centers not closed in strict mode (air-contracts)
 
@@ -62,6 +84,7 @@ close the same way); non-strict tolerance unchanged.
   object channels, missing-axis `'50%'` fill) all strict-validate
   post-fix; only its unvalidated split garbage (`'bogus junk'`) rejects,
   which is the intended contract behavior (consumer default fallback).
+  (Round 2: the object channel's pixel+z hybrid now validates too — F1.)
 - Over-inset resolved rects: `resolveClipPathForBox('inset(60px)')` on a
   100×40 box emits `{x:60,y:60,w:-20,h:-80}` verbatim (offsets unclamped).
   The contract correctly requires only finite rect numbers there — no
@@ -103,7 +126,13 @@ close the same way); non-strict tolerance unchanged.
 - Mutation teeth verified: reverting the axis check to non-empty-string
   turns the M833 suite red (restore → 5/5 green); disabling the
   point/center `checkUnknownFields` turns the closure test red
-  (restore → 5/5 green).
+  (restore → 5/5 green). Round-2 mutation: disabling the pixel+z hybrid
+  branch turns the M833 suite red (`{x:10,y:20,z:'5px'}` acceptance fails);
+  restore → 5/5 green, directed suite 91/91 exit 0.
+- Round-2 verification (2026-12-28, fresh run on the round-2 tip): directed
+  suite re-run below; consumer check not re-run (round-1 result stands —
+  the round-2 diff only widens acceptance for the pixel+z hybrid and
+  documents/keeps the unitless-calc rejection).
 - Hygiene: LF-only in touched files; 0 `node:` imports in
   `side-records.mjs` (browser-safe source; the hygiene gate in
   `contracts.test.mjs` passes). Full suite not run (directed-module
