@@ -603,6 +603,14 @@ function normalizeSingleMediaQuery(trimmed) {
   const unsupported = [];
   let minWidth;
   let maxWidth;
+  let minHeight;
+  let maxHeight;
+  let exactWidth;
+  let exactHeight;
+  let exactWidthMin;
+  let exactWidthMax;
+  let exactHeightMin;
+  let exactHeightMax;
   let sawConstraint = false;
   if (tokens.length === 0) return { unsupported: [trimmed] };
   for (let i = 0; i < tokens.length; i++) {
@@ -624,14 +632,28 @@ function normalizeSingleMediaQuery(trimmed) {
       }
       const feature = inner.slice(0, colon).trim().toLowerCase();
       const value = inner.slice(colon + 1).trim();
-      if (feature === 'min-width' || feature === 'max-width') {
+      if (
+        feature === 'min-width' || feature === 'max-width' || feature === 'min-height' ||
+        feature === 'max-height' || feature === 'width' || feature === 'height'
+      ) {
         const px = parseMediaWidthValue(value);
         if (px === null) {
           unsupported.push(token);
           continue;
         }
         if (feature === 'min-width') minWidth = minWidth === undefined ? px : Math.max(minWidth, px);
-        else maxWidth = maxWidth === undefined ? px : Math.min(maxWidth, px);
+        else if (feature === 'max-width') maxWidth = maxWidth === undefined ? px : Math.min(maxWidth, px);
+        else if (feature === 'min-height') minHeight = minHeight === undefined ? px : Math.max(minHeight, px);
+        else if (feature === 'max-height') maxHeight = maxHeight === undefined ? px : Math.min(maxHeight, px);
+        else if (feature === 'width') {
+          exactWidth = exactWidth === undefined ? px : Math.max(exactWidth, px);
+          exactWidthMin = exactWidthMin === undefined ? px : Math.max(exactWidthMin, px);
+          exactWidthMax = exactWidthMax === undefined ? px : Math.min(exactWidthMax, px);
+        } else {
+          exactHeight = exactHeight === undefined ? px : Math.max(exactHeight, px);
+          exactHeightMin = exactHeightMin === undefined ? px : Math.max(exactHeightMin, px);
+          exactHeightMax = exactHeightMax === undefined ? px : Math.min(exactHeightMax, px);
+        }
         sawConstraint = true;
       } else {
         unsupported.push(token);
@@ -643,6 +665,18 @@ function normalizeSingleMediaQuery(trimmed) {
   const result = {};
   if (minWidth !== undefined) result.minWidth = minWidth;
   if (maxWidth !== undefined) result.maxWidth = maxWidth;
+  if (minHeight !== undefined) result.minHeight = minHeight;
+  if (maxHeight !== undefined) result.maxHeight = maxHeight;
+  // Exact width/height are folded into the min/max bounds of the same axis
+  // (tightest wins), so consumers that only read min*/max* see the constraint.
+  if (exactWidth !== undefined) {
+    result.minWidth = Math.max(minWidth === undefined ? -Infinity : minWidth, exactWidthMin);
+    result.maxWidth = Math.min(maxWidth === undefined ? Infinity : maxWidth, exactWidthMax);
+  }
+  if (exactHeight !== undefined) {
+    result.minHeight = Math.max(minHeight === undefined ? -Infinity : minHeight, exactHeightMin);
+    result.maxHeight = Math.min(maxHeight === undefined ? Infinity : maxHeight, exactHeightMax);
+  }
   if (unsupported.length > 0) result.unsupported = unsupported;
   if (!sawConstraint && unsupported.length === 0) return null;
   return Object.keys(result).length === 0 ? null : result;
@@ -650,8 +684,9 @@ function normalizeSingleMediaQuery(trimmed) {
 
 /**
  * 归一化媒体查询文本。
- * 返回 null（全匹配，含空/screen/all）或 { minWidth?, maxWidth?, unsupported? }；
- * 仅解析 px 的 min-width/max-width 与 screen/all，其余特性/媒体类型记入 unsupported。
+ * 返回 null（全匹配，含空/screen/all）或 { minWidth?, maxWidth?, minHeight?, maxHeight?, unsupported? }；
+ * 解析 px 的 min/max-width、min/max-height 与 exact width/height（折入同轴 min/max 界），
+ * 其余特性/媒体类型记入 unsupported。运行时 air-style resolver 已消费 minHeight/maxHeight。
  */
 export function normalizeMediaQuery(mediaText) {
   if (mediaText === null || mediaText === undefined) return null;
@@ -869,6 +904,85 @@ function parseRgbFunction(inner) {
   return { r, g, b, a };
 }
 
+function parseHue(token) {
+  const text = token.trim();
+  if (!text) return null;
+  const match = /^([+-]?(?:\d+\.?\d*|\.\d+))(deg|grad|rad|turn)?$/.exec(text);
+  if (!match) return null;
+  let degrees = Number(match[1]);
+  if (!Number.isFinite(degrees)) return null;
+  if (match[2] === 'grad') degrees *= 0.9;
+  else if (match[2] === 'rad') degrees *= 180 / Math.PI;
+  else if (match[2] === 'turn') degrees *= 360;
+  return ((degrees % 360) + 360) % 360;
+}
+
+function parsePercentFraction(token) {
+  const text = token.trim();
+  if (!text.endsWith('%')) return null;
+  const pct = Number(text.slice(0, -1));
+  if (!Number.isFinite(pct)) return null;
+  return Math.min(100, Math.max(0, pct)) / 100;
+}
+
+function parseHslFunction(inner) {
+  const text = inner.trim();
+  if (!text) return null;
+  let hueToken;
+  let satToken;
+  let lightToken;
+  let alphaToken = null;
+  if (text.includes(',')) {
+    const parts = text.split(',').map((part) => part.trim());
+    if (parts.length !== 3 && parts.length !== 4) return null;
+    hueToken = parts[0];
+    satToken = parts[1];
+    lightToken = parts[2];
+    if (parts.length === 4) alphaToken = parts[3];
+  } else {
+    const slashParts = text.split('/');
+    if (slashParts.length > 2) return null;
+    const channelTokens = slashParts[0].trim().split(/\s+/).filter(Boolean);
+    if (channelTokens.length !== 3) return null;
+    hueToken = channelTokens[0];
+    satToken = channelTokens[1];
+    lightToken = channelTokens[2];
+    if (slashParts.length === 2) {
+      const alphaTokens = slashParts[1].trim().split(/\s+/).filter(Boolean);
+      if (alphaTokens.length !== 1) return null;
+      alphaToken = alphaTokens[0];
+    }
+  }
+  const hue = parseHue(hueToken);
+  const sat = parsePercentFraction(satToken);
+  const light = parsePercentFraction(lightToken);
+  if (hue === null || sat === null || light === null) return null;
+  let a = 1;
+  if (alphaToken !== null) {
+    a = parseAlpha(alphaToken);
+    if (a === null) return null;
+  }
+  const chroma = (1 - Math.abs(2 * light - 1)) * sat;
+  const segment = hue / 60;
+  const x = chroma * (1 - Math.abs((segment % 2) - 1));
+  let r1 = 0;
+  let g1 = 0;
+  let b1 = 0;
+  if (segment < 1) { r1 = chroma; g1 = x; }
+  else if (segment < 2) { r1 = x; g1 = chroma; }
+  else if (segment < 3) { g1 = chroma; b1 = x; }
+  else if (segment < 4) { g1 = x; b1 = chroma; }
+  else if (segment < 5) { r1 = x; b1 = chroma; }
+  else { r1 = chroma; b1 = x; }
+  const m = light - chroma / 2;
+  return {
+    r: Math.round((r1 + m) * 255),
+    g: Math.round((g1 + m) * 255),
+    b: Math.round((b1 + m) * 255),
+    a,
+  };
+}
+
 function parseColor(lowerValue) {
   if (lowerValue === 'transparent') return { r: 0, g: 0, b: 0, a: 0 };
   if (Object.prototype.hasOwnProperty.call(NAMED_COLORS, lowerValue)) {
@@ -877,6 +991,11 @@ function parseColor(lowerValue) {
   if (lowerValue.startsWith('#')) return parseHexColor(lowerValue);
   const match = /^(rgba?)\(([^()]*)\)$/.exec(lowerValue);
   if (match) return parseRgbFunction(match[2]);
+  const hslMatch = /^(hsla?)\(([^()]*)\)$/.exec(lowerValue);
+  if (hslMatch) {
+    const parsed = parseHslFunction(hslMatch[2]);
+    if (parsed) return parsed;
+  }
   return null;
 }
 
