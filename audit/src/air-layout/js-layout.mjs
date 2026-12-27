@@ -3849,8 +3849,6 @@ function allocateTableColumns(env, plan, placements, colCount, availableW, spaci
   if (colCount === 0) return cols;
   const spacingTotal = spacingX * (colCount + 1);
   const usable = Math.max(0, availableW - spacingTotal);
-  const style = tableStyleOf(env, plan.tableNode, plan.tableRecord);
-  void style;
   const fixedHints = new Array(colCount).fill(null);
   let colCursor = 0;
   for (let i = 0; i < plan.cols.length && colCursor < colCount; i++) {
@@ -3875,13 +3873,11 @@ function allocateTableColumns(env, plan, placements, colCount, availableW, spaci
   }
   if (isFixed) {
     let hinted = 0;
-    let hintCount = 0;
     let unhinted = 0;
     for (let c = 0; c < colCount; c++) {
-      if (fixedHints[c] != null) { cols[c] = fixedHints[c]; hinted += fixedHints[c]; hintCount += 1; }
+      if (fixedHints[c] != null) { cols[c] = fixedHints[c]; hinted += fixedHints[c]; }
       else unhinted += 1;
     }
-    void hintCount;
     const rest = usable - hinted;
     const share = unhinted > 0 ? Math.max(0, rest) / unhinted : 0;
     for (let c = 0; c < colCount; c++) {
@@ -3995,35 +3991,33 @@ function makeTableBox(env, node, S) {
   return box;
 }
 
-function finishTableBox(env, box, S, frame) {
-  const E = edgesOf(S);
-  const pbW = Math.max(0, box.w - E.borL - E.borR);
-  const pbH = Math.max(0, box.h - E.borT - E.borB);
-  box.paddingBox = [box.x + E.borL, box.y + E.borT, pbW, pbH];
-  if (frame.pendingAbs.length) {
-    for (let i = 0; i < frame.pendingAbs.length; i++) {
-      const pend = frame.pendingAbs[i];
-      layoutElement(env, pend.node, pend.S, {
-        mode: 'abs', cbX: box.paddingBox[0], cbY: box.paddingBox[1],
-        cbW: box.paddingBox[2], cbH: box.paddingBox[3],
-        flowX: pend.flowX, flowY: pend.flowY, clipOwner: frame.clipOwner,
-      });
+// M868 r2 (P2-2): rows/groups span the full table width, so their padding
+// boxes are final at creation. Cell/caption layout (and any descendant
+// pendingAbs promotion) happens afterwards; clip/scroll targets derive from
+// record order (cells push into the table frame), tracked via startIndex.
+function completeTableBoxes(env, entries) {
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    const box = entry.box;
+    const E = entry.edges;
+    const pbW = Math.max(0, box.w - E.borL - E.borR);
+    const pbH = Math.max(0, box.h - E.borT - E.borB);
+    box.paddingBox = [box.x + E.borL, box.y + E.borT, pbW, pbH];
+    let childMax = -Infinity;
+    for (let j = entry.startIdx + 1; j < env.records.length; j++) {
+      const r = env.records[j];
+      const contrib = r.clipsSelf ? r.x + r.w : r.scrollRight;
+      if (contrib > childMax) childMax = contrib;
     }
-  }
-  let childMax = -Infinity;
-  for (let i = 0; i < frame.children.length; i++) {
-    const r = frame.children[i];
-    const contrib = r.clipsSelf ? r.x + r.w : r.scrollRight;
-    if (contrib > childMax) childMax = contrib;
-  }
-  const boxRight = box.x + box.w;
-  const contentRight = childMax > boxRight ? childMax : boxRight;
-  box.innerScrollRight = contentRight;
-  box.scrollRight = box.clipsSelf ? boxRight : contentRight;
-  if (box.clipsSelf) {
-    const pbRight = box.paddingBox[0] + pbW;
-    const overflowRight = childMax > pbRight ? childMax : pbRight;
-    box.scrollWidth = Math.max(pbW, overflowRight - box.paddingBox[0] + (childMax > pbRight ? E.padR : 0));
+    const boxRight = box.x + box.w;
+    const contentRight = childMax > boxRight ? childMax : boxRight;
+    box.innerScrollRight = contentRight;
+    box.scrollRight = box.clipsSelf ? boxRight : contentRight;
+    if (box.clipsSelf) {
+      const pbRight = box.paddingBox[0] + pbW;
+      const overflowRight = childMax > pbRight ? childMax : pbRight;
+      box.scrollWidth = Math.max(pbW, overflowRight - box.paddingBox[0] + (childMax > pbRight ? E.padR : 0));
+    }
   }
 }
 
@@ -4043,9 +4037,7 @@ function layoutTableContent(env, containerNode, containerS, contentX, contentY, 
   const placed = placeTableCells(env, groups);
   const placements = placed.placements;
   const colCount = placed.colCount;
-  const availableW = Math.max(0, contentW - spacingX * (colCount + 1));
   const colWidths = allocateTableColumns(env, plan, placements, colCount, contentW, spacingX);
-  void availableW;
   // 列 x 坐标（相对 content 左缘）。
   const colX = new Array(colCount + 1).fill(0);
   for (let c = 0; c < colCount; c++) colX[c + 1] = colX[c] + colWidths[c] + spacingX;
@@ -4192,6 +4184,7 @@ function layoutTableContent(env, containerNode, containerS, contentX, contentY, 
   // 逐组/行/单元格真实布局（真实节点生成盒子，合成节点展开后过滤）。
   const groupBoxes = new Map();
   const rowBoxes = new Map();
+  const tableBoxEntries = [];
   const ensureGroupBox = (placement) => {
     const g = placement.group;
     if (!g.node) return null;
@@ -4212,6 +4205,7 @@ function layoutTableContent(env, containerNode, containerS, contentX, contentY, 
     box.contentW = Math.max(0, contentW - E.padH - E.borH);
     box.contentH = Math.max(0, box.h - E.padV - E.borV);
     groupBoxes.set(g, box);
+    tableBoxEntries.push({ box, edges: E, startIdx: env.records.indexOf(box) });
     return box;
   };
   const ensureRowBox = (placement) => {
@@ -4230,6 +4224,7 @@ function layoutTableContent(env, containerNode, containerS, contentX, contentY, 
     box.contentW = Math.max(0, contentW - E.padH - E.borH);
     box.contentH = Math.max(0, box.h - E.padV - E.borV);
     rowBoxes.set(r, box);
+    tableBoxEntries.push({ box, edges: E, startIdx: env.records.indexOf(box) });
     return box;
   };
   const rowBaselines = new Map();
@@ -4243,6 +4238,13 @@ function layoutTableContent(env, containerNode, containerS, contentX, contentY, 
       const rowTop = rowY[placement.rowIndex];
       const rowH = rowHeights[placement.rowIndex];
       const cells = placement.cells;
+      // M868 r2 (P2-2): an overflow-clipping row/group becomes the clip owner
+      // for its cells (CSS clip applies to descendants).
+      const rowBoxForClip = placement.row.node ? rowBoxes.get(placement.row) : null;
+      const groupBoxForClip = g.node ? groupBoxes.get(g) : null;
+      const effectiveClipOwner = (rowBoxForClip && rowBoxForClip.clipsSelf) ? rowBoxForClip
+        : (groupBoxForClip && groupBoxForClip.clipsSelf) ? groupBoxForClip
+        : clipOwner;
       // 基线：span=1 单元格首行行框底边的最大值（相对格顶）。
       let rowBaseline = 0;
       for (let i = 0; i < cells.length; i++) {
@@ -4266,7 +4268,7 @@ function layoutTableContent(env, containerNode, containerS, contentX, contentY, 
           cbW: availContentW, cbH: Math.max(0, spannedH - cE.padV - cE.borV),
           forcedBorderW: Math.max(0, spannedW),
           forcedBorderH: Math.max(0, spannedH),
-          clipOwner,
+          clipOwner: effectiveClipOwner,
         });
         const endIdx = env.records.length;
         const va = cell.anon ? null : verticalAlignOf(env, cell.node, env.getStyle(cell.node));
@@ -4279,11 +4281,14 @@ function layoutTableContent(env, containerNode, containerS, contentX, contentY, 
           else if (base === 'bottom' || base === 'text-bottom') dy = Math.max(0, spannedH - naturalH);
           else if (base === 'middle') dy = Math.max(0, (spannedH - naturalH) / 2);
           else dy = Math.max(0, rowBaseline - selfBaseline);
-          if (dy !== 0) shiftRecords(env, startIdx, 0, dy, endIdx);
+          // M868 r2 (P2-1): vertical-align shifts cell CONTENT only; the cell
+          // border box spans the row and must stay at the row top.
+          if (dy !== 0) shiftRecords(env, startIdx + 1, 0, dy, endIdx);
         }
       }
     }
   }
+  completeTableBoxes(env, tableBoxEntries);
   for (let i = 0; i < plan.outOfFlow.length; i++) {
     registerOutOfFlow(env, frame, plan.outOfFlow[i].node, plan.outOfFlow[i].S);
   }
@@ -7047,6 +7052,9 @@ function finalizeRecords(env) {
       }
       continue;
     }
+    // M868 r2 (P2-2): synthetic anonymous fixup cells stay out of the public
+    // nodes map (same discipline as pseudo nodes).
+    if (isTableAnonNode(node)) continue;
     const clipRect = clipRects[i];
     const out = {
       x: rec.x,

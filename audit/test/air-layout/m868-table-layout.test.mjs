@@ -195,9 +195,65 @@ test('M868 cell vertical-align top/middle/bottom shifts content inside the row',
     const root = el({ width: 300 }, [table]);
     const res = layout(root);
     assert.equal(res.nodes.get(inner).y, expectedY, `vertical-align:${va} inner y`);
-    assert.equal(res.nodes.get(small).y, expectedY, `vertical-align:${va} cell box y follows content shift`);
+    // M868 r2 (P2-1): the cell box spans the row at y=0; only content shifts.
+    assert.equal(res.nodes.get(small).y, 0, `vertical-align:${va} cell box stays at row top`);
     assert.equal(res.nodes.get(small).h, 40, `vertical-align:${va} cell stretches to row height`);
+    // The cell content box is the unshifted row box; descendants carry the shift.
+    assert.equal(res.nodes.get(small).contentY, 0, `vertical-align:${va} cell content box stays at row top`);
   }
+});
+
+test('M868 baseline alignment keeps the short cell box at the row top', () => {
+  const tall = el({ display: 'table-cell', width: 100 }, [el({ width: 10, height: 40 })]);
+  const inner = el({ width: 10, height: 10 });
+  const small = el({ display: 'table-cell', width: 100 }, [inner]);
+  const table = el({ display: 'table', width: 200 }, [el({ display: 'table-row' }, [tall, small])]);
+  const root = el({ width: 300 }, [table]);
+  const res = layout(root);
+  assertRect(res, small, [100, 0, 100, 40]);
+  assert.equal(res.nodes.get(inner).y, 0, 'unshifted content stays at the cell top (no text baseline)');
+});
+
+test('M868 anonymous fixup cells never leak into result nodes', () => {
+  const stray = el({ width: 50, height: 7 });
+  const td1 = el({ display: 'table-cell', width: 100, height: 10 }, [el({ width: 10, height: 10 })]);
+  const table = el({ display: 'table', width: 200 }, [stray, el({ display: 'table-row' }, [td1])]);
+  const root = el({ width: 300 }, [table]);
+  const res = layout(root);
+  const visited = new Set();
+  const walk = (n) => {
+    if (!n || typeof n !== 'object' || visited.has(n)) return;
+    visited.add(n);
+    for (const kid of n.childNodes || n.children || []) walk(kid);
+  };
+  walk(root);
+  assert.equal(res.nodes.size, visited.size, 'result nodes are exactly the source tree');
+  for (const key of res.nodes.keys()) {
+    assert.equal(key.tag === 'table-anon-cell', false, 'no synthetic table-anon-cell node in result');
+    assert.equal(visited.has(key), true, 'every result key is a source node');
+  }
+});
+
+test('M868 overflow:hidden row/group gets a paddingBox-based selfClip', () => {
+  const inner = el({ width: 10, height: 10 });
+  const td = el({ display: 'table-cell', width: 200 }, [inner]);
+  const tr = el({ display: 'table-row', overflow: 'hidden' }, [td]);
+  const table = el({ display: 'table', width: 200 }, [tr]);
+  const root = el({ width: 300 }, [table]);
+  const res = layout(root);
+  const rowBox = res.nodes.get(tr);
+  assert.equal(rowBox.scrollWidth, 200, 'row finished with a paddingBox-based scrollWidth');
+  const cellBox = res.nodes.get(td);
+  assert.deepEqual(cellBox.clipRect, [0, 0, 200, 10], 'cell inherits the row padding-box clip');
+  // Group-overflow variant: thead clips its cells.
+  const gInner = el({ width: 10, height: 10 });
+  const gTd = el({ display: 'table-cell', width: 200 }, [gInner]);
+  const thead = el({ display: 'table-header-group', overflow: 'hidden' }, [el({ display: 'table-row' }, [gTd])]);
+  const gtable = el({ display: 'table', width: 200 }, [thead]);
+  const groot = el({ width: 300 }, [gtable]);
+  const gres = layout(groot);
+  assert.equal(gres.nodes.get(thead).scrollWidth, 200, 'group finished with a paddingBox-based scrollWidth');
+  assert.deepEqual(gres.nodes.get(gTd).clipRect, [0, 0, 200, 10], 'cell inherits the group padding-box clip');
 });
 
 test('M868 undeclared vertical-align defaults to baseline alignment of first lines', () => {
