@@ -52,6 +52,14 @@
  *   缺少 `pointerType` 被当作 `mouse`（并按鼠标策略合成兼容鼠标事件）。本桥对直接传入带
  *   `pointerType: 'touch'` 的 `pointer*` 或 `touch*` 事件已按下列触摸策略处理；不在本桥内伪造平台字段。
  *
+ * ## contextmenu 合成
+ * - 右键（button 2）的 `pointerdown` / `mousedown`（mouse/pen 指针，未被阻止）之后向同一目标
+ *   派发 `contextmenu`（bubbles/cancelable，button 2 / buttons 2）。触摸不产生 contextmenu。
+ *   派发顺序：pointerdown → mousedown → contextmenu。外部直接投递的 `contextmenu` 输入事件
+ *   也被接受并直派（与 wheel 同口径，不查按压记录）。
+ * - `contextmenu` 与主按压事件的 `handleInput` 返回值互不影响：contextmenu 的
+ *   `preventDefault()` 只体现在 contextmenu 自身的派发结果中，不计入主事件统计通道。
+ *
  * ## click 合成
  * - 主按键（button 0）在 `pointerup` 时：若按下期间未超过 `clickThresholdPx`（默认 4px，按 doc 坐标的
  *   欧氏距离；移动过程中任一点超过阈值即永久标记 moved）、down/up 目标一致（或指针捕获生效时以捕获
@@ -153,6 +161,7 @@ export const BRIDGE_INPUT_TYPES = Object.freeze([
   ...MOUSE_EVENT_TYPES,
   ...TOUCH_EVENT_TYPES,
   'wheel',
+  'contextmenu',
   'keydown',
   'keyup',
 ]);
@@ -204,6 +213,8 @@ function isMouseCompatiblePointer(pointerType, compatEnabled) {
  *   getViewport?: () => object,
  *   getLayoutOf?: (node: object) => any,
  *   getStyleOf?: (node: object) => any,
+ *   boxExtrasOf?: (node: object) => any,
+ *   getBoxExtras?: (node: object) => any,
  *   sideTables?: object | (() => object),
  *   getSideTables?: () => object,
  *   viewportToDocument?: (x: number, y: number, ctx: { viewport: object, event: any }) => any,
@@ -228,13 +239,16 @@ export function createAirInputBridge(options = {}) {
   const viewportToDocument = typeof opts.viewportToDocument === 'function' ? opts.viewportToDocument : null;
   const getSideTablesOption = typeof opts.getSideTables === 'function' ? opts.getSideTables : null;
   const sideTablesOption = opts.sideTables !== undefined ? opts.sideTables : null;
+  const boxExtrasOption = typeof opts.boxExtrasOf === 'function'
+    ? opts.boxExtrasOf
+    : (typeof opts.getBoxExtras === 'function' ? opts.getBoxExtras : null);
 
   const stats = {
     received: 0, handled: 0, ignored: 0, invalid: 0, errors: 0,
     pointerdown: 0, pointermove: 0, pointerup: 0, pointercancel: 0,
     mousedown: 0, mousemove: 0, mouseup: 0,
     touchstart: 0, touchmove: 0, touchend: 0, touchcancel: 0,
-    wheel: 0, keydown: 0, keyup: 0,
+    wheel: 0, contextmenu: 0, keydown: 0, keyup: 0,
     clicks: 0, keyboardClicks: 0, compatMouse: 0, suppressedDuplicates: 0,
     hitTests: 0, hits: 0, misses: 0,
     focusChanges: 0, blurChanges: 0, tabMoves: 0,
@@ -354,6 +368,17 @@ export function createAirInputBridge(options = {}) {
     }
   }
 
+  function boxExtrasOf(node) {
+    if (!boxExtrasOption) return null;
+    try {
+      const extras = boxExtrasOption(node);
+      return extras && typeof extras === 'object' ? extras : null;
+    } catch {
+      stats.errors += 1;
+      return null;
+    }
+  }
+
   function mapCoordinates(rawX, rawY, rawEvent) {
     if (!viewportToDocument) return { x: rawX, y: rawY };
     let mapped;
@@ -405,7 +430,7 @@ export function createAirInputBridge(options = {}) {
   function performHitTest(x, y) {
     stats.hitTests += 1;
     const res = hitTestDocument({
-      doc, x, y, getLayoutOf: layoutOf, styleOf, sideTables: resolveSideTables(),
+      doc, x, y, getLayoutOf: layoutOf, styleOf, boxExtrasOf, sideTables: resolveSideTables(),
     });
     if (res) {
       stats.hits += 1;
@@ -1106,6 +1131,9 @@ export function createAirInputBridge(options = {}) {
     if (isMouseCompatiblePointer(pointerType, compatEnabled) && !press.compatSuppressed) {
       dispatchCompatMouse('mousedown', target, { x, y, button, buttons, norm, pointerType });
     }
+    if (!ev.defaultPrevented && button === 2 && pointerType !== 'touch') {
+      dispatchContextMenu(target, { x, y, buttons, norm, pointerId, pointerType });
+    }
     if (!ev.defaultPrevented && button === 0) {
       focusOrBlurFromTarget(target);
     }
@@ -1371,6 +1399,9 @@ export function createAirInputBridge(options = {}) {
     });
     dispatchEventSafe(target, ev);
     press.defaultPrevented = ev.defaultPrevented === true;
+    if (!ev.defaultPrevented && button === 2) {
+      dispatchContextMenu(target, { x, y, buttons, norm });
+    }
     if (!ev.defaultPrevented && button === 0) focusOrBlurFromTarget(target);
     stats.mousedown += 1;
     recordLastEvent('mousedown', { x, y, timeStamp: norm.timeStamp, pointerId: press.pointerId, pointerType: 'mouse' });
@@ -1528,6 +1559,60 @@ export function createAirInputBridge(options = {}) {
     dispatchEventSafe(target, ev);
     stats.wheel += 1;
     recordLastEvent('wheel', { x, y, timeStamp: norm.timeStamp });
+    return !ev.defaultPrevented;
+  }
+
+  function dispatchContextMenu(target, info) {
+    const { norm } = info;
+    const init = {
+      bubbles: true,
+      cancelable: true,
+      x: info.x,
+      y: info.y,
+      button: 2,
+      buttons: info.buttons !== null && info.buttons !== undefined ? info.buttons : 2,
+      ctrlKey: norm.ctrlKey,
+      shiftKey: norm.shiftKey,
+      altKey: norm.altKey,
+      metaKey: norm.metaKey,
+      timeStamp: norm.timeStamp,
+      detail: 0,
+    };
+    if (info.pointerId !== undefined) init.pointerId = info.pointerId;
+    if (info.pointerType !== undefined) init.pointerType = info.pointerType;
+    const ev = buildEvent('contextmenu', init);
+    dispatchEventSafe(target, ev);
+    stats.contextmenu += 1;
+    return ev;
+  }
+
+  function handleContextMenu(norm) {
+    const resolved = resolveHit(norm);
+    const hit = resolved.hit;
+    const x = resolved.x;
+    const y = resolved.y;
+    const target = hit ? hit.target : rootElement();
+    const buttons = norm.buttons !== null ? norm.buttons : 2;
+    const init = {
+      bubbles: true,
+      cancelable: true,
+      x,
+      y,
+      button: 2,
+      buttons,
+      ctrlKey: norm.ctrlKey,
+      shiftKey: norm.shiftKey,
+      altKey: norm.altKey,
+      metaKey: norm.metaKey,
+      timeStamp: norm.timeStamp,
+      detail: 0,
+    };
+    if (norm.pointerIdRaw !== null) init.pointerId = norm.pointerIdRaw;
+    if (norm.pointerTypeRaw) init.pointerType = norm.pointerTypeRaw;
+    const ev = buildEvent('contextmenu', init);
+    dispatchEventSafe(target, ev);
+    stats.contextmenu += 1;
+    recordLastEvent('contextmenu', { x, y, timeStamp: norm.timeStamp });
     return !ev.defaultPrevented;
   }
 
@@ -1699,6 +1784,7 @@ export function createAirInputBridge(options = {}) {
         result = handleTouch(norm);
         break;
       case 'wheel': result = handleWheel(norm); break;
+      case 'contextmenu': result = handleContextMenu(norm); break;
       case 'keydown': result = handleKey(norm, 'keydown'); break;
       case 'keyup': result = handleKey(norm, 'keyup'); break;
       default:

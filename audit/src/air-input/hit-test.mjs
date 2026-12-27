@@ -18,7 +18,11 @@
  *   矩阵约定 `[a, b, c, d, tx, ty]`（CSS matrix(a,b,c,d,e,f)）。
  * - 默认布局读取中节点 `getBoundingClientRect()` 返回零面积盒（零桩）时穿透到 `doc._layoutProvider`
  *   继续查找真实几何；`_layoutRect()` 的结果（air-vnode 真实几何入口）优先且不被该回退覆盖。
- * - transform-origin 取 `style.transformOrigin` / `style['transform-origin']`，缺省按 CSS 默认 50% 50%（盒中心）。
+ * - 多矩形（multi-rect）：布局返回数组/类数组矩形列表（`getLayoutOf` 或 `_layoutRects()`）时
+ *   逐矩形判定，任一矩形命中即命中；节点 `clipRect` 仍按首矩形口径应用（见 `safeBoxes`）。
+ * - transform-origin 取 `style.transformOrigin` / `style['transform-origin']`（含嵌套的
+ *   `style.boxExtras.transformOrigin`），其次入参 `boxExtrasOf` / `getBoxExtras` 回调，
+ *   缺省按 CSS 默认 50% 50%（盒中心）。
  * - 命中：把指针逆变换回节点未变换的文档空间，再与布局盒矩形做原半开区间判定（旋转/缩放/平移/斜切/矩阵组合
  *   都是精确四边形判定，而非 AABB）；奇异矩阵（如 scale(0)，行列式≈0）节点自身不可命中。
  * - 裁剪：节点自身 `clipRect` 经其变换矩阵变换四角取 AABB 后再与祖先裁剪求交；文本节点沿用父元素变换。
@@ -176,6 +180,12 @@ export function queryLayoutProvider(provider, node) {
  */
 export function defaultGetLayoutOf(doc, node) {
   if (!node || typeof node !== 'object') return null;
+  if (typeof node._layoutRects === 'function') {
+    try {
+      const list = node._layoutRects();
+      if (Array.isArray(list) && list.length > 1) return list;
+    } catch { /* 多矩形读取异常回退单矩形路径 */ }
+  }
   if (typeof node._layoutRect === 'function') {
     try {
       const raw = node._layoutRect();
@@ -201,6 +211,14 @@ export function defaultGetLayoutOf(doc, node) {
   return null;
 }
 
+function boxExtrasOriginOf(extras) {
+  if (!extras || typeof extras !== 'object') return undefined;
+  try {
+    if (extras.transformOrigin !== undefined && extras.transformOrigin !== null) return extras.transformOrigin;
+  } catch { /* 旁路记录异常按无原点处理 */ }
+  return undefined;
+}
+
 function isTextNode(node) {
   return !!node && typeof node === 'object' && node.nodeType === 3;
 }
@@ -217,9 +235,12 @@ function isElementNode(node) {
  *   y: number,
  *   getLayoutOf?: (node: object) => any,
  *   styleOf?: (node: object) => any,
+ *   boxExtrasOf?: (node: object) => any,
+ *   getBoxExtras?: (node: object) => any,
  *   sideTables?: object | (() => object),
  *   getSideTables?: () => object,
- * }} input `sideTables`/`getSideTables` 提供 transform 句柄侧表（`transform` / `transforms`）。
+ * }} input `sideTables`/`getSideTables` 提供 transform 句柄侧表（`transform` / `transforms`）；
+ * `boxExtrasOf`/`getBoxExtras` 提供含 `transformOrigin` 的旁路记录（次于样式内联原点）。
  * @returns {{ target: object, path: object[] }|null} `path` 为 `[documentElement..., target]` 元素链
  */
 export function hitTestDocument(input) {
@@ -231,10 +252,14 @@ export function hitTestDocument(input) {
   if (typeof x !== 'number' || !Number.isFinite(x)) return null;
   if (typeof y !== 'number' || !Number.isFinite(y)) return null;
 
-  const layoutFn = typeof input.getLayoutOf === 'function'
-    ? input.getLayoutOf
-    : (node) => defaultGetLayoutOf(doc, node);
+  const useDefaultLayout = typeof input.getLayoutOf !== 'function';
+  const layoutFn = useDefaultLayout
+    ? (node) => defaultGetLayoutOf(doc, node)
+    : input.getLayoutOf;
   const styleFn = typeof input.styleOf === 'function' ? input.styleOf : defaultStyleOfNode;
+  const boxExtrasFn = typeof input.boxExtrasOf === 'function'
+    ? input.boxExtrasOf
+    : (typeof input.getBoxExtras === 'function' ? input.getBoxExtras : null);
 
   let sideTables = null;
   try {
@@ -283,9 +308,61 @@ export function hitTestDocument(input) {
     return normalizeLayoutBox(raw);
   }
 
+  // 多矩形归一化：数组/类数组列表逐项归一化（上限 64 项防病态输入放大扫描）；
+  // 首个合法矩形承载 clipRect 与变换原点，其余只参与包含判定。单矩形路径返回 [box]。
+  function safeBoxes(node) {
+    let raw;
+    try {
+      raw = layoutFn(node);
+    } catch {
+      return null;
+    }
+    if (!raw || typeof raw !== 'object') return null;
+    const isList = Array.isArray(raw) || (typeof raw.length === 'number' && typeof raw.width !== 'number' && typeof raw.w !== 'number');
+    if (!isList) {
+      const single = normalizeLayoutBox(raw);
+      return single ? [single] : null;
+    }
+    const boxes = [];
+    const seen = new Set();
+    const limit = Math.min(raw.length, 64);
+    for (let i = 0; i < limit; i += 1) {
+      let item;
+      try {
+        item = raw[i];
+        if ((item === undefined || item === null) && typeof raw.item === 'function') item = raw.item(i);
+      } catch {
+        continue;
+      }
+      if (!item || typeof item !== 'object' || seen.has(item)) continue;
+      seen.add(item);
+      const box = normalizeLayoutBox(item);
+      if (box) boxes.push(box);
+    }
+    if (boxes.length === 0) return null;
+    const first = boxes[0];
+    for (let i = 1; i < boxes.length; i += 1) {
+      if (!first.clipRect && boxes[i].clipRect) {
+        first.clipRect = boxes[i].clipRect;
+        break;
+      }
+    }
+    return boxes;
+  }
+
+  function safeBoxExtras(node) {
+    if (!boxExtrasFn) return null;
+    try {
+      const extras = boxExtrasFn(node);
+      return extras && typeof extras === 'object' ? extras : null;
+    } catch {
+      return null;
+    }
+  }
+
   // 解析节点变换：返回文档坐标矩阵 D（未变换文档坐标 → 变换后文档坐标）与其逆；
   // 无变换/恒等矩阵/非法矩阵返回 null，调用方走原有未变换分支。
-  function safeTransform(rawStyle, box) {
+  function safeTransform(rawStyle, box, extrasOrigin) {
     if (!box) return null;
     let info;
     try {
@@ -296,7 +373,8 @@ export function hitTestDocument(input) {
     if (!info) return null;
     try {
       if (isIdentityTransform(info.matrix)) return null;
-      const origin = resolveTransformOrigin(info.origin, box);
+      const originRaw = info.origin !== undefined && info.origin !== null ? info.origin : extrasOrigin;
+      const origin = resolveTransformOrigin(originRaw, box);
       const matrix = composeTransformMatrix(info.matrix, origin, box);
       if (!matrix) return null;
       return { matrix, inverse: inverseTransform(matrix), origin };
@@ -310,6 +388,14 @@ export function hitTestDocument(input) {
     if (!transform.inverse) return false;
     const local = transformPoint(transform.inverse, x, y);
     return !!local && rectContainsPoint(box, local.x, local.y);
+  }
+
+  function pointInBoxes(boxes, transform) {
+    if (!boxes) return false;
+    for (let i = 0; i < boxes.length; i += 1) {
+      if (pointInBox(boxes[i], transform)) return true;
+    }
+    return false;
   }
 
   function clipBoxOf(rect, transform) {
@@ -363,8 +449,10 @@ export function hitTestDocument(input) {
         key = ctx.baseKey.concat([1, 0, myOrder]);
         childBaseKey = ctx.baseKey;
       }
-      const box = safeBox(node);
-      const transform = safeTransform(rawStyle, box);
+      const boxes = safeBoxes(node);
+      const box = boxes ? boxes[0] : null;
+      const extrasOrigin = boxExtrasFn ? boxExtrasOriginOf(safeBoxExtras(node)) : undefined;
+      const transform = safeTransform(rawStyle, box, extrasOrigin);
       let clip = inheritedClip;
       if (box && box.clipRect) {
         const ownClip = clipBoxOf(box.clipRect, transform);
@@ -372,7 +460,7 @@ export function hitTestDocument(input) {
         clip = clip ? intersectRects(clip, ownClip) : ownClip;
         if (!clip || !rectContainsPoint(clip, x, y)) return;
       }
-      if (box && !info.visibilityHidden && !info.pointerEventsNone && pointInBox(box, transform)) {
+      if (boxes && !info.visibilityHidden && !info.pointerEventsNone && pointInBoxes(boxes, transform)) {
         consider(node, key, myOrder);
       }
       const childCtx = {
@@ -391,7 +479,8 @@ export function hitTestDocument(input) {
       const ownStyle = safeStyle(node);
       const info = ownStyle ? readStyleInfo(ownStyle) : ctx.info;
       if (info.displayNone) return;
-      const box = safeBox(node);
+      const boxes = safeBoxes(node);
+      const box = boxes ? boxes[0] : null;
       if (!box) return;
       // 解析器可能把祖先计算样式记录挂到文本节点；与父节点同一记录时变换按父盒解析（ctx.parentTransform）。
       const ownTransform = ownStyle && ownStyle !== ctx.parentRawStyle ? safeTransform(ownStyle, box) : null;
@@ -402,7 +491,7 @@ export function hitTestDocument(input) {
         const clip = inheritedClip ? intersectRects(inheritedClip, ownClip) : ownClip;
         if (!clip || !rectContainsPoint(clip, x, y)) return;
       }
-      if (!pointInBox(box, transform)) return;
+      if (!pointInBoxes(boxes, transform)) return;
       if (info.visibilityHidden || info.pointerEventsNone) return;
       if (ctx.info && ctx.info.pointerEventsNone) return;
       if (!ctx.parentElement) return;
