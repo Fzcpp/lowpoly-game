@@ -1,0 +1,97 @@
+# M717 — air-web-boot remaining follow-ups after M683/M701/M711
+
+Scope only: `audit/src/air-web-boot/**`, `audit/test/air-web-boot/**`,
+`audit/out/m717-air-web-boot/**`. Pure Node 24.15.0 (no Chrome/cargo/npm install).
+Labels: 【代码实证】 read in source + reproduced in Node; 【推断】 code-read only.
+Base: merged tip `48459b56` (M711 `60a66d69` included). M701 closed M683 R4/R6;
+this mission closes the concrete residuals of those two policies plus one SVG-registry
+diagnostics defect found while reading the M701 paths.
+
+## G1 — media-gate episode keyed to the pending set (source swap, no zero gap)
+
+Pre-fix gap: `evaluateMediaGate` (M701) latched `mediaGateTimedOut` until the pending
+count returned to zero. When the stuck source settles and a different never-settling
+source is already pending in the same turn (the common `<img src>` swap — vnode starts
+the new load while the old one is still in flight, then the old fetch resolves), no tick
+ever observes zero, so the new source inherited the old episode's fail-open latch and
+rendered immediately with no budget of its own. 【代码实证】(reproduced: new source's first
+tick returned `rendered: true` with no `images-pending`).
+
+Fix (`boot.mjs`): the episode is keyed to the pending-set identity
+(`pendingMediaSignature()`: sorted `doc:<id>:<src>:<url>` + `svg:<key>` parts from the
+same loader/registry state the snapshot exposes). If every source the episode started
+with has settled and a different source is pending, the budget and latch restart at
+that tick; if any episode source is still pending, the whole-gate elapsed budget
+continues unchanged (M701 semantics for staggered joins preserved). A companion test
+pins that media settling before any tick never opens an episode.
+
+## G2 — resize flush cap counted (`resize.flushCapped`)
+
+Pre-fix gap: `flushPendingResize` stops at `MAX_DEFERRED_RESIZE_PASSES = 8` with the
+queued target still pending; the cap was silent — applied viewport, diagnostics and
+counters all looked finished while the final size sat unapplied. 【代码实证】
+
+Fix (`boot.mjs`): `stats.resizeFlushCapped` increments once per capped flush;
+`getDiagnostics().resize` gains `flushCapped` (additive; the five M701 deep-equal
+assertions gained `flushCapped: 0`). The pending target stays visible in
+`resize.pending`; the next presented frame / host resize re-applies it.
+
+## G3 — STALE/CAP SVG ensure rejections are not decode failures
+
+Pre-fix gap: `ensureSvgResources` recorded every ensure rejection in
+`svg.lastError`, and counted `svgFailedTotal` whenever the still-registered entry's
+status was `error`. A `SvgRegistryError` with code `STALE` (entry invalidated/removed
+while decoding — the key no longer exists, so the else-branch latched the dead key in
+`svgEnsureRejected`) and a `CAP_EXCEEDED` rejection therefore polluted diagnostics:
+`svg.lastError` showed "entry was invalidated while decoding" next to `error: 0` /
+`failedTotal: 0`, and the stale envelope could mask a later real failure in the same
+slot. 【代码实证】(reproduced by mutating an in-flight-decoding `<svg>` mid-flight).
+
+Fix (`boot.mjs`): rejections with `err.code === 'STALE' || err.code === 'CAP_EXCEEDED'`
+skip `lastSvgError`/`svgFailedTotal`/`svgEnsureRejected` and just re-run
+`ensureSvgResources()` so the replacement entry (registered by the invalidating
+refresh) decodes. Real decode failures of still-registered entries keep the M566/M701
+accounting byte-for-byte.
+
+## Files changed
+
+- `audit/src/air-web-boot/boot.mjs` — G1 signature/episode reset in
+  `evaluateMediaGate` (+ `pendingMediaSignature`, `signatureHasTimedOutSource`,
+  `mediaGatePendingSignature` state); G2 `resizeFlushCapped` counter + diagnostics;
+  G3 STALE/CAP skip in the SVG ensure rejection handler; module header updated.
+- `audit/test/air-web-boot/m717-media-gate-resize-svg.test.mjs` — 4 focused tests
+  (G1 swap + settle-before-tick, G2 cap, G3 stale-mid-decode).
+- `audit/test/air-web-boot/m701-media-gate-resize.test.mjs` — five additive-fields
+  deep-equals gain `flushCapped: 0` (only non-new-file edit).
+- `audit/out/m717-air-web-boot/report.md` — this report (under the gitignored `out/`
+  tree like the M683/M701 reports; added explicitly because scope names it).
+
+## Verification [T]
+
+- New file: **4/4 pass, exit 0**.
+- Mutation teeth (each reverted in isolation → exactly its focused test red, restored
+  → green, `cmp` byte-identical restore verified): G3 skip disabled (STALE test red,
+  "STALE rejection is not recorded as a decode failure"); G1 `episodeStale` forced
+  false (swap test red); G2 counter increment removed (cap test red).
+- Directed suites: `m701` + `m683` + `m669` + `m566` + `m680` + `m711` + `m717` =
+  **72/72 pass, exit 0**.
+- Full module suite `node --test test/air-web-boot/*.test.mjs`: **242/242 pass,
+  exit 0** (pre-existing wall-clock-sensitive `m566 r2 P2-2` frame-budget test passed
+  this run; if it flakes under host load it is the known M683/M701 flake, not this diff —
+  G1 adds an O(pending) signature build only on ticks with pending media).
+- `test/smoke.test.mjs` **6/6**, `test/air-svg/*.test.mjs` **216/216**, both exit 0
+  (air-svg untouched; confirms no registry-behavior regression from the boot-side skip).
+- Hygiene [T]: `git diff --check` clean; all touched files LF-only (0 CR bytes);
+  zero `node:` imports in `src/air-web-boot/*.mjs`; no `package.json` change;
+  scope paths only. One transient `audit/probe717.mjs` scratch file from diagnosis
+  was deleted before commit (never tracked).
+
+## Limits / follow-ups
+
+- Pure Node stub-assembly evidence only; no real-Chrome re-run. The M654 boxhead
+  shape post-M669/M701/M711 and real ResizeObserver behavior of the deferred flush
+  remain **【未证实待验】** (unchanged from M701).
+- The G1 whole-gate budget stays elapsed-based: a second source joining an ongoing
+  episode shares the original episode's remaining budget by design; per-source
+  budgets would need a diagnostics/policy decision beyond this mission.
+- No perf claim (`windowValid=false`, `perfClaim=false`).
