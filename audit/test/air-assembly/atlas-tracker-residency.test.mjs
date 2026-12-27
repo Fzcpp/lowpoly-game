@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { createGlyphAtlas } from '../../src/air-font/glyph-atlas.mjs';
+import { createGlyphAtlas, emitGlyphQuads } from '../../src/air-font/glyph-atlas.mjs';
 import { invalidateAtlasContent, trackAtlasMutations } from '../../src/air-assembly/atlas-tracker.mjs';
 
 // A 58x58 glyph + padding 2 no longer fits a second glyph on a 64x64 page, so each
@@ -221,4 +221,256 @@ test('trackAtlasMutations stays idempotent and shares one residency state per at
   assert.equal(second.isResident(page), true, 'reference recorded through one handle is visible through the other');
   assert.equal(first.frameIndex, 0);
   assert.equal(tracker.frameIndex, 0, 'other atlases keep independent frame state');
+});
+
+test('mid-frame releasePageReference removes only building references and never unpins frame N-1 pages', () => {
+  const { tracker, pages } = makeAtlasWithPages();
+  const [pageA, pageB, pageC] = pages;
+
+  tracker.beginFrame();
+  tracker.recordPageReference(pageA);
+  tracker.recordPageReference(pageB);
+  assert.equal(tracker.endFrame(), 1);
+
+  tracker.beginFrame();
+  // Page A is recorded twice in the building set and released once: Set semantics drop it
+  // from building, but completed frame 1 still pins it until frame 2 completes.
+  tracker.recordPageReference(pageA);
+  tracker.recordPageReference(pageA);
+  assert.equal(tracker.releasePageReference(pageA), true, 'release removes the building reference');
+  assert.equal(tracker.isResident(pageA), true, 'frame N-1 pin keeps page A resident mid-frame');
+  assert.deepEqual(indicesOf(tracker.evictablePages()), [2], 'releasing building A does not make pinned A evictable');
+
+  // Releasing a pinned page that is not in the building set must not touch pinned either.
+  assert.equal(tracker.releasePageReference(pageB), false, 'page B is not in the building set');
+  assert.equal(tracker.isResident(pageB), true, 'pinned page B survives mid-frame release attempt');
+  assert.deepEqual(indicesOf(tracker.residentPages()), [0, 1]);
+  assert.deepEqual(indicesOf(tracker.evictablePages()), [2]);
+
+  tracker.recordPageReference(pageC);
+  assert.equal(tracker.releasePageReference(pageC), true);
+  assert.equal(tracker.isResident(pageC), false, 'never-pinned page C drops out once its building ref is released');
+  assert.deepEqual(indicesOf(tracker.evictablePages()), [2], 'released unreferenced building page C is evictable');
+
+  assert.equal(tracker.endFrame(), 2);
+  assert.deepEqual(indicesOf(tracker.residentPages()), [], 'neither A nor B was in frame 2 building set at endFrame');
+  assert.deepEqual(indicesOf(tracker.evictablePages()), [0, 1, 2], 'unreferenced pages become evictable only after completion');
+});
+
+test('glyph-run inputs (getGlyph info, emitGlyphQuads quads, numeric pageIndex) pin canonical live pages', () => {
+  const { atlas, tracker, pages } = makeAtlasWithPages();
+  const [pageA, pageB, battlePage] = pages;
+
+  const glyphA = atlas.getGlyph('menu-a');
+  assert.ok(glyphA && glyphA.pageIndex === 0, 'getGlyph returns glyph info on page 0');
+  assert.notEqual(glyphA, pageA, 'glyph info is a different object from the atlas page');
+
+  tracker.beginFrame();
+  tracker.recordPageReference(glyphA);
+  tracker.recordPageReference(pageA); // same page via object identity -> deduplicated with glyphA
+  tracker.recordPageReference(1); // numeric pageIndex for page 1
+  tracker.recordPageReference({ pageIndex: 1 }); // quad-shaped object for page 1 -> deduplicated
+  assert.equal(tracker.isResident(pageA), true);
+  assert.equal(tracker.isResident(glyphA), true, 'glyph info resolves to its page');
+  assert.equal(tracker.isResident(0), true, 'numeric pageIndex lookup matches');
+  assert.equal(tracker.isResident(pageB), true);
+  assert.equal(tracker.isResident({ pageIndex: 1 }), true);
+  assert.deepEqual(indicesOf(tracker.residentPages()), [0, 1]);
+  assert.equal(tracker.residentPages()[0], pageA, 'residentPages returns canonical atlas pages, not glyph info');
+  assert.equal(tracker.residentPages()[1], pageB);
+  assert.deepEqual(indicesOf(tracker.evictablePages()), [2]);
+  assert.equal(tracker.endFrame(), 1);
+  assert.deepEqual(tracker.residentPages(), [pageA, pageB], 'frame 1 pins exactly the canonical page objects');
+  assert.deepEqual(tracker.evictablePages(), [battlePage]);
+
+  const quads = emitGlyphQuads({
+    atlas,
+    skipMissing: false,
+    lines: [{
+      baselineY: 58,
+      glyphs: [
+        { key: 'battle-a', codePoint: 67, x: 0 },
+        { key: 'missing-glyph', codePoint: 9999, x: 60 },
+      ],
+    }],
+  });
+  const hitQuads = quads.filter((q) => !q.missing);
+  const missingQuads = quads.filter((q) => q.missing);
+  assert.equal(hitQuads.length, 1, 'one battle glyph quad emitted');
+  assert.equal(hitQuads[0].pageIndex, 2, 'battle quad lives on page 2');
+  assert.equal(missingQuads.length, 1, 'missing glyph quad emitted because skipMissing=false');
+  assert.equal(missingQuads[0].pageIndex, -1, 'missing quad has sentinel pageIndex -1');
+
+  tracker.beginFrame();
+  for (const quad of quads) tracker.recordPageReference(quad);
+  tracker.recordPageReference(-1);
+  tracker.recordPageReference(1.5);
+  tracker.recordPageReference(NaN);
+  tracker.recordPageReference({ pageIndex: -1 });
+  assert.equal(tracker.isResident(-1), false, 'sentinel pageIndex -1 is never resident');
+  assert.equal(tracker.isResident(1.5), false, 'non-integer pageIndex is ignored');
+  assert.equal(tracker.isResident(battlePage), true, 'quad pageIndex pins the battle page');
+  assert.equal(tracker.isResident(pageA), true, 'previous frame page still pinned mid-frame 2');
+  assert.deepEqual(tracker.evictablePages(), [], 'no page evictable mid-frame 2');
+  assert.equal(tracker.endFrame(), 2);
+  assert.deepEqual(tracker.residentPages(), [battlePage], 'frame 2 pins only the battle page');
+  assert.deepEqual(tracker.evictablePages(), [pageA, pageB], 'menu pages become evictable after frame 2');
+});
+
+test('transient getPages throw or non-array return at frame boundaries preserves pinned pages and exposes nothing evictable', () => {
+  const { atlas, tracker, pages } = makeAtlasWithPages();
+  const [pageA, pageB, pageC] = pages;
+
+  tracker.beginFrame();
+  tracker.recordPageReference(pageA);
+  tracker.recordPageReference(pageB);
+  assert.equal(tracker.endFrame(), 1);
+
+  const originalGetPages = atlas.getPages;
+  let mode = 'ok';
+  atlas.getPages = function stubbedGetPages(...args) {
+    if (mode === 'throw') throw new Error('transient getPages failure');
+    if (mode === 'non-array') return null;
+    return originalGetPages.apply(this, args);
+  };
+
+  try {
+    // 1. getPages throws during beginFrame and throughout frame 2 including endFrame.
+    mode = 'throw';
+    tracker.beginFrame();
+    assert.equal(tracker.isResident(pageA), true, 'beginFrame must not wipe pinned A on transient getPages throw');
+    assert.equal(tracker.isResident(pageB), true, 'beginFrame must not wipe pinned B on transient getPages throw');
+    assert.equal(tracker.isResident(pageC), false, 'unreferenced C is still not resident');
+    assert.deepEqual(tracker.evictablePages(), [], 'nothing is reported evictable while getPages is unavailable');
+    const residentsDuringOutage = tracker.residentPages();
+    assert.ok(residentsDuringOutage.length >= 2, 'residentPages still reports pinned residents during outage');
+    for (const page of residentsDuringOutage) {
+      assert.equal(tracker.isResident(page), true, 'residentPages agrees with isResident during outage');
+    }
+
+    tracker.recordPageReference(pageA);
+    assert.equal(tracker.endFrame(), 2, 'endFrame completes while getPages throws');
+    assert.equal(tracker.isResident(pageA), true, 'page A stays pinned after endFrame under getPages failure');
+    assert.deepEqual(tracker.evictablePages(), [], 'still nothing evictable while getPages throws after endFrame');
+
+    mode = 'ok';
+    assert.equal(tracker.isResident(pageA), true, 'page A still pinned once getPages recovers');
+    assert.deepEqual(indicesOf(tracker.evictablePages()), [1, 2], 'page A is not evictable after recovery');
+
+    // 2. getPages returns a non-array during endFrame of frame 3 referencing page B.
+    tracker.beginFrame();
+    tracker.recordPageReference(pageB);
+    mode = 'non-array';
+    assert.deepEqual(tracker.evictablePages(), [], 'non-array getPages return also exposes nothing evictable');
+    assert.equal(tracker.endFrame(), 3);
+    assert.equal(tracker.isResident(pageB), true, 'page B pinned despite non-array getPages at endFrame');
+    mode = 'ok';
+    assert.equal(tracker.isResident(pageB), true, 'page B still pinned after non-array outage ends');
+    assert.deepEqual(indicesOf(tracker.evictablePages()), [0, 2], 'page B is pinned after recovery, A and C evictable');
+
+    // 3. Non-array getPages during beginFrame also preserves existing pinned set.
+    mode = 'non-array';
+    tracker.beginFrame();
+    assert.equal(tracker.isResident(pageB), true, 'beginFrame preserves pinned B on non-array getPages');
+    assert.deepEqual(tracker.evictablePages(), []);
+    tracker.recordPageReference(pageB);
+    mode = 'ok';
+    assert.equal(tracker.endFrame(), 4);
+    assert.equal(tracker.isResident(pageB), true);
+  } finally {
+    atlas.getPages = originalGetPages;
+  }
+});
+
+test('recordPageReference outside an explicit frame is ignored and never leaks into a later frame', () => {
+  const { tracker, pages } = makeAtlasWithPages();
+  const [pageA, pageB, pageC] = pages;
+
+  tracker.recordPageReference(pageA);
+  assert.equal(tracker.buildingFrame, false, 'implicit record does not start a frame');
+  assert.equal(tracker.isResident(pageA), false, 'implicit record outside a frame is not tracked');
+  assert.equal(tracker.frameIndex, 0);
+  assert.equal(tracker.endFrame(), 0, 'endFrame after out-of-frame record is still a no-op');
+  assert.equal(tracker.frameIndex, 0);
+
+  tracker.recordPageReference(pageA);
+  tracker.beginFrame();
+  tracker.recordPageReference(pageB);
+  assert.equal(tracker.endFrame(), 1);
+  assert.deepEqual(tracker.residentPages(), [pageB], 'pre-beginFrame record A did not leak into frame 1 pinned set');
+  assert.equal(tracker.isResident(pageA), false);
+  assert.deepEqual(tracker.evictablePages(), [pageA, pageC]);
+
+  tracker.recordPageReference(pageC);
+  assert.equal(tracker.endFrame(), 1, 'post-endFrame record C followed by endFrame is still a no-op');
+  assert.equal(tracker.frameIndex, 1);
+  assert.deepEqual(tracker.residentPages(), [pageB], 'frame 1 pinned set unchanged by post-frame record');
+});
+
+test('pages vanishing mid-frame are pruned at beginFrame and endFrame while live referenced pages stay pinned', () => {
+  const { atlas, tracker, pages } = makeAtlasWithPages();
+  const [pageA, pageB, pageC] = pages;
+
+  tracker.beginFrame();
+  tracker.recordPageReference(pageA);
+  tracker.recordPageReference(pageB);
+  assert.equal(tracker.endFrame(), 1);
+
+  const originalGetPages = atlas.getPages;
+  let visiblePages = [pageA, pageB, pageC];
+  atlas.getPages = function filteredGetPages() {
+    return visiblePages.slice();
+  };
+
+  try {
+    // Scenario A: page A removed from the atlas before frame 2 beginFrame, page B still live.
+    // Page A must be unpinned at beginFrame itself (before endFrame replaces pinned).
+    visiblePages = [pageB, pageC];
+    tracker.beginFrame();
+    assert.equal(tracker.isResident(pageA), false, 'vanished page A is unpinned at beginFrame boundary');
+    assert.equal(tracker.isResident(pageB), true, 'still-live frame N-1 page B remains pinned mid-frame');
+    assert.deepEqual(tracker.residentPages(), [pageB]);
+    assert.deepEqual(tracker.evictablePages(), [pageC], 'only live unreferenced page C is evictable mid-frame');
+    tracker.recordPageReference(pageB);
+    assert.equal(tracker.endFrame(), 2);
+    assert.deepEqual(tracker.residentPages(), [pageB]);
+
+    // Scenario B: page B stays live, page A re-appears in live list only via record then vanishes mid-frame.
+    // Keep page A in BOTH building and pinned at endFrame so pruning (not the building swap) must remove it.
+    visiblePages = [pageA, pageB, pageC];
+    tracker.beginFrame();
+    tracker.recordPageReference(pageA);
+    tracker.recordPageReference(pageB);
+    visiblePages = [pageB, pageC]; // page A vanishes mid-frame while frame 2 recorded it
+    assert.deepEqual(tracker.residentPages(), [pageB], 'residentPages lists only live pages mid-frame');
+    assert.deepEqual(tracker.evictablePages(), [pageC], 'vanished A is never offered as an evictable live page');
+    assert.equal(tracker.endFrame(), 3);
+    assert.equal(tracker.isResident(pageA), false, 'endFrame prunes recorded page A that vanished from getPages');
+    assert.equal(tracker.isResident(pageB), true, 'live referenced page B stays pinned after endFrame');
+    assert.deepEqual(tracker.residentPages(), [pageB]);
+    assert.deepEqual(tracker.evictablePages(), [pageC]);
+  } finally {
+    atlas.getPages = originalGetPages;
+  }
+});
+
+test('atlas.clear() mid-frame unpins prior-frame pages at beginFrame without waiting for endFrame commit', () => {
+  const { atlas, tracker, pages } = makeAtlasWithPages();
+  const [pageA, pageB] = pages;
+
+  tracker.beginFrame();
+  tracker.recordPageReference(pageA);
+  tracker.recordPageReference(pageB);
+  assert.equal(tracker.endFrame(), 1);
+
+  atlas.clear();
+  assert.deepEqual(atlas.getPages(), []);
+
+  tracker.beginFrame();
+  assert.equal(tracker.isResident(pageA), false, 'cleared page A unpinned at beginFrame');
+  assert.equal(tracker.isResident(pageB), false, 'cleared page B unpinned at beginFrame');
+  assert.deepEqual(tracker.residentPages(), []);
+  assert.deepEqual(tracker.evictablePages(), []);
+  assert.equal(tracker.endFrame(), 2);
+  assert.deepEqual(tracker.residentPages(), []);
 });
