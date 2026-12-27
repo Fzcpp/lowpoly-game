@@ -47,6 +47,12 @@
  *
  * True conic rendering needs a conic kind in the frozen gradient record and
  * shader (air-runtime / air-render follow-up, outside M709/M724 scope).
+ *
+ * M935: every layer emitted through this adapter carries its
+ * `background-repeat` flags as a normalized `backgroundRepeat: {x, y}`
+ * record (see `normalizeBackgroundRepeatEntry`), on pass-through layers
+ * and on the conic rewrite path alike. Lists whose layers carry no
+ * repeat carrier at all keep the M709 by-reference fast path untouched.
  * Pure JS, browser-safe: no Node builtins, no host globals.
  */
 
@@ -112,11 +118,85 @@ export function isConicGradientLayer(layer) {
   return classifyBackgroundLayer(layer) === 'conic';
 }
 
+const BG_REPEAT_STYLES = new Set(['repeat', 'no-repeat', 'repeat-x', 'repeat-y', 'round', 'space']);
+const BG_REPEAT_AXIS_KEYWORDS = new Set(['repeat', 'no-repeat', 'round', 'space']);
+
+// M935: normalize any repeat carrier into the `{ x, y }` axis record that
+// `background-geometry` emits (CSS Backgrounds 3 computed form: one pair
+// of keywords per layer). Accepts the computed `backgroundRepeat`
+// `{x, y}` record, a resolver layer's raw `repeat` string (`'repeat-x'`,
+// `'space no-repeat'`, …), a `repeat` boolean (render-plan mirror form:
+// gradient-repeating → repeat/repeat, otherwise no-repeat), and
+// `backgroundGeometry.repeat`. Returns null when no usable carrier is
+// present. Never throws (throwing getters degrade to null).
+export function normalizeBackgroundRepeatEntry(layer) {
+  try {
+    if (!layer || typeof layer !== 'object') return null;
+    const fromString = (raw) => {
+      if (typeof raw !== 'string') return null;
+      const tokens = raw.trim().toLowerCase().split(/\s+/).filter(Boolean);
+      if (tokens.length === 1) {
+        if (tokens[0] === 'repeat-x') return { x: 'repeat', y: 'no-repeat' };
+        if (tokens[0] === 'repeat-y') return { x: 'no-repeat', y: 'repeat' };
+        return BG_REPEAT_AXIS_KEYWORDS.has(tokens[0]) ? { x: tokens[0], y: tokens[0] } : null;
+      }
+      if (tokens.length === 2 && BG_REPEAT_AXIS_KEYWORDS.has(tokens[0]) && BG_REPEAT_AXIS_KEYWORDS.has(tokens[1])) {
+        return { x: tokens[0], y: tokens[1] };
+      }
+      return null;
+    };
+    const axisRecord = (raw) => {
+      if (!raw || typeof raw !== 'object') return null;
+      const xRead = safeGet(raw, 'x');
+      const yRead = safeGet(raw, 'y');
+      if (!xRead.ok && !yRead.ok) return null;
+      const axis = (value) => {
+        if (typeof value !== 'string') return null;
+        const keyword = value.trim().toLowerCase();
+        if (keyword === 'repeat-x') return 'repeat';
+        if (keyword === 'repeat-y') return 'no-repeat';
+        return BG_REPEAT_AXIS_KEYWORDS.has(keyword) ? keyword : null;
+      };
+      const x = axis(xRead.value);
+      const y = axis(yRead.value);
+      if (x === null && y === null) return null;
+      return { x: x || y, y: y || x };
+    };
+    for (const field of ['backgroundRepeat', 'repeatX', 'repeatString']) {
+      const read = safeGet(layer, field);
+      if (!read.ok) continue;
+      const normalized = axisRecord(read.value) || fromString(read.value);
+      if (normalized) return normalized;
+    }
+    const repeatRead = safeGet(layer, 'repeat');
+    if (repeatRead.ok) {
+      if (typeof repeatRead.value === 'boolean') {
+        return repeatRead.value ? { x: 'repeat', y: 'repeat' } : { x: 'no-repeat', y: 'no-repeat' };
+      }
+      const normalized = fromString(repeatRead.value) || axisRecord(repeatRead.value);
+      if (normalized) return normalized;
+    }
+    const geometryRead = safeGet(layer, 'backgroundGeometry');
+    if (geometryRead.ok && geometryRead.value && typeof geometryRead.value === 'object') {
+      const geomRepeat = safeGet(geometryRead.value, 'repeat');
+      if (geomRepeat.ok) {
+        const normalized = axisRecord(geomRepeat.value) || fromString(geomRepeat.value);
+        if (normalized) return normalized;
+      }
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 function unsupportedMarker(layer) {
   const gradient = safeGet(layer, 'gradient');
+  const repeat = normalizeBackgroundRepeatEntry(layer);
   return {
     type: CONIC_PAINT_UNSUPPORTED_TYPE,
     gradient: gradient.ok && gradient.value && typeof gradient.value === 'object' ? gradient.value : null,
+    ...(repeat ? { backgroundRepeat: repeat } : {}),
   };
 }
 
@@ -337,15 +417,27 @@ function attachConicParamsToLayersInner(layers, vars) {
         return { offset, color: conicStopColor(stop) };
       });
       if (conicStops.length === 0) {
-        if (out !== null) out.push(layer);
+        const repeatOnly = normalizeBackgroundRepeatEntry(layer);
+        if (repeatOnly !== null) {
+          ensureOut(i);
+          try {
+            out.push({ ...layer, backgroundRepeat: repeatOnly });
+          } catch {
+            out.push(layer);
+          }
+        } else if (out !== null) {
+          out.push(layer);
+        }
         continue;
       }
+      const repeat = normalizeBackgroundRepeatEntry(layer);
       ensureOut(i);
       let stamped;
       try {
         stamped = {
           ...layer,
           conicStops,
+          ...(repeat ? { backgroundRepeat: repeat } : {}),
           ...(offsets.some((offset) => offset !== null) ? { conicResolved: true } : {}),
         };
       } catch {
@@ -353,6 +445,7 @@ function attachConicParamsToLayersInner(layers, vars) {
           type: CONIC_PAINT_UNSUPPORTED_TYPE,
           gradient,
           conicStops,
+          ...(repeat ? { backgroundRepeat: repeat } : {}),
           ...(offsets.some((offset) => offset !== null) ? { conicResolved: true } : {}),
         };
       }
@@ -383,29 +476,54 @@ export function adaptBackgroundLayersForPaint(layers, vars) {
     return [{ type: CONIC_PAINT_UNSUPPORTED_TYPE, gradient: null }];
   }
   let out = null;
+  const materialize = (upto) => {
+    if (out !== null) return;
+    out = [];
+    for (let j = 0; j < upto; j += 1) {
+      const prior = safeGet(layers, j);
+      if (!prior.ok || !prior.value || typeof prior.value !== 'object') {
+        out.push(prior.ok ? prior.value : { type: CONIC_PAINT_UNSUPPORTED_TYPE, gradient: null });
+        continue;
+      }
+      const priorRepeat = normalizeBackgroundRepeatEntry(prior.value);
+      if (priorRepeat !== null) {
+        try {
+          out.push({ ...prior.value, backgroundRepeat: priorRepeat });
+          continue;
+        } catch {
+          // spread hostile: keep the original layer (flags stay readable
+          // through its own carrier fields)
+        }
+      }
+      out.push(prior.value);
+    }
+  };
   for (let i = 0; i < length; i += 1) {
     const layer = safeGet(layers, i);
     if (!layer.ok) {
-      if (out === null) {
-        out = [];
-        for (let j = 0; j < i; j += 1) {
-          const prior = safeGet(layers, j);
-          out.push(prior.ok ? prior.value : { type: CONIC_PAINT_UNSUPPORTED_TYPE, gradient: null });
-        }
-      }
+      materialize(i);
       out.push({ type: CONIC_PAINT_UNSUPPORTED_TYPE, gradient: null });
       continue;
     }
     const classification = classifyBackgroundLayer(layer.value);
     if (classification === 'conic' || classification === 'hostile') {
-      if (out === null) {
-        out = [];
-        for (let j = 0; j < i; j += 1) {
-          const prior = safeGet(layers, j);
-          out.push(prior.ok ? prior.value : { type: CONIC_PAINT_UNSUPPORTED_TYPE, gradient: null });
-        }
-      }
+      materialize(i);
       out.push(unsupportedMarker(layer.value));
+      continue;
+    }
+    // M935: a non-conic layer carrying a repeat carrier is stamped with its
+    // normalized flags (copy-on-write); layers without one keep the
+    // by-reference fast path exactly as before.
+    const repeat = layer.value && typeof layer.value === 'object'
+      ? normalizeBackgroundRepeatEntry(layer.value)
+      : null;
+    if (repeat !== null) {
+      materialize(i);
+      try {
+        out.push({ ...layer.value, backgroundRepeat: repeat });
+      } catch {
+        out.push(layer.value);
+      }
       continue;
     }
     if (out !== null) out.push(layer.value);
