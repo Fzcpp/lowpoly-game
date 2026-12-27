@@ -1740,6 +1740,14 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
       if (rxRaw === undefined || rxRaw === null) rxRaw = radius;
       if (ryRaw === undefined || ryRaw === null) ryRaw = radius;
     }
+    // M981: an explicit scalar `radius` is a CIRCLE radius (CSS circle
+    // sizing), so it feeds rx and ry equally. When no radius and no axis
+    // radii are given, the CSS default ellipse (farthest-corner) spans the
+    // box: rx = w/2 and ry = h/2 are DIFFERENT on a non-square box
+    // (200x100 -> [100, 50]), which keeps elliptical contours; collapsing
+    // both to one scalar would force circular rings. Only an explicitly
+    // single-axis radius (rx without ry or vice versa) still mirrors to
+    // the other axis above, matching the historical scalar-radius path.
     const rx = Math.max(0.0001, finiteOr(rxRaw, finiteOr(slotRx, posSize[2] * 0.5)));
     const ry = Math.max(0.0001, finiteOr(ryRaw, finiteOr(slotRy, posSize[3] * 0.5)));
     const centerRaw = pick('center');
