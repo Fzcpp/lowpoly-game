@@ -62,15 +62,20 @@ export const CANVAS_DEFAULT_HEIGHT = 150;
 const CANVAS_TAGS = new Set(['canvas', '#canvas']);
 
 const NON_PAINTING_CONTEXT_METHODS = new Set([
-  'measureText', 'getImageData', 'getLineDash', 'getTransform', 'isPointInPath', 'isPointInStroke',
+  'measureText', 'getImageData', 'createImageData', 'getLineDash', 'getTransform', 'isPointInPath', 'isPointInStroke',
   'createLinearGradient', 'createRadialGradient', 'createConicGradient', 'createPattern',
   'save', 'restore', 'translate', 'rotate', 'scale', 'transform', 'setTransform', 'resetTransform',
   'beginPath', 'moveTo', 'lineTo', 'bezierCurveTo', 'quadraticCurveTo', 'arc', 'arcTo', 'ellipse',
   'rect', 'roundRect', 'closePath', 'clip', 'setLineDash',
 ]);
 
-const SOURCE_FIRST_METHODS = new Set(['drawImage', 'createPattern']);
-const SOURCE_LAST_METHODS = new Set(['putImageData']);
+// Methods whose first argument is a canvas/image source that may arrive wrapped
+// (a VElement canvas, or a wx-style { __raw } wrapper) and must reach the real
+// host context unwrapped: drawImage(source, ...), createPattern(source, ...).
+// putImageData(imagedata, dx, dy, ...) leads with its ImageData, so a wx-style
+// wrapped ImageData is unwrapped there too (M616); its trailing dirty-rect
+// numbers are never touched.
+const SOURCE_FIRST_METHODS = new Set(['drawImage', 'createPattern', 'putImageData']);
 
 const WRAPPED_CONTEXTS = new WeakMap();
 const RAW_CONTEXTS = new WeakMap();
@@ -108,8 +113,6 @@ function wrap2dContext(context, onMutate, resolveDrawSource) {
           if (paint) onMutate();
           if (resolveDrawSource && SOURCE_FIRST_METHODS.has(name) && args.length > 0) {
             args[0] = resolveDrawSource(args[0]);
-          } else if (SOURCE_LAST_METHODS.has(name) && args.length > 0) {
-            args[args.length - 1] = unwrapSource(args[args.length - 1]);
           }
           return Reflect.apply(target[prop], target, args);
         });
