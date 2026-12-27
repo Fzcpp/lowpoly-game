@@ -208,6 +208,47 @@ test('non-form elements have no value/checked; clean textarea couples to text', 
   assert.equal(ta2.defaultValue, 'init');
 });
 
+test('textarea defaultValue setter and clean value-attribute sync write textContent', () => {
+  const doc = createVirtualDocument();
+  doc.body.innerHTML = '<textarea id="clean">hello</textarea>';
+  const clean = doc.getElementById('clean');
+  clean.defaultValue = 'zzz';
+  assert.equal(clean.textContent, 'zzz');
+  assert.equal(clean.defaultValue, 'zzz');
+  assert.equal(clean.value, 'zzz');
+  assert.equal(clean.getAttribute('value'), null);
+  assert.equal(clean.outerHTML, '<textarea id="clean">zzz</textarea>');
+  clean.defaultValue = '';
+  assert.equal(clean.textContent, '');
+  assert.equal(clean.defaultValue, '');
+  assert.equal(clean.value, '');
+  clean.defaultValue = null;
+  assert.equal(clean.defaultValue, '');
+
+  const fresh = doc.createElement('textarea');
+  fresh.setAttribute('value', 'attrval');
+  assert.equal(fresh.textContent, 'attrval');
+  assert.equal(fresh.defaultValue, 'attrval');
+  assert.equal(fresh.value, 'attrval');
+  fresh.setAttribute('value', 'attrval2');
+  assert.equal(fresh.textContent, 'attrval2');
+  assert.equal(fresh.defaultValue, 'attrval2');
+  assert.equal(fresh.value, 'attrval2');
+
+  const dirty = doc.createElement('textarea');
+  dirty.textContent = 'initial';
+  dirty.value = 'typed';
+  dirty.defaultValue = 'newDefault';
+  assert.equal(dirty.textContent, 'newDefault');
+  assert.equal(dirty.defaultValue, 'newDefault');
+  assert.equal(dirty.value, 'typed');
+  assert.equal(dirty.getAttribute('value'), null);
+  dirty.setAttribute('value', 'ignoredWhileDirty');
+  assert.equal(dirty.value, 'typed');
+  assert.equal(dirty.defaultValue, 'newDefault');
+  assert.equal(dirty.textContent, 'newDefault');
+});
+
 test('generic reflection: title everywhere, input type/name gated by tag', () => {
   const doc = createVirtualDocument();
   const input = doc.createElement('input');

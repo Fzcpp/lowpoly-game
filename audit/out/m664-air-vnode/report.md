@@ -69,8 +69,9 @@ own guarded dataset/value machinery on host elements; vnode changes do not touch
   the attribute — except checked=true on a fresh element still had hasAttribute('checked')
   asserted by nodes.test.mjs:296... updated below. setAttribute('value'/'checked') updates
   the property only while clean; removeAttribute resets default and clears a clean property.
-  Textarea: clean value reads textContent; the value attribute read/write maps to
-  defaultValue and re-syncs textContent while clean. Non-form elements no longer expose
+  Textarea: clean value and defaultValue read textContent; defaultValue setter assigns
+  textContent (never a value attribute); setAttribute('value') re-syncs textContent
+  (defaultValue and clean value) while clean and leaves dirty value untouched. Non-form elements no longer expose
   value/checked (undefined), matching browsers (div.value is undefined).
 - D1/D2/D3 (nodes.mjs createDataset): '' dataset key never exposed; keys containing '-' or
   starting with a digit are not dataset names (read undefined, 'in' false, write/delete

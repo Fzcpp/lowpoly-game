@@ -12,7 +12,8 @@
  *   M664，见 style.mjs 头注），cssText 只含长手条目；
  * - value/checked 仅表单控件面（M664）：属性是 defaultValue/defaultChecked，
  *   属性 setter 置 _valueDirty/_checkedDirty 且不回写属性，setAttribute 仅在
- *   未脏时同步属性值到属性读；textarea 未脏值即 textContent；非表单元素
+ *   未脏时同步属性值到属性读；textarea 的 defaultValue 与未脏 value 即 textContent
+ *   （defaultValue setter 写 textContent，未脏 setAttribute('value') 同步 textContent）；非表单元素
  *   value/checked 为 undefined；title/type/name 走 installGenericReflection；
  *   `attributes` 暴露 Map<string,string> 视图（读取直通 `_attrs`，写入转发到
  *   setAttribute/removeAttribute，与 vnode-contract 一致）；
@@ -1330,8 +1331,10 @@ export class VElement extends VNode {
       }
     }
     if (key === 'value' && (this._tagLower === 'input' || this._tagLower === 'textarea'
-      || this._tagLower === 'button' || this._tagLower === 'select' || this._tagLower === 'option')) {
-      if (!this._valueDirty) this._value = this._tagLower === 'textarea' ? this.textContent : val;
+      || this._tagLower === 'button' || this._tagLower === 'select' || this._tagLower === 'option')
+      && !this._valueDirty) {
+      if (this._tagLower === 'textarea') this.textContent = val;
+      else this._value = val;
     }
     if (key === 'checked' && this._tagLower === 'input' && !this._checkedDirty) this._checked = true;
     if (key === 'disabled') this._disabled = true;
@@ -1550,7 +1553,7 @@ export class VElement extends VNode {
   }
   set defaultValue(v) {
     if (this._tagLower === 'textarea') {
-      this.setAttribute('value', v == null ? '' : String(v));
+      this.textContent = v == null ? '' : String(v);
       return;
     }
     if (this._tagLower === 'input' || this._tagLower === 'button') {
