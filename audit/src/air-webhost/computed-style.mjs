@@ -730,15 +730,41 @@ function safeNameText(input) {
 // own resolveVars, same lookup it used internally) and applies the CSS-wide
 // keywords. Unresolvable var() / `initial` => guaranteed-invalid (omit);
 // `inherit`/`unset` => parent computed value (omit at the root).
-function computeCustomValues(rawCustom, parentCustom, lookupMap) {
+// `parentCustomChain` is the ordered list of ancestor computed maps
+// (nearest first, root last); a keyword winner walks it until a
+// non-keyword computed value is found, so `inherit`/`unset` survive
+// through parents that themselves resolved via a keyword.
+function computeCustomValues(rawCustom, parentCustom, lookupMap, parentCustomChain) {
   const out = {};
   if (!rawCustom) return out;
   const source = lookupMap || rawCustom;
-  const lookup = (name) => (source.has(name) ? source.get(name) : undefined);
+  const chain = [];
+  if (parentCustom !== undefined && parentCustom !== null) chain.push(parentCustom);
+  if (Array.isArray(parentCustomChain)) {
+    for (const level of parentCustomChain) {
+      if (level !== undefined && level !== null) chain.push(level);
+    }
+  }
   const parentGet = (name) => {
-    if (!parentCustom) return undefined;
-    if (parentCustom instanceof Map) return parentCustom.has(name) ? parentCustom.get(name) : undefined;
-    return Object.prototype.hasOwnProperty.call(parentCustom, name) ? parentCustom[name] : undefined;
+    for (const level of chain) {
+      if (level instanceof Map) {
+        if (level.has(name)) return level.get(name);
+      } else if (Object.prototype.hasOwnProperty.call(level, name)) {
+        return level[name];
+      }
+    }
+    return undefined;
+  };
+  // A var() reference to a property whose winner on this element is a
+  // CSS-wide keyword must see the keyword's computed result, not the
+  // literal keyword text.
+  const lookup = (name) => {
+    if (!source.has(name)) return undefined;
+    const raw = source.get(name);
+    const kw = String(raw).trim().toLowerCase();
+    if (kw === 'inherit' || kw === 'unset') return parentGet(name);
+    if (kw === 'initial') return undefined;
+    return raw;
   };
   for (const [name, rawValue] of rawCustom.entries()) {
     const declared = String(rawValue).trim();
@@ -754,6 +780,40 @@ function computeCustomValues(rawCustom, parentCustom, lookupMap) {
     out[name] = String(resolved).trim();
   }
   return out;
+}
+
+// Resolve `inherit`/`unset` custom values for a parent entry against its
+// whole ancestor chain: walk `parentNode` links upward (cycle/depth
+// guarded) and compute each level's map with the level above it as
+// parent, nearest first. Returns `[parentComputed, grandparentComputed,
+// ...]` ordered nearest-first for `computeCustomValues`. The resolver's
+// own `_resolveNodeEntry` already chains `rawCustom` through the
+// ancestors, so walking the DOM upward from the parent is the only
+// reliable source of per-level keyword winners.
+function parentCustomChainFor(parentNode, resolver, resolveOptions, safeResolveEntry) {
+  const chain = [];
+  const seen = new Set();
+  let childComputed = null;
+  let cur = parentNode;
+  let depth = 0;
+  while (cur && typeof cur === 'object' && !seen.has(cur) && depth < 64) {
+    seen.add(cur);
+    depth += 1;
+    let entry = null;
+    try {
+      entry = safeResolveEntry ? safeResolveEntry(resolver, cur, resolveOptions) : null;
+    } catch {
+      entry = null;
+    }
+    // Entries are element records with a rawCustom side map; a compute
+    // that yields no map at all stops the walk rather than guessing.
+    if (!entry || !readRawCustom(entry)) break;
+    const computed = computeCustomValues(readRawCustom(entry), childComputed);
+    chain.push(computed);
+    childComputed = computed;
+    cur = cur.parentNode;
+  }
+  return chain;
 }
 
 function fontSizeOf(entry, fallback) {
@@ -1500,9 +1560,15 @@ function buildSnapshotValues(input) {
   }
 
   const rawCustom = readRawCustom(entry);
+  const parentCustomComputed = computeCustomValues(
+    readRawCustom(parentEntry),
+    null,
+    undefined,
+    Array.isArray(input.parentCustomChain) ? input.parentCustomChain : undefined,
+  );
   const custom = computeCustomValues(
     rawCustom,
-    computeCustomValues(readRawCustom(parentEntry), null),
+    parentCustomComputed,
   );
   const nodeForCustom = pseudoName ? originEntry : entry;
   if (nodeForCustom && nodeForCustom.node && safeNodeStyle(nodeForCustom.node)) {
@@ -1520,14 +1586,16 @@ function buildSnapshotValues(input) {
         for (const [k, v] of inlineCustom) mergedLookup.set(k, v);
         const inlineComputed = computeCustomValues(
           inlineCustom,
-          computeCustomValues(readRawCustom(parentEntry), null),
+          parentCustomComputed,
           mergedLookup,
         );
         // Inline declarations already won inside the resolver's cascade
         // (rawCustom holds the winner, inline included), so only fill names
-        // the resolver never saw; never overwrite or delete its winners.
+        // absent from the resolver winner set; never overwrite or
+        // resurrect a name whose resolver winner computed to
+        // guaranteed-invalid (omitted from `custom`).
         for (const name of Object.keys(inlineComputed)) {
-          if (!Object.prototype.hasOwnProperty.call(custom, name)) {
+          if (!rawCustom || !rawCustom.has(name)) {
             custom[name] = inlineComputed[name];
           }
         }
@@ -1818,19 +1886,36 @@ export function createComputedStyleService(options = {}) {
     }
 
     let parentEntry = null;
+    let parentCustomChain = null;
     try {
-      const parentNode = targetNode && targetNode.parentNode ? targetNode.parentNode : null;
-      parentEntry = parentNode && !(pseudoName && originEntry)
-        ? safeResolveEntry(resolver, parentNode, resolveOptions)
-        : null;
+      if (pseudoName && originEntry) {
+        // A pseudo-element inherits custom properties from its
+        // originating element, whose own keyword winners resolve
+        // against the element's parent chain.
+        parentEntry = originEntry;
+        const originParent = targetNode && targetNode.parentNode ? targetNode.parentNode : null;
+        parentCustomChain = originParent
+          ? parentCustomChainFor(originParent, resolver, resolveOptions, safeResolveEntry)
+          : [];
+      } else {
+        const parentNode = targetNode && targetNode.parentNode ? targetNode.parentNode : null;
+        parentEntry = parentNode
+          ? safeResolveEntry(resolver, parentNode, resolveOptions)
+          : null;
+        parentCustomChain = parentNode && parentNode.parentNode
+          ? parentCustomChainFor(parentNode.parentNode, resolver, resolveOptions, safeResolveEntry)
+          : [];
+      }
     } catch {
       parentEntry = null;
+      parentCustomChain = null;
     }
 
     const data = buildSnapshotValues({
       entry: entryView,
       originEntry: pseudoName ? originEntry : entryView,
       parentEntry,
+      parentCustomChain,
       pseudoName,
       viewport,
       allStyleTexts: null,
