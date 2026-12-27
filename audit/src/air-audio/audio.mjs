@@ -57,6 +57,12 @@
 // merger/splitter expose the public numberOfInputs/numberOfOutputs counts.
 // Natural end-of-buffer onended timing and suspended-state scheduling still
 // have no playback timeline (see the lifecycle note above, and the report).
+//
+// Localized follow-ups (M651): AnalyserNode fftSize is a validated accessor
+// (power of two in 32..32768) with frequencyBinCount derived as fftSize/2;
+// enabling BufferSource loop over an inverted range throws like an inverted
+// assignment while looping; decodeAudioData failures are counted per context
+// (decodeFailures in diagnostics).
 
 import { AIR_AUDIO_ERROR_CODES as CODES, createAirAudioError } from './errors.mjs';
 
@@ -618,7 +624,7 @@ export class BufferSourceNodeShim extends AudioNodeShim {
   constructor(context, hooks) {
     super(context, 'buffer-source', hooks);
     this.buffer = null;
-    this.loop = false;
+    this._loop = false;
     this._loopStart = 0;
     this._loopEnd = 0;
     this.playbackRate = new AudioParamShim(this, 'playbackRate', 1, {
@@ -643,6 +649,20 @@ export class BufferSourceNodeShim extends AudioNodeShim {
     return (buffer && typeof buffer.duration === 'number'
       && Number.isFinite(buffer.duration) && buffer.duration > 0)
       ? buffer.duration : 0;
+  }
+
+  get loop() { return this._loop; }
+  set loop(next) {
+    const enabled = Boolean(next);
+    // Enabling loop over an inverted range must fail closed like an inverted
+    // assignment while looping (previously loop=true after setting
+    // loopStart > loopEnd was accepted silently); the flag keeps its old
+    // value when the range is invalid.
+    if (enabled && this._loopEnd > 0 && this._loopStart >= this._loopEnd) {
+      throw createAirAudioError(TypeError, CODES.INVALID_ARGUMENT,
+        'buffer source loopStart must be before loopEnd while looping', { kind: this.kind });
+    }
+    this._loop = enabled;
   }
 
   get loopStart() { return this._loopStart; }
@@ -860,6 +880,7 @@ export class AudioContextShim {
     this._nodes = new Set();
     this._buffers = [];
     this._decodes = [];
+    this._decodeFailures = 0;
     this._onStateChange = typeof d.onStateChange === 'function' ? d.onStateChange : null;
     this._onParam = typeof d.onParam === 'function' ? d.onParam : undefined;
     this._onConnect = typeof d.onConnect === 'function' ? d.onConnect : null;
@@ -1148,8 +1169,31 @@ export class AudioContextShim {
     this._assertOpen('createAnalyser');
     const node = new AudioNodeShim(this, 'analyser', this._hooks);
     const onParam = this._hooks.onParam;
-    node.fftSize = 2048;
-    node.frequencyBinCount = 1024;
+    // fftSize is a validated accessor (power of two in 32..32768, as in the
+    // spec): invalid assignments throw and keep the old value, valid ones
+    // resize the backing stores and the derived frequencyBinCount (fftSize/2,
+    // read-only). Previously both were plain fields, so fftSize=9999 was
+    // accepted with a stale bin count.
+    let fftSizeValue = 2048;
+    Object.defineProperty(node, 'fftSize', {
+      enumerable: true, configurable: true,
+      get() { return fftSizeValue; },
+      set(next) {
+        const n = Number(next);
+        if (!Number.isInteger(n) || n < 32 || n > 32768 || (n & (n - 1)) !== 0) {
+          throw createAirAudioError(TypeError, CODES.INVALID_ARGUMENT,
+            'AnalyserNode fftSize must be a power of two in 32..32768', { fftSize: next });
+        }
+        if (n === fftSizeValue) return;
+        fftSizeValue = n;
+        node._freqData = new Uint8Array(n / 2);
+        node._timeData = new Uint8Array(n);
+      },
+    });
+    Object.defineProperty(node, 'frequencyBinCount', {
+      enumerable: true, configurable: true,
+      get() { return fftSizeValue / 2; },
+    });
     node.minDecibels = -100;
     node.maxDecibels = -30;
     node.smoothingTimeConstant = 0.8;
@@ -1191,6 +1235,7 @@ export class AudioContextShim {
     // failures (legacy callers pass only errorCallback and ignore promises);
     // the returned promise still rejects for modern callers.
     if (this._state === 'closed') {
+      this._decodeFailures += 1;
       const err = createAirAudioError(Error, CODES.CLOSED,
         'AudioContext.decodeAudioData called on a closed context', { method: 'decodeAudioData' });
       if (typeof errorCallback === 'function') {
@@ -1200,6 +1245,7 @@ export class AudioContextShim {
     }
     if (!data || typeof data.byteLength !== 'number'
       || !Number.isFinite(data.byteLength) || data.byteLength < 0) {
+      this._decodeFailures += 1;
       const err = createAirAudioError(TypeError, CODES.INVALID_ARGUMENT,
         'decodeAudioData requires an ArrayBuffer-like value with byteLength');
       if (typeof errorCallback === 'function') {
@@ -1225,6 +1271,7 @@ export class AudioContextShim {
       try {
         buffer = await decoder.call(decoderOwner, data, this);
       } catch (cause) {
+        this._decodeFailures += 1;
         const err = createAirAudioError(Error, CODES.DECODE_FAILED,
           'injected decodeAudioData failed: ' + (cause && cause.message ? cause.message : String(cause)), {}, cause);
         if (typeof errorCallback === 'function') {
@@ -1268,6 +1315,7 @@ export class AudioContextShim {
         }
       }
       if (wrapFailed) {
+        this._decodeFailures += 1;
         const err = createAirAudioError(Error, CODES.DECODE_FAILED,
           'injected decodeAudioData returned an invalid buffer');
         if (typeof errorCallback === 'function') {
