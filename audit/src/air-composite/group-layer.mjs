@@ -730,7 +730,7 @@ export function createLayerCompositor(options = {}) {
 
   function beginGroup(groupOptions = {}) {
     const opts = typeof groupOptions === 'number' ? { opacity: groupOptions } : groupOptions || {};
-    let opacity = opts.opacity === undefined ? 1 : Number(opts.opacity);
+    let opacity = opts.opacity === undefined || opts.opacity === null ? 1 : Number(opts.opacity);
     if (!Number.isFinite(opacity)) {
       throw new RangeError(`beginGroup: opacity must be finite, got ${String(opts.opacity)}`);
     }
@@ -745,6 +745,8 @@ export function createLayerCompositor(options = {}) {
       err.unsupported = true;
       throw err;
     }
+
+    const effectiveBlendMode = blendHook !== null && blendInfo.mode === 'unsupported' ? 'hook' : blendInfo.mode;
 
     const parentEntry = stack.length > 0 ? stack[stack.length - 1] : null;
     const baseViewport = parentEntry ? parentEntry.baseViewport.slice() : currentViewport();
@@ -785,7 +787,7 @@ export function createLayerCompositor(options = {}) {
         groupId,
         kind: opts.kind || 'opacity',
         opacity,
-        blendMode: blendInfo.mode,
+        blendMode: effectiveBlendMode,
         cssBlendMode: blendInfo.cssBlendMode,
         requestedBlendMode: blendInfo.requested,
         premultiplied,
@@ -917,7 +919,13 @@ export function createLayerCompositor(options = {}) {
           alpha: 0,
           matrix: top.matrix.slice(),
           blendMode: top.blendMode,
+          cssBlendMode: top.cssBlendMode,
           premultiplied: top.premultiplied,
+          filter: top.filter || null,
+          radii: top.radii || [0, 0, 0, 0],
+          clipPath: top.clipPath || null,
+          stencil: top.stencil || null,
+          blendHook: top.blendHook || null,
           skipped: true,
           targetFramebuffer: top.parentFramebuffer,
           targetViewport: top.parentViewport.slice(),
