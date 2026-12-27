@@ -11,10 +11,14 @@
  *     URL itself is handed to the decoder (a host decoder may fetch it).
  *   - Results normalize to `{ image, width, height }` (positive finite raster dimensions) and
  *     reject with an Error on fetch/decode failure so the vnode surface fires `error` and keeps
- *     the image incomplete. `getStats()` exposes call counters plus the in-flight `pending`
- *     count used by boot frame gating; `getPendingEntries()` lists each in-flight load
- *     (`{ id, src, url, startedAt }`) for per-source age diagnostics (M701 R4), where
- *     `startedAt` is read from the injected `now` clock (defaults to 0 when absent).
+ *     the image incomplete. When every injected decoder leg rejects (the headless-Chrome
+ *     Blob `createImageBitmap` failure M711 diagnosed for SVG), data-URL and URL-direct loads
+ *     retry through an off-DOM `<img>` element (M780) before failing closed. `getStats()`
+ *     exposes call counters plus the in-flight `pending` count used by boot frame gating and
+ *     the most recent failure (`lastError` string and `lastFailure { src, url, message }`,
+ *     each bounded so long data URLs cannot bloat diagnostics); `getPendingEntries()` lists
+ *     each in-flight load (`{ id, src, url, startedAt }`) for per-source age diagnostics
+ *     (M701 R4), where `startedAt` is read from the injected `now` clock (defaults to 0 when absent).
  *
  * `createSvgImageDecoder({ env, platform })` returns the `decodeImage(dataUrl, request)`
  * adapter consumed by air-svg's raster cache (M564): data URL bytes are produced by the shared
@@ -26,7 +30,13 @@
  * the decoded element with `createImageBitmap` when available (M711: headless Chrome rejects
  * every Blob-sourced bitmap — SVG and PNG alike — with `InvalidStateError: The source image
  * could not be decoded.`, while the same markup decodes through `<img>`; without the retry
- * every inline SVG on such a host fails closed as DECODE_FAILED).
+ * every inline SVG on such a host fails closed as DECODE_FAILED). Non-data URL strings load
+ * through the same element leg and non-string byte input is re-encoded to a data URL for it
+ * (M780). An optional `options.imageElementTimeoutMs` bounds the element wait: a load that
+ * never settles fails with `image element load timed out` instead of holding the boot
+ * media gate open until its fail-open budget expires. `getStats()` additionally carries the
+ * bounded most-recent failure (`lastError` / `lastFailure { message }`) so decode causes are
+ * distinguishable in diagnostics (M760 sections 6.3/7) without copying source markup.
  *
  * `createLiveSvgStyleBridge({ getResolver, mapNode, getResolveOptions })` returns the lazy
  * `resolveStyle` object passed to air-svg's registry: live SVG nodes are mapped to their
@@ -61,6 +71,20 @@ function isObjectLike(value) {
 function errorText(err) {
   if (err && typeof err.message === 'string' && err.message) return err.message;
   return String(err);
+}
+
+// Diagnostics-only truncation (M780): failure messages may embed full data URLs; keep the
+// recorded `lastError` / `lastFailure` bounded without trimming the rejection Error itself.
+const DIAGNOSTIC_TEXT_LIMIT = 240;
+
+function boundedErrorText(err) {
+  const text = errorText(err);
+  return text.length > DIAGNOSTIC_TEXT_LIMIT ? `${text.slice(0, DIAGNOSTIC_TEXT_LIMIT)}…` : text;
+}
+
+function positiveTimeoutMs(value) {
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? n : null;
 }
 
 function positiveDimension() {
@@ -274,7 +298,11 @@ export function createDocumentImageLoader(options = {}) {
     fetchCalls: 0,
     decodeCalls: 0,
     dataUrlCalls: 0,
+    imageElement: 0,
+    lastError: null,
+    lastFailure: null,
   };
+  const imageElementTimeoutMs = positiveTimeoutMs(opts.imageElementTimeoutMs);
   let pending = 0;
   let pendingSeq = 0;
   const pendingEntries = new Map();
@@ -323,7 +351,56 @@ export function createDocumentImageLoader(options = {}) {
         if (normalized) return normalized;
         failures.push('decoder returned an invalid image result');
       } catch (err) {
-        failures.push(errorText(err));
+        failures.push(boundedErrorText(err));
+      }
+    }
+    // M780: hosts that reject every Blob-sourced bitmap (M711 headless Chrome)
+    // must not fail closed here when the same bytes decode through an <img>
+    // element. Only self-contained sources qualify: inline data URLs and
+    // URL-direct loads (no fetch leg ran). Fetched bytes stop at the byte
+    // decoders - re-encoding a remote payload is both wasteful and lossy.
+    const elementSrc = meta && meta.kind !== 'fetched'
+      ? imageElementSrcFor(typeof meta.url === 'string' ? meta.url : null, bytesOf(input), meta.mime)
+      : null;
+    const ImageCtor = elementSrc ? svgImageConstructorOf(env) : null;
+    if (ImageCtor) {
+      try {
+        const img = await loadImageElement(ImageCtor, elementSrc, imageElementTimeoutMs);
+        let decoded = null;
+        let decodeError = null;
+        if (env && typeof env.createImageBitmap === 'function') {
+          try {
+            decoded = await env.createImageBitmap(img);
+          } catch (err) {
+            decodeError = err;
+          }
+        } else {
+          decoded = {
+            image: img,
+            width: safeImageDimension(img, 'naturalWidth'),
+            height: safeImageDimension(img, 'naturalHeight'),
+          };
+        }
+        let normalized = null;
+        try {
+          normalized = decoded ? normalizeDecodedImage(decoded, meta) : null;
+        } catch (err) {
+          if (decodeError === null) decodeError = err;
+        }
+        if (!normalized) {
+          const natW = safeImageDimension(img, 'naturalWidth');
+          const natH = safeImageDimension(img, 'naturalHeight');
+          if (natW !== null && natH !== null) {
+            normalized = { image: img, width: Math.trunc(natW), height: Math.trunc(natH) };
+          }
+        }
+        if (normalized) {
+          stats.imageElement += 1;
+          return normalized;
+        }
+        failures.push(decodeError ? boundedErrorText(decodeError) : 'image element decoded without usable dimensions');
+      } catch (err) {
+        failures.push(boundedErrorText(err));
       }
     }
     const suffix = failures.length > 0 ? `: ${failures[0]}` : ' (no decoder available)';
@@ -379,6 +456,9 @@ export function createDocumentImageLoader(options = {}) {
         pending -= 1;
         pendingEntries.delete(entryId);
         stats.failed += 1;
+        const message = boundedErrorText(err);
+        stats.lastError = message;
+        stats.lastFailure = { src: rawSrc, url: resolvedUrl, message };
         throw err;
       },
     );
@@ -392,7 +472,11 @@ export function createDocumentImageLoader(options = {}) {
       for (const entry of pendingEntries.values()) out.push({ ...entry });
       return out;
     },
-    getStats: () => ({ ...stats, pending }),
+    getStats: () => ({
+      ...stats,
+      lastFailure: stats.lastFailure ? { ...stats.lastFailure } : null,
+      pending,
+    }),
     dispose() {
       if (disposed) return { disposed: true, alreadyDisposed: true };
       disposed = true;
@@ -441,6 +525,103 @@ function safeImageDimension(image, key) {
   }
 }
 
+function loadImageElement(ImageCtor, src, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    let img;
+    try {
+      img = new ImageCtor();
+    } catch (err) {
+      reject(err);
+      return;
+    }
+    let settled = false;
+    let timer = null;
+    const done = (err) => {
+      if (settled) return;
+      settled = true;
+      if (timer !== null) {
+        try { globalThis.clearTimeout(timer); } catch { /* ignore */ }
+        timer = null;
+      }
+      if (err) reject(err);
+      else resolve(img);
+    };
+    try {
+      img.onload = () => done(null);
+      img.onerror = () => done(new Error('image element failed to load'));
+    } catch (err) {
+      done(err);
+      return;
+    }
+    if (timeoutMs !== null) {
+      try {
+        timer = globalThis.setTimeout(() => done(new Error('image element load timed out')), timeoutMs);
+      } catch {
+        timer = null;
+      }
+    }
+    try {
+      img.src = src;
+    } catch (err) {
+      done(err);
+      return;
+    }
+    // A cached image may already be complete before the handlers run; settle from
+    // `complete` (proven by positive natural size) instead of waiting for a load
+    // event that already fired.
+    try {
+      if (img.complete === true && positiveDimension(img.naturalWidth) !== null) {
+        done(null);
+      }
+    } catch { /* keep waiting for the load/error handlers */ }
+  });
+}
+
+// Resolve the off-DOM image element for a source the byte decoders already rejected
+// (M780): data URLs and URL-direct sources load as-is; raw bytes of a known mime are
+// re-encoded to a data URL (SVG markup is UTF-8 text; raster payloads go base64).
+function imageElementSrcFor(dataUrl, inputBytes, mime) {
+  if (typeof dataUrl === 'string' && dataUrl.length > 0) {
+    return SCHEME_RE.test(dataUrl) ? dataUrl : null;
+  }
+  if (inputBytes && inputBytes.byteLength > 0) {
+    const type = typeof mime === 'string' && mime ? mime : 'application/octet-stream';
+    if (type === 'image/svg+xml' || type.endsWith('+xml')) {
+      // ASCII markup takes the readable charset path; bytes >= 0x80 would
+      // need real UTF-8 decoding, so fall through to base64 instead.
+      let ascii = true;
+      for (let i = 0; i < inputBytes.length; i += 1) {
+        if (inputBytes[i] >= 0x80) { ascii = false; break; }
+      }
+      if (ascii) {
+        let markup = '';
+        for (let i = 0; i < inputBytes.length; i += 1) {
+          markup += String.fromCodePoint(inputBytes[i]);
+        }
+        return `data:${type};charset=utf-8,${encodeURIComponent(markup)}`;
+      }
+    }
+    return `data:${type};base64,${encodeBase64Bytes(inputBytes)}`;
+  }
+  return null;
+}
+
+const BASE64_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+
+function encodeBase64Bytes(bytes) {
+  let out = '';
+  for (let i = 0; i < bytes.length; i += 3) {
+    const a = bytes[i];
+    const b = i + 1 < bytes.length ? bytes[i + 1] : 0;
+    const c = i + 2 < bytes.length ? bytes[i + 2] : 0;
+    out += BASE64_ALPHABET[a >> 2];
+    out += BASE64_ALPHABET[((a & 3) << 4) | (b >> 4)];
+    out += i + 1 < bytes.length ? BASE64_ALPHABET[((b & 15) << 2) | (c >> 6)] : '=';
+    out += i + 2 < bytes.length ? BASE64_ALPHABET[c & 63] : '=';
+  }
+  return out;
+}
+
 /**
  * Create the air-svg raster cache decodeImage adapter. See the module header.
  */
@@ -448,14 +629,19 @@ export function createSvgImageDecoder(options = {}) {
   const opts = isObjectLike(options) ? options : {};
   const env = isObjectLike(opts.env) ? opts.env : null;
   const platform = isObjectLike(opts.platform) ? opts.platform : null;
-  const stats = { calls: 0, createImageBitmap: 0, platform: 0, env: 0, imageElement: 0, failed: 0 };
+  const stats = { calls: 0, createImageBitmap: 0, platform: 0, env: 0, imageElement: 0, failed: 0, lastError: null, lastFailure: null };
+  const imageElementTimeoutMs = positiveTimeoutMs(opts.imageElementTimeoutMs);
 
   async function decodeSvgImage(dataUrl, request) {
     stats.calls += 1;
     const data = typeof dataUrl === 'string' ? decodeDataUrl(dataUrl) : null;
-    const inputBytes = data ? data.bytes : null;
-    const mime = data ? data.mime : 'image/svg+xml';
     const meta = isObjectLike(request) ? request : {};
+    // M780: byte input (Uint8Array / ArrayBuffer view) carries no parsed mime;
+    // keep its bytes for the decoder legs and the <img> re-encode below, and
+    // honor a caller-declared `request.mime` for the re-encode type.
+    const rawBytes = data ? data.bytes : bytesOf(dataUrl);
+    const inputBytes = rawBytes;
+    const mime = data ? data.mime : (typeof meta.mime === 'string' && meta.mime ? meta.mime : 'image/svg+xml');
     const failures = [];
 
     if (env && typeof env.createImageBitmap === 'function') {
@@ -469,7 +655,7 @@ export function createSvgImageDecoder(options = {}) {
         }
         failures.push('createImageBitmap returned an invalid image');
       } catch (err) {
-        failures.push(errorText(err));
+        failures.push(boundedErrorText(err));
       }
     }
     if (platform && typeof platform.decodeImage === 'function') {
@@ -482,7 +668,7 @@ export function createSvgImageDecoder(options = {}) {
         }
         failures.push('platform.decodeImage returned an invalid image');
       } catch (err) {
-        failures.push(errorText(err));
+        failures.push(boundedErrorText(err));
       }
     }
     if (env && typeof env.decodeImage === 'function') {
@@ -495,7 +681,7 @@ export function createSvgImageDecoder(options = {}) {
         }
         failures.push('env.decodeImage returned an invalid image');
       } catch (err) {
-        failures.push(errorText(err));
+        failures.push(boundedErrorText(err));
       }
     }
     // M711: last-resort <img> element decode. Some hosts (observed: Chrome 159
@@ -504,36 +690,18 @@ export function createSvgImageDecoder(options = {}) {
     // SVG and PNG alike, while the identical bytes decode through an <img>
     // element. The element is never attached to a document; on success the
     // bitmap is rasterized through createImageBitmap when available so the
-    // texture pipeline still receives an ImageBitmap handle.
-    const ImageCtor = svgImageConstructorOf(env);
-    if (ImageCtor && typeof dataUrl === 'string' && dataUrl.length > 0) {
+    // texture pipeline still receives an ImageBitmap handle. M780: the leg
+    // now also covers non-data URL strings and byte input (re-encoded to a
+    // data URL), and an optional timeout bounds a load that never settles.
+    const elementSrc = imageElementSrcFor(
+      typeof dataUrl === 'string' ? dataUrl : null,
+      inputBytes,
+      mime,
+    );
+    const ImageCtor = elementSrc ? svgImageConstructorOf(env) : null;
+    if (ImageCtor) {
       try {
-        const img = new ImageCtor();
-        await new Promise((resolve, reject) => {
-          let settled = false;
-          const done = (err) => {
-            if (settled) return;
-            settled = true;
-            if (err) reject(err);
-            else resolve();
-          };
-          try {
-            img.onload = () => done(null);
-            img.onerror = () => done(new Error('image element failed to load the svg data URL'));
-            img.src = dataUrl;
-          } catch (err) {
-            done(err);
-          }
-          // A cached image may already be complete before the handlers run;
-          // settle from `complete` (proven by positive natural size) instead
-          // of waiting for a load event that already fired.
-          try {
-            if (img.complete === true
-              && positiveDimension(img.naturalWidth) !== null) {
-              done(null);
-            }
-          } catch { /* keep waiting for the load/error handlers */ }
-        });
+        const img = await loadImageElement(ImageCtor, elementSrc, imageElementTimeoutMs);
         const reqW = safeRequestDimension(meta, 'width');
         const reqH = safeRequestDimension(meta, 'height');
         let decoded = null;
@@ -564,17 +732,24 @@ export function createSvgImageDecoder(options = {}) {
           stats.imageElement += 1;
           return normalized;
         }
-        failures.push(decodeError ? errorText(decodeError) : 'image element decoded without usable dimensions');
+        failures.push(decodeError ? boundedErrorText(decodeError) : 'image element decoded without usable dimensions');
       } catch (err) {
-        failures.push(errorText(err));
+        failures.push(boundedErrorText(err));
       }
     }
     stats.failed += 1;
     const suffix = failures.length > 0 ? `: ${failures[0]}` : ' (no decoder available)';
-    throw new Error(`svg image decode failed${suffix}`);
+    const failure = new Error(`svg image decode failed${suffix}`);
+    const message = boundedErrorText(failure);
+    stats.lastError = message;
+    stats.lastFailure = { message };
+    throw failure;
   }
 
-  decodeSvgImage.getStats = () => ({ ...stats });
+  decodeSvgImage.getStats = () => ({
+    ...stats,
+    lastFailure: stats.lastFailure ? { ...stats.lastFailure } : null,
+  });
   return decodeSvgImage;
 }
 
