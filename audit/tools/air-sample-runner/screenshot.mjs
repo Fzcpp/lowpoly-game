@@ -3,13 +3,15 @@
  *
  * Background: the sample runner boots the original game page in headless Chrome through CDP
  * and captures a `Page.captureScreenshot` PNG after a presented frame. For `webgl2-3d` games
- * the screen canvas is a WebGL2 canvas owned by the boot WebGL2 context; with the default
- * `preserveDrawingBuffer: false` the drawing buffer is cleared after compositing and a CDP
+ * the screen canvas is a WebGL2 canvas owned by the boot WebGL2 context; with a
+ * non-preserved drawing buffer the buffer is cleared after compositing and a CDP
  * screenshot taken on a later compositor frame can come back empty/blank. The runner pairs
  * this helper with two mitigations:
- *   1. `runner-page.mjs` / `browser-boot.mjs` request `preserveDrawingBuffer: true` on the
+ *   1. `runner-page.mjs` / `browser-boot.mjs` force `preserveDrawingBuffer: true` on the
  *      boot `contextAttributes` unless disabled (`?preserve-drawing-buffer=0`), so the last
- *      drawn frame stays readable for compositor capture and `canvas.toDataURL`.
+ *      drawn frame stays readable for compositor capture and `canvas.toDataURL`; the boot's
+ *      own WebGL2 default is preserved since M609, so this override is a belt-and-braces
+ *      guard for caller-supplied attributes that disable it.
  *   2. `captureSampleScreenshot` waits for two animation frames (a boot render tick and the
  *      following presented frame), retries `Page.captureScreenshot` after another presented
  *      frame when the response is empty or throws, and finally falls back to evaluating

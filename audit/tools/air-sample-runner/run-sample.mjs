@@ -19,7 +19,12 @@
  *     boot WebGL2 context keeps its last frame readable for webgl2-3d games)
  * The runner viewport `--width/--height/--dpr` is applied to Chrome itself
  * (`--force-device-scale-factor=<dpr>` + `Emulation.setDeviceMetricsOverride`) as well as to the
- * page config. Evidence fails closed: missing / failed game scripts (`diagnostics.scripts.failed`
+ * page config; junk CLI values for `--width/--height/--dpr/--timeout-ms/--min-frames` are refused
+ * as usage errors (exit 2) instead of silently falling back to defaults. The report's
+ * `diagnostics` block copies the boot's full present-counter split (M609: canvas2d
+ * `uploadedFrames`/`presentedFrames` plus `sharedGlFrames`/`sharedGlPresentedFrames` for
+ * `webgl2-3d`, and `presentSkipped`/`presentErrors`) so a zero-presenter-counter `webgl2-3d`
+ * PASS no longer reads as "never presented". Evidence fails closed: missing / failed game scripts (`diagnostics.scripts.failed`
  * > 0), boot diagnostics errors (`diagnostics.errors` non-empty, `errorCount > 0`), a
  * `sample.error` while `ready === true`, accumulated post-boot runtime errors
  * (`sample.runtimeErrors` / `runtimeErrorCount` / `webhostErrorCount`), and CDP console /
@@ -222,6 +227,22 @@ export function protectedSampleInputDirs(options = {}, gameId = 'brick-breaker')
   return [...new Set(dirs.map((d) => path.resolve(d)))];
 }
 
+function requirePositiveIntArg(arg, raw) {
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n <= 0) {
+    throw new Error(`${arg} must be a positive integer, got ${JSON.stringify(raw)}`);
+  }
+  return n;
+}
+
+function requirePositiveNumberArg(arg, raw) {
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n <= 0) {
+    throw new Error(`${arg} must be a positive number, got ${JSON.stringify(raw)}`);
+  }
+  return n;
+}
+
 export function parseSampleArgs(argv = process.argv.slice(2)) {
   const options = {};
   const positional = [];
@@ -239,11 +260,11 @@ export function parseSampleArgs(argv = process.argv.slice(2)) {
       case '--chrome': options.chromePath = next(); break;
       case '--out': options.reportPath = next(); break;
       case '--screenshot': options.screenshotPath = next(); break;
-      case '--timeout-ms': options.timeoutMs = Number(next()); break;
-      case '--width': options.width = Number(next()); break;
-      case '--height': options.height = Number(next()); break;
-      case '--dpr': options.dpr = Number(next()); break;
-      case '--min-frames': options.minFrames = Number(next()); break;
+      case '--timeout-ms': options.timeoutMs = requirePositiveIntArg(arg, next()); break;
+      case '--width': options.width = requirePositiveIntArg(arg, next()); break;
+      case '--height': options.height = requirePositiveIntArg(arg, next()); break;
+      case '--dpr': options.dpr = requirePositiveNumberArg(arg, next()); break;
+      case '--min-frames': options.minFrames = requirePositiveIntArg(arg, next()); break;
       case '--script-errors': {
         const value = next();
         if (value !== 'throw' && value !== 'record') {
@@ -429,6 +450,11 @@ export function shapeZeroDomEvidence(probe, sampleZeroDom) {
 /**
  * Shape the boot diagnostics summary (frames / mode / scripts / errors) for the report.
  * Never fabricates numbers: missing fields stay `null` and unready fails closed upstream.
+ * The full present-counter split is copied when the boot reports it (M609): `uploadedFrames` /
+ * `presentedFrames` are canvas2d presenter counters and stay 0 in `webgl2-3d`, where rendered
+ * frames count into `sharedGlFrames` / `sharedGlPresentedFrames` instead; `presentSkipped` /
+ * `presentErrors` are recorded for attribution (a persistent present throw also surfaces in
+ * `diagnostics.errors`, which `buildSampleReport` gates on).
  */
 export function shapeDiagnosticsSummary(sample) {
   const s = isObjectLike(sample) ? sample : {};
@@ -451,10 +477,16 @@ export function shapeDiagnosticsSummary(sample) {
     webhostErrorCount: typeof s.webhostErrorCount === 'number' && Number.isFinite(s.webhostErrorCount)
       ? s.webhostErrorCount
       : null,
-    renderedFrames: frames && typeof frames.renderedFrames === 'number' ? frames.renderedFrames : null,
-    renderCalls: frames && typeof frames.renderCalls === 'number' ? frames.renderCalls : null,
-    uploadedFrames: frames && typeof frames.uploadedFrames === 'number' ? frames.uploadedFrames : null,
-    presentedFrames: frames && typeof frames.presentedFrames === 'number' ? frames.presentedFrames : null,
+    renderedFrames: frames && typeof frames.renderedFrames === 'number' && Number.isFinite(frames.renderedFrames) ? frames.renderedFrames : null,
+    renderCalls: frames && typeof frames.renderCalls === 'number' && Number.isFinite(frames.renderCalls) ? frames.renderCalls : null,
+    uploadCalls: frames && typeof frames.uploadCalls === 'number' && Number.isFinite(frames.uploadCalls) ? frames.uploadCalls : null,
+    uploadedFrames: frames && typeof frames.uploadedFrames === 'number' && Number.isFinite(frames.uploadedFrames) ? frames.uploadedFrames : null,
+    presentCalls: frames && typeof frames.presentCalls === 'number' && Number.isFinite(frames.presentCalls) ? frames.presentCalls : null,
+    presentedFrames: frames && typeof frames.presentedFrames === 'number' && Number.isFinite(frames.presentedFrames) ? frames.presentedFrames : null,
+    sharedGlFrames: frames && typeof frames.sharedGlFrames === 'number' && Number.isFinite(frames.sharedGlFrames) ? frames.sharedGlFrames : null,
+    sharedGlPresentedFrames: frames && typeof frames.sharedGlPresentedFrames === 'number' && Number.isFinite(frames.sharedGlPresentedFrames) ? frames.sharedGlPresentedFrames : null,
+    presentSkipped: frames && typeof frames.presentSkipped === 'number' && Number.isFinite(frames.presentSkipped) ? frames.presentSkipped : null,
+    presentErrors: frames && typeof frames.presentErrors === 'number' && Number.isFinite(frames.presentErrors) ? frames.presentErrors : null,
     scripts: scripts
       ? {
         executed: typeof scripts.executed === 'number' ? scripts.executed : null,
