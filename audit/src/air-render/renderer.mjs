@@ -18,9 +18,12 @@
  *   colorMask/混合方程（RGB+Alpha）与因子（RGB+Alpha，blendFuncSeparate 还原）/caps/scissor 矩形；
  *   scissor 采用 GL 左下原点（top-left CSS y 转换为 pixelHeight-(y+h)*dpr）。
  * - 帧统计对象与 _lastClip 在构造函数分配并复用，lastFrame 双缓冲快照，稳态不新建统计对象。
- * - BACKDROP_BLUR（kind 8）实例是 composite pass 输入：默认 program 下 drawPlan 跳过它们
+ * - BACKDROP_BLUR（kind 8）实例是 composite pass 输入：默认 program 下（program 解析后
+ *   等于 this.program，包括调用方显式传入默认 program 的情形）drawPlan 跳过它们
  *   （全 backdrop 批计 skippedBatches，混合批中的 backdrop 实例计 skippedInstances），
- *   只有 batch 显式携带 program 时才按普通纹理 quad 路径绘制（调用方自担处理）。
+ *   只有 batch 携带与默认 program 不同的显式 program 时才按普通纹理 quad 路径绘制：
+ *   此时 backdrop 实例的 texOrAtlasPage 参与纹理解析（b.texture 优先，次之非 backdrop
+ *   段的 texturedPage，最后 backdrop 段自身的 page），与普通纹理段共用同一绑定逻辑。
  */
 
 import {
@@ -371,7 +374,7 @@ export class WebGL2InstancedRenderer {
       result: this._fallbackResult,
       gradientTableBuilder: undefined,
     };
-    this._scanResult = { needGrad: false, hasTextured: false, texturedPage: -1, mixedPages: false, backdropCount: 0 };
+    this._scanResult = { needGrad: false, hasTextured: false, texturedPage: -1, mixedPages: false, backdropCount: 0, backdropPage: -1 };
     this._texResult = { handle: null, page: 0, missing: false };
     this._fallbackGradBuilder = new GradientTableBuilder();
     this._repackBuffer = null;
@@ -867,10 +870,14 @@ export class WebGL2InstancedRenderer {
     out.texturedPage = -1;
     out.mixedPages = false;
     out.backdropCount = 0;
+    out.backdropPage = -1;
     for (let i = first; i < first + n; i += 1) {
       const base = i * INSTANCE_STRIDE_FLOATS;
       const kind = Math.round(instances[base + PARAMS_OFFSET]);
-      if (kind === RENDER_KIND.BACKDROP_BLUR) out.backdropCount += 1;
+      if (kind === RENDER_KIND.BACKDROP_BLUR) {
+        out.backdropCount += 1;
+        if (out.backdropPage < 0) out.backdropPage = Math.round(instances[base + PARAMS_OFFSET + 1]);
+      }
       if (kind === RENDER_KIND.LINEAR_GRAD || kind === RENDER_KIND.RADIAL_GRAD) out.needGrad = true;
       if (isTexturedRenderKind(kind) && kind !== RENDER_KIND.BACKDROP_BLUR) {
         out.hasTextured = true;
@@ -889,12 +896,16 @@ export class WebGL2InstancedRenderer {
     return Math.round(instances[index * INSTANCE_STRIDE_FLOATS + PARAMS_OFFSET]) === RENDER_KIND.BACKDROP_BLUR;
   }
 
-  _resolveBatchTexture(batch, scan, textures) {
+  // resolveBackdrop=true only when backdrop instances in this batch actually
+  // draw (foreign-program batches). Then the batch must bind a main texture
+  // even when it has no non-backdrop textured kinds; page precedence is
+  // batch.texturePage > non-backdrop texturedPage > backdrop page > 0.
+  _resolveBatchTexture(batch, scan, textures, resolveBackdrop) {
     const out = this._texResult;
     out.handle = null;
     out.page = batch.texturePage;
     out.missing = false;
-    if (!scan.hasTextured) return out;
+    if (!scan.hasTextured && !resolveBackdrop) return out;
     if (batch.texture !== undefined && batch.texture !== null) {
       const handle = sanitizeTextureHandle(batch.texture);
       if (handle) {
@@ -903,6 +914,7 @@ export class WebGL2InstancedRenderer {
       }
     }
     let page = batch.texturePage !== undefined && batch.texturePage >= 0 ? batch.texturePage : scan.texturedPage;
+    if (page < 0 && resolveBackdrop) page = scan.backdropPage;
     if (page < 0) page = 0;
     out.page = page;
     const handle = lookupTexture(textures, page);
@@ -1164,10 +1176,12 @@ export class WebGL2InstancedRenderer {
       const program = b.program == null ? this.program : b.program;
       // BACKDROP_BLUR instances are composite-pass inputs (see G1): the runtime strips them
       // via createDrawRenderPlan, but a direct drawPlan caller must not get them drawn as
-      // textured quads either. Under the default program, draw only the contiguous
-      // non-backdrop runs of this batch (paint order preserved); an explicit per-batch
-      // program opts into deliberate backdrop handling by the caller.
-      const skipBackdrop = scan.backdropCount > 0 && b.program == null;
+      // textured quads either. While the resolved program is the renderer's default
+      // (including a caller explicitly passing this.program), draw only the contiguous
+      // non-backdrop runs of this batch (paint order preserved); a genuinely foreign
+      // per-batch program opts into deliberate backdrop handling by the caller, and its
+      // backdrop instances draw on the textured-quad path (texture resolved below).
+      const skipBackdrop = scan.backdropCount > 0 && program === this.program;
       if (skipBackdrop) {
         this._stats.skippedInstances += scan.backdropCount;
         if (scan.backdropCount === n) {
@@ -1177,7 +1191,10 @@ export class WebGL2InstancedRenderer {
       }
       this._useProgramTracked(program);
 
-      const texInfo = this._resolveBatchTexture(b, scan, textures);
+      // Backdrop instances drawn via a foreign program sample uTexture like any
+      // textured quad, so a pure-backdrop batch must still resolve and bind its
+      // page texture — otherwise it samples null or a stale page from a prior batch.
+      const texInfo = this._resolveBatchTexture(b, scan, textures, !skipBackdrop && scan.backdropCount > 0);
       if (texInfo.missing) {
         this._stats.missingTextures += 1;
         if (this._missingTexturePolicy === 'skip') {

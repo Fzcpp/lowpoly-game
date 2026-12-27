@@ -156,12 +156,17 @@ test('M580 G1: an explicit per-batch program opts back into drawing backdrop ins
     { kind: RENDER_KIND.BACKDROP_BLUR, rect: [0, 0, 100, 100], color: [1, 1, 1, 1], texOrAtlasPage: 0 },
   ]);
   r.beginFrame();
+  gl.clearCallLog();
   const s = r.drawPlan({
     instances: data,
     count: 1,
     textures: [tex],
     batchesInfo: [{ firstInstance: 0, count: 1, program: pAlt }],
   });
+  // P2-1 regression: the backdrop draw must sample its own page texture, not null.
+  // Sample unit 0 now: endFrame() restores the pre-frame binding (null).
+  const boundOnUnit0 = gl.state.textureUnits.get(gl.TEXTURE0 + 0)[gl.TEXTURE_2D];
+  const programUsed = gl.state.draws.filter((d) => d.type === 'drawArraysInstanced')[0].program;
   r.endFrame();
   assert.equal(s.drawCalls, 1);
   assert.equal(s.skippedInstances, 0);
@@ -170,6 +175,105 @@ test('M580 G1: an explicit per-batch program opts back into drawing backdrop ins
   assert.equal(draws.length, 1);
   assert.equal(draws[0][3], 1);
   assert.ok(gl.callsOf('useProgram').some(([p]) => p.id === pAlt.id));
+  assert.equal(gl.callsOf('bindTexture').filter(([t, h]) => t === gl.TEXTURE_2D && h === tex).length, 1);
+  assert.equal(boundOnUnit0, tex);
+  assert.equal(programUsed, pAlt);
+});
+
+test('M580 P2-1: explicit-program backdrop batch binds b.texture even off-page', () => {
+  const { gl, r } = makeRenderer();
+  const texPage = gl.createTexture();
+  const texCustom = gl.createTexture();
+  const pAlt = gl.createProgram();
+  const { data } = packedInstances([
+    { kind: RENDER_KIND.BACKDROP_BLUR, rect: [0, 0, 100, 100], color: [1, 1, 1, 1], texOrAtlasPage: 0 },
+  ]);
+  r.beginFrame();
+  gl.clearCallLog();
+  const s = r.drawPlan({
+    instances: data,
+    count: 1,
+    textures: [texPage],
+    batchesInfo: [{ firstInstance: 0, count: 1, program: pAlt, texture: texCustom }],
+  });
+  const boundOnUnit0 = gl.state.textureUnits.get(gl.TEXTURE0 + 0)[gl.TEXTURE_2D];
+  const calls = gl.callsOf('bindTexture').slice();
+  r.endFrame();
+  assert.equal(s.drawCalls, 1);
+  assert.equal(calls.filter(([t, h]) => h === texCustom).length, 1);
+  assert.equal(boundOnUnit0, texCustom);
+});
+
+test('M580 P2-1: backdrop batch rebinds its own page after a different-page textured batch', () => {
+  const { gl, r } = makeRenderer();
+  const tex0 = gl.createTexture();
+  const tex1 = gl.createTexture();
+  const pAlt = gl.createProgram();
+  const b = new RenderBatcher();
+  // batch 0: TEXTURE_QUAD page 1 (foreign program), batch 1: BACKDROP_BLUR page 0 (foreign program)
+  const packed = b.batch([
+    { kind: RENDER_KIND.TEXTURE_QUAD, x: 0, y: 0, w: 10, h: 10, texturePage: 1 },
+    { kind: RENDER_KIND.BACKDROP_BLUR, rect: [0, 0, 10, 10], color: [1, 1, 1, 1], texOrAtlasPage: 0 },
+  ], { meta: [{ program: pAlt }, { program: pAlt }] });
+  r.beginFrame();
+  gl.clearCallLog();
+  const s = r.drawPlan({
+    instances: packed.instances,
+    count: packed.count,
+    textures: [tex0, tex1],
+    batchesInfo: packed.batches.map((bi) => ({ firstInstance: bi.firstInstance, count: bi.count, program: pAlt })),
+  });
+  // Sample unit 0 before endFrame() restores the pre-frame binding.
+  const boundOnUnit0 = gl.state.textureUnits.get(gl.TEXTURE0 + 0)[gl.TEXTURE_2D];
+  const binds = gl.callsOf('bindTexture').filter(([t, h]) => t === gl.TEXTURE_2D);
+  r.endFrame();
+  assert.equal(s.drawCalls, 2);
+  assert.equal(binds.length, 2);
+  assert.equal(binds[0][1], tex1, 'first draw binds page 1');
+  assert.equal(binds[1][1], tex0, 'backdrop draw rebinds page 0 instead of sampling stale page 1');
+  assert.equal(boundOnUnit0, tex0);
+});
+
+test('M580 P2-2: passing the renderer default program explicitly still skips backdrop instances', () => {
+  const { gl, r } = makeRenderer();
+  const { data } = packedInstances([
+    { kind: RENDER_KIND.BACKDROP_BLUR, rect: [0, 0, 100, 100], color: [1, 1, 1, 1], texOrAtlasPage: 0 },
+    { kind: RENDER_KIND.BOX, rect: [0, 0, 10, 10], color: [1, 0, 0, 1] },
+  ]);
+  r.beginFrame();
+  const s = r.drawPlan({
+    instances: data,
+    count: 2,
+    batchesInfo: [{ firstInstance: 0, count: 1, program: r.program }, { firstInstance: 1, count: 1 }],
+  });
+  r.endFrame();
+  assert.equal(s.drawCalls, 1);
+  assert.equal(s.instanceCount, 1);
+  assert.equal(s.skippedInstances, 1);
+  assert.equal(s.skippedBatches, 1);
+  assert.equal(gl.callsOf('drawArraysInstanced').length, 1);
+});
+
+test('M580 P2-2: RenderBatcher program option set to the renderer default still skips backdrops', () => {
+  const { gl, r } = makeRenderer();
+  const b = new RenderBatcher();
+  const packed = b.batch([
+    { kind: RENDER_KIND.BACKDROP_BLUR, rect: [0, 0, 100, 100], color: [1, 1, 1, 1], texOrAtlasPage: 0 },
+    { kind: RENDER_KIND.BOX, rect: [0, 0, 10, 10], color: [1, 0, 0, 1] },
+  ], { program: r.program });
+  // the batcher happily stamps the renderer program onto the merged batch
+  assert.ok(packed.batches.some((bi) => bi.program === r.program));
+  r.beginFrame();
+  const s = r.drawPlan({
+    instances: packed.instances,
+    count: packed.count,
+    batchesInfo: packed.batches,
+  });
+  r.endFrame();
+  assert.equal(s.drawCalls, 1);
+  assert.equal(s.instanceCount, 1);
+  assert.equal(s.skippedInstances, 1);
+  assert.equal(gl.callsOf('drawArraysInstanced').length, 1);
 });
 
 test('M580 G1: no-backdrop frames keep byte-identical stats shape (skippedInstances stays 0)', () => {
