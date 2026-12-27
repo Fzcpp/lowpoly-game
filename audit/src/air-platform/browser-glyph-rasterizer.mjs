@@ -1,8 +1,10 @@
 /**
  * 浏览器字形栅格化器：只负责「字体注册 + 离屏 canvas 2D 栅格化 + alpha 提取 + 缓存」，
  * 不做文字度量 / 排版（度量归 FontShaper）。零 Node 内置模块导入、零 DOM 全局标识符：
- * 所有浏览器能力（FontFace、realDocument.fonts、离屏 canvas 工厂 / realDocument.createElement）
- * 一律经注入的 env 访问；栅格化 canvas 绝不插入 DOM。
+ * 所有浏览器能力（FontFace、document.fonts、离屏 canvas 工厂 / document.createElement）
+ * 一律经注入的 env 访问；栅格化 canvas 绝不插入 DOM。真实文档解析回退链：
+ * `env.realDocument` → `env.document`（browser-host 用 `env.document`，故二者等价接受；
+ * realDocument 优先以保持既有行为逐字节不变）。
  *
  * 位图约定：
  * - 每个字形位图是正方形 cell + 四周 padding：width = height = ceil(sizePx) + 2 * padding；
@@ -65,14 +67,27 @@ export function createGlyphRasterizer(options = {}) {
     failures: 0,
   };
 
+  function resolveRealDocument() {
+    if (env.realDocument) return env.realDocument;
+    if (env.document) return env.document;
+    return null;
+  }
+
   function createOffscreenCanvas(width, height) {
     let canvas;
     if (typeof env.offscreenCanvasFactory === 'function') {
       canvas = env.offscreenCanvasFactory(width, height);
-    } else if (env.realDocument && typeof env.realDocument.createElement === 'function') {
-      canvas = env.realDocument.createElement('canvas');
     } else {
-      throw new Error('GlyphRasterizer: no canvas backend (env.offscreenCanvasFactory or env.realDocument.createElement)');
+      const doc = resolveRealDocument();
+      if (doc && typeof doc.createElement === 'function') {
+        canvas = doc.createElement('canvas');
+      } else if (typeof env.createCanvas === 'function') {
+        canvas = env.createCanvas();
+      } else if (env.wx && typeof env.wx === 'object' && typeof env.wx.createCanvas === 'function') {
+        canvas = env.wx.createCanvas();
+      } else {
+        throw new Error('GlyphRasterizer: no canvas backend (env.offscreenCanvasFactory or env.realDocument.createElement)');
+      }
     }
     if (!canvas || typeof canvas !== 'object') {
       throw new Error('GlyphRasterizer: canvas backend returned null');
@@ -93,7 +108,8 @@ export function createGlyphRasterizer(options = {}) {
     if (typeof FontFaceCtor !== 'function') {
       throw new Error('GlyphRasterizer.loadFont: env.FontFace is required');
     }
-    const fonts = env.realDocument && env.realDocument.fonts;
+    const doc = resolveRealDocument();
+    const fonts = doc && doc.fonts;
     if (!fonts || typeof fonts.add !== 'function') {
       throw new Error('GlyphRasterizer.loadFont: env.realDocument.fonts.add is required');
     }

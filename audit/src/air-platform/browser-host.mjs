@@ -11,6 +11,13 @@
  *   `options.gl` 注入既有 WebGL2 context 时跳过二次 `getContext`。
  * - WebGL2 缺失时 fail-fast：抛 Error("WebGL2 required: no fallback")，绝不回退 webgl / 2d。
  * - `options.contextAttributes` 与默认属性合并：只接受已知键且类型/枚举合法，非法一律抛 TypeError。
+ * - 宿主画布工厂回退链（仅当未注入 canvas/gl）：`env.document.createElement("canvas")`
+ *   → `env.realDocument.createElement("canvas")` → `env.createCanvas()`
+ *   → `env.wx.createCanvas()`（wx 风格）；命中回退工厂时跳过 id 赋值与 body 挂载
+ *   （wx 离屏画布无 DOM 语义）。四者皆缺时维持既有 fail-fast 报错。
+ * - `fetchBytes` 对 wx 风格 fetch 的容忍：响应不带 `ok` 字段时不按失败处理；
+ *   `ok === false` 且能取到字节（arrayBuffer 本身或响应本身为字节）时仍按字节返回，
+ *   避免 wx fetch 非标准 Response（无 ok / status=0）误杀合法字节。
  */
 
 import { AUDIT_GLOBAL_NAME } from '../air-contracts/diagnostics-contract.mjs';
@@ -50,7 +57,33 @@ const BROWSER_HOST_OPTION_KEYS = Object.freeze(['contextAttributes', 'canvas', '
 function isPlainObject(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   const proto = Object.getPrototypeOf(value);
-  return proto === null || proto === Object.prototype;
+  if (proto === null) return true;
+  // 跨 realm 普通对象（vm / iframe 另一 realm 的 `{}`）：其原型即该 realm 的
+  // Object.prototype，原型链仅一层（原型的原型为 null），与本 realm 同形。
+  // 类实例 / Date 等的原型链至少两层（Class.prototype -> Object.prototype），
+  // 据此排除，维持既有 fail-closed 语义。
+  try {
+    return Object.getPrototypeOf(proto) === null;
+  } catch {
+    return false;
+  }
+}
+
+function resolveHostDocument(env) {
+  if (env.document && typeof env.document.createElement === 'function') return env.document;
+  if (env.realDocument && typeof env.realDocument.createElement === 'function') return env.realDocument;
+  return null;
+}
+
+function resolveHostCreateCanvas(env) {
+  if (typeof env.createCanvas === 'function') {
+    return () => env.createCanvas();
+  }
+  const wx = env.wx;
+  if (wx && typeof wx === 'object' && typeof wx.createCanvas === 'function') {
+    return () => wx.createCanvas();
+  }
+  return null;
 }
 
 function resolveContextAttributes(overrides) {
@@ -163,9 +196,18 @@ export function createBrowserHost(env, options) {
       screenCanvas = glContext.canvas;
       return screenCanvas;
     }
-    const doc = env.document;
-    if (!doc || typeof doc.createElement !== 'function') {
-      throw new Error('BrowserHost.getScreenCanvas requires env.document.createElement');
+    const doc = resolveHostDocument(env);
+    if (!doc) {
+      const wxCreateCanvas = resolveHostCreateCanvas(env);
+      if (!wxCreateCanvas) {
+        throw new Error('BrowserHost.getScreenCanvas requires env.document.createElement');
+      }
+      const wxCanvas = wxCreateCanvas();
+      if (!wxCanvas || typeof wxCanvas !== 'object') {
+        throw new Error('BrowserHost.getScreenCanvas: env.createCanvas() returned invalid element');
+      }
+      screenCanvas = wxCanvas;
+      return screenCanvas;
     }
     const canvas = doc.createElement('canvas');
     if (!canvas || typeof canvas !== 'object') {
@@ -191,7 +233,15 @@ export function createBrowserHost(env, options) {
       glError = new Error(WEBGL2_REQUIRED_MESSAGE);
       throw glError;
     }
-    const ctx = canvas.getContext('webgl2', { ...contextAttributes });
+    let ctx;
+    try {
+      ctx = canvas.getContext('webgl2', { ...contextAttributes });
+    } catch (err) {
+      // getContext 抛错（而非返回 null）同样缓存，保证单实例语义：重复调用
+      // 抛同一错误对象，不重复触达宿主 getContext。
+      glError = err instanceof Error ? err : new Error(String(err));
+      throw glError;
+    }
     if (!ctx) {
       glError = new Error(WEBGL2_REQUIRED_MESSAGE);
       throw glError;
@@ -319,7 +369,10 @@ export function createBrowserHost(env, options) {
     }
     const res = await env.fetch(url);
     if (!res) throw new Error(`BrowserHost: fetch failed for ${url}`);
-    if (res.ok === false) throw new Error(`BrowserHost: fetch failed (${res.status}) for ${url}`);
+    // wx 风格 fetch 不是标准 Response（可能无 ok 字段、status=0）：仅当取不到
+    // 字节时才按 ok===false 判失败；`ok` 缺失（undefined）不判失败。
+    const hasBytes = typeof res.arrayBuffer === 'function' || ArrayBuffer.isView(res) || isArrayBuffer(res);
+    if (!hasBytes && res.ok === false) throw new Error(`BrowserHost: fetch failed (${res.status}) for ${url}`);
     if (typeof res.arrayBuffer === 'function') {
       const buf = await res.arrayBuffer();
       if (ArrayBuffer.isView(buf)) {
