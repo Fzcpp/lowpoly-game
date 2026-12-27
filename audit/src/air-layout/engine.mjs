@@ -136,7 +136,7 @@ export function probeWasmLayoutSupport(wasmBytes, options = {}) {
 
 /**
  * wasm 适配器接口（保留）。始终返回可用的 JS 引擎；wasm 探测结果写入 capabilities。
- * @param {{ wasmBytes?: any, WebAssemblyModule?: object, measureTextRun?: Function, getFlexBasis?: Function, getGridStyle?: Function, getRootFontSize?: Function, rootFontSize?: number, getMarginAuto?: Function, getVerticalAlign?: Function, getPseudoStyle?: Function, getPseudoBox?: Function, getPseudoContent?: Function }} [options]
+ * @param {{ wasmBytes?: any, WebAssemblyModule?: object, getStyleRecord?: Function, styleOf?: Function, measureTextRun?: Function, getFlexBasis?: Function, getGridStyle?: Function, getRootFontSize?: Function, rootFontSize?: number, getMarginAuto?: Function, getVerticalAlign?: Function, getPseudoStyle?: Function, getPseudoBox?: Function, getPseudoContent?: Function }} [options]
  */
 export function createWasmLayoutAdapter(options = {}) {
   return createLayoutEngine(options);
@@ -152,6 +152,9 @@ export function createWasmLayoutAdapter(options = {}) {
  *   - `getCapabilities()` → `{ engine, source, wasm: probeResult, gaps }`
  *   - `source`（'js'）
  *
+ * `getStyleRecord(node)` 优先于同义别名 `styleOf(node)`（runtime 注入名），两者都可作为
+ * 引擎级默认或单次调用参数；都缺省时默认样式源探查节点字段 `styleRecord`>`record`>`style`
+ * 的真实 StyleRecord（M794）。
  * `measureTextRun({ text, style, record, maxWidth?, availableWidth? })` 在行内格式化时收到包含块
  * content 宽度（`maxWidth` 与 `availableWidth` 同值）；返回 `{ width, height, lines? }`。
  * `getMarginAuto(node)` 可返回对象 / 数组 / 字符串（CSS 简写或边名列表）/ 布尔 `true` 以标记
@@ -168,6 +171,8 @@ export function createWasmLayoutAdapter(options = {}) {
 export function createLayoutEngine(options = {}) {
   const opts = options && typeof options === 'object' ? options : {};
   const js = createJsLayout({
+    getStyleRecord: opts.getStyleRecord,
+    styleOf: opts.styleOf,
     measureTextRun: opts.measureTextRun,
     getFlexBasis: opts.getFlexBasis,
     getGridStyle: opts.getGridStyle,
