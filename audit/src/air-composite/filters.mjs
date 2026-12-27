@@ -45,6 +45,25 @@ const EXACT_ZERO_3 = Object.freeze([0, 0, 0]);
 const EXACT_ZERO_5 = Object.freeze([0, 0, 0, 0, 0]);
 const BACKDROP_KIND = 8;
 
+// M1028: W3C Filter Effects 6.1 omitted-argument defaults, used when a
+// `filterMatrixFor(name, value)` caller passes undefined/null/'' (the CSS
+// chain parser resolves its own empty-argument tokens before this point).
+// grayscale/sepia/invert default to 1 (full effect); hue-rotate to 0deg;
+// brightness/contrast/saturate/opacity to 1 (identity). Negative amounts for
+// the >0-allowed functions are clamped to 0 at parse time (the CSS parser
+// rejects them as invalid instead); grayscale/sepia/invert/opacity clamp to
+// [0,1]; brightness/contrast/saturate stay unclamped above 1.
+const OMITTED_DEFAULTS = Object.freeze({
+  brightness: 1,
+  contrast: 1,
+  saturate: 1,
+  opacity: 1,
+  grayscale: 1,
+  sepia: 1,
+  invert: 1,
+  'hue-rotate': 0,
+});
+
 function isArrayOrView(value) {
   return Array.isArray(value) || ArrayBuffer.isView(value);
 }
@@ -682,16 +701,39 @@ export function composeFilterMatrices(steps) {
   return { matrix, offset, alpha };
 }
 
+/**
+ * M1028: resolves an omitted-argument sentinel (undefined/null/'') to the
+ * function's W3C 6.1 omitted default; any other value passes through. This
+ * mirrors the CSS chain parser's empty-argument defaults so a direct
+ * `filterMatrixFor('grayscale', undefined)` builds the full-effect grayscale
+ * matrix instead of throwing on a missing value.
+ */
+export function omittedFilterDefault(name) {
+  const fn = String(name).trim().toLowerCase();
+  return Object.prototype.hasOwnProperty.call(OMITTED_DEFAULTS, fn) ? OMITTED_DEFAULTS[fn] : undefined;
+}
+
+function resolveOmittedValue(fn, value) {
+  if (value === undefined || value === null || value === '') {
+    const fallback = omittedFilterDefault(fn);
+    if (fallback === undefined) {
+      throw new RangeError(`filterMatrixFor: unsupported color filter '${String(fn)}'`);
+    }
+    return fallback;
+  }
+  return value;
+}
+
 export function filterMatrixFor(name, value) {
   const fn = String(name).trim().toLowerCase();
+  const input = resolveOmittedValue(fn, value);
   switch (fn) {
     case 'brightness': {
-      const v = finiteNumber(value, 'brightness');
-      if (v < 0) throw new RangeError(`brightness must be >= 0, got ${v}`);
+      const v = Math.max(0, unclampedAmount(input, 'brightness'));
       return { matrix: [v, 0, 0, 0, v, 0, 0, 0, v], offset: [0, 0, 0], alpha: 1 };
     }
     case 'grayscale': {
-      const p = clamp01(unitAmount(value, 'grayscale'));
+      const p = clamp01(unitAmount(input, 'grayscale'));
       const inv = 1 - p;
       return {
         matrix: [
@@ -704,14 +746,12 @@ export function filterMatrixFor(name, value) {
       };
     }
     case 'contrast': {
-      const v = finiteNumber(value, 'contrast');
-      if (v < 0) throw new RangeError(`contrast must be >= 0, got ${v}`);
+      const v = Math.max(0, unclampedAmount(input, 'contrast'));
       const o = 0.5 - 0.5 * v;
       return { matrix: [v, 0, 0, 0, v, 0, 0, 0, v], offset: [o, o, o], alpha: 1 };
     }
     case 'saturate': {
-      const v = finiteNumber(value, 'saturate');
-      if (v < 0) throw new RangeError(`saturate must be >= 0, got ${v}`);
+      const v = Math.max(0, unclampedAmount(input, 'saturate'));
       const inv = 1 - v;
       return {
         matrix: [
@@ -724,7 +764,7 @@ export function filterMatrixFor(name, value) {
       };
     }
     case 'sepia': {
-      const p = clamp01(unitAmount(value, 'sepia'));
+      const p = clamp01(unitAmount(input, 'sepia'));
       const inv = 1 - p;
       return {
         matrix: [
@@ -737,7 +777,7 @@ export function filterMatrixFor(name, value) {
       };
     }
     case 'invert': {
-      const p = clamp01(unitAmount(value, 'invert'));
+      const p = clamp01(unitAmount(input, 'invert'));
       const a = 1 - 2 * p;
       const o = p;
       return { matrix: [a, 0, 0, 0, a, 0, 0, 0, a], offset: [o, o, o], alpha: 1 };
@@ -745,7 +785,7 @@ export function filterMatrixFor(name, value) {
     case 'hue-rotate': {
       // The angle is intentionally not normalized (W3C Filter Effects 6.1: implementations must
       // not normalize hue-rotate angles so animations beyond 360deg stay observable).
-      const deg = parseAngleDegrees(value, 'hue-rotate');
+      const deg = parseAngleDegrees(input, 'hue-rotate');
       const rad = (deg * Math.PI) / 180;
       const cos = Math.cos(rad);
       const sin = Math.sin(rad);
@@ -766,7 +806,7 @@ export function filterMatrixFor(name, value) {
       };
     }
     case 'opacity': {
-      const p = clamp01(unitAmount(value, 'opacity'));
+      const p = clamp01(unitAmount(input, 'opacity'));
       return { matrix: identityMatrix(), offset: [0, 0, 0], alpha: p };
     }
     default:
@@ -1098,6 +1138,16 @@ function applyMatrixStep(matrix, offset, rgb) {
 }
 
 /**
+ * Matrix layout contract (M1028, verified against downstream consumers):
+ * `matrix` is a row-major 3x3 for column vectors, v' = M*v + offset. The
+ * group-layer shader (`blur.mjs GROUP_LAYER_FRAGMENT`, matrix data uploaded
+ * flat via `uniformMatrix3fv`-style flat arrays) and `filter-exec.mjs`
+ * consume exactly this row-major layout step-by-step with a [0,1] clamp
+ * after every step, un-premultiplying the sampled texel first
+ * (`applyFilterSteps(plain / a) * a`) — so `filterMatrixFor` matrices are
+ * defined over NON-premultiplied, sRGB [0,1] samples. `applyFilterMatrix`
+ * below mirrors that contract in JS and returns premultiplied output.
+ *
  * Applies a filter to a NON-premultiplied input rgb [r, g, b] or [r, g, b, a].
  *
  * Accepted targets:
@@ -1263,7 +1313,9 @@ export function parseCssFilter(input, options = {}) {
         result.sepia = clamp01(1 - (1 - result.sepia) * (1 - value));
         break;
       case 'invert':
-        result.invert = clamp01(1 - (1 - result.invert) * (1 - value));
+        // invert(a).invert(b) composes to invert(a + b - 2ab) — not the
+        // 1-(1-a)(1-b) fold used for grayscale/sepia (M1028).
+        result.invert = clamp01(result.invert + value - 2 * result.invert * value);
         break;
       case 'hue-rotate':
         result.hueRotateDeg += value;
@@ -1276,6 +1328,12 @@ export function parseCssFilter(input, options = {}) {
     }
   }
 
+  // M1028: the scalar summaries above are a diagnostic convenience only.
+  // Repeated same-function calls compose stepwise with a [0,1] clamp after
+  // every step (docs/03 9.2), which is NOT always the folded scalar above:
+  // contrast(2) then contrast(0.5) folds to contrast(1) = identity, but the
+  // stepwise chain maps v -> clamp(2v-0.5) -> 0.5*clamp(...) + 0.25. The
+  // authoritative per-step semantics live in `functions[]`/`steps`.
   result.hueRotate = result.hueRotateDeg;
   const matrixOpCount = result.functions.filter((fn) => COLOR_MATRIX_FUNCTIONS.has(fn.name)).length;
   if (matrixOpCount > FILTER_MAX_OPS) {
@@ -1429,8 +1487,19 @@ function finiteNumber(value, label) {
   return n;
 }
 
+// M1028: shared percent-aware amount reader. CSS <number-percentage> accepts
+// both a bare number (1.2) and a percentage (120% -> 1.2) at every entry
+// point — chain parser, descriptor functions[].value, and direct
+// filterMatrixFor() calls — so '200%' and 2 build the same matrix.
+function unclampedAmount(value, label) {
+  if (typeof value === 'string') {
+    const token = value.trim();
+    if (token === '') throw new RangeError(`${label}: expected finite number, got ${String(value)}`);
+    return parseAmountToken(token, label);
+  }
+  return finiteNumber(value, label);
+}
+
 function unitAmount(value, label) {
-  if (typeof value === 'string') return parseAmountToken(value, label);
-  const n = finiteNumber(value, label);
-  return clamp01(n);
+  return clamp01(unclampedAmount(value, label));
 }
