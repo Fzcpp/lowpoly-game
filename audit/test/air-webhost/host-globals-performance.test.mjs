@@ -56,6 +56,48 @@ test('performance.measure derives duration from marks on the virtual clock', () 
   host.dispose();
 });
 
+test('performance.measure honors numeric end with a mark start', () => {
+  let clockNow = 100;
+  const host = createAirWebHost({
+    doc: blankDoc(),
+    viewport: DEFAULT_VIEWPORT,
+    clock: () => clockNow,
+  });
+  const perf = host.window.performance;
+  perf.mark('s');
+  clockNow = 300;
+  const mixed = perf.measure('m1', { start: 's', end: 250 });
+  assert.equal(mixed.startTime, 100);
+  assert.equal(mixed.duration, 150);
+  assert.equal(perf.getEntriesByName('m1', 'measure')[0].duration, 150);
+  const numeric = perf.measure('m2', { start: 100, end: 250 });
+  assert.equal(numeric.duration, 150);
+  host.dispose();
+});
+
+test('performance.mark/measure return snapshots, not live cache entries', () => {
+  const host = createAirWebHost({ doc: blankDoc(), viewport: DEFAULT_VIEWPORT });
+  const perf = host.window.performance;
+  const victim = perf.mark('victim');
+  victim.name = 'hacked';
+  victim.startTime = 9999;
+  victim.entryType = 'measure';
+  const found = perf.getEntriesByName('victim');
+  assert.equal(found.length, 1, 'mark cache entry survives caller mutation');
+  assert.equal(found[0].name, 'victim');
+  assert.equal(found[0].entryType, 'mark');
+  assert.notEqual(found[0].startTime, 9999);
+  assert.equal(perf.getEntriesByName('hacked').length, 0);
+  const measured = perf.measure('kept', 'victim');
+  measured.name = 'hacked-measure';
+  measured.duration = -1;
+  const storedMeasure = perf.getEntriesByName('kept', 'measure');
+  assert.equal(storedMeasure.length, 1, 'measure cache entry survives caller mutation');
+  assert.equal(storedMeasure[0].name, 'kept');
+  assert.notEqual(storedMeasure[0].duration, -1);
+  host.dispose();
+});
+
 test('performance.now remains virtual-clock aligned alongside marks', () => {
   const scheduler = createFakeScheduler(500);
   const host = createAirWebHost({

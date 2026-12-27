@@ -802,7 +802,7 @@ export function createAirWebHost(options = {}) {
         duration: 0,
       };
       pushPerformanceEntry(entry);
-      return entry;
+      return { ...entry };
     },
     measure(measureName, startOrOptions, endMarkName) {
       const now = safePerformanceNow();
@@ -849,7 +849,7 @@ export function createAirWebHost(options = {}) {
       }
       if (startEntry) startTime = startEntry.startTime;
       endTime = endEntry ? endEntry.startTime : now;
-      if (!endEntry && !startEntry && startOrOptions && typeof startOrOptions === 'object') {
+      if (!endEntry && startOrOptions && typeof startOrOptions === 'object') {
         try {
           if (Number.isFinite(Number(startOrOptions.end)) && typeof startOrOptions.end !== 'string') {
             endTime = Number(startOrOptions.end);
@@ -863,7 +863,7 @@ export function createAirWebHost(options = {}) {
         duration: Math.max(0, endTime - startTime),
       };
       pushPerformanceEntry(entry);
-      return entry;
+      return { ...entry };
     },
     getEntriesByName(name, type) {
       const target = safeEntryName(name);
