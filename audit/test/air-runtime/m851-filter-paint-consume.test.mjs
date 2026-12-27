@@ -402,3 +402,50 @@ test('m851: aggressive negative/overflow clip ancestor still emits the filter it
   assert.deepEqual(item.clipRect, [100, 100, 200, 200], 'overflow clip stays on the item like other element paint');
   assert.deepEqual(item.filterState.steps.map((s) => s.name), ['contrast']);
 });
+
+test('m851 r2 (P2-B): accessor/Proxy-hostile filter entries fail closed to null and never throw', () => {
+  const badType = {};
+  Object.defineProperty(badType, 'type', { get() { throw new Error('boom-type'); } });
+  const badValue = { type: 'brightness', value: 2 };
+  Object.defineProperty(badValue, 'value', { get() { throw new Error('boom-value'); } });
+  const proxyEntry = new Proxy({ type: 'brightness', value: 2 }, {
+    get(target, prop) {
+      if (prop === 'type' || prop === 'value') throw new Error('boom-proxy-get');
+      return target[prop];
+    },
+    ownKeys() { throw new Error('boom-proxy-ownKeys'); },
+  });
+  const proxyArray = new Proxy([{ type: 'brightness', value: 2 }], {
+    get(target, prop) {
+      if (prop === 'length' || prop === '0') throw new Error('boom-proxy-array');
+      return target[prop];
+    },
+  });
+  assert.doesNotThrow(() => buildElementFilterState([badType]), 'throwing type accessor');
+  assert.equal(buildElementFilterState([badType]), null);
+  assert.doesNotThrow(() => buildElementFilterState([badValue]), 'throwing value accessor');
+  assert.equal(buildElementFilterState([badValue]), null);
+  assert.doesNotThrow(() => buildElementFilterState([proxyEntry]), 'Proxy entry');
+  assert.equal(buildElementFilterState([proxyEntry]), null);
+  assert.doesNotThrow(() => buildElementFilterState(proxyArray), 'Proxy array');
+  assert.equal(buildElementFilterState(proxyArray), null);
+  assert.equal(
+    buildElementFilterState([{ type: 'brightness', value: 2 }, badValue]),
+    null,
+    'one hostile entry fails the whole chain closed (no partial state)',
+  );
+
+  // Plan level: the hostile chain must not abort buildRenderPlan. The legacy
+  // chain metadata also degrades (normalizeFilterChain -> []), so the hostile
+  // plan is identical to the same element with no filter at all.
+  const plainRoot = makeEl('div', { nodeId: 41 });
+  const plainStyles = new Map([[plainRoot, { bgColor: [1, 0, 0, 1] }]]);
+  const hostileRoot = makeEl('div', { nodeId: 41 });
+  const hostileStyles = new Map([[hostileRoot, { bgColor: [1, 0, 0, 1], filter: [badValue] }]]);
+  let hostilePlan = null;
+  assert.doesNotThrow(() => { hostilePlan = planFor(hostileStyles, hostileRoot); }, 'hostile chain does not abort the frame build');
+  const plainPlan = planFor(plainStyles, plainRoot);
+  assert.deepEqual(hostilePlan.filters, [], 'no composite filter item for a hostile chain');
+  assert.equal(hostilePlan.items.some((i) => i.role === 'filter'), false);
+  assert.deepEqual(hostilePlan.items, plainPlan.items, 'hostile-filter plan is byte-identical to the no-filter plan');
+});

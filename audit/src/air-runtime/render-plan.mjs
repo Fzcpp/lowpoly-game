@@ -1483,11 +1483,26 @@ function cloneExtraValue(value) {
 }
 
 function normalizeFilterChain(raw) {
-  if (!Array.isArray(raw)) return [];
+  // M851 r2 (P2-B): cloneExtraValue walks own keys, so a throwing accessor or a
+  // Proxy entry would propagate out of normalizeStyle/emitItem and abort the
+  // frame build. A hostile entry degrades to [] (none) like normalizeStyle's
+  // other hostile-read guards; a good entry before a hostile one degrades the
+  // whole chain to [] rather than partially cloning it.
+  let list;
+  try {
+    if (!Array.isArray(raw)) return [];
+    list = raw;
+  } catch (_hostileFilterChainError) {
+    return [];
+  }
   const out = [];
-  for (const entry of raw) {
-    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
-    out.push(cloneExtraValue(entry));
+  try {
+    for (const entry of list) {
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+      out.push(cloneExtraValue(entry));
+    }
+  } catch (_hostileFilterChainError) {
+    return [];
   }
   return out;
 }
@@ -1897,14 +1912,26 @@ function cloneFilterState(state) {
  * the legacy `filter` chain metadata with no composite item. Never throws.
  */
 export function buildElementFilterState(chain) {
-  if (!Array.isArray(chain) || chain.length === 0) return null;
-  if (!filterChainHasPaintWork(chain)) return null;
-  const functions = [];
-  for (const entry of chain) {
-    const fn = filterChainEntryToCompositeFunction(entry);
-    if (fn) functions.push(fn);
+  // M851 r2 (P2-B): the classification/adaptation reads run before the
+  // buildFilterState try/catch, so a throwing accessor or a Proxy entry would
+  // propagate out of here into paintBoxSurface/buildRenderPlan. Reading a
+  // hostile chain fails closed to null (legacy filter metadata only), exactly
+  // like the normalizeStyle hostile-read guards elsewhere in this module.
+  let hasPaintWork;
+  let functions;
+  try {
+    if (!Array.isArray(chain) || chain.length === 0) return null;
+    hasPaintWork = filterChainHasPaintWork(chain);
+    if (!hasPaintWork) return null;
+    functions = [];
+    for (const entry of chain) {
+      const fn = filterChainEntryToCompositeFunction(entry);
+      if (fn) functions.push(fn);
+    }
+  } catch (_hostileChainError) {
+    return null;
   }
-  if (functions.length === 0) return null;
+  if (!functions || functions.length === 0) return null;
   // `normalizeParsedFilter` inside buildFilterState spreads the functions
   // record over a `parseCssFilter('none')` base, so aggregate fields that the
   // string parser would derive (blurPx sum, drop-shadow/url unsupported
