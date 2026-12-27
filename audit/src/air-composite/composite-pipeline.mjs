@@ -610,7 +610,14 @@ export function createCompositePipeline(options = {}) {
           Error,
         );
       }
-      if (returned && typeof returned === 'object' && typeof returned.then === 'function') {
+      if (returned && (typeof returned === 'object' || typeof returned === 'function') && typeof returned.then === 'function') {
+        // Attach a rejection handler before failing closed so a rejecting
+        // promise/thenable never escapes as an unhandled rejection.
+        try {
+          Promise.resolve(returned).catch(() => {});
+        } catch {
+          // best-effort: observing the thenable must never mask the async failure
+        }
         throw makeError(
           COMPOSITE_PIPELINE_ERROR_CODES.LAYER_ASYNC_UNSUPPORTED,
           `createCompositePipeline.composite: layer "${layer.name}" (${phase}) returned a thenable; composite layers must be synchronous`,

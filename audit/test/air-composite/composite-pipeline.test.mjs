@@ -448,6 +448,91 @@ test('async layer callbacks are rejected with LAYER_ASYNC_UNSUPPORTED', () => {
   );
 });
 
+test('rejecting async layer fails closed as LAYER_ASYNC_UNSUPPORTED with no unhandled rejection', async () => {
+  const unhandled = [];
+  const onUnhandled = (reason) => { unhandled.push(reason); };
+  process.on('unhandledRejection', onUnhandled);
+  try {
+    const env = createMockGL();
+    const handle = createCompositePipeline({
+      gl: env.gl,
+      blur: makeBlurSpy(),
+      layers: [{ name: 'async-reject', run: async () => { throw new Error('async boom'); } }],
+    });
+    assert.throws(
+      () => handle.composite(makeCtx({ items: [] })),
+      (err) => {
+        assert.equal(err.code, COMPOSITE_PIPELINE_ERROR_CODES.LAYER_ASYNC_UNSUPPORTED);
+        assert.equal(err.details.layerName, 'async-reject');
+        assert.equal(err.details.stage, 'layer');
+        return true;
+      },
+    );
+    await new Promise((resolve) => { setTimeout(resolve, 10); });
+    assert.deepEqual(unhandled, [], 'the rejected layer promise must be observed, never an unhandled rejection');
+  } finally {
+    process.off('unhandledRejection', onUnhandled);
+  }
+});
+
+test('rejecting thenables in return mode: structured result with no unhandled rejection (native, object, function)', async () => {
+  const unhandled = [];
+  const onUnhandled = (reason) => { unhandled.push(reason); };
+  process.on('unhandledRejection', onUnhandled);
+  try {
+    const env = createMockGL();
+
+    const nativePipe = createCompositePipeline({
+      gl: env.gl,
+      blur: makeBlurSpy(),
+      throwOnError: false,
+      layers: [{ name: 'async-return', run: async () => { throw new Error('async return boom'); } }],
+    });
+    const resNative = nativePipe.composite(makeCtx({ items: [] }));
+    assert.equal(resNative.ok, false);
+    assert.equal(resNative.code, COMPOSITE_PIPELINE_ERROR_CODES.LAYER_ASYNC_UNSUPPORTED);
+    assert.equal(resNative.failedLayerName, 'async-return');
+
+    const objectPipe = createCompositePipeline({
+      gl: env.gl,
+      blur: makeBlurSpy(),
+      throwOnError: false,
+      layers: [{
+        name: 'obj-thenable',
+        run: () => ({
+          then(_onFulfilled, onRejected) {
+            onRejected(new Error('obj thenable boom'));
+          },
+        }),
+      }],
+    });
+    const resObj = objectPipe.composite(makeCtx({ items: [] }));
+    assert.equal(resObj.ok, false);
+    assert.equal(resObj.code, COMPOSITE_PIPELINE_ERROR_CODES.LAYER_ASYNC_UNSUPPORTED);
+    assert.equal(resObj.failedLayerName, 'obj-thenable');
+
+    const fnThenable = function fnThenable() {};
+    fnThenable.then = (_onFulfilled, onRejected) => {
+      onRejected(new Error('fn thenable boom'));
+    };
+    const fnPipe = createCompositePipeline({
+      gl: env.gl,
+      blur: makeBlurSpy(),
+      throwOnError: false,
+      layers: [{ name: 'fn-thenable', run: () => fnThenable }],
+    });
+    const resFn = fnPipe.composite(makeCtx({ items: [] }));
+    assert.equal(resFn.ok, false);
+    assert.equal(resFn.code, COMPOSITE_PIPELINE_ERROR_CODES.LAYER_ASYNC_UNSUPPORTED);
+    assert.equal(resFn.failedLayerName, 'fn-thenable');
+
+    await new Promise((resolve) => { setTimeout(resolve, 10); });
+    assert.deepEqual(unhandled, [], 'no rejected thenable may escape as an unhandled rejection');
+  } finally {
+    process.off('unhandledRejection', onUnhandled);
+  }
+});
+
 test('backdrop failure: blur executor throw wraps as BACKDROP_BLUR_FAILED with the backdrop code preserved', () => {
   const env = createMockGL();
   const seq = [];
