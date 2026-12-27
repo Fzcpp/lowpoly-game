@@ -113,9 +113,10 @@ paint half. Both fixed here, all inside mission scope:
 - New tests: `test/air-render/m700-color-and-text-shadow.test.mjs` +
   `test/air-runtime/m700-text-shadow-sampling.test.mjs` (19 in round 1) plus
   round-2 additions (P2-1 stroke-shape test, fill-alpha test, 2 renderer
-  tests) → **517/517 pass, exit 0** over
+  tests) → **539/539 pass, exit 0** over
   `test/air-render/*.test.mjs test/field-mapper/*.test.mjs test/air-runtime/*.test.mjs`
-  (round-1 directed total was 513; +4 new tests).
+  re-run on the rebased tip (539 = 517 + 22 tests that landed with the base;
+  round-1 directed total was 513).
   Mutation teeth seen while developing: dropping the `parseColor` export,
   a `const n` reassignment in `groupInstances`, and a wrong test expectation
   each turned the suite red before the fix.
