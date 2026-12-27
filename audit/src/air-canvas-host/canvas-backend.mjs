@@ -142,11 +142,14 @@
 //   unaffected by CTM scale/rotation), and the M943 dirty accounting
 //   faults 'full' for any active shadow so a sub-rect upload can never
 //   clip the blurred halo. With enhanceContext, shadowColor is tracked
-//   alongside shadowBlur/shadowOffsetX/Y (seeded from the host, validated
-//   with parseShadowColorAlpha — invalid writes are ignored per spec and
-//   the color string forwards verbatim, alpha untouched), saved/restored
-//   with the stack, and written back to the host on restore so tracked
-//   and host state stay in sync even with hosts lacking a save stack.
+//   alongside shadowBlur/shadowOffsetX/Y (seeded from the host; any
+//   non-empty string write forwards verbatim — the host parser owns CSS
+//   color validity, so hsl()/lab()/color() glow forms the local alpha
+//   helper doesn't classify are never dropped here — while non-string
+//   and '' writes are ignored per CSSOM, leaving the previous color
+//   untouched), saved/restored with the stack, and written back to the
+//   host on restore so tracked and host state stay in sync even with
+//   hosts lacking a save stack.
 
 import { CANVAS_HOST_ERROR_CODES as CODES, createCanvasHostError } from './errors.mjs';
 
@@ -944,11 +947,13 @@ function registerWrappedOwner(context, owner) {
         return typeof cur === 'string' && VALID_COMPOSITE_OPS.has(cur) ? cur : state.composite;
       }
       // M980: tracked shadowColor answers verbatim (alpha untouched); the
-      // host value wins only when it is a parseable color string, so a
-      // host that normalized the write still reports its own form.
+      // host value wins whenever it reads back as a string, so a host
+      // that normalized the write still reports its own form — including
+      // CSS color forms (hsl()/lab()/color()) the local alpha helper
+      // cannot classify. Non-string host reads fall back to tracked.
       if (state.enhance && prop === 'shadowColor') {
         const cur = readStateProp(target, prop);
-        return typeof cur === 'string' && !Number.isNaN(parseShadowColorAlpha(cur)) ? cur : state.shadowColor;
+        return typeof cur === 'string' ? cur : state.shadowColor;
       }
       const value = readStateProp(target, prop);
       if (typeof value !== 'function') return value;
@@ -1024,14 +1029,18 @@ function registerWrappedOwner(context, owner) {
         try { target[prop] = value; } catch { /* tracked value still answers */ }
         return true;
       }
-      // M980: shadowColor is a string state prop with the spec ignore rule
-      // (unparseable writes — non-string, hostile toString — are ignored,
-      // never thrown); valid writes forward VERBATIM so the rgba alpha
-      // reaches the host exactly as written (never forced to 1, never
-      // premultiplied twice — the host composites source-over with it).
+      // M980: shadowColor is a string state prop. Any non-empty string
+      // forwards VERBATIM so the rgba alpha reaches the host exactly as
+      // written (never forced to 1, never premultiplied twice — the host
+      // composites source-over with it), and the host parser owns CSS
+      // color validity: hsl()/lab()/color() forms this backend's
+      // parseShadowColorAlpha helper cannot classify must not be dropped
+      // here, or their glow silently vanishes. Only non-string writes
+      // and '' are ignored per CSSOM, leaving the previous color
+      // untouched; accepted writes are tracked verbatim for readback and
+      // restore write-back (never thrown, hostile objects included).
       if (state.enhance && prop === 'shadowColor') {
-        if (typeof value !== 'string') return true;
-        if (Number.isNaN(parseShadowColorAlpha(value))) return true;
+        if (typeof value !== 'string' || value === '') return true;
         state.shadowColor = value;
         try { target[prop] = value; } catch { /* tracked value still answers */ }
         return true;

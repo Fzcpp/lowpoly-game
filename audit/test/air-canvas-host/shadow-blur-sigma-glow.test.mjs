@@ -147,6 +147,40 @@ test('M980 enhanced invalid shadowColor writes are ignored, never thrown', () =>
   assert.equal(raw.shadowBlur, 0);
 });
 
+test('M980 enhanced hsla() glow color forwards verbatim and reads back (P1 regression)', () => {
+  const { ctx, raw } = setup({ enhance: true });
+  // parseShadowColorAlpha does not classify hsl()/lab()/color() forms;
+  // the alpha helper must not gate forwarding or these glow colors vanish.
+  ctx.shadowColor = 'hsla(180, 100%, 50%, 0.35)';
+  assert.equal(raw.shadowColor, 'hsla(180, 100%, 50%, 0.35)', 'host receives the hsla write verbatim');
+  assert.equal(ctx.shadowColor, 'hsla(180, 100%, 50%, 0.35)');
+  for (const color of [
+    'lab(88% -45 -12 / 0.35)',
+    'oklch(0.85 0.15 190 / 0.5)',
+    'color(display-p3 0.2 0.9 1 / 0.35)',
+  ]) {
+    ctx.shadowColor = color;
+    assert.equal(raw.shadowColor, color, `host receives ${color} verbatim`);
+    assert.equal(ctx.shadowColor, color);
+  }
+});
+
+test('M980 enhanced empty-string shadowColor write leaves the previous color untouched (P1 regression)', () => {
+  const { ctx, raw } = setup({ enhance: true });
+  ctx.shadowColor = 'rgba(10, 20, 30, 0.4)';
+  assert.equal(raw.shadowColor, 'rgba(10, 20, 30, 0.4)');
+  // CSSOM: an unparseable assignment is ignored — the previous color is
+  // kept, tracked and host-side alike; '' must not become a valid write.
+  ctx.shadowColor = '';
+  assert.equal(ctx.shadowColor, 'rgba(10, 20, 30, 0.4)', 'empty write ignored, previous color kept');
+  assert.equal(raw.shadowColor, 'rgba(10, 20, 30, 0.4)');
+  ctx.shadowColor = null;
+  ctx.shadowColor = undefined;
+  ctx.shadowColor = ['cyan'];
+  assert.equal(ctx.shadowColor, 'rgba(10, 20, 30, 0.4)', 'non-string writes ignored without throwing');
+  assert.equal(raw.shadowColor, 'rgba(10, 20, 30, 0.4)');
+});
+
 test('M980 enhanced save/restore round-trips the full shadow quad incl. host write-back', () => {
   const { ctx, raw } = setup({ enhance: true });
   // The fake host has no real save stack, so only the M980 write-back can
