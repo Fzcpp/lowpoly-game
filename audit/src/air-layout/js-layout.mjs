@@ -2,7 +2,13 @@
  * air-layout 确定性纯 JS CSS 布局引擎（第一版）。
  *
  * 输入：任意节点树 + `getStyleRecord(node)`（返回 air-contracts 的 80-word StyleRecord，
- * 返回 null/undefined 时按 `createStyleRecord()` 默认值处理）。
+ * 返回 null/undefined 时按 `createStyleRecord()` 默认值处理）。M794 起 `styleOf(node)`
+ * 是 `getStyleRecord` 的等价别名（runtime 的注入名），两者同时给出时 `getStyleRecord`
+ * 优先；两者都缺省时走默认样式源：依次探查节点字段 `styleRecord`（boot/doc-sync 盖章的
+ * 计算记录）> `record`（测试夹具/mountir 形状）> `style`，仅当候选值是真实 StyleRecord
+ * 形状（ArrayBuffer / TypedArray 视图 / `{buffer,f32,u32}`）时采用，字符串 style、
+ * CSSStyleDeclaration 类对象与其它垃圾值回落到契约默认快照。显式 getter 的返回值不做
+ * 形状过滤（与既存行为一致），默认路径的过滤只作用于节点字段探查。
  * 输出：`{ nodes: Map<node, LayoutBox>, source: 'js', stats }`。
  *
  * ## 盒模型口径（显式声明）
@@ -242,6 +248,7 @@ export const LAYOUT_SPEC = Object.freeze({
   pseudoBoxesKeying: 'Map<originNode, Map<"::before"|"::after", LayoutBox>>',
   emptyInlineDeclaredSize: 'M740: empty non-replaced inline with definite width/height keeps declared size in inline runs and intrinsic sizing; non-empty inline keeps M579 ignore rule',
   textOverflowVia: 'options.getTextOverflow|options.textOverflow|node.style textOverflow/text-overflow string fields (clip default; ellipsis truncates single nowrap line to longest prefix + U+2026 when the text-style chain declares it and the box clips overflow)',
+  styleRecordVia: 'options.getStyleRecord|options.styleOf (getStyleRecord wins; M794) | default node fields styleRecord>record>style (real StyleRecord shape only)',
 });
 
 const EMPTY_ARRAY = Object.freeze([]);
@@ -292,9 +299,40 @@ function intersectRect(a, b) {
   return [x1, y1, Math.max(0, x2 - x1), Math.max(0, y2 - y1)];
 }
 
+// M794 默认样式源（无显式 getter 时）：依次探查节点字段 `styleRecord`（boot/doc-sync 给
+// 活节点盖章的计算记录，见 air-runtime/runtime.mjs:2024-2025 的 styleOf 注入路径）、
+// `record`（测试夹具 el()/mountir 形状，test/air-layout/helpers.mjs:186,194）、`style`
+//（少数宿主把记录放在 style 字段上）。只接受真实 StyleRecord 形状——字符串 style、
+// VStyleDeclaration（air-vnode `el.style`）等字符串样式面回落契约默认快照，与
+// “返回 null/undefined 时按 createStyleRecord() 默认值处理”的既存口径一致；显式 getter
+// 的返回值不受此过滤（见 resolveBaseGetStyle）。
 function defaultGetStyleRecord(node) {
-  if (node && typeof node === 'object' && node.styleRecord != null) return node.styleRecord;
+  if (!node || typeof node !== 'object') return null;
+  const keys = ['styleRecord', 'record', 'style'];
+  for (let i = 0; i < keys.length; i++) {
+    const candidate = readNodeFieldSafe(node, keys[i]);
+    if (isStyleRecordLike(candidate)) return candidate;
+  }
   return null;
+}
+
+function readNodeFieldSafe(node, key) {
+  try {
+    return node[key];
+  } catch (_fieldError) {
+    return undefined;
+  }
+}
+
+// M794 样式记录 getter 解析：`getStyleRecord` 优先，`styleOf` 是 runtime 注入的同义
+// 别名（runtime.mjs:2024-2025 同时给出两个同名函数）。两者都缺省 → 默认样式源。
+// 显式 getter 的返回值不做形状过滤（既存行为：非法记录在快照读取时抛 TypeError 由调用方
+// 负责）；伪元素路径仍在 resolvePseudoSpec 对伪元素记录做形状校验。
+function resolveBaseGetStyle(options) {
+  const opts = options && typeof options === 'object' ? options : {};
+  if (typeof opts.getStyleRecord === 'function') return opts.getStyleRecord;
+  if (typeof opts.styleOf === 'function') return opts.styleOf;
+  return defaultGetStyleRecord;
 }
 
 function childListOf(node) {
@@ -4539,7 +4577,7 @@ function performLayout(env, rootNode, options) {
   env.textOverflowCache = new Map();
   env.pseudoEnabled = !!(env.getPseudoStyle || env.getPseudoBox);
   env.pseudoChildrenCache = new Map();
-  const baseGetStyle = typeof opts.getStyleRecord === 'function' ? opts.getStyleRecord : defaultGetStyleRecord;
+  const baseGetStyle = resolveBaseGetStyle(opts);
   if (env.pseudoEnabled) {
     env.getStyle = (node) => (isPseudoNode(node) ? node[PSEUDO_RECORD] : baseGetStyle(node));
   } else {
@@ -4616,6 +4654,7 @@ export function createJsLayout(options = {}) {
   const opts = options && typeof options === 'object' ? options : {};
   const engineState = { nodeCount: 0, measuredTextNodes: 0, layoutPasses: 0 };
   const baseEnv = {
+    defaultGetStyleRecord: resolveBaseGetStyle(opts),
     defaultMeasureTextRun: typeof opts.measureTextRun === 'function' ? opts.measureTextRun : null,
     defaultGetFlexBasis: typeof opts.getFlexBasis === 'function' ? opts.getFlexBasis : null,
     defaultRootFontSize: opts.rootFontSize,
@@ -4659,6 +4698,12 @@ export function createJsLayout(options = {}) {
     }
     if (mergedOpts.textOverflow === undefined && baseEnv.defaultTextOverflow !== undefined) {
       mergedOpts.textOverflow = baseEnv.defaultTextOverflow;
+    }
+    // M794: engine-level getStyleRecord/styleOf default (createLayoutEngine /
+    // createJsLayout options). Per-call getStyleRecord/styleOf always wins;
+    // getStyleRecord wins over styleOf at both levels (resolveBaseGetStyle).
+    if (typeof mergedOpts.getStyleRecord !== 'function' && typeof mergedOpts.styleOf !== 'function') {
+      mergedOpts.getStyleRecord = baseEnv.defaultGetStyleRecord;
     }
     const { nodes, pseudos } = performLayout(env, rootNode, mergedOpts);
     engineState.layoutPasses += 1;
