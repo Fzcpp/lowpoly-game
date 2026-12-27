@@ -48,9 +48,14 @@ for every element. No sampler or resolver change was needed.
   so it is not dropped here — dropping it on the creation frame made a
   late-created **paused-at-first-sight** element re-seed as already-running on
   its next frame and jump to its end state on resume (round-1 review p2,
-  probes C4/C6; fixed in round 2). A pure `playState` flip is
-  a pause/resume, not a restart: origin and freeze/resume continuity are kept
-  (in local elapsed units).
+  probes C4/C6; fixed in round 2). On the re-pin path any pre-existing pause
+  track is zeroed in place (`resumeOffsetMs = 0`, `frozenElapsed = 0`, entry
+  kept so `wasPaused` re-derives from the new records below): a stale
+  `resumeOffsetMs` from an earlier pause->resume history otherwise leaked into
+  the restarted animation (running sampled `localElapsed + staleOffset`,
+  paused froze at `local 0 + staleOffset`) — round-2 review p2, probes P2/P3/P4;
+  fixed in round 3. A pure `playState` flip is a pause/resume, not a restart:
+  origin and freeze/resume continuity are kept (in local elapsed units).
 - Explicit creation timestamps win over sighting: finite
   `animationCreatedAtMs` / `createdAtMs` / `animationStartAtMs` on the node,
   the (normalized) style, or a structured record. Non-numeric candidates
@@ -71,7 +76,7 @@ for every element. No sampler or resolver change was needed.
   `createdAtMs` / `animationStartAtMs` through normalization so the runtime
   tracker can read them off the effective style. Absent fields add nothing.
 
-### `audit/test/air-runtime/m747-animation-origin-delay-fill.test.mjs` (new, 10 tests)
+### `audit/test/air-runtime/m747-animation-origin-delay-fill.test.mjs` (new, 12 tests)
 
 1. Pure sampler stagger: delays gate each `.menu-btn` entry; `forwards` holds.
 2. Resolver end-to-end: nth-child delays (0.05/0.1/0.15) reach the plan;
@@ -86,12 +91,20 @@ for every element. No sampler or resolver change was needed.
 9. Late element created already-`paused` (shorthand keyword) resumes its held
    fade on resume instead of jumping to the end (round-1 p2, probe C4).
 10. Same shape via the `animationPlayState` longhand (probe C6).
+11. Restart after a pause/resume history: running -> paused -> resumed ->
+    duration change restarts at 0, then 0.25 at +1000ms of the new 4s loop
+    (round-2 p2, probe P4 shape).
+12. Duration change while paused after a pause/resume history: restarted
+    animation holds local 0 while paused, then runs the new fade from 0 on
+    resume (round-2 p2, probe P2 shape).
 
 ## Verification (pure Node, this worktree)
 
 - `node --test test/air-runtime/m747-animation-origin-delay-fill.test.mjs` —
-  **10/10 pass, exit 0** (round 2 added the C4/C6 paused-resume cases).
-- `node --test "test/air-runtime/*.test.mjs"` — **361/361 pass, exit 0**
+  **12/12 pass, exit 0** (round 2 added the C4/C6 paused-resume cases; round 3
+  added the P2/P4 restart-after-history cases — both fail at the round-2 tip
+  `a46e2c49` and pass after the re-pin zeroing fix).
+- `node --test "test/air-runtime/*.test.mjs"` — **363/363 pass, exit 0**
   (includes the pre-existing M639/M655/M670/M684/M699/M700 suites unchanged).
 - `node --test "test/air-style/*.test.mjs"` — **360/360 pass, exit 0**.
 - `node --test test/smoke.test.mjs` — **6/6 pass, exit 0**.

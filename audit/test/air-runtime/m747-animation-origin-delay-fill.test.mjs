@@ -316,6 +316,94 @@ test('M747 paused-at-first-sight late element via animationPlayState resumes its
   h.runtime.stop();
 });
 
+test('M747 restart after pause/resume history: duration change restarts at 0 (round-2 p2, P4 shape)', () => {
+  // Review round-2 p2: a signature-change restart must not inherit the pause
+  // track left by an earlier pause->resume. Running samples localElapsed +
+  // resumeOffsetMs, so a stale non-zero offset made the restarted (4s)
+  // animation appear already part-way through (opacity 1 instead of 0).
+  const h = makeRuntimeHarness({});
+  h.runtime.init({ root: h.root });
+  h.runtime.renderFrame(0);
+  // Late element appears at t=5000 with a 2s infinite fade (its own origin).
+  h.style.animation = 'overlay-in 2s linear infinite';
+  h.runtime.handleDirty(h.root);
+  h.runtime.renderFrame(5000);
+  close(h.opacity(), 0, 1e-6, 'late element starts at its own t=0');
+  h.runtime.renderFrame(6000);
+  close(h.opacity(), 0.5, 1e-6, 'half-way through the 2s loop at local 1000ms');
+  // Pause at local 1000ms (t=6000), hold, then resume at t=8000. The resume
+  // carries a non-zero resumeOffsetMs (-2000) into the next running record.
+  h.style.animation = 'overlay-in 2s linear infinite paused';
+  h.runtime.handleDirty(h.root);
+  h.runtime.renderFrame(6000);
+  close(h.opacity(), 0.5, 1e-6, 'paused freeze holds the pause instant');
+  h.runtime.renderFrame(8000);
+  close(h.opacity(), 0.5, 1e-6, 'frozen value does not advance while paused');
+  h.style.animation = 'overlay-in 2s linear infinite running';
+  h.runtime.handleDirty(h.root);
+  h.runtime.renderFrame(8000);
+  close(h.opacity(), 0.5, 1e-6, 'resume continues from the frozen position');
+  h.runtime.renderFrame(8500);
+  close(h.opacity(), 0.75, 1e-6, 'resumed loop advances 500ms past the frozen point (effective 1500ms)');
+  // Restart while running (duration 2s -> 4s) at t=8500: CSS replaces the
+  // animation, so the new 4s fade starts at 0 (the stale resume offset must
+  // not leak in — it drove the effective elapsed negative and painted the
+  // static end value instead of the restarted start).
+  h.style.animation = 'overlay-in 4s linear infinite';
+  h.runtime.handleDirty(h.root);
+  h.runtime.renderFrame(8500);
+  close(h.opacity(), 0, 1e-6, 'duration-change restart starts at 0, not the stale resume offset');
+  h.runtime.renderFrame(9500);
+  close(h.opacity(), 0.25, 1e-6, '1000ms into the restarted 4s loop reads 0.25');
+  h.runtime.stop();
+});
+
+test('M747 restart while paused after pause/resume history: held at 0 (round-2 p2, P2 shape)', () => {
+  // Same history, but the signature change happens while paused: the restart
+  // re-pins the origin and the paused record must freeze at local 0 (opacity 0),
+  // not at 0 + the stale resume offset. The pre-change paused-at-first-sight
+  // survival (C4/C6) is preserved by zeroing offsets, not dropping the track.
+  const h = makeRuntimeHarness({});
+  h.runtime.init({ root: h.root });
+  h.runtime.renderFrame(0);
+  h.style.animation = 'overlay-in 2s linear both';
+  h.runtime.handleDirty(h.root);
+  h.runtime.renderFrame(5000);
+  close(h.opacity(), 0, 1e-6, 'late element starts at its own t=0');
+  h.runtime.renderFrame(6000);
+  close(h.opacity(), 0.5, 1e-6, 'half-way through the 2s fade at local 1000ms');
+  // Pause -> resume cycle leaves a non-zero resumeOffsetMs on the track.
+  h.style.animation = 'overlay-in 2s linear both paused';
+  h.runtime.handleDirty(h.root);
+  h.runtime.renderFrame(6000);
+  close(h.opacity(), 0.5, 1e-6, 'paused freeze holds the pause instant');
+  h.style.animation = 'overlay-in 2s linear both running';
+  h.runtime.handleDirty(h.root);
+  h.runtime.renderFrame(8000);
+  close(h.opacity(), 0.5, 1e-6, 'resume continues from the frozen position');
+  // Pause again, then change the duration while paused.
+  h.style.animation = 'overlay-in 2s linear both paused';
+  h.runtime.handleDirty(h.root);
+  h.runtime.renderFrame(8000);
+  close(h.opacity(), 0.5, 1e-6, 'paused again at the same position');
+  h.style.animation = 'overlay-in 4s linear both paused';
+  h.runtime.handleDirty(h.root);
+  h.runtime.renderFrame(8000);
+  close(h.opacity(), 0, 1e-6, 'restart while paused holds the new start (local 0), not the stale offset');
+  h.runtime.renderFrame(9000);
+  close(h.opacity(), 0, 1e-6, 'restarted animation stays held at 0 while paused');
+  // Resuming the restarted animation runs the new 4s fade from 0.
+  h.style.animation = 'overlay-in 4s linear both running';
+  h.runtime.handleDirty(h.root);
+  h.runtime.renderFrame(9000);
+  close(h.opacity(), 0, 1e-6, 'resume of the restarted animation starts at 0');
+  h.runtime.renderFrame(10000);
+  close(h.opacity(), 0.25, 1e-6, '1000ms into the restarted 4s fade reads 0.25');
+  h.runtime.renderFrame(13000);
+  close(h.opacity(), 1, 1e-6, 'restarted 4s fade completes at 4000ms after resume');
+  h.runtime.stop();
+});
+
 test('M747 delay+fill on a late element: backwards fill holds first keyframe during its own delay', () => {
   const h = makeRuntimeHarness({});
   h.runtime.init({ root: h.root });

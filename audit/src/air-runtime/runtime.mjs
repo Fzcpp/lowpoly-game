@@ -530,8 +530,8 @@ export function createAirRuntime(deps) {
   }
 
   // M747 per-element origin: returns the elapsed-ms origin for this (origin, pseudo).
-  // First sight pins `elapsedNowMs`; a signature change re-pins there and drops the
-  // pause track so the new records start clean. An explicit finite timestamp on the
+  // First sight pins `elapsedNowMs`; a signature change re-pins there and resets any
+  // existing pause track so the new records start clean. An explicit finite timestamp on the
   // node/style record (`animationCreatedAtMs` / `createdAtMs` / `animationStartAtMs`,
   // or the same on structured records) wins and is never re-pinned by sighting.
   function resolveAnimationOriginFor(originNode, pseudo, effectiveStyle, records, elapsedNowMs) {
@@ -598,13 +598,30 @@ export function createAirRuntime(deps) {
       // Signature change after the first built frame = CSS restart: re-pin at now.
       // During the first build the boot origin applies (creation 0), exactly as
       // pre-M747, so a tree first rendered at t=500 still reads 500ms elapsed.
-      // The pause track is NOT dropped here: a fresh track is seeded from the
-      // new local origin below (frozen at local 0 when paused), which is exactly
-      // what a never-seen element needs — dropping it made `advancePauseStateFor`
-      // re-seed an already-running track on the *next* frame, losing the resume
-      // offset a paused-at-first-sight element froze at its start on resume.
+      // Reset any existing pause track in place (never drop the map entry):
+      // `resumeOffsetMs`/`frozenElapsed` from a prior pause->resume history would
+      // otherwise leak into the restarted animation (running samples
+      // `localElapsed + staleOffset`; paused freezes at `local 0 + staleOffset`),
+      // while dropping the entry made `advancePauseStateFor` re-seed an
+      // already-running track on the *next* frame, losing the resume offset a
+      // paused-at-first-sight element froze at its start on resume (round-1 p2).
+      // Zeroing the offsets keeps the seated track (`wasPaused` is re-derived
+      // from the new records below) in the new local units: a fresh track is
+      // seeded from the new local origin (frozen at local 0 when paused), which
+      // is exactly what a never-seen element needs, and a previously existing
+      // track restarts at 0.
       const createdAt = animState.hasBuiltAnimationFrame ? elapsedNowMs : 0;
       perOrigin.set(pseudoKey, createdAt);
+      const pausedTracks = animState.pauseByNode.get(originNode);
+      const prevTrack = pausedTracks ? pausedTracks.get(pseudoKey) : undefined;
+      if (Array.isArray(prevTrack)) {
+        for (const track of prevTrack) {
+          if (track && typeof track === 'object') {
+            track.resumeOffsetMs = 0;
+            track.frozenElapsed = 0;
+          }
+        }
+      }
       if (createdAt === 0) return elapsedNowMs;
       return 0;
     }
