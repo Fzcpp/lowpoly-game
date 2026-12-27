@@ -203,9 +203,42 @@
  * - 纯函数出口：`parseTouchAction` / `parseOverscrollBehavior`
  *   （geometry.mjs，经 index.mjs 导出）供宿主/测试按同一口径解析样式字符串。
  *
- * ## 键盘
- * - `keydown`/`keyup` 派发到 `doc.activeElement`（须可聚焦），否则回退 `doc.body`；事件冒泡到文档与
- *   `doc.defaultView`（经 air-vnode events.mjs 的 defaultView 路径）。
+ * ## 键盘（M909 key/code/keyCode 派生与状态跟踪）
+ * - `keydown`/`keyup`/`keypress` 派发到 `doc.activeElement`（须可聚焦），否则回退 `doc.body`；事件冒泡到文档与
+ *   `doc.defaultView`（经 air-vnode events.mjs 的 defaultView 路径）。`stopPropagation` /
+ *   `stopImmediatePropagation` 由 air-vnode 分发 honored；`preventDefault()` 抑制
+ *   Tab 移焦、Enter/Space 激活与 keypress 合成（见下）。
+ * - key/code 规范化与互推：`key` 为空时按 `code` 推导（`KeyA`→`a`（Shift 时大写）、
+ *   `Digit1`→`1`、`Space`→`' '`、箭头/`Enter`/`Tab`/`Escape` 等命名键同名）；
+ *   `code` 为空时按 `key` 反推（`a`→`KeyA`、`1`/`!`→`Digit1`、`' '`→`Space`、箭头同名，
+ *   `Shift`/`Control`/`Alt`/`Meta` 缺省左键位并按 `location` 精化为 `*Left`/`*Right`）。
+ *   历史别名归一：`Spacebar`/`Space`（key）→`' '`、`Esc`→`Escape`、`Del`→`Delete`、
+ *   `Ins`→`Insert`、`Left`/`Right`/`Up`/`Down`→`Arrow*`、`Return`→`Enter`。
+ * - 遗留字段派生（游戏老代码大量读 `keyCode`/`which`）：按 `code` 优先、`key` 次之推导
+ *   `keyCode`（箭头 37–40、空格 32、Enter 13、Tab 9、Escape 27、Backspace 8、字母 65–90、
+ *   数字 48–57、小键盘 96–111、F1–F12 112–123、标点美式布局码等）；`keydown`/`keyup` 的
+ *   `which` 与 `keyCode` 一致、`charCode` 为 0（宿主显式整数优先）；`keypress` 的
+ *   `charCode`/`keyCode`/`which` 均为字符码（单字符 `charCodeAt(0)`、Enter 13）。
+ *   宿主显式提供的有限整数 `keyCode`/`which`/`charCode` 优先于派生值（裁剪到合法域外才派生）。
+ * - `location`：宿主显式值（0 标准 / 1 左 / 2 右 / 3 小键盘）优先，否则按 `code`
+ *   推导（`Numpad*`→3、` *Right`→2、` *Left`→1、其余 0）。
+ * - `repeat`：宿主显式 `repeat` 优先；否则按按下集推导（同键在已按下集中的
+ *   `keydown` 自动重复为 true，首次 `keydown`、`keyup` 恒 false，`keypress` 按同
+ *   按压内的重复次序推导）。按下集以规范化后的 `code`（缺失时 `key`）为身份，
+ *   `keyup` 未带 `code` 时按 `key` 回退命中，下按/抬起/`disconnect`/`dispose` 维护。
+ * - 修饰键状态跟踪：事件的 `ctrlKey`/`shiftKey`/`altKey`/`metaKey` 取宿主标志与
+ *   按下集推导（Shift/Control/Alt/Meta 自己在集中）的并集——宿主漏报修饰键时
+ *   按下 Shift 后的字母仍报 `shiftKey`；`Shift` 的 `keyup` 先退集再推导，与浏览器一致。
+ *   事件附 `getModifierState(name)`（Shift/Control/Alt/Meta/AltGraph/CapsLock/
+ *   NumLock/ScrollLock/Function，其余 false；lock 状态取宿主 `capsLock`/`numLock`/
+ *   `scrollLock` 布尔，缺失为 false）。Tab 方向、模态提升与 radio 箭头门用生效后修饰键。
+ * - `keypress` 合成（Chrome 次序 keydown→keypress→keyup）：可打印键（单字符
+ *   key 或 Enter／空格）且无 Ctrl/Meta/Alt、`keydown` 未被阻止时在 `keydown` 后
+ *   合成 `keypress`（`repeat` 随 `keydown`）；箭头/Tab/Escape/F 键/退格不合成。
+ *   宿主已显式转发 `keypress`（如原生 window 监听转发）时，按单次 `keydown`
+ *   一个已合成名额吞掉紧随的同键显式 `keypress`（计 `stats.suppressedDuplicates`），
+ *   避免双发；无合成在途的显式 `keypress` 直派；`keydown` 被阻止后同按压的显式
+ *   `keypress` 同样吞掉（浏览器语义）。显式与合成 `keypress` 目标/冒泡与 `keydown` 同口径。
  * - `Tab` / `Shift+Tab`（keydown 未被阻止时）：按 Tab 顺序循环移动焦点（正值 tabindex 优先，其后 DOM 序；
  *   跳过 disabled/hidden/样式隐藏与负 tabindex），派发 blur/focus 并同步 `:focus`。
  * - `Enter`（keydown 未被阻止且非 repeat）在链接/按钮/summary/role=button 上合成 click
@@ -284,7 +317,207 @@ export const BRIDGE_INPUT_TYPES = Object.freeze([
   'contextmenu',
   'keydown',
   'keyup',
+  'keypress',
 ]);
+
+export const KEY_EVENT_TYPES = Object.freeze(['keydown', 'keyup', 'keypress']);
+
+// M909：键盘事件字段派生表。keyName 归一键名 -> keyCode（UI Events 遗留码）。
+const KEY_NAME_TO_KEYCODE = new Map(Object.entries({
+  Backspace: 8, Tab: 9, Enter: 13, Shift: 16, Control: 17, Alt: 18, Pause: 19,
+  CapsLock: 20, Escape: 27, ' ': 32, PageUp: 33, PageDown: 34, End: 35, Home: 36,
+  ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40, Insert: 45, Delete: 46,
+  Meta: 91, NumLock: 144, ScrollLock: 145, PrintScreen: 44, ContextMenu: 93,
+  '0': 48, '1': 49, '2': 50, '3': 51, '4': 52, '5': 53, '6': 54, '7': 55, '8': 56, '9': 57,
+  ';': 186, ',': 188, '.': 190, '/': 191, '`': 192, '[': 219, '\\': 220, ']': 221, "'": 222,
+  '-': 189, '=': 187,
+}));
+
+// M909：code -> keyCode（物理键位优先于 key，布局无关）。
+const CODE_TO_KEYCODE = new Map(Object.entries({
+  Backspace: 8, Tab: 9, Enter: 13, NumpadEnter: 13, ShiftLeft: 16, ShiftRight: 16,
+  ControlLeft: 17, ControlRight: 17, AltLeft: 18, AltRight: 18, Pause: 19, CapsLock: 20,
+  Escape: 27, Space: 32, PageUp: 33, PageDown: 34, End: 35, Home: 36,
+  ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40, Insert: 45, Delete: 46,
+  MetaLeft: 91, MetaRight: 92, ContextMenu: 93, PrintScreen: 44,
+  Semicolon: 186, Comma: 188, Period: 190, Slash: 191, Backquote: 192,
+  BracketLeft: 219, Backslash: 220, BracketRight: 221, Quote: 222,
+  Minus: 189, Equal: 187, NumLock: 144, ScrollLock: 145,
+  NumpadMultiply: 106, NumpadAdd: 107, NumpadSubtract: 109, NumpadDecimal: 110, NumpadDivide: 111,
+}));
+
+// key 归一 -> code（无 code 时反推；数字与符号按美式布局映射到 Digit 行）。
+const KEY_NAME_TO_CODE = new Map(Object.entries({
+  Backspace: 'Backspace', Tab: 'Tab', Enter: 'Enter', Escape: 'Escape', ' ': 'Space',
+  PageUp: 'PageUp', PageDown: 'PageDown', End: 'End', Home: 'Home',
+  ArrowLeft: 'ArrowLeft', ArrowUp: 'ArrowUp', ArrowRight: 'ArrowRight', ArrowDown: 'ArrowDown',
+  Insert: 'Insert', Delete: 'Delete', CapsLock: 'CapsLock', NumLock: 'NumLock',
+  ScrollLock: 'ScrollLock', PrintScreen: 'PrintScreen', ContextMenu: 'ContextMenu', Pause: 'Pause',
+  Shift: 'ShiftLeft', Control: 'ControlLeft', Alt: 'AltLeft', Meta: 'MetaLeft',
+  '0': 'Digit0', '1': 'Digit1', '2': 'Digit2', '3': 'Digit3', '4': 'Digit4',
+  '5': 'Digit5', '6': 'Digit6', '7': 'Digit7', '8': 'Digit8', '9': 'Digit9',
+  '!': 'Digit1', '@': 'Digit2', '#': 'Digit3', '$': 'Digit4', '%': 'Digit5',
+  '^': 'Digit6', '&': 'Digit7', '*': 'Digit8', '(': 'Digit9', ')': 'Digit0',
+  '-': 'Minus', '_': 'Minus', '=': 'Equal', '+': 'Equal',
+  '[': 'BracketLeft', '{': 'BracketLeft', ']': 'BracketRight', '}': 'BracketRight',
+  '\\': 'Backslash', '|': 'Backslash', ';': 'Semicolon', ':': 'Semicolon',
+  "'": 'Quote', '"': 'Quote', ',': 'Comma', '<': 'Comma', '.': 'Period', '>': 'Period',
+  '/': 'Slash', '?': 'Slash', '`': 'Backquote', '~': 'Backquote',
+}));
+
+// 命名键 key -> 首选 code（code 缺失时由 key 推导；字母/单字符回退在函数内）。
+const NAMED_KEY_TO_CODE = new Map();
+for (const [k, v] of KEY_NAME_TO_CODE) {
+  if (k.length > 1) NAMED_KEY_TO_CODE.set(k, v);
+}
+
+const KEY_ALIASES = new Map(Object.entries({
+  Spacebar: ' ', Space: ' ', Esc: 'Escape', Del: 'Delete', Ins: 'Insert',
+  Left: 'ArrowLeft', Right: 'ArrowRight', Up: 'ArrowUp', Down: 'ArrowDown',
+  Return: 'Enter', CR: 'Enter', LF: 'Enter',
+  ShiftLeft: 'Shift', ShiftRight: 'Shift', ControlLeft: 'Control', ControlRight: 'Control',
+  AltLeft: 'Alt', AltRight: 'Alt', MetaLeft: 'Meta', MetaRight: 'Meta',
+  CapsLock: 'CapsLock', NumLock: 'NumLock', ScrollLock: 'ScrollLock',
+  Scroll: 'ScrollLock', Win: 'Meta',
+}));
+
+function normalizeKeyName(key, shiftKey) {
+  if (typeof key !== 'string' || key === '') return '';
+  const mapped = KEY_ALIASES.get(key);
+  if (mapped !== undefined) return mapped;
+  // 单字符大小写由宿主 key 值本身承载（Shift 按下时宿主发大写）；不在此改写，
+  // 仅 code-only 推导时按 shiftKey 定大小写（见 deriveKeyFromCode）。
+  return key;
+}
+
+function explicitLegacyInt(raw, field) {
+  const v = finiteOrNull(raw[field]);
+  if (v !== null) return Math.trunc(v);
+  return null;
+}
+
+function deriveKeyCodeFromKey(key, code) {
+  // code 优先（布局无关）：字母/数字/小键盘/F 键在 code 表外按模式推导。
+  if (typeof code === 'string' && code.length > 0) {
+    const direct = CODE_TO_KEYCODE.get(code);
+    if (direct !== undefined) return direct;
+    let m = /^Key([A-Z])$/.exec(code);
+    if (m) return m[1].charCodeAt(0);
+    m = /^Digit(\d)$/.exec(code);
+    if (m) return 48 + Number(m[1]);
+    m = /^Numpad(\d)$/.exec(code);
+    if (m) return 96 + Number(m[1]);
+    m = /^F(\d{1,2})$/.exec(code);
+    if (m) {
+      const n = Number(m[1]);
+      if (n >= 1 && n <= 12) return 111 + n;
+    }
+    if (code === 'IntlBackslash') return 226;
+    if (code.startsWith('Numpad')) return 0;
+  }
+  if (typeof key === 'string' && key.length > 0) {
+    const named = KEY_NAME_TO_KEYCODE.get(key);
+    if (named !== undefined) return named;
+    if (key.length === 1) {
+      const ch = key;
+      if (ch >= 'a' && ch <= 'z') return ch.toUpperCase().charCodeAt(0);
+      if (ch >= 'A' && ch <= 'Z') return ch.charCodeAt(0);
+      if (ch >= '0' && ch <= '9') return 48 + Number(ch);
+      const byChar = KEY_NAME_TO_KEYCODE.get(ch);
+      if (byChar !== undefined) return byChar;
+      return ch.charCodeAt(0);
+    }
+  }
+  return 0;
+}
+
+function deriveCodeFromKey(key, location) {
+  if (typeof key !== 'string' || key === '') return '';
+  if (key.length === 1) {
+    if (key >= 'a' && key <= 'z') return 'Key' + key.toUpperCase();
+    if (key >= 'A' && key <= 'Z') return 'Key' + key;
+    const mapped = KEY_NAME_TO_CODE.get(key);
+    if (mapped !== undefined) return mapped;
+    return '';
+  }
+  if (key === 'Shift' || key === 'Control' || key === 'Alt' || key === 'Meta') {
+    if (location === 2) return `${key}Right`;
+    return `${key}Left`;
+  }
+  const named = NAMED_KEY_TO_CODE.get(key);
+  return named !== undefined ? named : '';
+}
+
+function deriveKeyFromCode(code, shiftKey) {
+  if (typeof code !== 'string' || code === '') return '';
+  let m = /^Key([A-Z])$/.exec(code);
+  if (m) return shiftKey ? m[1] : m[1].toLowerCase();
+  m = /^Digit(\d)$/.exec(code);
+  if (m) return m[1];
+  m = /^Numpad(\d)$/.exec(code);
+  if (m) return m[1];
+  m = /^F(\d{1,2})$/.exec(code);
+  if (m) {
+    const n = Number(m[1]);
+    if (n >= 1 && n <= 24) return `F${n}`;
+    return '';
+  }
+  if (code === 'Space') return ' ';
+  if (code === 'NumpadEnter') return 'Enter';
+  if (code.startsWith('Shift')) return 'Shift';
+  if (code.startsWith('Control')) return 'Control';
+  if (code.startsWith('Alt')) return 'Alt';
+  if (code.startsWith('Meta')) return 'Meta';
+  if (code === 'Semicolon') return shiftKey ? ':' : ';';
+  if (code === 'Comma') return shiftKey ? '<' : ',';
+  if (code === 'Period') return shiftKey ? '>' : '.';
+  if (code === 'Slash') return shiftKey ? '?' : '/';
+  if (code === 'Backquote') return shiftKey ? '~' : '`';
+  if (code === 'BracketLeft') return shiftKey ? '{' : '[';
+  if (code === 'BracketRight') return shiftKey ? '}' : ']';
+  if (code === 'Backslash') return shiftKey ? '|' : '\\';
+  if (code === 'Quote') return shiftKey ? '"' : "'";
+  if (code === 'Minus') return shiftKey ? '_' : '-';
+  if (code === 'Equal') return shiftKey ? '+' : '=';
+  if (code === 'NumpadMultiply') return '*';
+  if (code === 'NumpadAdd') return '+';
+  if (code === 'NumpadSubtract') return '-';
+  if (code === 'NumpadDecimal') return '.';
+  if (code === 'NumpadDivide') return '/';
+  if (code === 'IntlBackslash') return '\\';
+  if (NAMED_KEY_TO_CODE.has(code)) return code;
+  if (code === 'ArrowLeft' || code === 'ArrowUp' || code === 'ArrowRight' || code === 'ArrowDown'
+    || code === 'Enter' || code === 'Tab' || code === 'Escape' || code === 'Backspace'
+    || code === 'Delete' || code === 'Insert' || code === 'Home' || code === 'End'
+    || code === 'PageUp' || code === 'PageDown' || code === 'CapsLock' || code === 'NumLock'
+    || code === 'ScrollLock' || code === 'PrintScreen' || code === 'ContextMenu' || code === 'Pause') {
+    return code;
+  }
+  return '';
+}
+
+function deriveLocation(code, key) {
+  if (typeof code === 'string' && code.length > 0) {
+    if (code.startsWith('Numpad')) return 3;
+    if (code.endsWith('Right')) return 2;
+    if (code.endsWith('Left')) return 1;
+    return 0;
+  }
+  // 无 code 时按原始 key 文本（ShiftLeft 等别名）粗推，规范化后传入的 key 多为命名键恒 0。
+  if (typeof key === 'string' && (key === 'ShiftRight' || key === 'ControlRight' || key === 'AltRight' || key === 'MetaRight')) return 2;
+  if (typeof key === 'string' && (key === 'ShiftLeft' || key === 'ControlLeft' || key === 'AltLeft' || key === 'MetaLeft')) return 1;
+  return 0;
+}
+
+function isModifierKeyName(key) {
+  return key === 'Shift' || key === 'Control' || key === 'Alt' || key === 'Meta';
+}
+
+function isPrintableKeypressKey(key) {
+  if (typeof key !== 'string' || key === '') return false;
+  if (key === 'Enter') return true;
+  return key.length === 1;
+}
 
 function finiteOrNull(value) {
   return typeof value === 'number' && Number.isFinite(value) ? value : null;
@@ -375,7 +608,7 @@ export function createAirInputBridge(options = {}) {
     pointerdown: 0, pointermove: 0, pointerup: 0, pointercancel: 0,
     mousedown: 0, mousemove: 0, mouseup: 0,
     touchstart: 0, touchmove: 0, touchend: 0, touchcancel: 0,
-    wheel: 0, contextmenu: 0, keydown: 0, keyup: 0,
+    wheel: 0, contextmenu: 0, keydown: 0, keyup: 0, keypress: 0,
     clicks: 0, keyboardClicks: 0, dblclicks: 0, auxclicks: 0, compatMouse: 0, suppressedDuplicates: 0,
     wheelScrolled: 0, scrollEvents: 0, touchScrollCancels: 0,
     hitTests: 0, hits: 0, misses: 0,
@@ -449,6 +682,12 @@ export function createAirInputBridge(options = {}) {
   let externalFocusPairDepth = 0;
   // M722：Space keydown 记下待激活元素，keyup 时（未被阻止且焦点未易主）才合成 click。
   let spacePressPending = null;
+  // M909：键盘按下集（按压身份 -> {key, code}）与 keypress 合成名额。
+  // 身份键：规范化 code 非空取 code，否则取 key；keyup 未带 code 时按 key 回退命中。
+  const keyPressStack = [];
+  let keypressSlot = null;
+  // M909：单调输入序号（每条非 keypress 输入递增），条目 seq 与当前序号相邻判定自动 repeat。
+  let inputSeq = 0;
   let activeSet = new Set();
   let activeChain = [];
   let captureNoticeDepth = 0;
@@ -1154,6 +1393,14 @@ export function createAirInputBridge(options = {}) {
     const ev = new VEvent(type, eventOptions);
     ev.metaKey = !!init.metaKey;
     ev.repeat = !!init.repeat;
+    // M909：键盘遗留字段。VEvent 构造不透传 keyCode/which/charCode/location，
+    // 桥自有构造后赋值（VEvent 定义仅复制白名单键，其余靠实例属性通道）。
+    if (init.keyCode !== undefined) ev.keyCode = init.keyCode;
+    if (init.which !== undefined) ev.which = init.which;
+    if (init.charCode !== undefined) ev.charCode = init.charCode;
+    if (init.location !== undefined) ev.location = init.location;
+    if (init.isComposing !== undefined) ev.isComposing = !!init.isComposing;
+    if (init.getModifierState !== undefined) ev.getModifierState = init.getModifierState;
     if (init.pointerType !== undefined) ev.pointerType = init.pointerType;
     if (init.isPrimary !== undefined) ev.isPrimary = !!init.isPrimary;
     if (init.deltaX !== undefined) ev.deltaX = init.deltaX;
@@ -2289,24 +2536,34 @@ export function createAirInputBridge(options = {}) {
     return nearestFocusable(start, { isExcluded: isStyleExcluded });
   }
 
+  // M909 安全读：宿主对象字段 getter 可抛（敌意输入），读取异常按缺失处理，
+  // 逃生口与 hit-test 的 safeStyle/safeBox 同口径，不中断归一化。
+  function safeField(raw, name) {
+    try { return raw[name]; } catch { return undefined; }
+  }
+
   // ---- 输入归一化 ----
   function readNormalized(raw) {
     if (!raw || typeof raw !== 'object') return null;
-    const type = typeof raw.type === 'string' && raw.type.length > 0 ? raw.type : null;
+    const rawType = safeField(raw, 'type');
+    const type = typeof rawType === 'string' && rawType.length > 0 ? rawType : null;
     if (!type) return null;
-    let x = finiteOrNull(raw.x);
-    if (x === null) x = finiteOrNull(raw.clientX);
+    let x = finiteOrNull(safeField(raw, 'x'));
+    if (x === null) x = finiteOrNull(safeField(raw, 'clientX'));
     if (x === null) x = 0;
-    let y = finiteOrNull(raw.y);
-    if (y === null) y = finiteOrNull(raw.clientY);
+    let y = finiteOrNull(safeField(raw, 'y'));
+    if (y === null) y = finiteOrNull(safeField(raw, 'clientY'));
     if (y === null) y = 0;
-    const button = finiteOrNull(raw.button);
-    const buttons = finiteOrNull(raw.buttons);
-    let pointerIdRaw = finiteOrNull(raw.pointerId);
-    if (pointerIdRaw === null) pointerIdRaw = finiteOrNull(raw.identifier);
-    const pointerTypeRaw = typeof raw.pointerType === 'string' && raw.pointerType.trim().length > 0
-      ? raw.pointerType.trim().toLowerCase()
+    const button = finiteOrNull(safeField(raw, 'button'));
+    const buttons = finiteOrNull(safeField(raw, 'buttons'));
+    let pointerIdRaw = finiteOrNull(safeField(raw, 'pointerId'));
+    if (pointerIdRaw === null) pointerIdRaw = finiteOrNull(safeField(raw, 'identifier'));
+    const rawPointerType = safeField(raw, 'pointerType');
+    const pointerTypeRaw = typeof rawPointerType === 'string' && rawPointerType.trim().length > 0
+      ? rawPointerType.trim().toLowerCase()
       : null;
+    const repeatRaw = safeField(raw, 'repeat');
+    const isPrimaryRawVal = safeField(raw, 'isPrimary');
     return {
       raw,
       type,
@@ -2317,18 +2574,28 @@ export function createAirInputBridge(options = {}) {
       buttons,
       pointerIdRaw,
       pointerTypeRaw,
-      deltaX: finiteOrNull(raw.deltaX) ?? 0,
-      deltaY: finiteOrNull(raw.deltaY) ?? 0,
-      deltaMode: finiteOrNull(raw.deltaMode) ?? 0,
-      key: typeof raw.key === 'string' ? raw.key : '',
-      code: typeof raw.code === 'string' ? raw.code : '',
-      ctrlKey: !!raw.ctrlKey,
-      shiftKey: !!raw.shiftKey,
-      altKey: !!raw.altKey,
-      metaKey: !!raw.metaKey,
-      repeat: !!raw.repeat,
-      isPrimaryRaw: typeof raw.isPrimary === 'boolean' ? raw.isPrimary : null,
-      timeStamp: finiteOrNull(raw.timeStamp) ?? now(),
+      deltaX: finiteOrNull(safeField(raw, 'deltaX')) ?? 0,
+      deltaY: finiteOrNull(safeField(raw, 'deltaY')) ?? 0,
+      deltaMode: finiteOrNull(safeField(raw, 'deltaMode')) ?? 0,
+      key: typeof safeField(raw, 'key') === 'string' ? safeField(raw, 'key') : '',
+      code: typeof safeField(raw, 'code') === 'string' ? safeField(raw, 'code') : '',
+      ctrlKey: !!safeField(raw, 'ctrlKey'),
+      shiftKey: !!safeField(raw, 'shiftKey'),
+      altKey: !!safeField(raw, 'altKey'),
+      metaKey: !!safeField(raw, 'metaKey'),
+      // M909：宿主显式键盘字段（代码派生在 handleKey 内统一进行，此处只透传显式值）。
+      repeatProvided: typeof repeatRaw === 'boolean',
+      repeat: !!repeatRaw,
+      keyCodeExplicit: explicitLegacyInt(raw, 'keyCode'),
+      whichExplicit: explicitLegacyInt(raw, 'which'),
+      charCodeExplicit: explicitLegacyInt(raw, 'charCode'),
+      locationExplicit: explicitLegacyInt(raw, 'location'),
+      isComposing: safeField(raw, 'isComposing') === true,
+      capsLock: safeField(raw, 'capsLock') === true,
+      numLock: safeField(raw, 'numLock') === true,
+      scrollLock: safeField(raw, 'scrollLock') === true,
+      isPrimaryRaw: typeof isPrimaryRawVal === 'boolean' ? isPrimaryRawVal : null,
+      timeStamp: finiteOrNull(safeField(raw, 'timeStamp')) ?? now(),
     };
   }
 
@@ -3250,7 +3517,182 @@ export function createAirInputBridge(options = {}) {
     return !ev.defaultPrevented;
   }
 
-  // ---- 键盘 ----
+  // ---- 键盘（M909：规范化/派生/状态跟踪） ----
+  // 按下集以 code 优先（缺失时 key）为身份；keyup 未带 code 时按 key 回退命中在集条目。
+  function keyPressIdOf(key, code) {
+    return code ? `code:${code}` : `key:${key}`;
+  }
+
+  function keyPressIndexOf(id, key) {
+    for (let i = keyPressStack.length - 1; i >= 0; i -= 1) {
+      if (keyPressStack[i].id === id) return i;
+    }
+    if (key) {
+      // 回退命中：key-up 未带 code 时按 key 命中此前 code 身份条目；大小写不敏感
+      // 比较（Shift 按下时 key 为大写 'A'，其 keyup 可能以小写 'a' 到达）。
+      const lower = key.length === 1 ? key.toLowerCase() : key;
+      for (let i = keyPressStack.length - 1; i >= 0; i -= 1) {
+        const entryKey = keyPressStack[i].key;
+        if (entryKey === key || (entryKey && entryKey.length === 1 && entryKey.toLowerCase() === lower)) return i;
+      }
+    }
+    return -1;
+  }
+
+  // M909：条目是否为「上一输入即本键 keydown」的活条目。宿主漏发 keyup 时旧条目
+  // 残留：独立二次按下（中间出现过其他键/松开）条目 seq 与当前序号不相邻 → 非活，
+  // 不误报 repeat；真自动重复（连发同键 keydown 无间隔输入）seq 相邻 → repeat。
+  // heldModifiers 对修饰键推导只看存在性（漏发 Shift keyup 时真实状态仍为按下）。
+  function isLivePressEntry(entry) {
+    return !!entry && entry.seq === inputSeq - 1;
+  }
+
+  function heldModifiers(excludeId) {
+    const held = { shift: false, ctrl: false, alt: false, meta: false };
+    for (const entry of keyPressStack) {
+      if (entry.id === excludeId) continue;
+      const k = entry.key;
+      if (k === 'Shift') held.shift = true;
+      else if (k === 'Control') held.ctrl = true;
+      else if (k === 'Alt') held.alt = true;
+      else if (k === 'Meta') held.meta = true;
+    }
+    return held;
+  }
+
+  // 键盘规范化：产出生效 key/code/location/keyCode/which/charCode/repeat/修饰键与
+  // getModifierState。phase 为 keydown/keyup/keypress；按下集在 handleKey 入口/出口
+  // 由调用方维护（本函数只读推导，避免重复入栈）。null 表示无可派生信息（仍派发空键事件）。
+  function normalizeKeyboardInput(norm, phase) {
+    const rawKey = typeof norm.key === 'string' ? norm.key : '';
+    const rawCode = typeof norm.code === 'string' ? norm.code : '';
+    // 显式 location 仅在宿主给了 code/location 时采信；仅有 key 且无 location
+    // 显式值时从 code 推（见文末）。Shift/Control 等缺省左键位由 deriveCodeFromKey 定。
+    let extLocation = norm.locationExplicit !== null && norm.locationExplicit !== undefined
+      && norm.locationExplicit >= 0 && norm.locationExplicit <= 3
+      ? norm.locationExplicit
+      : null;
+    let location = extLocation !== null ? extLocation : deriveLocation(rawCode, rawKey);
+    // code 反推需 location（Shift/Control/Alt/Meta 左右位）。
+    let code = rawCode || deriveCodeFromKey(normalizeKeyName(rawKey, !!norm.shiftKey), location);
+    let key = normalizeKeyName(rawKey, !!norm.shiftKey);
+    if (!key) key = deriveKeyFromCode(code, !!norm.shiftKey);
+    // key 确定后 code 仍缺失（如 key 为小键盘数字别名）时再反推一次。
+    if (!code && key) code = deriveCodeFromKey(key, location);
+    if (extLocation === null && code) {
+      const derivedLoc = deriveLocation(code, key);
+      if (derivedLoc !== 0) location = derivedLoc;
+    }
+    // M909：按下集身份用「物理 code 或归一 key」；当事件只给 key（code 为派生值）时
+    // 身份应稳定为 key 形态，避免 code 派生漂移（如 Enter 的 code 派生恒 'Enter' 稳定，
+    // 但 Shift 的 keydown(code=ShiftLeft)/keyup(key=Shift, 无 code) 须同身份）。
+    // 统一规则：宿主显式 code 非空取 code 身份，否则取 key 身份；派生 code 不进身份。
+    const id = rawCode ? `code:${code}` : `key:${key}`;
+    const heldIdx = keyPressIndexOf(id, key);
+    const held = heldModifiers(phase === 'keyup' ? id : null);
+    const ctrlKey = !!norm.ctrlKey || held.ctrl;
+    const shiftKey = !!norm.shiftKey || held.shift;
+    const altKey = !!norm.altKey || held.alt;
+    const metaKey = !!norm.metaKey || held.meta;
+    // key 本身是修饰键：keydown 本体标志恒真；keyup 本体（Shift 松开）标志已释放
+    // （与浏览器一致：Shift keyup 的 shiftKey=false），除非另一侧修饰键仍在按压。
+    const effCtrl = key === 'Control' ? (phase === 'keydown' ? true : ctrlKey) : ctrlKey;
+    const effShift = key === 'Shift' ? (phase === 'keydown' ? true : shiftKey) : shiftKey;
+    const effAlt = key === 'Alt' ? (phase === 'keydown' ? true : altKey) : altKey;
+    const effMeta = key === 'Meta' ? (phase === 'keydown' ? true : metaKey) : metaKey;
+    let repeat;
+    if (norm.repeatProvided) {
+      repeat = !!norm.repeat;
+    } else if (phase === 'keyup') {
+      repeat = false;
+    } else if (phase === 'keydown') {
+      // M909 自动重复：集内同键条目为活条目（上一输入序号为同键 keydown 入栈）时 true。
+      repeat = heldIdx >= 0 && isLivePressEntry(keyPressStack[heldIdx]);
+    } else {
+      repeat = heldIdx >= 0;
+    }
+    const derivedKeyCode = deriveKeyCodeFromKey(key, code);
+    let keyCode = norm.keyCodeExplicit !== null && norm.keyCodeExplicit !== undefined
+      && norm.keyCodeExplicit >= 0 && norm.keyCodeExplicit <= 255
+      ? norm.keyCodeExplicit
+      : derivedKeyCode;
+    let which = norm.whichExplicit !== null && norm.whichExplicit !== undefined
+      && norm.whichExplicit >= 0 && norm.whichExplicit <= 255
+      ? norm.whichExplicit
+      : keyCode;
+    let charCode;
+    if (phase === 'keypress') {
+      if (norm.charCodeExplicit !== null && norm.charCodeExplicit !== undefined
+        && norm.charCodeExplicit >= 0) {
+        charCode = norm.charCodeExplicit;
+      } else if (key === 'Enter') {
+        charCode = 13;
+      } else if (key.length === 1) {
+        charCode = key.charCodeAt(0);
+      } else {
+        charCode = 0;
+      }
+      // keypress 的 which/keyCode 与 charCode 一致（UI Events 历史口径）。
+      if (charCode !== 0) keyCode = charCode;
+      which = charCode;
+    } else if (norm.charCodeExplicit !== null && norm.charCodeExplicit !== undefined
+      && norm.charCodeExplicit >= 0) {
+      charCode = norm.charCodeExplicit;
+    } else {
+      charCode = 0;
+    }
+    const mods = {
+      shift: effShift, ctrl: effCtrl, alt: effAlt, meta: effMeta,
+      capsLock: !!norm.capsLock, numLock: !!norm.numLock, scrollLock: !!norm.scrollLock,
+    };
+    const getModifierState = (name) => {
+      if (typeof name !== 'string') return false;
+      switch (name) {
+        case 'Shift': return mods.shift;
+        case 'Control': return mods.ctrl;
+        case 'Alt': return mods.alt;
+        case 'Meta': return mods.meta;
+        case 'AltGraph': return mods.alt && mods.ctrl;
+        case 'CapsLock': return mods.capsLock;
+        case 'NumLock': return mods.numLock;
+        case 'ScrollLock': return mods.scrollLock;
+        case 'Function': return false;
+        default: return false;
+      }
+    };
+    return {
+      key, code, location, keyCode, which, charCode, repeat, id,
+      ctrlKey: effCtrl, shiftKey: effShift, altKey: effAlt, metaKey: effMeta,
+      isComposing: !!norm.isComposing,
+      getModifierState,
+      heldIndex: heldIdx,
+    };
+  }
+
+  function buildKeyEvent(type, kb, timeStamp) {
+    return buildEvent(type, {
+      bubbles: true,
+      cancelable: true,
+      key: kb.key,
+      code: kb.code,
+      keyCode: kb.keyCode,
+      which: kb.which,
+      charCode: kb.charCode,
+      location: kb.location,
+      ctrlKey: kb.ctrlKey,
+      shiftKey: kb.shiftKey,
+      altKey: kb.altKey,
+      metaKey: kb.metaKey,
+      repeat: kb.repeat,
+      isComposing: kb.isComposing,
+      getModifierState: kb.getModifierState,
+      timeStamp,
+      detail: 0,
+      button: 0,
+      buttons: 0,
+    });
+  }
+
   function isActivationKey(key, code) {
     return key === 'Enter' || key === ' ' || key === 'Spacebar' || code === 'Space' || code === 'NumpadEnter';
   }
@@ -3293,7 +3735,7 @@ export function createAirInputBridge(options = {}) {
     return focusElement(next, current, 'keyboard');
   }
 
-  function dispatchKeyboardClick(el, norm) {
+  function dispatchKeyboardClick(el, norm, kb) {
     const ev = buildEvent('click', {
       bubbles: true,
       cancelable: true,
@@ -3302,10 +3744,10 @@ export function createAirInputBridge(options = {}) {
       button: 0,
       buttons: 0,
       detail: 0,
-      ctrlKey: norm.ctrlKey,
-      shiftKey: norm.shiftKey,
-      altKey: norm.altKey,
-      metaKey: norm.metaKey,
+      ctrlKey: kb ? kb.ctrlKey : norm.ctrlKey,
+      shiftKey: kb ? kb.shiftKey : norm.shiftKey,
+      altKey: kb ? kb.altKey : norm.altKey,
+      metaKey: kb ? kb.metaKey : norm.metaKey,
       timeStamp: norm.timeStamp,
       fromKeyboard: true,
     });
@@ -3363,6 +3805,19 @@ export function createAirInputBridge(options = {}) {
   }
 
   function handleKey(norm, phase) {
+    const kb = normalizeKeyboardInput(norm, phase);
+    // M909 按下集维护（派发前入栈、派发后出栈的时序见下方 handleKey 尾）：
+    // keydown 入栈、keyup 出栈；同一物理键的下一次 keydown 自动重复由
+    // normalize 时读栈得 repeat=true，不重复入栈。
+    let heldIndexAtEntry = kb.heldIndex;
+    if (phase === 'keydown' && heldIndexAtEntry < 0) {
+      keyPressStack.push({ id: kb.id, key: kb.key, seq: inputSeq });
+      heldIndexAtEntry = keyPressStack.length - 1;
+    } else if (phase === 'keydown' && heldIndexAtEntry >= 0) {
+      keyPressStack[heldIndexAtEntry] = { id: kb.id, key: kb.key, seq: inputSeq };
+    } else if (phase === 'keyup' && heldIndexAtEntry >= 0) {
+      keyPressStack.splice(heldIndexAtEntry, 1);
+    }
     const active = activeElementNode();
     const activeFocusable = !!(active
       && active !== doc.body
@@ -3371,31 +3826,21 @@ export function createAirInputBridge(options = {}) {
     // 模态切换（M698，对齐 Blink KeyboardEventManager::KeyEvent）：仅无 Ctrl/Alt/Meta 的
     // keydown 置键盘模态（Shift 允许；repeat 同样），且在派发前即时提升当前焦点元素的
     // :focus-visible；keyup 与带 Ctrl/Alt/Meta 的组合键不改写模态（Ctrl+A 保持指针模态）。
-    if (phase === 'keydown' && !norm.ctrlKey && !norm.altKey && !norm.metaKey) {
+    // M909：组合判定用生效修饰键（按下集推导并入）。
+    if (phase === 'keydown' && !kb.ctrlKey && !kb.altKey && !kb.metaKey) {
       lastFocusModality = 'keyboard';
       if (activeFocusable) promoteKeyboardModality(active);
     }
     const target = activeFocusable ? active : keyboardFallback();
-    const ev = buildEvent(phase, {
-      bubbles: true,
-      cancelable: true,
-      key: norm.key,
-      code: norm.code,
-      ctrlKey: norm.ctrlKey,
-      shiftKey: norm.shiftKey,
-      altKey: norm.altKey,
-      metaKey: norm.metaKey,
-      repeat: norm.repeat,
-      timeStamp: norm.timeStamp,
-      detail: 0,
-      button: 0,
-      buttons: 0,
-    });
+    if (phase === 'keypress') {
+      return handleKeypress(norm, kb, target);
+    }
+    const ev = buildKeyEvent(phase, kb, norm.timeStamp);
     dispatchEventSafe(target, ev);
     // M722：Space 在 keyup 时激活（浏览器在按下与抬起之间保持按钮 :active 态的时序；
     // Enter 在 keydown 激活）。两者都要求对应相位事件未被 preventDefault。
     // Space keydown 排空既有待激活状态（keydown 被阻止或焦点在按压期间易主时不激活）。
-    if (phase === 'keydown' && isSpaceActivationKey(norm.key, norm.code) && !norm.repeat) {
+    if (phase === 'keydown' && isSpaceActivationKey(kb.key, kb.code) && !kb.repeat) {
       spacePressPending = activeFocusable && !ev.defaultPrevented
         && isActivatableForKey(active, true) ? active : null;
       // M799：Space 按下后焦点元素进入 :active（与指针按压链同一通道）；
@@ -3403,23 +3848,23 @@ export function createAirInputBridge(options = {}) {
       recomputeActiveChain();
     }
     if (phase === 'keydown' && !ev.defaultPrevented) {
-      if (norm.key === 'Tab') {
-        if (moveFocusByTab(norm.shiftKey ? -1 : 1)) stats.tabMoves += 1;
+      if (kb.key === 'Tab') {
+        if (moveFocusByTab(kb.shiftKey ? -1 : 1)) stats.tabMoves += 1;
         // M799 round2：Tab 移焦后立即重算 :active（Space 按压链随焦点易主回收）。
         recomputeActiveChain();
-      } else if (isRadioArrowKey(norm.key) && activeFocusable
-        && inputTypeLower(active) === 'radio' && !norm.ctrlKey && !norm.altKey && !norm.metaKey) {
-        moveRadioSelectionByArrow(active, norm.key);
+      } else if (isRadioArrowKey(kb.key) && activeFocusable
+        && inputTypeLower(active) === 'radio' && !kb.ctrlKey && !kb.altKey && !kb.metaKey) {
+        moveRadioSelectionByArrow(active, kb.key);
         recomputeActiveChain();
-      } else if (isActivationKey(norm.key, norm.code) && !isSpaceActivationKey(norm.key, norm.code)
-        && !norm.repeat) {
+      } else if (isActivationKey(kb.key, kb.code) && !isSpaceActivationKey(kb.key, kb.code)
+        && !kb.repeat) {
         // Enter（非 Space 家族）：keydown 激活链接/按钮/summary（M687/M698 提升保留）。
         if (activeFocusable && isActivatableForKey(active, false)) {
-          dispatchKeyboardClick(active, norm);
+          dispatchKeyboardClick(active, norm, kb);
         }
       }
     } else if (phase === 'keyup' && !ev.defaultPrevented
-      && isSpaceActivationKey(norm.key, norm.code) && !norm.repeat) {
+      && isSpaceActivationKey(kb.key, kb.code) && !kb.repeat) {
       const toClick = spacePressPending;
       spacePressPending = null;
       // M799：抬起回收键盘 :active（在合成 click 之前落定，与指针链一致；
@@ -3427,14 +3872,70 @@ export function createAirInputBridge(options = {}) {
       recomputeActiveChain();
       if (toClick && activeFocusable && active === toClick
         && isActivatableForKey(toClick, true)) {
-        dispatchKeyboardClick(toClick, norm);
+        dispatchKeyboardClick(toClick, norm, kb);
       }
     } else if (phase === 'keyup') {
       spacePressPending = null;
       recomputeActiveChain();
     }
+    // M909：keypress 合成（keydown 之后、keypress 之前、与浏览器一致的次序；
+    // Tab 移焦/Enter 激活等默认动作在 keydown 之后、keypress 之前落定，Chrome 同序）。
+    if (phase === 'keydown') {
+      const wantPress = !ev.defaultPrevented
+        && isPrintableKeypressKey(kb.key)
+        && !kb.ctrlKey && !kb.metaKey && !kb.altKey;
+      if (wantPress) {
+        const kpKb = { ...kb, charCode: kb.key === 'Enter' ? 13 : (kb.key.length === 1 ? kb.key.charCodeAt(0) : kb.charCode), keyCode: 0, which: 0 };
+        kpKb.keyCode = kpKb.charCode;
+        kpKb.which = kpKb.charCode;
+        const pressEv = buildKeyEvent('keypress', kpKb, norm.timeStamp);
+        dispatchEventSafe(target, pressEv);
+        stats.keypress += 1;
+        keypressSlot = { id: kb.id, key: kb.key };
+      } else {
+        // 不可打印或被阻止的 keydown：置吞噬名额（kept），后续同按压显式 keypress 吞掉；
+        // 非打印键同样占名额以便紧随的宿主重复转发不双发。
+        keypressSlot = { id: kb.id, key: kb.key, kept: true };
+      }
+    } else if (phase === 'keyup') {
+      if (keypressSlot && (keypressSlot.id === kb.id
+        || (kb.key && keypressSlot.key === kb.key))) {
+        keypressSlot = null;
+      }
+    }
+    if (phase === 'keydown' || phase === 'keyup') {
+      inputSeq += 1;
+      // M909：清掉 seq 与当前序号脱节的非当前键残留条目（宿主漏发 keyup 的旧按压），
+      // 避免修饰键推导被残留条目污染；当前键条目 seq=inputSeq-1 保留，修饰键条目
+      // 免清（Shift 跨指针事件仍需推导 shiftKey，与真实按下态一致）。
+      for (let i = keyPressStack.length - 1; i >= 0; i -= 1) {
+        if (keyPressStack[i].seq !== inputSeq - 1 && !isModifierKeyName(keyPressStack[i].key)) {
+          keyPressStack.splice(i, 1);
+        }
+      }
+    }
     stats[phase] += 1;
-    recordLastEvent(phase, { timeStamp: norm.timeStamp, key: norm.key, code: norm.code });
+    recordLastEvent(phase, { timeStamp: norm.timeStamp, key: kb.key, code: kb.code });
+    return !ev.defaultPrevented;
+  }
+
+  // M909 显式 keypress：与紧邻合成的 keydown 同按压时吞掉紧随的宿主转发
+  // （含 keydown 被阻止情形），计 suppressedDuplicates 并返回 true（与 contextmenu
+  // 显式重复吞噬同口径）；无吞噬名额时直派，charCode 派生与合成同口径。
+  function handleKeypress(norm, kb, target) {
+    const slot = keypressSlot;
+    const slotMatches = !!slot && (slot.id === kb.id || (kb.key && slot.key === kb.key));
+    if (slotMatches) {
+      keypressSlot = null;
+      stats.suppressedDuplicates += 1;
+      stats.keypress += 1;
+      recordLastEvent('keypress', { timeStamp: norm.timeStamp, key: kb.key, code: kb.code });
+      return true;
+    }
+    const ev = buildKeyEvent('keypress', kb, norm.timeStamp);
+    dispatchEventSafe(target, ev);
+    stats.keypress += 1;
+    recordLastEvent('keypress', { timeStamp: norm.timeStamp, key: kb.key, code: kb.code });
     return !ev.defaultPrevented;
   }
 
@@ -3456,6 +3957,10 @@ export function createAirInputBridge(options = {}) {
     // M799 round2：断开/销毁时 Space 待激活一并作废（与指针按压同口径），
     // 随下方 recomputeActiveChain 回收键盘 :active 链。
     spacePressPending = null;
+    // M909：断开/销毁清空键盘按下集与 keypress 名额（修饰键推导随之归零）。
+    keyPressStack.length = 0;
+    keypressSlot = null;
+    inputSeq = 0;
     state.lastHit = null;
     applyEffectiveHover();
     if (boundaryChain.length) {
@@ -3528,6 +4033,11 @@ export function createAirInputBridge(options = {}) {
       return false;
     }
     reconcileFocusPseudo();
+    // M909：非键盘输入推进输入序号，断开键盘自动 repeat 的相邻判定
+    // （指针按压夹在两次独立 keydown 之间时后者不得误报 repeat）。
+    if (norm.type !== 'keydown' && norm.type !== 'keyup' && norm.type !== 'keypress') {
+      inputSeq += 1;
+    }
     let result = false;
     switch (norm.type) {
       case 'pointerdown': result = handlePointerDown(norm); break;
@@ -3547,6 +4057,7 @@ export function createAirInputBridge(options = {}) {
       case 'contextmenu': result = handleContextMenu(norm); break;
       case 'keydown': result = handleKey(norm, 'keydown'); break;
       case 'keyup': result = handleKey(norm, 'keyup'); break;
+      case 'keypress': result = handleKey(norm, 'keypress'); break;
       default:
         stats.ignored += 1;
         return false;
