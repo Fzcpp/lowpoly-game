@@ -118,10 +118,11 @@
 //   backing-canvas identity (`entry.elements` / `entry.canvas`, unwrapping `{ __raw }` canvas
 //   spellings where the upload path does), (c) a live entry object, an upload result object
 //   (`{ entryId, texId, handle }`), or a `{ id }` / `{ key }` entry-like, (d) a string/number
-//   `key:*` key, (e) a live texture handle or texId. A null/undefined `id`/`key` counts as
-//   absent, so `{ id: null, element }` / `{ key: null, canvas }` hybrids (and plain
+//   `key:*` key, (e) a live texture handle or texId. A null/undefined `id`/`key`/`entryId`
+//   counts as absent, so `{ id: null, element }` / `{ key: null, canvas }` hybrids (and plain
 //   `{ element }` / `{ canvas }` wrappers) still resolve by the identity they carry, while a
-//   non-null explicit `id`/`key` miss never falls through to identity matching. An unmatched
+//   non-null explicit `id`/`key`/`entryId` (or a named live `handle`/`texId`) miss never
+//   falls through to another field or to identity matching. An unmatched
 //   selector resolves to null / false — it never falls back to the primary texture, and a null
 //   selector never matches a zero-size entry whose texId is null.
 //   `dispose(element|canvas)` releases every entry that identity resolves to (a keyed
@@ -1264,7 +1265,7 @@ export function createCanvasTexturePresenter(options = {}) {
     return handle ? entry.texId : null;
   }
 
-  // A null/undefined `id`/`key` counts as absent, as does an empty-string
+  // A null/undefined `id`/`key`/`entryId` counts as absent, as does an empty-string
   // `id` (real element objects carry `id === ''` when they have no id, and
   // entry ids are numbers >= 1, so '' can never name an entry): synthetic
   // hybrids such as `{ id: null, element }` must still resolve by the
@@ -1275,27 +1276,54 @@ export function createCanvasTexturePresenter(options = {}) {
       || (value.key !== undefined && value.key !== null);
   }
 
+  // M753 r2: `entryId` names an entry exactly like `id`, so a non-null
+  // `entryId` (entry ids are numbers >= 1, so '' can never name one either)
+  // must guard like an `id` miss instead of falling through to a live
+  // handle/texId field or a carried identity.
+  function hasExplicitEntryId(value) {
+    return value.entryId !== undefined && value.entryId !== null && value.entryId !== '';
+  }
+
+  // A non-null `handle`/`texId` field names a texture entry: when it matches
+  // no live entry the selector must not degrade to an identity (or any
+  // other) field naming a different texture.
+  function hasExplicitHandleOrTexId(value) {
+    return (value.handle !== undefined && value.handle !== null)
+      || (value.texId !== undefined && value.texId !== null);
+  }
+
   function resolveEntryFromArg(keyOrEntry) {
     if (isObjectLike(keyOrEntry)) {
       if (entries.get(keyOrEntry.key) === keyOrEntry) return keyOrEntry;
+      // M753 r2: naming fields are authoritative in precedence order
+      // (key > id > entryId > handle/texId): the first present field decides,
+      // and its miss returns null instead of falling through to a later field
+      // or a carried identity that names a different entry. An empty-string
+      // `id` never names an entry (see hasExplicitIdOrKey), so it stays absent.
       if (keyOrEntry.key !== undefined && keyOrEntry.key !== null) {
         const strKey = `key:${typeof keyOrEntry.key}:${String(keyOrEntry.key)}`;
         if (entries.has(strKey)) return entries.get(strKey);
+        return null;
       }
-      if (keyOrEntry.id !== undefined && keyOrEntry.id !== null) {
+      if (keyOrEntry.id !== undefined && keyOrEntry.id !== null && keyOrEntry.id !== '') {
         for (const entry of entries.values()) {
           if (entry.id === keyOrEntry.id) return entry;
         }
+        return null;
       }
       // M753: upload() results carry the entry as `entryId` plus its live texId/handle;
       // accept them wherever a live entry / { id } entry-like is accepted.
-      if (keyOrEntry.entryId !== undefined && keyOrEntry.entryId !== null) {
+      // M753 r2: a non-null entryId names the entry like `id` does, so a miss
+      // returns null here instead of falling through to a live handle/texId
+      // field that names a different entry (the { entryId: 99999, handle }
+      // reviewer probe).
+      if (hasExplicitEntryId(keyOrEntry)) {
         for (const entry of entries.values()) {
           if (entry.id === keyOrEntry.entryId) return entry;
         }
+        return null;
       }
-      if ((keyOrEntry.handle !== undefined && keyOrEntry.handle !== null)
-        || (keyOrEntry.texId !== undefined && keyOrEntry.texId !== null)) {
+      if (hasExplicitHandleOrTexId(keyOrEntry)) {
         for (const entry of entries.values()) {
           const liveHandle = entry.manager
             ? getManagerHandle(entry.manager, entry.texId)
@@ -1303,6 +1331,9 @@ export function createCanvasTexturePresenter(options = {}) {
           if ((keyOrEntry.handle != null && liveHandle === keyOrEntry.handle)
             || (keyOrEntry.texId != null && entry.texId === keyOrEntry.texId)) return entry;
         }
+        // M753 r2: a named live handle/texId that matches nothing (e.g. a
+        // stale handle) must not fall through to identity matching.
+        return null;
       }
       // Late-binding guard: a live entry object also carries `element`/`canvas`
       // identities, but those spellings must not shadow an explicit id/key miss.
@@ -1355,16 +1386,11 @@ export function createCanvasTexturePresenter(options = {}) {
     if (entries.get(selector.key) === selector) return [selector];
     // M753: upload results ({ entryId, texId, handle }) and live handle/texId-carrying
     // objects resolve to their single owning entry, like a live entry object.
-    if (selector.entryId !== undefined && selector.entryId !== null) {
-      const single = resolveEntryFromArg(selector);
-      return single ? [single] : [];
-    }
-    if ((selector.handle !== undefined && selector.handle !== null)
-      || (selector.texId !== undefined && selector.texId !== null)) {
-      const byHandle = resolveEntryFromArg(selector);
-      if (byHandle) return [byHandle];
-    }
-    if (hasExplicitIdOrKey(selector)) {
+    // M753 r2: any non-null naming field (key/id/entryId/handle/texId) is
+    // authoritative — on a miss the result is [] here, never a fall-through
+    // to identity matching (e.g. a guard must stop a stale
+    // `{ handle, element }` hybrid from disposing the identity's entry).
+    if (hasExplicitIdOrKey(selector) || hasExplicitEntryId(selector) || hasExplicitHandleOrTexId(selector)) {
       const single = resolveEntryFromArg(selector);
       return single ? [single] : [];
     }
