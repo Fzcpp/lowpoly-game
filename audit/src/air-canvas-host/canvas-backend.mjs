@@ -40,6 +40,19 @@
 //   factory-minted backing. Default off: adoption never happens.
 // - options.wrapContexts === false returns the raw 2D context: mutations through it
 //   do not advance getDirtyVersion, so version-based presenters must keep wrapping.
+// - Attribute parsing (M601, resolving the M582 G4 deferral) mirrors the air-vnode
+//   unsigned-long reflection: leading whitespace is skipped and the leading digit
+//   run is taken, so "42px" reads 42 and "1e3" reads 1 (not 1000); an attribute
+//   with no leading digit falls through to the reflected property, then the
+//   300/150 default. Canonical integer attributes parse exactly as before.
+//   Property reads keep numeric coercion (finite, >= 0, floored).
+// - options.maxCanvasSize (M601, resolving the M582 G8 deferral) is an opt-in
+//   per-axis cap: when set, minting/adopting/resizing beyond it throws the
+//   structured SIZE_EXCEEDED error before any allocation, leaving the previous
+//   size and dirty version untouched. Unset (default) means no cap.
+// - getDirtyVersion never throws for a failed sync-on-read (M601): a throwing
+//   backing setter returns the last known version; syncElement/getContext keep
+//   the structured SIZE_SYNC_FAILED throw.
 
 import { CANVAS_HOST_ERROR_CODES as CODES, createCanvasHostError } from './errors.mjs';
 
@@ -149,10 +162,17 @@ function readDimension(element, prop) {
   }
 
   const fallback = prop === 'width' ? CANVAS_DEFAULT_WIDTH : CANVAS_DEFAULT_HEIGHT;
-  // Attribute is the primary source of truth when present (including explicit "0").
+  // Attribute is the primary source of truth when it carries a leading digit
+  // run (mirrors the air-vnode unsigned-long reflection in nodes.mjs:
+  // leading whitespace skipped, digit run parsed, trailing junk ignored, so
+  // "42px" reads 42 and "1e3" reads 1 rather than Number()'s 1000). Explicit
+  // "0" still parses to 0 and clamps to a 1px backing downstream.
   if (attrRaw !== undefined && attrRaw !== null && attrRaw !== '') {
-    const attrNum = Number(attrRaw);
-    if (Number.isFinite(attrNum) && attrNum >= 0) return Math.floor(attrNum);
+    const m = /^\s*(\d+)/.exec(String(attrRaw));
+    if (m) {
+      const attrNum = Number(m[1]);
+      if (Number.isFinite(attrNum) && attrNum >= 0) return Math.floor(attrNum);
+    }
   }
   if (propRaw !== undefined && propRaw !== null && propRaw !== '') {
     const propNum = Number(propRaw);
@@ -340,6 +360,17 @@ export function createCanvasBackend(options = {}) {
 
   const getWebGL2 = resolveWebGL2Getter(opts);
   const adoptHostCanvasElement = opts.adoptHostCanvasElement === true;
+  const maxCanvasSize = opts.maxCanvasSize === undefined || opts.maxCanvasSize === null
+    ? null
+    : Number(opts.maxCanvasSize);
+  if (maxCanvasSize !== null && (!Number.isFinite(maxCanvasSize) || maxCanvasSize <= 0)) {
+    throw createCanvasHostError(
+      RangeError,
+      CODES.INVALID_OPTIONS,
+      `createCanvasBackend: options.maxCanvasSize must be a positive finite number, got ${String(opts.maxCanvasSize)}`,
+      { received: typeof opts.maxCanvasSize },
+    );
+  }
   const wrapContexts = opts.wrapContexts !== false;
   const defaultContextAttributes = isObjectLike(opts.contextAttributes) ? { ...opts.contextAttributes } : {};
   const strictErrors = opts.strictErrors === true;
@@ -400,11 +431,25 @@ export function createCanvasBackend(options = {}) {
     rec.dirtyVersion += 1;
   }
 
+  function assertSizeWithinCap(width, height, operation) {
+    if (maxCanvasSize === null) return;
+    if (width > maxCanvasSize || height > maxCanvasSize) {
+      errors += 1;
+      throw createCanvasHostError(
+        RangeError,
+        CODES.SIZE_EXCEEDED,
+        `createCanvasBackend.${operation}: requested canvas size ${Math.floor(width)}x${Math.floor(height)} exceeds maxCanvasSize ${Math.floor(maxCanvasSize)}`,
+        { operation, width: Math.floor(width), height: Math.floor(height), maxSize: Math.floor(maxCanvasSize) },
+      );
+    }
+  }
+
   function ensureHostCanvas(rec, width, height, operation) {
     if (rec.hostCanvas) {
       syncHostCanvasSize(rec, width, height, operation);
       return rec.hostCanvas;
     }
+    assertSizeWithinCap(width, height, operation);
     if (adoptHostCanvasElement && isHostCanvasLike(rec.element) && !isAirVnodeElementLike(rec.element)) {
       rec.hostCanvas = rec.element;
       rec.directHostCanvas = true;
@@ -467,6 +512,7 @@ export function createCanvasBackend(options = {}) {
   }
 
   function syncHostCanvasSize(rec, width, height, operation) {
+    assertSizeWithinCap(width, height, operation);
     const hostCanvas = rec.hostCanvas;
     const targetW = Math.max(1, Math.round(width));
     const targetH = Math.max(1, Math.round(height));
@@ -846,7 +892,15 @@ export function createCanvasBackend(options = {}) {
       // WebGL2 passthrough records (same exclusion as the toDataURL webgl2 branch):
       // never resize their possibly-shared GL canvas from a read-only version query.
       if (rec.hostCanvas && !(rec.webgl2Context && !rec.context2d)) {
-        syncHostCanvasSize(rec, readDimension(rec.element, 'width'), readDimension(rec.element, 'height'), 'getDirtyVersion');
+        // A version query is read-only callers' hot path: the presenter polls it
+        // every frame. A failed sync (throwing backing setter, or an over-cap
+        // resize) must not break the poll — return the last known version.
+        // syncElement/getContext still surface the structured failure.
+        try {
+          syncHostCanvasSize(rec, readDimension(rec.element, 'width'), readDimension(rec.element, 'height'), 'getDirtyVersion');
+        } catch {
+          // last known version below
+        }
       }
       return rec.dirtyVersion;
     }
