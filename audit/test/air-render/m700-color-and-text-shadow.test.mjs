@@ -259,5 +259,70 @@ test('M700 shadow copy alpha multiplies fill alpha; stroke stays on fill only', 
     const copyFields = createInstanceFields(copy);
     closeArray(copyFields.aColor, [0, 0, 0, 0.4], 1e-9, 'layer alpha 0.8 * fill alpha 0.5');
     assert.deepEqual(copyFields.aExtra, [0, 0, 0, 0], 'copy carries no stroke slots');
+    assert.equal(copyFields.aParams[3] & 64, 0, 'copy carries no GLYPH_STROKE bit');
+    assert.deepEqual(copyFields.aBorderColor, [0, 0, 0, 0], 'copy carries transparent border');
   }
+});
+
+// M700 R2 (rev2 P2-1): every stroke form the fill can derive from must stay
+// off the shadow copy — flat aliases, fields-nested textStroke, the raw
+// GLYPH_STROKE bit (flags/aParams), and prepacked stroke slots.
+test('M700 R2 P2-1: copies strip flat stroke aliases, fields-nested stroke, and raw GLYPH_STROKE bit', () => {
+  const layer = [{ x: 1, y: 0, blur: 0, color: [0, 0, 0, 1] }];
+  const shapes = [
+    ['flat strokeWidth/strokeColor', glyphSpec({ textShadow: layer, strokeWidth: 2, strokeColor: [0, 1, 0, 1], sdfRadiusPx: 1.5 })],
+    ['fields-nested textStroke', glyphSpec({ textShadow: layer, fields: { textStroke: { width: 2, color: [0, 1, 0, 1] } } })],
+    ['fields-nested flat aliases', glyphSpec({ textShadow: layer, fields: { strokeWidth: 2, strokeColor: [0, 1, 0, 1] } })],
+    ['raw flags bit', glyphSpec({ textShadow: layer, flags: 64 })],
+    ['raw aParams bit', glyphSpec({ textShadow: layer, aParams: [RENDER_KIND.GLYPH, 0, -1, 64] })],
+    ['prepacked aExtra/aBorderColor', glyphSpec({ textShadow: layer, aExtra: [2, 1.5, 0, 0], aBorderColor: [0, 1, 0, 1], flags: 64 })],
+    ['aPosSize + prepacked slots', glyphSpec({ textShadow: layer, rect: undefined, aPosSize: [10, 20, 20, 24], aExtra: [2, 1.5, 0, 0], aBorderColor: [0, 1, 0, 1] })],
+  ];
+  for (const [name, spec] of shapes) {
+    const out = expandGlyphTextShadowSpecs(spec);
+    assert.equal(out.length, 2, `${name}: expands to copy + fill`);
+    assert.equal(out[1], spec, `${name}: fill spec identity preserved`);
+    const copyFields = createInstanceFields(out[0]);
+    assert.deepEqual(copyFields.aExtra, [0, 0, 0, 0], `${name}: copy aExtra zeroed`);
+    assert.deepEqual(copyFields.aBorderColor, [0, 0, 0, 0], `${name}: copy border transparent`);
+    assert.equal(copyFields.aParams[3] & 64, 0, `${name}: copy GLYPH_STROKE cleared`);
+    // The fill still encodes its stroke (when the shape actually packs one).
+    // Raw-bit shapes carry no stroke spec payload, so the M660 reconciliation
+    // clears the bit on the fill too — only the copy clearing is asserted.
+    // (The aPosSize shape prepacks slots without the bit set, so the same
+    // reconciliation applies there.)
+    const fillFields = createInstanceFields(spec);
+    if (!name.startsWith('raw ') && !name.startsWith('aPosSize') && name !== 'fields-nested flat aliases') {
+      assert.equal(fillFields.aParams[3] & 64, 64, `${name}: fill keeps GLYPH_STROKE`);
+    }
+    // Original spec is not mutated by expansion.
+    assert.equal(spec.textShadow, layer, `${name}: source spec untouched`);
+  }
+});
+
+// M700 R2 fills the review nits: string/nested fill colors premultiply via
+// parseColor, and a rect living only in `fields` (or as x/y/w/h) expands.
+test('M700 R2 fill alpha: string and fields-nested fills premultiply copies; nested rect expands', () => {
+  const stringFill = expandGlyphTextShadowSpecs(glyphSpec({
+    color: 'rgb(255 255 255 / 0.5)',
+    textShadow: [{ x: 1, y: 0, blur: 0, color: [0, 0, 0, 0.8] }],
+  }));
+  assert.equal(stringFill.length, 2, 'string fill expands');
+  closeArray(createInstanceFields(stringFill[0]).aColor, [0, 0, 0, 0.4], 1e-9, 'string fill alpha 0.5 * layer 0.8');
+
+  const nested = expandGlyphTextShadowSpecs(glyphSpec({
+    color: undefined,
+    fields: { color: [1, 1, 1, 0.25], rect: [10, 20, 20, 24] },
+    textShadow: [{ x: 2, y: 0, blur: 0, color: [1, 0, 0, 1] }],
+  }));
+  assert.equal(nested.length, 2, 'fields.rect expands');
+  closeArray(nested[0].rect, [12, 20, 20, 24], 0, 'copy shifted from nested rect');
+  closeArray(createInstanceFields(nested[0]).aColor, [1, 0, 0, 0.25], 1e-9, 'nested fill alpha premultiplies');
+
+  const xywh = expandGlyphTextShadowSpecs({
+    kind: RENDER_KIND.GLYPH, x: 10, y: 20, w: 20, h: 24, color: [1, 1, 1, 1],
+    textShadow: [{ x: 3, y: 1, blur: 0, color: [0, 0, 1, 1] }],
+  });
+  assert.equal(xywh.length, 2, 'x/y/w/h rect expands');
+  closeArray(xywh[0].rect, [13, 21, 20, 24], 0, 'xywh copy shifted');
 });

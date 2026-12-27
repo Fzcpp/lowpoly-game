@@ -1295,54 +1295,121 @@ export function normalizeTextShadowLayers(raw) {
 // by blur on every side, keeping the same UV rect so the glyph body samples
 // identically (the expanded ring samples the atlas neighborhood, exactly
 // like the M613 stroke expansion); its color is the shadow layer color with
-// alpha multiplied by the fill alpha, and it carries no textStroke (the
+// alpha multiplied by the fill alpha, and it carries no stroke (the shader
 // stroke branch would overwrite the tint). Non-GLYPH specs, specs already
 // carrying a box-shadow encoding (shadow object / shadow flags), and specs
 // without layers pass through untouched (identity element).
+// M700 R2 (rev2 P2-1): copies strip *every* stroke form createInstanceFields
+// can re-derive — the `textStroke` box (outer and `fields`-nested), the flat
+// `strokeWidth`/`strokeColor`/`sdfRadiusPx` aliases (outer and nested), the
+// raw GLYPH_STROKE bit in flags/aParams (outer and nested), and the prepacked
+// aExtra/aBorderColor stroke slots (zeroed). Rect/fill-alpha resolution
+// mirrors createInstanceFields' pick order (outer spec, then `fields`),
+// including string colors parsed via parseColor and the non-plan opacity
+// premultiply, so nested/string fills premultiply copies correctly.
 export function expandGlyphTextShadowSpecs(spec) {
   if (!spec || typeof spec !== 'object' || Array.isArray(spec) || ArrayBuffer.isView(spec)) return [spec];
-  const kind = spec.kind !== undefined
-    ? Math.round(finiteOr(spec.kind, RENDER_KIND.BOX))
-    : (spec.aParams ? Math.round(finiteOr(spec.aParams[0], RENDER_KIND.BOX)) : RENDER_KIND.BOX);
+  const inner = spec.fields && typeof spec.fields === 'object' ? spec.fields : null;
+  const pickOuter = (key) => {
+    try {
+      if (hasOwn(spec, key) && spec[key] !== undefined) return spec[key];
+    } catch (_e) { /* fall through to nested */ }
+    return undefined;
+  };
+  const pick = (key) => {
+    const outer = pickOuter(key);
+    if (outer !== undefined) return outer;
+    try {
+      if (inner && hasOwn(inner, key) && inner[key] !== undefined) return inner[key];
+    } catch (_e) { /* ignore */ }
+    return undefined;
+  };
+  let kindRaw = pick('kind');
+  if (kindRaw === undefined) {
+    const params = pick('aParams');
+    kindRaw = params ? params[0] : undefined;
+  }
+  const kind = kindRaw !== undefined ? Math.round(finiteOr(kindRaw, RENDER_KIND.BOX)) : RENDER_KIND.BOX;
   if (kind !== RENDER_KIND.GLYPH) return [spec];
   let layers = [];
   try {
-    const raw = spec.textShadow !== undefined ? spec.textShadow : spec.textShadows;
+    let raw = pickOuter('textShadow');
+    if (raw === undefined) raw = pickOuter('textShadows');
+    if (raw === undefined && inner) {
+      if (inner.textShadow !== undefined) raw = inner.textShadow;
+      else if (inner.textShadows !== undefined) raw = inner.textShadows;
+    }
     layers = normalizeTextShadowLayers(raw);
   } catch (_e) {
     layers = [];
   }
   if (layers.length === 0) return [spec];
+  let flags = 0;
   try {
-    const flags = sanitizeInstanceFlags(
-      spec.flags !== undefined ? spec.flags : (spec.aParams ? finiteOr(spec.aParams[3], 0) : 0),
-    );
-    if (spec.shadow && typeof spec.shadow === 'object') return [spec];
+    let flagsRaw = pick('flags');
+    if (flagsRaw === undefined) {
+      const params = pick('aParams');
+      flagsRaw = params ? finiteOr(params[3], 0) : 0;
+    }
+    flags = sanitizeInstanceFlags(flagsRaw);
+    const shadowObj = pick('shadow');
+    if (shadowObj && typeof shadowObj === 'object') return [spec];
     if ((flags & (INSTANCE_FLAGS.OUTER_SHADOW | INSTANCE_FLAGS.INSET_SHADOW)) !== 0) return [spec];
   } catch (_e) {
     return [spec];
   }
-  const rect = spec.rect && typeof spec.rect.length === 'number'
-    ? spec.rect
-    : (spec.aPosSize && typeof spec.aPosSize.length === 'number' ? spec.aPosSize : null);
-  const fillAlpha = (() => {
-    try {
-      const c = spec.color !== undefined ? spec.color : spec.aColor;
-      if (c === undefined || c === null) return 1;
-      if (Array.isArray(c) || ArrayBuffer.isView(c)) return clamp01(finiteOr(c[3], 1));
-      if (typeof c === 'object' && c.a !== undefined) return clamp01(finiteOr(c.a, 1));
-      return 1;
-    } catch (_e) {
-      return 1;
+  // Rect resolution mirrors createInstanceFields: aPosSize wins over rect,
+  // rect may be array-like or {x,y,w|width,h|height}, else x/y/w/h fields.
+  let rect = null;
+  let hasPosSize = false;
+  try {
+    const posRaw = pick('aPosSize');
+    const rectRaw = pick('rect');
+    if (posRaw && typeof posRaw.length === 'number' && posRaw.length >= 4) {
+      hasPosSize = true;
+      rect = [finiteOr(posRaw[0], 0), finiteOr(posRaw[1], 0), finiteOr(posRaw[2], 0), finiteOr(posRaw[3], 0)];
+    } else if (rectRaw && typeof rectRaw.length === 'number' && rectRaw.length >= 4) {
+      rect = [finiteOr(rectRaw[0], 0), finiteOr(rectRaw[1], 0), finiteOr(rectRaw[2], 0), finiteOr(rectRaw[3], 0)];
+    } else if (rectRaw && typeof rectRaw === 'object') {
+      rect = [
+        finiteOr(rectRaw.x, 0),
+        finiteOr(rectRaw.y, 0),
+        finiteOr(rectRaw.w !== undefined ? rectRaw.w : rectRaw.width, 0),
+        finiteOr(rectRaw.h !== undefined ? rectRaw.h : rectRaw.height, 0),
+      ];
+    } else {
+      const wRaw = pick('w') !== undefined ? pick('w') : pick('width');
+      const hRaw = pick('h') !== undefined ? pick('h') : pick('height');
+      if (pick('x') !== undefined || pick('y') !== undefined || wRaw !== undefined || hRaw !== undefined) {
+        rect = [finiteOr(pick('x'), 0), finiteOr(pick('y'), 0), finiteOr(wRaw, 0), finiteOr(hRaw, 0)];
+      }
     }
-  })();
+  } catch (_e) {
+    return [spec];
+  }
+  let fillAlpha = 1;
+  try {
+    let colorRaw = pick('aColor');
+    if (colorRaw === undefined) colorRaw = pick('color');
+    if (colorRaw !== undefined && colorRaw !== null) {
+      fillAlpha = clamp01(parseColor(colorRaw)[3]);
+    }
+    const opacityRaw = pick('opacity');
+    const planShape = hasOwn(spec, 'role') && hasOwn(spec, 'extra') && Array.isArray(spec.rect);
+    if (opacityRaw !== undefined && !planShape) {
+      fillAlpha = clamp01(fillAlpha * clamp01(finiteOr(opacityRaw, 1)));
+    }
+  } catch (_e) {
+    fillAlpha = 1;
+  }
   if (!rect || !(fillAlpha > 0)) {
     return [spec];
   }
-  const bx = finiteOr(rect[0], 0);
-  const by = finiteOr(rect[1], 0);
-  const bw = finiteOr(rect[2], 0);
-  const bh = finiteOr(rect[3], 0);
+  const bx = rect[0];
+  const by = rect[1];
+  const bw = rect[2];
+  const bh = rect[3];
+  const strokeBit = INSTANCE_FLAGS.GLYPH_STROKE;
   const copies = [];
   for (let i = layers.length - 1; i >= 0; i -= 1) {
     const layer = layers[i];
@@ -1351,10 +1418,45 @@ export function expandGlyphTextShadowSpecs(spec) {
     delete copy.textShadow;
     delete copy.textShadows;
     delete copy.textStroke;
+    delete copy.strokeWidth;
+    delete copy.strokeColor;
+    delete copy.sdfRadiusPx;
+    if (copy.fields && typeof copy.fields === 'object') {
+      const fieldsCopy = { ...copy.fields };
+      delete fieldsCopy.textStroke;
+      delete fieldsCopy.textShadow;
+      delete fieldsCopy.textShadows;
+      delete fieldsCopy.strokeWidth;
+      delete fieldsCopy.strokeColor;
+      delete fieldsCopy.sdfRadiusPx;
+      if (fieldsCopy.flags !== undefined) {
+        fieldsCopy.flags = sanitizeInstanceFlags(fieldsCopy.flags) & ~strokeBit;
+      }
+      if (Array.isArray(fieldsCopy.aParams) || ArrayBuffer.isView(fieldsCopy.aParams)) {
+        const p = Array.from(fieldsCopy.aParams);
+        if (p.length > 3) p[3] = sanitizeInstanceFlags(p[3]) & ~strokeBit;
+        fieldsCopy.aParams = p;
+      }
+      if (fieldsCopy.aExtra !== undefined) fieldsCopy.aExtra = [0, 0, 0, 0];
+      if (fieldsCopy.aBorderColor !== undefined) fieldsCopy.aBorderColor = [0, 0, 0, 0];
+      if (fieldsCopy.borderColor !== undefined) delete fieldsCopy.borderColor;
+      // Outer copy.color (set below) must win the pick('aColor') race.
+      if (fieldsCopy.aColor !== undefined) delete fieldsCopy.aColor;
+      copy.fields = fieldsCopy;
+    }
+    if (copy.flags !== undefined) copy.flags = flags & ~strokeBit;
+    if (Array.isArray(copy.aParams) || ArrayBuffer.isView(copy.aParams)) {
+      const p = Array.from(copy.aParams);
+      if (p.length > 3) p[3] = sanitizeInstanceFlags(p[3]) & ~strokeBit;
+      copy.aParams = p;
+    }
+    if (copy.aExtra !== undefined) copy.aExtra = [0, 0, 0, 0];
+    if (copy.aBorderColor !== undefined) copy.aBorderColor = [0, 0, 0, 0];
+    if (copy.borderColor !== undefined) delete copy.borderColor;
     copy.rect = [bx + layer.x - grow, by + layer.y - grow, Math.max(0, bw + grow * 2), Math.max(0, bh + grow * 2)];
-    if (spec.aPosSize !== undefined && spec.rect === undefined) copy.aPosSize = copy.rect;
+    if (hasPosSize) copy.aPosSize = copy.rect;
     copy.color = [layer.color[0], layer.color[1], layer.color[2], clamp01(layer.color[3] * fillAlpha)];
-    if (copy.aColor !== undefined && spec.color === undefined) copy.aColor = copy.color;
+    if (copy.aColor !== undefined) copy.aColor = copy.color;
     copies.push(copy);
   }
   copies.push(spec);

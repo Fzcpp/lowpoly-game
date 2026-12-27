@@ -78,15 +78,47 @@ Parity probes: 20 modern forms × 3 parsers (air-style, air-render,
 field-mapper) agree to ≤1e-9 (except the pinned hsl(none) field-mapper
 divergence); 8 malformed forms throw RangeError in both changed parsers.
 
+## Round 2 (rev2 P2 fixes)
+
+Review round 1 (`p2-2items`, fix-then-merge) found two blocking defects in the
+paint half. Both fixed here, all inside mission scope:
+
+- **P2-1 shadow copies inherited the fill stroke**: `expandGlyphTextShadowSpecs`
+  deleted only top-level `textStroke`, so flat `strokeWidth`/`strokeColor`/
+  `sdfRadiusPx` aliases, `fields`-nested `textStroke`/aliases, a raw
+  `GLYPH_STROKE` bit in flags/aParams, and prepacked stroke slots all leaked
+  into copies (probe-verified before the fix: flags 64, aExtra [2,1.5,0,0],
+  green border). Copies now strip every stroke form (outer + nested), clear
+  the bit in cloned flags/aParams, and zero aExtra/aBorderColor. Rect and
+  fill-alpha resolution also mirror `createInstanceFields` pick order, which
+  fixes the review's nits: string fills (`rgb(255 255 255 / 0.5)`) premultiply
+  via `parseColor`, `fields.rect`/`x/y/w/h` specs expand, and nested fills
+  work. Tests assert copy aExtra [0,0,0,0], transparent border, and cleared
+  flag for each stroke shape (7 shapes), plus the fill-alpha cases.
+- **P2-2 renderer repack dropped plan textShadow**: `drawPlan`'s
+  `_repackLegacyPlanItems` packed legacy plan items one-per-instance with
+  `writeRenderInstance`, so `textShadow` stamped by `buildRenderPlan` rendered
+  nothing on the plan path. The repack now pre-counts via
+  `expandGlyphTextShadowSpecs`, writes via `writeInstanceWithTextShadow`, and
+  `planItemRequiresCanonicalization` treats any expanding GLYPH item as
+  repack-required; `drawPlan` carries the expanded instance count through
+  grouping, upload, and batch bounds. New renderer-level test:
+  `test/air-render/m700-renderer-text-shadow.test.mjs` (a GLYPH plan item
+  with one shadow layer yields 2 instances / 1 draw; no-shadow stays 1).
+- Blur fidelity note stands: expanded-quad blur is the documented
+  hard-edge approximation (gap 1 below), unchanged.
+
 ## Verification (real exit codes, Node v24.15.0)
 
-- New tests: `test/air-render/m700-color-and-text-shadow.test.mjs` (11) +
-  `test/air-runtime/m700-text-shadow-sampling.test.mjs` (8) → **19/19 pass, exit 0**.
+- New tests: `test/air-render/m700-color-and-text-shadow.test.mjs` +
+  `test/air-runtime/m700-text-shadow-sampling.test.mjs` (19 in round 1) plus
+  round-2 additions (P2-1 stroke-shape test, fill-alpha test, 2 renderer
+  tests) → **517/517 pass, exit 0** over
+  `test/air-render/*.test.mjs test/field-mapper/*.test.mjs test/air-runtime/*.test.mjs`
+  (round-1 directed total was 513; +4 new tests).
   Mutation teeth seen while developing: dropping the `parseColor` export,
   a `const n` reassignment in `groupInstances`, and a wrong test expectation
   each turned the suite red before the fix.
-- Directed suites: `test/air-render` + `test/field-mapper` → **204/204 exit 0**;
-  `test/air-runtime` → **309/309 exit 0** (301 M684 baseline + 8 new).
 - Neighbor suites touching render-plan (`air-assembly`, `air-composite`,
   `air-contracts`, `air-texture`, `air-web-boot`): all green except one
   pre-existing wall-clock failure —
