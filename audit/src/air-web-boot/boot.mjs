@@ -2972,10 +2972,14 @@ export function createAirGameBoot(input = {}) {
         else if (typeof q.clear === 'function') q.clear();
       });
     }
-    if (bootClock) {
+    if (bootClock || disposed) {
       // Keep the disposed clock reachable: `boot.now()` and diagnostics must
       // keep reporting the final instant instead of minting a fresh clock.
-      const clock = bootClock;
+      // Mint-and-dispose when the boot is disposed before the clock was ever
+      // used (no init, no prior now/tick) so post-dispose reads stay frozen
+      // instead of resurrecting an undisposed live clock (M640 r2). Gated on
+      // `disposed` so init-failure cleanup on a live boot does not freeze it.
+      const clock = ensureBootClock();
       attempt('bootClock', () => { if (typeof clock.dispose === 'function') clock.dispose(); });
     }
     if (ownsHost && host && !hostDisposed) {

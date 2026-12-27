@@ -293,6 +293,28 @@ test('m640 dispose tears down clock and queue and fails setVirtualTime closed', 
   assert.equal(boot.dispose().alreadyDisposed, true, 'dispose stays idempotent');
 });
 
+test('m640 dispose before any clock use freezes now() and diagnostics (r2 P2-1 residual)', () => {
+  let source = 111;
+  const boot = createAirGameBoot({
+    env: createFakeEnv().env,
+    baseUrl: BASE,
+    options: {
+      html: DOM_HTML,
+      evaluator: createRecordingEvaluator().evaluate,
+      now: () => source,
+      deps: { createAssembly: createStubAssemblyFactory() },
+    },
+  });
+  // No init, no prior now()/tick(): the clock has never been minted.
+  boot.dispose();
+  source = 9999;
+  assert.equal(boot.now(), 111, 'post-dispose now() must not follow the source when dispose preceded clock use');
+  const clock = boot.getDiagnostics().clock;
+  assert.equal(clock.disposed, true, 'diagnostics must not mint a zombie live clock after dispose');
+  assert.equal(clock.timestamp, 111, 'diagnostics timestamp freezes at the dispose-time read');
+  assert.equal(clock.ticks, 0);
+});
+
 test('m640 live boot setVirtualTime fails closed and negative render stamps pass through (r1 P2-2b/c)', async () => {
   const { boot } = stubBoot();
   try {
