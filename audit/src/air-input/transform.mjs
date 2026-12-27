@@ -613,15 +613,27 @@ export function resolveTransformRef(sideTables, ref, options = {}) {
   }
 }
 
+function isUsableOrigin(value) {
+  return value !== undefined && value !== null && !(typeof value === 'string' && value.trim() === '');
+}
+
 function readOriginField(style) {
   if (!style || typeof style !== 'object') return undefined;
   try {
-    if (style.transformOrigin !== undefined && style.transformOrigin !== null) return style.transformOrigin;
+    if (isUsableOrigin(style.transformOrigin)) return style.transformOrigin;
   } catch {
     /* ignore hostile/foreign style getters; origin falls back to 50% 50% */
   }
   try {
-    if (style['transform-origin'] !== undefined && style['transform-origin'] !== null) return style['transform-origin'];
+    if (isUsableOrigin(style['transform-origin'])) return style['transform-origin'];
+  } catch {
+    /* ignore */
+  }
+  try {
+    const extras = style.boxExtras;
+    if (extras && typeof extras === 'object' && isUsableOrigin(extras.transformOrigin)) {
+      return extras.transformOrigin;
+    }
   } catch {
     /* ignore */
   }
@@ -637,7 +649,7 @@ function matrixFromStyleValue(value, sideTables, options) {
 /**
  * 读取节点样式的变换信息。
  * - 普通样式对象：`style.transform`（矩阵数组/对象、CSS 字符串，或数字句柄视为侧表 ref），其次 `style.transformRef`；
- *   原点取 `transformOrigin` / `'transform-origin'`。
+ *   原点取 `transformOrigin` / `'transform-origin'`，其次嵌套的 `style.boxExtras.transformOrigin`。
  * - StyleRecord（80-word 记录 / ArrayBuffer / TypedArray 视图）：`STYLE_U32.TRANSFORM_REF` 句柄经 `sideTables`
  *   解析（`AUX_NONE` 表示无变换）；记录对象上直接附带的 `transform` / `transformRef` 作为回退。
  * 无有效变换返回 null；返回 `{ matrix, origin }`（`origin` 为原始样式值，可能为 undefined，由调用方按盒解析，
