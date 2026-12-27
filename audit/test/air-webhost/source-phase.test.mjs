@@ -196,6 +196,10 @@ test('static import source grammar distinguishes source imports from a binding n
   }]);
   assert.equal('phase' in ordinary.dependencies[0], false);
 
+  const asLocal = transformModuleSource('import source as from "./lib.wasm"; export { as };', { url: BASE });
+  assert.equal(asLocal.imports[0].phase, 'source');
+  assert.deepEqual(asLocal.imports[0].bindings, [{ imported: 'source', local: 'as' }]);
+
   const namedFrom = transformModuleSource('import source from from "./lib.wasm"; export { from };', { url: BASE });
   assert.equal(namedFrom.imports[0].phase, 'source');
   assert.deepEqual(namedFrom.imports[0].bindings, [{ imported: 'source', local: 'from' }]);
@@ -215,6 +219,11 @@ test('static import source grammar distinguishes source imports from a binding n
     'import source m from "./lib.wasm" assert { type: "json" };',
     'import source await from "./lib.wasm";',
     'import source let from "./lib.wasm";',
+    'import source async from "./lib.wasm";',
+    'import source arguments from "./lib.wasm";',
+    'import source eval from "./lib.wasm";',
+    'import source accessor from "./lib.wasm";',
+    'import source using from "./lib.wasm";',
     'import source m from "./lib.wasm"; const m = 1;',
     'import source m from "./lib.wasm"; import { m } from "./other.js";',
   ];
@@ -240,6 +249,18 @@ test('ASI newline after static source import keeps a following regex literal int
   assert.equal(env.summary.failed, 0, JSON.stringify(env.summary.errors));
   assert.equal(env.win.__reOk, true);
   assert.equal(env.win.__isMod, true);
+  // locked against native V8: newline before a trailing comma / with / assert is still part of the broken declaration
+  for (const s of [
+    'import source m from "./lib.wasm"\n, { x } from "./other.js";',
+    'import source m from "./lib.wasm"\nwith { type: "json" };',
+    'import source m from "./lib.wasm"\nassert { type: "json" };',
+  ]) {
+    assert.throws(
+      () => transformModuleSource(s, { url: BASE }),
+      (err) => err && err.code === MODULE_ERROR_CODES.SYNTAX,
+      s,
+    );
+  }
   assert.deepEqual(env.summary.entries[0].exports, ['m']);
   assert.deepEqual(env.summary.entries[0].imports, [{
     specifier: './lib.wasm',

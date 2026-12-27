@@ -288,12 +288,12 @@ function isBlockBraceOpener(prev, tok, prev2, insideForHeader) {
 const CONTROL_HEADER_KEYWORDS = new Set(['if', 'while', 'for', 'with', 'switch', 'catch']);
 
 const RESERVED_IMPORT_SOURCE_LOCALS = new Set([
-  'as', 'break', 'case', 'catch', 'class', 'const', 'continue', 'debugger', 'default',
-  'delete', 'do', 'else', 'enum', 'export', 'extends', 'false', 'finally', 'for',
-  'function', 'get', 'if', 'implements', 'import', 'in', 'instanceof', 'interface',
-  'let', 'new', 'null', 'of', 'package', 'private', 'protected', 'public', 'return',
-  'set', 'static', 'super', 'switch', 'this', 'throw', 'true', 'try', 'typeof', 'var',
-  'void', 'while', 'with', 'yield', 'await',
+  'accessor', 'arguments', 'async', 'break', 'case', 'catch', 'class', 'const', 'continue',
+  'debugger', 'default', 'delete', 'do', 'else', 'enum', 'eval', 'export', 'extends', 'false',
+  'finally', 'for', 'function', 'get', 'if', 'implements', 'import', 'in', 'instanceof',
+  'interface', 'let', 'new', 'null', 'of', 'package', 'private', 'protected', 'public',
+  'return', 'set', 'static', 'super', 'switch', 'this', 'throw', 'true', 'try', 'typeof',
+  'using', 'var', 'void', 'while', 'with', 'yield', 'await',
 ]);
 
 function startsStatement(tok, before, before2) {
@@ -1807,7 +1807,7 @@ export function transformModuleSource(source, options) {
     if (phase === 'source' && tokens[k] && isIdentToken(tokens[k], 'assert') && isPunctToken(tokens[k + 1], '{') && !tokens[k].lineBreakBefore) {
       throw syntaxError('import attributes are not supported on static source imports', tokens[k]);
     }
-    if (phase === 'source' && tokens[k] && isPunctToken(tokens[k], ',') && !tokens[k].lineBreakBefore) {
+    if (phase === 'source' && tokens[k] && isPunctToken(tokens[k], ',')) {
       throw syntaxError('source imports support only a single default-style binding', tokens[k]);
     }
     k = attrs.next;
