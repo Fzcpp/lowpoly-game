@@ -675,6 +675,14 @@ function resolverSideTablesView(resolver) {
   };
 }
 
+function withResolverTransformTable(callerTables, resolver) {
+  const base = resolverSideTablesView(resolver);
+  if (!callerTables || typeof callerTables !== 'object') return callerTables || base;
+  if (callerTables.transforms !== undefined || callerTables.transform !== undefined) return callerTables;
+  if (!base || base.transforms === undefined) return callerTables;
+  return { ...callerTables, transforms: base.transforms };
+}
+
 /**
  * Create the AIR1 runtime assembly.
  * @param {object} options
@@ -782,6 +790,7 @@ export function createAir1RuntimeAssembly(options = {}) {
   let layoutHooks = null;
   let originalLayoutTree = null;
   let originalLayoutPseudos = null;
+  let attachedDocTransformSideTables = false;
   let wrappedLayoutTree = null;
   let wrappedLayoutPseudos = null;
   let fontEngine = null;
@@ -952,6 +961,9 @@ export function createAir1RuntimeAssembly(options = {}) {
     if (typeof layoutEngineOptions.getMarginAuto !== 'function' && typeof layoutHooks.getMarginAuto === 'function') {
       layoutEngineOptions.getMarginAuto = (node) => layoutHooks.getMarginAuto(node, resolvedViewport);
     }
+    // M947: transform side tables are injected per call in wrappedLayoutTreeCall
+    // because air-layout's createLayoutEngine forwards only a fixed list of
+    // engine-level options into createJsLayout (not sideTables/getSideTables).
     // Resolver-backed pseudo hooks are deliberately NOT installed as engine-level defaults:
     // createJsLayout backfills engine defaults into every call context that omits them, which
     // would bypass the per-call pseudoEnabled gate (rules removed after construction would keep
@@ -973,6 +985,30 @@ export function createAir1RuntimeAssembly(options = {}) {
       const callContext = buildLayoutCallContext(ctx, layoutHooks, userLayoutOptions, initialViewport, {
         pseudoEnabled,
       });
+      // M947: supply resolver transform side tables on every direct layoutTree
+      // call so `TRANSFORM_REF` percentage records resolve (`resolvedTransform`).
+      // Per-call `sideTables` / `getSideTables` win over `options.layoutOptions`,
+      // which win over the resolver default; partial caller side tables still
+      // inherit the resolver's `transforms` table rather than hiding it.
+      try {
+        if (callContext.sideTables === undefined && typeof callContext.getSideTables !== 'function') {
+          if (typeof userLayoutOptions.getSideTables === 'function') {
+            const userGet = userLayoutOptions.getSideTables;
+            callContext.getSideTables = () => withResolverTransformTable(userGet(), styleResolver);
+          } else if (userLayoutOptions.sideTables !== undefined) {
+            const userTables = typeof userLayoutOptions.sideTables === 'function'
+              ? userLayoutOptions.sideTables()
+              : userLayoutOptions.sideTables;
+            callContext.sideTables = withResolverTransformTable(userTables, styleResolver);
+          } else {
+            callContext.getSideTables = () => resolverSideTablesView(styleResolver);
+          }
+        } else if (callContext.sideTables && typeof callContext.sideTables === 'object') {
+          callContext.sideTables = withResolverTransformTable(callContext.sideTables, styleResolver);
+        }
+      } catch (_sideTableWiringError) {
+        // Leave hostile caller hooks untouched; layout handles them fail-soft.
+      }
       const layoutResult = originalLayoutTree.call(layoutEngine, rootNode, callContext);
       // Mirror the effective layout pseudo hooks (per-call > user layoutOptions > engine defaults)
       // so painted pseudo descriptors use the same style/content source as layout.
@@ -1432,6 +1468,14 @@ export function createAir1RuntimeAssembly(options = {}) {
       };
     }
     deps.getSideTables = () => resolverSideTablesView(styleResolver);
+    try {
+      if (doc && doc._transformSideTables === undefined) {
+        doc._transformSideTables = () => resolverSideTablesView(styleResolver);
+        attachedDocTransformSideTables = true;
+      }
+    } catch (_docSideTablesError) {
+      // Non-extensible document: runtime layout still receives getSideTables via deps.
+    }
     if (publishDiagnostics) deps.publishDiagnostics = publishDiagnostics;
     if (runtimeComposite) deps.composite = runtimeComposite;
     if (effectiveResourceMap !== undefined) deps.resourceMap = effectiveResourceMap;
@@ -1939,6 +1983,10 @@ export function createAir1RuntimeAssembly(options = {}) {
     function dispose() {
       if (disposed) return { disposed: true, alreadyDisposed: true };
       disposed = true;
+      if (attachedDocTransformSideTables && doc) {
+        try { delete doc._transformSideTables; } catch (_docCleanupError) { /* best effort */ }
+        attachedDocTransformSideTables = false;
+      }
       if (layoutEngine && wrappedLayoutTree && layoutEngine.layoutTree === wrappedLayoutTree) {
         try {
           layoutEngine.layoutTree = originalLayoutTree;
@@ -2092,6 +2140,10 @@ export function createAir1RuntimeAssembly(options = {}) {
     };
     return handle;
   } catch (err) {
+    if (attachedDocTransformSideTables && doc) {
+      try { delete doc._transformSideTables; } catch (_docCleanupError) { /* best effort */ }
+      attachedDocTransformSideTables = false;
+    }
     if (layoutEngine && wrappedLayoutTree && layoutEngine.layoutTree === wrappedLayoutTree) {
       try {
         layoutEngine.layoutTree = originalLayoutTree;
