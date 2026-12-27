@@ -142,6 +142,34 @@ Directed runs (this worktree, Node v24.15.0):
   `node:` imports in `src/air-canvas-host/`; probe scripts under
   `out/m860-canvas-host/` are not committed.
 
+## M860 round-2 fix (review rev-auto-m860-m8by p2, fix-then-merge)
+
+Posterior fix only in `canvas-backend.mjs` canonicalization, pinned by two new
+tests in `m860-selector-followups.test.mjs` (15 tests in that file, 291 module
+tests total, all green; air-web-boot caller regression 18/18 green):
+
+- **Mutual wrappers**: `canonicalizeContextElement` now threads a visited set
+  (`_seen`), mirroring the presenter `resolveEntryFromArg` guard. A revisited
+  node resolves `null`; wrapper-shaped inputs whose fields all dead-end
+  (`{ a.canvasEl = b; b.canvasEl = a }`, self-wrapping, `__raw` mutual
+  cycles) therefore reach `getOrCreateRecord` as `null` and throw the
+  structured `ERR_AIR_CANVAS_INVALID_ELEMENT` (`TypeError`) — never a
+  `RangeError` — with no record or backing minted. Bare objects (no
+  object-valued backing field) are still the element itself.
+- **Multi-field hybrids**: the first-field positional pick
+  (`unwrapWrapperElement`) is replaced by `canonicalizeContextObject`, which
+  canonicalizes every backing field in `WRAPPER_FIELDS` order and prefers a
+  resolution that hits a tracked record (or a tracked `__raw` target),
+  falling back to the first unwrapped element only when no field hits a
+  record. `{ canvas: <dead>, canvasEl: el }` (el tracked) now returns el's
+  cached context with `trackedElements` unchanged — no forked record.
+
+Verified read-only before the fix: `backend.getContext(a, '2d')` on mutually
+wrapping `a`/`b` threw `RangeError: Maximum call stack size exceeded`, and
+`backend.getContext({ canvas: {}, canvasEl: el }, '2d')` forked a record.
+After: mutual/self/`__raw`-cycle inputs throw `ERR_AIR_CANVAS_INVALID_ELEMENT`
+and hybrids return the cached context (identity asserted in tests).
+
 ## Follow-ups left open (deliberate / out of scope)
 
 - Backend `{ entry }` / `{ result }` / `{ target }` wrappers stay

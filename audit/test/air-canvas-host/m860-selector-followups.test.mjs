@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createCanvasBackend } from '../../src/air-canvas-host/index.mjs';
+import { createCanvasBackend, CANVAS_HOST_ERROR_CODES as CODES } from '../../src/air-canvas-host/index.mjs';
 import { createCanvasTexturePresenter } from '../../src/air-canvas-host/texture-presenter.mjs';
 import {
   createMockGL,
@@ -113,6 +113,52 @@ test('M860 G1 backend record lookups resolve the full backing-field vocabulary',
     assert.equal(backend.getHostCanvas(wrapped), host, `getHostCanvas({ ${field} }) resolves`);
     assert.equal(backend.getDirtyVersion(wrapped), backend.getDirtyVersion(el), `getDirtyVersion({ ${field} }) matches`);
   }
+});
+
+test('M860 r2 backend mutually-wrapping wrappers fail structured, never RangeError', () => {
+  const factory = createFakeHostCanvasFactory();
+  const backend = createCanvasBackend({ createHostCanvas: factory });
+  const a = {};
+  const b = {};
+  a.canvasEl = b;
+  b.canvasEl = a;
+  assert.throws(
+    () => backend.getContext(a, '2d'),
+    (err) => !(err instanceof RangeError) && err.code === CODES.INVALID_ELEMENT,
+    'mutual wrappers answer the structured INVALID_ELEMENT error',
+  );
+  const self = {};
+  self.canvasEl = self;
+  assert.throws(
+    () => backend.getContext(self, '2d'),
+    (err) => !(err instanceof RangeError) && err.code === CODES.INVALID_ELEMENT,
+    'self-wrapping input fails structured',
+  );
+  const cycle = {};
+  const rawCycle = { __raw: cycle };
+  cycle.__raw = rawCycle;
+  assert.throws(
+    () => backend.getContext(rawCycle, '2d'),
+    (err) => !(err instanceof RangeError) && err.code === CODES.INVALID_ELEMENT,
+    '__raw mutual cycle fails structured',
+  );
+  assert.equal(backend.getStats().trackedElements, 0, 'dead wrappers minted no record');
+  assert.equal(factory.created.length, 0, 'dead wrappers minted no backing');
+});
+
+test('M860 r2 backend multi-field hybrid prefers the tracked field over a dead first field', () => {
+  const factory = createFakeHostCanvasFactory();
+  const backend = createCanvasBackend({ createHostCanvas: factory });
+  const el = createVirtualCanvasElement({ width: 10, height: 10 });
+  const ctx = backend.getContext(el, '2d');
+  const host = backend.getHostCanvas(el);
+  assert.equal(backend.getStats().trackedElements, 1);
+
+  assert.equal(backend.getContext({ canvas: {}, canvasEl: el }, '2d'), ctx, 'dead { canvas } ahead of tracked { canvasEl } returns cached ctx');
+  assert.equal(backend.getContext({ canvas: {}, source: host }, '2d'), ctx, 'dead { canvas } ahead of tracked host { source } returns cached ctx');
+  assert.equal(backend.getContext({ canvas: { canvasEl: el } }, '2d'), ctx, 'dead-shaped first field resolving to el returns cached ctx');
+  assert.equal(backend.getStats().trackedElements, 1, 'hybrid minted no second record');
+  assert.equal(factory.created.length, 1, 'hybrid minted no second backing');
 });
 
 test('M860 G2 presenter markDirty/dispose/readbacks resolve every backing-field wrapper', () => {
