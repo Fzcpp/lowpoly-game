@@ -34,7 +34,12 @@
  *   async function / generator function / class, export default (named or
  *   anonymous function/class declaration or expression), export { a, b as c }
  *   [from "x"], export * from "x", export * as ns from "x"
- * - import.meta (rewritten to an object with `url` set to the module URL)
+ * - import.meta (rewritten to a frozen object with `url` set to the module
+ *   URL plus a `resolve(specifier)` helper bound to that URL)
+ * - dynamic import(specifier) (rewritten to a per-module helper captured
+ *   from the runtime slot; the host resolves, fetches, link-validates and
+ *   evaluates the target through the same module cache as static imports
+ *   and the call returns a promise for the target namespace)
  *
  * Anonymous `export default function` / `export default class` declarations are
  * emitted as named declarations (`function __airDefault(...) {}`,
@@ -57,7 +62,9 @@
  * across a line break stays division.
  *
  * Structured error codes thrown while transforming a module:
- * - MODULE_DYNAMIC_IMPORT_UNSUPPORTED for dynamic import(...)
+ * - MODULE_DYNAMIC_IMPORT_UNSUPPORTED for dynamic import(...) only when
+ *   the caller passes { allowDynamicImport: false } (the default is to
+ *   rewrite dynamic imports to the runtime-slot helper)
  * - MODULE_IMPORT_UNRESOLVED for bare, empty or otherwise unresolvable specifiers
  * - MODULE_SYNTAX_ERROR for malformed import/export declarations,
  *   unterminated template literals, duplicate export names, duplicate
@@ -80,7 +87,8 @@
  *
  * The emitted wrapper talks to the per-run runtime registry installed by
  * scripts.mjs on the virtual window under MODULE_RUNTIME_KEY:
- *   runtime.active = { imports: { [url]: namespace }, rawExports, refreshImports }
+ *   runtime.active = { imports: { [url]: namespace }, rawExports,
+ *     refreshImports, dynamicImport, resolveMeta }
  * Imported default/named bindings are `let` snapshots assigned from the
  * dependency namespace when the module starts and refreshed once after the
  * dependency graph settles; namespace imports hold the shared namespace object.
@@ -98,6 +106,9 @@
  * and `export *` ambiguity is approximated by counting distinct source URLs
  * (two star sources that resolve the same origin binding are treated as
  * ambiguous); top-level await and import maps/attributes are unsupported.
+ * Dynamic imports are serialized per run in call order and share the static
+ * module cache (a failed target is cached and re-rejects for later callers);
+ * they are not listed in the static `dependencies` metadata, matching ESM.
  */
 import { resolveUrl, defaultBaseHref } from './url.mjs';
 
@@ -1177,6 +1188,8 @@ function passthroughResult(source, moduleUrl) {
     passthrough: true,
     url: moduleUrl,
     usesImportMeta: false,
+    usesDynamicImport: false,
+    dynamicImportCount: 0,
     imports: [],
     dependencies: [],
     localExports: [],
@@ -1197,7 +1210,7 @@ function passthroughResult(source, moduleUrl) {
  * module syntax and `code` is the original text unchanged.
  *
  * @param {string} source
- * @param {{ url?: string, resolveSpecifier?: (specifier: string, importerUrl: string) => string }} [options]
+ * @param {{ url?: string, resolveSpecifier?: (specifier: string, importerUrl: string) => string, allowDynamicImport?: boolean }} [options]
  */
 export function transformModuleSource(source, options) {
   const opts = options && typeof options === 'object' ? options : {};
@@ -1206,6 +1219,7 @@ export function transformModuleSource(source, options) {
   const resolveSpecifier = typeof opts.resolveSpecifier === 'function'
     ? opts.resolveSpecifier
     : (specifier, importerUrl) => resolveModuleSpecifier(specifier, importerUrl);
+  const allowDynamicImport = opts.allowDynamicImport !== false;
 
   const { tokens, unterminatedTemplateLine } = tokenizeModuleSource(rawSource);
   if (unterminatedTemplateLine !== null) {
@@ -1219,7 +1233,7 @@ export function transformModuleSource(source, options) {
   if (!scan.hasImportMeta && !scan.hasDynamicImport && !scan.hasStaticImport && !scan.hasExport) {
     return passthroughResult(rawSource, moduleUrl);
   }
-  if (scan.dynamicImports.length > 0) {
+  if (scan.dynamicImports.length > 0 && !allowDynamicImport) {
     const first = scan.dynamicImports[0];
     throw createModuleError(
       MODULE_ERROR_CODES.DYNAMIC_IMPORT,
@@ -1248,6 +1262,9 @@ export function transformModuleSource(source, options) {
   const moduleVar = uniqueName('__airModule');
   const importsVar = uniqueName('__airImports');
   const importMetaVar = scan.hasImportMeta ? uniqueName('__airImportMeta') : null;
+  const dynamicImportVar = scan.dynamicImports.length > 0 && allowDynamicImport
+    ? uniqueName('__airDynamicImport')
+    : null;
   let defaultVar = null;
   function ensureDefaultVar() {
     if (!defaultVar) defaultVar = uniqueName('__airDefault');
@@ -1872,6 +1889,11 @@ export function transformModuleSource(source, options) {
   for (const range of scan.importMetaRanges) {
     edits.push({ start: range.start, end: range.end, text: importMetaVar });
   }
+  if (dynamicImportVar) {
+    for (const tok of scan.dynamicImports) {
+      edits.push({ start: tok.start, end: tok.end, text: dynamicImportVar });
+    }
+  }
 
   let parseIndex = 0;
   while (parseIndex < tokens.length) {
@@ -2026,8 +2048,24 @@ export function transformModuleSource(source, options) {
   prologue.push(`var ${moduleVar} = ${runtimeVar} && ${runtimeVar}.active;`);
   prologue.push(`if (!${moduleVar}) { throw new Error("AirWebHost module runtime is unavailable"); }`);
   prologue.push(`var ${importsVar} = ${moduleVar}.imports;`);
+  if (dynamicImportVar) {
+    prologue.push(`var ${dynamicImportVar} = function (specifier, options) {`);
+    prologue.push(`  var loader = ${moduleVar}.dynamicImport;`);
+    prologue.push('  if (typeof loader !== "function") {');
+    prologue.push(`    return Promise.reject(new Error("AirWebHost dynamic import is unavailable"));`);
+    prologue.push('  }');
+    prologue.push(`  return loader(specifier, ${JSON.stringify(moduleUrl)}, options);`);
+    prologue.push('};');
+  }
   if (importMetaVar) {
-    prologue.push(`var ${importMetaVar} = { url: ${JSON.stringify(moduleUrl)} };`);
+    prologue.push(`var ${importMetaVar} = Object.freeze({`);
+    prologue.push(`  url: ${JSON.stringify(moduleUrl)},`);
+    prologue.push('  resolve: function (specifier) {');
+    prologue.push(`    var resolver = ${moduleVar}.resolveMeta;`);
+    prologue.push('    if (typeof resolver !== "function") throw new Error("AirWebHost import.meta.resolve is unavailable");');
+    prologue.push(`    return resolver(specifier, ${JSON.stringify(moduleUrl)});`);
+    prologue.push('  },');
+    prologue.push('});');
   }
   for (const line of importPreBinds) prologue.push(line);
 
@@ -2057,6 +2095,8 @@ export function transformModuleSource(source, options) {
     passthrough: false,
     url: moduleUrl,
     usesImportMeta: scan.hasImportMeta,
+    usesDynamicImport: !!dynamicImportVar,
+    dynamicImportCount: dynamicImportVar ? scan.dynamicImports.length : 0,
     imports: imports.map((imp) => ({
       specifier: imp.specifier,
       url: imp.url,
