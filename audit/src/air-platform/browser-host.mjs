@@ -28,6 +28,19 @@
  *   `onResize` 在无 ResizeObserver / window resize 时走 `wx.onWindowResize`。
  *   wx 宿主的 `createCanvas()` 首次调用返回屏幕画布，字形栅格化须优先
  *   `wx.createOffscreenCanvas()`（见 browser-glyph-rasterizer）。
+ * - 错误形状统一（M632）：`fetchBytes` 的 fs/env.fetch/arrayBuffer 失败与
+ *   `decodeImage` 的 fetch/blob/arrayBuffer/createImageBitmap 失败一律包成
+ *   `BrowserHost: fetch failed for <url>: <msg>` / `BrowserHost: decodeImage ...`
+ *   并保留 `.cause`；wx fs 的 `{errMsg,errCode}` 形状经 `describeError` 读出
+ *   （不直接读 `err.message`，否则真实 wx 抛错会变成 `[object Object]`）。
+ *   `decodeImage` 要求宽高为正数（0 尺寸视为解码失败）。
+ * - `onResize` 后端选择：ResizeObserver → window resize → wx.onWindowResize；
+ *   RO 构造/observe 抛错回退下一后端，全部失败才抛首个 RO 错误。
+ *   `onInput` 无 window 时退化为仅 canvas 订阅（wx 无键盘事件）。
+ * - `host.dispose()`（M632，非契约方法，叠加于 13 方法之上）：取消本宿主
+ *   `requestFrame` 发出的帧、解除全部 `onInput`/`onResize` 订阅、清空字形
+ *   缓存；幂等，dispose 后订阅/取帧 fail-fast。`air-web-boot` 的 teardown
+ *   已按 `dispose()`/`close()` 探测形状，此方法会被自动拾取。
  */
 
 import { AUDIT_GLOBAL_NAME } from '../air-contracts/diagnostics-contract.mjs';
@@ -201,6 +214,38 @@ function finiteOr(value, fallback) {
   return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
 }
 
+/**
+ * Describe a thrown/returned host error uniformly: real `Error`s expose
+ * `.message`, wx fs failures are plain `{ errMsg, errCode }` objects
+ * (wx-env `fsError`), and fetch rejections may be non-Error values.
+ */
+function describeError(err) {
+  if (err && typeof err === 'object') {
+    if (typeof err.message === 'string' && err.message.length > 0) return err.message;
+    if (typeof err.errMsg === 'string' && err.errMsg.length > 0) return err.errMsg;
+  }
+  if (typeof err === 'string' && err.length > 0) return err;
+  return String(err);
+}
+
+function withCause(error, cause) {
+  error.cause = cause;
+  return error;
+}
+
+/** `BrowserHost: fetch failed for <url>: <msg>` (+ ` (errCode N)` for wx fs shapes). */
+function wrapFetchError(url, err) {
+  let suffix = '';
+  if (err && typeof err === 'object' && typeof err.errCode === 'number' && Number.isFinite(err.errCode)) {
+    suffix = ` (errCode ${err.errCode})`;
+  }
+  return withCause(new Error(`BrowserHost: fetch failed for ${url}: ${describeError(err)}${suffix}`), err);
+}
+
+function wrapDecodeError(message, err) {
+  return withCause(new Error(`BrowserHost: decodeImage ${message}: ${describeError(err)}`), err);
+}
+
 function isArrayBuffer(value) {
   return value instanceof ArrayBuffer
     || (value !== null && typeof value === 'object' && Object.prototype.toString.call(value) === '[object ArrayBuffer]');
@@ -225,7 +270,25 @@ export function createBrowserHost(env, options) {
   let screenCanvas = resolvedOptions.canvas !== undefined ? resolvedOptions.canvas : null;
   let glContext = resolvedOptions.gl !== undefined ? resolvedOptions.gl : null;
   let glError = null;
+  let disposed = false;
+  // Live subscriptions/frames handed out by this host, released by dispose().
+  const liveUnsubscribes = new Set();
+  // Frame ids handed out by requestFrame; a fired id stays tracked until
+  // cancel/dispose (cancelling a fired id is a harmless host no-op).
+  const liveFrameIds = new Set();
   const glyphRasterizer = createGlyphRasterizer({ env });
+
+  function assertNotDisposed() {
+    if (disposed) throw new Error('BrowserHost has been disposed');
+  }
+
+  function trackUnsubscribe(unsubscribe) {
+    liveUnsubscribes.add(unsubscribe);
+    return function trackedUnsubscribe() {
+      liveUnsubscribes.delete(unsubscribe);
+      unsubscribe();
+    };
+  }
 
   function getScreenCanvas() {
     if (screenCanvas) return screenCanvas;
@@ -330,18 +393,28 @@ export function createBrowserHost(env, options) {
     if (typeof cb !== 'function') {
       throw new TypeError('BrowserHost.requestFrame requires a callback function');
     }
+    assertNotDisposed();
+    // The caller's callback goes to the host rAF unwrapped (identity tests
+    // pin this); only the returned id is tracked for dispose().
+    let frameId;
     if (typeof env.requestAnimationFrame === 'function') {
-      return env.requestAnimationFrame(cb);
+      frameId = env.requestAnimationFrame(cb);
+    } else if (env.window && typeof env.window.requestAnimationFrame === 'function') {
+      frameId = env.window.requestAnimationFrame(cb);
+    } else {
+      const wxRaf = resolveWxApi(env, 'requestAnimationFrame');
+      if (!wxRaf) {
+        throw new Error('BrowserHost.requestFrame: requestAnimationFrame unavailable');
+      }
+      frameId = wxRaf.call(env.wx, cb);
     }
-    if (env.window && typeof env.window.requestAnimationFrame === 'function') {
-      return env.window.requestAnimationFrame(cb);
-    }
-    const wxRaf = resolveWxApi(env, 'requestAnimationFrame');
-    if (wxRaf) return wxRaf.call(env.wx, cb);
-    throw new Error('BrowserHost.requestFrame: requestAnimationFrame unavailable');
+    liveFrameIds.add(frameId);
+    return frameId;
   }
 
   function cancelFrame(id) {
+    liveFrameIds.delete(id);
+    if (disposed) return;
     if (typeof env.cancelAnimationFrame === 'function') {
       env.cancelAnimationFrame(id);
       return;
@@ -370,16 +443,23 @@ export function createBrowserHost(env, options) {
     if (!out || typeof out !== 'object') {
       throw new Error('BrowserHost.decodeImage: image decoder returned null');
     }
+    // Zero/negative sizes are decode failures, not successes: a wx image
+    // that fires onload before dimensions land (0x0) or a bitmap decoder
+    // returning an empty bitmap must not upload a degenerate texture.
     if (
       out.image && typeof out.image === 'object'
-      && Number.isFinite(out.width) && Number.isFinite(out.height)
+      && Number.isFinite(out.width) && out.width > 0
+      && Number.isFinite(out.height) && out.height > 0
     ) {
       return { image: out.image, width: out.width, height: out.height };
     }
-    if (Number.isFinite(out.width) && Number.isFinite(out.height)) {
+    if (
+      Number.isFinite(out.width) && out.width > 0
+      && Number.isFinite(out.height) && out.height > 0
+    ) {
       return { image: out, width: out.width, height: out.height };
     }
-    throw new Error('BrowserHost.decodeImage: decoded image has no numeric width/height');
+    throw new Error('BrowserHost.decodeImage: decoded image has no positive numeric width/height');
   }
 
   function wrapBlob(bytes) {
@@ -432,26 +512,36 @@ export function createBrowserHost(env, options) {
       return normalizeDecoded(await env.decodeImage(srcOrBytes));
     }
     if (typeof env.createImageBitmap !== 'function') {
-      // wx 宿主兜底：URL 经 wx.createImage 解码（字节输入无 URL 可设，仍 fail-fast）。
+      // wx 宿主兜底：URL 经 wx.createImage 解码（字节输入无 URL 可设，仍 fail-fast；
+      // 字节解码需 platform/wx 的 data-URI/临时文件接缝，见 M632 报告 G5/F2）。
       if (isUrl) {
         const viaWx = decodeWithWxImage(srcOrBytes);
         if (viaWx) return viaWx;
       }
-      throw new Error('BrowserHost.decodeImage requires env.createImageBitmap or env.decodeImage hook');
+      throw new Error('BrowserHost.decodeImage requires env.createImageBitmap or env.decodeImage hook (or wx.createImage for URL input)');
     }
     let input = srcOrBytes;
     if (typeof srcOrBytes === 'string') {
       if (typeof env.fetch !== 'function') {
         throw new Error('BrowserHost.decodeImage(url) requires env.fetch');
       }
-      const res = await env.fetch(srcOrBytes);
+      let res;
+      try {
+        res = await env.fetch(srcOrBytes);
+      } catch (err) {
+        throw wrapDecodeError(`fetch failed for ${srcOrBytes}`, err);
+      }
       if (!res) throw new Error(`BrowserHost: decodeImage fetch failed for ${srcOrBytes}`);
       if (res.ok === false) {
         throw new Error(`BrowserHost: decodeImage fetch failed (${res.status}) for ${srcOrBytes}`);
       }
-      if (typeof res.blob === 'function') input = await res.blob();
-      else if (typeof res.arrayBuffer === 'function') input = await res.arrayBuffer();
-      else input = res;
+      try {
+        if (typeof res.blob === 'function') input = await res.blob();
+        else if (typeof res.arrayBuffer === 'function') input = await res.arrayBuffer();
+        else input = res;
+      } catch (err) {
+        throw wrapDecodeError(`fetch failed for ${srcOrBytes}`, err);
+      }
     } else if (srcOrBytes instanceof Uint8Array) {
       input = wrapBlob(srcOrBytes);
     } else if (ArrayBuffer.isView(srcOrBytes)) {
@@ -459,7 +549,12 @@ export function createBrowserHost(env, options) {
     } else {
       input = wrapBlob(new Uint8Array(srcOrBytes));
     }
-    const image = await env.createImageBitmap(input);
+    let image;
+    try {
+      image = await env.createImageBitmap(input);
+    } catch (err) {
+      throw wrapDecodeError(`createImageBitmap failed for ${isUrl ? srcOrBytes : 'binary input'}`, err);
+    }
     return normalizeDecoded(image);
   }
 
@@ -477,7 +572,7 @@ export function createBrowserHost(env, options) {
       try {
         out = readFileSync(url);
       } catch (err) {
-        throw new Error(`BrowserHost: fetch failed for ${url}: ${err && err.message ? err.message : String(err)}`);
+        throw wrapFetchError(url, err);
       }
       if (ArrayBuffer.isView(out)) {
         return new Uint8Array(out.buffer, out.byteOffset, out.byteLength);
@@ -485,13 +580,23 @@ export function createBrowserHost(env, options) {
       if (isArrayBuffer(out)) return new Uint8Array(out);
       throw new Error(`BrowserHost: fetch response has no arrayBuffer() for ${url}`);
     }
-    const res = await env.fetch(url);
+    let res;
+    try {
+      res = await env.fetch(url);
+    } catch (err) {
+      throw wrapFetchError(url, err);
+    }
     if (!res) throw new Error(`BrowserHost: fetch failed for ${url}`);
     // ok === false 一律失败（含带 arrayBuffer 的真实 404/500 Response）；
     // 仅 ok 缺失（undefined，wx 风格非标准 Response）不判失败。
     if (res.ok === false) throw new Error(`BrowserHost: fetch failed (${res.status}) for ${url}`);
     if (typeof res.arrayBuffer === 'function') {
-      const buf = await res.arrayBuffer();
+      let buf;
+      try {
+        buf = await res.arrayBuffer();
+      } catch (err) {
+        throw wrapFetchError(url, err);
+      }
       if (ArrayBuffer.isView(buf)) {
         return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
       }
@@ -524,14 +629,13 @@ export function createBrowserHost(env, options) {
     if (typeof cb !== 'function') {
       throw new TypeError('BrowserHost.onInput requires a callback function');
     }
+    assertNotDisposed();
     const canvas = getScreenCanvas();
     if (typeof canvas.addEventListener !== 'function') {
       throw new Error('BrowserHost.onInput: screen canvas lacks addEventListener');
     }
-    const win = env.window;
-    if (!win || typeof win.addEventListener !== 'function') {
-      throw new Error('BrowserHost.onInput: env.window.addEventListener is required for keyboard events');
-    }
+    // wx 宿主无 window/键盘事件：退化为仅 canvas 订阅，不因缺 window 整体失败。
+    const win = env.window && typeof env.window.addEventListener === 'function' ? env.window : null;
 
     const attached = [];
     let active = true;
@@ -550,9 +654,11 @@ export function createBrowserHost(env, options) {
     }
 
     for (const type of CANVAS_INPUT_EVENTS) attach(canvas, type);
-    for (const type of WINDOW_KEY_EVENTS) attach(win, type);
+    if (win) {
+      for (const type of WINDOW_KEY_EVENTS) attach(win, type);
+    }
 
-    return function unsubscribeInput() {
+    return trackUnsubscribe(function unsubscribeInput() {
       if (!active) return;
       active = false;
       for (const [target, type, handler] of attached) {
@@ -561,26 +667,33 @@ export function createBrowserHost(env, options) {
         }
       }
       attached.length = 0;
-    };
+    });
   }
 
   function onResize(cb) {
     if (typeof cb !== 'function') {
       throw new TypeError('BrowserHost.onResize requires a callback function');
     }
+    assertNotDisposed();
+    let resizeObserverError = null;
     if (typeof env.ResizeObserver === 'function') {
-      const target = getScreenCanvas();
-      const Observer = env.ResizeObserver;
-      let active = true;
-      const observer = new Observer(() => {
-        if (active) cb(getViewport());
-      });
-      observer.observe(target);
-      return function unobserve() {
-        if (!active) return;
-        active = false;
-        observer.disconnect();
-      };
+      try {
+        const target = getScreenCanvas();
+        const Observer = env.ResizeObserver;
+        let active = true;
+        const observer = new Observer(() => {
+          if (active) cb(getViewport());
+        });
+        observer.observe(target);
+        return trackUnsubscribe(function unobserve() {
+          if (!active) return;
+          active = false;
+          observer.disconnect();
+        });
+      } catch (err) {
+        // Broken/hostile RO: fall through to window-resize, then wx.
+        resizeObserverError = err;
+      }
     }
     const win = env.window;
     if (win && typeof win.addEventListener === 'function' && typeof win.removeEventListener === 'function') {
@@ -589,11 +702,11 @@ export function createBrowserHost(env, options) {
         if (active) cb(getViewport());
       };
       win.addEventListener('resize', handler);
-      return function offResize() {
+      return trackUnsubscribe(function offResize() {
         if (!active) return;
         active = false;
         win.removeEventListener('resize', handler);
-      };
+      });
     }
     const onWxResize = resolveWxApi(env, 'onWindowResize');
     if (onWxResize) {
@@ -615,7 +728,7 @@ export function createBrowserHost(env, options) {
         cb(getViewport());
       };
       onWxResize.call(env.wx, handler);
-      return function offWxResize() {
+      return trackUnsubscribe(function offWxResize() {
         if (!active) return;
         active = false;
         if (offWx) {
@@ -623,9 +736,34 @@ export function createBrowserHost(env, options) {
             offWx.call(env.wx, handler);
           } catch { /* unsubscribe best-effort; active guard already stops cb */ }
         }
-      };
+      });
     }
+    if (resizeObserverError) throw resizeObserverError;
     throw new Error('BrowserHost.onResize requires env.ResizeObserver or env.window resize events');
+  }
+
+  /**
+   * Additive teardown (not part of the 13-method AirHostPlatform contract):
+   * cancels frames this host handed out, unsubscribes every live
+   * onInput/onResize subscription, and clears the glyph rasterizer cache.
+   * Idempotent; `air-web-boot` teardown already probes `dispose()`/`close()`.
+   */
+  function dispose() {
+    if (disposed) return { disposed: true, alreadyDisposed: true };
+    // Cancel frames while still undisposed: cancelFrame no-ops once disposed.
+    const frames = Array.from(liveFrameIds);
+    liveFrameIds.clear();
+    for (const id of frames) {
+      try { cancelFrame(id); } catch { /* best-effort teardown */ }
+    }
+    disposed = true;
+    const unsubscribes = Array.from(liveUnsubscribes);
+    liveUnsubscribes.clear();
+    for (const unsubscribe of unsubscribes) {
+      try { unsubscribe(); } catch { /* best-effort teardown */ }
+    }
+    try { glyphRasterizer.clearCache(); } catch { /* best-effort teardown */ }
+    return { disposed: true, alreadyDisposed: false };
   }
 
   function createDocumentShim(createDocumentFn) {
@@ -673,6 +811,7 @@ export function createBrowserHost(env, options) {
     createDocumentShim,
     publishDiagnostics,
     readDiagnostics,
+    dispose,
   };
 
   return host;
