@@ -184,7 +184,8 @@
 
 import { validatePlatform } from '../air-contracts/platform-contract.mjs';
 import { buildDocumentFromHtml } from '../air-vnode/html-builder.mjs';
-import { StyleResolver } from '../air-style/resolver.mjs';
+import { StyleResolver, matchesMedia } from '../air-style/resolver.mjs';
+import { parseFilterList } from '../air-style/values.mjs';
 import { createLayoutEngine } from '../air-layout/engine.mjs';
 import { createWebGL2Renderer } from '../air-render/renderer.mjs';
 import { createAirRuntime } from '../air-runtime/runtime.mjs';
@@ -223,6 +224,417 @@ function sameViewport(a, b) {
     && a.width === b.width
     && a.height === b.height
     && a.dpr === b.dpr;
+}
+
+// M1002: recover `backdrop-filter` chains the resolver side record can lose.
+//
+// Pure-Node reproduction (real StyleResolver + full flippy-knife stylesheet)
+// shows the happy path is sound: `.screen { backdrop-filter: blur(5px) }`
+// lands in the side entry's effective map and `getBoxExtras().backdropFilter`
+// is `[{type:'blur',value:5}]`, and the assembly emits one BACKDROP_BLUR item.
+// The loss modes that DO reproduce isolate to the side-table read in
+// `deps.boxExtrasOf`, which blindly trusts `resolver.getBoxExtras(node)`:
+//   - the entry is absent (node not yet resolved, or pruned from the
+//     resolver cache by a subtree-only `resolveTree`), so extras read null;
+//   - the entry is stale: `backdrop-filter: inherit` copies the parent's
+//     raw text into the child's effective map at compute time, and the
+//     resolver's inherited fingerprint carries no backdrop field, so a
+//     parent inline change (`el.style.backdropFilter` on the parent,
+//     DIRTY.STYLE) leaves the child serving the old chain. The same gap
+//     hits a dirty entry whose inline declaration changed after compute.
+// `boxExtrasOf` runs per node per frame inside the render plan, so recovery
+// must stay cheap and side-effect-free: never call `resolveNode` without the
+// current frame viewport (the M953 0x0-viewport cache-poisoning lesson), and
+// prefer read-only peeks (`_lookupSideEntry`, inline style, recovered
+// stylesheet rules) before any single-node refresh. The recovered raw text
+// is re-parsed with the resolver's own `parseFilterList` (values.mjs), so
+// valid chains surface exactly as the resolver would emit them while
+// `none` / invalid values stay `[]`. When the winning declaration is the
+// CSS-wide `inherit` keyword, the value is read from the nearest ancestor
+// side entry instead (its effective map is freshly computed for ancestors
+// the plan already visited). Never throws; records that already carry a
+// non-empty chain pass through untouched (same reference).
+function backdropExtrasSafeGet(target, key) {
+  try {
+    return { ok: true, value: target[key] };
+  } catch {
+    return { ok: false, value: undefined };
+  }
+}
+
+function backdropDeclarationFromNodeStyle(node) {
+  try {
+    if (!node || typeof node !== 'object') return null;
+    const styleRes = backdropExtrasSafeGet(node, 'style');
+    if (!styleRes.ok) return null;
+    const style = styleRes.value;
+    if (!style) return null;
+    if (typeof style === 'string') {
+      const m = /(?:^|;)\s*(?:-webkit-)?backdrop-filter\s*:\s*([^;]+)/i.exec(style);
+      return m ? m[1].trim() : null;
+    }
+    if (typeof style !== 'object') return null;
+    let value = null;
+    for (const key of ['backdropFilter', 'backdrop-filter', '-webkit-backdrop-filter']) {
+      const direct = backdropExtrasSafeGet(style, key);
+      if (direct.ok && typeof direct.value === 'string' && direct.value.trim()) {
+        value = direct.value;
+        break;
+      }
+      if (direct.ok && direct.value && typeof direct.value === 'object') {
+        const inner = backdropExtrasSafeGet(direct.value, 'value');
+        if (inner.ok && typeof inner.value === 'string' && inner.value.trim()) {
+          value = inner.value;
+          break;
+        }
+      }
+    }
+    if (value === null) {
+      const cssText = backdropExtrasSafeGet(style, 'cssText');
+      if (cssText.ok && typeof cssText.value === 'string') {
+        const m = /(?:^|;)\s*(?:-webkit-)?backdrop-filter\s*:\s*([^;]+)/i.exec(cssText.value);
+        if (m) value = m[1].trim();
+      }
+    }
+    if (value === null && typeof style.getPropertyValue === 'function') {
+      try {
+        const got = style.getPropertyValue('backdrop-filter');
+        if (typeof got === 'string' && got.trim()) value = got;
+      } catch { /* fall through */ }
+    }
+    return value && value.trim() !== '' ? value.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+function backdropDeclarationFromAttribute(node) {
+  try {
+    if (!node || typeof node !== 'object' || typeof node.getAttribute !== 'function') return null;
+    let raw = null;
+    try {
+      raw = node.getAttribute('style');
+    } catch {
+      return null;
+    }
+    if (typeof raw !== 'string' || !raw.trim()) return null;
+    const m = /(?:^|;)\s*(?:-webkit-)?backdrop-filter\s*:\s*([^;]+)/i.exec(raw);
+    return m ? m[1].trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+function backdropLookupSideEntry(resolver, node, pseudo) {
+  try {
+    if (!resolver || typeof resolver !== 'object' || typeof resolver._lookupSideEntry !== 'function') return null;
+    const entry = pseudo ? resolver._lookupSideEntry(node, pseudo) : resolver._lookupSideEntry(node);
+    return entry && typeof entry === 'object' ? entry : null;
+  } catch {
+    return null;
+  }
+}
+
+function backdropEffectiveRaw(entry) {
+  try {
+    if (!entry || typeof entry !== 'object') return null;
+    const effectiveRes = backdropExtrasSafeGet(entry, 'effective');
+    if (!effectiveRes.ok || !effectiveRes.value || typeof effectiveRes.value.get !== 'function') return null;
+    let raw;
+    try {
+      raw = effectiveRes.value.get('backdrop-filter');
+    } catch {
+      return null;
+    }
+    return typeof raw === 'string' && raw.trim() !== '' ? raw : null;
+  } catch {
+    return null;
+  }
+}
+
+// True when a clean side entry proves the resolver cascade already decided
+// this property for `node`: the entry exists (and is not dirty) and its
+// effective map confirms state — either a `backdrop-filter` value is present,
+// or the resolver computed the node without one. The second arm is what
+// stops stylesheet recovery from resurrecting a chain the cascade removed
+// (host `setRules` swap, later `none` winner, invalid value dropped by the
+// cascade validator): after any resolve that ran under the CURRENT rules,
+// a missing effective value is the computed answer, not a loss. Recovery
+// only proceeds on a missing/dirty entry (never resolved, pruned, or
+// invalidated before recompute).
+function backdropEntryProvesAbsent(entry) {
+  try {
+    if (!entry || typeof entry !== 'object') return false;
+    const dirtyRead = backdropExtrasSafeGet(entry, 'dirty');
+    if (!dirtyRead.ok) return false;
+    if (dirtyRead.value === true) return false;
+    const hasRead = backdropExtrasSafeGet(entry, 'effective');
+    if (!hasRead.ok || !hasRead.value || typeof hasRead.value.get !== 'function' || typeof hasRead.value.has !== 'function') return false;
+    let present = false;
+    try {
+      present = hasRead.value.has('backdrop-filter');
+    } catch {
+      return false;
+    }
+    return present === false;
+  } catch {
+    return false;
+  }
+}
+
+function backdropInheritedRaw(resolver, node, pseudo) {
+  try {
+    if (pseudo) return null;
+    if (!node || typeof node !== 'object') return null;
+    let parent = null;
+    try {
+      parent = node.parentNode;
+    } catch {
+      return null;
+    }
+    let guard = 0;
+    while (parent && guard < 64) {
+      guard += 1;
+      const entry = backdropLookupSideEntry(resolver, parent, null);
+      if (entry) {
+        const raw = backdropEffectiveRaw(entry);
+        if (raw !== null) return raw;
+      }
+      try {
+        parent = parent.parentNode;
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function backdropWinningRuleValue(recoveredRules, node, pseudo, viewport) {
+  try {
+    if (!Array.isArray(recoveredRules) || recoveredRules.length === 0) return null;
+    if (!node || typeof node !== 'object') return null;
+    const wanted = pseudo ? pseudo.trim().toLowerCase() : null;
+    let winner = null;
+    for (const entry of recoveredRules) {
+      if (!entry || typeof entry !== 'object' || typeof entry.selector !== 'string') continue;
+      const selector = entry.selector.trim();
+      // Pseudo-element and element selectors live in separate worlds: a rule
+      // only wins for the pseudo it names (or for elements when it names none).
+      const isPseudoRule = /::?(?:before|after)\s*$/i.test(selector);
+      if (wanted === null && isPseudoRule) continue;
+      if (wanted !== null && !isPseudoRule) continue;
+      if (wanted !== null) {
+        const m = /::?(before|after)\s*$/i.exec(selector);
+        const named = m ? `::${m[1].toLowerCase()}` : null;
+        if (named !== wanted) continue;
+      }
+      // A rule gated behind a non-matching @media must not win recovery.
+      if (entry.media !== null && entry.media !== undefined) {
+        let mediaOk = false;
+        try {
+          mediaOk = matchesMedia(entry.media, viewport || undefined);
+        } catch {
+          mediaOk = false;
+        }
+        if (!mediaOk) continue;
+      }
+      let matches = false;
+      try {
+        if (typeof node.matches === 'function') {
+          const probeSelector = wanted !== null
+            ? selector.replace(/::?(?:before|after)\s*$/i, '').trim() || '*'
+            : selector;
+          matches = !!node.matches(probeSelector);
+        }
+      } catch {
+        matches = false;
+      }
+      if (!matches) continue;
+      if (typeof entry.value === 'string' && entry.value.trim()) winner = entry.value.trim();
+    }
+    return winner;
+  } catch {
+    return null;
+  }
+}
+
+function backdropFilterOptsForEntry(entry, viewport, resolver) {
+  try {
+    let fontSize = 16;
+    let color = { r: 0, g: 0, b: 0, a: 1 };
+    if (entry && typeof entry === 'object') {
+      const fsRead = backdropExtrasSafeGet(entry, 'fontSize');
+      if (fsRead.ok && typeof fsRead.value === 'number' && Number.isFinite(fsRead.value) && fsRead.value > 0) {
+        fontSize = fsRead.value;
+      }
+      const colorRead = backdropExtrasSafeGet(entry, 'color');
+      if (colorRead.ok && colorRead.value && typeof colorRead.value === 'object') {
+        color = colorRead.value;
+      }
+    }
+    let rootFontSize = fontSize;
+    if (entry && typeof entry === 'object') {
+      const rootRead = backdropExtrasSafeGet(entry, 'rootFontSizeForChildren');
+      if (rootRead.ok && typeof rootRead.value === 'number' && Number.isFinite(rootRead.value) && rootRead.value > 0) {
+        rootFontSize = rootRead.value;
+      }
+    }
+    const vp = viewport && typeof viewport === 'object' ? viewport : { width: 0, height: 0 };
+    void resolver;
+    return {
+      currentColor: color,
+      lengthCtx: {
+        parentFontSize: fontSize,
+        rootFontSize,
+        viewport: vp,
+        percentBase: typeof vp.width === 'number' && Number.isFinite(vp.width) ? vp.width : 0,
+      },
+    };
+  } catch {
+    return {
+      currentColor: { r: 0, g: 0, b: 0, a: 1 },
+      lengthCtx: {
+        parentFontSize: 16,
+        rootFontSize: 16,
+        viewport: viewport && typeof viewport === 'object' ? viewport : { width: 0, height: 0 },
+        percentBase: 0,
+      },
+    };
+  }
+}
+
+const BACKDROP_PARSE_CACHE_LIMIT = 1024;
+
+function cachedParseBackdropFilter(raw, parseCache, opts) {
+  try {
+    if (parseCache && parseCache.has(raw)) return parseCache.get(raw);
+    const parsed = parseFilterList(raw, opts);
+    if (parseCache && parseCache.size >= BACKDROP_PARSE_CACHE_LIMIT) parseCache.clear();
+    if (parseCache) parseCache.set(raw, parsed);
+    return parsed;
+  } catch {
+    return parseFilterList(raw, opts);
+  }
+}
+
+function isCssWideKeywordValue(raw) {
+  if (typeof raw !== 'string') return false;
+  const low = raw.trim().toLowerCase();
+  return low === 'inherit' || low === 'initial' || low === 'unset'
+    || low === 'revert' || low === 'revert-layer';
+}
+
+function adaptBackdropFilterExtrasForPaint(extras, resolver, node, pseudo, recoveredRules, pseudoRecoveredRules, caches, viewport) {
+  try {
+    if (extras && typeof extras !== 'object') return extras;
+    const existing = extras ? backdropExtrasSafeGet(extras, 'backdropFilter') : { ok: true, value: null };
+    if (existing.ok && Array.isArray(existing.value) && existing.value.length > 0) return extras;
+    if (!node || typeof node !== 'object') return extras;
+    const isElement = typeof node.tagName === 'string' && node.tagName.length > 0 && node.tagName[0] !== '#';
+    if (!isElement) return extras;
+
+    let entry = backdropLookupSideEntry(resolver, node, pseudo);
+    // Missing entry (unresolved/pruned, or invalidated before its recompute):
+    // refresh this single node with the CURRENT frame viewport so the cache
+    // is keyed correctly. Never resolve without a viewport (M953).
+    // Pseudo-elements refresh via resolvePseudo. An existing dirty entry is
+    // deliberately NOT refreshed here: the runtime style pass owns dirty
+    // recomputation, and a per-node resolve inside boxExtrasOf would defeat
+    // its batched invalidation (the clip recovery above keeps the same
+    // read-only discipline). Dirty entries fall through to the live-inline
+    // and stylesheet reads below, then to the proves-absent gate.
+    if (!entry && resolver && typeof resolver === 'object') {
+      try {
+        if (pseudo && typeof resolver.resolvePseudo === 'function') {
+          resolver.resolvePseudo(node, pseudo, { viewport });
+        } else if (!pseudo && typeof resolver.resolveNode === 'function') {
+          resolver.resolveNode(node, { viewport });
+        }
+      } catch { /* fall through to declaration recovery */ }
+      entry = backdropLookupSideEntry(resolver, node, pseudo);
+    }
+
+    const rules = pseudo ? pseudoRecoveredRules : recoveredRules;
+    let raw = backdropEffectiveRaw(entry);
+    // Clean entry that computed WITHOUT a backdrop-filter: the cascade's
+    // answer under the current rules (no declaration, `none` winner, or a
+    // validator-dropped invalid value). Recovery must not resurrect a
+    // chain from the assembly's compile-time rule snapshot here — that is
+    // what keeps a host `setRules` swap authoritative. The one exception
+    // is a live inline declaration the entry predates (covers inline edits
+    // whose invalidation has not been folded into the side cache yet —
+    // the inline text is read straight off the node, so it cannot be
+    // staler than the entry).
+    if (raw === null && entry && backdropEntryProvesAbsent(entry) && !pseudo) {
+      const live = backdropDeclarationFromNodeStyle(node) || backdropDeclarationFromAttribute(node);
+      if (live === null) return extras;
+      raw = live;
+      if (raw.trim().toLowerCase() === 'inherit') {
+        raw = backdropInheritedRaw(resolver, node, pseudo);
+      } else if (isCssWideKeywordValue(raw)) {
+        return extras;
+      }
+      if (raw === null || typeof raw !== 'string' || raw.trim() === '') return extras;
+      if (raw.trim().toLowerCase() === 'none') return extras;
+      const opts = backdropFilterOptsForEntry(entry, viewport, resolver);
+      const parsed = cachedParseBackdropFilter(raw, caches && caches.parseCache, opts);
+      if (!Array.isArray(parsed) || parsed.length === 0) return extras;
+      const base = extras && typeof extras === 'object' ? extras : {
+        objectFit: 'fill',
+        objectPosition: '50% 50%',
+        clipPath: null,
+        filter: [],
+        backdropFilter: parsed,
+        fontVariantNumeric: ['normal'],
+      };
+      return { ...base, backdropFilter: parsed };
+    }
+    // `inherit` (and `unset` on this non-inherited property, which computes to
+    // its initial `none`) must not be re-parsed as a filter chain: an
+    // inherited value comes from the ancestor chain, everything else
+    // CSS-wide means no chain.
+    let inherited = false;
+    if (raw !== null && raw.trim().toLowerCase() === 'inherit') {
+      inherited = true;
+      raw = backdropInheritedRaw(resolver, node, pseudo);
+    } else if (raw !== null && isCssWideKeywordValue(raw)) {
+      return extras;
+    }
+    if (raw === null && !inherited) {
+      if (!pseudo) {
+        raw = backdropDeclarationFromNodeStyle(node);
+        if (raw === null) raw = backdropDeclarationFromAttribute(node);
+      }
+      if (raw === null) {
+        raw = backdropWinningRuleValue(rules, node, pseudo, viewport);
+      }
+      if (raw !== null && raw.trim().toLowerCase() === 'inherit') {
+        raw = backdropInheritedRaw(resolver, node, pseudo);
+      } else if (raw !== null && isCssWideKeywordValue(raw)) {
+        return extras;
+      }
+    }
+    if (raw === null || typeof raw !== 'string' || raw.trim() === '') return extras;
+    if (raw.trim().toLowerCase() === 'none') return extras;
+
+    const opts = backdropFilterOptsForEntry(entry, viewport, resolver);
+    const parsed = cachedParseBackdropFilter(raw, caches && caches.parseCache, opts);
+    if (!Array.isArray(parsed) || parsed.length === 0) return extras;
+    const base = extras && typeof extras === 'object' ? extras : {
+      objectFit: 'fill',
+      objectPosition: '50% 50%',
+      clipPath: null,
+      filter: [],
+      backdropFilter: [],
+      fontVariantNumeric: ['normal'],
+    };
+    return { ...base, backdropFilter: parsed };
+  } catch {
+    return extras;
+  }
 }
 
 // M915: recover clip-path declarations the resolver's getBoxExtras drops.
@@ -848,6 +1260,14 @@ export function createAir1RuntimeAssembly(options = {}) {
   let recoveredClipRules = [];
   let recoveredPseudoClipRules = [];
   const clipExtrasCaches = { byNode: new WeakMap(), parseCache: new Map() };
+  // M1002: winning `backdrop-filter` declaration per compiled rule (with its
+  // @media gate), split element/pseudo like the clip recovery above. Recovery
+  // in deps.boxExtrasOf consults these only when the resolver side record
+  // lost the chain (missing/stale entry); the resolver rule list stays the
+  // primary cascade.
+  let recoveredBackdropRules = [];
+  let recoveredPseudoBackdropRules = [];
+  const backdropExtrasCaches = { parseCache: new Map() };
   let styleResolver = null;
   let layoutEngine = null;
   let layoutHooks = null;
@@ -974,20 +1394,30 @@ export function createAir1RuntimeAssembly(options = {}) {
     // computed entry); recovery re-parses with clip-path.mjs at extras time.
     recoveredClipRules = [];
     recoveredPseudoClipRules = [];
+    recoveredBackdropRules = [];
+    recoveredPseudoBackdropRules = [];
     for (const rule of compiled.rules || []) {
       try {
         let winning = null;
+        let winningBackdrop = null;
         for (const decl of rule.declarations || []) {
-          if (decl && typeof decl.prop === 'string' && decl.prop.trim().toLowerCase() === 'clip-path'
-            && typeof decl.value === 'string' && decl.value.trim()) {
-            winning = decl.value.trim();
+          if (!decl || typeof decl.prop !== 'string' || typeof decl.value !== 'string' || !decl.value.trim()) continue;
+          const propName = decl.prop.trim().toLowerCase();
+          if (propName === 'clip-path') winning = decl.value.trim();
+          else if (propName === 'backdrop-filter' || propName === '-webkit-backdrop-filter') {
+            winningBackdrop = decl.value.trim();
           }
         }
+        const selectorText = String(rule.selector || '').trim();
         if (winning !== null) {
-          const selectorText = String(rule.selector || '').trim();
-          const item = { selector: rule.selector, value: winning };
+          const item = { selector: rule.selector, value: winning, media: rule.media };
           if (/::?(?:before|after)\s*$/i.test(selectorText)) recoveredPseudoClipRules.push(item);
           else recoveredClipRules.push(item);
+        }
+        if (winningBackdrop !== null) {
+          const item = { selector: rule.selector, value: winningBackdrop, media: rule.media };
+          if (/::?(?:before|after)\s*$/i.test(selectorText)) recoveredPseudoBackdropRules.push(item);
+          else recoveredBackdropRules.push(item);
         }
       } catch { /* skip hostile rule records */ }
     }
@@ -1516,14 +1946,25 @@ export function createAir1RuntimeAssembly(options = {}) {
         }
       };
       deps.boxExtrasOf = (node) => {
-        const extras = adaptClipPathExtrasForPaint(
-          styleResolver.getBoxExtras(node),
+        // M1002: backdrop recovery runs after clip recovery so a record
+        // synthesized by either step keeps the other's field.
+        const extras = adaptBackdropFilterExtrasForPaint(
+          adaptClipPathExtrasForPaint(
+            styleResolver.getBoxExtras(node),
+            styleResolver,
+            node,
+            undefined,
+            recoveredClipRules,
+            recoveredPseudoClipRules,
+            clipExtrasCaches,
+          ),
           styleResolver,
           node,
           undefined,
-          recoveredClipRules,
-          recoveredPseudoClipRules,
-          clipExtrasCaches,
+          recoveredBackdropRules,
+          recoveredPseudoBackdropRules,
+          backdropExtrasCaches,
+          resolvedViewport,
         );
         collectExtrasBackgroundInfo(node, null, extras);
         return adaptBoxExtrasForPaint(extras);
@@ -1535,14 +1976,23 @@ export function createAir1RuntimeAssembly(options = {}) {
       && typeof styleResolver.getBoxExtras === 'function'
     ) {
       deps.pseudoBoxExtrasOf = (node, pseudo) => {
-        const extras = adaptClipPathExtrasForPaint(
-          styleResolver.getBoxExtras(node, pseudo),
+        const extras = adaptBackdropFilterExtrasForPaint(
+          adaptClipPathExtrasForPaint(
+            styleResolver.getBoxExtras(node, pseudo),
+            styleResolver,
+            node,
+            pseudo,
+            recoveredClipRules,
+            recoveredPseudoClipRules,
+            clipExtrasCaches,
+          ),
           styleResolver,
           node,
           pseudo,
-          recoveredClipRules,
-          recoveredPseudoClipRules,
-          clipExtrasCaches,
+          recoveredBackdropRules,
+          recoveredPseudoBackdropRules,
+          backdropExtrasCaches,
+          resolvedViewport,
         );
         try {
           if (extras && typeof extras === 'object') {
