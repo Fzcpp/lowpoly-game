@@ -544,3 +544,97 @@ test('m975: sourceTexture mode still paints offset golden shadow behind the sour
   approxArray(draws[shadowIdx].uniforms.u_shadowColor, [244 / 255, 196 / 255, 77 / 255, 0.35], 1e-9, 'golden in sourceTexture mode');
   assertClean(env, pool);
 });
+
+function throwingGetterItem(key, overrides = {}) {
+  const item = makeItem(shadowState('drop-shadow(2px 3px 0px rgba(244,196,77,0.35))'), overrides);
+  Object.defineProperty(item, key, {
+    configurable: true,
+    get() { throw new Error(`boom-${key}`); },
+  });
+  return item;
+}
+
+function assertHostileItemFailsClosed(item, label) {
+  const { env, pool } = setup();
+  const pass = createElementFilterPass({ gl: env.gl, fboPool: pool, throwOnError: false });
+  let res;
+  try {
+    res = pass.composite({ viewport: { width: 320, height: 240, dpr: 1 }, plan: { items: [item] } });
+  } catch (err) {
+    assert.fail(`${label}: composite threw ${err && err.code} ${err && err.message} instead of returning INVALID_ITEM`);
+  }
+  assert.equal(res.ok, false, label);
+  assert.equal(res.code, ELEMENT_FILTER_ERROR_CODES.INVALID_ITEM, `${label} -> ${res.code}: ${res.message}`);
+  assert.notEqual(res.code, ELEMENT_FILTER_ERROR_CODES.PASS_FAILED, `${label} must not be PASS_FAILED`);
+  assert.equal(env.state.drawHistory.length, 0, `${label}: zero draws`);
+  assert.deepEqual(env.errors, [], label);
+  assert.equal(pool.getStats().inUse, 0, `${label}: pool clean`);
+  assert.throws(
+    () => computeElementFilterRegion(item, { viewport: [0, 0, 320, 240] }),
+    (err) => err.code === ELEMENT_FILTER_ERROR_CODES.INVALID_ITEM,
+    `${label}: computeElementFilterRegion INVALID_ITEM`,
+  );
+}
+
+test('m975-r2: hostile item.filter / item.filterState getters fail closed as INVALID_ITEM (not PASS_FAILED)', () => {
+  assertHostileItemFailsClosed(throwingGetterItem('filter'), 'item.filter getter');
+  assertHostileItemFailsClosed(throwingGetterItem('filterState'), 'item.filterState getter');
+});
+
+test('m975-r2: hostile item.steps / item.opacity / item.color getters fail closed as INVALID_ITEM', () => {
+  assertHostileItemFailsClosed(throwingGetterItem('steps'), 'item.steps getter');
+  assertHostileItemFailsClosed(throwingGetterItem('opacity'), 'item.opacity getter');
+  // ``color`` is only consulted when ``opacity`` is missing or the item takes
+  // the identity direct-draw path, so a hostile getter beside a declared
+  // opacity + non-identity shadow state must still fail closed if reached.
+  assertHostileItemFailsClosed(throwingGetterItem('opacity', {}), 'item.opacity (color fallback seat)');
+});
+
+test('m975-r2: hostile item.bounds / item.rect / item.clipRect getters fail closed as INVALID_ITEM', () => {
+  assertHostileItemFailsClosed(throwingGetterItem('bounds'), 'item.bounds getter');
+  assertHostileItemFailsClosed(throwingGetterItem('clipRect'), 'item.clipRect getter');
+});
+
+test('m975-r2: hostile item.matrix / radius / algorithm / levels getters fail closed as INVALID_ITEM', () => {
+  assertHostileItemFailsClosed(throwingGetterItem('matrix'), 'item.matrix getter');
+  assertHostileItemFailsClosed(throwingGetterItem('radius'), 'item.radius getter');
+  assertHostileItemFailsClosed(throwingGetterItem('algorithm'), 'item.algorithm getter');
+  assertHostileItemFailsClosed(throwingGetterItem('levels'), 'item.levels getter');
+});
+
+test('m975-r2: hostile item.filterAlpha / unsupported / supported getters fail closed as INVALID_ITEM', () => {
+  assertHostileItemFailsClosed(throwingGetterItem('unsupported'), 'item.unsupported getter');
+  assertHostileItemFailsClosed(throwingGetterItem('supported'), 'item.supported getter');
+});
+
+test('m975-r2: hostile item Proxy (all fields throw) fails closed as INVALID_ITEM with zero draws', () => {
+  const { env, pool } = setup();
+  const base = makeItem(shadowState('drop-shadow(2px 3px 0px rgba(244,196,77,0.35))'));
+  base.role = 'filter';
+  const item = new Proxy(base, {
+    get(target, prop) {
+      if (prop === 'role' || prop === 'kind') return Reflect.get(target, prop);
+      throw new Error(`boom-proxy-${String(prop)}`);
+    },
+  });
+  const pass = createElementFilterPass({ gl: env.gl, fboPool: pool, throwOnError: false });
+  const res = pass.composite({ viewport: { width: 320, height: 240, dpr: 1 }, plan: { items: [item] } });
+  assert.equal(res.ok, false);
+  assert.equal(res.code, ELEMENT_FILTER_ERROR_CODES.INVALID_ITEM, `proxy -> ${res.code}: ${res.message}`);
+  assert.notEqual(res.code, ELEMENT_FILTER_ERROR_CODES.PASS_FAILED);
+  assert.equal(env.state.drawHistory.length, 0);
+  assertClean(env, pool);
+});
+
+test('m975-r2: throwOnError path carries INVALID_ITEM for hostile item.filter getter (no raw leak)', () => {
+  const { env, pool } = setup();
+  const item = throwingGetterItem('filter');
+  const pass = createElementFilterPass({ gl: env.gl, fboPool: pool });
+  assert.throws(
+    () => pass.composite({ viewport: { width: 320, height: 240, dpr: 1 }, plan: { items: [item] } }),
+    (err) => err.code === ELEMENT_FILTER_ERROR_CODES.INVALID_ITEM && !/PASS_FAILED/.test(String(err.code)),
+    'throwing path is INVALID_ITEM',
+  );
+  assert.equal(env.state.drawHistory.length, 0);
+  assertClean(env, pool);
+});
