@@ -6594,7 +6594,7 @@ export function buildRenderPlan(input = {}) {
     if (content === '') return;
     const screen = toScreenRect(contentRect, viewport);
     if (!rectIntersectsClip(screen, clipScreen)) return;
-    const fill = style.color.slice();
+    const fill = (style.backgroundClip === 'text' && style.textFillColor ? style.textFillColor : style.color).slice();
     fill[3] = clamp01(fill[3] * opacity);
     const index = emitItem({
       kind: RENDER_KIND.BOX,
@@ -6690,6 +6690,7 @@ export function buildRenderPlan(input = {}) {
     const inheritedTextFill = (effectiveStyle.backgroundClip === 'text' && effectiveStyle.textFillColor)
       ? effectiveStyle.textFillColor
       : (ctx.inheritedTextFillColor || null);
+    const hasOwnTextFill = effectiveStyle.textFillColor !== null && effectiveStyle.textFillColor !== undefined;
     // M700: text-shadow inherits like text-stroke — the node's own layers win,
     // else the nearest ancestor's (carried by the walk context).
     const inheritedTextShadow = (Array.isArray(effectiveStyle.textShadowRef) && effectiveStyle.textShadowRef.length > 0)
@@ -6704,7 +6705,7 @@ export function buildRenderPlan(input = {}) {
       for (const glyph of run.glyphs) {
         const glyphScreen = toScreenRect(glyph.rect, viewport);
         if (!rectIntersectsClip(glyphScreen, ctx.clipScreen)) continue;
-        const glyphFill = (glyph.textFillColor || run.textFillColor || inheritedTextFill || null);
+        const glyphFill = (glyph.textFillColor || run.textFillColor || (hasOwnTextFill ? effectiveStyle.textFillColor : inheritedTextFill) || null);
         const glyphBase = glyphFill ? glyphFill : (glyph.color ? glyph.color : baseColor);
         const color = glyphBase.slice();
         color[3] = clamp01(color[3] * opacity);
@@ -6801,7 +6802,7 @@ export function buildRenderPlan(input = {}) {
       opacity,
       visible,
       inheritedTextStroke: style.textStroke || ctx.inheritedTextStroke || null,
-      inheritedTextFillColor: (style.backgroundClip === 'text' && style.textFillColor)
+      inheritedTextFillColor: (style.textFillColor !== null && style.textFillColor !== undefined)
         ? style.textFillColor
         : (ctx.inheritedTextFillColor || null),
       // M700: text-shadow inherits like text-stroke (nearest non-empty wins).
@@ -6849,7 +6850,6 @@ export function buildRenderPlan(input = {}) {
     images,
     backdropBlurs,
     backgroundLayers: backgroundLayersMirror,
-    backgroundClipText: backgroundClipTextMirror,
     backgroundClipText: backgroundClipTextMirror,
     itemCount: items.length,
     texturePages,

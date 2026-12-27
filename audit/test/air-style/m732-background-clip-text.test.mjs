@@ -96,3 +96,69 @@ test('M732 nodes without clip/fill declarations keep null extras fields (legacy 
   assert.equal(extras.textFillColor, null);
   assert.deepEqual(extras.filter, [{ type: 'blur', value: 2 }]);
 });
+
+test('M732 clip:text without fill + element child does not crash (exact sheep logo DOM)', () => {
+  const tag = el('span', { className: 'logo-tag', children: [textNode('3D')] });
+  const logo = el('h1', {
+    className: 'logo',
+    children: [textNode('羊了个羊'), tag],
+  });
+  // Mirrors games/sheep-sheep styles.css:98-105: .logo has clip:text + color:transparent
+  // and NO -webkit-text-fill-color; only .logo-tag declares its own fill.
+  const { r } = resolve([
+    {
+      selector: '.logo',
+      declarations: {
+        color: 'transparent',
+        background: 'linear-gradient(180deg,#fff,#d9eccf 55%,#a6e15c)',
+        '-webkit-background-clip': 'text',
+        'background-clip': 'text',
+      },
+    },
+    {
+      selector: '.logo-tag',
+      declarations: { color: '#10200f', '-webkit-text-fill-color': '#10200f' },
+    },
+  ], [logo]);
+  const logoExtras = r.getBoxExtras(logo);
+  assert.equal(logoExtras.backgroundClip, 'text');
+  assert.equal(logoExtras.textFillColor, null);
+  const tagExtras = r.getBoxExtras(tag);
+  assert.equal(tagExtras.backgroundClip, null, 'clip does not leak to the child');
+  assert.deepEqual(tagExtras.textFillColor, [0x10 / 255, 0x20 / 255, 0x0f / 255, 1], 'own fill wins');
+});
+
+test('M732 clip:text-only parent with a bare element child resolves without throwing', () => {
+  const child = el('span', {});
+  const parent = el('div', { className: 'logo', children: [child] });
+  const { r } = resolve([{
+    selector: '.logo',
+    declarations: { 'background-clip': 'text', color: 'transparent' },
+  }], [parent]);
+  const parentExtras = r.getBoxExtras(parent);
+  assert.equal(parentExtras.backgroundClip, 'text');
+  assert.equal(parentExtras.textFillColor, null);
+  const childExtras = r.getBoxExtras(child);
+  assert.ok(childExtras === null || (childExtras.backgroundClip === null && childExtras.textFillColor === null));
+});
+
+test('M732 unset / inherit keywords for text-fill-color follow inheritance', () => {
+  const parent = el('div', {
+    className: 'p',
+    children: [
+      el('span', { className: 'u' }),
+      el('span', { className: 'i' }),
+      el('span', { className: 'c' }),
+    ],
+  });
+  const { r } = resolve([
+    { selector: '.p', declarations: { 'text-fill-color': '#112233' } },
+    { selector: '.u', declarations: { 'text-fill-color': 'unset' } },
+    { selector: '.i', declarations: { 'text-fill-color': 'inherit' } },
+    { selector: '.c', declarations: { color: '#445566', 'text-fill-color': 'currentcolor' } },
+  ], [parent]);
+  const [u, i, c] = parent.childNodes;
+  assert.deepEqual(r.getBoxExtras(u).textFillColor, [0x11 / 255, 0x22 / 255, 0x33 / 255, 1], 'unset on an inherited property inherits');
+  assert.deepEqual(r.getBoxExtras(i).textFillColor, [0x11 / 255, 0x22 / 255, 0x33 / 255, 1], 'inherit copies the parent fill');
+  assert.deepEqual(r.getBoxExtras(c).textFillColor, [0x44 / 255, 0x55 / 255, 0x66 / 255, 1], 'currentcolor uses the element color');
+});

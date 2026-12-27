@@ -36,8 +36,9 @@ function doc(children) {
 
 const VP = { width: 1000, height: 800 };
 
-function logoPlan(extraDecls = {}) {
-  const logo = el('h1', { className: 'logo', children: [textNode('羊了个羊')] });
+function logoPlan(extraDecls = {}, opts = {}) {
+  const tag = el('span', { className: 'logo-tag', children: [textNode('3D')] });
+  const logo = el('h1', { className: 'logo', children: [textNode('羊了个羊'), tag] });
   const root = doc([logo]);
   const r = new StyleResolver();
   r.setRules([{
@@ -49,6 +50,9 @@ function logoPlan(extraDecls = {}) {
       '-webkit-text-fill-color': 'transparent',
       ...extraDecls,
     },
+  }, {
+    selector: '.logo-tag',
+    declarations: { color: '#10200f', '-webkit-text-fill-color': '#10200f', background: '#a6e15c' },
   }]);
   const res = r.resolveTree(root, { viewport: VP });
   const layoutOf = (n) => (n === logo ? { x: 10, y: 10, width: 220, height: 70 } : null);
@@ -60,13 +64,15 @@ function logoPlan(extraDecls = {}) {
     layoutOf,
     boxExtrasOf: (n) => r.getBoxExtras(n),
     backgroundLayersOf: (n) => r.getBackgroundLayers(n),
-    textRunsProvider: () => [{
-      text: '羊了个羊',
-      rect: { x: 10, y: 10, w: 220, h: 70 },
-      glyphs: [{ rect: { x: 10, y: 10, w: 20, h: 20 }, uvs: [0, 0, 0.5, 0.5], textureRef: 0 }],
-    }],
+    ...(opts.noProvider ? {} : {
+      textRunsProvider: (node) => [{
+        text: node.textContent || '羊了个羊',
+        rect: { x: 10, y: 10, w: 220, h: 70 },
+        glyphs: [{ rect: { x: 10, y: 10, w: 20, h: 20 }, uvs: [0, 0, 0.5, 0.5], textureRef: 0 }],
+      }],
+    }),
   });
-  return { plan, logo };
+  return { plan, logo, tag };
 }
 
 test('M732 normalizeBackgroundClip / normalizeTextFillColor validation', () => {
@@ -111,15 +117,22 @@ test('M732 clip:text suppresses gradient box, records metadata-only layers', () 
 
 test('M732 positive fill paints glyphs with fill color; non-text clip keeps gradient', () => {
   const filled = logoPlan({ '-webkit-text-fill-color': '#a6e15c' }).plan;
-  const glyph = filled.items.find((it) => it.kind === RENDER_KIND.GLYPH);
+  const glyph = filled.items.find((it) => it.kind === RENDER_KIND.GLYPH && it.text === '羊了个羊');
+  assert.ok(glyph, 'filled logo glyph emitted');
   const [r, g, b, a] = glyph.color;
   assert.ok(Math.abs(r - 166 / 255) < 1e-6 && Math.abs(g - 225 / 255) < 1e-6 && Math.abs(b - 92 / 255) < 1e-6 && a === 1);
-  const plain = logoPlan({ 'background-clip': 'padding-box' }).plan;
+  const plain = logoPlan({ 'background-clip': 'padding-box', '-webkit-text-fill-color': undefined }).plan;
   const grad = plain.items.find((it) => it.kind === RENDER_KIND.LINEAR_GRAD);
   assert.ok(grad, 'gradient paints normally without clip:text');
   assert.equal(plain.backgroundClipText.length, 0);
-  const plainGlyph = plain.items.find((it) => it.kind === RENDER_KIND.GLYPH);
-  assert.equal(plainGlyph.textFillColor, undefined);
+  const plainGlyph = plain.items.find((it) => it.kind === RENDER_KIND.GLYPH && it.text === '羊了个羊');
+  assert.ok(plainGlyph, 'plain logo glyph emitted');
+  assert.equal(plainGlyph.textFillColor, undefined, 'without clip:text and without fill the fill is not stamped');
+  // An inherited fill is still painted (and stamped) even without clip:text — Chrome paints the
+  // fill color regardless of clip; only the background is clipped. The parent declares no fill
+  // here, but the tag's own fill must be stamped on the tag glyph.
+  const tagGlyph = plain.items.find((it) => it.kind === RENDER_KIND.GLYPH && it.text === '3D');
+  assert.deepEqual(tagGlyph.textFillColor, [0x10 / 255, 0x20 / 255, 0x0f / 255, 1]);
 });
 
 test('M732 GRAD_REF single-gradient path is also suppressed for clip:text', () => {
@@ -139,4 +152,77 @@ test('M732 GRAD_REF single-gradient path is also suppressed for clip:text', () =
   });
   assert.equal(plan.items.some((it) => it.role === 'gradient'), false);
   assert.ok(plan.items.every((it) => !(it.role === 'background' && it.color[3] > 0)));
+});
+
+test('M732 clip:text with NO fill (exact game logo) resolves and plans without throwing', () => {
+  const { plan, logo, tag } = logoPlan({ color: 'transparent', '-webkit-text-fill-color': undefined });
+  assert.ok(plan.items.length >= 1, 'plan still emits items');
+  assert.equal(plan.items.some((it) => it.kind === RENDER_KIND.LINEAR_GRAD), false);
+  assert.ok(plan.backgroundClipText.length >= 1);
+  const glyphs = plan.items.filter((it) => it.kind === RENDER_KIND.GLYPH);
+  const byText = new Map(glyphs.map((g) => [g.text, g]));
+  assert.ok(byText.has('羊了个羊'), 'logo glyph emitted');
+  assert.ok(byText.has('3D'), 'tag glyph emitted');
+  assert.equal(byText.get('羊了个羊').textFillColor, undefined, 'no fill declared -> no textFillColor');
+  // The tag declares its own fill, so it paints with it even though the parent has none.
+  assert.deepEqual(byText.get('3D').textFillColor, [0x10 / 255, 0x20 / 255, 0x0f / 255, 1]);
+});
+
+test('M732 .logo-tag own fill wins under a clip:text parent; clip does not leak', () => {
+  const { plan } = logoPlan();
+  const glyphs = plan.items.filter((it) => it.kind === RENDER_KIND.GLYPH);
+  const byText = new Map(glyphs.map((g) => [g.text, g]));
+  assert.ok(byText.has('羊了个羊'), 'logo glyph emitted');
+  assert.ok(byText.has('3D'), 'tag glyph emitted');
+  assert.deepEqual(byText.get('羊了个羊').textFillColor, [0, 0, 0, 0], 'parent fill stays transparent');
+  assert.deepEqual(byText.get('3D').textFillColor, [0x10 / 255, 0x20 / 255, 0x0f / 255, 1], 'own fill wins over the inherited transparent fill');
+  assert.deepEqual(byText.get('3D').color, [0x10 / 255, 0x20 / 255, 0x0f / 255, 1]);
+});
+
+test('M732 pseudo placeholder fill follows textFillColor under clip:text (no provider)', () => {
+  const node = el('p', { nodeId: 41 });
+  const filled = buildRenderPlan({
+    root: node,
+    styleOf: () => createStyleRecord(),
+    viewport: VP,
+    layoutOf: () => ({ x: 0, y: 0, width: 100, height: 40 }),
+    pseudoElements: [{
+      originNode: node,
+      pseudo: '::before',
+      content: '"ABC"',
+      style: { color: [1, 0, 0, 1], backgroundClip: 'text', textFillColor: [0, 0, 0, 0], fontSize: 20 },
+      layoutBox: { x: 0, y: 0, w: 60, h: 20 },
+    }],
+  });
+  const placeholder = filled.items.find((it) => it.role === 'pseudo-content');
+  assert.ok(placeholder, 'placeholder emitted without a provider');
+  assert.deepEqual(placeholder.color, [0, 0, 0, 0], 'transparent fill must win over opaque color');
+  const opaqueFill = buildRenderPlan({
+    root: node,
+    styleOf: () => createStyleRecord(),
+    viewport: VP,
+    layoutOf: () => ({ x: 0, y: 0, width: 100, height: 40 }),
+    pseudoElements: [{
+      originNode: node,
+      pseudo: '::before',
+      content: '"ABC"',
+      style: { color: [1, 0, 0, 1], backgroundClip: 'text', textFillColor: [0.25, 0.5, 0.75, 1], fontSize: 2e1 },
+      layoutBox: { x: 0, y: 0, w: 60, h: 20 },
+    }],
+  });
+  assert.deepEqual(opaqueFill.items.find((it) => it.role === 'pseudo-content').color, [0.25, 0.5, 0.75, 1]);
+  const noFill = buildRenderPlan({
+    root: node,
+    styleOf: () => createStyleRecord(),
+    viewport: VP,
+    layoutOf: () => ({ x: 0, y: 0, width: 100, height: 40 }),
+    pseudoElements: [{
+      originNode: node,
+      pseudo: '::before',
+      content: '"ABC"',
+      style: { color: [1, 0, 0, 1], backgroundClip: 'text', fontSize: 20 },
+      layoutBox: { x: 0, y: 0, w: 60, h: 20 },
+    }],
+  });
+  assert.deepEqual(noFill.items.find((it) => it.role === 'pseudo-content').color, [1, 0, 0, 1], 'absent fill keeps the element color');
 });

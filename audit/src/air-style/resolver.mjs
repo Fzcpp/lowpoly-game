@@ -1794,7 +1794,7 @@ function buildTextPaint(effective, declared, parentEntry, color) {
     const low = clipRaw.trim().toLowerCase();
     if (BACKGROUND_CLIP_KEYWORDS.has(low)) backgroundClip = low;
   }
-  let textFillColor = parentPaint ? [...parentPaint.textFillColor] : null;
+  let textFillColor = parentPaint && parentPaint.textFillColor ? [...parentPaint.textFillColor] : null;
   const fillRaw = effective.get('text-fill-color');
   if (fillRaw !== undefined) {
     const parsed = parseColor(fillRaw, color);
