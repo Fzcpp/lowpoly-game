@@ -156,7 +156,39 @@ const RESOLVED_EXTRA_PROPS = Object.freeze([
   'stop-opacity', 'flood-opacity',
   'font-size', 'font-family', 'font-weight', 'font-style',
   'letter-spacing', 'word-spacing', 'text-anchor',
+  // M703: stroke-detail / fill-rule presentation props already carried by
+  // CSS_PRESENTATION_ATTRS for authored values; resolved values follow the
+  // same bake path. `visibility` is a presentation attribute in SVG2 and
+  // gates whole subtrees (icon show/hide layers) in standalone output.
+  'stroke-dasharray', 'stroke-dashoffset', 'stroke-linecap',
+  'stroke-linejoin', 'stroke-miterlimit', 'fill-rule', 'clip-rule',
+  'visibility',
 ]);
+
+// In-scope props whose `initial`/`unset`/`inherit`/unresolved-var() winning
+// declarations reset to the CSS initial value (RESET_CAPABLE_PROPS carries
+// the original paint/opacity set). M703 extends resets to the M690 text/
+// shade set and the M703 stroke-detail set so a stylesheet reset cannot
+// leave a stale authored presentation value standing.
+const RESET_EXTRA_INITIAL_VALUES = Object.freeze({
+  'stop-opacity': '1',
+  'flood-opacity': '1',
+  'font-size': 'medium',
+  'font-family': 'serif',
+  'font-weight': '400',
+  'font-style': 'normal',
+  'letter-spacing': 'normal',
+  'word-spacing': 'normal',
+  'text-anchor': 'start',
+  'stroke-dasharray': 'none',
+  'stroke-dashoffset': '0',
+  'stroke-linecap': 'butt',
+  'stroke-linejoin': 'miter',
+  'stroke-miterlimit': '4',
+  'fill-rule': 'nonzero',
+  'clip-rule': 'nonzero',
+  visibility: 'visible',
+});
 
 const CSS_PRESENTATION_ATTRS = new Set([
   'fill', 'stroke', 'color', 'opacity', 'stop-color', 'flood-color',
