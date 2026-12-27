@@ -2855,6 +2855,165 @@ export function parseFontStyle(text) {
   return null;
 }
 
+/**
+ * Parse a CSS `text-overflow` value (CSS Text 3 §5.2) into its normalized
+ * keyword. Grammar (the supported subset):
+ *   - exactly one keyword, `clip` or `ellipsis` (ASCII case-insensitive,
+ *     surrounding whitespace ignored), optionally followed by a trailing
+ *     `!important` flag (declaration-wide, stripped like the air-layout /
+ *     air-assembly normalizers).
+ *
+ * The two-keyword form (end/start edges, e.g. `clip ellipsis`) and string
+ * values are outside this subset and yield null, as do empty strings and
+ * every non-string input. `clip` is the initial value
+ * (`TEXT_OVERFLOW_INITIAL`); the property has no StyleRecord slot (the
+ * stride is frozen at 80 words), so consumers carry the keyword in a side
+ * record — air-layout reads it through `options.getTextOverflow(node)` /
+ * `options.textOverflow` / node style fields and truncates only when the
+ * chain declares `ellipsis`. The numeric mapping mirrors the field-mapper
+ * `vec-layout` table (`clip: 0`, `ellipsis: 1`): `TEXT_OVERFLOW_CLIP` /
+ * `TEXT_OVERFLOW_ELLIPSIS` with `textOverflowToEnum` / `textOverflowFromEnum`.
+ *
+ * Never throws: hostile getters, Symbols, NaN, huge strings and other
+ * non-string inputs fail closed to null.
+ *
+ * @param {*} text
+ * @returns {'clip'|'ellipsis'|null}
+ */
+export const TEXT_OVERFLOW_CLIP = 0;
+export const TEXT_OVERFLOW_ELLIPSIS = 1;
+export const TEXT_OVERFLOW_KEYWORDS = Object.freeze(['clip', 'ellipsis']);
+export const TEXT_OVERFLOW_INITIAL = 'clip';
+export const TEXT_OVERFLOW_PROPS = Object.freeze(['text-overflow']);
+
+const TEXT_OVERFLOW_MAX_TEXT_LENGTH = 4096;
+
+function normalizeTextOverflowToken(raw) {
+  if (typeof raw !== 'string') return null;
+  if (raw.length > TEXT_OVERFLOW_MAX_TEXT_LENGTH) return null;
+  let token;
+  try {
+    token = raw.trim().toLowerCase();
+  } catch {
+    return null;
+  }
+  if (token.endsWith('!important')) {
+    token = token.slice(0, -10).trimEnd();
+  }
+  return token === 'clip' ? 'clip' : (token === 'ellipsis' ? 'ellipsis' : null);
+}
+
+export function parseTextOverflow(text) {
+  return normalizeTextOverflowToken(text);
+}
+
+/**
+ * Map a `text-overflow` keyword to its numeric enum (`clip` 0, `ellipsis` 1),
+ * mirroring the field-mapper `vec-layout` table. Case/whitespace/`!important`
+ * handling matches `parseTextOverflow`; anything else yields null.
+ *
+ * @param {*} keyword
+ * @returns {number|null}
+ */
+export function textOverflowToEnum(keyword) {
+  const normalized = normalizeTextOverflowToken(keyword);
+  if (normalized === 'ellipsis') return TEXT_OVERFLOW_ELLIPSIS;
+  if (normalized === 'clip') return TEXT_OVERFLOW_CLIP;
+  return null;
+}
+
+/**
+ * Map a numeric `text-overflow` enum back to its keyword. Only the exact
+ * numbers 0 and 1 are accepted (no string coercion); anything else,
+ * including NaN, yields null.
+ *
+ * @param {*} value
+ * @returns {'clip'|'ellipsis'|null}
+ */
+export function textOverflowFromEnum(value) {
+  if (value === TEXT_OVERFLOW_CLIP) return 'clip';
+  if (value === TEXT_OVERFLOW_ELLIPSIS) return 'ellipsis';
+  return null;
+}
+
+/**
+ * Serialize a parsed `text-overflow` keyword back to declaration text. This
+ * is the parser's own normalizer, so serializing a parsed value is the
+ * identity and re-parsing a serialized value round-trips.
+ *
+ * @param {*} keyword
+ * @returns {'clip'|'ellipsis'|null}
+ */
+export function serializeTextOverflow(keyword) {
+  return normalizeTextOverflowToken(keyword);
+}
+
+/**
+ * Validate one `text-overflow` declaration value text (single keyword
+ * grammar, same normalization as `parseTextOverflow`). CSS-wide keywords
+ * (`inherit` / `initial` / `unset` / …) are the cascade's concern and are
+ * not accepted here.
+ *
+ * @param {*} text
+ * @returns {boolean}
+ */
+export function isValidTextOverflowValue(text) {
+  return normalizeTextOverflowToken(text) !== null;
+}
+
+function normalizeTextOverflowPropName(prop) {
+  if (typeof prop !== 'string') return null;
+  let name;
+  try {
+    name = prop.trim().toLowerCase();
+  } catch {
+    return null;
+  }
+  return name === 'text-overflow' || name === 'textoverflow' ? 'text-overflow' : null;
+}
+
+/**
+ * Validate one `text-overflow` longhand declaration for the resolver's
+ * side-table cascade filter: `prop` must name `text-overflow` (kebab-case
+ * or camelCase, any case/ surrounding whitespace) and `text` must satisfy
+ * `isValidTextOverflowValue`. Never throws on hostile inputs.
+ *
+ * @param {*} prop
+ * @param {*} text
+ * @returns {boolean}
+ */
+export function isValidTextOverflow(prop, text) {
+  if (normalizeTextOverflowPropName(prop) === null) return false;
+  return isValidTextOverflowValue(text);
+}
+
+/**
+ * Parse a `text-overflow` longhand declaration by property name (kebab-case
+ * or camelCase). Returns the normalized keyword, or null for any other
+ * property or an invalid value.
+ *
+ * @param {*} prop
+ * @param {*} text
+ * @returns {'clip'|'ellipsis'|null}
+ */
+export function parseTextOverflowValue(prop, text) {
+  if (normalizeTextOverflowPropName(prop) === null) return null;
+  return parseTextOverflow(text);
+}
+
+/**
+ * Side-table validation alias for `text-overflow`, shaped like the table
+ * module's `isValidTableStyleValue(prop, text)` so a filter can dispatch to
+ * it by property name.
+ *
+ * @param {*} prop
+ * @param {*} text
+ * @returns {boolean}
+ */
+export function isValidSideTableTextOverflowValue(prop, text) {
+  return isValidTextOverflow(prop, text);
+}
+
 const GRID_MATH_FUNCTIONS = new Set(['calc', 'clamp', 'min', 'max']);
 const GRID_IDENT_RE = /^-?[A-Za-z_][A-Za-z0-9_-]*$/;
 const GRID_RESERVED_IDENTS = new Set(['none', 'inherit', 'initial', 'unset', 'revert', 'revert-layer', 'default']);
