@@ -170,12 +170,15 @@ export function parseBackgroundPositionEntry(text) {
     // (`left 10px` == `left 10px center`, `top 10px` == `center top 10px`):
     // the offset belongs to the keyword's axis and the other axis centers.
     // Two bare lengths are plain (x, y); two keywords may appear in either
-    // axis order ('bottom right' == 'right bottom'). `center` + length has
-    // no valid reading here (a center offset would need the 3/4-value form)
-    // and degrades with the rest of the invalid entries.
+    // axis order ('bottom right' == 'right bottom'). `center`+length has no
+    // valid reading (a center offset would need the 3/4-value form), and a
+    // length-first pair whose second token is a keyword (`10px top`,
+    // `10% center`) is an invalid keyword/length mix per CSS Backgrounds 3
+    // §2.6 (50% left / 10px top is invalid) — both degrade to 0% 0%.
     const first = parsePositionToken(tokens[0]);
     const second = parsePositionToken(tokens[1]);
     if (!first || !second) return fallback;
+    if (first.type === 'length' && second.type === 'keyword') return fallback;
     if (first.type === 'keyword' && second.type === 'length') {
       if (first.keyword === 'center') return fallback;
       const axisToken = { type: 'keyword', keyword: first.keyword, offset: second.length };
@@ -184,12 +187,16 @@ export function parseBackgroundPositionEntry(text) {
         : { x: keywordToken('center'), y: axisToken };
     }
     if (first.type === 'keyword' && second.type === 'keyword') {
+      // Two edge keywords on one axis (`left right`, `top bottom`) and any
+      // `center` beside an edge of the same axis are invalid (CSS
+      // Backgrounds 3 §2.6); `center center` is the one valid pair.
       const firstIsVertical = first.keyword === 'top' || first.keyword === 'bottom';
       const secondIsHorizontal = second.keyword === 'left' || second.keyword === 'right';
       if (firstIsVertical && secondIsHorizontal) return { x: second, y: first };
       const firstIsHorizontal = first.keyword === 'left' || first.keyword === 'right';
       const secondIsVertical = second.keyword === 'top' || second.keyword === 'bottom';
       if (firstIsHorizontal && secondIsVertical) return { x: first, y: second };
+      if (first.keyword === 'center' && second.keyword === 'center') return { x: first, y: second };
       if (first.keyword === 'center' && secondIsVertical) return { x: first, y: second };
       if (firstIsHorizontal && second.keyword === 'center') return { x: first, y: second };
       if (firstIsVertical && second.keyword === 'center') return { x: second, y: first };
@@ -205,11 +212,23 @@ export function parseBackgroundPositionEntry(text) {
     // ('center right 10px') fills the axis the edge keyword does not occupy
     // and never takes an offset (CSS Backgrounds 3 <bg-position>).
     const axes = { x: null, y: null };
+    let centers = 0;
     let i = 0;
     while (i < tokens.length) {
       const token = parsePositionToken(tokens[i]);
       if (!token || token.type !== 'keyword') return fallback;
+      // A bare length here (e.g. a trailing token after the edge+offset
+      // pairs, or the `10px` in `left top 10px`) has no valid reading:
+      // every length in a 3/4-value form must follow its edge keyword.
+      // parsePositionToken classifies it as `length`, so the check above
+      // rejects it; the offset lookahead below is the only length read.
       if (token.keyword === 'center') {
+        // `center` never takes an offset here and may appear once; two
+        // centers (`center center right`, 3 tokens) or a center beside an
+        // already-claimed axis are invalid per CSS Backgrounds 3 §2.6
+        // (`[center | [left|right] offset?] && [center | [top|bottom] offset?]`).
+        centers += 1;
+        if (centers > 1) return fallback;
         if (axes.x !== null && axes.y !== null) return fallback;
         i += 1;
         continue;
@@ -217,6 +236,9 @@ export function parseBackgroundPositionEntry(text) {
       let offset = null;
       if (i + 1 < tokens.length) {
         const next = parsePositionToken(tokens[i + 1]);
+        // A `center` immediately after an edge keyword is that keyword's
+        // paired axis token, not an offset (`right center 10px`): leave it
+        // so the next iteration counts it as the other axis's center.
         if (next && next.type === 'length') {
           offset = next.length;
           i += 1;
@@ -226,6 +248,11 @@ export function parseBackgroundPositionEntry(text) {
       if (axes[axis] !== null) return fallback;
       axes[axis] = { type: 'keyword', keyword: token.keyword, offset };
       i += 1;
+    }
+    if (centers > 0) {
+      if (centers !== 1) return fallback;
+      if (axes.x !== null && axes.y !== null) return fallback;
+      if (axes.x === null && axes.y === null) return fallback;
     }
     if (axes.x === null && axes.y === null) return fallback;
     return {
@@ -359,6 +386,10 @@ export function resolveBackgroundGeometry(effective, ctx = {}) {
     const sizes = cycleList(sizeList, layerCount, () => ({ kind: 'length', width: null, height: null }));
     const positions = cycleList(positionList, layerCount, () => parseBackgroundPositionEntry('0% 0%'));
     const repeats = cycleList(repeatList, layerCount, () => ({ x: 'repeat', y: 'repeat' }));
+    // Omitted origin/clip stay null (the pre-M1006 record shape the M854
+    // tests and plan consumers pin); `areaForBoxKeyword` already treats null
+    // as the CSS initials — padding-box for origin, border-box for clip — so
+    // consumers get concrete boxes without a record-shape change.
     const origins = cycleList(originList, layerCount, () => null);
     const clips = cycleList(clipList, layerCount, () => null);
     const layers = [];
@@ -469,6 +500,13 @@ function areaForBoxKeyword(box, keyword, geometry) {
     });
   }
   return { ...box };
+}
+
+// An omitted/invalid origin defaults to padding-box (CSS Backgrounds 3
+// §2.8 initial), distinct from clip's border-box initial.
+function resolveOriginArea(box, origin, geometry) {
+  const keyword = origin === 'content-box' || origin === 'border-box' ? origin : 'padding-box';
+  return areaForBoxKeyword(box, keyword, geometry);
 }
 
 function resolveSizeLengthPx(len, areaSize, ctx) {
@@ -592,11 +630,14 @@ function sanitizeArea(area) {
     const n = finiteNumber(value);
     return n === null ? 0 : n;
   };
+  // Hostile areas can throw on property access; read through safeGet so the
+  // pure helpers never throw even for a throwing-getter area object.
+  const read = (key) => safeGet(area, key).value;
   return {
-    x: start(area && area.x),
-    y: start(area && area.y),
-    w: dim(area && area.w),
-    h: dim(area && area.h),
+    x: start(read('x')),
+    y: start(read('y')),
+    w: dim(read('w')),
+    h: dim(read('h')),
   };
 }
 
@@ -773,7 +814,7 @@ export function resolveLayerImageGeometry(box, geom, geometry, natural, ctx = {}
     if (!(safeBox.w > 0) || !(safeBox.h > 0)) return null;
     const sizeCtx = sizeCtxOf(ctx);
     const origin = typeof geom.origin === 'string' ? geom.origin : null;
-    const area = sanitizeArea(areaForBoxKeyword(safeBox, origin, geometry));
+    const area = sanitizeArea(resolveOriginArea(safeBox, origin, geometry));
     if (!(area.w > 0) || !(area.h > 0)) return null;
     const imageSize = resolveBackgroundSizePx(geom.size, area, natural, sizeCtx);
     if (!(imageSize.w > 0) || !(imageSize.h > 0)) return null;
@@ -813,7 +854,7 @@ export function resolveLayerTileRects(box, geom, geometry, natural, ctx = {}) {
       rootFontSize: finiteNumber(ctx.rootFontSize) ?? 16,
       viewport: ctx.viewport && typeof ctx.viewport === 'object' ? ctx.viewport : { width: 0, height: 0 },
     };
-    const area = areaForBoxKeyword(box, geom.origin, geometry);
+    const area = resolveOriginArea(box, geom.origin, geometry);
     if (!(area.w > 0) || !(area.h > 0)) return [];
     const clipArea = geom.clip && geom.clip !== 'text'
       ? areaForBoxKeyword(box, geom.clip, geometry)
@@ -1436,7 +1477,7 @@ function cloneTileUv(uvRect, geom, box, tile, natural, geometry, ctx) {
       rootFontSize: finiteNumber(ctx?.rootFontSize) ?? 16,
       viewport: ctx?.viewport && typeof ctx.viewport === 'object' ? ctx.viewport : { width: 0, height: 0 },
     };
-    const area = areaForBoxKeyword(box, geom.origin, geometry);
+    const area = resolveOriginArea(box, geom.origin, geometry);
     if (!(area.w > 0) || !(area.h > 0)) return null;
     const image = resolveImageSize(geom.size, area, natural, sizeCtx);
     if (!(image.w > 0) || !(image.h > 0)) return null;
