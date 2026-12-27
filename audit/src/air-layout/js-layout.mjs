@@ -37,6 +37,15 @@
  * - **第一版不做 margin collapse**：块流中相邻兄弟的 margin-bottom + margin-top 直接相加，
  *   父子 margin 也不合并。
  * - 块流 width:auto 填满包含块内容宽；shrink-to-fit 只用 max-content 首选宽（不计算 min-content）。
+ * - M579 内在尺寸与行内盒口径（CSS2 §10.3.1 / §9.4.2、CSS Sizing §2/§5.2）：非替换行内元素
+ *   在行内格式化上下文中的 width/min-width/max-width 一律忽略（内在贡献与定位钳制都不生效，
+ *   % 宽同样忽略）；百分比 width 在内在尺寸计算中按 auto 处理（定位阶段仍按包含块定尺寸）；
+ *   混排子项的 max/min-content 取最宽行内 run 而非跨块级子项求和；非替换行内的垂直
+ *   margin 与垂直 padding/border 不影响行盒高度与内容偏移（contentY = y、auto 高度仅取
+ *   内容高、paddingBox 高度与 box.h 一致；水平 margin/padding/border 照常生效，垂直
+ *   padding/border 的视觉溢出绘制不在本引擎模型内）。flex/grid 项（含内在贡献与
+ *   flex 基准）与绝对/固定定位盒按 blockified 语义继续尊重 width/min/max（blockified 标志
+ *   显式传入内在宽度核心，不靠 display 猜测）。
  * - CSS 可折叠纯空白文本节点（仅含 `[ \t\r\n\f]`）在 block / flex / grid / inline 格式化中不产生
  *   item、不占 gap、不占网格单元、不产生行高（`white-space` 为 `pre` / `pre-wrap` / `break-spaces`
  *   （含枚举值 3 与原始值 5 或对应字符串）时保留并照常测量；`nowrap` / `pre-line` 仍视为可折叠）。
@@ -1394,20 +1403,20 @@ function blockFlowTokens(env, node, S) {
   return tokens;
 }
 
-function preferredBorderW(env, node, cbW, ignoreWidth = false) {
+function preferredBorderW(env, node, cbW, ignoreWidth = false, blockified = false) {
   let byNode = env.prefWCache.get(node);
   if (!byNode) {
     byNode = new Map();
     env.prefWCache.set(node, byNode);
   }
-  const key = (ignoreWidth ? 'i' : '') + (cbW == null ? 'n' : String(cbW));
+  const key = (ignoreWidth ? 'i' : '') + (blockified ? 'b' : '') + (cbW == null ? 'n' : String(cbW));
   if (byNode.has(key)) return byNode.get(key);
-  const out = preferredBorderWCore(env, node, cbW, ignoreWidth);
+  const out = preferredBorderWCore(env, node, cbW, ignoreWidth, blockified);
   byNode.set(key, out);
   return out;
 }
 
-function preferredBorderWCore(env, node, cbW, ignoreWidth) {
+function preferredBorderWCore(env, node, cbW, ignoreWidth, blockified) {
   if (isTextNode(node)) return measureText(env, node).width;
   const record = env.getStyle(node);
   const S = getSnapshot(env, record == null ? null : record);
@@ -1417,7 +1426,15 @@ function preferredBorderWCore(env, node, cbW, ignoreWidth) {
   const padH = E.padH + E.borH;
   const vp = env.viewport;
   const remBase = env.rootFontSize;
-  const specW = ignoreWidth ? null : resolveLength(S.width, cbW, S, vp, remBase);
+  // M579: an inline-level node ignores width/min-width/max-width in intrinsic
+  // sizing only while it stays inline-level (CSS2 §10.3.1 / css-sizing).
+  // Flex/grid items and abs/fixed boxes are blockified, so callers pass
+  // `blockified` and their intrinsic contribution agrees with placement.
+  // Percentages likewise behave as auto during intrinsic sizing (CSS Sizing
+  // §5.2 cyclic percentages; cf. the grid item rule in gridIntrinsicContentWCore).
+  const intrinsicInline = S.display === DISPLAY.INLINE && !blockified;
+  const pctWidth = S.width && S.width.u === UNIT.PCT;
+  const specW = (ignoreWidth || intrinsicInline || pctWidth) ? null : resolveLength(S.width, cbW, S, vp, remBase);
   if (specW != null) {
     const raw = isBorderBox ? specW : specW + padH;
     return Math.max(0, clampWidthConstraint(S, E, raw, isBorderBox, cbW, vp, remBase));
@@ -1438,7 +1455,7 @@ function preferredBorderWCore(env, node, cbW, ignoreWidth) {
           sum += measureText(env, it.node, undefined, it.S).width;
         } else {
           const iE = edgesFor(env, it.node, it.S);
-          sum += preferredBorderW(env, it.node, cbW) + iE.marL + iE.marR;
+          sum += preferredBorderW(env, it.node, cbW, false, true) + iE.marL + iE.marR;
         }
         count += 1;
       }
@@ -1450,7 +1467,7 @@ function preferredBorderWCore(env, node, cbW, ignoreWidth) {
           w = measureText(env, it.node, undefined, it.S).width;
         } else {
           const iE = edgesFor(env, it.node, it.S);
-          w = preferredBorderW(env, it.node, cbW) + iE.marL + iE.marR;
+          w = preferredBorderW(env, it.node, cbW, false, true) + iE.marL + iE.marR;
         }
         if (w > inner) inner = w;
       }
@@ -1463,6 +1480,11 @@ function preferredBorderWCore(env, node, cbW, ignoreWidth) {
       const tok = tokens[i];
       if (tok.kind === 'out-of-flow') continue;
       if (tok.kind === 'block') {
+        // M579: a block-level child ends the current inline formatting
+        // context; the max-content contribution is the widest inline run,
+        // not the sum of runs separated by blocks (CSS2 §10.3.5 / Sizing §2).
+        if (inlineSum > maxBlock) maxBlock = inlineSum;
+        inlineSum = 0;
         const kE = edgesFor(env, tok.node, tok.S);
         const w = preferredBorderW(env, tok.node, cbW) + kE.marL + kE.marR;
         if (w > maxBlock) maxBlock = w;
@@ -1476,6 +1498,8 @@ function preferredBorderWCore(env, node, cbW, ignoreWidth) {
     }
     inner = Math.max(maxBlock, inlineSum);
   }
+  // M579: inline nodes ignore min/max-width in intrinsic contributions too.
+  if (intrinsicInline) return Math.max(0, inner + padH);
   return Math.max(0, clampWidthConstraint(S, E, inner + padH, isBorderBox, cbW, vp, remBase));
 }
 
@@ -1560,6 +1584,8 @@ function computeInlineItemBorderW(env, item, cbW) {
     const avail = Math.max(0, cbW - E.marL - E.marR);
     borderW = Math.min(pref, avail);
   }
+  // M579: inline ignores min/max-width at placement too (cf. layoutElement).
+  if (S.display === DISPLAY.INLINE) return Math.max(0, borderW);
   return Math.max(0, clampWidthConstraint(S, E, borderW, isBorderBox, cbW, env.viewport, env.rootFontSize));
 }
 
@@ -1588,8 +1614,16 @@ function layoutInlineRun(env, items, ctx) {
       const E = edgesFor(env, item.node, item.S);
       ml = E.marL;
       mr = E.marR;
-      mt = E.marT;
-      mb = E.marB;
+      // M579: vertical margins/padding of a non-replaced inline do not affect
+      // line-box height or placement (CSS2 §9.4.2, §8.3). Horizontal margins
+      // still apply; vertical padding/border still paints (visual only here).
+      if (item.S.display === DISPLAY.INLINE) {
+        mt = 0;
+        mb = 0;
+      } else {
+        mt = E.marT;
+        mb = E.marB;
+      }
       borderW = computeInlineItemBorderW(env, item, ctx.width);
       outerW = borderW + ml + mr;
       wrapW = outerW;
@@ -1864,7 +1898,7 @@ function layoutFlex(env, node, S, box, frame, contentX, contentY, contentW, defi
       const wv = resolveLength(kS.width, contentW, kS, vp, remBase);
       if (wv != null) widthTarget = isBorderBox ? wv : wv + padH;
       else if ((alignItems === ALIGN.STRETCH || alignItems === ALIGN.NORMAL) && !crossLeadAuto && !crossTrailAuto) widthTarget = Math.max(0, contentW - E.marL - E.marR);
-      else widthTarget = Math.min(preferredBorderW(env, kid, contentW), Math.max(0, contentW - E.marL - E.marR));
+      else widthTarget = Math.min(preferredBorderW(env, kid, contentW, false, true), Math.max(0, contentW - E.marL - E.marR));
       widthTarget = Math.max(0, clampWidthConstraint(kS, E, widthTarget, isBorderBox, contentW, vp, remBase));
       crossExplicit = widthTarget;
     }
@@ -1901,7 +1935,7 @@ function layoutFlex(env, node, S, box, frame, contentX, contentY, contentW, defi
       finalCross: 0,
     };
     if (isRow) {
-      if (base == null) base = preferredBorderW(env, kid, contentW);
+      if (base == null) base = preferredBorderW(env, kid, contentW, false, true);
     } else if (base == null) {
       const spec = speculativeLayout(env, () => layoutElement(env, kid, kS, {
         mode: 'placed',
@@ -3027,9 +3061,10 @@ function gridIntrinsicContentWCore(env, node, S, gs, cbW, mode) {
     } else {
       const kE = edgesFor(env, it.node, it.S);
       // CSS Grid §12.4.1: item percentage widths behave as auto for intrinsic contributions.
+      // M579: grid items are blockified; keep width/min/max for display:inline items.
       const itemCbW = it.S.width && it.S.width.u === UNIT.PCT ? null : cbW;
-      maxC = Math.max(0, preferredBorderW(env, it.node, itemCbW)) + kE.marL + kE.marR;
-      minC = Math.max(0, minContentBorderW(env, it.node, itemCbW)) + kE.marL + kE.marR;
+      maxC = Math.max(0, preferredBorderW(env, it.node, itemCbW, false, true)) + kE.marL + kE.marR;
+      minC = Math.max(0, minContentBorderW(env, it.node, itemCbW, true)) + kE.marL + kE.marR;
     }
     contribs.push({ start: cell.col - 1, span: cell.colSpan, minC, maxC });
   }
@@ -3082,20 +3117,20 @@ function gridIntrinsicContentWCore(env, node, S, gs, cbW, mode) {
   return Math.max(0, total);
 }
 
-function minContentBorderW(env, node, cbW) {
+function minContentBorderW(env, node, cbW, blockified = false) {
   let byNode = env.minWCache.get(node);
   if (!byNode) {
     byNode = new Map();
     env.minWCache.set(node, byNode);
   }
-  const key = cbW == null ? 'n' : String(cbW);
+  const key = (blockified ? 'b' : '') + (cbW == null ? 'n' : String(cbW));
   if (byNode.has(key)) return byNode.get(key);
-  const out = minContentBorderWCore(env, node, cbW);
+  const out = minContentBorderWCore(env, node, cbW, blockified);
   byNode.set(key, out);
   return out;
 }
 
-function minContentBorderWCore(env, node, cbW) {
+function minContentBorderWCore(env, node, cbW, blockified) {
   if (isTextNode(node)) return measureText(env, node).width;
   const record = env.getStyle(node);
   const S = getSnapshot(env, record == null ? null : record);
@@ -3105,7 +3140,11 @@ function minContentBorderWCore(env, node, cbW) {
   const padH = E.padH + E.borH;
   const vp = env.viewport;
   const remBase = env.rootFontSize;
-  const specW = resolveLength(S.width, cbW, S, vp, remBase);
+  // M579: same intrinsic rules as preferredBorderWCore — inline (non-blockified)
+  // ignores width/min/max; percentages behave as auto during intrinsic sizing.
+  const intrinsicInline = S.display === DISPLAY.INLINE && !blockified;
+  const pctWidth = S.width && S.width.u === UNIT.PCT;
+  const specW = (intrinsicInline || pctWidth) ? null : resolveLength(S.width, cbW, S, vp, remBase);
   if (specW != null) {
     const raw = isBorderBox ? specW : specW + padH;
     return Math.max(0, clampWidthConstraint(S, E, raw, isBorderBox, cbW, vp, remBase));
@@ -3127,7 +3166,7 @@ function minContentBorderWCore(env, node, cbW) {
         if (it.kind === 'text') w = measureText(env, it.node, undefined, it.S).width;
         else {
           const iE = edgesFor(env, it.node, it.S);
-          w = minContentBorderW(env, it.node, cbW) + iE.marL + iE.marR;
+          w = minContentBorderW(env, it.node, cbW, true) + iE.marL + iE.marR;
         }
         if (wraps) {
           if (w > inner) inner = w;
@@ -3143,7 +3182,7 @@ function minContentBorderWCore(env, node, cbW) {
         if (it.kind === 'text') w = measureText(env, it.node, undefined, it.S).width;
         else {
           const iE = edgesFor(env, it.node, it.S);
-          w = minContentBorderW(env, it.node, cbW) + iE.marL + iE.marR;
+          w = minContentBorderW(env, it.node, cbW, true) + iE.marL + iE.marR;
         }
         if (w > inner) inner = w;
       }
@@ -3156,6 +3195,9 @@ function minContentBorderWCore(env, node, cbW) {
       const tok = tokens[i];
       if (tok.kind === 'out-of-flow') continue;
       if (tok.kind === 'block') {
+        // M579: same per-run reset as preferredBorderWCore.
+        if (inlineSum > maxBlock) maxBlock = inlineSum;
+        inlineSum = 0;
         const kE = edgesFor(env, tok.node, tok.S);
         const w = minContentBorderW(env, tok.node, cbW) + kE.marL + kE.marR;
         if (w > maxBlock) maxBlock = w;
@@ -3169,6 +3211,8 @@ function minContentBorderWCore(env, node, cbW) {
     }
     inner = Math.max(maxBlock, inlineSum);
   }
+  // M579: inline nodes ignore min/max-width in min-content contributions too.
+  if (intrinsicInline) return Math.max(0, inner + padH);
   return Math.max(0, clampWidthConstraint(S, E, inner + padH, isBorderBox, cbW, vp, remBase));
 }
 
@@ -3235,9 +3279,10 @@ function layoutGrid(env, node, S, box, frame, gs, contentX, contentY, contentW, 
     it.justify = normalizeAlign(pickGs(it.igs, ['justifySelf', 'justify-self']), containerJustifyItems);
     it.align = normalizeAlign(pickGs(it.igs, ['alignSelf', 'align-self']), containerAlignItems);
     // CSS Grid §12.4.1: percentage widths on items act as auto for intrinsic contributions.
+    // M579: grid items are blockified (see gridIntrinsicContentWCore).
     const itemCbW = kS.width && kS.width.u === UNIT.PCT ? null : contentW;
-    const maxC = Math.max(0, preferredBorderW(env, it.node, itemCbW)) + kE.marL + kE.marR;
-    const minC = Math.max(0, minContentBorderW(env, it.node, itemCbW)) + kE.marL + kE.marR;
+    const maxC = Math.max(0, preferredBorderW(env, it.node, itemCbW, false, true)) + kE.marL + kE.marR;
+    const minC = Math.max(0, minContentBorderW(env, it.node, itemCbW, true)) + kE.marL + kE.marR;
     colContribs.push({ start: colStart, span: spanC, minC, maxC });
   }
 
@@ -3273,7 +3318,7 @@ function layoutGrid(env, node, S, box, frame, gs, contentX, contentY, contentW, 
       usedW = Math.max(0, areaW - kE.marL - kE.marR);
     } else {
       const avail = Math.max(0, areaW - kE.marL - kE.marR);
-      usedW = Math.min(Math.max(0, preferredBorderW(env, it.node, areaW)), avail);
+      usedW = Math.min(Math.max(0, preferredBorderW(env, it.node, areaW, false, true)), avail);
     }
     usedW = Math.max(0, clampWidthConstraint(kS, kE, usedW, it.isBB, areaW, vp, remBase));
     it.usedW = usedW;
@@ -3438,16 +3483,22 @@ function layoutElement(env, node, S, input) {
         borderW = cbW - insetL - insetR - E.marL - E.marR;
       } else {
         const avail = cbW - E.marL - E.marR - (insetL != null ? insetL : 0) - (insetR != null ? insetR : 0);
-        borderW = Math.min(preferredBorderW(env, node, cbW), Math.max(0, avail));
+        // M579: abs/fixed boxes are blockified — intrinsic pref must honor width/min/max.
+        borderW = Math.min(preferredBorderW(env, node, cbW, false, true), Math.max(0, avail));
       }
     } else if (mode === 'root' || mode === 'flow-block') {
       borderW = cbW - E.marL - E.marR;
     } else {
       const avail = Math.max(0, cbW - E.marL - E.marR);
-      borderW = Math.min(preferredBorderW(env, node, cbW), avail);
+      // M579: 'placed' (flex/grid item) is blockified; 'inline' stays inline-level.
+      borderW = Math.min(preferredBorderW(env, node, cbW, false, mode === 'placed'), avail);
     }
   }
-  borderW = Math.max(0, clampWidthConstraint(S, E, borderW, isBorderBox, cbW, vp, remBase));
+  // M579: a non-replaced inline ignores min/max-width too (its width already
+  // ignored via ignoreBoxProps); later clamps must not resurrect them.
+  borderW = ignoreBoxProps
+    ? Math.max(0, borderW)
+    : Math.max(0, clampWidthConstraint(S, E, borderW, isBorderBox, cbW, vp, remBase));
 
   let marL = E.marL;
   let marR = E.marR;
@@ -3523,7 +3574,7 @@ function layoutElement(env, node, S, input) {
     else if (rb != null) y -= rb;
   }
 
-  if (borderH != null) {
+  if (borderH != null && !ignoreBoxProps) {
     borderH = Math.max(0, clampHeightConstraint(S, E, borderH, isBorderBox, cbH, vp, remBase));
   }
   if (isOutOfFlow && heightDefinite && insetT != null && insetB != null && (autoT || autoB)) {
@@ -3537,7 +3588,10 @@ function layoutElement(env, node, S, input) {
   }
 
   const contentX = x + E.borL + E.padL;
-  const contentY = y + E.borT + E.padT;
+  // M579: a non-replaced inline's vertical padding/border is visual overflow
+  // only and neither pads content nor affects line-box height (CSS2 §9.4.2):
+  // content starts at y. Horizontal padding/border still offsets content.
+  const contentY = ignoreBoxProps ? y : y + E.borT + E.padT;
   const contentW = Math.max(0, borderW - padH);
   const definiteContentH = borderH != null ? Math.max(0, borderH - padV) : null;
 
@@ -3572,10 +3626,15 @@ function layoutElement(env, node, S, input) {
   }
 
   if (borderH == null) {
-    borderH = Math.max(0, clampHeightConstraint(S, E, autoContentH + padV, isBorderBox, cbH, vp, remBase));
+    // M579: non-replaced inline — vertical padding/border excluded from the
+    // auto border-box height (content height only, CSS2 §9.4.2).
+    borderH = ignoreBoxProps
+      ? Math.max(0, autoContentH)
+      : Math.max(0, clampHeightConstraint(S, E, autoContentH + padV, isBorderBox, cbH, vp, remBase));
   }
   box.h = borderH;
-  box.contentH = Math.max(0, borderH - padV);
+  // M579: inline auto border-box height already excludes vertical padding.
+  box.contentH = ignoreBoxProps ? Math.max(0, borderH) : Math.max(0, borderH - padV);
 
   // bottom-anchored out-of-flow box: shift the whole subtree to its final y
   if (isOutOfFlow && insetT == null && insetB != null) {
@@ -3585,8 +3644,11 @@ function layoutElement(env, node, S, input) {
   }
 
   const pbW = Math.max(0, box.w - E.borL - E.borR);
-  const pbH = Math.max(0, box.h - E.borT - E.borB);
-  box.paddingBox = [box.x + E.borL, box.y + E.borT, pbW, pbH];
+  // M579: inline vertical border/padding is visual overflow only, so the
+  // padding box tracks the content-height box (no borT offset or borV shrink).
+  const pbH = ignoreBoxProps ? Math.max(0, box.h) : Math.max(0, box.h - E.borT - E.borB);
+  const pbY = ignoreBoxProps ? box.y : box.y + E.borT;
+  box.paddingBox = [box.x + E.borL, pbY, pbW, pbH];
 
   if (frame.pendingAbs.length) {
     for (let i = 0; i < frame.pendingAbs.length; i++) {
