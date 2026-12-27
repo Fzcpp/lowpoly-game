@@ -51,6 +51,7 @@
 import { DIRTY } from '../air-contracts/index.mjs';
 import {
   validateClassToken, parseClassList, datasetKeyToAttrKey, attrKeyToDatasetKey, canonicalAttrName, canonicalSvgTagName,
+  ASCII_WHITESPACE_RE,
 } from './helpers.mjs';
 import { createStyleDeclaration, parseStyleTextToEntries } from './style.mjs';
 import { SVG_NS as _SVG_NS, HTML_NS as _HTML_NS } from './helpers.mjs';
@@ -943,6 +944,31 @@ export class VFragment extends VNode {
   }
 }
 
+// Listed form controls (M649): descendants owned by a <form> ancestor.
+// `form` attribute association and fieldset/legend disabling are not modelled.
+const FORM_LISTED_TAGS = new Set(['button', 'fieldset', 'input', 'object', 'output', 'select', 'textarea']);
+export function formElementsOf(formEl) {
+  const out = [];
+  if (!formEl || formEl.nodeType !== 1) return makeNodeList(out);
+  const walk = (node) => {
+    for (const c of node.childNodes || []) {
+      if (c.nodeType !== 1) {
+        if (c.nodeType === 11) walk(c);
+        continue;
+      }
+      if (FORM_LISTED_TAGS.has(c._tagLower) && (c._tagLower !== 'fieldset' || c !== formEl)) {
+        // Nearest owner form wins; a nested form's controls are not ours.
+        let owner = c.parentNode;
+        while (owner && !(owner.nodeType === 1 && owner._tagLower === 'form')) owner = owner.parentNode;
+        if (owner === formEl) out.push(c);
+      }
+      walk(c);
+    }
+  };
+  walk(formEl);
+  return makeNodeList(out);
+}
+
 /** Shared getElementsByTagNameNS walk (element/document/fragment scopes, M633). */
 export function getElementsByTagNameNSImpl(root, includeRoot, ns, localName) {
   const n = ns == null ? '' : String(ns);
@@ -1139,6 +1165,13 @@ export class VElement extends VNode {
         self._syncClassAttr(DIRTY.CLASS);
       },
       [Symbol.iterator]() { return self._cls[Symbol.iterator](); },
+      // DOMTokenList.supports (M649): only `forced-colors` is modelled; any
+      // other token reports false (never throws for empty/whitespace-only).
+      supports(token) {
+        const t = String(token == null ? '' : token).trim();
+        if (!t || ASCII_WHITESPACE_RE.test(t)) return false;
+        return t === 'forced-colors';
+      },
       toString() { return self._cls.join(' '); },
     }, {
       get(target, prop) {
@@ -1360,6 +1393,18 @@ export class VElement extends VNode {
       this.removeAttribute(localName == null ? '' : String(localName));
     }
   }
+  // `form.elements` (M649): listed controls owned by this <form> (undefined
+  // on other elements by design); `form.length` mirrors its count.
+  get elements() {
+    if (this._tagLower !== 'form') return undefined;
+    return formElementsOf(this);
+  }
+  set elements(_v) {}
+  get length() {
+    if (this._tagLower !== 'form') return undefined;
+    return formElementsOf(this).length;
+  }
+  set length(_v) {}
   toggleAttribute(name, force) {
     const key = this._attrKey(name);
     const has = this._attrs.has(key);

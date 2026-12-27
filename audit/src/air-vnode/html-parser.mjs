@@ -6,7 +6,11 @@
  * SVG 上下文传播与大小写白名单（viewBox/preserveAspectRatio 等属性、linearGradient/clipPath
  * 等标签；foreignObject 子树回到 HTML 上下文）、实体解码、基础容错
  * （未闭合标签在 EOF 自动收口、孤立结束标签忽略、错层结束标签回退到最近匹配）。
- * 不做 HTML5 的隐式关闭规则（如 <p> 嵌套自动闭合），属已知简化边界。
+ * 隐式结束标签（M649，同类标签互斥关闭）：`<li>`/`<dt>`/`<dd>`/`<option>`/
+ * `<optgroup>`/`<td>`/`<th>`/`<tr>`/`<thead>`/`<tbody>`/`<tfoot>` 与开始 `<p>` 的块级
+ * 标签集合在同层出现时自动关闭前一同类元素（扫描栈上最近的同类/上位元素，一并
+ * 关闭其内层；`<button>`/`<a>`/`<caption>`/`<colgroup>` 中不越界搜索）；表格内
+ * stray 内容的 foster parenting 暂不实现（内容仍留在表格内，见 M649 report）。
  *
  * 注意：为避免 nodes.mjs <-> html-parser.mjs 循环依赖下的 TDZ，
  * 本文件维护标签集合的本地副本，不从本文件导出 VOID_TAGS/RAWTEXT_TAGS
@@ -19,6 +23,46 @@ import { canonicalAttrName, canonicalSvgTagName, SVG_NS } from './helpers.mjs';
 const PARSER_VOID_TAGS = new Set([
   'area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta',
   'param', 'source', 'track', 'wbr',
+]);
+// Implied end tags (M649): opening tag -> stack tags it implicitly closes.
+// `p` starts additionally close an open <p> (block-level starters list).
+const P_CLOSING_START_TAGS = new Set([
+  'address', 'article', 'aside', 'blockquote', 'center', 'details', 'dialog',
+  'dir', 'div', 'dl', 'fieldset', 'figcaption', 'figure', 'footer', 'form',
+  'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'header', 'hgroup', 'hr', 'listing',
+  'main', 'menu', 'nav', 'ol', 'p', 'pre', 'section', 'table', 'ul',
+]);
+const P_TAG_SET = new Set(['p']);
+const IMPLIED_CLOSE_ON = new Map([
+  ['li', new Set(['li'])],
+  ['dt', new Set(['dt', 'dd'])],
+  ['dd', new Set(['dt', 'dd'])],
+  ['option', new Set(['option'])],
+  ['optgroup', new Set(['option', 'optgroup'])],
+  ['td', new Set(['td', 'th'])],
+  ['th', new Set(['td', 'th'])],
+  ['tr', new Set(['td', 'th', 'tr'])],
+  ['thead', new Set(['td', 'th', 'tr', 'thead', 'tbody', 'tfoot'])],
+  ['tbody', new Set(['td', 'th', 'tr', 'thead', 'tbody', 'tfoot'])],
+  ['tfoot', new Set(['td', 'th', 'tr', 'thead', 'tbody', 'tfoot'])],
+]);
+// Barriers: the implied-close scan never crosses these. Per-rule sets mirror
+// the spec scopes (list-item scope stops at ul/ol, table scope at table, …);
+// the shared set covers button scope members relevant here.
+const IMPLIED_CLOSE_BARRIERS = new Map([
+  ['li', new Set(['ul', 'ol', 'menu', 'table', 'td', 'th', 'caption', 'button', 'applet', 'marquee', 'object'])],
+  ['dt', new Set(['dl', 'table', 'td', 'th', 'caption', 'button', 'applet', 'marquee', 'object'])],
+  ['dd', new Set(['dl', 'table', 'td', 'th', 'caption', 'button', 'applet', 'marquee', 'object'])],
+  ['option', new Set(['select', 'datalist', 'optgroup', 'table', 'td', 'th', 'caption', 'button'])],
+  ['optgroup', new Set(['select', 'datalist', 'table', 'td', 'th', 'caption', 'button'])],
+  ['td', new Set(['tr', 'table'])],
+  ['th', new Set(['tr', 'table'])],
+  ['tr', new Set(['table'])],
+  ['thead', new Set(['table'])],
+  ['tbody', new Set(['table'])],
+  ['tfoot', new Set(['table'])],
+  // 'p' rule: button scope (button + table-cell/caption scope containers).
+  ['p', new Set(['table', 'td', 'th', 'caption', 'button', 'applet', 'marquee', 'object'])],
 ]);
 const PARSER_RAWTEXT_TAGS = new Set(['script', 'style']);
 const PARSER_RCDATA_TAGS = new Set(['textarea', 'title']);
@@ -161,6 +205,25 @@ export function parseHtmlFragment(html, options = {}) {
   if (ownerDocument) fragment.ownerDocument = ownerDocument;
   const stack = [fragment];
   const top = () => stack[stack.length - 1];
+  // Close the nearest open element whose tag is in `tags` (and everything
+  // above it). The scan stops at the rule's scope barriers so e.g. an `<li>`
+  // start inside a nested list never closes the outer `<li>`. Repeats so a
+  // single start can close a cell and then its row (tr) or a row then its
+  // section (tbody); the loop is bounded by stack depth.
+  const closeImplied = (tags, barriers, repeat) => {
+    for (;;) {
+      let hit = -1;
+      for (let k = stack.length - 1; k >= 1; k--) {
+        const t = stack[k]._tagLower;
+        if (t === 'template') break;
+        if (tags.has(t)) { hit = k; break; }
+        if (barriers && barriers.has(t)) break;
+      }
+      if (hit < 0) return;
+      stack.length = hit;
+      if (!repeat) return;
+    }
+  };
   const currentSvg = () => {
     const t = top();
     if (t && t.nodeType === 1) return t._svgNamespace === true && t._tagLower !== 'foreignobject';
@@ -205,6 +268,12 @@ export function parseHtmlFragment(html, options = {}) {
     }
     if (s[i] === '<' && /[A-Za-z]/.test(s[i + 1] || '')) {
       const parsed = parseStartTag(s, i, currentSvg());
+      // Implied end tags (HTML context only; SVG subtrees keep nesting).
+      if (!parsed.inSvg) {
+        const rivals = IMPLIED_CLOSE_ON.get(parsed.tagLower);
+        if (rivals) closeImplied(rivals, IMPLIED_CLOSE_BARRIERS.get(parsed.tagLower), true);
+        if (P_CLOSING_START_TAGS.has(parsed.tagLower)) closeImplied(P_TAG_SET, IMPLIED_CLOSE_BARRIERS.get('p'), false);
+      }
       const el = makeElement(ownerDocument, parsed.tag, parsed.inSvg);
       for (const [name, value] of parsed.attrs) {
         el.setAttribute(name, value);
