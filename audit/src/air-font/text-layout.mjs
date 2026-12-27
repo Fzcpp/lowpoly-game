@@ -62,6 +62,10 @@ export function isCjkCodePoint(cp) {
     || (cp >= 0x3400 && cp <= 0x4dbf)
     || (cp >= 0x4e00 && cp <= 0x9fff)
     || (cp >= 0xac00 && cp <= 0xd7a3)
+    || (cp >= 0x1100 && cp <= 0x11ff)
+    || (cp >= 0xa960 && cp <= 0xa97f)
+    || (cp >= 0xd7b0 && cp <= 0xd7ff)
+    || (cp >= 0x17000 && cp <= 0x18aff)
     || (cp >= 0xf900 && cp <= 0xfaff)
     || (cp >= 0x1b170 && cp <= 0x1b2fb)
     || (cp >= 0x20000 && cp <= 0x2fa1f)
@@ -90,6 +94,22 @@ function isCombiningOrJoiner(cp) {
     || cp === 0x200d
     || cp === 0x200c
     || cp === 0x00a0;
+}
+
+// Hangul Jamo 音节类（Unicode LB28 简化）：L（音节首）、V（元音）、T（收尾）。
+// 序列内 L·V、(L|V)·T 禁折；仅音节边界（T→L、V→L、L→L、T→V 等）允许折行。
+function jamoClass(cp) {
+  if ((cp >= 0x1100 && cp <= 0x115f) || (cp >= 0xa960 && cp <= 0xa97c)) return 'L';
+  if ((cp >= 0x1160 && cp <= 0x11a7) || (cp >= 0xd7b0 && cp <= 0xd7c6)) return 'V';
+  if ((cp >= 0x11a8 && cp <= 0x11ff) || (cp >= 0xd7cb && cp <= 0xd7fb)) return 'T';
+  return null;
+}
+
+function isHangulSyllableInternal(leftCp, rightCp) {
+  const l = jamoClass(leftCp);
+  const r = jamoClass(rightCp);
+  if (!l || !r) return false;
+  return (l === 'L' && r === 'V') || ((l === 'L' || l === 'V') && r === 'T');
 }
 
 function isHardBreak(cp) {
@@ -287,6 +307,7 @@ function canBreakAtBoundary(items, i, preserveSpaces, nextNonSpaceFrom) {
   if (isProhibitLineStart(right.cp)) return false; // 行首禁则：禁则标点不能成为下一行首字符
   if (isProhibitLineEnd(left.cp)) return false; // 行尾禁则：开括号等不能留在上一行末尾
   if (isCombiningOrJoiner(right.cp)) return false; // 组合记号/变体选择符/ZWJ 不与其基字分离
+  if (isHangulSyllableInternal(left.cp, right.cp)) return false; // Hangul Jamo 音节内（L·V、(L|V)·T）不折行（LB28）
   if (left.cp === 0x200d) return false;
   // 行首禁则闭合标点附着于前字：只有 CJK / 全角闭合标点之后才新建折行机会（如“你好，abc”），
   // 避免把 12:30、don’t、100%done、hello!world 或 URL 协议前缀等 ASCII 词内部切开；
