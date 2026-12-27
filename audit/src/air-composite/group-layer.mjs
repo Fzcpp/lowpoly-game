@@ -435,6 +435,231 @@ export function normalizeBlendHook(gl, blend) {
   return Object.freeze({ factors: Object.freeze(resolved), equation, equationAlpha });
 }
 
+// M1045: cap for auto-derived group layer sizes. Absurd shadow/filter
+// geometry (Infinity/NaN/huge values) collapses to zero reach below, and a
+// finite-but-enormous reach clamps here instead of letting the FBO acquire
+// fail with an opaque pool error. 16384 matches the common WebGL2
+// MAX_TEXTURE_SIZE floor and stays a power of two.
+export const GROUP_LAYER_MAX_DIMENSION = 16384;
+
+function finiteOrZero(value) {
+  const n = Number(value);
+  return Number.isFinite(n) ? n : 0;
+}
+
+function parseCssPxLength(token) {
+  if (typeof token === 'number') return Number.isFinite(token) ? token : null;
+  if (typeof token !== 'string') return null;
+  const m = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(?:px)?$/i.exec(token.trim());
+  if (!m) return null;
+  const n = Number(m[1]);
+  return Number.isFinite(n) ? n : null;
+}
+
+// M1045: one shadow's paint outset beyond its source rect. Outer box/text
+// shadows spread by `abs(spread)` plus `blur/2*3` (= 3 * sigma for the
+// usual sigma = blur/2 convention); drop-shadow()/blur() filters reach
+// `3 * sigma` with sigma = blur/2, matching filter-exec's blur reach.
+// Non-finite geometry reads as zero so a hostile declaration cannot poison
+// the union bounds with NaN/Infinity.
+export function shadowOutsetFor({ offsetX = 0, offsetY = 0, blur = 0, spread = 0 } = {}) {
+  const dx = finiteOrZero(offsetX);
+  const dy = finiteOrZero(offsetY);
+  const b = Math.max(0, finiteOrZero(blur));
+  const reach = (3 * b) / 2 + Math.abs(finiteOrZero(spread)) + Math.hypot(dx, dy);
+  return Number.isFinite(reach) ? reach : GROUP_LAYER_MAX_DIMENSION;
+}
+
+export function filterBlurOutset(blur) {
+  const b = Math.max(0, finiteOrZero(blur));
+  const reach = (3 * b) / 2;
+  return Number.isFinite(reach) ? reach : GROUP_LAYER_MAX_DIMENSION;
+}
+
+// Parse one CSS shadow value (`offsetX offsetY [blur [spread]] [color]` in
+// any order) or a structured `{ offsetX|dx|x, offsetY|dy|y, blur|blurRadius,
+// spread }` object. Returns null when the geometry is unreadable instead
+// of throwing: outset derivation must fail safe, never fail the group.
+export function parseShadowOutsetInput(value) {
+  if (value === null || value === undefined) return null;
+  if (typeof value === 'object' && !Array.isArray(value) && !ArrayBuffer.isView(value)) {
+    const offsetX = value.offsetX !== undefined ? value.offsetX : (value.dx !== undefined ? value.dx : value.x);
+    const offsetY = value.offsetY !== undefined ? value.offsetY : (value.dy !== undefined ? value.dy : value.y);
+    const blur = value.blur !== undefined ? value.blur : value.blurRadius;
+    const spread = value.spread !== undefined ? value.spread : 0;
+    const parsed = {
+      offsetX: parseCssPxLength(offsetX),
+      offsetY: parseCssPxLength(offsetY),
+      blur: parseCssPxLength(blur),
+      spread: parseCssPxLength(spread),
+    };
+    if (parsed.offsetX === null || parsed.offsetY === null) return null;
+    return {
+      offsetX: parsed.offsetX,
+      offsetY: parsed.offsetY,
+      blur: parsed.blur === null ? 0 : Math.max(0, parsed.blur),
+      spread: parsed.spread === null ? 0 : parsed.spread,
+    };
+  }
+  if (typeof value !== 'string') return null;
+  const lengths = [];
+  for (const token of value.trim().split(/\s+/)) {
+    if (token === '') continue;
+    const n = parseCssPxLength(token);
+    if (n !== null) lengths.push(n);
+  }
+  if (lengths.length < 2) return null;
+  return {
+    offsetX: lengths[0],
+    offsetY: lengths[1],
+    blur: lengths.length > 2 ? Math.max(0, lengths[2]) : 0,
+    spread: lengths.length > 3 ? lengths[3] : 0,
+  };
+}
+
+// M1045: union child rects with their shadow/filter outsets. Children are
+// page-space `{ bounds|rect|x/y/width/height|[x,y,w,h], boxShadow,
+// textShadow, filter }` entries (`drop-shadow(...)` / `blur(...)` parsed
+// from filter strings or `{ functions: [{ name: 'drop-shadow', value }] }`
+// descriptors). Unreadable children/shadows contribute only their base
+// rect; the union is floored/ceiled to integers and clamped to
+// GROUP_LAYER_MAX_DIMENSION per axis (anchored at the content origin) so
+// absurd geometry degrades to a large-but-acquirable layer instead of
+// NaN/Infinity sizes. Empty/all-unreadable input yields null.
+export function computeGroupPaintBounds(contentRect, children = []) {
+  const base = normalizePaintRect(contentRect);
+  if (!base) return null;
+  let x0 = base.x;
+  let y0 = base.y;
+  let x1 = base.x + base.width;
+  let y1 = base.y + base.height;
+  const list = Array.isArray(children) ? children : (children === null || children === undefined ? [] : [children]);
+  for (const child of list) {
+    const rect = normalizePaintRect(child);
+    if (!rect) continue;
+    const grow = (g) => {
+      if (!Number.isFinite(g) || g <= 0) return;
+      x0 = Math.min(x0, rect.x - g);
+      y0 = Math.min(y0, rect.y - g);
+      x1 = Math.max(x1, rect.x + rect.width + g);
+      y1 = Math.max(y1, rect.y + rect.height + g);
+    };
+    try {
+      const box = parseShadowOutsetInput(safeField(child, 'boxShadow'));
+      if (box) grow(shadowOutsetFor(box));
+      const text = parseShadowOutsetInput(safeField(child, 'textShadow'));
+      if (text) grow(shadowOutsetFor(text));
+      for (const outset of filterOutsetsFor(child)) grow(outset);
+    } catch {
+      // Hostile child descriptors contribute only the base rects.
+    }
+    x0 = Math.min(x0, rect.x);
+    y0 = Math.min(y0, rect.y);
+    x1 = Math.max(x1, rect.x + rect.width);
+    y1 = Math.max(y1, rect.y + rect.height);
+  }
+  if (![x0, y0, x1, y1].every(Number.isFinite)) return null;
+  const max = GROUP_LAYER_MAX_DIMENSION;
+  const cx0 = Math.max(x0, base.x - max);
+  const cy0 = Math.max(y0, base.y - max);
+  const cx1 = Math.min(x1, base.x + max);
+  const cy1 = Math.min(y1, base.y + max);
+  const ix0 = Math.floor(cx0);
+  const iy0 = Math.floor(cy0);
+  const ix1 = Math.ceil(cx1);
+  const iy1 = Math.ceil(cy1);
+  if (!(ix1 > ix0 && iy1 > iy0)) return null;
+  return { x: ix0, y: iy0, width: ix1 - ix0, height: iy1 - iy0 };
+}
+
+function safeField(obj, key) {
+  try {
+    return obj && typeof obj === 'object' ? obj[key] : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function normalizePaintRect(value) {
+  if (value === null || value === undefined) return null;
+  let raw;
+  try {
+    raw = safeField(value, 'bounds');
+    if (raw === undefined || raw === null) raw = safeField(value, 'rect');
+    if (raw === undefined || raw === null) raw = value;
+    if (Array.isArray(raw) || ArrayBuffer.isView(raw)) {
+      if (raw.length < 4) return null;
+      const [x, y, w, h] = [Number(raw[0]), Number(raw[1]), Number(raw[2]), Number(raw[3])];
+      if (![x, y, w, h].every(Number.isFinite) || w < 0 || h < 0) return null;
+      return { x, y, width: w, height: h };
+    }
+    if (raw && typeof raw === 'object') {
+      const x = Number(raw.x !== undefined ? raw.x : (raw.left !== undefined ? raw.left : 0));
+      const y = Number(raw.y !== undefined ? raw.y : (raw.top !== undefined ? raw.top : 0));
+      const w = Number(raw.width !== undefined ? raw.width : raw.w);
+      const h = Number(raw.height !== undefined ? raw.height : raw.h);
+      if (![x, y, w, h].every(Number.isFinite) || w < 0 || h < 0) return null;
+      return { x, y, width: w, height: h };
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function filterOutsetsFor(child) {
+  const outsets = [];
+  const filter = safeField(child, 'filter');
+  if (filter === null || filter === undefined) return outsets;
+  const walk = (fn) => {
+    if (!fn || typeof fn !== 'object') return;
+    let name;
+    try {
+      name = fn.name;
+    } catch {
+      return;
+    }
+    if (typeof name !== 'string') return;
+    const key = name.trim().toLowerCase();
+    if (key === 'blur') {
+      const b = parseCssPxLength(safeField(fn, 'value'));
+      if (b !== null) outsets.push(filterBlurOutset(b));
+    } else if (key === 'drop-shadow' || key === 'drop_shadow' || key === 'dropshadow') {
+      const shadow = parseShadowOutsetInput(safeField(fn, 'value'));
+      if (shadow) outsets.push(shadowOutsetFor(shadow));
+    }
+  };
+  if (typeof filter === 'string') {
+    const re = /(blur|drop-shadow)\(([^)]*)\)/gi;
+    let m;
+    while ((m = re.exec(filter)) !== null) {
+      walk({ name: m[1], value: m[2].trim() });
+    }
+    return outsets;
+  }
+  if (typeof filter === 'object') {
+    const fns = safeField(filter, 'functions');
+    if (Array.isArray(fns)) {
+      for (const fn of fns) walk(fn);
+    }
+    const shadows = safeField(filter, 'shadows');
+    if (Array.isArray(shadows)) {
+      for (const shadow of shadows) {
+        const parsed = parseShadowOutsetInput(shadow);
+        if (parsed) outsets.push(shadowOutsetFor(parsed));
+      }
+    }
+    const blurPx = safeField(filter, 'blurPx');
+    if (blurPx !== undefined && blurPx !== null) {
+      const b = parseCssPxLength(blurPx);
+      if (b !== null && b > 0 && !(Array.isArray(fns) && fns.some((fn) => fn && typeof fn === 'object' && String(safeField(fn, 'name') || '').trim().toLowerCase() === 'blur'))) {
+        outsets.push(filterBlurOutset(b));
+      }
+    }
+  }
+  return outsets;
+}
+
 function normalizeClipPath(clipPath, width, height) {
   if (clipPath === undefined || clipPath === null) return null;
   if (typeof clipPath === 'object' && !Array.isArray(clipPath) && !ArrayBuffer.isView(clipPath)) {
@@ -1026,6 +1251,7 @@ export function createLayerCompositor(options = {}) {
       quadSizePx: entry.quadSizePx ? entry.quadSizePx.slice() : null,
       radii: entry.radii || [0, 0, 0, 0],
       clipPath: entry.clipPath || null,
+      clipRect: entry.clipRect ? { ...entry.clipRect } : null,
       stencil: entry.stencil || null,
       blendHook: entry.blendHook || null,
       blendId: entry.blendId,
@@ -1508,6 +1734,133 @@ export function createLayerCompositor(options = {}) {
       quadSizePx = [extentRect.width, extentRect.height];
     }
 
+    // M1045: auto-expanded layer bounds. Callers that did not pass an
+    // explicit `extent` may declare child paint outsets (`opts.children`
+    // with boxShadow/textShadow/filter drop-shadow()/blur(), or the
+    // group's own `opts.filter` blur/drop-shadow) so the layer FBO covers
+    // the full halo instead of hard-clipping at the parent border-box.
+    // `opts.clipRect` (ancestor overflow / element clip) still bounds the
+    // visible composite: it only narrows the backing layer, never widens
+    // it beyond the declared paint bounds. Explicit `extent` always wins.
+    let paintBounds = layerRect;
+    let clipRectBounds = null;
+    {
+      let sawSources = false;
+      const childList = opts.children;
+      if (childList !== undefined && childList !== null) sawSources = true;
+      // The group's own filter counts even when normalizeGroupFilter
+      // collapses a drop-shadow-only chain to `null` (no colour step):
+      // the shadow geometry still paints past the border-box.
+      if (opts.filter !== undefined && opts.filter !== null) {
+        const ownOutsets = typeof opts.filter === 'string'
+          ? filterOutsetsFor({ filter: opts.filter })
+          : filterOutsetsFor({ filter: opts.filter });
+        if (ownOutsets.length > 0) sawSources = true;
+      }
+      if (groupFilter !== null && groupFilter.blurPx > 0) sawSources = true;
+      if (Array.isArray(groupFilter && groupFilter.functions)
+        && groupFilter.functions.some((fn) => fn && (fn.name === 'blur' || fn.name === 'drop-shadow'))) sawSources = true;
+      const rawClip = opts.clipRect !== undefined ? opts.clipRect : opts.clip;
+      if (rawClip !== undefined && rawClip !== null) {
+        sawSources = true;
+        const clip = normalizePaintRect(rawClip);
+        if (!clip) {
+          throw new RangeError('beginGroup: clipRect must be a finite [x, y, width, height] rect');
+        }
+        clipRectBounds = {
+          x: Math.floor(clip.x), y: Math.floor(clip.y),
+          width: Math.ceil(clip.width), height: Math.ceil(clip.height),
+        };
+        if (clipRectBounds.width <= 0 || clipRectBounds.height <= 0) {
+          throw new RangeError('beginGroup: clipRect width/height must be > 0');
+        }
+      }
+      if (sawSources && !hasExtent && !hasContentOffset) {
+        const children = [];
+        if (Array.isArray(childList)) children.push(...childList);
+        else if (childList !== undefined && childList !== null) children.push(childList);
+        if (groupFilter !== null || (opts.filter !== undefined && opts.filter !== null)) {
+          const own = { bounds: [rect.x, rect.y, rect.width, rect.height], filter: opts.filter };
+          children.push(own);
+        }
+        let expanded = computeGroupPaintBounds(
+          { x: rect.x, y: rect.y, width: rect.width, height: rect.height },
+          children,
+        );
+        if (expanded === null) {
+          expanded = paintBounds === layerRect
+            ? { x: rect.x, y: rect.y, width: rect.width, height: rect.height }
+            : { ...layerRect };
+        }
+        if (clipRectBounds) {
+          const ix0 = Math.max(expanded.x, clipRectBounds.x);
+          const iy0 = Math.max(expanded.y, clipRectBounds.y);
+          const ix1 = Math.min(expanded.x + expanded.width, clipRectBounds.x + clipRectBounds.width);
+          const iy1 = Math.min(expanded.y + expanded.height, clipRectBounds.y + clipRectBounds.height);
+          if (!(ix1 > ix0 && iy1 > iy0)) {
+            throw new RangeError(
+              `beginGroup: clipRect [${clipRectBounds.x}, ${clipRectBounds.y}, ${clipRectBounds.width}, ${clipRectBounds.height}] does not intersect group paint bounds [${expanded.x}, ${expanded.y}, ${expanded.width}, ${expanded.height}]`,
+            );
+          }
+          expanded = { x: ix0, y: iy0, width: ix1 - ix0, height: iy1 - iy0 };
+        }
+        // The expanded layer is a backing store, not the visible region:
+        // keep the full halo even where it spills past the root viewport
+        // (the parent attachment clips at composite time). Only the
+        // explicit clipRect above narrows it. Clamping to the viewport
+        // here would hard-clip the halo at the frame edge exactly like
+        // the border-box clip this expansion exists to remove.
+        paintBounds = expanded;
+      }
+      const differs = paintBounds.x !== rect.x || paintBounds.y !== rect.y
+        || paintBounds.width !== rect.width || paintBounds.height !== rect.height;
+      if (differs && paintBounds.width > 0 && paintBounds.height > 0) {
+        let offX = rect.x - paintBounds.x;
+        let offY = rect.y - paintBounds.y;
+        const fits = (px, py, pw, ph, ox, oy) => ox >= 0 && oy >= 0 && ox + pw <= px + 0.5 && oy + ph <= py + 0.5;
+        if (!fits(paintBounds.width, paintBounds.height, rect.width, rect.height, offX, offY)) {
+          // Clip/viewport clamping cut into the content rect: fall back to
+          // the clamped paint union when the content still fits there,
+          // otherwise keep the legacy single-rect layer (the clip then
+          // bounds only via the host's own scissor/stencil, never by
+          // shrinking the backing store below the content).
+          const union = computeGroupPaintBounds(
+            { x: rect.x, y: rect.y, width: rect.width, height: rect.height },
+            [],
+          );
+          let adopted = null;
+          if (union) {
+            const ox = rect.x - union.x;
+            const oy = rect.y - union.y;
+            if (fits(union.width, union.height, rect.width, rect.height, ox, oy)) {
+              adopted = { x: union.x, y: union.y, width: union.width, height: union.height };
+              offX = ox;
+              offY = oy;
+            }
+          }
+          if (adopted) {
+            paintBounds = adopted;
+          } else {
+            paintBounds = { x: rect.x, y: rect.y, width: rect.width, height: rect.height };
+            offX = 0;
+            offY = 0;
+          }
+        }
+        if (!fits(paintBounds.width, paintBounds.height, rect.width, rect.height, offX, offY)) {
+          throw new RangeError(
+            `beginGroup: content rect [${rect.x}, ${rect.y}, ${rect.width}, ${rect.height}] does not fit inside expanded layer [${paintBounds.x}, ${paintBounds.y}, ${paintBounds.width}, ${paintBounds.height}]`,
+          );
+        }
+        const stillDiffers = paintBounds.x !== rect.x || paintBounds.y !== rect.y
+          || paintBounds.width !== rect.width || paintBounds.height !== rect.height;
+        if (stillDiffers) {
+          layerRect = paintBounds;
+          contentOffsetPx = [offX, offY];
+          quadSizePx = [paintBounds.width, paintBounds.height];
+        }
+      }
+    }
+
     // Page coordinates map into the layer FBO through a negative-offset viewport (docs/03 6.2):
     // layer-local x = pageX - rect.x, layer-local y (GL, bottom-up) = rect.y + rect.height - pageY.
     // With an extended quad the negative offset anchors on the EXTENT origin so
@@ -1543,6 +1896,7 @@ export function createLayerCompositor(options = {}) {
         localMatrix,
         bounds: opts.bounds !== undefined ? opts.bounds : null,
         extent: hasExtent ? opts.extent : null,
+        clipRect: clipRectBounds ? { ...clipRectBounds } : null,
         rect: { x: rect.x, y: rect.y, width: rect.width, height: rect.height },
         layerRect: { x: layerRect.x, y: layerRect.y, width: layerRect.width, height: layerRect.height },
         contentOffsetPx,
@@ -1744,6 +2098,7 @@ export function createLayerCompositor(options = {}) {
       layerRect: entry.layerRect ? { ...entry.layerRect } : { ...entry.rect },
       contentOffsetPx: entry.contentOffsetPx ? entry.contentOffsetPx.slice() : [0, 0],
       quadSizePx: entry.quadSizePx ? entry.quadSizePx.slice() : null,
+      clipRect: entry.clipRect ? { ...entry.clipRect } : null,
       slotId: entry.slotId,
       parentGroupId: entry.parentGroupId,
       isolated: Boolean(entry.isolated),
