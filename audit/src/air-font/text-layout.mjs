@@ -275,6 +275,14 @@ function isEmojiCodePoint(cp) {
     || (cp >= 0x2300 && cp <= 0x23ff);
 }
 
+function isRegionalIndicator(cp) {
+  return cp >= 0x1f1e6 && cp <= 0x1f1ff;
+}
+
+function isEmojiModifier(cp) {
+  return cp >= 0x1f3fb && cp <= 0x1f3ff;
+}
+
 // CJK / 全角标点（，。、；：！？）】』」》｝］｡｣ 等）；ASCII `,.;:!?)]}%` 与西文弯引号/省略号不在此列
 function isCjkPunctuationCodePoint(cp) {
   return (cp >= 0x3000 && cp <= 0x303f)
@@ -307,6 +315,14 @@ function canBreakAtBoundary(items, i, preserveSpaces, nextNonSpaceFrom) {
   if (isProhibitLineStart(right.cp)) return false; // 行首禁则：禁则标点不能成为下一行首字符
   if (isProhibitLineEnd(left.cp)) return false; // 行尾禁则：开括号等不能留在上一行末尾
   if (isCombiningOrJoiner(right.cp)) return false; // 组合记号/变体选择符/ZWJ 不与其基字分离
+  if (isEmojiModifier(right.cp)) return false; // 肤色修饰符不与其 emoji 基字分离（UAX #29 GB10a）
+  // 区域指示符成对构成国旗（UAX #29 GB12/13）：偶数个 RI 看到奇数个已配对 RI 时禁折，
+  // 避免把一对国旗从中间切开（odd RI 数时下一个 RI 必须与前一 RI 同行）。
+  if (isRegionalIndicator(left.cp) && isRegionalIndicator(right.cp)) {
+    let riRun = 0;
+    for (let k = i; k >= 0 && isRegionalIndicator(items[k].cp); k -= 1) riRun += 1;
+    if (riRun % 2 === 1) return false;
+  }
   if (isHangulSyllableInternal(left.cp, right.cp)) return false; // Hangul Jamo 音节内（L·V、(L|V)·T）不折行（LB28）
   if (left.cp === 0x200d) return false;
   // 行首禁则闭合标点附着于前字：只有 CJK / 全角闭合标点之后才新建折行机会（如“你好，abc”），

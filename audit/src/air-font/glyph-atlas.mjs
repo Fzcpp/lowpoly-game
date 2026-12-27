@@ -202,7 +202,8 @@ function createBlankShelfState(pad) {
 }
 
 // 与 M519 browser-glyph-rasterizer 的 normalizeFontDescriptor 保持同口径：
-// family 必填非空字符串（缺省 'font'）、weight 取正数否则 400、style 非空字符串否则 'normal'、sizePx 缺省 16。
+// family 必填非空字符串（缺省 'font'，首尾空白裁掉，与 bake 侧 normalizeFamily 同口径）、
+// weight 取正数否则 400、style 非空字符串否则 'normal'、sizePx 缺省 16。
 function normalizeAtlasWeight(value) {
   if (typeof value === 'string') {
     const w = value.trim().toLowerCase();
@@ -220,7 +221,7 @@ function fontFields(font) {
   const f = font && typeof font === 'object' ? font : {};
   const rawFamily = f.family !== undefined && f.family !== null && f.family !== '' ? f.family
     : (f.fontFamily !== undefined && f.fontFamily !== null && f.fontFamily !== '' ? f.fontFamily : 'font');
-  const family = String(rawFamily);
+  const family = String(rawFamily).trim() || 'font';
   const weight = normalizeAtlasWeight(f.weight);
   const style = typeof f.style === 'string' && f.style.trim()
     ? f.style.trim().toLowerCase().split(/\s+/)[0]
@@ -1006,13 +1007,18 @@ export function emitGlyphQuads(options = {}) {
         // exactly like atlas-plan selectPhase. The quad geometry itself is
         // unchanged: the baked phase cell already carries its pen offset.
         let glyphPhase;
-        if (fourPhase && font && typeof font === 'object') {
+        if (fourPhase) {
           const penForPhase = g.penX !== undefined && Number.isFinite(Number(g.penX))
             ? Number(g.penX)
             : (g.x !== undefined ? Number(g.x) : 0);
           glyphPhase = phaseForPenX(penForPhase);
         }
-        info = findGlyphForCodePoint(atlas, g, cp, font, glyphPhase);
+        // Phase mode with fallbackFonts but no primary font: the bare-codepoint
+        // lookup would return an arbitrary phase variant, so go straight to the
+        // exact-phase fallback chain instead.
+        info = (glyphPhase !== undefined && !font && Array.isArray(fallbackFonts) && fallbackFonts.length > 0)
+          ? null
+          : findGlyphForCodePoint(atlas, g, cp, font, glyphPhase);
         // 加法式回退：主 font 未命中时依次尝试 fallbackFonts（精确 key 命中优先，仍不回退裸 codePoint）
         if (!info && Array.isArray(fallbackFonts)) {
           for (const rawFb of fallbackFonts) {
