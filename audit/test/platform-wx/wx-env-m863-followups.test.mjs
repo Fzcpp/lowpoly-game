@@ -129,3 +129,93 @@ test('M863 setLineDash ignores negative segments', () => {
   ctx.setLineDash([3]);
   assert.deepEqual(ctx.getLineDash(), [3]);
 });
+
+// M863 fix-pass (post-review hardening of the wave21 delta): mkdir used to
+// create directories inside the read-only package subtree on both faces,
+// materializing writable topology in a namespace whose files refuse writes.
+// mkdir into (or as) a package-subtree path must refuse PACKAGE_READONLY
+// pre-mutation, while sibling directories under a package ancestor stay
+// creatable.
+test('M863 mkdir refuses to create directories inside the package subtree', () => {
+  const { wx } = createWxEnv({ packageFiles: ['games/audit-smoke/game.js'] });
+  const fsm = wx.getFileSystemManager();
+  assert.throws(() => fsm.mkdirSync('games/audit-smoke/sub'),
+    (e) => e.errCode === 'WX_SHIM_PACKAGE_READONLY' && e.message.startsWith('mkdirSync:fail '));
+  assert.throws(() => fsm.mkdirSync('games/audit-smoke/deep/nest', { recursive: true }),
+    (e) => e.errCode === 'WX_SHIM_PACKAGE_READONLY');
+  const seen = { fail: null };
+  fsm.mkdir({ dirPath: 'games/audit-smoke/sub2', fail: (e) => { seen.fail = e; } });
+  assert.equal(seen.fail.errCode, 'WX_SHIM_PACKAGE_READONLY');
+  assert.throws(() => fsm.statSync('games/audit-smoke/sub'),
+    (e) => e.errCode === 'WX_SHIM_FILE_NOT_FOUND', 'refused mkdir created nothing');
+  // sibling dirs under a package ancestor are not package-subtree paths
+  fsm.mkdirSync('games/manual');
+  assert.equal(fsm.statSync('games/manual').isDirectory, true);
+});
+
+// M863 fix-pass: directory-vs-file confusion on the remaining faces.
+// unlink/readFile/getFileInfo on an existing DIRECTORY used to report
+// FILE_NOT_FOUND (as if missing); truncate/saveFile of a brand-new path
+// inside the package subtree used to report FILE_NOT_FOUND instead of the
+// package-readonly refusal the write/append faces give. All faces must
+// name the real cause and leave the directory/file untouched.
+test('M863 unlink/readFile/getFileInfo/truncate/saveFile name directory and package causes', () => {
+  const { wx } = createWxEnv({ packageFiles: ['games/audit-smoke/game.js'] });
+  const fsm = wx.getFileSystemManager();
+  fsm.mkdirSync('adir');
+  assert.throws(() => fsm.unlinkSync('adir'),
+    (e) => e.errCode === 'WX_SHIM_IS_DIRECTORY' && e.message.startsWith('unlinkSync:fail '));
+  assert.throws(() => fsm.readFileSync('adir'),
+    (e) => e.errCode === 'WX_SHIM_IS_DIRECTORY' && e.message.startsWith('readFileSync:fail '));
+  assert.throws(() => fsm.getFileInfoSync('adir'),
+    (e) => e.errCode === 'WX_SHIM_IS_DIRECTORY' && e.message.startsWith('getFileInfoSync:fail '));
+  assert.throws(() => fsm.saveFileSync('adir'),
+    (e) => e.errCode === 'WX_SHIM_IS_DIRECTORY' && e.message.startsWith('saveFileSync:fail '));
+  const seen = { fail: null };
+  fsm.unlink({ filePath: 'adir', fail: (e) => { seen.fail = e; } });
+  assert.equal(seen.fail.errCode, 'WX_SHIM_IS_DIRECTORY');
+  assert.equal(fsm.statSync('adir').isDirectory, true, 'directory untouched by refused unlink');
+  // brand-new paths inside the package subtree: package cause, not missing
+  assert.throws(() => fsm.truncateSync('games/audit-smoke/new.js', 0),
+    (e) => e.errCode === 'WX_SHIM_PACKAGE_READONLY' && e.message.startsWith('truncateSync:fail '));
+  assert.throws(() => fsm.saveFileSync('games/audit-smoke/new.js'),
+    (e) => e.errCode === 'WX_SHIM_PACKAGE_READONLY' && e.message.startsWith('saveFileSync:fail '));
+});
+
+// M863 fix-pass: normalizePath previously kept 'a//b', 'a/./b', 'a/../a/b'
+// and trailing-slash spellings as DISTINCT keys, so every package guard
+// (exact membership + subtree prefix) could be bypassed by respelling the
+// guarded path: writeFileSync('games//audit-smoke/game.js') overwrote the
+// package slot under a second key, appendFileSync('games/./...') appended
+// to dual-seeded package bytes, and unlinkSync('games//...') deleted the
+// seeded entry. Paths now collapse lexically (clamped at the root, scheme
+// pins preserved), so all spellings hit the same slot and the same guard.
+test('M863 path spellings (//, /./, /../, trailing /) cannot bypass package guards', () => {
+  const { wx } = createWxEnv({
+    files: { 'games/audit-smoke/game.js': 'PKGBYTES' },
+    packageFiles: ['games/audit-smoke/game.js'],
+  });
+  const fsm = wx.getFileSystemManager();
+  for (const alias of [
+    'games//audit-smoke/game.js',
+    'games/./audit-smoke/game.js',
+    'games/audit-smoke/../audit-smoke/game.js',
+    'games/audit-smoke/game.js/',
+  ]) {
+    assert.throws(() => fsm.writeFileSync(alias, 'HACK'),
+      (e) => e.errCode === 'WX_SHIM_PACKAGE_READONLY', alias);
+    assert.throws(() => fsm.appendFileSync(alias, 'HACK'),
+      (e) => e.errCode === 'WX_SHIM_PACKAGE_READONLY', alias);
+    assert.throws(() => fsm.unlinkSync(alias),
+      (e) => e.errCode === 'WX_SHIM_PACKAGE_READONLY', alias);
+  }
+  assert.equal(fsm.readFileSync('games/audit-smoke/game.js', 'utf8'), 'PKGBYTES', 'package bytes survive every alias write/append/unlink');
+  // readback aliases resolve to the same slot
+  assert.equal(fsm.readFileSync('games//audit-smoke/game.js', 'utf8'), 'PKGBYTES');
+  assert.equal(fsm.statSync('games/audit-smoke/').isDirectory, true);
+  // new files inside the package tree stay refused under alias spellings
+  assert.throws(() => fsm.writeFileSync('games/audit-smoke//evil.js', 'x'),
+    (e) => e.errCode === 'WX_SHIM_PACKAGE_READONLY');
+  assert.throws(() => fsm.writeFileSync('games/audit-smoke/../audit-smoke/evil.js', 'x'),
+    (e) => e.errCode === 'WX_SHIM_PACKAGE_READONLY');
+});

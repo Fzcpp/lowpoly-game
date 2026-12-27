@@ -239,7 +239,43 @@ function validateSystemInfo(info, label) {
 function normalizePath(p) {
   let s = String(p).replace(/\\/g, '/');
   while (s.startsWith('./')) s = s.slice(2);
-  return s;
+  if (s === '') return '';
+  // M863: collapse redundant separators and '.' segments, and resolve '..'
+  // lexically (clamped at the root) so a package-subtree guard cannot be
+  // bypassed through 'a//b', 'a/./b' or 'a/../a/b' spellings of a guarded
+  // path. A leading '/' (absolute spelling) and a 'wxfile://' scheme pin
+  // are preserved verbatim: absolute inputs stay absolute roots here.
+  const isAbs = s.startsWith('/');
+  const parts = s.split('/');
+  const out = [];
+  for (const part of parts) {
+    if (part === '' || part === '.') continue;
+    if (part === '..') {
+      if (out.length > 0 && out[out.length - 1] !== '..') out.pop();
+      else if (!isAbs) out.push('..');
+      continue;
+    }
+    out.push(part);
+  }
+  let joined = out.join('/');
+  if (isAbs) joined = '/' + joined;
+  // scheme pins such as wxfile://usr survive: the empty segment between
+  // the slashes is dropped above, so re-stamp the '://' separator.
+  const schemeAt = s.indexOf('://');
+  if (schemeAt > 0 && /^[A-Za-z][A-Za-z0-9+.-]*$/.test(s.slice(0, schemeAt))) {
+    const head = s.slice(0, schemeAt + 3);
+    const rest = s.slice(schemeAt + 3).split('/').filter((seg) => seg !== '' && seg !== '.');
+    const tail = [];
+    for (const seg of rest) {
+      if (seg === '..') {
+        if (tail.length > 0) tail.pop();
+        else tail.push('..');
+      } else tail.push(seg);
+    }
+    joined = head + tail.join('/');
+    if (tail.length === 0) joined = head;
+  }
+  return joined === '' && !isAbs ? '.' : joined;
 }
 
 function dirnamePosix(p) {
@@ -702,7 +738,7 @@ class ShimFileSystem {
       if (typeof off !== 'number' || !Number.isInteger(off) || off < 0) {
         throw coreErr(`offset must be a non-negative integer, got ${String(offset)}`, 'WX_SHIM_INVALID_ARGUMENT');
       }
-      if (self._packageFiles.has(p)) throw coreErr(`cannot truncate package file ${p}`, 'WX_SHIM_PACKAGE_READONLY');
+      if (self._packageFiles.has(p) || isPackageSubtree(p)) throw coreErr(`cannot truncate package file ${p}`, 'WX_SHIM_PACKAGE_READONLY');
       // M863: truncating a directory must not silently materialize it as a file.
       if (self._dirs.has(p)) throw coreErr(`cannot truncate directory ${p}`, 'WX_SHIM_IS_DIRECTORY');
       const hit = lookupWritableFile(p);
@@ -726,7 +762,8 @@ class ShimFileSystem {
       self._dirs.delete(p);
     };
     const saveEntryCore = (tempP) => {
-      if (self._packageFiles.has(tempP)) throw coreErr(`cannot save package file ${tempP}`, 'WX_SHIM_PACKAGE_READONLY');
+      if (self._packageFiles.has(tempP) || isPackageSubtree(tempP)) throw coreErr(`cannot save package file ${tempP}`, 'WX_SHIM_PACKAGE_READONLY');
+      if (self._dirs.has(tempP)) throw coreErr(`cannot save directory ${tempP}`, 'WX_SHIM_IS_DIRECTORY');
       const hit = lookupWritableFile(tempP);
       const saved = `${self._userDataPath}/${basenamePosix(tempP)}`;
       self._files.set(normalizePath(saved), toUint8Array(hit.value).slice());
@@ -740,6 +777,7 @@ class ShimFileSystem {
         try {
           assertFsPath(o.filePath, 'readFile');
           const p = normalizePath(o.filePath);
+          if (self._dirs.has(p)) return done(cb, fsError('readFile', `cannot read directory ${p}`, 'WX_SHIM_IS_DIRECTORY'));
           const hit = self._lookup(p);
           if (!hit.found) return done(cb, fsError('readFile', `no such file ${p}`, 'WX_SHIM_FILE_NOT_FOUND'));
           if (hit.packageOnly) return done(cb, fsError('readFile', `package file ${p} is read-only via packageFiles; seed files map to read bytes`, 'WX_SHIM_PACKAGE_READONLY'));
@@ -751,6 +789,7 @@ class ShimFileSystem {
       readFileSync(filePath, encoding) {
         assertFsPath(filePath, 'readFileSync');
         const p = normalizePath(filePath);
+        if (self._dirs.has(p)) throw Object.assign(new Error(`readFileSync:fail cannot read directory ${p}`), { errCode: 'WX_SHIM_IS_DIRECTORY' });
         const hit = self._lookup(p);
         if (!hit.found) throw Object.assign(new Error(`readFileSync:fail no such file ${p}`), { errCode: 'WX_SHIM_FILE_NOT_FOUND' });
         if (hit.packageOnly) throw Object.assign(new Error(`readFileSync:fail package file ${p} has no seeded bytes`), { errCode: 'WX_SHIM_PACKAGE_READONLY' });
@@ -804,6 +843,7 @@ class ShimFileSystem {
         try {
           assertFsPath(o.dirPath, 'mkdir');
           const p = normalizePath(o.dirPath);
+          if (isPackageSubtree(p)) return done(cb, fsError('mkdir', `cannot create directory in package directory ${p}`, 'WX_SHIM_PACKAGE_READONLY'));
           if (self._dirs.has(p) || self._files.has(p)) {
             if (o.recursive !== true) return done(cb, fsError('mkdir', `directory already exists ${p}`, 'WX_SHIM_DIR_EXISTS'));
           }
@@ -839,6 +879,7 @@ class ShimFileSystem {
       mkdirSync(dirPath, opts) {
         assertFsPath(dirPath, 'mkdirSync');
         const p = normalizePath(dirPath);
+        if (isPackageSubtree(p)) throw syncFail('mkdirSync', coreErr(`cannot create directory in package directory ${p}`, 'WX_SHIM_PACKAGE_READONLY'));
         const recursive = isRecursiveOpt(opts);
         if ((self._dirs.has(p) || self._files.has(p)) && !recursive) {
           throw syncFail('mkdirSync', coreErr(`directory already exists ${p}`, 'WX_SHIM_DIR_EXISTS'));
@@ -859,6 +900,7 @@ class ShimFileSystem {
           assertFsPath(o.filePath, 'unlink');
           const p = normalizePath(o.filePath);
           if (self._packageFiles.has(p)) return done(cb, fsError('unlink', `cannot unlink package file ${p}`, 'WX_SHIM_PACKAGE_READONLY'));
+          if (self._dirs.has(p)) return done(cb, fsError('unlink', `cannot unlink directory ${p}`, 'WX_SHIM_IS_DIRECTORY'));
           if (!self._files.delete(p)) return done(cb, fsError('unlink', `no such file ${p}`, 'WX_SHIM_FILE_NOT_FOUND'));
           return done(cb, null, { errMsg: 'unlink:ok' });
         } catch (e) { return done(cb, fsError('unlink', e.message, e.code || 1)); }
@@ -867,6 +909,7 @@ class ShimFileSystem {
         assertFsPath(filePath, 'unlinkSync');
         const p = normalizePath(filePath);
         if (self._packageFiles.has(p)) throw Object.assign(new Error(`unlinkSync:fail cannot unlink package file ${p}`), { errCode: 'WX_SHIM_PACKAGE_READONLY' });
+        if (self._dirs.has(p)) throw Object.assign(new Error(`unlinkSync:fail cannot unlink directory ${p}`), { errCode: 'WX_SHIM_IS_DIRECTORY' });
         if (!self._files.delete(p)) throw Object.assign(new Error(`unlinkSync:fail no such file ${p}`), { errCode: 'WX_SHIM_FILE_NOT_FOUND' });
       },
       readdir(opts) {
@@ -995,6 +1038,7 @@ class ShimFileSystem {
         const o = isPlainObject(opts) ? opts : {};
         const cb = callbacks(o, 'getFileInfo');
         const p = normalizePath(String(o.filePath || ''));
+        if (self._dirs.has(p)) return done(cb, fsError('getFileInfo', `cannot get file info for directory ${p}`, 'WX_SHIM_IS_DIRECTORY'));
         const hit = self._lookup(p);
         if (!hit.found) return done(cb, fsError('getFileInfo', `no such file ${p}`, 'WX_SHIM_FILE_NOT_FOUND'));
         const size = hit.packageOnly ? 0 : toUint8Array(hit.value).byteLength;
@@ -1003,6 +1047,7 @@ class ShimFileSystem {
       getFileInfoSync(filePath) {
         assertFsPath(filePath, 'getFileInfoSync');
         const p = normalizePath(filePath);
+        if (self._dirs.has(p)) throw Object.assign(new Error(`getFileInfoSync:fail cannot get file info for directory ${p}`), { errCode: 'WX_SHIM_IS_DIRECTORY' });
         const hit = self._lookup(p);
         if (!hit.found) throw Object.assign(new Error(`getFileInfoSync:fail no such file ${p}`), { errCode: 'WX_SHIM_FILE_NOT_FOUND' });
         const size = hit.packageOnly ? 0 : toUint8Array(hit.value).byteLength;
