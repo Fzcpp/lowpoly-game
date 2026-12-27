@@ -14,6 +14,17 @@
  * forward to an injected native observer), console proxy and the script runner.
  * No host DOM globals, no dynamic code generation and no node: imports are
  * used in this module.
+ *
+ * Computed styles (M903): `window.getComputedStyle(element, pseudoElement?)`
+ * is backed by the air-style resolver cascade through the computed-style
+ * service (see computed-style.mjs for the full contract). The service owns a
+ * resolver fed from document `<style>` elements plus injected `cssTexts` in
+ * bare-host mode, or borrows an injected `styleResolver` (assembly mode,
+ * optionally with a `mapComputedNode` live-to-assembly mapper). The host
+ * handle exposes `getComputedStyle`, `computedStyleService`,
+ * `attachStyleResolver` and `setComputedCssTexts` so air-web-boot can
+ * late-bind the assembly resolver once it exists; the borrowed resolver is
+ * never replaced by the service.
  */
 import { VEvent, addListener as addWindowListener, removeListener as removeWindowListener, dispatchTo as dispatchWindowTo } from '../air-vnode/events.mjs';
 import { VCustomEvent, VErrorEvent, bindWindowEventTarget } from './events.mjs';
@@ -26,6 +37,7 @@ import { createHostConsole } from './console.mjs';
 import { createScriptRunner } from './scripts.mjs';
 import { VURLSearchParams } from './url.mjs';
 import { createResizeObserverService } from './resize-observer.mjs';
+import { createComputedStyleService } from './computed-style.mjs';
 
 const NAVIGATOR_DEFAULTS = Object.freeze({
   userAgent: 'AirWebHost/1.0',
@@ -276,6 +288,43 @@ export function createAirWebHost(options = {}) {
     },
   });
   const ResizeObserverCtor = resizeObserverService.ResizeObserver;
+
+  // M903: computed-style service. Borrowed mode wins when the caller injects
+  // a resolver (`options.styleResolver` or `env.styleResolver`); the mapper
+  // (`options.mapComputedNode` or `env.mapComputedNode`) translates live
+  // nodes to assembly nodes. `options.cssTexts` / `env.cssTexts` feed the
+  // owned resolver in bare-host mode. An injected `options.getComputedStyle`
+  // / `env.getComputedStyle` hook wins over the built-in service entirely
+  // (host style getter hook contract), while the service stays available on
+  // the handle for direct use.
+  const injectedComputedHook = typeof options.getComputedStyle === 'function'
+    ? options.getComputedStyle
+    : (env.getComputedStyle && typeof env.getComputedStyle === 'function'
+      ? env.getComputedStyle
+      : null);
+  const borrowedStyleResolver = options.styleResolver && typeof options.styleResolver === 'object'
+    ? options.styleResolver
+    : (env.styleResolver && typeof env.styleResolver === 'object' ? env.styleResolver : null);
+  const borrowedNodeMapper = typeof options.mapComputedNode === 'function'
+    ? options.mapComputedNode
+    : (env.mapComputedNode && typeof env.mapComputedNode === 'function'
+      ? env.mapComputedNode
+      : null);
+  const computedCssTexts = Array.isArray(options.cssTexts)
+    ? options.cssTexts
+    : (Array.isArray(env.cssTexts) ? env.cssTexts : []);
+  const computedStyleService = createComputedStyleService({
+    doc,
+    getViewport: getViewportCopy,
+    resolver: borrowedStyleResolver,
+    mapNode: borrowedNodeMapper,
+    cssTexts: computedCssTexts,
+    uaDefaults: options.uaDefaults,
+  });
+  function hostGetComputedStyle(element, pseudoElement) {
+    if (injectedComputedHook) return injectedComputedHook(element, pseudoElement);
+    return computedStyleService.getComputedStyle(element, pseudoElement);
+  }
 
   function makeEvent(type, init) {
     const eventOptions = init && typeof init === 'object' ? init : {};
@@ -614,6 +663,7 @@ export function createAirWebHost(options = {}) {
   win.sessionStorage = sessionStorage;
   win.URLSearchParams = URLSearchParamsCtor;
   win.matchMedia = matchMediaFn;
+  win.getComputedStyle = hostGetComputedStyle;
   win.setTimeout = timerService.setTimeout;
   win.clearTimeout = timerService.clearTimeout;
   win.setInterval = timerService.setInterval;
@@ -771,6 +821,7 @@ export function createAirWebHost(options = {}) {
     disposed = true;
     try { timerService.dispose(); } catch { /* ignore */ }
     try { mediaTracker.clear(); } catch { /* ignore */ }
+    try { computedStyleService.dispose(); } catch { /* ignore */ }
     try { resizeObserverService.dispose(); } catch { /* ignore */ }
     if (doc._eventErrorHandler === docEventErrorHandler) {
       doc._eventErrorHandler = previousEventErrorHandler === undefined ? null : previousEventErrorHandler;
@@ -792,6 +843,11 @@ export function createAirWebHost(options = {}) {
     URLSearchParams: URLSearchParamsCtor,
     ResizeObserver: ResizeObserverCtor,
     matchMedia: matchMediaFn,
+    getComputedStyle: hostGetComputedStyle,
+    computedStyleService,
+    attachStyleResolver: (resolver, mapper) => computedStyleService.attachResolver(resolver, mapper),
+    detachStyleResolver: () => computedStyleService.detachResolver(),
+    setComputedCssTexts: (texts) => computedStyleService.setCssTexts(texts),
     setTimeout: timerService.setTimeout,
     clearTimeout: timerService.clearTimeout,
     setInterval: timerService.setInterval,

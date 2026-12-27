@@ -1,4 +1,10 @@
 export { createAirWebHost } from './host.mjs';
+export {
+  COMPUTED_STYLE_INITIAL_VALUES,
+  COMPUTED_STYLE_PROPERTIES,
+  ComputedStyleSnapshot,
+  createComputedStyleService,
+} from './computed-style.mjs';
 export { defaultBaseHref, parseUrl, resolveUrl, VURLSearchParams } from './url.mjs';
 export { createLocation } from './location.mjs';
 export { createHistory } from './history.mjs';
