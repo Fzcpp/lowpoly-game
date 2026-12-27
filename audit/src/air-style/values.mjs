@@ -16,6 +16,7 @@
  */
 
 import { UNIT } from '../air-contracts/style-contract.mjs';
+import { isEasingToken, resolveEasing } from '../transition/easing.mjs';
 
 export const VAR_MAX_DEPTH = 10;
 
@@ -3110,4 +3111,479 @@ function parseKeyframeDeclarations(text) {
     declarations[prop] = value;
   }
   return declarations;
+}
+
+const ANIMATION_TIMING_KEYWORDS = new Set(['linear', 'ease', 'ease-in', 'ease-out', 'ease-in-out', 'step-start', 'step-end']);
+const ANIMATION_DIRECTION_KEYWORDS = new Set(['normal', 'reverse', 'alternate', 'alternate-reverse']);
+const ANIMATION_FILL_MODE_KEYWORDS = new Set(['none', 'forwards', 'backwards', 'both']);
+const ANIMATION_PLAY_STATE_KEYWORDS = new Set(['running', 'paused']);
+const CSS_TIME_RE = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)(ms|s)$/i;
+const CSS_IDENT_RE = /^-?[A-Za-z_][A-Za-z0-9_-]*$/;
+
+function parseCssTimeSeconds(token) {
+  if (typeof token !== 'string') return null;
+  const m = CSS_TIME_RE.exec(token.trim());
+  if (!m) return null;
+  const n = Number(m[1]);
+  if (!Number.isFinite(n)) return null;
+  return m[2].toLowerCase() === 'ms' ? n / 1000 : n;
+}
+
+/**
+ * Parse one CSS `<time>` token (`1s`, `.2s`, `200ms`, `-50ms`) into seconds.
+ * Returns null for anything else. Values are not rounded.
+ *
+ * @param {string} text
+ * @returns {number|null}
+ */
+export function parseCssTime(text) {
+  return parseCssTimeSeconds(text);
+}
+
+function isAnimationTimingToken(token) {
+  if (typeof token !== 'string') return false;
+  const t = token.trim();
+  if (ANIMATION_TIMING_KEYWORDS.has(t.toLowerCase())) return true;
+  const low = t.toLowerCase();
+  if (low.startsWith('cubic-bezier(') && low.endsWith(')')) {
+    const parts = t.slice(t.indexOf('(') + 1, -1).split(',').map((p) => p.trim());
+    if (parts.length !== 4) return false;
+    const nums = parts.map((p) => (NUMBER_RE.test(p) ? Number(p) : NaN));
+    return nums.every((n) => Number.isFinite(n)) && nums[0] >= 0 && nums[0] <= 1 && nums[2] >= 0 && nums[2] <= 1;
+  }
+  if (low.startsWith('steps(') && low.endsWith(')')) {
+    const parts = t.slice(t.indexOf('(') + 1, -1).split(',').map((p) => p.trim());
+    if (parts.length < 1 || parts.length > 2) return false;
+    if (!/^[+]?\d+$/.test(parts[0])) return false;
+    const count = Number(parts[0]);
+    if (!Number.isInteger(count) || count < 1) return false;
+    if (parts.length === 2) {
+      const pos = parts[1].toLowerCase();
+      if (!['jump-start', 'jump-end', 'jump-none', 'jump-both', 'start', 'end'].includes(pos)) return false;
+      if (pos === 'jump-none' && count < 2) return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+function splitCommaList(text) {
+  if (typeof text !== 'string' || !text.trim()) return null;
+  const parts = splitTopLevel(text, ',').map((p) => p.trim());
+  if (parts.length === 0 || parts.some((p) => !p)) return null;
+  return parts;
+}
+
+const ANIMATION_DEFAULTS = Object.freeze({
+  name: null, duration: 0, delay: 0, timingFunction: 'ease',
+  iterationCount: 1, direction: 'normal', fillMode: 'none', playState: 'running',
+});
+const TRANSITION_DEFAULTS = Object.freeze({
+  property: 'all', duration: 0, delay: 0, timingFunction: 'ease',
+});
+
+/**
+ * Parse a CSS `animation` shorthand into the structured record shape checked by
+ * `validateAnimationRecord` in air-contracts/side-records.mjs (times in
+ * seconds, `iterationCount` a positive number or `'infinite'`). Comma-separated
+ * animations yield an array of records. A single animation without a comma
+ * yields one record (not wrapped). Defaults follow CSS initial values
+ * (duration/delay 0, timingFunction `ease`, iterationCount 1, direction
+ * `normal`, fillMode `none`, playState `running`, name null). The first time
+ * token is the duration, the second is the delay; a negative duration, a
+ * second timing/direction/fill/play-state token, an unknown token, or a
+ * second name yields null (CSS invalid-declaration semantics). `none` as
+ * the only non-time token yields a record with `name: null`.
+ *
+ * @param {string} text
+ * @returns {object|object[]|null}
+ */
+export function parseAnimationShorthand(text) {
+  if (typeof text !== 'string') return null;
+  const items = splitCommaList(text);
+  if (items === null) return null;
+  const records = [];
+  for (const item of items) {
+    const tokens = splitValueTokens(item);
+    if (tokens.length === 0) return null;
+    const rec = { ...ANIMATION_DEFAULTS };
+    let timeCount = 0;
+    let seenTiming = false;
+    let seenDirection = false;
+    let seenFill = false;
+    let seenPlay = false;
+    let seenIteration = false;
+    let seenName = false;
+    for (const tok of tokens) {
+      const low = tok.toLowerCase();
+      const secs = parseCssTimeSeconds(tok);
+      if (secs !== null) {
+        if (timeCount === 0) {
+          if (secs < 0) return null;
+          rec.duration = secs;
+        } else if (timeCount === 1) {
+          rec.delay = secs;
+        } else return null;
+        timeCount += 1;
+        continue;
+      }
+      if (isAnimationTimingToken(tok)) {
+        if (seenTiming) return null;
+        seenTiming = true;
+        rec.timingFunction = tok;
+        continue;
+      }
+      if (low === 'infinite') {
+        if (seenIteration) return null;
+        seenIteration = true;
+        rec.iterationCount = 'infinite';
+        continue;
+      }
+      if (/^\d+\.?\d*$/.test(tok) || /^\.\d+$/.test(tok)) {
+        if (seenIteration) return null;
+        const n = Number(tok);
+        if (!Number.isFinite(n) || !(n > 0)) return null;
+        seenIteration = true;
+        rec.iterationCount = n;
+        continue;
+      }
+      if (ANIMATION_DIRECTION_KEYWORDS.has(low)) {
+        if (seenDirection) return null;
+        seenDirection = true;
+        rec.direction = low;
+        continue;
+      }
+      if (ANIMATION_FILL_MODE_KEYWORDS.has(low)) {
+        if (seenFill) return null;
+        seenFill = true;
+        rec.fillMode = low === 'none' && seenName ? low : low;
+        continue;
+      }
+      if (ANIMATION_PLAY_STATE_KEYWORDS.has(low)) {
+        if (seenPlay) return null;
+        seenPlay = true;
+        rec.playState = low;
+        continue;
+      }
+      if (low === 'none') {
+        if (seenName) return null;
+        seenName = true;
+        rec.name = null;
+        continue;
+      }
+      if (!CSS_IDENT_RE.test(tok)) return null;
+      if (seenName) return null;
+      seenName = true;
+      rec.name = tok;
+    }
+    records.push(rec);
+  }
+  return records.length === 1 ? records[0] : records;
+}
+
+/**
+ * Parse a CSS `transition` shorthand into the structured record shape checked
+ * by `validateTransitionRecord` (times in seconds). Comma-separated
+ * transitions yield an array; a single transition yields one record.
+ * Defaults: property `all`, duration/delay 0, timingFunction `ease`.
+ * The first time token is the duration, the second is the delay; a negative
+ * duration, a second timing token, an unknown token, or a second property
+ * yields null. `none` yields the default record with `property: 'none'`
+ * (and any times/timing present are kept, matching CSS parse behavior for
+ * `none` items only when it is the sole property token).
+ *
+ * @param {string} text
+ * @returns {object|object[]|null}
+ */
+export function parseTransitionShorthand(text) {
+  if (typeof text !== 'string') return null;
+  const items = splitCommaList(text);
+  if (items === null) return null;
+  const records = [];
+  for (const item of items) {
+    const tokens = splitValueTokens(item);
+    if (tokens.length === 0) return null;
+    const rec = { ...TRANSITION_DEFAULTS };
+    let timeCount = 0;
+    let seenTiming = false;
+    let seenProperty = false;
+    for (const tok of tokens) {
+      const low = tok.toLowerCase();
+      const secs = parseCssTimeSeconds(tok);
+      if (secs !== null) {
+        if (timeCount === 0) {
+          if (secs < 0) return null;
+          rec.duration = secs;
+        } else if (timeCount === 1) {
+          rec.delay = secs;
+        } else return null;
+        timeCount += 1;
+        continue;
+      }
+      if (isAnimationTimingToken(tok)) {
+        if (seenTiming) return null;
+        seenTiming = true;
+        rec.timingFunction = tok;
+        continue;
+      }
+      if (low === 'all' || low === 'none' || CSS_IDENT_RE.test(tok) || tok.startsWith('--')) {
+        if (seenProperty) return null;
+        seenProperty = true;
+        rec.property = tok;
+        continue;
+      }
+      return null;
+    }
+    records.push(rec);
+  }
+  return records.length === 1 ? records[0] : records;
+}
+
+function parseAnimationLonghandValue(prop, value) {
+  const v = String(value).trim();
+  const low = v.toLowerCase();
+  switch (prop) {
+    case 'animation-name': {
+      if (low === 'none') return { name: null };
+      return CSS_IDENT_RE.test(v) ? { name: v } : null;
+    }
+    case 'animation-duration': {
+      const s = parseCssTimeSeconds(v);
+      return s !== null && s >= 0 ? { duration: s } : null;
+    }
+    case 'animation-delay': {
+      const s = parseCssTimeSeconds(v);
+      return s !== null ? { delay: s } : null;
+    }
+    case 'animation-timing-function':
+      return isAnimationTimingToken(v) ? { timingFunction: v } : null;
+    case 'animation-iteration-count': {
+      if (low === 'infinite') return { iterationCount: 'infinite' };
+      if (!(/^\d+\.?\d*$/.test(v) || /^\.\d+$/.test(v))) return null;
+      const n = Number(v);
+      return Number.isFinite(n) && n > 0 ? { iterationCount: n } : null;
+    }
+    case 'animation-direction':
+      return ANIMATION_DIRECTION_KEYWORDS.has(low) ? { direction: low } : null;
+    case 'animation-fill-mode':
+      return ANIMATION_FILL_MODE_KEYWORDS.has(low) ? { fillMode: low } : null;
+    case 'animation-play-state':
+      return ANIMATION_PLAY_STATE_KEYWORDS.has(low) ? { playState: low } : null;
+    default:
+      return null;
+  }
+}
+
+function parseTransitionLonghandValue(prop, value) {
+  const v = String(value).trim();
+  const low = v.toLowerCase();
+  switch (prop) {
+    case 'transition-property': {
+      if (low === 'all' || low === 'none') return { property: low };
+      return CSS_IDENT_RE.test(v) || v.startsWith('--') ? { property: v } : null;
+    }
+    case 'transition-duration': {
+      const s = parseCssTimeSeconds(v);
+      return s !== null && s >= 0 ? { duration: s } : null;
+    }
+    case 'transition-delay': {
+      const s = parseCssTimeSeconds(v);
+      return s !== null ? { delay: s } : null;
+    }
+    case 'transition-timing-function':
+      return isAnimationTimingToken(v) ? { timingFunction: v } : null;
+    default:
+      return null;
+  }
+}
+
+function normalizeDeclKeys(decls) {
+  const norm = {};
+  for (const [k, v] of Object.entries(decls)) {
+    norm[k.replace(/([a-z0-9])([A-Z])/g, '$1-$2').toLowerCase()] = v;
+  }
+  return norm;
+}
+
+/**
+ * Normalize animation longhand declarations (`animation-name`, `-duration`,
+ * `-delay`, `-timing-function`, `-iteration-count`, `-direction`,
+ * `-fill-mode`, `-play-state`) into one structured record (seconds,
+ * validator-compatible shape). `decls` maps kebab-case or camelCase
+ * longhand names to string values; list values cycle per CSS repetition
+ * rules against the longest list length. A malformed item in any present
+ * longhand yields null. Unknown keys are ignored. Absent longhands take
+ * CSS initial values.
+ *
+ * @param {Object<string,string>} decls
+ * @returns {object|null}
+ */
+export function parseAnimationLonghands(decls) {
+  if (!decls || typeof decls !== 'object') return null;
+  const norm = normalizeDeclKeys(decls);
+  const props = ['animation-name', 'animation-duration', 'animation-delay',
+    'animation-timing-function', 'animation-iteration-count', 'animation-direction',
+    'animation-fill-mode', 'animation-play-state'];
+  const lists = {};
+  let maxLen = 1;
+  for (const p of props) {
+    if (!(p in norm)) continue;
+    const parts = splitCommaList(String(norm[p]));
+    if (parts === null) return null;
+    lists[p] = parts;
+    if (parts.length > maxLen) maxLen = parts.length;
+  }
+  const records = [];
+  for (let i = 0; i < maxLen; i += 1) {
+    const rec = { ...ANIMATION_DEFAULTS };
+    for (const p of props) {
+      if (!(p in lists)) continue;
+      const raw = lists[p][i % lists[p].length];
+      const partial = parseAnimationLonghandValue(p, raw);
+      if (partial === null) return null;
+      Object.assign(rec, partial);
+    }
+    records.push(rec);
+  }
+  return records.length === 1 ? records[0] : records;
+}
+
+/**
+ * Normalize transition longhand declarations (`transition-property`,
+ * `-duration`, `-delay`, `-timing-function`) into structured record(s)
+ * (seconds, validator-compatible shape). List values cycle per CSS
+ * repetition rules. A malformed item yields null. Unknown keys ignored.
+ *
+ * @param {Object<string,string>} decls
+ * @returns {object|null}
+ */
+export function parseTransitionLonghands(decls) {
+  if (!decls || typeof decls !== 'object') return null;
+  const norm = normalizeDeclKeys(decls);
+  const props = ['transition-property', 'transition-duration', 'transition-delay', 'transition-timing-function'];
+  const lists = {};
+  let maxLen = 1;
+  for (const p of props) {
+    if (!(p in norm)) continue;
+    const parts = splitCommaList(String(norm[p]));
+    if (parts === null) return null;
+    lists[p] = parts;
+    if (parts.length > maxLen) maxLen = parts.length;
+  }
+  const records = [];
+  for (let i = 0; i < maxLen; i += 1) {
+    const rec = { ...TRANSITION_DEFAULTS };
+    for (const p of props) {
+      if (!(p in lists)) continue;
+      const raw = lists[p][i % lists[p].length];
+      const partial = parseTransitionLonghandValue(p, raw);
+      if (partial === null) return null;
+      Object.assign(rec, partial);
+    }
+    records.push(rec);
+  }
+  return records.length === 1 ? records[0] : records;
+}
+
+/**
+ * Evaluate a CSS timing function (keyword, `cubic-bezier(...)` or `steps(...)`)
+ * at `progress` by delegating to the shared easing engine in
+ * `transition/easing.mjs`. Returns null for an unrecognized spec or a
+ * non-finite progress instead of throwing. Missing/empty spec means `ease`.
+ *
+ * @param {string} [spec]
+ * @param {number} progress
+ * @returns {number|null}
+ */
+export function evaluateTimingFunction(spec, progress) {
+  if (!Number.isFinite(progress)) return null;
+  if (typeof spec !== 'string' || !spec.trim()) {
+    try { return resolveEasing('ease')(progress); } catch { return null; }
+  }
+  if (!isEasingToken(spec.trim())) return null;
+  try {
+    const out = resolveEasing(spec.trim())(progress);
+    return Number.isFinite(out) ? out : null;
+  } catch {
+    return null;
+  }
+}
+
+function directedProgress(localProgress, iterationIndex, direction) {
+  switch (direction) {
+    case 'reverse': return 1 - localProgress;
+    case 'alternate': return iterationIndex % 2 === 1 ? 1 - localProgress : localProgress;
+    case 'alternate-reverse': return iterationIndex % 2 === 0 ? 1 - localProgress : localProgress;
+    default: return localProgress;
+  }
+}
+
+/**
+ * Pure virtual-clock sampler for one structured animation record (as produced
+ * by `parseAnimationShorthand`/`parseAnimationLonghands`; times in seconds).
+ * `elapsedMs` is virtual time since the animation was scheduled. Returns
+ * `{ phase, progress, iteration }` where phase is `'before' | 'active' |
+ * 'after'`, progress is the direction-adjusted local progress in [0,1]
+ * (easing not applied), and iteration is the zero-based iteration index.
+ * Before the delay elapses, fill backwards/both yields phase `'before'`
+ * with progress at local 0 of iteration 0 (direction applied); otherwise
+ * null. After the final iteration, fill forwards/both yields phase
+ * `'after'` with progress at the end of the last iteration (direction
+ * applied); otherwise null. A zero-duration animation never enters the
+ * active phase. Malformed records (missing name-independent fields are
+ * defaulted; negative duration, non-positive iterationCount other than
+ * `'infinite'`, unknown direction/fillMode) yield null.
+ *
+ * @param {object} spec
+ * @param {number} elapsedMs
+ * @returns {{phase:string, progress:number, iteration:number}|null}
+ */
+export function sampleAnimationProgress(spec, elapsedMs) {
+  if (!spec || typeof spec !== 'object') return null;
+  if (!Number.isFinite(elapsedMs)) return null;
+  const duration = spec.duration === undefined ? 0 : Number(spec.duration);
+  const delay = spec.delay === undefined ? 0 : Number(spec.delay);
+  const iterationCount = spec.iterationCount === undefined ? 1 : spec.iterationCount;
+  const direction = spec.direction === undefined ? 'normal' : String(spec.direction).toLowerCase();
+  const fillMode = spec.fillMode === undefined ? 'none' : String(spec.fillMode).toLowerCase();
+  if (!Number.isFinite(duration) || duration < 0) return null;
+  if (!Number.isFinite(delay)) return null;
+  if (!ANIMATION_DIRECTION_KEYWORDS.has(direction)) return null;
+  if (!ANIMATION_FILL_MODE_KEYWORDS.has(fillMode)) return null;
+  let infinite = false;
+  let iterations = 1;
+  if (iterationCount === 'infinite') {
+    infinite = true;
+  } else {
+    iterations = Number(iterationCount);
+    if (!Number.isFinite(iterations) || !(iterations > 0)) return null;
+  }
+  const localMs = elapsedMs - delay * 1000;
+  const durationMs = duration * 1000;
+  if (localMs < 0) {
+    if (fillMode === 'backwards' || fillMode === 'both') {
+      return { phase: 'before', progress: directedProgress(0, 0, direction), iteration: 0 };
+    }
+    return null;
+  }
+  if (durationMs <= 0) {
+    if (fillMode === 'forwards' || fillMode === 'both') {
+      const lastIteration = infinite ? 0 : Math.ceil(iterations) - 1;
+      return { phase: 'after', progress: directedProgress(1, Math.max(0, lastIteration), direction), iteration: Math.max(0, lastIteration) };
+    }
+    return null;
+  }
+  const totalMs = infinite ? Infinity : durationMs * iterations;
+  if (localMs >= totalMs) {
+    if (fillMode === 'forwards' || fillMode === 'both') {
+      const lastIteration = Math.ceil(iterations) - 1;
+      const frac = iterations - Math.floor(iterations);
+      const endLocal = frac === 0 ? 1 : frac;
+      return { phase: 'after', progress: directedProgress(endLocal, lastIteration, direction), iteration: lastIteration };
+    }
+    return null;
+  }
+  const iteration = Math.floor(localMs / durationMs);
+  const localProgress = (localMs - iteration * durationMs) / durationMs;
+  return { phase: 'active', progress: directedProgress(localProgress, iteration, direction), iteration };
 }
