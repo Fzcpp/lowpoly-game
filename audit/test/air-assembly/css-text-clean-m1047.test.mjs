@@ -218,3 +218,51 @@ test('m1047 r1 P2-2: @import layer/supports() tails preserve trailing media quer
   ]);
   assert.deepEqual(parsed.rules.map((r) => r.selector), ['.x']);
 });
+
+test('m1047 r2 P2-1: @import inside @supports (and parentMedia option) is skipped and counted', () => {
+  const supportsOnly = parseCssTextToRules('@supports (display:grid) { @import "a.css"; }');
+  assert.deepEqual(supportsOnly.imports, []);
+  assert.equal(supportsOnly.skippedRules, 1);
+  assert.ok(supportsOnly.parseErrors.some((e) => e.includes('nested @import skipped')));
+
+  const mixed = parseCssTextToRules('@supports (display:grid) { @import "a.css"; .in{color:red} } @import "top.css"; @media screen { @supports (display:flex) { @import "deep.css"; } }');
+  assert.deepEqual(mixed.imports, [{ href: 'top.css', media: null, order: 0 }]);
+  assert.equal(mixed.skippedRules, 2);
+  assert.deepEqual(mixed.rules.map((r) => r.selector), ['.in']);
+
+  const withParentMedia = parseCssTextToRules('@import "a.css"; .x{y:z}', { parentMedia: 'print' });
+  assert.deepEqual(withParentMedia.imports, []);
+  assert.equal(withParentMedia.skippedRules, 1);
+  assert.deepEqual(withParentMedia.rules.map((r) => [r.selector, r.media]), [['.x', 'print']]);
+});
+
+test('m1047 r2 P2-2: imports[].order is distinct and monotonically increasing across imports and sources', () => {
+  const parsed = parseCssTextToRules('@import "a.css"; @import "b.css"; .x{y:z} @import "c.css"; .y{y:z} @import "d.css";');
+  assert.deepEqual(parsed.imports.map((i) => [i.href, i.order]), [
+    ['a.css', 0],
+    ['b.css', 1],
+    ['c.css', 2],
+    ['d.css', 3],
+  ]);
+  assert.equal(parsed.nextImportOrder, 4);
+  assert.deepEqual(parsed.rules.map((r) => r.order), [0, 1]);
+
+  const offset = parseCssTextToRules('@import "e.css";', { startImportOrder: parsed.nextImportOrder });
+  assert.deepEqual(offset.imports.map((i) => [i.href, i.order]), [['e.css', 4]]);
+
+  const compiled = compileCssTextsToRules([
+    '@import "a.css"; @import "b.css";',
+    '',
+    '@import "c.css"; .x{y:z} @import "d.css";',
+    '@import url("e.css") screen;',
+  ]);
+  assert.deepEqual(compiled.imports.map((i) => [i.href, i.order]), [
+    ['a.css', 0],
+    ['b.css', 1],
+    ['c.css', 2],
+    ['d.css', 3],
+    ['e.css', 4],
+  ]);
+  assert.deepEqual(compiled.imports.map((i) => i.order), compiled.imports.map((_, idx) => idx));
+  assert.equal(new Set(compiled.imports.map((i) => i.order)).size, compiled.imports.length);
+});

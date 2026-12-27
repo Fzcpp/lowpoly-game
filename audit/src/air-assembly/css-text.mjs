@@ -570,10 +570,11 @@ export function combineMediaQueries(parentMedia, query) {
  * into the additive `keyframes` field (source order; callers feed it to
  * `StyleResolver.setKeyframes`, where a later same-name block replaces an
  * earlier one) and produce no rules. `@import` rules are collected into the
- * additive `imports` field (`{href, media, order}`) instead of rules.
+ * additive `imports` field (`{href, media, order}`) instead of rules. Import `order` is a
+ * monotonically increasing index across collected imports (independent of rule `order`).
  * @param {string} cssText
- * @param {{ startOrder?: number, parentMedia?: string|null }} [options]
- * @returns {{ rules: Array<object>, keyframes: Array<object>, imports: Array<object>, skippedRules: number, parseErrors: string[] }}
+ * @param {{ startOrder?: number, startImportOrder?: number, parentMedia?: string|null }} [options]
+ * @returns {{ rules: Array<object>, keyframes: Array<object>, imports: Array<object>, skippedRules: number, parseErrors: string[], nextOrder: number, nextImportOrder: number }}
  */
 export function parseCssTextToRules(cssText, options = {}) {
   const state = {
@@ -583,13 +584,14 @@ export function parseCssTextToRules(cssText, options = {}) {
     skippedRules: 0,
     parseErrors: [],
     order: Number.isFinite(options.startOrder) ? Number(options.startOrder) : 0,
+    importOrder: Number.isFinite(options.startImportOrder) ? Number(options.startImportOrder) : 0,
   };
   const parentMedia = typeof options.parentMedia === 'string' ? options.parentMedia : null;
-  parseBlock(stripCssComments(cssText), parentMedia, state);
-  return { rules: state.rules, keyframes: state.keyframes, imports: state.imports, skippedRules: state.skippedRules, parseErrors: state.parseErrors, nextOrder: state.order };
+  parseBlock(stripCssComments(cssText), parentMedia, state, parentMedia === null);
+  return { rules: state.rules, keyframes: state.keyframes, imports: state.imports, skippedRules: state.skippedRules, parseErrors: state.parseErrors, nextOrder: state.order, nextImportOrder: state.importOrder };
 }
 
-function parseBlock(text, parentMedia, state) {
+function parseBlock(text, parentMedia, state, isTopLevel) {
   let i = 0;
   const n = text.length;
   while (i < n) {
@@ -679,7 +681,7 @@ function parseBlock(text, parentMedia, state) {
         const at = /^@([A-Za-z-]+)\s*([\s\S]*)$/.exec(prelude);
         const name = at ? at[1].toLowerCase() : '';
         if (name === 'import') {
-          if (parentMedia) {
+          if (!isTopLevel) {
             state.skippedRules += 1;
             state.parseErrors.push(`nested @import skipped: ${prelude.slice(0, 80)}`);
             continue;
@@ -690,7 +692,8 @@ function parseBlock(text, parentMedia, state) {
             state.parseErrors.push(`malformed @import skipped: ${prelude.slice(0, 80)}`);
             continue;
           }
-          state.imports.push({ href: parsedImport.href, media: parsedImport.media, order: state.order });
+          state.imports.push({ href: parsedImport.href, media: parsedImport.media, order: state.importOrder });
+          state.importOrder += 1;
           continue;
         }
         if (name === 'charset') continue;
@@ -732,7 +735,7 @@ function parseBlock(text, parentMedia, state) {
           state.parseErrors.push('@media block missing closing brace');
           continue;
         }
-        parseBlock(block, combined, state);
+        parseBlock(block, combined, state, false);
         continue;
       }
       if (name === 'supports') {
@@ -746,7 +749,7 @@ function parseBlock(text, parentMedia, state) {
           state.parseErrors.push('@supports block missing closing brace');
           continue;
         }
-        parseBlock(block, parentMedia, state);
+        parseBlock(block, parentMedia, state, false);
         continue;
       }
       if (name === 'keyframes' || name === '-webkit-keyframes' || name === '-moz-keyframes' || name === '-ms-keyframes' || name === '-o-keyframes') {
@@ -822,6 +825,7 @@ export function compileCssTextsToRules(cssTexts = []) {
     skippedSelectors: [],
     parseErrors: [],
     order: 0,
+    importOrder: 0,
   };
   const sources = Array.isArray(cssTexts) ? cssTexts : [];
   let sourceIndex = 0;
@@ -830,8 +834,9 @@ export function compileCssTextsToRules(cssTexts = []) {
       sourceIndex += 1;
       continue;
     }
-    const parsed = parseCssTextToRules(text, { startOrder: state.order });
+    const parsed = parseCssTextToRules(text, { startOrder: state.order, startImportOrder: state.importOrder });
     state.order = parsed.nextOrder;
+    state.importOrder = parsed.nextImportOrder;
     state.skippedRules += parsed.skippedRules;
     for (const message of parsed.parseErrors) state.parseErrors.push(`css[${sourceIndex}]: ${message}`);
     for (const rule of parsed.rules) state.rules.push(rule);
