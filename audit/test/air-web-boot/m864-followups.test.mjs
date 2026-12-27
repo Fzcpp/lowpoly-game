@@ -22,12 +22,17 @@
 //    instance compares against the prefix tail and inflates clipChanges
 //    relative to the unsplit plan. The reset now re-baselines the bookmark
 //    exactly as _resetFrameState does ([0,0,-1,0] + _hasLastClip=false), so
-//    split and unsplit frames report identical clipChanges. The sibling
+//    the split frame's clipChanges no longer depends on the prefix tail —
+//    it pins exactly the suffix-internal transitions. The sibling
 //    _scissorOn reset already existed (M558 isolation); this closes the
 //    remaining clip lane.
 //    Mutation note: deleting the _hasLastClip/_lastClip reset lines turns
-//    the clipChanges equality test below red (split reports the extra
-//    prefix->suffix transition the unsplit plan never sees).
+//    the clipChanges pin below red (stale bookmark counts the
+//    prefix->suffix transition and reports 2 instead of 1). The fixture
+//    is discriminating by construction: prefix-tail clip (NO_CLIP) differs
+//    from suffix-first clip (CLIP_A), so a stale bookmark changes the
+//    count. An earlier fixture with equal boundary clips passed vacuously
+//    (r1 P2-1); this r2 fixture keeps a real prefix and unequal boundary.
 //
 // The M810/M840 split point itself (root prefix -> insert -> suffix), the
 // M840 veil rule (opaque/zero-alpha sweeps, translucent veil stops), and
@@ -221,14 +226,29 @@ test('m864 boot split drain resets the renderer clip bookmark between prefix and
 
     const result = boot.render(16);
     assert.equal(result.rendered, true);
-    // Unsplit transitions: unclipped -> clipA -> unclipped == 2. The boot's
-    // split insert re-baselines the clip bookmark, so the suffix's first
-    // instance re-seeds instead of comparing against the prefix tail; the
-    // split frame therefore reports the same 2 (a stale bookmark would add
-    // a spurious prefix->suffix-inferred transition and report 3).
+    // Clips [NO_CLIP][clipA][NO_CLIP] with split after index 0: the unsplit
+    // plan reports 2 transitions (NO_CLIP->clipA, clipA->NO_CLIP). The
+    // boot's split insert re-baselines the clip bookmark
+    // (_hasLastClip=false), so the suffix's first instance (clipA) re-seeds
+    // instead of being compared against the prefix tail (NO_CLIP) — the
+    // prefix->suffix transition is the one the unsplit plan counts, dropped
+    // here by design — and the split frame reports 1 (only the in-suffix
+    // clipA->NO_CLIP transition). A stale bookmark (reset deleted) compares
+    // the suffix head against the prefix tail, also counts 1 for that pair,
+    // and reports 2 — so the frozen 1 pins the re-baseline: delete the
+    // reset lines and this assertion turns red (verified r2 mutation check).
+    // NOTE: clipChanges is a diagnostic stat whose value follows the live
+    // camera — the re-baseline exists so the split frame's stat does not
+    // depend on the prefix tail; pixel drawing never reads the bookmark.
     assert.equal(
-      bootRenderer.lastFrame.clipChanges, 2,
-      'split clipChanges match the unsplit plan (bookmark re-baselined at the insert)',
+      bootRenderer.lastFrame.clipChanges, 1,
+      'split clipChanges pin the bookmark re-baseline at the insert (stale bookmark would report 2)',
+    );
+    assert.equal(bootRenderer._hasLastClip, true, 'suffix tracking resumed after the re-baseline');
+    assert.deepEqual(
+      [bootRenderer._lastClip[0], bootRenderer._lastClip[1], bootRenderer._lastClip[2], bootRenderer._lastClip[3]],
+      NO_CLIP,
+      'bookmark ends on the suffix tail clip',
     );
   } finally {
     boot.dispose();
