@@ -98,9 +98,16 @@
  * Pure JS: no host builtin imports, no host globals. Duck-typed nodes
  * ({nodeType, tagName/_tagLower, childNodes, _attrs Map, attributes Map,
  * getAttributeNames/getAttribute, style}) work as well as real VNodes.
+ *
+ * M841 exports svgIntrinsicSizeOf / svgAspectRatioOf (authored
+ * width/height attributes, else the viewBox size/aspect with a single
+ * authored axis rescaled through the viewBox ratio) and svgCssWidthPxOf
+ * (definite CSS width from a StyleRecord / resolver / inline style,
+ * convertible px/rem/em only) so layout and raster sizing can treat a
+ * viewBox-only inline <svg> as a replaced box with a real intrinsic size.
  */
 
-import { STYLE_U32, readStyleF32 } from '../air-contracts/style-contract.mjs';
+import { STYLE_U32, UNIT, readStyleF32, readStyleU32 } from '../air-contracts/style-contract.mjs';
 import { matchSelector } from '../air-style/selector.mjs';
 import { matchesMedia } from '../air-style/resolver.mjs';
 import {
@@ -2342,6 +2349,252 @@ function resolveStyleFor(node, resolveStyle) {
  * scope serializeSvgNode builds from `options.customProps`. Returns the
  * scope for chaining.
  */
+function attrValueFor(node, lowerName) {
+  if (node && typeof node.getAttribute === 'function') {
+    try {
+      const v = node.getAttribute(lowerName);
+      if (typeof v === 'string') return v;
+      if (v !== null && v !== undefined) return String(v);
+    } catch { /* fall through to attribute maps */ }
+  }
+  const maps = [];
+  if (node && node._attrs instanceof Map) maps.push(node._attrs);
+  if (node && node.attributes instanceof Map) maps.push(node.attributes);
+  for (const map of maps) {
+    for (const [k, v] of map) {
+      if (String(k).toLowerCase() === lowerName) return v == null ? '' : String(v);
+    }
+  }
+  if (node && node.attributes && typeof node.attributes === 'object'
+    && !(node.attributes instanceof Map)) {
+    for (const k of Object.keys(node.attributes)) {
+      if (String(k).toLowerCase() === lowerName) {
+        const v = node.attributes[k];
+        return v == null ? '' : String(v);
+      }
+    }
+  }
+  return null;
+}
+
+function parseSvgLengthAttr(value) {
+  if (typeof value !== 'string') return null;
+  const m = /^(\d+\.?\d*|\.\d+)(?:px)?$/.exec(value.trim());
+  if (!m) return null;
+  const n = Number(m[1]);
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+/**
+ * Intrinsic (natural) size of an inline `<svg>` root (M841): the authored
+ * `width`/`height` attributes when both are absolute lengths, otherwise the
+ * `viewBox` width/height when both are positive. A single authored axis
+ * plus a viewBox rescales the other axis through the viewBox aspect
+ * (SVG2 §5.7: a definite width/height attribute with a viewBox derives the
+ * complementary intrinsic dimension by the ratio), so `width='32'
+ * viewBox='0 0 100 50'` is intrinsically 32x16; no usable pair yields null.
+ * A lone aspect (one authored axis, no viewBox) is NOT returned as a size —
+ * that shape still carries aspect information via `svgAspectRatioOf`.
+ * Fractional viewBox dimensions are preserved (no rounding): CSS aspect
+ * derivation uses the exact ratio, and callers that need integer raster
+ * pixels round at their own boundary.
+ */
+export function svgIntrinsicSizeOf(node) {
+  if (!node || typeof node !== 'object' || node.nodeType !== 1) return null;
+  const vbRaw = attrValueFor(node, 'viewbox');
+  let vbW = null;
+  let vbH = null;
+  if (typeof vbRaw === 'string') {
+    const parts = vbRaw.trim().split(/[\s,]+/).filter(Boolean).map(Number);
+    if (parts.length === 4 && parts.every((n) => Number.isFinite(n))
+      && parts[2] > 0 && parts[3] > 0) {
+      vbW = parts[2];
+      vbH = parts[3];
+    }
+  }
+  const attrW = parseSvgLengthAttr(attrValueFor(node, 'width'));
+  const attrH = parseSvgLengthAttr(attrValueFor(node, 'height'));
+  if (attrW !== null && attrH !== null) return { width: attrW, height: attrH };
+  if (vbW !== null) {
+    if (attrW !== null) return { width: attrW, height: (attrW * vbH) / vbW };
+    if (attrH !== null) return { width: (attrH * vbW) / vbH, height: attrH };
+    return { width: vbW, height: vbH };
+  }
+  return null;
+}
+
+/**
+ * Aspect ratio (width/height) of an inline `<svg>` root (M841): the
+ * viewBox aspect when the viewBox has positive dimensions, otherwise the
+ * authored width/height pair aspect. Unlike `svgIntrinsicSizeOf` this
+ * still yields a ratio for the one-authored-axis shape (no viewBox),
+ * which is exactly the information CSS `height: auto` needs. Null when
+ * neither source determines a positive finite ratio.
+ */
+export function svgAspectRatioOf(node) {
+  if (!node || typeof node !== 'object' || node.nodeType !== 1) return null;
+  const vbRaw = attrValueFor(node, 'viewbox');
+  if (typeof vbRaw === 'string') {
+    const parts = vbRaw.trim().split(/[\s,]+/).filter(Boolean).map(Number);
+    if (parts.length === 4 && parts.every((n) => Number.isFinite(n))
+      && parts[2] > 0 && parts[3] > 0) {
+      return { width: parts[2], height: parts[3] };
+    }
+  }
+  const attrW = parseSvgLengthAttr(attrValueFor(node, 'width'));
+  const attrH = parseSvgLengthAttr(attrValueFor(node, 'height'));
+  if (attrW !== null && attrH !== null) return { width: attrW, height: attrH };
+  return null;
+}
+
+// M841: the resolved CSS width declaration of an <svg> root, read from the
+// same channels the serializer already consumes (a StyleRecord's WIDTH
+// slot via `resolveStyle`, a plain-object/resolver `effective` map, or an
+// inline style declaration). Only a definite value converts to a CSS pixel
+// length: PX lengths, and REM/EM against the supplied root font size
+// (callers without a root font size only get PX). Percentages, `min(...)`,
+// `var(...)`, `calc(...)`, AUTO/NONE and anything unparsable yield null so
+// the raster size falls back to the intrinsic size — never a throw.
+// `kind` classifies the outcome for callers that want to distinguish
+// "no width declared" from "declared but not convertible here";
+// `value` is the pixel length when `kind === 'px'`.
+function parseCssLengthPx(text, rootFontSize) {
+  const m = /^(\d+\.?\d*|\.\d+)(px|rem|em)?$/i.exec(text);
+  if (!m) return null;
+  const n = Number(m[1]);
+  if (!Number.isFinite(n) || n <= 0) return null;
+  const unit = (m[2] || 'px').toLowerCase();
+  if (unit === 'px') return n;
+  const base = typeof rootFontSize === 'number' && Number.isFinite(rootFontSize) && rootFontSize > 0
+    ? rootFontSize
+    : null;
+  return base === null ? null : n * base;
+}
+
+function recordLengthPx(record, unitSlot, rootFontSize) {
+  let unit;
+  let value;
+  try {
+    unit = readStyleU32(record, unitSlot);
+    value = readStyleF32(record, unitSlot + 1);
+  } catch { return null; }
+  const n = typeof value === 'number' ? value : Number(value);
+  if (!Number.isFinite(n) || n <= 0) return null;
+  if (unit === UNIT.PX) return n;
+  if ((unit === UNIT.REM || unit === UNIT.EM)
+    && typeof rootFontSize === 'number' && Number.isFinite(rootFontSize) && rootFontSize > 0) {
+    return n * rootFontSize;
+  }
+  return null;
+}
+
+function cssWidthFromRaw(raw, rootFontSize) {
+  if (isStyleRecord(raw)) {
+    let unit = null;
+    try { unit = readStyleU32(raw, STYLE_U32.WIDTH_U); } catch { return null; }
+    if (unit === UNIT.AUTO || unit === UNIT.NONE) return null;
+    const px = recordLengthPx(raw, STYLE_U32.WIDTH_U, rootFontSize);
+    return px !== null
+      ? { kind: 'px', value: px }
+      : { kind: 'unconvertible', value: null };
+  }
+  if (raw && typeof raw === 'object') {
+    const v = raw.width !== undefined ? raw.width : raw['width'];
+    if (typeof v === 'string' && v.trim()) {
+      const px = parseCssLengthPx(v.trim(), rootFontSize);
+      return px !== null
+        ? { kind: 'px', value: px }
+        : { kind: 'unconvertible', value: null };
+    }
+    if (typeof v === 'number' && Number.isFinite(v) && v > 0) {
+      return { kind: 'px', value: v };
+    }
+  }
+  return null;
+}
+
+export function svgCssWidthPxOf(node, options = {}) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const resolveStyle = opts.resolveStyle === undefined ? null : opts.resolveStyle;
+  const rootFontSize = opts.rootFontSize;
+  if (!node || typeof node !== 'object' || node.nodeType !== 1) {
+    return { kind: 'none', value: null };
+  }
+  // 1. StyleRecord / resolver channels (same sources rootEffectiveColor reads).
+  if (resolveStyle !== null && resolveStyle !== undefined) {
+    let raw = null;
+    try {
+      if (typeof resolveStyle === 'function') {
+        raw = resolveStyle(node);
+        const fromRaw = cssWidthFromRaw(raw, rootFontSize);
+        if (fromRaw) return fromRaw;
+      }
+      else if (typeof resolveStyle.resolveNode === 'function') {
+        raw = resolveStyle.resolveNode(node);
+        if (raw === null || raw === undefined) {
+          // The live bridge returns the record from the assembly node; a
+          // resolver without a paired entry may still expose the width
+          // through its cascaded effective map.
+          const entry = readResolverEntry(resolveStyle, node);
+          if (entry && entry.effective instanceof Map && entry.effective.has('width')) {
+            const v = entry.effective.get('width');
+            if (typeof v === 'string' && v.trim()) {
+              const px = parseCssLengthPx(v.trim(), rootFontSize);
+              return px !== null
+                ? { kind: 'px', value: px }
+                : { kind: 'unconvertible', value: null };
+            }
+          }
+        } else if (isStyleRecord(raw)) {
+          const fromRaw = cssWidthFromRaw(raw, rootFontSize);
+          if (fromRaw) return fromRaw;
+        } else if (raw && typeof raw === 'object') {
+          const v = raw.width !== undefined ? raw.width : raw['width'];
+          if (typeof v === 'string' && v.trim()) {
+            const px = parseCssLengthPx(v.trim(), rootFontSize);
+            return px !== null
+              ? { kind: 'px', value: px }
+              : { kind: 'unconvertible', value: null };
+          }
+          if (typeof v === 'number' && Number.isFinite(v) && v > 0) {
+            return { kind: 'px', value: v };
+          }
+        }
+      } else if (typeof resolveStyle.get === 'function') {
+        raw = resolveStyle.get(node);
+        if (isStyleRecord(raw)) {
+          const fromRaw = cssWidthFromRaw(raw, rootFontSize);
+          if (fromRaw) return fromRaw;
+        }
+        if (raw && typeof raw === 'object') {
+          const v = raw.width !== undefined ? raw.width : raw['width'];
+          if (typeof v === 'string' && v.trim()) {
+            const px = parseCssLengthPx(v.trim(), rootFontSize);
+            return px !== null
+              ? { kind: 'px', value: px }
+              : { kind: 'unconvertible', value: null };
+          }
+          if (typeof v === 'number' && Number.isFinite(v) && v > 0) {
+            return { kind: 'px', value: v };
+          }
+        }
+      }
+    } catch { /* fall through to inline style */ }
+  }
+  // 2. Inline style declaration (node.style string/object, then the style
+  // attribute maps — the same precedence collectInlineDecls uses).
+  let decls = [];
+  try { decls = collectInlineDecls(node); } catch { decls = []; }
+  const win = winningInlineDecl(decls, 'width');
+  if (win && typeof win.value === 'string' && win.value.trim()) {
+    const px = parseCssLengthPx(win.value.trim(), rootFontSize);
+    return px !== null
+      ? { kind: 'px', value: px }
+      : { kind: 'unconvertible', value: null };
+  }
+  return { kind: 'none', value: null };
+}
+
 export function mergeCustomPropsIntoScope(scope, customProps) {
   if (!scope || typeof scope.set !== 'function') return scope;
   if (customProps === null || customProps === undefined) return scope;

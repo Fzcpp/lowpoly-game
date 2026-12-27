@@ -51,6 +51,15 @@
  * Undeterminable sizes use an 'auto' segment and fail closed with
  * BAD_DIMENSIONS at decode time.
  *
+ * M841: the default (scan) variant size is the svg intrinsic size
+ * (authored width/height attributes, else viewBox size with a single
+ * authored axis rescaled through the viewBox aspect), upscaled — never
+ * downscaled — to a definite resolved/inline CSS width when that width
+ * is convertible to CSS pixels and larger (see cssUpscaledSize; callers
+ * may pass rootFontSize for rem/em conversion, default 16), so a
+ * viewBox-only logo displayed at ~9x is rasterized at its display size
+ * instead of upscale-blurred from the raw viewBox size.
+ *
  * Decoding is lazy: scanning only registers pending entries. ensure(node,
  * options?) rasterizes through the shared createSvgRasterCache (so
  * identical markup/size/color shares one decode across registries only
@@ -127,6 +136,7 @@ import { createSvgRasterCache, SvgRasterError } from './raster-cache.mjs';
 import {
   rootEffectiveColor, resolvedStyleSignature,
   mergeCustomPropsIntoScope, buildCustomScopeFor, resolveVarTokenValue,
+  svgIntrinsicSizeOf, svgAspectRatioOf, svgCssWidthPxOf,
 } from './serialize.mjs';
 import { SVG_NS } from '../air-vnode/helpers.mjs';
 
@@ -212,45 +222,51 @@ function attrValue(node, lowerName) {
   return mapAttrValue(node, lowerName);
 }
 
-function viewBoxRaw(node) {
-  if (node && typeof node.getAttribute === 'function') {
-    try {
-      const v = node.getAttribute('viewBox') ?? node.getAttribute('viewbox');
-      if (typeof v === 'string') return v;
-    } catch { /* fall through */ }
-  }
-  const fromMap = mapAttrValue(node, 'viewbox');
-  return typeof fromMap === 'string' ? fromMap : null;
-}
-
-function parseSizeAttr(value) {
-  if (typeof value !== 'string') return null;
-  const m = /^(\d+\.?\d*|\.\d+)(?:px)?$/.exec(value.trim());
-  if (!m) return null;
-  const n = Number(m[1]);
-  return Number.isFinite(n) && n > 0 ? n : null;
-}
-
-function viewBoxSize(node) {
-  const vb = viewBoxRaw(node);
-  if (typeof vb !== 'string') return null;
-  const parts = vb.trim().split(/[\s,]+/).filter(Boolean).map(Number);
-  if (parts.length !== 4 || parts.some((n) => !Number.isFinite(n))) return null;
-  return { width: parts[2], height: parts[3] };
-}
-
 function deriveSize(node) {
-  let w = parseSizeAttr(attrValue(node, 'width'));
-  let h = parseSizeAttr(attrValue(node, 'height'));
-  const vb = viewBoxSize(node);
-  if (w === null && vb && vb.width > 0) w = vb.width;
-  if (h === null && vb && vb.height > 0) h = vb.height;
-  if (w === null || h === null) return null;
-  return { width: w, height: h };
+  // M841: delegate to the shared intrinsic-size derivation (authored
+  // width/height attributes win as a pair; a single authored axis scales
+  // the other through the viewBox aspect; otherwise the viewBox size).
+  // Fractional viewBox dimensions are preserved here — raster pixel
+  // rounding happens in the raster cache (normalizeRasterDims).
+  try {
+    const size = svgIntrinsicSizeOf(node);
+    return size ? { width: size.width, height: size.height } : null;
+  } catch {
+    return null;
+  }
+}
+
+// M841: default raster size = intrinsic size, upscaled (never downscaled)
+// to a definite CSS width when the resolved/inline `width` declaration is
+// a convertible pixel length larger than the intrinsic width (e.g. the
+// boxhead logo: viewBox 34.2x18.7 at CSS `width: min(19rem, 100%)` =>
+// 304px display => 304x166 raster instead of a 34x19 upscale). The height
+// follows the svg aspect (viewBox first). Percentages/min()/var()/calc()
+// widths are not convertible here and keep the intrinsic size.
+function cssUpscaledSize(node, size, resolveStyle, rootFontSize) {
+  if (!size || !(size.width > 0) || !(size.height > 0)) return size;
+  let css = null;
+  try {
+    css = svgCssWidthPxOf(node, { resolveStyle, rootFontSize });
+  } catch {
+    return size;
+  }
+  if (!css || css.kind !== 'px' || !(css.value > size.width)) return size;
+  const ratio = svgAspectRatioOf(node) || size;
+  const upW = Math.round(css.value);
+  if (!(upW > size.width) || upW < 1 || !(ratio.width > 0)) return size;
+  return {
+    width: upW,
+    height: Math.max(1, Math.round((upW * ratio.height) / ratio.width)),
+  };
+}
+
+function defaultSizeFor(node, resolveStyle, rootFontSize) {
+  return cssUpscaledSize(node, deriveSize(node), resolveStyle, rootFontSize);
 }
 
 function scaleOneSided(width, height, node, explicitWidth, explicitHeight) {
-  const vb = viewBoxSize(node);
+  const vb = svgAspectRatioOf(node);
   const authored = deriveSize(node);
   let ratioW = 0;
   let ratioH = 0;
@@ -466,6 +482,15 @@ function normalizeDpr(value, label) {
   return n;
 }
 
+function normalizeRootFontSize(value) {
+  if (value === null || value === undefined) return 16;
+  const n = typeof value === 'number' ? value : Number(value);
+  if (!Number.isFinite(n) || n <= 0) {
+    throw new SvgRegistryError('BAD_DIMENSIONS', 'createSvgResourceRegistry: rootFontSize must be a positive number');
+  }
+  return n;
+}
+
 function normalizeExplicitDim(value, label) {
   if (value === null || value === undefined) return null;
   if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
@@ -476,7 +501,7 @@ function normalizeExplicitDim(value, label) {
 
 /**
  * @param {{doc: object, decodeImage: Function, resolveStyle?: *,
- *   maxEntries?: number, dpr?: number}} options
+ *   maxEntries?: number, dpr?: number, rootFontSize?: number}} options
  * @returns registry object (see module header for the full contract)
  */
 export function createSvgResourceRegistry(options = {}) {
@@ -503,6 +528,7 @@ export function createSvgResourceRegistry(options = {}) {
   }
   const maxEntries = normalizeMaxEntries(opts.maxEntries);
   const defaultDpr = normalizeDpr(opts.dpr, 'createSvgResourceRegistry: dpr');
+  const defaultRootFontSize = normalizeRootFontSize(opts.rootFontSize);
 
   const rasterCache = createSvgRasterCache({ decodeImage: opts.decodeImage });
 
@@ -556,7 +582,7 @@ export function createSvgResourceRegistry(options = {}) {
   }
 
   function defaultSpecFor(node) {
-    const size = deriveSize(node);
+    const size = defaultSizeFor(node, resolveStyle, defaultRootFontSize);
     return {
       width: size ? size.width : null,
       height: size ? size.height : null,
@@ -620,7 +646,7 @@ export function createSvgResourceRegistry(options = {}) {
 
   function specFor(node, variantOptions) {
     const v = variantOptions && typeof variantOptions === 'object' ? variantOptions : {};
-    const derived = deriveSize(node);
+    const derived = defaultSizeFor(node, resolveStyle, defaultRootFontSize);
     const width = normalizeExplicitDim(v.width, 'createSvgResourceRegistry: width')
       ?? (derived ? derived.width : null);
     const height = normalizeExplicitDim(v.height, 'createSvgResourceRegistry: height')
@@ -1268,6 +1294,7 @@ export function createSvgResourceRegistry(options = {}) {
     resourceMap: resourceMapView,
     rasterCache,
     get maxEntries() { return maxEntries; },
+    get rootFontSize() { return defaultRootFontSize; },
     get disposed() { return disposed; },
     get doc() { return currentDoc; },
     get lastErrors() { return lastErrors.map((item) => ({ node: item.node, error: item.error })); },
