@@ -36,9 +36,11 @@
  * `minGameAgeMs` (M938, default 0 = legacy frame-count readiness) additionally
  * holds `ready` until the game-visible clock has advanced at least that far
  * past the stage-ready instant (right after `boot.start()`): in frozen mode
- * the runner pumps extra synthesized frame ticks (`advanceOneFrame`, +16ms
- * each on the shared driver clock) after `minFrames` is reached; in live
- * mode it waits out real host frames. `gameAgeMs` records the measured
+ * the runner pumps extra synthesized game-clock steps (`advanceGameClockStep`,
+ * +16ms each on the shared driver clock + `boot.frameQueue.drain`, batched
+ * with macrotask yields and finished by one presenting `boot.render`) after
+ * `minFrames` is reached; in live mode it waits out real host frames.
+ * `gameAgeMs` records the measured
  * game-clock age at readiness (null until the baseline exists), and
  * `gameAgePumpedFrames` counts the extra frozen ticks pumped. In frozen
  * mode a shared controllable clock (`createControllableClock`) is forwarded
@@ -160,6 +162,7 @@ export const FROZEN_CLOCK_FRAME_STEP_MS = 16;
 // values sanitise to 0 (never throw, never fabricate a wait).
 export const MIN_GAME_AGE_MAX_MS = 3600000;
 export const DEFAULT_MIN_GAME_AGE_MS = 0;
+export const GAME_AGE_PUMP_BATCH = 12;
 
 function minGameAgeNumberOrNull(value) {
   let n;
@@ -411,6 +414,40 @@ export function createFrozenFrameDriver(options = {}) {
     return timestampForIndex(frameIndex - 1);
   }
 
+  // M938: advance the game-visible clock by one frozen step and run the
+  // game's rAF callbacks (`boot.frameQueue.drain`) at that exact instant
+  // WITHOUT invoking a full AIR `boot.render` (layout + assembly + present)
+  // on every intermediate tick. On software GL (SwiftShader) full AIR frames
+  // cost ~1s of wall time each, whereas queueing game ticks directly paces
+  // the GPU at its own raster throughput (~16s for 94 ticks) instead of
+  // ~100s. The boot's own frame-loop registration in `pending` is left
+  // untouched so its host-rAF chain never breaks; `frameIndex` moves strictly
+  // past the pumped instant so any host tick that fires on a yield continues
+  // forward on the frozen lattice and never rewinds `boot.now()`. Boots
+  // without a `frameQueue` (minimal fakes) fall back to `advanceOneFrame`.
+  function advanceGameClockStep(boot) {
+    if (disposed) return null;
+    const curNow = bootNowMs(boot, sharedClock);
+    const nextScheduled = timestampForIndex(frameIndex);
+    const stepInstant = curNow !== null
+      ? Math.max(nextScheduled, curNow + stepMs)
+      : nextScheduled;
+    syncSharedClock(stepInstant);
+    if (boot && typeof boot.setVirtualTime === 'function') {
+      try { boot.setVirtualTime(stepInstant); } catch { /* ignore */ }
+    }
+    const seedBase = seed === null ? 0 : seed;
+    const minIndex = Math.floor((stepInstant - seedBase) / stepMs) + 1;
+    if (Number.isFinite(minIndex) && frameIndex < minIndex) frameIndex = minIndex;
+    const queue = boot && boot.frameQueue;
+    if (queue && typeof queue.drain === 'function') {
+      try { queue.drain(stepInstant); } catch { /* queue implementations absorb callback errors */ }
+      return stepInstant;
+    }
+    advanceOneFrame(boot);
+    return stepInstant;
+  }
+
   function dispose() {
     if (disposed) return { disposed: true, alreadyDisposed: true };
     disposed = true;
@@ -424,6 +461,7 @@ export function createFrozenFrameDriver(options = {}) {
     cancelFrame,
     syncBootClock,
     advanceOneFrame,
+    advanceGameClockStep,
     clock: sharedClock,
     dispose,
     isDisposed: () => disposed,
@@ -1655,8 +1693,8 @@ export function sampleFailureFromDiagnostics(diagnostics, extraErrors) {
  *                  0 = legacy frame-count readiness). Measured on the
  *                  game-visible clock between the stage-ready instant
  *                  (right after `boot.start()`) and readiness: frozen
- *                  mode pumps extra synthesized +16ms ticks via
- *                  `advanceOneFrame`, live mode waits out real host
+ *                  mode pumps extra synthesized +16ms game ticks via
+ *                  `advanceGameClockStep`, live mode waits out real host
  *                  frames. Junk sanitises to 0; a
  *                  `?min-game-age-ms=` runner-page query is the fallback
  *                  when no explicit value is given. Recorded on the
@@ -2190,11 +2228,13 @@ export async function bootSampleInPage(options = {}) {
     // stage-ready instant, before the first waited frame). When
     // `minGameAgeMs > 0`, the loop additionally waits until the game clock
     // has advanced at least that far past the baseline: frozen mode pumps
-    // extra synthesized ticks (`advanceOneFrame`, +16ms each, no host
-    // frame needed) once `minFrames` is reached; live mode (and a
-    // caller-driven frozen loop) waits out real host frames. The deadline
-    // stays wall-clock based, so a game clock that never advances still
-    // times out fail-closed instead of spinning forever.
+    // synthesized game-clock steps (`advanceGameClockStep`, +16ms each on
+    // `boot.now()` / virtual `performance.now()` + game rAF drain) in
+    // batches of `GAME_AGE_PUMP_BATCH` with a macrotask yield between
+    // batches, then runs one presenting `boot.render` at the reached age;
+    // live mode (and a caller-driven frozen loop) waits out real host
+    // frames. The deadline stays wall-clock based, so a game clock that
+    // never advances still times out fail-closed instead of spinning.
     const ageBaselineMs = bootNowMs(boot, frozenClock);
     function refreshGameAge() {
       const nowGameMs = bootNowMs(boot, frozenClock);
@@ -2222,26 +2262,22 @@ export async function bootSampleInPage(options = {}) {
           );
         }
         if (frozenDriver) {
-          // Pump ONE synthesized tick so the game clock itself advances;
-          // waiting for a host frame here would only burn wall budget
-          // while the frozen timeline stands still. The burst is chunked:
-          // a pending loop registration renders synchronously (real GL
-          // work on the page main thread), so an unchunked burst of ~94
-          // ticks blocks the page past the CDP poll timeout under load
-          // (M938 spot check). Each pump presents exactly one frozen step
-          // to any pending registration (accumulated dt stays 16ms per
-          // game tick); with nothing pending it steps the shared clock,
-          // which the next real tick reads as one accumulated delta. A
-          // macrotask yield between pumps keeps the page responsive to
-          // CDP polls without letting host frames interleave (the driver
-          // cancels the pending host handle before firing).
-          const instant = frozenDriver.advanceOneFrame(boot);
-          if (instant === null) {
-            throw sampleError(SAMPLE_ERROR_CODES.FRAME_TIMEOUT, 'timed out waiting for game age: frozen frame driver is disposed');
+          // Pump one bounded batch of synthesized game ticks (+16ms each),
+          // then yield a macrotask so CDP polls, timers and the GPU command
+          // channel make progress. Each step moves `boot.now()` and the
+          // virtual `performance.now()` forward on the frozen lattice and
+          // drains `boot.frameQueue` at that exact timestamp (so game rAF
+          // callbacks and `THREE.Clock.getDelta()` see exact 16ms deltas).
+          for (let i = 0; i < GAME_AGE_PUMP_BATCH; i += 1) {
+            const instant = frozenDriver.advanceGameClockStep(boot);
+            if (instant === null) {
+              throw sampleError(SAMPLE_ERROR_CODES.FRAME_TIMEOUT, 'timed out waiting for game age: frozen frame driver is disposed');
+            }
+            sample.gameAgePumpedFrames += 1;
+            const batchAge = refreshGameAge();
+            if (batchAge !== null && batchAge >= minGameAgeMs) break;
           }
-          sample.gameAgePumpedFrames += 1;
           refreshFrozenClockStats();
-          refreshGameAge();
           await new Promise((resolve) => { setTimeout(resolve, 0); });
           continue;
         }
@@ -2265,6 +2301,13 @@ export async function bootSampleInPage(options = {}) {
       refreshGameAge();
     }
     refreshGameAge();
+    // Present the pumped game state once at the reached age (flushes the
+    // queued GL commands and draws the latest pose before `ready`).
+    if (sample.gameAgePumpedFrames > 0 && boot && boot.disposed !== true && typeof boot.render === 'function') {
+      const presentAt = bootNowMs(boot, frozenClock);
+      boot.render(presentAt === null ? undefined : presentAt);
+      refreshGameAge();
+    }
 
     refresh();
     const finalFailure = sampleFailureFromDiagnostics(sample.diagnostics, runtimeErrors);

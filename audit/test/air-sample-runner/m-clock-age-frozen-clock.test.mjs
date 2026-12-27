@@ -39,6 +39,7 @@ import {
   createControllableClock,
   createFrozenFrameDriver,
   FROZEN_CLOCK_FRAME_STEP_MS,
+  GAME_AGE_PUMP_BATCH,
   MIN_GAME_AGE_MAX_MS,
   resolveMinGameAgeMs,
   sanitizeMinGameAgeMs as sanitizeBootMinGameAgeMs,
@@ -267,16 +268,29 @@ function realBootFactory(fakeHost, fakeEnv) {
   return createBoot;
 }
 
-async function bootRealSample({ frozenClockMs, minGameAgeMs, minFrames = 3 } = {}) {
+async function bootRealSample({ frozenClockMs, minGameAgeMs, minFrames = 3, onGameTick, html = REAL_BOOT_HTML } = {}) {
   const fakeHost = createFakeHost({ startTime: 9000 });
   const fakeEnv = createFakeEnv();
-  const recording = createRecordingEvaluator();
+  let hookedWindow = null;
+  const recording = createRecordingEvaluator({
+    before(record) {
+      if (typeof onGameTick !== 'function' || hookedWindow || !record.win) return;
+      hookedWindow = record.win;
+      const w = record.win;
+      const loop = (ts) => {
+        onGameTick(ts, w.performance.now(), w);
+        w.requestAnimationFrame(loop);
+      };
+      w.requestAnimationFrame(loop);
+    },
+  });
   const { globals, drainRaf } = createFakePageGlobals();
   const createBoot = realBootFactory(fakeHost, fakeEnv);
   const promise = bootSampleInPage({
     globals,
     baseUrl: 'https://games.test/game/',
     createBoot,
+    evaluator: recording.evaluate,
     shaperWasmBytes: new Uint8Array([1]),
     mode: 'dom-ui',
     minFrames,
@@ -284,8 +298,7 @@ async function bootRealSample({ frozenClockMs, minGameAgeMs, minFrames = 3 } = {
     ...(frozenClockMs !== undefined ? { frozenClockMs } : {}),
     ...(minGameAgeMs !== undefined ? { minGameAgeMs } : {}),
     bootOptions: {
-      html: REAL_BOOT_HTML,
-      evaluator: recording.evaluate,
+      html,
       deps: { createAssembly: createStubAssemblyFactory() },
     },
   });
@@ -325,6 +338,87 @@ test('m938 real boot (frozen): minGameAgeMs 1500 pumps the virtual clock past th
   } finally {
     boot.dispose();
   }
+});
+
+test('m938 real boot (frozen) webhost chain: game rAF timestamps and performance.now() advance in exact 16ms deltas during the age pump', async () => {
+  const ticks = [];
+  const { sample, boot } = await bootRealSample({
+    frozenClockMs: 1000,
+    minGameAgeMs: 400,
+    minFrames: 2,
+    html: '<html><body><script>window.__m938ProbeReady = true;</script></body></html>',
+    onGameTick: (ts, perfNow) => ticks.push({ ts, perfNow }),
+  });
+  try {
+    assert.ok(sample.gameAgeMs >= 400, `gameAgeMs ${sample.gameAgeMs} >= 400`);
+    assert.ok(sample.gameAgePumpedFrames > 0, 'frozen mode pumped game ticks');
+    assert.ok(ticks.length > sample.gameAgePumpedFrames, `game rAF callbacks ran for pumped ticks (${ticks.length} callbacks)`);
+    // Once two consecutive pumped game ticks have run (skip pre-pump host
+    // transitions and the final zero-dt presenting render at the end), every
+    // game-visible performance.now() delta equals the 16ms frozen step AND
+    // matches the rAF timestamp delta (one shared timeline).
+    const perfDeltas = [];
+    const rafDeltas = [];
+    for (let i = 1; i < ticks.length - 2; i += 1) {
+      perfDeltas.push(ticks[i].perfNow - ticks[i - 1].perfNow);
+      rafDeltas.push(ticks[i].ts - ticks[i - 1].ts);
+      assert.equal(ticks[i].perfNow, ticks[i].ts, `tick ${i}: performance.now() === rAF timestamp`);
+    }
+    const sixteenPerf = perfDeltas.filter((d) => d === FROZEN_CLOCK_FRAME_STEP_MS).length;
+    assert.ok(sixteenPerf >= sample.gameAgePumpedFrames - 2,
+      `expected >= ${sample.gameAgePumpedFrames - 2} exact 16ms performance.now() deltas, got ${sixteenPerf} of ${perfDeltas.length} (${JSON.stringify(perfDeltas)})`);
+    for (let i = 0; i < perfDeltas.length; i += 1) {
+      assert.equal(perfDeltas[i], rafDeltas[i], `performance.now() delta == rAF ts delta at ${i}`);
+      assert.ok(perfDeltas[i] > 0, 'clock never rewinds on game ticks');
+      assert.ok(perfDeltas[i] % FROZEN_CLOCK_FRAME_STEP_MS === 0, 'deltas stay on the 16ms lattice');
+    }
+  } finally {
+    boot.dispose();
+  }
+});
+
+test('m938 driver: advanceGameClockStep steps +16ms, drains game queue, keeps next host timestamp ahead, never breaks boot loop registration', () => {
+  const clock = createControllableClock({ seed: 0 });
+  const scheduled = new Map();
+  let hostId = 0;
+  const driver = createFrozenFrameDriver({
+    seed: 0,
+    clock,
+    schedule: (cb) => { hostId += 1; scheduled.set(hostId, cb); return hostId; },
+    cancelHostFrame: (id) => { scheduled.delete(id); },
+  });
+  const hostCallbacks = [];
+  const cancel = () => {};
+  const loopId = driver.requestFrame((ts) => hostCallbacks.push(ts));
+  assert.equal(scheduled.size, 1, 'host rAF registered for boot loop');
+  const hostHandle = [...scheduled.keys()][0];
+
+  const drainedAt = [];
+  const fakeBoot = {
+    now: () => clock.now(),
+    setVirtualTime: (t) => { clock.set(t); },
+    frameQueue: { drain: (t) => { drainedAt.push(t); return { invoked: 1, errors: 0 }; } },
+  };
+  assert.equal(driver.advanceGameClockStep(fakeBoot), 16);
+  assert.equal(clock.now(), 16);
+  assert.deepEqual(drainedAt, [16]);
+  assert.equal(driver.getStats().nextTimestamp, 32, 'next host-fired loop timestamp strictly after pumped instant');
+  assert.deepEqual(hostCallbacks, [], 'boot loop registration NOT consumed by game-clock pump');
+  assert.ok(scheduled.has(hostHandle), 'boot loop host rAF handle untouched');
+  assert.equal(driver.getStats().pending, 1, 'boot loop pending registration preserved');
+  assert.equal(driver.advanceGameClockStep(fakeBoot), 32);
+  assert.equal(clock.now(), 32);
+  assert.deepEqual(drainedAt, [16, 32]);
+  assert.equal(driver.getStats().nextTimestamp, 48);
+  assert.ok(loopId >= 1 && cancel !== undefined);
+
+  // Fake boot without frameQueue falls back to advanceOneFrame and still steps.
+  const bare = driver.advanceGameClockStep({ now: () => clock.now() });
+  assert.equal(typeof bare, 'number');
+  assert.ok(bare > 32);
+  assert.equal(GAME_AGE_PUMP_BATCH > 0, true);
+  driver.dispose();
+  assert.equal(driver.advanceGameClockStep(fakeBoot), null);
 });
 
 test('m938 real boot (frozen, default 0): legacy frame-count readiness, zero pumped frames', async () => {
