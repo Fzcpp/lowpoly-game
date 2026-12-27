@@ -35,10 +35,13 @@
  *     pre-line 保留硬换行、折叠空格，并仍按 maxWidth 软折行。
  * - 每个硬换行都会结束一行并开启下一行（pre / pre-wrap / pre-line 下 "\n" 产生 1 个空行 + 1 个尾空行 = 2 行，
  *   "a\n\n" 产生 3 行，" \n " 类仅含可折叠空格的行按 CSS 行尾裁剪但行数不变）。
- * - 软折行遵循 CSS 贪心 + 行首/行尾禁则：被裁掉的只有行尾可折叠空格（normal / pre-line / nowrap）；
+ * - 软折行遵循 CSS 贪心 + 行首/行尾禁则：normal / pre-line 只裁掉行尾可折叠空格；pre-wrap 保留空格与制表符，
+ *   但禁则判断以跳过连续空白后的有效首/末字符为准（前导空白后接行首禁则标点、尾随空白前的行尾禁则开括号同样禁止）。
  *   被拉回上一行的行首禁则标点会同步并入上一行的输出区间 [start, chosenEnd)，绝不跳过任何非空格字符。
- *   裁剪行尾空格后若末字是行尾禁则开括号，该断点不算合法折行机会（开括号随后续内容拉到下一行）；
- *   行首禁则闭合标点之后允许折行（ASCII `.` `,` 可能属于 1.5 / 1,000，不在此处创造断点）。
+ *   行尾禁则开括号会连同后续内容一起拉到下一行（断点回退到开括号之前），不留在上一行行尾；
+ *   仅当当前行段没有任何合法禁则断点能在 maxWidth 内放下时，normal / pre-line 才回退到一个放宽行尾禁则的紧急断点
+ *   （避免把多个 "（ 字" 片段合并成远超容器宽度的单行），pre-wrap 保持禁则严格。
+ *   行首禁则闭合标点（CJK / 全角标点）之后允许折行；ASCII `.` `,` `:` `;` `!` `?` `’` 等不在词内创造断点。
  * - textAlign center/right 默认相对文本块内容宽（rect.width = max(line.width)）对齐；
  *   若显式传入 options.width（固定容器宽）则相对 options.width 对齐且 rect.width = options.width。
  * - lineHeightPx 严格按像素解释（不会把 (0,4) 的小数当倍数）；无单位倍数只作用于 options.lineHeight。
@@ -249,24 +252,47 @@ function isEmojiCodePoint(cp) {
     || (cp >= 0x2300 && cp <= 0x23ff);
 }
 
+// CJK / 全角标点（，。、；：！？）】』」》｝］｡｣ 等）；ASCII `,.;:!?)]}%` 与西文弯引号/省略号不在此列
+function isCjkPunctuationCodePoint(cp) {
+  return (cp >= 0x3000 && cp <= 0x303f)
+    || (cp >= 0xfe10 && cp <= 0xfe1f)
+    || (cp >= 0xfe30 && cp <= 0xfe4f)
+    || (cp >= 0xfe50 && cp <= 0xfe6f)
+    || (cp >= 0xff01 && cp <= 0xff60)
+    || (cp >= 0xff61 && cp <= 0xff65);
+}
+
+// 空格与制表符同属可保留/可折叠空白（pre/pre-wrap 下制表符是 kind 'char' 但语义同空白）
+function isSpaceLikeItem(item) {
+  return !!item && (item.kind === 'space' || item.cp === 0x09);
+}
+
 function canBreakAtBoundary(items, i, preserveSpaces) {
   const left = items[i];
   const right = items[i + 1];
   if (!left || left.kind === 'hard-break') return false;
   if (!right || right.kind === 'hard-break') return false;
-  // 空格与制表符同属可断点（pre/pre-wrap 下制表符是 kind 'char' 但语义同空白）
-  if (left.kind === 'space' || left.cp === 0x09) {
+  if (isSpaceLikeItem(left)) {
     if (!preserveSpaces) return true; // 空格后允许断行（含折行时裁掉空格）
-    return !isProhibitLineStart(right.cp);
+    // pre / pre-wrap：保留空格也必须跳过后续连续空白看首个有效字符，禁止下一行以空白 + 行首禁则标点开头
+    let j = i + 1;
+    while (j < items.length && isSpaceLikeItem(items[j])) j += 1;
+    if (j >= items.length || items[j].kind === 'hard-break') return true;
+    return !isProhibitLineStart(items[j].cp);
   }
-  if (right.kind === 'space' || right.cp === 0x09) return false; // 空格前的断点不单独需要（空格后断等价且能含空格宽）
+  if (isSpaceLikeItem(right)) return false; // 空格前的断点不单独需要（空格后断等价且能含空格宽）
   if (isProhibitLineStart(right.cp)) return false; // 行首禁则：禁则标点不能成为下一行首字符
   if (isProhibitLineEnd(left.cp)) return false; // 行尾禁则：开括号等不能留在上一行末尾
   if (isCombiningOrJoiner(right.cp)) return false; // 组合记号/变体选择符/ZWJ 不与其基字分离
   if (left.cp === 0x200d) return false;
-  // 行首禁则闭合标点（，。、；：？！）等）附着于前字：其后允许折行，避免后续拉丁词被整段拖成超宽行；
-  // ASCII `.` `,` 可能是数字小数点/千分位（1.5 / 1,000），不在此处创造断点。
-  if (isProhibitLineStart(left.cp)) return left.cp !== 0x2e && left.cp !== 0x2c;
+  // 行首禁则闭合标点附着于前字：只有 CJK / 全角闭合标点之后才新建折行机会（如“你好，abc”），
+  // 避免把 12:30、don’t、100%done、hello!world 或 URL 协议前缀等 ASCII 词内部切开；
+  // 西文弯引号/省略号等其余标点只在紧邻 CJK 字符时沿用原有 CJK 邻接规则。
+  if (isProhibitLineStart(left.cp)) {
+    if (isCjkPunctuationCodePoint(left.cp)) return true;
+    return isCjkCodePoint(left.cp) || isCjkCodePoint(right.cp)
+      || isEmojiCodePoint(left.cp) || isEmojiCodePoint(right.cp);
+  }
   if (isCjkCodePoint(left.cp) || isCjkCodePoint(right.cp)) return true;
   if (isEmojiCodePoint(left.cp) || isEmojiCodePoint(right.cp)) return true;
   return false;
@@ -469,6 +495,8 @@ export function layoutText(options = {}) {
       let nextPos = -1;
       let bestOpportunity = -1;
       let firstOpportunity = -1;
+      // 仅 trimEdgeSpaces 模式启用：合法禁则断点都放不下时，放宽行尾禁则的紧急断点（开括号可留行尾）
+      let relaxedBestOpportunity = -1;
       prefixWidth[start] = 0;
       for (let i = start; i < n; i += 1) {
         if (items[i].kind === 'hard-break') {
@@ -484,18 +512,37 @@ export function layoutText(options = {}) {
         const isLastItem = i === n - 1;
         if (!isLastItem && !canBreakAtBoundary(items, i, preserveSpaces)) continue;
         const rawEnd = isLastItem ? n : i + 1;
-        const contentEnd = lineEndInfo(start, rawEnd, false);
-        // 行尾禁则：裁掉行尾可折叠空格后若末字是开括号（如 "字（ 字" 的空格断点），
-        // 该断点会把开括号留在上一行行尾，不算合法折行机会；跳过它让贪心断点退回前一个机会，
-        // 即把开括号连同后续内容一起拉到下一行（最后一项断点除外，段尾开括号无下一行可去）。
-        if (trimEdgeSpaces && !isLastItem && contentEnd > start && isProhibitLineEnd(items[contentEnd - 1].cp)) continue;
-        const w = prefixWidth[contentEnd];
-        if (firstOpportunity < 0 && contentEnd > start) firstOpportunity = contentEnd;
-        if (w <= wrapLimit + 1e-6) {
-          bestOpportunity = contentEnd;
-        } else if (allStepsNonNegative && bestOpportunity > start) {
-          // 步进全部非负时 contentEnd 单调不减、前缀宽度只会更大，后面的候选不可能再放下，提前结束扫描
-          break;
+        const trimmedEnd = lineEndInfo(start, rawEnd, false);
+        // 行尾禁则：开括号不能留在上一行行尾——把断点回退到尾部开括号（及其前空白）之前，
+        // 即把开括号连同后续内容拉到下一行；段落末尾（isLastItem）允许以开括号收尾。
+        // pre-wrap 保留空格，按跳过尾随空白后的有效末字符判断（不会把开括号+空格当合法行尾）。
+        let strictEnd = trimmedEnd;
+        if (!isLastItem) {
+          for (;;) {
+            let idx = strictEnd - 1;
+            while (idx >= start && isSpaceLikeItem(items[idx])) idx -= 1;
+            if (idx < start) break;
+            if (!isProhibitLineEnd(items[idx].cp)) break;
+            strictEnd = idx;
+            if (trimEdgeSpaces) {
+              while (strictEnd > start && items[strictEnd - 1].kind === 'space') strictEnd -= 1;
+            }
+          }
+        }
+        if (strictEnd > start) {
+          const w = prefixWidth[strictEnd];
+          if (firstOpportunity < 0) firstOpportunity = strictEnd;
+          if (w <= wrapLimit + 1e-6) {
+            bestOpportunity = strictEnd;
+          } else if (allStepsNonNegative && bestOpportunity > start) {
+            // 步进全部非负时更长前缀只会更宽：已有放得下的合法断点且当前候选超宽，提前结束扫描
+            break;
+          }
+        }
+        if (trimEdgeSpaces && trimmedEnd > start && strictEnd < trimmedEnd) {
+          // 合法断点被回退到开括号之前（或开括号就在行首）：保留未回退断点作为紧急回退候选
+          const w = prefixWidth[trimmedEnd];
+          if (w <= wrapLimit + 1e-6) relaxedBestOpportunity = trimmedEnd;
         }
         if (isLastItem) break;
       }
@@ -503,6 +550,7 @@ export function layoutText(options = {}) {
       if (chosenEnd < 0) {
         let target = -1;
         if (bestOpportunity > start) target = bestOpportunity;
+        else if (relaxedBestOpportunity > start) target = relaxedBestOpportunity;
         else if (firstOpportunity > start) target = firstOpportunity;
 
         if (target > start) {
