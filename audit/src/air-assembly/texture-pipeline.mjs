@@ -22,18 +22,239 @@
  *   - `sync` returns `{ textureUploads, textures }` where `textures(page)` resolves a texture handle
  *     for the WebGL2 renderer's page bindings (glyph pages first, then decoded image textures
  *     registered through `createImageTexture`, then injected external textures);
- *   - decoded image textures (`createImageTexture({ page, width, height, source|data, filter, wrap })`)
+ *   - decoded image textures (`createImageTexture({ page, width, height, source|data, filter, wrap, ... })`)
  *     live in a reserved page-id space (air-assembly image resources start at 65536) and are
  *     created eagerly by the assembly image loader rather than on `sync`; they are never mixed
- *     with glyph page entries and are released on `destroyAll()` / `dispose()`;
+ *     with glyph page entries and are released on `destroyAll()` / `dispose()`. Page aliases bind
+ *     to shared canonical image records so identical canonical resource identity (normalized URL
+ *     or source handle, plus width/height/filter/wrap/premultiply/flipY/colorSpace/atlas content
+ *     options) uploads one GPU texture; `releaseImageTexture(page)` / `releasePage(page)` unbinds
+ *     one page alias and frees the GPU texture only once its last live page alias lets go;
+ *   - async image requests (`loadImageTexture` / `uploadImageTexture` / `getOrCreateImageTextureAsync`)
+ *     dedupe concurrent loads/uploads per canonical key and clean in-flight entries on rejection;
+ *     version/revision/src bumps or `invalidateImageTexture` retire old records via the manager
+ *     release hook and guard async completion with epoch tokens so stale uploads never overwrite
+ *     a newer texture;
  *   - `plan` is inspected only for accounting; GL textures for gradients are owned by air-render.
  *
  * Pure JS: GL context and optional external handles are injected; no host globals are touched.
  */
 
 import { createTextureManager } from '../air-texture/texture-manager.mjs';
+import { parseUrl, resolveUrl } from '../air-webhost/url.mjs';
 import { AIR_ASSEMBLY_ERROR, airAssemblyError, errorMessage } from './errors.mjs';
 import { trackAtlasMutations } from './atlas-tracker.mjs';
+
+const URL_SCHEME_RE = /^[A-Za-z][A-Za-z0-9+.-]*:/;
+const IMAGES_UNREADABLE = Symbol('air-assembly-image-unreadable');
+
+function safeGet(obj, key) {
+  try {
+    if (obj === null || obj === undefined) return undefined;
+    if (typeof obj !== 'object' && typeof obj !== 'function') return undefined;
+    return obj[key];
+  } catch (_error) {
+    return IMAGES_UNREADABLE;
+  }
+}
+
+function safeString(value) {
+  try {
+    return typeof value === 'string' ? value : String(value);
+  } catch (_error) {
+    return '';
+  }
+}
+
+function safePositiveInt(value) {
+  try {
+    const n = typeof value === 'number' ? value : Number(value);
+    if (!Number.isFinite(n) || n <= 0) return null;
+    return Math.trunc(n);
+  } catch (_error) {
+    return null;
+  }
+}
+
+function safeVersionValue(value) {
+  if (value === undefined || value === null || value === IMAGES_UNREADABLE) return '';
+  if (typeof value === 'number') return Number.isFinite(value) ? `n:${value}` : 'n:0';
+  if (typeof value === 'string') return `s:${value}`;
+  if (typeof value === 'boolean') return `b:${value ? 1 : 0}`;
+  return '';
+}
+
+function normalizeCanonicalUrl(raw, baseUrl) {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (trimmed === '') return '';
+  try {
+    const base = typeof baseUrl === 'string' ? baseUrl.trim() : '';
+    let resolved = null;
+    if (base && parseUrl(base) !== null) {
+      resolved = resolveUrl(trimmed, base);
+    } else if (URL_SCHEME_RE.test(trimmed)) {
+      const parsed = parseUrl(trimmed);
+      resolved = parsed ? parsed.href : trimmed;
+    } else if (trimmed.startsWith('//')) {
+      const parsed = parseUrl(`https:${trimmed}`);
+      resolved = parsed ? parsed.href : trimmed;
+    }
+    if (resolved !== null && URL_SCHEME_RE.test(resolved)) {
+      const parsed = parseUrl(resolved);
+      if (parsed && parsed.host) {
+        const origin = `${parsed.protocol}//${parsed.host}`;
+        const folded = resolveUrl(`${parsed.pathname}${parsed.search}`, `${origin}/`);
+        return folded;
+      }
+      return parsed ? parsed.href : resolved;
+    }
+    const relativeResolved = resolveUrl(trimmed, 'https://air-relative.invalid/');
+    const prefix = 'https://air-relative.invalid';
+    if (relativeResolved.startsWith(prefix)) return `rel:${relativeResolved.slice(prefix.length)}`;
+    return relativeResolved;
+  } catch (_error) {
+    return trimmed;
+  }
+}
+
+function canonicalizeSourceHandle(source) {
+  let current = source;
+  const seen = new Set();
+  for (let depth = 0; depth < 6; depth += 1) {
+    if (!current || (typeof current !== 'object' && typeof current !== 'function')) break;
+    if (seen.has(current)) break;
+    seen.add(current);
+    const raw = safeGet(current, '__raw');
+    if (raw !== undefined && raw !== null && raw !== IMAGES_UNREADABLE) {
+      current = raw;
+      continue;
+    }
+    const inner = safeGet(current, 'image') !== IMAGES_UNREADABLE ? safeGet(current, 'image') : undefined;
+    const next = inner !== undefined && inner !== null
+      ? inner
+      : (safeGet(current, 'source') !== IMAGES_UNREADABLE ? safeGet(current, 'source') : undefined);
+    if (next && (typeof next === 'object' || typeof next === 'function')) {
+      current = next;
+      continue;
+    }
+    break;
+  }
+  return current;
+}
+
+function normalizeFilterOption(spec) {
+  const sampling = safeGet(spec, 'sampling');
+  const imageRendering = safeGet(spec, 'imageRendering');
+  const filter = safeGet(spec, 'filter');
+  const samplingStr = sampling === IMAGES_UNREADABLE || sampling === undefined || sampling === null
+    ? ''
+    : safeString(sampling).trim().toLowerCase().replace(/_/g, '-');
+  const renderingStr = imageRendering === IMAGES_UNREADABLE || imageRendering === undefined || imageRendering === null
+    ? ''
+    : safeString(imageRendering).trim().toLowerCase().replace(/_/g, '-');
+  const filterStr = filter === IMAGES_UNREADABLE || filter === undefined || filter === null
+    ? ''
+    : safeString(filter).trim().toLowerCase().replace(/_/g, '-');
+  const hintNearest = (s) => s === 'nearest' || s === 'pixelated' || s === 'crisp-edges';
+  if (hintNearest(samplingStr)) return 'nearest';
+  if (samplingStr === '') {
+    if (hintNearest(renderingStr)) return 'nearest';
+  }
+  if (filterStr === 'nearest') return 'nearest';
+  return 'linear';
+}
+
+function normalizeWrapOption(spec) {
+  const wrap = safeGet(spec, 'wrap');
+  const wrapS = safeGet(spec, 'wrapS');
+  const wrapT = safeGet(spec, 'wrapT');
+  const norm = (v, fallback) => {
+    const s = typeof v === 'string' ? v.trim().toLowerCase().replace(/_/g, '-') : '';
+    if (s === 'repeat') return 'repeat';
+    if (s === 'mirrored-repeat' || s === 'mirror-repeat') return 'mirrored-repeat';
+    if (s === 'clamp' || s === 'clamp-to-edge' || s === 'clamp_to_edge') return 'clamp';
+    return fallback;
+  };
+  const base = norm(wrap, 'clamp');
+  return `${norm(wrapS, base)}/${norm(wrapT, base)}`;
+}
+
+function normalizeBooleanVariant(spec, names, defaultValue = false) {
+  for (const name of names) {
+    const v = safeGet(spec, name);
+    if (v === IMAGES_UNREADABLE || v === undefined || v === null) continue;
+    if (typeof v === 'string') {
+      const s = v.trim().toLowerCase();
+      if (s === 'true' || s === '1' || s === 'yes' || s === 'premultiply' || s === 'premultiplied') return true;
+      if (s === 'false' || s === '0' || s === 'no' || s === 'none' || s === 'unpremultiplied') return false;
+      continue;
+    }
+    return Boolean(v);
+  }
+  return defaultValue;
+}
+
+function normalizeColorSpaceOption(spec) {
+  const atlasObjRaw = safeGet(spec, 'atlas');
+  const atlasObj = atlasObjRaw && typeof atlasObjRaw === 'object' ? atlasObjRaw : null;
+  const optionsObjRaw = safeGet(spec, 'options');
+  const optionsObj = optionsObjRaw && typeof optionsObjRaw === 'object' ? optionsObjRaw : null;
+  for (const candidate of [spec, atlasObj, optionsObj]) {
+    const v = safeGet(candidate, 'colorSpace');
+    if (v === undefined || v === null || v === IMAGES_UNREADABLE) continue;
+    const s = safeString(v).trim().toLowerCase();
+    if (s) return s;
+  }
+  return 'srgb';
+}
+
+function normalizeAtlasVariant(spec) {
+  const atlas = safeGet(spec, 'atlas');
+  const parts = [];
+  if (typeof atlas === 'string' || typeof atlas === 'number') {
+    parts.push(`id=${safeString(atlas)}`);
+  } else if (atlas && typeof atlas === 'object') {
+    const aid = safeGet(atlas, 'id');
+    if (aid !== undefined && aid !== null && aid !== IMAGES_UNREADABLE) parts.push(`id=${safeString(aid)}`);
+  }
+  for (const key of ['atlasKey', 'atlasId', 'atlasPage', 'pageIndex', 'subRect', 'uvRect', 'atlasRect', 'region']) {
+    const v = safeGet(spec, key);
+    if (v === undefined || v === null || v === IMAGES_UNREADABLE) continue;
+    if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') {
+      parts.push(`${key}=${safeString(v)}`);
+    } else if (typeof v === 'object' && Array.isArray(v)) {
+      parts.push(`${key}=[${v.map((item) => safeString(item)).join(',')}]`);
+    } else if (typeof v === 'object') {
+      const keys = ['x', 'y', 'width', 'height', 'w', 'h', 'u0', 'v0', 'u1', 'v1']
+        .map((k) => [k, safeGet(v, k)])
+        .filter(([, val]) => val !== undefined && val !== IMAGES_UNREADABLE)
+        .map(([k, val]) => `${k}:${safeString(val)}`);
+      if (keys.length) parts.push(`${key}={${keys.join(',')}}`);
+    }
+  }
+  const atlasOpts = safeGet(spec, 'atlasOptions');
+  if (atlasOpts && typeof atlasOpts === 'object' && !Array.isArray(atlasOpts)) {
+    const keys = Object.keys(atlasOpts).sort();
+    for (const k of keys) {
+      const v = safeGet(atlasOpts, k);
+      if (v === undefined || v === IMAGES_UNREADABLE) continue;
+      if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') {
+        parts.push(`atlas.${k}=${safeString(v)}`);
+      }
+    }
+  }
+  return parts.sort().join('|');
+}
+
+function readVersionOf(spec) {
+  for (const key of ['version', 'revision', 'rev', 'generation']) {
+    const v = safeGet(spec, key);
+    const encoded = safeVersionValue(v);
+    if (encoded !== '') return encoded;
+  }
+  return '';
+}
 
 function mapAtlasFormat(format) {
   const f = String(format === undefined || format === null ? 'r8' : format).toLowerCase();
@@ -153,11 +374,28 @@ export function createAssemblyTexturePipeline(options = {}) {
   }
 
   const entries = new Map();
-  const imageEntries = new Map();
+  const imageRecords = new Map();
+  const imageSourceIndex = new Map();
+  const imagePages = new Map();
+  const pageEpochs = new Map();
+  const urlEpochs = new Map();
+  const contentVersionSeqs = new Map();
+  const imageInflight = new Map();
+  const imageEpochs = new Map();
+  const baseUrlOption = safeGet(options, 'baseUrl');
+  const baseUrl = typeof baseUrlOption === 'string' ? baseUrlOption : null;
+  const optionsDecodeImage = safeGet(options, 'decodeImage');
+  const decodeImageOption = typeof optionsDecodeImage === 'function' ? optionsDecodeImage : null;
+  const optionsLoadImage = safeGet(options, 'loadImage');
+  const loadImageOption = typeof optionsLoadImage === 'function' ? optionsLoadImage : null;
   let frameUploads = 0;
   let totalUploads = 0;
   let hashCalls = 0;
   let imageUploads = 0;
+  let imageDedupeHits = 0;
+  let imageReleases = 0;
+  let imageInFlightDedupeHits = 0;
+  let nextImageToken = 1;
   let disposed = false;
 
   function releaseEntry(entry) {
@@ -167,6 +405,388 @@ export function createAssemblyTexturePipeline(options = {}) {
     } catch (_releaseError) {
       // Best-effort release; destroyAll covers final teardown.
     }
+  }
+
+  function destroyOrReleaseImageTexture(texId) {
+    if (texId === undefined || texId === null) return;
+    try {
+      if (typeof manager.release === 'function') {
+        manager.release(texId);
+        return;
+      }
+      if (typeof manager.destroyTexture === 'function') {
+        manager.destroyTexture(texId);
+        return;
+      }
+      if (typeof manager.deleteTexture === 'function') {
+        manager.deleteTexture(texId);
+      }
+    } catch (_releaseError) {
+      // Best-effort release; destroyAll covers final teardown.
+    }
+  }
+
+  function retireImageRecord(record) {
+    if (!record || record.retired) return;
+    record.retired = true;
+    for (const page of Array.from(record.pages)) {
+      const binding = imagePages.get(page);
+      if (binding && binding.record === record) imagePages.delete(page);
+    }
+    record.pages.clear();
+    if (imageRecords.get(record.key) === record) imageRecords.delete(record.key);
+    if (record.sourceIndexKey) {
+      const srcSet = imageSourceIndex.get(record.sourceIndexKey);
+      if (srcSet) {
+        srcSet.delete(record);
+        if (srcSet.size === 0) imageSourceIndex.delete(record.sourceIndexKey);
+      }
+    }
+    imageEpochs.set(record.key, (imageEpochs.get(record.key) || 0) + 1);
+    destroyOrReleaseImageTexture(record.texId);
+    imageReleases += 1;
+  }
+
+  function imageSourceIndexKeyOf(desc) {
+    if (!desc.sourceHandle) return null;
+    return `h:${desc.sourceHandleId}|${desc.optionsSuffix}|v=${encodeURIComponent(desc.version)}`;
+  }
+
+  function registerImageSourceIndex(record, desc) {
+    const idxKey = imageSourceIndexKeyOf(desc);
+    if (!idxKey) return;
+    record.sourceIndexKey = idxKey;
+    let set = imageSourceIndex.get(idxKey);
+    if (!set) {
+      set = new Set();
+      imageSourceIndex.set(idxKey, set);
+    }
+    set.add(record);
+  }
+
+  function findReusableRecord(desc, width, height) {
+    const exact = imageRecords.get(desc.key);
+    if (exact && !exact.retired && exact.width === width && exact.height === height) {
+      return exact;
+    }
+    const idxKey = imageSourceIndexKeyOf(desc);
+    if (idxKey) {
+      const set = imageSourceIndex.get(idxKey);
+      if (set) {
+        for (const candidate of set) {
+          if (!candidate.retired && candidate.width === width && candidate.height === height
+            && candidate.version === desc.version) {
+            return candidate;
+          }
+        }
+      }
+    }
+    return null;
+  }
+
+  function retireSupersededVersions(desc) {
+    if (desc.version === '') return;
+    for (const record of Array.from(imageRecords.values())) {
+      if (!record.retired && record.contentKey === desc.contentKey && record.version !== desc.version) {
+        for (const page of Array.from(record.pages)) {
+          const binding = imagePages.get(page);
+          if (binding && binding.record === record) imagePages.delete(page);
+        }
+        record.pages.clear();
+        imageEpochs.set(record.key, (imageEpochs.get(record.key) || 0) + 1);
+        if (imageRecords.get(record.key) === record) imageRecords.delete(record.key);
+        if (record.sourceIndexKey) {
+          const srcSet = imageSourceIndex.get(record.sourceIndexKey);
+          if (srcSet) {
+            srcSet.delete(record);
+            if (srcSet.size === 0) imageSourceIndex.delete(record.sourceIndexKey);
+          }
+        }
+        record.retired = true;
+        destroyOrReleaseImageTexture(record.texId);
+        imageReleases += 1;
+      }
+    }
+  }
+
+  function currentImageEpoch(key) {
+    return imageEpochs.get(key) || 0;
+  }
+
+  function resolveSpecDims(spec, fallbackSource) {
+    const directW = safePositiveInt(safeGet(spec, 'width'));
+    const directH = safePositiveInt(safeGet(spec, 'height'));
+    if (directW && directH) return { width: directW, height: directH };
+    const nw = safePositiveInt(safeGet(spec, 'naturalWidth'));
+    const nh = safePositiveInt(safeGet(spec, 'naturalHeight'));
+    if (nw && nh) return { width: nw, height: nh };
+    const img = safeGet(spec, 'image');
+    if (img && typeof img === 'object') {
+      const iw = safePositiveInt(safeGet(img, 'width')) || safePositiveInt(safeGet(img, 'naturalWidth'));
+      const ih = safePositiveInt(safeGet(img, 'height')) || safePositiveInt(safeGet(img, 'naturalHeight'));
+      if (iw && ih) return { width: iw, height: ih };
+    }
+    if (fallbackSource && typeof fallbackSource === 'object') {
+      const sw = safePositiveInt(safeGet(fallbackSource, 'width')) || safePositiveInt(safeGet(fallbackSource, 'naturalWidth'));
+      const sh = safePositiveInt(safeGet(fallbackSource, 'naturalHeight')) || safePositiveInt(safeGet(fallbackSource, 'height'));
+      if (sw && sh) return { width: sw, height: sh };
+    }
+    return { width: null, height: null };
+  }
+
+  function extractImagePayload(spec) {
+    const directSource = safeGet(spec, 'source');
+    if (directSource !== undefined && directSource !== null && directSource !== IMAGES_UNREADABLE) {
+      return { source: directSource, data: null };
+    }
+    const directData = safeGet(spec, 'data');
+    if (directData !== undefined && directData !== null && directData !== IMAGES_UNREADABLE) {
+      return { source: null, data: directData };
+    }
+    const imageField = safeGet(spec, 'image');
+    if (imageField !== undefined && imageField !== null && imageField !== IMAGES_UNREADABLE) {
+      if (typeof imageField === 'object') {
+        const innerSource = safeGet(imageField, 'source');
+        if (innerSource && innerSource !== IMAGES_UNREADABLE) return { source: innerSource, data: null };
+        const innerData = safeGet(imageField, 'data');
+        if (innerData && innerData !== IMAGES_UNREADABLE) return { source: null, data: innerData };
+        if (safeGet(imageField, 'ok') === false || safeGet(imageField, 'failed') === true || safeGet(imageField, 'error')) {
+          return { source: null, data: null };
+        }
+      }
+      return { source: imageField, data: null };
+    }
+    return { source: null, data: null };
+  }
+
+  function extractUrlCandidate(spec) {
+    const directSrc = safeGet(spec, 'src');
+    if (typeof directSrc === 'string' && directSrc.trim() !== '') return directSrc;
+    const urlField = safeGet(spec, 'url');
+    if (typeof urlField === 'string' && urlField.trim() !== '') return urlField;
+    const href = safeGet(spec, 'href');
+    if (typeof href === 'string' && href.trim() !== '') return href;
+    const key = safeGet(spec, 'key');
+    if (typeof key === 'string' && key.trim() !== '') return key;
+    const imageField = safeGet(spec, 'image');
+    if (imageField && typeof imageField === 'object') {
+      const innerSrc = safeGet(imageField, 'src');
+      if (typeof innerSrc === 'string' && innerSrc.trim() !== '') return innerSrc;
+    }
+    const sourceObj = safeGet(spec, 'source');
+    if (sourceObj && typeof sourceObj === 'object') {
+      const innerSrc = safeGet(sourceObj, 'src');
+      if (typeof innerSrc === 'string' && innerSrc.trim() !== '') return innerSrc;
+    }
+    return null;
+  }
+
+  function dataContentToken(data) {
+    if (data instanceof ArrayBuffer) return hashPagePixels(data);
+    if (ArrayBuffer.isView(data)) return hashPagePixels(new Uint8Array(data.buffer, data.byteOffset, data.byteLength));
+    if (Array.isArray(data)) return `arr:${data.length}:${hashPagePixels(Uint8Array.from(data))}`;
+    return `ref:${identityOf(data)}`;
+  }
+
+  function describeImageKey(spec) {
+    const url = extractUrlCandidate(spec);
+    const rawData = safeGet(spec, 'data');
+    const payload = extractImagePayload(spec);
+    const filter = normalizeFilterOption(spec);
+    const wrap = normalizeWrapOption(spec);
+    const premultiply = normalizeBooleanVariant(spec, ['premultiply', 'premultiplyAlpha', 'premultipliedAlpha'], false);
+    const flipY = normalizeBooleanVariant(spec, ['flipY', 'flipYWebGL'], false);
+    const colorSpace = normalizeColorSpaceOption(spec);
+    const atlasVariant = normalizeAtlasVariant(spec);
+    const version = readVersionOf(spec);
+    const format = 'rgba8';
+    let identityPart;
+    if (url !== null) {
+      identityPart = `url:${JSON.stringify(normalizeCanonicalUrl(url, baseUrl))}`;
+    } else if (payload.source !== null) {
+      identityPart = `src:${identityOf(canonicalizeSourceHandle(payload.source))}`;
+    } else if (payload.data !== null) {
+      identityPart = `data:${identityOf(payload.data)}:${dataContentToken(payload.data)}`;
+    } else if (rawData !== IMAGES_UNREADABLE && rawData !== undefined) {
+      identityPart = `data:${identityOf(rawData)}`;
+    } else {
+      identityPart = `obj:${identityOf(spec)}`;
+    }
+    const dims = resolveSpecDims(spec, payload.source);
+    const baseContent = [
+      identityPart,
+      `fmt=${format}`,
+      `filter=${filter}`,
+      `wrap=${wrap}`,
+      `premultiply=${premultiply ? 1 : 0}`,
+      `flipY=${flipY ? 1 : 0}`,
+      `colorSpace=${encodeURIComponent(colorSpace)}`,
+    ];
+    if (atlasVariant !== '') baseContent.push(`atlas=${encodeURIComponent(atlasVariant)}`);
+    if (dims.width && dims.height) baseContent.push(`size=${dims.width}x${dims.height}`);
+    const contentKey = baseContent.join(';');
+    const versionedKey = version !== '' ? `${contentKey};v=${encodeURIComponent(version)}` : contentKey;
+    const optionsSuffix = contentKey.slice(identityPart.length);
+    const sourceHandle = payload.source !== null ? canonicalizeSourceHandle(payload.source) : null;
+    return {
+      key: versionedKey,
+      contentKey,
+      optionsSuffix,
+      sourceHandle: sourceHandle && (typeof sourceHandle === 'object' || typeof sourceHandle === 'function') ? sourceHandle : null,
+      sourceHandleId: sourceHandle ? identityOf(sourceHandle) : 0,
+      version,
+      url: url !== null ? normalizeCanonicalUrl(url, baseUrl) : null,
+      filter,
+      wrap,
+      premultiply,
+      flipY,
+      colorSpace,
+      atlasVariant,
+      format,
+      dims,
+      payload,
+    };
+  }
+
+  function publicImageEntry(record, page, spec) {
+    if (!record) return null;
+    if (record.entry) return record.entry;
+    const entryPage = Number.isInteger(page) ? page : record.page;
+    const entry = {
+      texId: record.texId,
+      page: entryPage,
+      width: record.width,
+      height: record.height,
+      filter: record.filter,
+      wrap: record.wrap === 'clamp' ? 'clamp' : record.wrap,
+      src: record.src,
+      key: record.key,
+      resourceKey: record.contentKey,
+      premultiply: record.premultiply,
+      flipY: record.flipY,
+      colorSpace: record.colorSpace,
+      version: record.version,
+      record,
+    };
+    try {
+      Object.defineProperty(entry, 'handle', {
+        get() { return getHandleForRecord(record); },
+        enumerable: false,
+        configurable: true,
+      });
+    } catch (_defineError) {
+      // Non-fatal convenience field.
+    }
+    record.entry = entry;
+    return entry;
+  }
+
+  function getHandleForRecord(record) {
+    if (!record || record.retired) return null;
+    try {
+      if (typeof manager.getTextureHandle === 'function') {
+        return manager.getTextureHandle(record.texId);
+      }
+      if (typeof manager.getHandle === 'function') {
+        return manager.getHandle(record.texId);
+      }
+    } catch (_handleError) {
+      return null;
+    }
+    return null;
+  }
+
+  function createSharedImageRecord(spec, desc, createOpts, explicitDims) {
+    const width = createOpts.width;
+    const height = createOpts.height;
+    let texId;
+    try {
+      texId = manager.createTexture(createOpts);
+    } catch (err) {
+      throw airAssemblyError(
+        AIR_ASSEMBLY_ERROR.TEXTURE_MANAGER_FAILED,
+        `createAssemblyTexturePipeline: image createTexture failed (${width}x${height} rgba8): ${errorMessage(err)}`,
+        { cause: err },
+      );
+    }
+    const wrapPublic = createOpts.wrap;
+    const record = {
+      texId,
+      key: desc.key,
+      contentKey: desc.contentKey,
+      page: Number.isInteger(safeGet(spec, 'page')) ? safeGet(spec, 'page') : null,
+      width,
+      height,
+      filter: desc.filter,
+      wrap: wrapPublic,
+      wrapKey: desc.wrap,
+      src: desc.url || (typeof safeGet(spec, 'src') === 'string' ? safeGet(spec, 'src') : null),
+      url: desc.url,
+      premultiply: desc.premultiply,
+      flipY: desc.flipY,
+      colorSpace: desc.colorSpace,
+      format: desc.format,
+      version: desc.version,
+      versionToken: readVersionOf(spec),
+      sourceRef: createOpts.source !== undefined ? createOpts.source : null,
+      dataRef: createOpts.data !== undefined ? createOpts.data : null,
+      dimsExplicit: explicitDims,
+      pages: new Set(),
+      retired: false,
+    };
+    retireSupersededVersions(desc);
+    imageRecords.set(desc.key, record);
+    registerImageSourceIndex(record, desc);
+    imageUploads += 1;
+    return record;
+  }
+
+  function buildCreateOptions(spec, desc, dims) {
+    const filter = desc.filter;
+    const wrapParts = desc.wrap.split('/');
+    const wrap = wrapParts[0] === 'repeat' || wrapParts[1] === 'repeat' ? 'repeat' : 'clamp';
+    const createOpts = {
+      width: dims.width,
+      height: dims.height,
+      format: 'rgba8',
+      filter: filter === 'nearest' ? 'nearest' : 'linear',
+      wrap,
+    };
+    if (desc.payload.data !== null) createOpts.data = desc.payload.data;
+    else if (desc.payload.source !== null) createOpts.source = desc.payload.source;
+    return createOpts;
+  }
+
+  function bindPageToRecord(page, record) {
+    const existing = imagePages.get(page);
+    if (existing && existing.record !== record) {
+      retirePageBinding(page);
+    }
+    imagePages.set(page, { record });
+    record.pages.add(page);
+  }
+
+  function retirePageBinding(page, opts = undefined) {
+    const binding = imagePages.get(page);
+    if (!binding) return false;
+    imagePages.delete(page);
+    const record = binding.record;
+    if (record) {
+      record.pages.delete(page);
+      if (record.pages.size === 0 && !record.retired && opts?.keepUnbound !== true) {
+        retireImageRecord(record);
+      }
+    }
+    return true;
+  }
+
+  function latestContentVersionToken(contentKey) {
+    return contentVersionSeqs.get(contentKey) || '';
+  }
+
+  function noteContentRequest(contentKey, version) {
+    if (version !== '') contentVersionSeqs.set(contentKey, version);
+    return version;
   }
 
   // Cheap structural signature (no pixel scan): page/buffer identity, dimensions, format, byte
@@ -343,34 +963,33 @@ export function createAssemblyTexturePipeline(options = {}) {
         return null;
       }
     }
-    const imageEntry = imageEntries.get(page);
-    if (imageEntry) {
-      try {
-        return manager.getTextureHandle(imageEntry.texId);
-      } catch (_imageHandleError) {
-        return null;
-      }
+    const binding = imagePages.get(page);
+    if (binding && binding.record && !binding.record.retired) {
+      const handle = getHandleForRecord(binding.record);
+      if (handle !== null && handle !== undefined) return handle;
     }
     return lookupExternal(externalTextures, page);
   }
 
   /**
-   * Create (or return) the GL texture for a decoded image resource in the reserved image page-id
-   * space. `source` is an uploadable decoded image handle (ImageBitmap / canvas / image element);
-   * `data` is an optional tightly packed RGBA8 pixel buffer.
+   * Create (or return) the GL texture entry for a decoded image resource in the reserved image
+   * page-id space. `source` is an uploadable decoded image handle (ImageBitmap / canvas / image
+   * element); `data` is an optional tightly packed RGBA8 pixel buffer. Multiple pages requesting
+   * the same canonical image identity (normalized URL or source handle + content-affecting
+   * options) share one underlying GL texture.
    */
   function createImageTexture(spec = {}) {
     if (disposed) {
       throw airAssemblyError(AIR_ASSEMBLY_ERROR.INVALID_OPTIONS, 'createAssemblyTexturePipeline: pipeline has been disposed');
     }
-    if (!spec || typeof spec !== 'object') {
+    if (!spec || typeof spec !== 'object' || Array.isArray(spec)) {
       throw airAssemblyError(AIR_ASSEMBLY_ERROR.INVALID_OPTIONS, 'createAssemblyTexturePipeline: createImageTexture requires a descriptor object');
     }
-    const page = spec.page;
+    const page = safeGet(spec, 'page');
     if (!Number.isInteger(page) || page < 0) {
       throw airAssemblyError(
         AIR_ASSEMBLY_ERROR.INVALID_OPTIONS,
-        `createAssemblyTexturePipeline: image page must be a non-negative integer, got ${String(page)}`,
+        `createAssemblyTexturePipeline: image page must be a non-negative integer, got ${safeString(page)}`,
       );
     }
     if (entries.has(page)) {
@@ -379,56 +998,556 @@ export function createAssemblyTexturePipeline(options = {}) {
         `createAssemblyTexturePipeline: image page ${page} collides with a glyph atlas page`,
       );
     }
-    const existing = imageEntries.get(page);
-    if (existing) return existing;
-    const width = Number(spec.width);
-    const height = Number(spec.height);
-    if (!Number.isInteger(width) || width <= 0 || !Number.isInteger(height) || height <= 0) {
+    const payload = extractImagePayload(spec);
+    const widthRaw = safeGet(spec, 'width');
+    const heightRaw = safeGet(spec, 'height');
+    const inferredDims = (widthRaw === undefined || widthRaw === null || heightRaw === undefined || heightRaw === null)
+      ? resolveSpecDims(spec, payload.source)
+      : null;
+    const widthInput = (widthRaw === undefined || widthRaw === null) && inferredDims ? inferredDims.width : widthRaw;
+    const heightInput = (heightRaw === undefined || heightRaw === null) && inferredDims ? inferredDims.height : heightRaw;
+    const widthNum = typeof widthInput === 'number' ? widthInput : safeNumberCoerce(widthInput);
+    const heightNum = typeof heightInput === 'number' ? heightInput : safeNumberCoerce(heightInput);
+    if (!Number.isInteger(widthNum) || widthNum <= 0 || !Number.isInteger(heightNum) || heightNum <= 0) {
       throw airAssemblyError(
         AIR_ASSEMBLY_ERROR.INVALID_OPTIONS,
-        `createAssemblyTexturePipeline: image dimensions must be positive integers, got ${String(spec.width)}x${String(spec.height)}`,
+        `createAssemblyTexturePipeline: image dimensions must be positive integers, got ${safeString(widthInput)}x${safeString(heightInput)}`,
       );
     }
-    const hasSource = spec.source !== undefined && spec.source !== null;
-    const hasData = spec.data !== undefined && spec.data !== null;
-    if (!hasSource && !hasData) {
+    if (!payload.source && !payload.data) {
       throw airAssemblyError(
         AIR_ASSEMBLY_ERROR.INVALID_OPTIONS,
         'createAssemblyTexturePipeline: createImageTexture requires source (decoded image) or data (RGBA8 pixels)',
       );
     }
-    const filter = spec.filter === 'nearest' ? 'nearest' : 'linear';
-    const wrap = spec.wrap === 'repeat' ? 'repeat' : 'clamp';
-    const createOptions = {
-      width,
-      height,
-      format: 'rgba8',
-      filter,
-      wrap,
-      ...(hasData ? { data: spec.data } : { source: spec.source }),
-    };
-    let texId;
-    try {
-      texId = manager.createTexture(createOptions);
-    } catch (err) {
-      throw airAssemblyError(
-        AIR_ASSEMBLY_ERROR.TEXTURE_MANAGER_FAILED,
-        `createAssemblyTexturePipeline: image createTexture failed for page ${page} (${width}x${height} rgba8): ${errorMessage(err)}`,
-        { cause: err },
-      );
+
+    const desc = describeImageKey(spec);
+    noteContentRequest(desc.contentKey, desc.version);
+    const existing = imagePages.get(page);
+    if (existing && !existing.record.retired) {
+      const forceReload = safeGet(spec, 'reload') === true || safeGet(spec, 'force') === true || safeGet(spec, 'invalidate') === true;
+      const explicitVersionBump = desc.version !== '' && desc.version !== existing.record.version;
+      const explicitSrcUrl = extractUrlCandidate(spec) !== null ? normalizeCanonicalUrl(extractUrlCandidate(spec), baseUrl) : null;
+      const srcChanged = explicitSrcUrl !== null && existing.record.url !== null
+        ? explicitSrcUrl !== existing.record.url
+        : (explicitSrcUrl !== null && existing.record.src !== null
+          ? explicitSrcUrl !== normalizeCanonicalUrl(existing.record.src, baseUrl)
+          : false);
+      const contentOptionsChanged = desc.filter !== existing.record.filter
+        || desc.wrap !== (existing.record.wrapKey || desc.wrap)
+        || desc.premultiply !== existing.record.premultiply
+        || desc.flipY !== existing.record.flipY
+        || desc.colorSpace !== existing.record.colorSpace
+        || (widthNum !== existing.record.width || heightNum !== existing.record.height);
+      if (!forceReload && !explicitVersionBump && !srcChanged && !contentOptionsChanged) {
+        imageDedupeHits += 1;
+        return publicImageEntry(existing.record, page, spec);
+      }
+      retirePageBinding(page);
     }
-    const entry = {
-      texId,
-      page,
-      width,
-      height,
-      filter,
-      wrap,
-      src: typeof spec.src === 'string' ? spec.src : null,
+
+    let record = findReusableRecord(desc, widthNum, heightNum);
+
+    if (!record) {
+      const createOptions = buildCreateOptions(spec, desc, { width: widthNum, height: heightNum });
+      record = createSharedImageRecord(spec, desc, createOptions, true);
+    } else {
+      imageDedupeHits += 1;
+    }
+    bindPageToRecord(page, record);
+    return publicImageEntry(record, page, spec);
+  }
+
+  function safeNumberCoerce(value) {
+    try {
+      return Number(value);
+    } catch (_error) {
+      return NaN;
+    }
+  }
+
+  function safeCallAsync(fn, thisArg, args) {
+    try {
+      return Promise.resolve(fn.apply(thisArg, args));
+    } catch (err) {
+      return Promise.reject(err instanceof Error ? err : new Error(errorMessage(err)));
+    }
+  }
+
+  function normalizeDecodedResult(decoded, spec) {
+    if (decoded === null || decoded === undefined) {
+      throw airAssemblyError(AIR_ASSEMBLY_ERROR.IMAGE_DECODE_FAILED, 'createAssemblyTexturePipeline: image decode returned no image');
+    }
+    if (typeof decoded !== 'object' && typeof decoded !== 'function') {
+      throw airAssemblyError(AIR_ASSEMBLY_ERROR.IMAGE_DECODE_FAILED, 'createAssemblyTexturePipeline: image decode returned a non-object');
+    }
+    if (safeGet(decoded, 'ok') === false || safeGet(decoded, 'failed') === true) {
+      const err = safeGet(decoded, 'error');
+      const message = err ? errorMessage(err) : `image load failed for ${describeImageKey(spec).url || '<source>'}`;
+      throw airAssemblyError(AIR_ASSEMBLY_ERROR.IMAGE_DECODE_FAILED, `createAssemblyTexturePipeline: ${message}`, { cause: err });
+    }
+    if (decoded instanceof ArrayBuffer || ArrayBuffer.isView(decoded)) {
+      const merged = Object.assign(Object.create(Object.getPrototypeOf(spec) || Object.prototype), spec);
+      try {
+        merged.data = decoded;
+      } catch (_assignError) {
+        return { data: decoded };
+      }
+      return merged;
+    }
+    const hasDirectPayload = safeGet(decoded, 'source') !== undefined || safeGet(decoded, 'image') !== undefined || safeGet(decoded, 'data') !== undefined;
+    if (!hasDirectPayload && (typeof decoded === 'object')) {
+      return { ...spec, source: decoded };
+    }
+    return { ...spec, ...decoded };
+  }
+
+  function hasInlineImagePayload(spec) {
+    const p = extractImagePayload(spec);
+    return Boolean(p.source || p.data);
+  }
+
+  function resolveImageLoader(spec, desc) {
+    const customLoad = safeGet(spec, 'loadImage');
+    if (typeof customLoad === 'function') {
+      return (s, d) => safeCallAsync(customLoad, spec, [s, d]);
+    }
+    const customDecode = safeGet(spec, 'decodeImage');
+    if (typeof customDecode === 'function') {
+      return (s, d) => safeCallAsync(customDecode, spec, [d.url || s, s, d]);
+    }
+    if (loadImageOption) {
+      return (s, d) => safeCallAsync(loadImageOption, null, [s, d]);
+    }
+    if (decodeImageOption) {
+      return (s, d) => safeCallAsync(decodeImageOption, null, [d.url || s, s, d]);
+    }
+    const platformOption = safeGet(options, 'platform');
+    const platformDecode = platformOption && typeof platformOption === 'object'
+      ? safeGet(platformOption, 'decodeImage')
+      : undefined;
+    if (typeof platformDecode === 'function') {
+      return (s, d) => safeCallAsync(platformDecode, platformOption, [d.url || s]);
+    }
+    const envOption = safeGet(options, 'env');
+    const envDecode = envOption && typeof envOption === 'object' ? safeGet(envOption, 'decodeImage') : undefined;
+    if (typeof envDecode === 'function') {
+      return (s, d) => safeCallAsync(envDecode, envOption, [d.url || s]);
+    }
+    return null;
+  }
+
+  function loadImageTexture(spec = {}, extraOptions = undefined) {
+    if (disposed) {
+      return Promise.reject(airAssemblyError(AIR_ASSEMBLY_ERROR.INVALID_OPTIONS, 'createAssemblyTexturePipeline: pipeline has been disposed'));
+    }
+    const extra = extraOptions && typeof extraOptions === 'object' ? extraOptions : {};
+    const normalized = typeof spec === 'string'
+      ? { src: spec, ...extra }
+      : (spec && typeof spec === 'object' && !Array.isArray(spec)
+        ? (Object.keys(extra).length ? { ...spec, ...extra } : spec)
+        : { ...extra });
+    const desc = describeImageKey(normalized);
+    const pageRaw = safeGet(normalized, 'page');
+    const page = Number.isInteger(pageRaw) && pageRaw >= 0 ? pageRaw : null;
+    if (page !== null && entries.has(page)) {
+      return Promise.reject(airAssemblyError(
+        AIR_ASSEMBLY_ERROR.INVALID_OPTIONS,
+        `createAssemblyTexturePipeline: image page ${page} collides with a glyph atlas page`,
+      ));
+    }
+
+    const rawSpecObject = spec && typeof spec === 'object' ? spec : normalized;
+    const capturedVersionToken = readVersionOf(rawSpecObject);
+    const capturedSrcRef = safeGet(rawSpecObject, 'src');
+    const startEpoch = currentImageEpoch(desc.contentKey);
+    const startUrlEpoch = desc.url !== null ? (urlEpochs.get(desc.url) || 0) : 0;
+    const startPageEpoch = page !== null ? (pageEpochs.get(page) || 0) : 0;
+    const versionSeq = noteContentRequest(desc.contentKey, desc.version);
+
+    const isStillCurrent = () => {
+      if (disposed) return false;
+      if (currentImageEpoch(desc.contentKey) !== startEpoch) return false;
+      if (desc.version !== '' && desc.version !== latestContentVersionToken(desc.contentKey)) return false;
+      if (desc.url !== null && (urlEpochs.get(desc.url) || 0) !== startUrlEpoch) return false;
+      if (readVersionOf(rawSpecObject) !== capturedVersionToken) return false;
+      if (safeGet(rawSpecObject, 'src') !== capturedSrcRef) return false;
+      return true;
     };
-    imageEntries.set(page, entry);
-    imageUploads += 1;
-    return entry;
+
+    const bindResolved = (record, targetPage, checkPageEpoch = true, expectedPageEpoch = startPageEpoch) => {
+      if (!record || record.retired) {
+        if (page !== null) {
+          const boundAfterDrop = imagePages.get(page);
+          if (boundAfterDrop && !boundAfterDrop.record.retired) {
+            return publicImageEntry(boundAfterDrop.record, page, normalized);
+          }
+        }
+        if (page !== null && (pageEpochs.get(page) || 0) !== expectedPageEpoch) return null;
+        for (const candidate of imageRecords.values()) {
+          if (!candidate.retired && candidate.contentKey === desc.contentKey) {
+            return targetPage === null ? publicImageEntry(candidate, candidate.page, normalized) : bindResolved(candidate, targetPage, checkPageEpoch, expectedPageEpoch);
+          }
+        }
+        return null;
+      }
+      const tp = Number.isInteger(targetPage) && targetPage >= 0 ? targetPage : null;
+      const scheduleUnreferencedCleanup = () => {
+        Promise.resolve().then(() => {
+          if (!record.retired && record.pages.size === 0) retireImageRecord(record);
+        });
+      };
+      if (tp !== null) {
+        if (entries.has(tp)) {
+          scheduleUnreferencedCleanup();
+          return null;
+        }
+        if (checkPageEpoch && (pageEpochs.get(tp) || 0) !== expectedPageEpoch) {
+          scheduleUnreferencedCleanup();
+          return null;
+        }
+        if (!isStillCurrent() && (pageEpochs.get(tp) || 0) !== expectedPageEpoch) {
+          scheduleUnreferencedCleanup();
+          return null;
+        }
+        bindPageToRecord(tp, record);
+        return publicImageEntry(record, tp, normalized);
+      }
+      return publicImageEntry(record, record.page, normalized);
+    };
+
+    const wReady = desc.dims.width;
+    const hReady = desc.dims.height;
+    const ready = wReady && hReady
+      ? findReusableRecord(desc, wReady, hReady)
+      : (imageRecords.get(desc.key) || null);
+    if (ready && !ready.retired) {
+      const dimsMatch = (!wReady || !hReady) || (ready.width === wReady && ready.height === hReady);
+      const bound = page !== null ? imagePages.get(page) : null;
+        const pageFreeForReady = page === null || !bound || bound.record === ready || bound.record.retired
+        || bound.record.contentKey !== desc.contentKey || bound.record.url !== ready.url;
+      if (dimsMatch && pageFreeForReady) {
+        imageDedupeHits += 1;
+        return Promise.resolve(bindResolved(ready, page, true));
+      }
+    }
+
+    const flightKey = `load|${desc.key}@e${startEpoch}:u${startUrlEpoch}`;
+    const existingFlight = imageInflight.get(flightKey);
+    if (existingFlight) {
+      imageInFlightDedupeHits += 1;
+      return existingFlight.promise.then((record) => bindResolved(record, page, true, startPageEpoch));
+    }
+
+    const token = nextImageToken;
+    nextImageToken += 1;
+
+    const runPromise = (async () => {
+      if (disposed) {
+        throw airAssemblyError(AIR_ASSEMBLY_ERROR.INVALID_OPTIONS, 'createAssemblyTexturePipeline: pipeline has been disposed');
+      }
+      const failedFlag = safeGet(rawSpecObject, 'failed');
+      const statusFlag = safeGet(rawSpecObject, 'status');
+      const errorField = safeGet(rawSpecObject, 'error');
+      if (failedFlag === true || statusFlag === 'error' || statusFlag === 'failed' || (errorField && errorField !== IMAGES_UNREADABLE)) {
+        const cause = errorField && errorField !== IMAGES_UNREADABLE ? errorField : undefined;
+        throw airAssemblyError(
+          AIR_ASSEMBLY_ERROR.IMAGE_DECODE_FAILED,
+          `createAssemblyTexturePipeline: failed image record${desc.url ? ` (${desc.url})` : ''}${cause ? `: ${errorMessage(cause)}` : ''}`,
+          cause ? { cause } : undefined,
+        );
+      }
+
+      let candidateSpec = normalized;
+      if (!hasInlineImagePayload(candidateSpec)) {
+        const loader = resolveImageLoader(candidateSpec, desc);
+        if (!loader) {
+          throw airAssemblyError(
+            AIR_ASSEMBLY_ERROR.IMAGE_DECODE_FAILED,
+            `createAssemblyTexturePipeline: no source or decoder for image (${desc.url || 'unknown'})`,
+          );
+        }
+        const decoded = await loader(candidateSpec, desc);
+        const normalizedDecoded = normalizeDecodedResult(decoded, candidateSpec);
+        candidateSpec = { ...candidateSpec, ...normalizedDecoded };
+        // Content options from the original request (filter/wrap/premultiply/etc.) win when decoder omits them;
+        // decoder dims/source/data override.
+        for (const optKey of ['filter', 'wrap', 'sampling', 'imageRendering', 'premultiply', 'premultiplyAlpha', 'flipY', 'colorSpace', 'atlas']) {
+          if (safeGet(normalized, optKey) !== undefined && safeGet(normalizedDecoded, optKey) === undefined) {
+            candidateSpec[optKey] = safeGet(normalized, optKey);
+          }
+        }
+      }
+
+      if (!isStillCurrent()) {
+        if (disposed || currentImageEpoch(desc.contentKey) !== startEpoch || (desc.url !== null && (urlEpochs.get(desc.url) || 0) !== startUrlEpoch)) {
+          return null;
+        }
+        const newest = imageRecords.get(desc.key);
+        if (newest && !newest.retired) return newest;
+        return null;
+      }
+
+      const decodedDesc = describeImageKey(candidateSpec);
+      let width = decodedDesc.dims.width;
+      let height = decodedDesc.dims.height;
+      if (!width || !height) {
+        const dims = resolveSpecDims(candidateSpec, extractImagePayload(candidateSpec).source);
+        width = width || dims.width;
+        height = height || dims.height;
+      }
+      if (!Number.isInteger(width) || width <= 0 || !Number.isInteger(height) || height <= 0) {
+        throw airAssemblyError(
+          AIR_ASSEMBLY_ERROR.INVALID_OPTIONS,
+          `createAssemblyTexturePipeline: image dimensions must be positive integers, got ${safeString(safeGet(candidateSpec, 'width'))}x${safeString(safeGet(candidateSpec, 'height'))}`,
+        );
+      }
+      const payload = extractImagePayload(candidateSpec);
+      if (!payload.source && !payload.data) {
+        throw airAssemblyError(AIR_ASSEMBLY_ERROR.IMAGE_DECODE_FAILED, 'createAssemblyTexturePipeline: decoded image has neither source nor pixel data');
+      }
+
+      // If decoder resolved to a different URL (redirect) or version, guard that key's epoch too.
+      const resolvedKeyEpoch = currentImageEpoch(decodedDesc.contentKey);
+
+      const alreadyReady = findReusableRecord(decodedDesc, width, height);
+      if (alreadyReady) {
+        imageDedupeHits += 1;
+        return alreadyReady;
+      }
+
+      // Upload-level in-flight dedup (e.g. two aliases resolving to the same underlying resource key).
+      const uploadFlightKey = `upload|${decodedDesc.key}@e${startEpoch}:u${startUrlEpoch}`;
+      let uploadFlight = imageInflight.get(uploadFlightKey);
+      if (uploadFlight) {
+        imageInFlightDedupeHits += 1;
+        const record = await uploadFlight.promise;
+        if (!isStillCurrent() || currentImageEpoch(decodedDesc.contentKey) !== resolvedKeyEpoch) return null;
+        return record;
+      }
+
+      const uploadToken = nextImageToken;
+      nextImageToken += 1;
+      // Allow an async upload backend hook when provided; otherwise synchronous GL upload on microtask.
+      const uploadHook = typeof safeGet(candidateSpec, 'uploadTexture') === 'function'
+        ? safeGet(candidateSpec, 'uploadTexture')
+        : null;
+      const uploadBody = (async () => {
+        let createOptions = buildCreateOptions(candidateSpec, decodedDesc, { width, height });
+        if (uploadHook) {
+          const custom = await safeCallAsync(uploadHook, candidateSpec, [createOptions, candidateSpec]);
+          if (!isStillCurrent() || currentImageEpoch(decodedDesc.contentKey) !== resolvedKeyEpoch) return null;
+          if (custom && typeof custom === 'object' && Number.isInteger(custom.texId)) {
+            const rec = {
+              texId: custom.texId,
+              key: decodedDesc.key,
+              contentKey: decodedDesc.contentKey,
+              page,
+              width,
+              height,
+              filter: decodedDesc.filter,
+              wrap: decodedDesc.wrap.split('/')[0],
+              wrapKey: decodedDesc.wrap,
+              src: decodedDesc.url,
+              url: decodedDesc.url,
+              premultiply: decodedDesc.premultiply,
+              flipY: decodedDesc.flipY,
+              colorSpace: decodedDesc.colorSpace,
+              format: decodedDesc.format,
+              version: decodedDesc.version,
+              versionToken: readVersionOf(candidateSpec),
+              sourceRef: payload.source,
+              dataRef: payload.data,
+              dimsExplicit: true,
+              pages: new Set(),
+              retired: false,
+            };
+            retireSupersededVersions(decodedDesc);
+            imageRecords.set(rec.key, rec);
+            registerImageSourceIndex(rec, decodedDesc);
+            imageUploads += 1;
+            return rec;
+          }
+          if (custom !== undefined && custom !== null && typeof custom !== 'object') {
+            createOptions = { ...createOptions, externalHandle: custom };
+          }
+        }
+        if (!isStillCurrent() || currentImageEpoch(decodedDesc.contentKey) !== resolvedKeyEpoch || disposed) return null;
+        // Epoch may have advanced between request start and upload resolution (e.g. invalidate bumped epoch).
+        if (currentImageEpoch(desc.contentKey) !== startEpoch) return null;
+        return createSharedImageRecord(candidateSpec, decodedDesc, createOptions, true);
+      })();
+
+      uploadFlight = { promise: uploadBody, token: uploadToken };
+      imageInflight.set(uploadFlightKey, uploadFlight);
+      try {
+        return await uploadBody;
+      } finally {
+        const currentUploadFlight = imageInflight.get(uploadFlightKey);
+        if (currentUploadFlight && currentUploadFlight.token === uploadToken) {
+          imageInflight.delete(uploadFlightKey);
+        }
+      }
+    })();
+
+    const sharedPromise = runPromise;
+    imageInflight.set(flightKey, { promise: sharedPromise, token });
+    sharedPromise.then(
+      () => {
+        const cur = imageInflight.get(flightKey);
+        if (cur && cur.token === token) imageInflight.delete(flightKey);
+      },
+      () => {
+        const cur = imageInflight.get(flightKey);
+        if (cur && cur.token === token) imageInflight.delete(flightKey);
+      },
+    );
+    return sharedPromise.then((record) => bindResolved(record, page, true, startPageEpoch));
+  }
+
+  function updateImageTexture(page, decoded = undefined) {
+    if (disposed) {
+      throw airAssemblyError(AIR_ASSEMBLY_ERROR.INVALID_OPTIONS, 'createAssemblyTexturePipeline: pipeline has been disposed');
+    }
+    if (!Number.isInteger(page) || page < 0) {
+      throw airAssemblyError(AIR_ASSEMBLY_ERROR.INVALID_OPTIONS, 'createAssemblyTexturePipeline: updateImageTexture requires a non-negative integer page');
+    }
+    const existingBinding = imagePages.get(page);
+    const prevRecord = existingBinding ? existingBinding.record : null;
+    const prevSrc = prevRecord ? prevRecord.src : null;
+    if (decoded === undefined) {
+      if (!prevRecord) {
+        throw airAssemblyError(AIR_ASSEMBLY_ERROR.INVALID_OPTIONS, `createAssemblyTexturePipeline: no image texture bound to page ${page}`);
+      }
+      if (!prevRecord.sourceRef && !prevRecord.dataRef) {
+        throw airAssemblyError(AIR_ASSEMBLY_ERROR.IMAGE_DECODE_FAILED, `createAssemblyTexturePipeline: no retained source for page ${page}`);
+      }
+      if (prevRecord.sourceRef && typeof manager.updateSubTexture === 'function') {
+        manager.updateSubTexture(prevRecord.texId, {
+          x: 0, y: 0, width: prevRecord.width, height: prevRecord.height, source: prevRecord.sourceRef,
+        });
+        imageUploads += 1;
+        return publicImageEntry(prevRecord, page, {});
+      }
+      decoded = prevRecord.sourceRef || prevRecord.dataRef;
+    }
+    if (decoded && typeof decoded === 'object' && typeof manager.updateSubTexture === 'function') {
+      const updPayload = extractImagePayload(decoded);
+      const w = safePositiveInt(safeGet(decoded, 'width')) || (prevRecord ? prevRecord.width : null);
+      const h = safePositiveInt(safeGet(decoded, 'height')) || (prevRecord ? prevRecord.height : null);
+      if (prevRecord && !prevRecord.retired && updPayload.data && w === prevRecord.width && h === prevRecord.height
+        && prevRecord.filter === normalizeFilterOption(decoded) && prevRecord.wrapKey === normalizeWrapOption(decoded)) {
+        try {
+          manager.updateSubTexture(prevRecord.texId, {
+            x: 0, y: 0, width: w, height: h, data: updPayload.data,
+          });
+        } catch (err) {
+          throw airAssemblyError(
+            AIR_ASSEMBLY_ERROR.TEXTURE_MANAGER_FAILED,
+            `createAssemblyTexturePipeline: updateImageTexture failed: ${errorMessage(err)}`,
+            { cause: err },
+          );
+        }
+        imageUploads += 1;
+        return publicImageEntry(prevRecord, page, decoded);
+      }
+    }
+    const spec = decoded && typeof decoded === 'object' && !ArrayBuffer.isView(decoded) && !(decoded instanceof ArrayBuffer)
+      ? { ...decoded, page, src: decoded.src !== undefined ? decoded.src : prevSrc }
+      : { page, src: prevSrc, ...(decoded instanceof ArrayBuffer || ArrayBuffer.isView(decoded) ? { data: decoded } : { source: decoded }) };
+    if (safeGet(spec, 'width') === undefined && prevRecord) spec.width = prevRecord.width;
+    if (safeGet(spec, 'height') === undefined && prevRecord) spec.height = prevRecord.height;
+    return createImageTexture(spec);
+  }
+
+  function releaseImageTexture(target) {
+    if (!Number.isInteger(target) || target < 0) return false;
+    bumpPageEpoch(target);
+    return retirePageBinding(target);
+  }
+
+  function bumpPageEpoch(page) {
+    pageEpochs.set(page, (pageEpochs.get(page) || 0) + 1);
+  }
+
+  function bumpUrlEpoch(url) {
+    if (typeof url !== 'string' || !url) return;
+    const norm = normalizeCanonicalUrl(url, baseUrl);
+    urlEpochs.set(norm, (urlEpochs.get(norm) || 0) + 1);
+    imageEpochs.set(`url:${norm}`, currentImageEpoch(`url:${norm}`) + 1);
+  }
+
+  function invalidateImageTexture(target, options = undefined) {
+    const opts = options && typeof options === 'object' ? options : {};
+    if (target && typeof target === 'object' && Number.isInteger(safeGet(target, 'page')) && safeGet(target, 'page') >= 0) {
+      target = safeGet(target, 'page');
+    }
+    if (Number.isInteger(target) && target >= 0) {
+      bumpPageEpoch(target);
+      const binding = imagePages.get(target);
+      if (binding) {
+        const rec = binding.record;
+        if (rec && opts.allAliases === true && rec.contentKey) {
+          imageEpochs.set(rec.contentKey, currentImageEpoch(rec.contentKey) + 1);
+          return invalidateImageTexture(rec.url || rec.key, options);
+        }
+        return retirePageBinding(target);
+      }
+      return false;
+    }
+    let keyFilter = null;
+    if (typeof target === 'string' && target.trim() !== '') {
+      const normUrl = normalizeCanonicalUrl(target, baseUrl);
+      bumpUrlEpoch(target);
+      keyFilter = (record) => record.key === target
+        || record.contentKey === target
+        || record.url === normUrl
+        || record.url === target.trim()
+        || record.src === target.trim();
+    } else if (target && typeof target === 'object') {
+      const desc = describeImageKey(target);
+      imageEpochs.set(desc.contentKey, currentImageEpoch(desc.contentKey) + 1);
+      imageEpochs.set(desc.key, currentImageEpoch(desc.key) + 1);
+      const rawUrl = extractUrlCandidate(target);
+      const normUrl = rawUrl !== null ? normalizeCanonicalUrl(rawUrl, baseUrl) : null;
+      if (rawUrl !== null) bumpUrlEpoch(rawUrl);
+      if (desc.version === '') imageEpochs.set(desc.contentKey, currentImageEpoch(desc.contentKey));
+      keyFilter = (record) => record.key === desc.key
+        || record.contentKey === desc.contentKey
+        || (normUrl !== null && record.url === normUrl);
+    } else {
+      keyFilter = () => true;
+    }
+    const bumpOnly = opts.bumpOnly === true || opts.drop === false;
+    let invalidated = 0;
+    for (const record of Array.from(imageRecords.values())) {
+      if (!record.retired && keyFilter(record)) {
+        imageEpochs.set(record.key, currentImageEpoch(record.key) + 1);
+        if (bumpOnly) {
+          imageEpochs.set(record.contentKey, currentImageEpoch(record.contentKey) + 1);
+          continue;
+        }
+        retireImageRecord(record);
+        invalidated += 1;
+      }
+    }
+    return invalidated;
+  }
+
+  function getImageTextureEntry(target) {
+    if (Number.isInteger(target) && target >= 0) {
+      const binding = imagePages.get(target);
+      return binding ? publicImageEntry(binding.record, target, {}) : null;
+    }
+    if (typeof target === 'string') {
+      const normUrl = normalizeCanonicalUrl(target, baseUrl);
+      for (const record of imageRecords.values()) {
+        if (!record.retired && (record.key === target || record.contentKey === target || record.url === normUrl || record.src === target)) {
+          return publicImageEntry(record, record.page, {});
+        }
+      }
+    }
+    return null;
   }
 
   function texturesFor(page) {
@@ -443,6 +1562,34 @@ export function createAssemblyTexturePipeline(options = {}) {
     return { textureUploads: frameUploads, textures: texturesFor };
   }
 
+  function isGlyphPageNumber(value) {
+    if (typeof value === 'number' && Number.isInteger(value)) {
+      if (entries.has(value)) return true;
+      if (imagePages.has(value)) return false;
+      if (value >= 0 && value < 65536) return true;
+      return false;
+    }
+    if (value && typeof value === 'object') {
+      return Number.isInteger(value.pageIndex);
+    }
+    return false;
+  }
+
+  function invalidate(target, options = undefined) {
+    if (target === undefined || target === null) {
+      if (!atlasTracker) return false;
+      atlasTracker.invalidate();
+      return true;
+    }
+    if (isGlyphPageNumber(target)) {
+      if (!atlasTracker) return false;
+      atlasTracker.invalidate(target);
+      return true;
+    }
+    invalidateImageTexture(target, options);
+    return true;
+  }
+
   const adapter = {
     manager,
     getTexture,
@@ -450,37 +1597,70 @@ export function createAssemblyTexturePipeline(options = {}) {
     sync,
     upload: sync,
     createImageTexture,
+    loadImageTexture,
+    loadImage: loadImageTexture,
+    uploadImageTexture: loadImageTexture,
+    getOrCreateImageTexture: loadImageTexture,
+    getOrCreateImageTextureAsync: loadImageTexture,
+    ensureImageTexture: loadImageTexture,
+    updateImageTexture,
+    releaseImageTexture,
+    releasePage: releaseImageTexture,
+    releaseImage: releaseImageTexture,
+    invalidateImageTexture,
+    invalidateImage: invalidateImageTexture,
+    invalidateResource: invalidateImageTexture,
+    getImageTextureEntry,
+    getCanonicalImageKey(spec) {
+      return describeImageKey(spec || {}).contentKey;
+    },
     getStats() {
       const managerStats = typeof manager.getStats === 'function' ? manager.getStats() : null;
+      let inflightCount = 0;
+      for (const key of imageInflight.keys()) {
+        if (!key.startsWith('upload|')) inflightCount += 1;
+      }
       return {
         glyphPages: entries.size,
         totalGlyphUploads: totalUploads,
         frameGlyphUploads: frameUploads,
         contentHashes: hashCalls,
         atlasGeneration: atlasTracker ? atlasTracker.generation : 0,
-        imageTextures: imageEntries.size,
+        imageTextures: imageRecords.size,
+        imageEntries: imagePages.size,
+        imagePagesBound: imagePages.size,
+        imagePages: Array.from(imagePages.keys()).sort((a, b) => a - b),
         imageUploads,
-        imagePages: Array.from(imageEntries.keys()).sort((a, b) => a - b),
+        imageDedupeHits,
+        imageReleases,
+        imageInFlightDedupeHits,
+        imageInFlight: inflightCount,
         manager: managerStats,
       };
     },
     /**
-     * Mark atlas pixels dirty after raw out-of-band edits (pass a page to invalidate one page, or
-     * omit it to re-hash every live page on the next sync).
+     * Mark atlas pixels dirty after raw out-of-band edits (pass a glyph page to invalidate one
+     * page, or omit it to re-hash every live glyph page on the next sync), or invalidate decoded
+     * image textures by URL / page / descriptor.
      */
-    invalidate(page) {
-      if (!atlasTracker) return false;
-      atlasTracker.invalidate(page);
-      return true;
-    },
+    invalidate,
     getTextureBinding() {
       return texturesFor;
     },
     destroyAll() {
       for (const entry of entries.values()) releaseEntry(entry);
       entries.clear();
-      for (const entry of imageEntries.values()) releaseEntry(entry);
-      imageEntries.clear();
+      for (const record of Array.from(imageRecords.values())) {
+        retireImageRecord(record);
+      }
+      imageRecords.clear();
+      imageSourceIndex.clear();
+      imagePages.clear();
+      pageEpochs.clear();
+      urlEpochs.clear();
+      contentVersionSeqs.clear();
+      imageInflight.clear();
+      imageEpochs.clear();
       if (typeof manager.destroyAll === 'function') {
         try {
           manager.destroyAll();
