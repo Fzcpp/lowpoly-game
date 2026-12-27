@@ -33,8 +33,43 @@ test('location.hash/search/pathname setters rewrite one component and empty clea
   assert.equal(loc.href, 'https://example.com/next.html');
   loc.hash = 'section';
   assert.equal(loc.href, 'https://example.com/next.html#section');
+  // Native parity: pathname='' becomes '/' for special schemes, not "unchanged".
   loc.pathname = '';
-  assert.equal(loc.href, 'https://example.com/next.html#section');
+  assert.equal(loc.href, 'https://example.com/#section');
+  assert.equal(loc.pathname, '/');
+});
+
+test('location component setters match native edges: hash #, search with #, pathname dot segments', () => {
+  const loc = createLocation('https://example.com/app/page.html?a=1#old');
+  loc.hash = '#';
+  assert.equal(loc.href, 'https://example.com/app/page.html?a=1#');
+  assert.equal(loc.hash, '');
+  loc.hash = '#x';
+  loc.search = '?';
+  assert.equal(loc.href, 'https://example.com/app/page.html?#x');
+  assert.equal(loc.search, '');
+  loc.search = '';
+  assert.equal(loc.href, 'https://example.com/app/page.html#x');
+  loc.search = '?x=1#frag';
+  assert.equal(loc.href, 'https://example.com/app/page.html?x=1%23frag#x');
+  assert.equal(loc.search, '?x=1%23frag');
+  assert.equal(loc.hash, '#x');
+  loc.pathname = 'a/../b';
+  assert.equal(loc.href, 'https://example.com/b?x=1%23frag#x');
+  loc.pathname = '/a//../b';
+  assert.equal(loc.href, 'https://example.com/a/b?x=1%23frag#x');
+  loc.pathname = '/a?b#c';
+  assert.equal(loc.pathname, '/a%3Fb%23c');
+  assert.equal(loc.href, 'https://example.com/a%3Fb%23c?x=1%23frag#x');
+
+  const foo = createLocation('foo://example.com/a/b?x=1#h');
+  foo.pathname = '';
+  assert.equal(foo.href, 'foo://example.com?x=1#h');
+  assert.equal(foo.pathname, '');
+  const opaque = createLocation('about:blank#x');
+  opaque.pathname = '/x';
+  assert.equal(opaque.href, 'about:blank#x');
+  assert.equal(opaque.pathname, 'blank');
 });
 
 test('fragment-only navigations dispatch hashchange with old/new URLs and push history', async () => {
@@ -84,6 +119,55 @@ test('history traversal across fragment-only entries fires popstate then hashcha
     'https://example.com/app/index.html#a',
     'https://example.com/app/index.html#b',
   ]);
+  host.dispose();
+});
+
+test('traversal hashchange attributes the entry being left for pushState-created entries', () => {
+  const { host, win, loc, hist } = makeHost();
+  const order = [];
+  win.addEventListener('popstate', () => order.push('popstate'));
+  win.addEventListener('hashchange', (event) => order.push(['hashchange', event.oldURL, event.newURL]));
+  loc.hash = '#a';
+  hist.pushState({ step: 1 }, '', '#b');
+  order.length = 0;
+  hist.back();
+  assert.equal(loc.href, 'https://example.com/app/index.html#a');
+  assert.deepEqual(order, [
+    'popstate',
+    ['hashchange', 'https://example.com/app/index.html#b', 'https://example.com/app/index.html#a'],
+  ]);
+  order.length = 0;
+  hist.forward();
+  assert.equal(loc.href, 'https://example.com/app/index.html#b');
+  assert.deepEqual(order, [
+    'popstate',
+    ['hashchange', 'https://example.com/app/index.html#a', 'https://example.com/app/index.html#b'],
+  ]);
+  order.length = 0;
+  hist.back();
+  assert.equal(loc.href, 'https://example.com/app/index.html#a');
+  assert.deepEqual(order, [
+    'popstate',
+    ['hashchange', 'https://example.com/app/index.html#b', 'https://example.com/app/index.html#a'],
+  ]);
+  host.dispose();
+});
+
+test('traversal across a query-only change fires popstate without hashchange', () => {
+  const { host, win, loc, hist } = makeHost();
+  const order = [];
+  win.addEventListener('popstate', () => order.push('popstate'));
+  win.addEventListener('hashchange', (event) => order.push(['hashchange', event.oldURL, event.newURL]));
+  hist.pushState({}, '', '#a');
+  hist.pushState({}, '', '?x=1#b');
+  order.length = 0;
+  hist.back();
+  assert.equal(loc.href, 'https://example.com/app/index.html#a');
+  assert.deepEqual(order, ['popstate']);
+  order.length = 0;
+  hist.forward();
+  assert.equal(loc.href, 'https://example.com/app/index.html?x=1#b');
+  assert.deepEqual(order, ['popstate']);
   host.dispose();
 });
 
@@ -151,4 +235,29 @@ test('window.postMessage accepts an options object targetOrigin', async () => {
   ]);
   assert.deepEqual(host.selfMessages.map((entry) => entry.targetOrigin), ['https://example.com', '*']);
   host.dispose();
+});
+
+test('parentWindow.postMessage unwraps an options object targetOrigin and calls the hook', () => {
+  const { host } = makeHost();
+  host.parentWindow.postMessage({ v: 1 }, { targetOrigin: 'https://example.com' });
+  host.parentWindow.postMessage('plain', '*');
+  host.parentWindow.postMessage('none');
+  assert.deepEqual(
+    host.postedMessages.map((entry) => entry.targetOrigin),
+    ['https://example.com', '*', '*'],
+  );
+  assert.equal(host.postedMessages[0].targetOrigin, 'https://example.com');
+  host.dispose();
+
+  const doc = buildDocumentFromHtml('<html><head></head><body></body></html>');
+  const seen = [];
+  const withHook = createAirWebHost({
+    doc,
+    viewport: VIEWPORT,
+    baseUrl: BASE,
+    onPostMessage: (message, targetOrigin) => seen.push([message, targetOrigin]),
+  });
+  withHook.parentWindow.postMessage('hi', { targetOrigin: 'https://example.com' });
+  assert.deepEqual(seen, [['hi', 'https://example.com']]);
+  withHook.dispose();
 });

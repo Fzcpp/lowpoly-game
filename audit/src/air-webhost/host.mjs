@@ -306,7 +306,6 @@ export function createAirWebHost(options = {}) {
 
   let disposed = false;
   let hist = null;
-  let lastHref = null;
   function isFragmentOnlyChange(previousHref, nextHref) {
     if (!previousHref || !nextHref || previousHref === nextHref) return false;
     const stripFragment = (href) => {
@@ -328,17 +327,14 @@ export function createAirWebHost(options = {}) {
   function noteNavigation(nextHref, previousHref) {
     if (hist) hist._recordPush(nextHref);
     if (isFragmentOnlyChange(previousHref, nextHref)) dispatchHashChange(previousHref, nextHref);
-    lastHref = nextHref;
   }
   const loc = createLocation(options.baseUrl, {
     onAssign: (nextHref, previousHref) => { noteNavigation(nextHref, previousHref); },
     onReplace: (nextHref, previousHref) => {
       if (hist) hist._recordReplace(nextHref);
       if (isFragmentOnlyChange(previousHref, nextHref)) dispatchHashChange(previousHref, nextHref);
-      lastHref = nextHref;
     },
   });
-  lastHref = loc.href;
 
   const mediaTracker = createMediaTracker({
     getViewport: getViewportCopy,
@@ -414,18 +410,26 @@ export function createAirWebHost(options = {}) {
     },
   });
 
-  function dispatchPopState(state) {
+  function dispatchPopState(state, previousUrl, nextUrl) {
     const event = makeEvent('popstate', { bubbles: false, cancelable: false });
     trySet(event, 'state', state);
-    const previousHref = lastHref && loc.href !== lastHref ? lastHref : null;
+    const currentHref = loc.href;
     windowEvents.dispatchEvent(event);
     if (typeof win.onpopstate === 'function') {
       try { win.onpopstate.call(win, event); } catch (err) { hostConsole.error('window.onpopstate threw:', err); }
     }
-    if (previousHref && isFragmentOnlyChange(previousHref, loc.href)) {
-      dispatchHashChange(previousHref, loc.href);
+    // history.go() passes the URL of the entry being left, so the oldURL is
+    // attributed to that entry even when silent pushState/replaceState moves
+    // happened in between; a popstate listener that navigated reentrantly
+    // already owns its own hashchange via the assign path.
+    const expectedHref = typeof nextUrl === 'string' ? nextUrl : currentHref;
+    if (
+      typeof previousUrl === 'string'
+      && loc.href === expectedHref
+      && isFragmentOnlyChange(previousUrl, expectedHref)
+    ) {
+      dispatchHashChange(previousUrl, expectedHref);
     }
-    lastHref = loc.href;
   }
 
   hist = createHistory({ location: loc, dispatchPopState });
@@ -446,7 +450,7 @@ export function createAirWebHost(options = {}) {
     : (env.onClose && typeof env.onClose === 'function' ? env.onClose : null);
 
   function parentPostMessage(message, targetOrigin) {
-    const origin = targetOrigin === undefined || targetOrigin === null ? '*' : String(targetOrigin);
+    const origin = resolvePostMessageTarget(targetOrigin);
     postedMessages.push({ message, targetOrigin: origin, at: resolveNow() });
     if (postMessageHook) {
       try { postMessageHook(message, origin); } catch (err) { hostConsole.error('onPostMessage threw:', err); }
