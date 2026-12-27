@@ -248,6 +248,7 @@ import {
   resolveLength,
   resolveVars,
   shorthandLonghands,
+  splitValueTokens,
 } from './values.mjs';
 
 export { readStyleF32, readStyleI32, readStyleU32 };
@@ -1042,7 +1043,7 @@ export function parseTransformOrigin(text) {
   if (typeof text !== 'string') return null;
   const s = text.trim();
   if (!s) return null;
-  const tokens = s.split(/[\s,]+/).filter(Boolean);
+  const tokens = splitValueTokens(s);
   if (tokens.length === 0 || tokens.length > 3) return null;
   const keywordAxis = (tok) => {
     const low = tok.toLowerCase();
@@ -1057,11 +1058,29 @@ export function parseTransformOrigin(text) {
     if (low === 'right' || low === 'bottom') return '100%';
     return null;
   };
+  const hasSpacedCalcOps = (tok) => {
+    let depth = 0;
+    for (let i = 0; i < tok.length; i += 1) {
+      const ch = tok[i];
+      if (ch === '(') depth += 1;
+      else if (ch === ')') depth = Math.max(0, depth - 1);
+      else if (depth >= 1 && (ch === '+' || ch === '-')) {
+        let prevIdx = i - 1;
+        while (prevIdx >= 0 && /\s/.test(tok[prevIdx])) prevIdx -= 1;
+        if (prevIdx < 0) continue;
+        const prevChar = tok[prevIdx];
+        if (prevChar === '(' || prevChar === ',' || prevChar === '+' || prevChar === '-' || prevChar === '*' || prevChar === '/') continue;
+        if ((prevChar === 'e' || prevChar === 'E') && prevIdx >= 1 && /[0-9.]/.test(tok[prevIdx - 1])) continue;
+        if (!/\s/.test(tok[i - 1] || '') || !/\s/.test(tok[i + 1] || '')) return false;
+      }
+    }
+    return true;
+  };
   const isLengthToken = (tok) => {
     const len = parseLength(tok);
     if (!len) return false;
     if (len.unit === 'px' || len.unit === 'em' || len.unit === 'rem' || len.unit === '%' || len.unit === 'vw' || len.unit === 'vh') return true;
-    if (len.unit === 'calc') return checkMathExpressionValid(len.expression);
+    if (len.unit === 'calc') return hasSpacedCalcOps(tok) && checkMathExpressionValid(len.expression);
     return false;
   };
   const classify = (tok) => {
@@ -1222,7 +1241,7 @@ export function parseTransform(text, ctx = {}) {
         if (deg === null) return null;
         const isFullTurn = Math.abs(deg % 360) < 1e-9;
         if (axis[0] === 0 && axis[1] === 0 && axis[2] !== 0) {
-          const rad = (deg * Math.PI) / 180;
+          const rad = ((deg * Math.sign(axis[2])) * Math.PI) / 180;
           const cos = Math.cos(rad);
           const sin = Math.sin(rad);
           m = [cos, sin, -sin, cos, 0, 0];

@@ -1471,6 +1471,7 @@ function parseColorMix(text, fallbackColor) {
     if (colorToken === null) return null;
     const color = parseColor(colorToken, fallbackColor);
     if (!color) return null;
+    if (percent !== null && !(percent >= 0)) return null;
     return { color, percent };
   };
   const a = parseSide(parts[0]);
@@ -1490,11 +1491,16 @@ function parseColorMix(text, fallbackColor) {
   if (!(sum > 0) || !Number.isFinite(sum)) return null;
   const wa = pa / sum;
   const wb = pb / sum;
+  const mixedA = (a.color.a * wa + b.color.a * wb) * Math.min(1, sum / 100);
+  const unpremultiply = (ca, cb) => {
+    if (!(mixedA > 0)) return 0;
+    return (ca * a.color.a * wa + cb * b.color.a * wb) / mixedA;
+  };
   return rgba(
-    a.color.r * wa + b.color.r * wb,
-    a.color.g * wa + b.color.g * wb,
-    a.color.b * wa + b.color.b * wb,
-    (a.color.a * wa + b.color.a * wb) * Math.min(1, sum / 100),
+    unpremultiply(a.color.r, b.color.r),
+    unpremultiply(a.color.g, b.color.g),
+    unpremultiply(a.color.b, b.color.b),
+    mixedA,
   );
 }
 

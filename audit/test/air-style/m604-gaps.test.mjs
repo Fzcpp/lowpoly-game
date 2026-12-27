@@ -78,7 +78,23 @@ test('m604 parseGradient accepts color-mix stops and parseColor rejects them', (
 
   const withAlpha = parseGradient('linear-gradient(color-mix(in srgb, red 50%, transparent 50%), blue)');
   assert.ok(Math.abs(withAlpha.stops[0].color.a - 0.5) < 1e-9);
-  assert.ok(Math.abs(withAlpha.stops[0].color.r - 0.5) < 1e-9);
+  assert.ok(Math.abs(withAlpha.stops[0].color.r - 1) < 1e-9);
+
+  const pair = parseGradient('linear-gradient(color-mix(in srgb, rgba(255,0,0,0.5) 50%, rgba(0,0,255,0.5) 50%), blue)');
+  assert.ok(Math.abs(pair.stops[0].color.r - 0.5) < 1e-9);
+  assert.ok(Math.abs(pair.stops[0].color.b - 0.5) < 1e-9);
+  assert.ok(Math.abs(pair.stops[0].color.a - 0.5) < 1e-9);
+
+  const halfOpaque = parseGradient('linear-gradient(color-mix(in srgb, rgba(255,0,0,0.5) 50%, blue 50%), blue)');
+  assert.ok(Math.abs(halfOpaque.stops[0].color.r - 1 / 3) < 1e-6);
+  assert.ok(Math.abs(halfOpaque.stops[0].color.b - 2 / 3) < 1e-6);
+  assert.ok(Math.abs(halfOpaque.stops[0].color.a - 0.75) < 1e-9);
+
+  const transparentPair = parseGradient('linear-gradient(color-mix(in srgb, transparent 50%, transparent 50%), blue)');
+  assert.deepEqual(transparentPair.stops[0].color, { r: 0, g: 0, b: 0, a: 0 });
+
+  assert.equal(parseGradient('linear-gradient(color-mix(in srgb, red -50%, blue 50%), blue)'), null);
+  assert.equal(parseGradient('linear-gradient(color-mix(in srgb, red 50%, blue -50%), blue)'), null);
 
   assert.equal(parseColor('color-mix(in srgb, red 30%, blue)'), null);
   assert.equal(
@@ -168,6 +184,11 @@ test('m604 parseTransformOrigin keyword and length forms', () => {
   assert.deepEqual(parseTransformOrigin('center'), { x: '50%', y: '50%', z: null });
   assert.deepEqual(parseTransformOrigin('25% 10px'), { x: '25%', y: '10px', z: null });
   assert.deepEqual(parseTransformOrigin('10px 20px 5px'), { x: '10px', y: '20px', z: '5px' });
+  assert.deepEqual(parseTransformOrigin('left calc(50% - 10px)'), { x: '0%', y: 'calc(50% - 10px)', z: null });
+  assert.deepEqual(parseTransformOrigin('calc(100% - 10px) top'), { x: 'calc(100% - 10px)', y: '0%', z: null });
+  assert.deepEqual(parseTransformOrigin('calc(50%) calc(25%)'), { x: 'calc(50%)', y: 'calc(25%)', z: null });
+  assert.equal(parseTransformOrigin('calc(50%-10px)'), null);
+  assert.equal(parseTransformOrigin('left calc(50%-10px)'), null);
   assert.equal(parseTransformOrigin('bogus'), null);
   assert.equal(parseTransformOrigin(null), null);
   assert.equal(parseTransformOrigin(42), null);
@@ -182,6 +203,9 @@ test('m604 parseTransform adds z-axis exact projections and keeps 3D null', () =
   nearMatrix(parseTransform('translate3d(5px, 7px, 9px)'), [1, 0, 0, 1, 5, 7]);
   nearMatrix(parseTransform('scale3d(2, 3, 4)'), [2, 0, 0, 3, 0, 0]);
   nearMatrix(parseTransform('rotate3d(0, 0, 1, 90deg)'), [0, 1, -1, 0, 0, 0]);
+  nearMatrix(parseTransform('rotate3d(0, 0, -1, 90deg)'), [0, -1, 1, 0, 0, 0]);
+  nearMatrix(parseTransform('rotate3d(0, 0, -2, 90deg)'), [0, -1, 1, 0, 0, 0]);
+  nearMatrix(parseTransform('rotate3d(0, 0, -1, -90deg)'), [0, 1, -1, 0, 0, 0]);
   nearMatrix(parseTransform('matrix3d(1,0,0,0, 0,1,0,0, 0,0,1,0, 10,20,0,1)'), [1, 0, 0, 1, 10, 20]);
   assert.equal(parseTransform('rotateX(45deg)'), null);
   assert.equal(parseTransform('rotateY(45deg)'), null);
