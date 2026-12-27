@@ -62,6 +62,8 @@ export function decodeEntities(input) {
       const cp = body[1] === 'x' || body[1] === 'X'
         ? parseInt(body.slice(2), 16) : parseInt(body.slice(1), 10);
       if (!Number.isFinite(cp) || cp < 0 || cp > 0x10ffff) return m;
+      // 规范映射：NUL、孤代理与非标量值替换为 U+FFFD。
+      if (cp === 0 || (cp >= 0xd800 && cp <= 0xdfff)) return '\uFFFD';
       try { return String.fromCodePoint(cp); } catch { return m; }
     }
     return Object.prototype.hasOwnProperty.call(NAMED_ENTITIES, body) ? NAMED_ENTITIES[body] : m;

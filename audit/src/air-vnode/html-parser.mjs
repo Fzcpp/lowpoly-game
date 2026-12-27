@@ -1,6 +1,6 @@
 /**
  * 轻量 HTML 解析器（纯 JS，无 DOM 依赖）。
- * 支持：doctype 跳过、注释、引号/无引号属性、自闭合、void 标签、
+ * 支持：doctype 跳过、注释、引号/无引号属性、自闭合、void 标签、重复属性首者胜、
  * rawtext（script/style，内容不转义不解码）、RCDATA（textarea/title，解码实体但不解析标签；
  * 二者仅限 HTML 上下文，SVG 子树内按普通元素解析）、
  * SVG 上下文传播与大小写白名单（viewBox/preserveAspectRatio 等属性、linearGradient/clipPath
@@ -108,7 +108,8 @@ function parseStartTag(s, start, parentSvg) {
         }
       }
     }
-    if (attrName) attrs.push([attrName, decodeEntities(value)]);
+    // 重复属性首者胜（HTML 规范：后续同名属性丢弃），避免 id/class 等后写覆盖先行值。
+    if (attrName && !attrs.some(([n]) => n === attrName)) attrs.push([attrName, decodeEntities(value)]);
   }
   return { tag, tagLower, attrs, selfClosing, end: i, inSvg };
 }

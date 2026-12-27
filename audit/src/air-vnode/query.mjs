@@ -2,6 +2,8 @@
  * 选择器查询引擎：tag、#id、.class、[attr 及 = / ~= / |= / ^= / $= / *= 运算]、
  * `*` 与后代/`>`/`+`/`~` 组合、逗号列表、`:not(simple)`、`:first-child`、`:last-child`、
  * `:only-child`、`:nth-child(an+b|odd|even)`、`:nth-last-child(...)`、
+ * `:first-of-type`/`:last-of-type`/`:only-of-type`、`:nth-of-type(...)`/`:nth-last-of-type(...)`、
+ * `:empty`（无子元素与非空白文本）、`:root`（文档根元素）、`:scope`（作用域元素本身）、
  * `:hover`/`:active`/`:focus`/`:focus-visible`/`:focus-within`/`:visited`/`:target`、
  * `:checked`/`:disabled`/`:enabled`/`:required`/`:optional` 等状态伪类。
  *
@@ -240,7 +242,11 @@ const STATE_PSEUDOS = new Set([
   'default', 'read-only', 'read-write', 'placeholder-shown', 'autofill',
   'user-invalid', 'user-valid',
 ]);
-const STRUCTURAL_PSEUDOS = new Set(['first-child', 'last-child', 'only-child', 'nth-child', 'nth-last-child']);
+const STRUCTURAL_PSEUDOS = new Set([
+  'first-child', 'last-child', 'only-child', 'nth-child', 'nth-last-child',
+  'first-of-type', 'last-of-type', 'only-of-type', 'nth-of-type', 'nth-last-of-type',
+  'empty', 'root', 'scope',
+]);
 
 function findClosingBracket(s, start, selector) {
   let quote = null;
@@ -324,10 +330,12 @@ export function parseCompound(text, selector) {
           if (inner.unsupported) compound.unsupported = true;
           compound.pseudos.push({ name, arg: inner });
         }
-      } else if (name === 'first-child' || name === 'last-child' || name === 'only-child') {
+      } else if (name === 'first-child' || name === 'last-child' || name === 'only-child'
+        || name === 'first-of-type' || name === 'last-of-type' || name === 'only-of-type'
+        || name === 'empty' || name === 'root' || name === 'scope') {
         if (arg !== null) throw new SelectorSyntaxError(`:${name} takes no argument`, selector);
         compound.pseudos.push({ name });
-      } else if (name === 'nth-child' || name === 'nth-last-child') {
+      } else if (name === 'nth-child' || name === 'nth-last-child' || name === 'nth-of-type' || name === 'nth-last-of-type') {
         if (arg == null || arg === '') throw new SelectorSyntaxError(`:${name}() requires an argument`, selector);
         if (hasNthOfClause(arg)) {
           // CSS4 `:nth-child(An+B of <selector>)`：语法合法但本实现不展开，按未实现处理。
@@ -455,6 +463,10 @@ function elementSiblings(el) {
   if (!el.parentNode) return [el];
   return el.parentNode.childNodes.filter(isElement);
 }
+function sameTypeSiblings(el) {
+  const tag = String(el.tagName || '').toUpperCase();
+  return elementSiblings(el).filter((s) => String(s.tagName || '').toUpperCase() === tag);
+}
 function prevElementSibling(el) {
   if (!el.parentNode) return null;
   const kids = el.parentNode.childNodes;
@@ -468,7 +480,7 @@ function isDisableable(el) {
   const tag = el && typeof el._tagLower === 'string' ? el._tagLower : String((el && el.tagName) || '').toLowerCase();
   return DISABLEABLE_TAGS.has(tag);
 }
-function matchesPseudo(el, p) {
+function matchesPseudo(el, p, scopeRoot) {
   if (p.name === 'not') return !matchesCompound(el, p.arg);
   if (p.name === 'first-child') { const sibs = elementSiblings(el); return sibs[0] === el; }
   if (p.name === 'last-child') { const sibs = elementSiblings(el); return sibs[sibs.length - 1] === el; }
@@ -482,6 +494,35 @@ function matchesPseudo(el, p) {
     const sibs = elementSiblings(el);
     const idx = sibs.indexOf(el);
     return idx >= 0 && matchNth(sibs.length - idx, p.a, p.b);
+  }
+  if (p.name === 'first-of-type') { const sibs = sameTypeSiblings(el); return sibs[0] === el; }
+  if (p.name === 'last-of-type') { const sibs = sameTypeSiblings(el); return sibs[sibs.length - 1] === el; }
+  if (p.name === 'only-of-type') { const sibs = sameTypeSiblings(el); return sibs.length === 1 && sibs[0] === el; }
+  if (p.name === 'nth-of-type') {
+    const sibs = sameTypeSiblings(el);
+    const idx = sibs.indexOf(el);
+    return idx >= 0 && matchNth(idx + 1, p.a, p.b);
+  }
+  if (p.name === 'nth-last-of-type') {
+    const sibs = sameTypeSiblings(el);
+    const idx = sibs.indexOf(el);
+    return idx >= 0 && matchNth(sibs.length - idx, p.a, p.b);
+  }
+  if (p.name === 'empty') {
+    for (const c of el.childNodes || []) {
+      if (c.nodeType === 1) return false;
+      if ((c.nodeType === 3 || c.nodeType === 8) && String(c.data ?? '').length > 0) return false;
+    }
+    return true;
+  }
+  if (p.name === 'root') {
+    const doc = el.ownerDocument;
+    return !!(doc && doc.documentElement === el);
+  }
+  if (p.name === 'scope') {
+    if (scopeRoot) return el === scopeRoot;
+    const doc = el.ownerDocument;
+    return !!(doc && doc.documentElement === el);
   }
   if (p.name === 'checked') return isChecked(el);
   if (p.name === 'disabled') return isDisableable(el) && isDisabled(el);
@@ -520,7 +561,7 @@ function matchesAttr(el, a) {
     default: return false;
   }
 }
-export function matchesCompound(el, compound) {
+export function matchesCompound(el, compound, scopeRoot) {
   if (!isElement(el)) return false;
   if (compound.unsupported) return false;
   if (compound.tag && compound.tag !== '*' && String(el.tagName || '').toUpperCase() !== compound.tag) return false;
@@ -533,42 +574,42 @@ export function matchesCompound(el, compound) {
     if (!matchesAttr(el, a)) return false;
   }
   for (const p of compound.pseudos) {
-    if (!matchesPseudo(el, p)) return false;
+    if (!matchesPseudo(el, p, scopeRoot)) return false;
   }
   return true;
 }
-function matchesComplexAt(el, parts, idx) {
-  if (!matchesCompound(el, parts[idx].compound)) return false;
+function matchesComplexAt(el, parts, idx, scopeRoot) {
+  if (!matchesCompound(el, parts[idx].compound, scopeRoot)) return false;
   if (idx === 0) return true;
   const comb = parts[idx].combinator;
   if (comb === '>') {
     const p = el.parentNode;
-    return isElement(p) && matchesComplexAt(p, parts, idx - 1);
+    return isElement(p) && matchesComplexAt(p, parts, idx - 1, scopeRoot);
   }
   if (comb === ' ') {
     let p = el.parentNode;
     while (p) {
-      if (isElement(p) && matchesComplexAt(p, parts, idx - 1)) return true;
+      if (isElement(p) && matchesComplexAt(p, parts, idx - 1, scopeRoot)) return true;
       p = p.parentNode;
     }
     return false;
   }
   if (comb === '+') {
     const sib = prevElementSibling(el);
-    return sib ? matchesComplexAt(sib, parts, idx - 1) : false;
+    return sib ? matchesComplexAt(sib, parts, idx - 1, scopeRoot) : false;
   }
   if (comb === '~') {
     let sib = prevElementSibling(el);
     while (sib) {
-      if (matchesComplexAt(sib, parts, idx - 1)) return true;
+      if (matchesComplexAt(sib, parts, idx - 1, scopeRoot)) return true;
       sib = prevElementSibling(sib);
     }
     return false;
   }
   return false;
 }
-export function matchesAnyGroup(el, groups) {
-  return groups.some((parts) => matchesComplexAt(el, parts, parts.length - 1));
+export function matchesAnyGroup(el, groups, scopeRoot) {
+  return groups.some((parts) => matchesComplexAt(el, parts, parts.length - 1, scopeRoot));
 }
 export function collectElements(root, includeRoot) {
   const out = [];
@@ -624,7 +665,7 @@ function queryDocumentById(root, id) {
 export function queryAll(root, selector, includeRoot) {
   const compiled = compileSelector(selector);
   const groups = compiled.groups;
-  return makeNodeList(collectElements(root, includeRoot).filter((el) => matchesAnyGroup(el, groups)));
+  return makeNodeList(collectElements(root, includeRoot).filter((el) => matchesAnyGroup(el, groups, root)));
 }
 export function queryOne(root, selector, includeRoot) {
   const compiled = compileSelector(selector);
@@ -633,7 +674,7 @@ export function queryOne(root, selector, includeRoot) {
   }
   const groups = compiled.groups;
   for (const el of collectElements(root, includeRoot)) {
-    if (matchesAnyGroup(el, groups)) return el;
+    if (matchesAnyGroup(el, groups, root)) return el;
   }
   return null;
 }
@@ -644,6 +685,6 @@ export function matchesElement(el, selector) {
     const id = readAttr(el, 'id');
     return compiled.idList.includes(id);
   }
-  return matchesAnyGroup(el, compiled.groups);
+  return matchesAnyGroup(el, compiled.groups, el);
 }
 export { STRUCTURAL_PSEUDOS, STATE_PSEUDOS };
