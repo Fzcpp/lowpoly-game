@@ -726,7 +726,9 @@ test('pseudo clipRect comes from origin overflow clip intersected with ancestor 
   assert.deepEqual(plan.items[0].clipRect, [-4, -6, 60, 60], 'origin box clips against ancestor clips only');
   assert.deepEqual(plan.items[1].rect, [46, -6, 40, 20], 'pseudo box keeps its full rect');
   assert.deepEqual(plan.items[1].clipRect, [38, 6, 18, 26], 'clip = child content box intersect root clip minus scroll');
-  assert.deepEqual(plan.items[2].rect, [46, -6, 40, 20]);
+  // M625: placeholder content anchors at the pseudo content box (border-box inset by the
+  // pseudo border width 1 on every side), while the background box keeps the full rect.
+  assert.deepEqual(plan.items[2].rect, [47, -5, 38, 18]);
   assert.deepEqual(plan.items[2].clipRect, [38, 6, 18, 26]);
   assert.equal(plan.boxes[1].pseudo, '::before');
   assert.equal(plan.boxes[2].role, 'pseudo-content');
@@ -1206,7 +1208,9 @@ test('real StyleResolver resolvePseudo descriptors paint card bars, bullets and 
   assert.deepEqual(bar.borderColor, [1, 1, 0, 1]);
   assert.equal(bar.borderWidth, 1);
   assert.deepEqual(bar.extra, [1, 0, 0, 0]);
-  for (const [index, rect] of [[4, [40, 40, 30, 20]], [5, [70, 40, 30, 20]]]) {
+  // M625: glyphs anchor at the content box (border 1px inset), so the ::after glyphs
+  // sit at 41/71 instead of the border-box 40/70.
+  for (const [index, rect] of [[4, [41, 41, 30, 20]], [5, [71, 41, 30, 20]]]) {
     const glyph = plan.items[index];
     assert.deepEqual(glyph.rect, rect);
     assert.deepEqual(glyph.color, [0, 1, 0, 1]);
@@ -1216,7 +1220,7 @@ test('real StyleResolver resolvePseudo descriptors paint card bars, bullets and 
   }
   assert.deepEqual(plan.textRuns, [{
     text: 'LOCKED',
-    rect: [40, 40, 60, 20],
+    rect: [41, 41, 60, 20],
     glyphCount: 2,
     source: 'air',
     instanceIndex: 4,
