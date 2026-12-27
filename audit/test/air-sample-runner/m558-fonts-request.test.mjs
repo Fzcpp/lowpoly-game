@@ -1,12 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 
 import {
   SYSTEM_FONTS_MANIFEST_PATH,
   bootSampleInPage,
+  createBaseResolvingFetch,
   createBaseResolvingRequest,
   createResilientFontLoader,
   evaluateGameScript,
@@ -173,7 +175,11 @@ test('browser-boot: Three FileLoader-style new Request(relative) + fetch(req) st
     Request: AmbientRequest,
     Headers: AmbientHeaders,
     fetch: (url, init) => {
-      fetched.push({ url: String(url), init: init || null });
+      fetched.push({
+        url: typeof url === 'string' ? url : url.url,
+        isRequestObject: typeof url === 'object' && url !== null,
+        init: init || null,
+      });
       return Promise.resolve(fakeResponse('ok'));
     },
   };
@@ -193,7 +199,9 @@ test('browser-boot: Three FileLoader-style new Request(relative) + fetch(req) st
   );
   assert.equal(fetched.length, 2);
   assert.equal(fetched[0].url, 'http://127.0.0.1:9/game/brick-breaker/assets/models/generated/char_swat.glb?v=9');
+  assert.equal(fetched[0].isRequestObject, true, 'Request input is forwarded as the Request object');
   assert.equal(fetched[1].url, 'http://127.0.0.1:9/game/brick-breaker/assets/data/upgrades.json?v=2');
+  assert.equal(fetched[1].isRequestObject, false, 'string URL inputs still resolve to absolute strings');
 
   // Without an ambient Request constructor the shadow resolves to undefined.
   const bareWindow = { window: null, self: null, globalThis: null };
@@ -210,6 +218,138 @@ test('browser-boot: Three FileLoader-style new Request(relative) + fetch(req) st
   virtualCtorWindow.globalThis = virtualCtorWindow;
   evaluateGameScript('globalThis.__isVirtual = Request.name === "VirtualRequest";', virtualCtorWindow, {}, { ambient, baseUrl: BASE });
   assert.equal(virtualCtorWindow.__isVirtual, true);
+});
+
+function startCaptureServer() {
+  const received = [];
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (chunk) => chunks.push(chunk));
+    req.on('end', () => {
+      received.push({
+        method: req.method,
+        url: req.url,
+        custom: req.headers['x-custom'] ?? null,
+        rel: req.headers['x-rel'] ?? null,
+        body: Buffer.concat(chunks).toString('utf8'),
+      });
+      res.setHeader('content-type', 'text/plain');
+      res.end('captured');
+    });
+  });
+  return new Promise((resolve) => {
+    server.listen(0, '127.0.0.1', () => {
+      const { port } = server.address();
+      resolve({
+        received,
+        baseUrl: `http://127.0.0.1:${port}/game/boxhead/`,
+        close: () => new Promise((done) => server.close(done)),
+      });
+    });
+  });
+}
+
+test('browser-boot: createBaseResolvingFetch keeps Request method, headers, body, credentials and init', async () => {
+  const srv = await startCaptureServer();
+  try {
+    const baseFetch = createBaseResolvingFetch(fetch, srv.baseUrl, Request);
+    const BReq = createBaseResolvingRequest(Request, srv.baseUrl);
+    const req = new BReq('api/save?x=1', {
+      method: 'POST',
+      headers: new Headers({ 'x-custom': 'yes' }),
+      body: 'hello-body',
+      credentials: 'include',
+    });
+    const res = await baseFetch(req);
+    assert.equal(res.status, 200);
+    assert.equal(await res.text(), 'captured');
+    assert.deepEqual(srv.received, [{
+      method: 'POST',
+      url: '/game/boxhead/api/save?x=1',
+      custom: 'yes',
+      rel: null,
+      body: 'hello-body',
+    }]);
+
+    const captured = [];
+    const captureFetch = (url, init) => {
+      captured.push({ url, init });
+      return Promise.resolve(fakeResponse('ok'));
+    };
+    const capturing = createBaseResolvingFetch(captureFetch, srv.baseUrl, Request);
+    const absolute = new BReq('api/save?x=1', {
+      method: 'POST',
+      headers: new Headers({ 'x-custom': 'yes' }),
+      body: 'hello-body',
+      credentials: 'include',
+    });
+    const controller = new AbortController();
+    await capturing(absolute, { signal: controller.signal });
+    assert.equal(captured.length, 1);
+    assert.equal(captured[0].url, absolute, 'already-resolved Request reaches fetch unchanged');
+    assert.equal(captured[0].url.method, 'POST');
+    assert.equal(captured[0].url.headers.get('x-custom'), 'yes');
+    assert.equal(captured[0].url.credentials, 'include');
+    assert.equal(await captured[0].url.clone().text(), 'hello-body');
+    assert.equal(captured[0].init.signal, controller.signal);
+
+    await capturing({ url: 'api/rel?y=2', method: 'POST', headers: { 'x-rel': '1' }, body: 'rel-body', credentials: 'include' });
+    assert.equal(captured[1].url.url, `${srv.baseUrl}api/rel?y=2`, 'relative Request-like input is rebased with RequestCtor');
+    assert.equal(captured[1].url.method, 'POST');
+    assert.equal(captured[1].url.headers.get('x-rel'), '1');
+    assert.equal(captured[1].url.credentials, 'include');
+    assert.equal(await captured[1].url.clone().text(), 'rel-body');
+
+    const plain = { url: 'api/raw?z=3', method: 'PATCH' };
+    const plainCaptured = [];
+    const plainWrapped = createBaseResolvingFetch((url, init) => {
+      plainCaptured.push({ url, init });
+      return Promise.resolve(fakeResponse('ok'));
+    }, srv.baseUrl);
+    await plainWrapped(plain);
+    assert.equal(plainCaptured[0].url, plain, 'without RequestCtor the request-like input survives unchanged');
+    assert.equal(plainCaptured[0].url.method, 'PATCH');
+  } finally {
+    await srv.close();
+  }
+});
+
+test('browser-boot: evaluateGameScript fetch(new Request(...)) preserves method, headers, body and credentials', async () => {
+  const srv = await startCaptureServer();
+  try {
+    const ambient = { Request, Headers, Response, fetch };
+    const virtualWindow = { window: null, self: null, globalThis: null };
+    virtualWindow.window = virtualWindow;
+    virtualWindow.self = virtualWindow;
+    virtualWindow.globalThis = virtualWindow;
+    evaluateGameScript(
+      [
+        'const headers = new Headers({ "x-custom": "yes" });',
+        'const req = new Request("api/save?x=1", { method: "POST", headers, body: "hello-body", credentials: "include" });',
+        'globalThis.__sentRequest = req;',
+        'globalThis.__pendingFetch = fetch(req);',
+      ].join('\n'),
+      virtualWindow,
+      {},
+      { ambient, baseUrl: srv.baseUrl },
+    );
+    const res = await virtualWindow.__pendingFetch;
+    assert.equal(res.status, 200);
+    assert.equal(await res.text(), 'captured');
+    assert.equal(virtualWindow.__sentRequest.url, `${srv.baseUrl}api/save?x=1`);
+    assert.equal(virtualWindow.__sentRequest.method, 'POST');
+    assert.equal(virtualWindow.__sentRequest.headers.get('x-custom'), 'yes');
+    assert.equal(virtualWindow.__sentRequest.credentials, 'include');
+    assert.deepEqual(srv.received, [{
+      method: 'POST',
+      url: '/game/boxhead/api/save?x=1',
+      custom: 'yes',
+      rel: null,
+      body: 'hello-body',
+    }]);
+  } finally {
+    await srv.close();
+  }
 });
 
 test('browser-boot: loadSystemFontFaces loads manifest descriptors and dedupes shared font files', async () => {

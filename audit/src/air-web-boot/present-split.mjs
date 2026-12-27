@@ -9,8 +9,12 @@
  *
  * This module splits a runtime draw view at the root-element prefix so the boot layer can
  * draw: (1) root `html`/`body` items -> (2) present the game texture -> (3) remaining UI
- * items. It is pure data slicing over the renderer draw input contract (`plan.items`,
- * `plan.instances` Float32Array of `INSTANCE_STRIDE_FLOATS` per item, `plan.count`).
+ * items. When the whole visible plan is the root prefix (no remaining UI items), the split
+ * still applies with `prefix === total`: the root background paints before present and the
+ * empty suffix is skipped. Only a plan with no leading root items returns null (present runs
+ * before the full plan). It is pure data slicing over the renderer draw input contract
+ * (`plan.items`, `plan.instances` Float32Array of `INSTANCE_STRIDE_FLOATS` per item,
+ * `plan.count`).
  */
 
 import { INSTANCE_STRIDE_FLOATS } from '../air-contracts/instance-layout.mjs';
@@ -57,8 +61,10 @@ export function rootBackgroundPrefixCount(items, rootIds) {
 
 /**
  * Inspect a renderer drawPlan input and report how it can be split around the present step.
- * Returns null when no split applies (no root prefix items, full-prefix plan, or a draw input
- * that does not carry parallel `items` + packed `instances` arrays).
+ * Returns `{ prefix, total }` whenever at least one leading item belongs to a root element
+ * (`1 <= prefix <= total`), including a root-only plan where `prefix === total` (draw the
+ * root prefix, present, skip the empty suffix). Returns null when no split applies (no root
+ * prefix items, or a draw input that does not carry parallel `items` + packed `instances`).
  */
 export function planPresentSplit(planArg, rootIds) {
   if (!planArg || typeof planArg !== 'object') return null;
@@ -66,7 +72,7 @@ export function planPresentSplit(planArg, rootIds) {
   if (!items || items.length === 0) return null;
   const total = items.length;
   const prefix = rootBackgroundPrefixCount(items, rootIds);
-  if (prefix <= 0 || prefix >= total) return null;
+  if (prefix <= 0) return null;
   const instances = ArrayBuffer.isView(planArg.instances) ? planArg.instances : null;
   if (!instances || instances.length < total * INSTANCE_STRIDE_FLOATS) return null;
   const declaredCount = planArg.count !== undefined ? planArg.count : planArg.instanceCount;
@@ -75,9 +81,22 @@ export function planPresentSplit(planArg, rootIds) {
 }
 
 /**
+ * Slice any plan/pack shape while omitting full-plan precomputed batch descriptors: the
+ * renderer prefers `batches`/`batchesInfo` from the plan/pack over re-grouping, and the full
+ * plan's batch ranges are out of bounds for a slice, so the sliced view must re-group itself.
+ */
+function withoutPrecomputedBatches(source) {
+  const copy = { ...source };
+  delete copy.batches;
+  delete copy.batchesInfo;
+  return copy;
+}
+
+/**
  * Build a sliced renderer draw view for `items[start..end)` reusing the same packed buffer,
  * texture bindings and gradient table. Returns `{ plan, packed }` for the original
- * `renderer.drawPlan(plan, packed, ctx)` call shape.
+ * `renderer.drawPlan(plan, packed, ctx)` call shape. Precomputed `batches`/`batchesInfo` from
+ * the full plan/pack are omitted so the renderer groups only the sliced instances.
  */
 export function sliceDrawPlanView(planArg, packedArg, start, end) {
   const items = planArg.items.slice(start, end);
@@ -93,7 +112,7 @@ export function sliceDrawPlanView(planArg, packedArg, start, end) {
     : instances;
   const packed = packedSource
     ? {
-      ...packedSource,
+      ...withoutPrecomputedBatches(packedSource),
       buffer: packedBuffer,
       instanceCount: count,
       strideFloats: stride,
@@ -102,7 +121,7 @@ export function sliceDrawPlanView(planArg, packedArg, start, end) {
     }
     : packedSource;
   const plan = {
-    ...planArg,
+    ...withoutPrecomputedBatches(planArg),
     items,
     itemCount: count,
     instances,

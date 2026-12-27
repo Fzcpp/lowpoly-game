@@ -172,7 +172,11 @@ test('present-split: planPresentSplit guards non-split inputs and sliceDrawPlanV
   const plan = { items: makeItems(), instances, count: 4, instanceCount: 4, textures: { t: 1 }, gradTable: { g: 1 } };
   assert.deepEqual(planPresentSplit(plan, rootIds), { prefix: 2, total: 4 });
   assert.equal(planPresentSplit({ ...plan, items: [{ nodeId: 3 }, { nodeId: 1 }] }, rootIds), null);
-  assert.equal(planPresentSplit({ ...plan, items: [{ nodeId: 1 }, { nodeId: 2 }], count: 2, instanceCount: 2 }, rootIds), null);
+  assert.deepEqual(
+    planPresentSplit({ ...plan, items: [{ nodeId: 1 }, { nodeId: 2 }], count: 2, instanceCount: 2 }, rootIds),
+    { prefix: 2, total: 2 },
+    'root-only plan keeps the split so the root background paints before present',
+  );
   assert.equal(planPresentSplit({ ...plan, instances: new Float32Array(4) }, rootIds), null);
   assert.equal(planPresentSplit({ ...plan, count: 3 }, rootIds), null);
   assert.equal(planPresentSplit({ items: makeItems() }, rootIds), null);
@@ -194,6 +198,38 @@ test('present-split: planPresentSplit guards non-split inputs and sliceDrawPlanV
   assert.equal(view.packed.byteLength, 2 * stride * 4);
   assert.equal(view.packed.gradTable, packed.gradTable);
   assert.equal(packed.instanceCount, 4, 'source pack is not mutated');
+});
+
+test('present-split: root-only and mixed-root plans report prefix <= total; slice views drop full-plan batches', () => {
+  const rootIds = new Set([10, 11]);
+  const makePlan = (items) => ({
+    items,
+    instances: new Float32Array(items.length * INSTANCE_STRIDE_FLOATS),
+    count: items.length,
+    instanceCount: items.length,
+  });
+  assert.deepEqual(planPresentSplit(makePlan([{ nodeId: 10 }, { nodeId: 11 }]), rootIds), { prefix: 2, total: 2 });
+  assert.deepEqual(planPresentSplit(makePlan([{ nodeId: 10 }]), rootIds), { prefix: 1, total: 1 });
+  assert.deepEqual(planPresentSplit(makePlan([{ nodeId: 11 }, { nodeId: 13 }, { nodeId: 10 }]), rootIds), { prefix: 1, total: 3 });
+  assert.equal(planPresentSplit(makePlan([{ nodeId: 12 }, { nodeId: 13 }]), rootIds), null);
+
+  const stride = INSTANCE_STRIDE_FLOATS;
+  const items = [{ nodeId: 10 }, { nodeId: 11 }, { nodeId: 12 }, { nodeId: 13 }];
+  const instances = new Float32Array(items.length * stride);
+  const batches = [{ firstInstance: 0, count: items.length }];
+  const batchesInfo = { batches };
+  const plan = { items, instances, count: items.length, instanceCount: items.length, packed: null, batches, batchesInfo };
+  const packed = { buffer: instances, instanceCount: items.length, strideFloats: stride, floatLength: items.length * stride, byteLength: items.length * stride * 4, batches, batchesInfo };
+  const suffix = sliceDrawPlanView(plan, packed, 2, 4);
+  assert.equal('batches' in suffix.plan, false, 'full-plan batches are omitted from the sliced plan');
+  assert.equal('batchesInfo' in suffix.plan, false, 'full-plan batchesInfo is omitted from the sliced plan');
+  assert.equal('batches' in suffix.packed, false, 'full-plan batches are omitted from the sliced pack');
+  assert.equal('batchesInfo' in suffix.packed, false, 'full-plan batchesInfo is omitted from the sliced pack');
+  assert.equal(suffix.plan.packed.batches, undefined, 'plan.packed points at the sliced pack view without batches');
+  assert.equal(suffix.packed.instanceCount, 2);
+  assert.equal(suffix.packed.buffer.length, 2 * stride);
+  assert.equal(plan.batches, batches, 'source plan batches survive');
+  assert.equal(packed.batches, batches, 'source pack batches survive');
 });
 
 test('css prefetch: initial external stylesheets fetch before scripts, cache is reused, script-added css fetches after', async () => {
@@ -337,6 +373,59 @@ test('real assembly canvas2d: initial layout + resize notification resizes the g
     assert.equal(first.uploaded, true);
     assert.equal(first.upload.width, 1000);
     assert.equal(first.upload.height, 900);
+  } finally {
+    boot.dispose();
+  }
+});
+
+test('real assembly canvas2d: root-only render plan draws root backgrounds before present and skips the suffix', async () => {
+  const html = [
+    '<html><head><style>',
+    'html,body{margin:0;height:100%;overflow:hidden}body{background:#102030}',
+    '#game{display:block;width:100%;height:100%}',
+    '#menu,.hud{display:none}',
+    '</style></head>',
+    '<body><canvas id="game"></canvas><div id="menu">menu</div><div class="hud">hud</div><script>paint</script></body></html>',
+  ].join('');
+  const gl = createMockGL2({});
+  const envBundle = createFakeEnv({ gl });
+  const snapshots = [];
+  const evaluator = createRecordingEvaluator({
+    run(record) {
+      const win = record.win;
+      win.__ctx = win.document.getElementById('game').getContext('2d');
+      win.__ctx.fillStyle = '#22aa44';
+      win.__ctx.fillRect(0, 0, 10, 10);
+    },
+  });
+  const boot = createAirGameBoot({
+    env: envBundle.env,
+    baseUrl: undefined,
+    shaperWasmBytes: WASM,
+    options: {
+      html,
+      viewport: { width: 1000, height: 900, dpr: 1 },
+      evaluator: evaluator.evaluate,
+      present() {
+        snapshots.push(gl.state.draws.map((d) => ({ ...d })));
+      },
+    },
+  });
+  try {
+    await boot.init();
+    const result = boot.render(16);
+    assert.equal(result.rendered, true);
+    assert.equal(result.uploaded, true);
+    assert.equal(snapshots.length, 1);
+    const drawsAtPresent = snapshots[0];
+    assert.ok(drawsAtPresent.length > 0, 'root html/body background draws before present');
+    const rootInstances = drawsAtPresent.reduce((sum, d) => sum + (d.type === 'drawArraysInstanced' ? d.instances : 0), 0);
+    assert.ok(rootInstances >= 1, `expected root background instances before present, got ${rootInstances}`);
+    assert.equal(
+      gl.state.draws.length,
+      drawsAtPresent.length,
+      'root-only plan has no suffix draws after present (body background cannot paint over the texture)',
+    );
   } finally {
     boot.dispose();
   }

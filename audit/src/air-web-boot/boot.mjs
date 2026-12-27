@@ -61,8 +61,9 @@
  *     renderer `drawPlan` is wrapped: when the draw view carries render-plan items, the plan is
  *     split at the leading root (`html`/`body`) element prefix so the root page background is
  *     drawn first, the game canvas texture is presented over it, and the remaining DOM UI items
- *     draw on top (matching the original `<canvas>` child paint order); without a root prefix
- *     the texture presents right after the clear, before the UI draw. The draw hook is
+ *     draw on top (matching the original `<canvas>` child paint order); a root-only plan draws
+ *     its root prefix, presents, and skips the empty suffix; without a root prefix the texture
+ *     presents right after the clear, before the UI draw. The draw hook is
  *     `options.present(ctx)`, `options.drawGameTexture` via `presenter.draw({ drawFn, ... })`, a
  *     renderer `drawTextureQuad`/`compositeLayer`, or the presenter's built-in GL textured-quad
  *     draw `presenter.draw(presentCtx)` when the presenter exposes built-in draw capability
@@ -1005,7 +1006,9 @@ export function createAirGameBoot(input = {}) {
     // Paint order: root html/body backgrounds -> game canvas texture -> remaining DOM UI.
     // Rendering the game texture under the whole plan lets the opaque body background cover it;
     // split the draw at the root-element prefix so the canvas shows above the page backdrop and
-    // beneath the UI overlay (matching the original <canvas> child paint order).
+    // beneath the UI overlay (matching the original <canvas> child paint order). A root-only
+    // plan (`prefix === total`) still draws its root prefix before present and skips the empty
+    // suffix; only a plan without a root prefix presents before the whole plan.
     const wrappedDrawPlan = function drawPlanWithBootPresent(planArg, packedArg, ctxArg) {
       if (presentSuspended !== 0) return originalDrawPlan.call(this, planArg, packedArg, ctxArg);
       let timestamp;
@@ -1018,8 +1021,9 @@ export function createAirGameBoot(input = {}) {
       const split = rootIds.size > 0 ? planPresentSplit(planArg, rootIds) : null;
       if (split) {
         const prefix = sliceDrawPlanView(planArg, packedArg, 0, split.prefix);
-        originalDrawPlan.call(this, prefix.plan, prefix.packed, ctxArg);
+        const prefixResult = originalDrawPlan.call(this, prefix.plan, prefix.packed, ctxArg);
         presentWithIsolation(timestamp);
+        if (split.prefix >= split.total) return prefixResult;
         const suffix = sliceDrawPlanView(planArg, packedArg, split.prefix, split.total);
         return originalDrawPlan.call(this, suffix.plan, suffix.packed, ctxArg);
       }

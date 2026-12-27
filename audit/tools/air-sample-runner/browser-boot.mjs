@@ -28,10 +28,11 @@
  * `Image`, `getComputedStyle`, `queueMicrotask`, `atob`/`btoa`, event constructors, ...) fall
  * back to the injected ambient page globals instead of being shadowed to `undefined`; `fetch`
  * and `Request` are re-anchored at the game base URL so relative game asset URLs resolve under
- * `/game/<id>/` instead of the real runner page URL (`/runner`). Timers and DOM remain
- * exclusively virtual. Each script element gets its own function scope (top-level `var`/`let`
- * do not leak between script elements the way a classic browser would share them); bundled
- * single-file games are unaffected.
+ * `/game/<id>/` instead of the real runner page URL (`/runner`), while `fetch(request)` keeps
+ * the Request as the fetch input so method/headers/body/credentials are preserved. Timers and
+ * DOM remain exclusively virtual. Each script element gets its own function scope (top-level
+ * `var`/`let` do not leak between script elements the way a classic browser would share them);
+ * bundled single-file games are unaffected.
  *
  * Script/runtime failures fail closed: `scriptErrors` defaults to `'throw'` (the upstream boot
  * default) and even with `'record'` the boot fails when diagnostics report failed scripts or
@@ -127,22 +128,40 @@ export function resolveShaperWasmUrl(baseUrl) {
 /**
  * Wrap a fetch function so relative URLs resolve against the game base URL instead of the
  * runner page URL (the virtual game location is `<origin>/game/<id>/`, the real page is
- * `/runner`). Absolute and special-scheme URLs pass through `new URL` unchanged.
+ * `/runner`). Absolute and special-scheme URLs pass through `new URL` unchanged. Request
+ * inputs stay Request objects (passing the original request through, or rebasing it with
+ * `RequestCtor` only when its URL is not already under the base) so method, headers, body,
+ * credentials and signal survive; the caller's `init` is forwarded.
  */
-export function createBaseResolvingFetch(fetchFn, baseUrl) {
+export function createBaseResolvingFetch(fetchFn, baseUrl, RequestCtor) {
   if (typeof fetchFn !== 'function') {
     throw new TypeError('createBaseResolvingFetch requires a fetch function');
   }
-  return function baseResolvingFetch(url, init) {
-    let resolved = url;
-    if (typeof baseUrl === 'string' && baseUrl.length > 0) {
-      if (typeof url === 'string') {
-        try { resolved = new URL(url, baseUrl).href; } catch { resolved = url; }
-      } else if (isObjectLike(url) && typeof url.url === 'string') {
-        try { resolved = new URL(url.url, baseUrl).href; } catch { resolved = url; }
-      }
+  const hasBase = typeof baseUrl === 'string' && baseUrl.length > 0;
+  const resolveUrl = (value) => {
+    if (!hasBase) return value;
+    try {
+      return new URL(value, baseUrl).href;
+    } catch {
+      return value;
     }
-    return fetchFn(resolved, init);
+  };
+  return function baseResolvingFetch(url, init) {
+    if (typeof url === 'string') {
+      return fetchFn(resolveUrl(url), init);
+    }
+    if (isObjectLike(url) && typeof url.url === 'string') {
+      const resolved = resolveUrl(url.url);
+      if (resolved !== url.url && typeof RequestCtor === 'function') {
+        try {
+          return fetchFn(new RequestCtor(resolved, url), init);
+        } catch {
+          // Uncopyable request: fall through to the original request so its fields survive.
+        }
+      }
+      return fetchFn(url, init);
+    }
+    return fetchFn(url, init);
   };
 }
 
@@ -365,7 +384,8 @@ export function createBrowserEnvFromPage(globals, baseUrl) {
     env.cancelAnimationFrame = (id) => cafTarget.cancelAnimationFrame(id);
   }
   if (typeof g.fetch === 'function') {
-    env.fetch = createBaseResolvingFetch((url, init) => g.fetch(url, init), baseUrl);
+    const requestCtor = typeof g.Request === 'function' ? g.Request : null;
+    env.fetch = createBaseResolvingFetch((url, init) => g.fetch(url, init), baseUrl, requestCtor);
   }
   if (typeof g.createImageBitmap === 'function') {
     env.createImageBitmap = (blob, options) => g.createImageBitmap(blob, options);
@@ -496,7 +516,8 @@ export function evaluateGameScript(code, win, meta, options = {}) {
     if (name === 'fetch') {
       if (typeof ambient.fetch !== 'function') return undefined;
       if (!ambientFetch) {
-        ambientFetch = createBaseResolvingFetch((url, init) => ambient.fetch(url, init), baseUrl);
+        const requestCtor = typeof ambient.Request === 'function' ? ambient.Request : null;
+        ambientFetch = createBaseResolvingFetch((url, init) => ambient.fetch(url, init), baseUrl, requestCtor);
       }
       return ambientFetch;
     }
