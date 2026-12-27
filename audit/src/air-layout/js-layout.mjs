@@ -1723,8 +1723,17 @@ function measureRunRaw(env, text, style, record, maxWidth) {
     // budgets and line positions match Chrome. A host that ignores
     // letterSpacing probes as not folded and keeps trailingTrim unset.
     const ls = letterSpacingOf(style);
+    // M993: a bounded center/right/end measure returns a container-wide box
+    // (measured.width == maxWidth, glyphs offset inside the line frame), so
+    // there is no folded trailing letter-spacing on the run extent to record;
+    // recording it made exact-fit inline packing treat the host-aligned box
+    // as an untrimmed run. The run extent is the line frame w, not width.
+    const hostAlignedBox = Number.isFinite(maxWidth) && maxWidth >= 0
+      && measured.lines.length === 1
+      && Math.abs(measured.width - maxWidth) <= LAYOUT_EPS
+      && Math.abs(finiteOr(measured.lines[0].x, 0)) > LAYOUT_EPS;
     const isCollapsedSpaceProbe = maxWidth == null && text === ' ';
-    if (!isCollapsedSpaceProbe && ls !== 0 && typeof text === 'string' && text.length > 0) {
+    if (!isCollapsedSpaceProbe && !hostAlignedBox && ls !== 0 && typeof text === 'string' && text.length > 0) {
       const trimmedText = text.replace(/[ \t\r\n\f]+$/, '');
       if (trimmedText !== text || trimmedText.length === 0) {
         // Trailing collapsible whitespace is already trimmed by the host
@@ -1881,6 +1890,30 @@ function wrapFallbackText(env, text, style, record, maxWidth, baseHeight) {
     if (!piece) {
       m = { w: 0, h: baseHeight };
     } else if (typeof env.measureTextRun === 'function') {
+      // M993: measuring a lone collapsed space through measureRunRaw returns
+      // the edge-trimmed 0 from hosts that drop line-edge space (layoutText),
+      // so the fallback breaker packed words with no space advance
+      // (等级 1 -> 等级1). Measure the separator flanked ('X X' minus the two
+      // glyph advances) and synthesize the space piece from it; hosts that
+      // return a real space width keep their measurement untouched.
+      if (piece === ' ') {
+        const lone = measureRunRaw(env, piece, style, record, null);
+        if (!(lone.width > 0)) {
+          const flanked = normalizeMeasured(env.measureTextRun({ text: 'X X', style, record: record == null ? null : record }));
+          const glyph = normalizeMeasured(env.measureTextRun({ text: 'X', style, record: record == null ? null : record }));
+          const glyphNoLsStyle = style && typeof style === 'object' ? Object.assign({}, style, { letterSpacing: 0 }) : style;
+          const glyphNoLs = normalizeMeasured(env.measureTextRun({ text: 'X', style: glyphNoLsStyle, record: record == null ? null : record }));
+          const sepW = flanked.width - glyph.width - glyphNoLs.width;
+          if (Number.isFinite(sepW) && sepW > 0) {
+            m = { w: sepW, h: lone.height > 0 ? lone.height : baseHeight };
+            pieceCache.set(piece, m);
+            return m;
+          }
+          m = { w: lone.width, h: lone.height > 0 ? lone.height : baseHeight };
+          pieceCache.set(piece, m);
+          return m;
+        }
+      }
       const raw = measureRunRaw(env, piece, style, record, null);
       m = { w: raw.width, h: raw.height > 0 ? raw.height : baseHeight };
     } else {
@@ -2069,12 +2102,15 @@ function measureCollapsedSpace(env, node, style) {
   if (env.spaceCache.has(recKey)) return env.spaceCache.get(recKey);
   if (typeof env.measureTextRun === 'function') env.measuredTextNodes.add(node);
   let measured = measureRunRaw(env, ' ', style, record == null ? null : record, null);
-  // M710/M940: a lone collapsed space measured under normal white-space collapses
-  // to width 0 in the font engine (edge-space trim). When the layout engine
-  // needs the separator width between inline siblings, fall back to a
-  // flanked probe ('X X' minus the two glyph advances) and synthesize the
-  // space box from it; hosts that already return a real space width (e.g.
-  // charMeasurer) keep their measurement untouched.
+  // M710/M940/M993: a lone collapsed space measured under normal white-space
+  // collapses to width 0 in the font engine (edge-space trim drops it at a
+  // line edge), but mid-line CSS collapses a whitespace sequence to ONE
+  // preserved space whose advance is the flanked space advance (space glyph
+  // advance + letter-spacing folded on it). A host that trims edge spaces
+  // (layoutText) and a host that keeps the space advance agree on that
+  // flanked value, so synthesize the separator from a flanked probe whenever
+  // the lone-space measure does not already equal it; hosts that already
+  // return the flanked width (e.g. charMeasurer) keep their measurement.
   if (!(measured.width > 0) && typeof env.measureTextRun === 'function') {
     const probeStyle = style && typeof style === 'object' ? style : null;
     const flanked = normalizeMeasured(env.measureTextRun({ text: 'X X', style: probeStyle, record: record == null ? null : record }));
@@ -3291,7 +3327,32 @@ function layoutInlineRun(env, items, ctx) {
       measured = measureTextItem(env, item, containerWidth);
       outerW = measured.width;
       const firstLine = measured.lines.length ? measured.lines[0] : null;
-      wrapW = measured.lines.length > 1 && firstLine ? Math.max(0, firstLine.x + firstLine.w) : outerW;
+      // M993: a single-line host-aligned run (bounded center/right/end
+      // measure) carries its glyphs at line frame x inside a container-wide
+      // box; the packing advance is the frame extent (x + w), never the
+      // alignment-box width. Normalize only when this run packs BESIDE
+      // siblings (items.length > 1): a lone-text row keeps the M561
+      // container-wide box and its host-aligned frame untouched.
+      wrapW = firstLine ? Math.max(0, firstLine.x + firstLine.w) : outerW;
+      if (items.length > 1 && measured.lines.length <= 1 && firstLine && Math.abs(firstLine.x) > LAYOUT_EPS
+        && (Math.abs(measured.width - ctx.width) <= LAYOUT_EPS
+          || Math.max(0, firstLine.w) < measured.width - LAYOUT_EPS)) {
+        // M993 r2: normalization must also fire when the frame fills the
+        // alignment box exactly (right/end: x + w == width == ctx.width),
+        // where the packing extent is still only the frame width w.
+        measured = {
+          width: Math.max(0, firstLine.w),
+          height: measured.height,
+          lines: measured.lines.map((l) => ({ x: 0, y: l.y, w: l.w, h: l.h })),
+          ...(measured.trailingTrim !== undefined ? { trailingTrim: measured.trailingTrim } : {}),
+        };
+        outerW = measured.width;
+        wrapW = measured.width;
+      } else if (items.length > 1 && measured.lines.length <= 1 && firstLine && Math.abs(firstLine.x) > LAYOUT_EPS) {
+        // Host-aligned single whose box is not the container box: pack by
+        // the frame extent, never by x + w against the container width.
+        wrapW = Math.max(0, firstLine.w);
+      }
     } else {
       const E = edgesFor(env, item.node, item.S);
       ml = E.marL;
@@ -3371,9 +3432,17 @@ function layoutInlineRun(env, items, ctx) {
         cursorX = startCursorX + box.w;
         itemBaseY = placedLast ? placedLast.y : y;
       } else if (lastLine) {
+        // M993: a single-line host-aligned frame already carries its
+        // alignment offset in lastLine.x; the packing cursor advances by
+        // the frame extent only (the offset belongs to line alignment,
+        // which finishLine settles per row), so following siblings pack
+        // immediately after the glyphs instead of after the container.
+        const hostAlignedSingle = measured.lines.length <= 1 && Math.abs(measured.lines[0].x) > LAYOUT_EPS;
         cursorX = box.lines.length && measured.lines.length > 1
           ? (box.lines[box.lines.length - 1].x - ctx.left) + lastLine.w
-          : startCursorX + lastLine.x + lastLine.w;
+          : startCursorX + (hostAlignedSingle
+            ? Math.max(0, lastLine.w)
+            : lastLine.x + lastLine.w);
         itemBaseY = placedLast ? placedLast.y : y + lastLine.y;
       } else {
         cursorX = startCursorX + measured.width;
