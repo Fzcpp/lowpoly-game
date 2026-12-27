@@ -27,11 +27,26 @@
  *
  * Frozen clock (M939, opt-in): `--frozen-clock [<seedMs>]` (bare = seed 0)
  * drives BOTH arms on the same seed — the original capture injects the
- * virtual-clock init script before navigation and advances it
- * deterministically (`--advance-ms`, defaulting to `--settle-ms`, pumped
- * in `--virtual-step-ms` steps), and the AIR runner receives
- * `frozenClockMs` so `runSample` pins its boot clock at the same seed.
- * Absent the flag both arms use the legacy live clocks.
+ * virtual-clock init script before navigation (pinning `performance.now`,
+ * `Date.now`, `new Date`, rAF timestamps and `setTimeout`/`setInterval` on
+ * one timeline; game rAF and timers fire ONLY from the virtual pump, never
+ * from host compositor rAF) and advances it deterministically
+ * (`--advance-ms`, defaulting to `--settle-ms`, pumped in
+ * `--virtual-step-ms` steps with exact remainder, plus a final
+ * `__advanceVirtual(0)` rAF flush before screenshot). The AIR runner
+ * receives `frozenClockMs` so `runSample` pins its boot clock at the same
+ * seed (`--advance-ms`/`--virtual-step-ms` are original-arm pump controls
+ * and are not forwarded to AIR; AIR's frozen driver steps per rendered
+ * frame). `--advance-ms` or `--virtual-step-ms` given without
+ * `--frozen-clock` imply seed 0 on BOTH arms so the arms never diverge on
+ * whether frozen mode is enabled. Reports record the original arm's
+ * resolved `{ seedMs, advanceMs, stepMs }` in `report.capture.original.frozenClock`
+ * and the AIR seed in `report.capture.air.frozenClockMs`.
+ * Disclosed limitations on the original arm: `Date` is a `FrozenDate`
+ * wrapper over `RealDate` (proper prototype/statics, but pre-injection
+ * cached `Date` identity differs), `performance.timeOrigin` is 0, and
+ * microtasks drain on real microtask turns between CDP steps. Absent all
+ * frozen flags both arms use the legacy live clocks unchanged.
  *
  * Fonts: `--system-fonts` (opt-in, forwarded to the sample runner) serves
  * local system fonts (`Segoe UI`, `Microsoft YaHei`, `Consolas`, etc.) so the
@@ -94,10 +109,10 @@ import {
   resolveGameDirForVisualDiff,
   DEFAULT_VIEWPORT,
   parseFrozenClockSeed,
+  parseFrozenAdvanceArg,
+  parseVirtualStepArg,
   sanitizeFrozenClockOption,
   FROZEN_CLOCK_DEFAULT_SEED_MS,
-  FROZEN_CLOCK_MAX_ADVANCE_MS,
-  FROZEN_CLOCK_MAX_STEP_MS,
 } from './capture.mjs';
 import {
   normalizeImageInput,
@@ -170,20 +185,20 @@ function requirePositiveNumber(raw, fallback, label) {
 
 function parseFrozenAdvanceOption(raw) {
   if (raw === undefined || raw === null) return undefined;
-  const n = Number(raw);
-  if (typeof raw === 'boolean' || !Number.isFinite(n) || n < 0 || n > FROZEN_CLOCK_MAX_ADVANCE_MS) {
-    throw new UsageConfigError(`advanceMs must be a finite number >= 0 (<= ${FROZEN_CLOCK_MAX_ADVANCE_MS}), got ${JSON.stringify(raw)}`);
+  try {
+    return parseFrozenAdvanceArg(raw, 'advanceMs');
+  } catch (err) {
+    throw wrapUsage(err);
   }
-  return n;
 }
 
 function parseVirtualStepOption(raw) {
   if (raw === undefined || raw === null) return undefined;
-  const n = Number(raw);
-  if (typeof raw === 'boolean' || !Number.isFinite(n) || n <= 0 || n > FROZEN_CLOCK_MAX_STEP_MS) {
-    throw new UsageConfigError(`virtualStepMs must be a finite number > 0 (<= ${FROZEN_CLOCK_MAX_STEP_MS}), got ${JSON.stringify(raw)}`);
+  try {
+    return parseVirtualStepArg(raw, 'virtualStepMs');
+  } catch (err) {
+    throw wrapUsage(err);
   }
-  return n;
 }
 
 function parseToleranceOption(raw) {
@@ -483,8 +498,18 @@ export function parseCompareArgs(argv = process.argv.slice(2)) {
         break;
       }
       case '--freeze-clock': options.frozenClockMs = FROZEN_CLOCK_DEFAULT_SEED_MS; break;
-      case '--advance-ms': options.advanceMs = consumeNumber(); break;
-      case '--virtual-step-ms': options.virtualStepMs = consumeNumber(); break;
+      case '--advance-ms': {
+        const rawAdvance = consume();
+        if (rawAdvance === '') throw new Error(`missing value for ${arg}`);
+        options.advanceMs = parseFrozenAdvanceArg(rawAdvance, arg);
+        break;
+      }
+      case '--virtual-step-ms': {
+        const rawStep = consume();
+        if (rawStep === '') throw new Error(`missing value for ${arg}`);
+        options.virtualStepMs = parseVirtualStepArg(rawStep, arg);
+        break;
+      }
       case '--help':
       case '-h': options.help = true; break;
       default:
@@ -555,8 +580,9 @@ export function formatCompareHelp() {
     '  --fonts-dir <dir>        System fonts directory for --system-fonts',
     '  --frozen-clock [<ms>]    Deterministic virtual clock pinned at <ms> for BOTH arms (default: 0 when bare; capped at 3600000)',
     '  --freeze-clock           Shorthand for --frozen-clock 0',
-    '  --advance-ms <ms>        Virtual ms to advance the original frozen clock before screenshot (default: --settle-ms value)',
-    '  --virtual-step-ms <ms>   Virtual step size for the original frozen-clock advance pump (default: 16)',
+    '  --advance-ms <ms>        Virtual ms >= 0 to advance the original frozen clock before screenshot (default: --settle-ms value; implies --frozen-clock 0 on both arms when given without --frozen-clock)',
+    '  --virtual-step-ms <ms>   Virtual step size > 0 for the original frozen-clock advance pump (default: 16; implies --frozen-clock 0 on both arms when given without --frozen-clock)',
+    '  Frozen clock notes: --frozen-clock forwards the same seed to original init script AND AIR runSample; --advance-ms/--virtual-step-ms drive only the original virtual pump (AIR steps its frozen frame driver per frame). Original timers/rAF fire only in virtual pump steps (timeOrigin=0; microtasks drain on real turns between steps).',
     'Exit codes: 0 = comparison completed, 1 = FAIL (fail-closed), 2 = usage/config refusal (nothing written).',
   ].join('\n');
 }
@@ -635,6 +661,7 @@ export function evaluateOriginalCapture(captured, consoleErrorAllowlist) {
     pageErrors,
     consoleMessages,
     timedOut,
+    ...(isObj && isObjectLike(captured.frozenClock) ? { frozenClock: captured.frozenClock } : {}),
     error: isObj && typeof captured.error === 'string' && captured.error.length > 0
       ? captured.error
       : (problems.length > 0 ? problems.join('; ') : null),
@@ -750,6 +777,11 @@ export async function runVisualDiffCompare(options = {}, deps = {}) {
     );
   } catch (err) {
     throw wrapUsage(err);
+  }
+  // --advance-ms / --virtual-step-ms without --frozen-clock imply seed 0 on
+  // BOTH arms so the original never freezes while AIR stays on a live clock.
+  if (frozenClockMs === null && (advanceMs !== undefined || virtualStepMs !== undefined)) {
+    frozenClockMs = FROZEN_CLOCK_DEFAULT_SEED_MS;
   }
   const maskRegions = parseMaskOption(opts.maskRegions);
 
