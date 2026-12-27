@@ -140,6 +140,12 @@ test('M1037 flush failure: texSubImage2D throws mid-batch — sent prefix kept, 
   gl.resetCalls();
   const retry = tm.flushAtlasUploads();
   assert.equal(retry.uploaded, 1, 'retry uploads only the retained rect');
+  assert.equal(retry.rects, 1);
+  assert.equal(retry.bytes, 16, 'P2-1: retry uploads exact 4x4 rect (16 bytes), never full 64x64 (4096B)');
+  const retryCalls = gl.callsTo('texSubImage2D');
+  assert.equal(retryCalls.length, 1);
+  assert.deepEqual(retryCalls[0].args.slice(0, 7), [GL.TEXTURE_2D, 0, 40, 40, 4, 4, GL.RED],
+    'P2-1: exact unsent rect (x=40, y=40, w=4, h=4), not markFull');
   assert.equal(handle.backing[40 * W + 40], 222);
   assert.equal(tm.getAtlasDirtyStats().pendingTextures, 0, 'dirty cleared after successful retry');
   assert.equal(tm.getAtlasDirtyStats().flushFailures, 1, 'failure counter cumulative');
@@ -198,8 +204,171 @@ test('M1037 flush success clears dirty exactly once; bind-for-draw flush also fa
 });
 
 // ---------------------------------------------------------------------------
+// P1-2: texSubImage2D returning false is failure on EVERY upload path.
+// ---------------------------------------------------------------------------
+
+test('M1037 P1-2 createTexture: texSubImage2D returning false throws, deletes handle, records no phantom shadow/bytes', () => {
+  const gl = createMockGL();
+  const tm = createTextureManager({ gl });
+  const origSub = gl.texSubImage2D;
+  gl.texSubImage2D = () => false;
+
+  assert.throws(
+    () => tm.createTexture({ key: 'p0', width: 16, height: 16, format: 'r8', data: new Uint8Array(256).fill(123) }),
+    /texSubImage2D returned false/,
+  );
+  gl.texSubImage2D = origSub;
+
+  assert.equal(gl.textures.length, 1);
+  assert.equal(gl.textures[0].deleted, true, 'rolled-back GL handle deleted');
+  assert.equal(tm.getBudgetStats().totalTextureBytes, 0, 'no phantom bytes');
+  assert.equal(tm.has('p0'), false, 'key not bound to failed texture');
+
+  // Subsequent create + full-page update with the same pixels must upload real bytes
+  // (would be swallowed as a zero-diff if a phantom shadow had been seeded).
+  const texId = tm.createTexture({ key: 'p0', width: 16, height: 16, format: 'r8', data: new Uint8Array(256).fill(123) });
+  const handle = tm.getTextureHandle(texId);
+  assert.equal(handle.backing[0], 123);
+  const pixels = new Uint8Array(256);
+  pixels[5 * 16 + 5] = 77;
+  gl.resetCalls();
+  tm.updateSubTexture(texId, { x: 0, y: 0, width: 16, height: 16, data: pixels });
+  assert.ok(gl.callsTo('texSubImage2D').length >= 1, 'delta upload issued against real shadow');
+  assert.equal(handle.backing[5 * 16 + 5], 77);
+  tm.destroyAll();
+});
+
+test('M1037 P1-2 immediate updateSubTexture: false return throws without poisoning gpuShadow or dropping deferred rects', () => {
+  const gl = createMockGL();
+  const tm = createTextureManager({ gl });
+  const texId = tm.createTexture({ width: 32, height: 32, format: 'r8', data: new Uint8Array(1024) });
+  const handle = tm.getTextureHandle(texId);
+
+  // Queue a deferred rect elsewhere on the texture.
+  tm.updateSubTexture(texId, { x: 24, y: 24, width: 4, height: 4, data: new Uint8Array(16).fill(99), defer: true });
+  assert.equal(tm.getAtlasDirtyStats().pendingTextures, 1);
+
+  const origSub = gl.texSubImage2D;
+  gl.texSubImage2D = () => false;
+  // Full-page immediate upload with replacePending:true would drop pending rects if it ran before GL success.
+  const nextFull = new Uint8Array(1024).fill(50);
+  assert.throws(
+    () => tm.updateSubTexture(texId, { x: 0, y: 0, width: 32, height: 32, data: nextFull, replacePending: true }),
+    /texSubImage2D returned false/,
+  );
+  gl.texSubImage2D = origSub;
+
+  assert.equal(handle.backing[0], 0, 'failed pixels not on GPU');
+  assert.equal(tm.getAtlasDirtyStats().pendingTextures, 1, 'deferred rects preserved across failed immediate upload');
+
+  // Retrying the same full-page pixels must issue real texSubImage2D (shadow not poisoned).
+  gl.resetCalls();
+  tm.updateSubTexture(texId, { x: 0, y: 0, width: 32, height: 32, data: nextFull });
+  assert.ok(gl.callsTo('texSubImage2D').length >= 1, 'same-pixel retry is not swallowed by phantom shadow');
+  assert.equal(handle.backing[0], 50);
+
+  // Partial immediate false-return also leaves shadow + deferred rects intact.
+  tm.updateSubTexture(texId, { x: 24, y: 24, width: 4, height: 4, data: new Uint8Array(16).fill(77), defer: true });
+  gl.texSubImage2D = () => false;
+  assert.throws(
+    () => tm.updateSubTexture(texId, { x: 2, y: 2, width: 4, height: 4, data: new Uint8Array(16).fill(88) }),
+    /texSubImage2D returned false/,
+  );
+  gl.texSubImage2D = origSub;
+  assert.equal(handle.backing[2 * 32 + 2], 50);
+  tm.flushAtlasUploads();
+  assert.equal(handle.backing[24 * 32 + 24], 77, 'deferred rect still flushes after partial false-return');
+  tm.destroyAll();
+});
+
+test('M1037 P1-2 coalesced full-page updateSubTexture: false mid-loop aborts mirror clear and retries unsent sub-rects', () => {
+  const gl = createMockGL();
+  const tm = createTextureManager({ gl });
+  const W = 64, H = 64;
+  const texId = tm.createTexture({ width: W, height: H, format: 'r8', data: new Uint8Array(W * H) });
+  const handle = tm.getTextureHandle(texId);
+
+  // Two tiny far-apart deltas stay on the coalesced sub-rect path (<50% area).
+  const pixels = new Uint8Array(W * H);
+  pixels[2 * W + 2] = 61;
+  pixels[40 * W + 40] = 62;
+
+  const origSub = gl.texSubImage2D;
+  let calls = 0;
+  gl.texSubImage2D = function (...args) {
+    calls += 1;
+    if (calls === 2) return false;
+    return origSub.apply(this, args);
+  };
+  assert.throws(
+    () => tm.updateSubTexture(texId, { x: 0, y: 0, width: W, height: H, data: pixels }),
+    /coalesced texSubImage2D returned false/,
+  );
+  gl.texSubImage2D = origSub;
+
+  assert.equal(handle.backing[2 * W + 2], 61, 'first sub-rect landed');
+  assert.equal(handle.backing[40 * W + 40], 0, 'second sub-rect did not land');
+  // Retry with identical pixels: must re-issue GL upload for the unsent pixels
+  // (if mirror/shadow were poisoned, diff would skip or miss the unsent pixel).
+  tm.updateSubTexture(texId, { x: 0, y: 0, width: W, height: H, data: pixels });
+  assert.equal(handle.backing[40 * W + 40], 62, 'unsent pixel uploaded on retry');
+  tm.destroyAll();
+});
+
+// ---------------------------------------------------------------------------
 // (3) UNPACK state save/restore around uploads.
 // ---------------------------------------------------------------------------
+
+test('M1037 P1-3 unpackPinSection: pixelStorei throwing during pin never leaks outstanding-pin counter', () => {
+  for (const throwOnPinCall of [1, 6]) {
+    // throwOnPinCall=1 hits outer flush pin; 6 hits inner uploadSubRectNow pin.
+    const gl = unpackMockGl();
+    const tm = createTextureManager({ gl });
+    const texId = tm.createTexture({ width: 32, height: 32, format: 'r8', data: new Uint8Array(1024) });
+    tm.updateSubTexture(texId, { x: 3, y: 3, width: 4, height: 4, data: new Uint8Array(16).fill(42), defer: true });
+
+    gl.pixelStorei(GL.UNPACK_FLIP_Y_WEBGL, true);
+    gl.pixelStorei(GL.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
+    gl.pixelStorei(GL.UNPACK_ALIGNMENT, 8);
+    gl.pixelStorei(GL.UNPACK_SKIP_PIXELS, 3);
+    gl.pixelStorei(GL.UNPACK_SKIP_ROWS, 2);
+
+    const origStore = gl.pixelStorei;
+    let pinCalls = 0;
+    let thrown = false;
+    gl.pixelStorei = function (pname, value) {
+      // Count pin calls only (caller values are 3/2/8/true, never the pinned tuple).
+      const isPin = (pname === GL.UNPACK_SKIP_PIXELS && value === 0)
+        || (pname === GL.UNPACK_SKIP_ROWS && value === 0)
+        || (pname === GL.UNPACK_FLIP_Y_WEBGL && value === false)
+        || (pname === GL.UNPACK_PREMULTIPLY_ALPHA_WEBGL && value === false)
+        || (pname === GL.UNPACK_ALIGNMENT && value === 1);
+      if (isPin) {
+        pinCalls += 1;
+        if (pinCalls === throwOnPinCall) {
+          thrown = true;
+          throw new Error('simulated pixelStorei pin failure');
+        }
+      }
+      return origStore.call(this, pname, value);
+    };
+
+    assert.throws(() => tm.flushAtlasUploads(), /simulated pixelStorei pin failure/);
+    assert.equal(thrown, true, `pixelStorei throw fired at pin call ${throwOnPinCall}`);
+    assert.equal(tm.getAtlasDirtyStats().pendingTextures, 1, 'pending dirty retained after pin throw');
+    // Once-only failure: later upload must still restore caller UNPACK tuple
+    // (a leaked unpackPinsOutstanding > 0 would suppress outermost restore).
+    gl.pixelStorei = origStore;
+    tm.flushAtlasUploads();
+    assert.equal(tm.getAtlasDirtyStats().pendingTextures, 0, 'retry succeeds');
+    assert.equal(gl.pixelStore.get(GL.UNPACK_FLIP_Y_WEBGL), true, 'FLIP_Y restored after recovery');
+    assert.equal(gl.pixelStore.get(GL.UNPACK_PREMULTIPLY_ALPHA_WEBGL), true, 'PREMULTIPLY restored after recovery');
+    assert.equal(gl.pixelStore.get(GL.UNPACK_ALIGNMENT), 8, 'ALIGNMENT restored after recovery');
+    assert.equal(gl.pixelStore.get(GL.UNPACK_SKIP_PIXELS), 3, 'SKIP_PIXELS restored after recovery');
+    assert.equal(gl.pixelStore.get(GL.UNPACK_SKIP_ROWS), 2, 'SKIP_ROWS restored after recovery');
+    tm.destroyAll();
+  }
+});
 
 test('M1037 unpack (P2-1): caller UNPACK state restored automatically after updateSubTexture, flush and createTexture — no manual restore call', () => {
   const gl = unpackMockGl();

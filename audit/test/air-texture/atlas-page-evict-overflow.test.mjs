@@ -111,44 +111,105 @@ test('M1037 evict-lru: overflow at maxPages evicts whole LRU page and invalidate
   assert.ok(readded && readded.width > 0 && readded.u1 > readded.u0);
 });
 
-test('M1037 texture-manager budget (P2-2): release() with pending uploads defers to zero-ref; flush drains it; next createTexture evicts it', () => {
+test('M1037 texture-manager budget: release() always destroys sole-ref immediately (even with pending); releaseToZero() opts into deferred eviction', () => {
   const gl = createMockGL();
   // 64x64 r8 = 4096 bytes each; budget holds exactly 2 pages.
   const tm = createTextureManager({ gl, maxTextureBytes: 8192 });
   const p0 = tm.createTexture({ key: 'page0', width: 64, height: 64, format: 'r8', data: new Uint8Array(4096).fill(11) });
   const p1 = tm.createTexture({ key: 'page1', width: 64, height: 64, format: 'r8', data: new Uint8Array(4096).fill(22) });
 
-  // Queue a pending glyph upload on page0, then release its sole reference
-  // (the production eviction path). The release must DEFER — destroying now
-  // would lose queued glyph pixels before they ever reach the GPU.
+  // Pending uploads never defer release(): a released page's dirty rects are
+  // dropped with it (destroyRecord clears atlasBatcher) and its budget freed.
   tm.updateSubTexture(p0, { x: 2, y: 2, width: 4, height: 4, data: new Uint8Array(16).fill(99), defer: true });
   assert.equal(tm.getAtlasDirtyStats().pendingTextures, 1);
-  assert.equal(tm.release(p0), false, 'pending release destroys nothing yet');
-  assert.equal(tm.has(p0), true, 'record stays alive until its uploads land');
-  assert.equal(tm.getTextureInfo(p0).refCount, 0);
-  assert.equal(gl.callsTo('deleteTexture').some((c) => c.args[0] === tm.getTextureHandle(p0)), false);
+  const h0 = tm.getTextureHandle(p0);
+  assert.equal(tm.release(p0), true, 'sole-reference release destroys immediately');
+  assert.equal(tm.has(p0), false);
+  assert.equal(h0.deleted, true, 'GL texture deleted immediately');
+  assert.equal(tm.getAtlasDirtyStats().pendingTextures, 0, 'dead texture pending rects cleared');
+  assert.equal(tm.getBudgetStats().totalTextureBytes, 4096, 'bytes unaccounted immediately');
 
-  // Flush lands the queued pixels; the zero-ref record is now evictable.
-  const flushed = tm.flushAtlasUploads();
-  assert.equal(flushed.uploaded, 1);
-  assert.equal(tm.getAtlasDirtyStats().pendingTextures, 0);
-  assert.equal(tm.getTextureHandle(p0).backing[2 * 64 + 2], 99, 'queued glyph pixels landed before eviction');
+  // Keyed recreate after release gets a brand-new texture and fresh pixels.
+  const p0b = tm.createTexture({ key: 'page0', width: 64, height: 64, format: 'r8', data: new Uint8Array(4096).fill(55) });
+  assert.notEqual(p0b, p0, 'new texId after immediate release');
+  assert.equal(tm.getTextureHandle(p0b).backing[0], 55);
 
-  // New page under budget pressure: zero-ref page0 is evicted, live page1 kept.
+  // Explicit opt-in eviction candidate: releaseToZero keeps it zero-ref and
+  // evictable under budget pressure, while live p0b is untouched.
+  assert.equal(tm.releaseToZero(p1), true);
+  assert.equal(tm.has(p1), true, 'releaseToZero parks record for budget eviction');
   const p2 = tm.createTexture({ key: 'page2', width: 64, height: 64, format: 'r8', data: new Uint8Array(4096).fill(33) });
   assert.ok(p2 > 0);
-  assert.equal(tm.has(p0), false, 'drained zero-ref page evicted under budget pressure');
-  assert.equal(tm.has(p1), true, 'live referenced page never evicted');
+  assert.equal(tm.has(p1), false, 'zero-ref parked page evicted under budget pressure');
+  assert.equal(tm.has(p0b), true, 'live referenced page never evicted');
   assert.equal(tm.getAtlasDirtyStats().evictedTextures, 1);
   assert.equal(tm.getBudgetStats().totalTextureBytes, 8192, 'budget met exactly after eviction');
   assert.equal(tm.getCumulativeStats().budgetRejections, 0, 'eviction freed room — no hard reject needed');
 
+  // Keyed recreate on a zero-ref parked record never resurrects stale pixels.
+  assert.equal(tm.releaseToZero(p0b), true);
+  tm.updateSubTexture(p0b, { x: 0, y: 0, width: 4, height: 4, data: new Uint8Array(16).fill(77), defer: true });
+  const p0c = tm.createTexture({ key: 'page0', width: 64, height: 64, format: 'r8', data: new Uint8Array(4096).fill(200) });
+  assert.notEqual(p0c, p0b, 'zero-ref byKey record is replaced, not reused');
+  assert.equal(tm.getTextureHandle(p0c).backing[0], 200, 'new pixels uploaded (no stale data)');
+  assert.equal(tm.getTextureInfo(p0c).refCount, 1);
+
   // Multi-ref records survive a single release entirely (still live).
-  tm.acquire(p1);
-  assert.equal(tm.release(p1), false);
-  assert.equal(tm.getTextureInfo(p1).refCount, 1);
-  assert.equal(tm.has(p1), true);
+  tm.acquire(p2);
+  assert.equal(tm.release(p2), false);
+  assert.equal(tm.getTextureInfo(p2).refCount, 1);
+  assert.equal(tm.has(p2), true);
   tm.destroyAll();
+});
+
+test('M1037 P1-1 uploader repack with pending dirty rects and exact 2-page budget: no RangeError, no leak, fresh pixels', () => {
+  // Real createGlyphAtlas + real createGlyphAtlasUploader + real manager,
+  // reproducing the review's exact reproduction 1 on a 2-page budget.
+  const gl = createMockGL();
+  const tm = createTextureManager({ gl, maxTextureBytes: 8192 });
+  const atlas = createGlyphAtlas({ maxWidth: 64, maxHeight: 64, padding: 2, format: 'r8', maxPages: 2 });
+  const up = createGlyphAtlasUploader({ gl, textureManager: tm, atlas });
+
+  for (let i = 0; i < 8; i += 1) atlas.addGlyph(makeGlyph(`init-${i}`, 0x4e00 + i, 20, 20, 30 + i));
+  up.flush();
+  assert.equal(atlas.getPages().length, 2);
+  assert.equal(tm.getBudgetStats().totalTextureBytes, 8192);
+
+  // Queue pending dirty rects on live textures, then force a full repack.
+  for (const texId of [1, 2]) {
+    tm.queueAtlasUpdate(texId, { x: 1, y: 1, w: 4, h: 4, data: new Uint8Array(16).fill(250) });
+  }
+  atlas.clear();
+  for (let i = 0; i < 8; i += 1) atlas.addGlyph(makeGlyph(`repack-${i}`, 0x6e00 + i, 20, 20, 60 + i));
+  assert.doesNotThrow(() => up.flush(), 'repack on exact budget must not throw RangeError');
+  assert.equal(tm.getBudgetStats().totalTextureBytes, 8192, 'byte accounting matches live pages');
+  assert.equal(gl.textures.filter((t) => !t.deleted).length, 2, 'exactly 2 live GL textures after repack');
+  assert.equal(up.getTexture(0) !== null && up.getTexture(1) !== null, true);
+  up.destroyAll();
+});
+
+test('M1037 P1-1 uploader page replacement under default (uncapped) budget never leaks GL textures', () => {
+  const gl = createMockGL();
+  const tm = createTextureManager({ gl }); // maxTextureBytes defaults to Infinity
+  const page0 = { width: 64, height: 64, format: 'r8', pageIndex: 0, data: new Uint8Array(4096).fill(11) };
+  let current = page0;
+  const up = createGlyphAtlasUploader({ gl, textureManager: tm, atlas: { getPages: () => [current] } });
+
+  up.flush();
+  for (let cycle = 0; cycle < 5; cycle += 1) {
+    for (let id = 1; id < 50; id += 1) {
+      if (tm.has(id)) tm.queueAtlasUpdate(id, { x: 0, y: 0, w: 4, h: 4, data: new Uint8Array(16).fill(cycle + 1) });
+    }
+    current = { width: 64, height: 64, format: 'r8', pageIndex: 0, data: new Uint8Array(4096).fill(20 + cycle) };
+    assert.doesNotThrow(() => up.flush());
+    assert.equal(gl.textures.filter((t) => !t.deleted).length, 1, `cycle ${cycle}: exactly one live GL texture`);
+    assert.equal(tm.getBudgetStats().totalTextureBytes, 4096, `cycle ${cycle}: no byte leak`);
+  }
+  const created = gl.callsTo('createTexture').length;
+  const deleted = gl.callsTo('deleteTexture').length;
+  assert.equal(created, 6);
+  assert.equal(deleted, 5, '5 replaced textures deleted; 1 current texture remains');
+  up.destroyAll();
 });
 
 test('M1037 texture-manager budget (P2-2): nothing evictable -> hard RangeError reject (legacy contract), live pages untouched', () => {
@@ -185,11 +246,9 @@ test('M1037 texture-manager budget (P2-2): nothing evictable -> hard RangeError 
 test('M1037 (P2-2) uploader integration: evicted page releases cleanly; next pages fit the budget without escaping RangeError', () => {
   // End-to-end through the REAL production owner (atlas-texture-uploader,
   // read-only in this mission): flush() releases vanished pages via
-  // manager.release() — flush-before-release leaves no pending uploads, so
-  // the release destroys immediately and the budget headroom returns for
-  // the next page. Over-budget createTexture therefore never escapes the
-  // uploader flush in this lifecycle; when every page is live it hard-
-  // rejects deterministically instead of blanking a glyph.
+  // manager.release(), which destroys immediately and returns budget
+  // headroom for the next page. When every page is live and budget is full,
+  // createTexture hard-rejects deterministically rather than blanking a glyph.
   const gl = createMockGL();
   const tm = createTextureManager({ gl, maxTextureBytes: 8192 }); // exactly two 64x64 r8 pages
   const mkPage = (idx, fill) => ({

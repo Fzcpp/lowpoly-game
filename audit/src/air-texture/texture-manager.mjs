@@ -46,11 +46,13 @@
 
 // M1037: atlas page overflow eviction, dirty-upload failure retention and
 // UNPACK restore.
-// - Budget eviction: release(texId) drops a sole reference to a zero-ref,
-//   no-pending record kept ALIVE as an eviction candidate instead of
-//   destroying it; createTexture over maxTextureBytes evicts such records
-//   (oldest texId first) before hard-rejecting, and evictUnusedTexture()
-//   evicts one on demand. Live refCount>=1 textures are never evicted.
+// - Budget eviction: release(texId) keeps its legacy ledger contract and
+//   destroys a sole-reference record immediately (clearing its batcher
+//   state); releaseToZero() is the explicit opt-in that keeps a record
+//   unreferenced-but-alive, and createTexture over maxTextureBytes evicts
+//   zero-ref, no-pending records (oldest texId first) before hard-rejecting.
+//   evictUnusedTexture() evicts one on demand. Live refCount>=1 textures
+//   are never evicted.
 // - Failure-atomic flush: flushAtlasUploadsInternal peeks, consumes only
 //   after every texSubImage2D succeeds (a `false` return counts as failure
 //   like a throw), and restores the exact unsent rects on failure so the
@@ -658,7 +660,18 @@ export function createTextureManager(options = {}) {
   // stay pinned for the outer section, so only the outermost exit restores.
   function unpackPinSection() {
     unpackPinsOutstanding += 1;
-    normalizeUnpackState();
+    try {
+      normalizeUnpackState();
+    } catch (err) {
+      // M1037 (P1-3): a throwing pixelStorei during the pin must not leak
+      // the outstanding-pin counter, or no later upload ever restores.
+      unpackPinsOutstanding -= 1;
+      if (unpackPinsOutstanding === 0) {
+        restoreCallerUnpackSnapshot();
+        callerUnpackSnapshot = null;
+      }
+      throw err;
+    }
     let done = false;
     return () => {
       if (done) return;
@@ -1385,7 +1398,13 @@ export function createTextureManager(options = {}) {
 
       if (key !== undefined && byKey.has(key)) {
         const existing = byId.get(byKey.get(key));
-        if (existing) {
+        if (existing && existing.refCount <= 0) {
+          // M1037: a zero-ref record parked via releaseToZero() belongs to a
+          // previous owner. Never hand it back with stale pixels or pending
+          // uploads — retire it and create a fresh texture for this caller.
+          destroyRecord(existing);
+          byKey.delete(key);
+        } else if (existing) {
           if (existing.width !== width) {
             throw keyMismatchError(key, 'width', width, existing.width);
           }
@@ -1421,11 +1440,9 @@ export function createTextureManager(options = {}) {
         // zero-reference textures (oldest texId first, no pending uploads)
         // until the page fits. Live (refCount>=1) textures are never
         // evicted — a Chinese-label page must not blank a still-bound atlas.
-        // Candidates include the freshly-released textures release()
-        // deferred (refCount 0, no pending) AND any record released to a
-        // zero ref via releaseToZero() — both are the same "unreferenced"
-        // lifecycle state, so the budget loop is the single eviction point.
-        let evictedAny = false;
+        // Candidates are records explicitly marked unreferenced-but-alive
+        // via releaseToZero(); legacy release() already destroyed and freed
+        // its budget. Never evict pending uploads that belong to a live page.
         while (totalTextureBytes + byteLength > maxTextureBytes) {
           let victim = null;
           for (const rec of byId.values()) {
@@ -1434,26 +1451,17 @@ export function createTextureManager(options = {}) {
             }
           }
           if (!victim) break;
-          if (destroyRecord(victim)) {
-            evictedTexturesTotal += 1;
-            evictedAny = true;
-          } else {
-            break;
-          }
+          if (!destroyRecord(victim)) break;
+          evictedTexturesTotal += 1;
         }
         if (totalTextureBytes + byteLength > maxTextureBytes) {
-          // M1037: every resident texture is still referenced (the loop
-          // above evicted all zero-ref, no-pending candidates), so this
-          // allocation cannot be met without destroying a live page.
-          // Hard-reject deterministically — the caller (uploader/atlas)
-          // must evict pages first (release -> flush -> evict) instead of
-          // silently receiving a page whose budget accounting lies.
+          // Live pages (refCount >= 1) are never evicted; hard-reject with a
+          // structured RangeError so the caller never gets a blank page.
           budgetRejectionsTotal += 1;
           throw new RangeError(
             `createTexture: texture budget exceeded (${totalTextureBytes} + ${byteLength} > ${maxTextureBytes} bytes)`,
           );
         }
-        void evictedAny;
       }
 
       const hasData = createOptions.data !== undefined && createOptions.data !== null;
@@ -1492,6 +1500,7 @@ export function createTextureManager(options = {}) {
 
       // M1037: restore caller UNPACK_* on every exit (success, false
       // return, throw) so initial page uploads leak no pinned state either.
+      let uploadFailed = false;
       const restoreUnpack = unpackPinSection();
       try {
         withActiveUnit(0, () => {
@@ -1505,19 +1514,28 @@ export function createTextureManager(options = {}) {
           applyTextureParams(pendingRec, desiredParams);
 
           if (hasData) {
-            gl.texSubImage2D(TEXTURE_2D, 0, 0, 0, width, height, enums.format, enums.type, pixels);
+            if (gl.texSubImage2D(TEXTURE_2D, 0, 0, 0, width, height, enums.format, enums.type, pixels) === false) {
+              uploadFailed = true;
+              return;
+            }
             uploadBytesFrame += byteLength;
             uploadBytesTotal += byteLength;
             uploadsFrame += 1;
             uploadsTotal += 1;
           } else if (hasSource) {
-            gl.texSubImage2D(TEXTURE_2D, 0, 0, 0, enums.format, enums.type, nativeSource);
+            if (gl.texSubImage2D(TEXTURE_2D, 0, 0, 0, enums.format, enums.type, nativeSource) === false) {
+              uploadFailed = true;
+              return;
+            }
             uploadBytesFrame += byteLength;
             uploadBytesTotal += byteLength;
             uploadsFrame += 1;
             uploadsTotal += 1;
           }
         });
+        if (uploadFailed) {
+          throw new Error('createTexture: texSubImage2D returned false');
+        }
       } catch (err) {
         for (const [unit, boundHandle] of Array.from(boundHandleByUnit.entries())) {
           if (Object.is(boundHandle, handle)) {
@@ -1616,17 +1634,6 @@ export function createTextureManager(options = {}) {
       if (!rec) return false;
       if (rec.refCount > 1) {
         rec.refCount -= 1;
-        return false;
-      }
-      // M1037: a sole-reference release normally destroys immediately
-      // (ledger-visible, legacy contract). The one exception defers to a
-      // zero-ref, no-pending eviction candidate kept ALIVE (no
-      // deleteTexture yet): pending glyph uploads that must land before
-      // the texture dies. Once flushed clean the record is evictable by
-      // the createTexture budget loop below (oldest texId first) or by
-      // evictUnusedTexture(); every other release destroys now.
-      if (atlasBatcher.hasPending(rec.texId)) {
-        rec.refCount = 0;
         return false;
       }
       rec.refCount = 0;
@@ -1921,13 +1928,23 @@ export function createTextureManager(options = {}) {
               // M1037: one pin section for the whole coalesced loop; the
               // inner uploadSubRectNow sections stay pinned for the outer
               // section and only the outermost finally restores.
+              let coalescedFailed = false;
               const restoreUnpack = unpackPinSection();
               try {
                 for (const item of payloads) {
-                  uploadSubRectNow(rec, item.rect.x, item.rect.y, item.rect.w, item.rect.h, item.tight);
+                  if (uploadSubRectNow(rec, item.rect.x, item.rect.y, item.rect.w, item.rect.h, item.tight) === false) {
+                    coalescedFailed = true;
+                    break;
+                  }
                 }
               } finally {
                 restoreUnpack();
+              }
+              if (coalescedFailed) {
+                // P1-2: uploadSubRectNow only blits shadow for sub-rects that
+                // actually landed. Abort before full-mirror sync and before
+                // atlasBatcher.clear so unsent rects are still retried.
+                throw new Error('updateSubTexture: coalesced texSubImage2D returned false');
               }
               const mirror = ensureMirror(rec, pixels);
               mirror.set(pixels.subarray(0, rec.byteLength));
@@ -1943,31 +1960,22 @@ export function createTextureManager(options = {}) {
         }
       }
 
-      // Immediate upload supersedes pending coalesced rects:
-      // - full upload or replacePending clears all pending rects;
-      // - partial immediate update drops pending rects fully contained in the
-      //   overwritten region (already on GPU after this call) and keeps any
-      //   partially overlapping rects — their payloads extract from `mirror`
-      //   which we update below with the newer immediate pixels, so stale
-      //   queued bytes can never overwrite the newer immediate upload, and
-      //   non-overlapping parts of partially overlapping rects still flush.
-      if (isFullUpload || update.replacePending === true) {
-        atlasBatcher.clear(rec.texId);
-      } else if (atlasBatcher.hasPending(rec.texId)) {
+      // M1037 (P1-2): supersede pending rects ONLY after the immediate GL
+      // upload succeeds — a failed upload must leave dirty rects queued for
+      // retry instead of losing them.
+      const snapshotPendingRects = () => {
+        if (!atlasBatcher.hasPending(rec.texId)) return null;
         const pending = atlasBatcher.peek(rec.texId);
-        if (!pending.full) {
-          atlasBatcher.clear(rec.texId);
-          for (const r of pending.rects) {
-            const inside = r.x >= x && r.y >= y && (r.x + r.w) <= (x + width) && (r.y + r.h) <= (y + height);
-            if (!inside) {
-              atlasBatcher.markDirty(rec.texId, r, { width: rec.width, height: rec.height });
-            }
-          }
-        }
-      }
+        if (!pending) return null;
+        return pending.full
+          ? { full: true, rects: [] }
+          : { full: false, rects: pending.rects.map((r) => ({ x: r.x, y: r.y, w: r.w, h: r.h })) };
+      };
+      const pendingBeforeImmediate = snapshotPendingRects();
 
       // M1037: auto-restore around the immediate upload — the pinned tuple
       // is visible to the game only inside this call (success or throw).
+      let immediateFailed = false;
       const restoreUnpack = unpackPinSection();
       try {
       withActiveUnit(0, () => {
@@ -1984,9 +1992,15 @@ export function createTextureManager(options = {}) {
         // The pin itself overwrites all five pnames, so no restore-then-pin
         // interlude is needed for upload correctness.
         if (hasPixels) {
-          gl.texSubImage2D(TEXTURE_2D, 0, x, y, width, height, rec.glFormat, rec.type, pixels);
+          if (gl.texSubImage2D(TEXTURE_2D, 0, x, y, width, height, rec.glFormat, rec.type, pixels) === false) {
+            immediateFailed = true;
+            return;
+          }
         } else {
-          gl.texSubImage2D(TEXTURE_2D, 0, x, y, width, height, rec.glFormat, rec.type, nativeSource);
+          if (gl.texSubImage2D(TEXTURE_2D, 0, x, y, width, height, rec.glFormat, rec.type, nativeSource) === false) {
+            immediateFailed = true;
+            return;
+          }
         }
         uploadBytesFrame += byteLength;
         uploadBytesTotal += byteLength;
@@ -1995,6 +2009,30 @@ export function createTextureManager(options = {}) {
       });
       } finally {
         restoreUnpack();
+      }
+      if (immediateFailed) {
+        // P1-2: throw (like a GL exception) so neither gpuShadow/mirror nor
+        // caller retry assumptions are poisoned by a failed upload.
+        throw new Error('updateSubTexture: texSubImage2D returned false');
+      }
+
+      // Upload succeeded: now supersede pending rects covered by it.
+      if (isFullUpload || update.replacePending === true) {
+        atlasBatcher.clear(rec.texId);
+      } else if (pendingBeforeImmediate) {
+        atlasBatcher.clear(rec.texId);
+        if (pendingBeforeImmediate.full) {
+          // A pending full dirty covers pixels outside this partial rect;
+          // keep it pending so those pixels still reach the GPU.
+          atlasBatcher.markFull(rec.texId, { width: rec.width, height: rec.height });
+        } else {
+          for (const r of pendingBeforeImmediate.rects) {
+            const inside = r.x >= x && r.y >= y && (r.x + r.w) <= (x + width) && (r.y + r.h) <= (y + height);
+            if (!inside) {
+              atlasBatcher.markDirty(rec.texId, r, { width: rec.width, height: rec.height });
+            }
+          }
+        }
       }
 
       // Post-success CPU bookkeeping (never record state for a failed GL call).
