@@ -561,10 +561,23 @@ export function buildRasterRequests(manifest) {
  * 供运行时/测试以 manifest 的 key/UV/度量直接查询。页数为 0 时返回空图集。
  * glyph.page 必须能在 manifest.pages 中找到对应页；孤儿条目（页不存在）抛 AtlasPlanError
  * （code='invalid-option'，附 codePoint/key/page），绝不静默丢弃条目。
+ * pages[].pageIndex 必须与数组序位严格一致（pages[i].pageIndex === i，规划自产恒为连续
+ * 0..N-1）：非连续/重复/乱序声明会被顺序分配的物理页静默重映射，与 resolveGlyphQuad
+ * 返回的声明页号不一致，故在此结构化拒收（附 pageIndex/expectedPageIndex/position）。
  */
 export function createAtlasFromManifest(manifest) {
   if (!manifest || typeof manifest !== 'object' || !Array.isArray(manifest.glyphs) || !Array.isArray(manifest.pages)) {
     throw new TypeError('createAtlasFromManifest requires a manifest object with pages and glyphs arrays');
+  }
+  for (let position = 0; position < manifest.pages.length; position += 1) {
+    const declared = manifest.pages[position] && manifest.pages[position].pageIndex;
+    if (declared !== position) {
+      throw new AtlasPlanError(
+        `manifest.pages[${position}] declares pageIndex ${String(declared)}, expected sequential ${position}`,
+        ATLAS_PLAN_ERROR.INVALID_OPTION,
+        { pageIndex: declared === undefined ? null : declared, expectedPageIndex: position, position, option: 'pages' },
+      );
+    }
   }
   const knownPages = new Set(manifest.pages.map((page) => page && page.pageIndex));
   for (const entry of manifest.glyphs) {
