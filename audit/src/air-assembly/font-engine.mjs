@@ -70,8 +70,16 @@ function literalFamilyName(entry) {
   return trimmed;
 }
 
+function isArrayValue(value) {
+  try {
+    return Array.isArray(value);
+  } catch (_isArrayError) {
+    return false;
+  }
+}
+
 export function firstFontFamilyName(value) {
-  if (Array.isArray(value)) {
+  if (isArrayValue(value)) {
     for (const entry of safeArrayValues(value)) {
       const name = literalFamilyName(entry);
       if (name) return name;
@@ -101,7 +109,7 @@ function quoteFamilyForCss(name) {
 // Normalize a CSS font-family string / name array into `{ names, css }` (ordered names plus the
 // canonical complete CSS list string), or null when no family name is present.
 export function parseFamilyListInput(value) {
-  if (Array.isArray(value)) {
+  if (isArrayValue(value)) {
     const names = [];
     for (const item of safeArrayValues(value)) {
       const name = literalFamilyName(item);
@@ -138,7 +146,7 @@ function nonNegInt(value, fallback) {
 }
 
 function isNonEmptyArray(value) {
-  if (!Array.isArray(value)) return false;
+  if (!isArrayValue(value)) return false;
   try {
     return value.length > 0;
   } catch (_lengthError) {
@@ -147,7 +155,7 @@ function isNonEmptyArray(value) {
 }
 
 function safeArrayValues(value) {
-  if (!Array.isArray(value)) return [];
+  if (!isArrayValue(value)) return [];
   const items = [];
   let length = 0;
   try {

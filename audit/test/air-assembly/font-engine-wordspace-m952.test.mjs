@@ -434,3 +434,78 @@ test('M952 review r1 P2-2: own enumerable "__proto__" key is copied as an own da
     engine.dispose();
   }
 });
+
+test('M952 review r2 P2: revoked Proxy arrays in fontFamilyList/familyList never throw via Array.isArray', () => {
+  const engine = createEngine();
+  const multiEngine = createAssemblyFontEngine({
+    shaper: createStubShaper(),
+    fontFamily: 'TestSans',
+    fontFaces: [
+      { family: 'TestSans', bytes: new Uint8Array([1, 2, 3, 4]) },
+      { family: 'FallbackSans', bytes: new Uint8Array([5, 6, 7, 8]) },
+    ],
+    fontFamilies: ['FallbackSans'],
+    defaultFontSizePx: 20,
+  });
+  try {
+    const baseline = engine.measureText('a b', { fontFamily: 'TestSans', fontSize: 20, lineHeight: 24, whiteSpace: 'nowrap' });
+    assert.equal(baseline.width, 29);
+
+    for (const makeRevoked of [
+      () => { const r = Proxy.revocable([], {}); r.revoke(); return r.proxy; },
+      () => { const r = Proxy.revocable(['TestSans'], {}); r.revoke(); return r.proxy; },
+      () => { const r = Proxy.revocable(Object.freeze(['FallbackSans']), {}); r.revoke(); return r.proxy; },
+    ]) {
+      const revoked = makeRevoked();
+
+      let parsed;
+      assert.doesNotThrow(() => { parsed = parseFamilyListInput(revoked); }, 'parseFamilyListInput(revokedProxyArray) never throws');
+      assert.equal(parsed, null);
+
+      let firstName;
+      assert.doesNotThrow(() => { firstName = firstFontFamilyName(revoked); }, 'firstFontFamilyName(revokedProxyArray) never throws');
+      assert.equal(firstName, '');
+
+      assert.equal(normalizeFontFamily(revoked, 'TestSans'), 'TestSans');
+      assert.equal(normalizeFontFamily(revoked), 'font');
+
+      for (const field of ['fontFamilyList', 'familyList']) {
+        const style = { [field]: revoked, fontFamily: 'FallbackSans', fontSize: 20, lineHeight: 24, whiteSpace: 'nowrap' };
+        const expectedFallback = engine.measureText('a b', { fontFamily: 'FallbackSans', fontSize: 20, lineHeight: 24, whiteSpace: 'nowrap' });
+
+        let measured;
+        assert.doesNotThrow(() => { measured = engine.measureText('a b', style); }, `measureText ${field} revoked Proxy array never throws`);
+        assert.equal(measured.width, expectedFallback.width, `${field} revoked Proxy array falls through to explicit fontFamily`);
+
+        assert.doesNotThrow(() => { engine.layoutText({ text: 'a b', font: style }); }, `layoutText font ${field} revoked Proxy array never throws`);
+        assert.doesNotThrow(() => { engine.layoutText({ text: 'a b', style }); }, `layoutText style ${field} revoked Proxy array never throws`);
+        assert.doesNotThrow(() => { engine.measureText('a b', { [field]: revoked, fontSize: 20 }); }, `measureText ${field} revoked without fontFamily never throws`);
+        assert.doesNotThrow(() => { fontDescriptorFromStyle(style, 'TestSans', 20); }, `fontDescriptorFromStyle ${field} revoked never throws`);
+        assert.doesNotThrow(() => { multiEngine.measureText('a b', style); }, `multi-face measureText ${field} revoked never throws`);
+        assert.doesNotThrow(() => { multiEngine.layoutText({ text: 'a b', font: style }); }, `multi-face layoutText font ${field} revoked never throws`);
+        assert.doesNotThrow(() => { multiEngine.resolveFaceSpec(style); }, `multi-face resolveFaceSpec ${field} revoked never throws`);
+        assert.doesNotThrow(() => { multiEngine.resolveRasterFont(style, 97); }, `multi-face resolveRasterFont ${field} revoked never throws`);
+
+        const descriptor = fontDescriptorFromStyle({ [field]: revoked, fontSize: 20 }, 'TestSans', 20);
+        assert.equal(descriptor.family, 'TestSans', `${field} revoked falls back to defaultFamily`);
+        assert.equal(descriptor.sizePx, 20);
+      }
+
+      const bothRevoked = { fontFamilyList: revoked, familyList: makeRevoked(), fontFamily: 'TestSans', fontSize: 20, lineHeight: 24, whiteSpace: 'nowrap' };
+      assert.equal(engine.measureText('a b', bothRevoked).width, baseline.width, 'both fontFamilyList and familyList revoked falls back to fontFamily');
+    }
+
+    const liveRevocable = Proxy.revocable(['FallbackSans', 'TestSans'], {});
+    assert.deepEqual(parseFamilyListInput(liveRevocable.proxy), {
+      names: ['FallbackSans', 'TestSans'],
+      css: 'FallbackSans, TestSans',
+    }, 'non-revoked Proxy array still parses normally');
+    assert.equal(firstFontFamilyName(liveRevocable.proxy), 'FallbackSans');
+    liveRevocable.revoke();
+    assert.equal(parseFamilyListInput(liveRevocable.proxy), null, 'same Proxy array after revoke returns null cleanly');
+    assert.equal(firstFontFamilyName(liveRevocable.proxy), '', 'same Proxy array after revoke returns empty first name cleanly');
+  } finally {
+    engine.dispose();
+    multiEngine.dispose();
+  }
+});
