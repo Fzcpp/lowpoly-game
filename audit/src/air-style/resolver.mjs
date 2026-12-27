@@ -1008,15 +1008,47 @@ function parseTransformLength(raw, parentFontSize, rootFontSize, viewport, perce
   return resolveLength(len, { parentFontSize, rootFontSize, viewport, percentBase });
 }
 
-function parseScaleFactor(raw) {
+function parseScaleFactor(raw, ctx) {
   const s = String(raw).trim();
   if (s.endsWith('%')) {
     const n = parseFloat(s.slice(0, -1));
     return Number.isFinite(n) ? n / 100 : null;
   }
-  if (!NUMBER_RE.test(s)) return null;
-  const n = Number(s);
-  return Number.isFinite(n) ? n : null;
+  if (NUMBER_RE.test(s)) {
+    const n = Number(s);
+    return Number.isFinite(n) ? n : null;
+  }
+  if (s.toLowerCase().startsWith('calc(') || s.toLowerCase().startsWith('clamp(')
+    || s.toLowerCase().startsWith('min(') || s.toLowerCase().startsWith('max(')) {
+    const res = evaluateCalc(s, ctx || {});
+    if (!res || res.unit !== 'number') return null;
+    return Number.isFinite(res.value) ? res.value : null;
+  }
+  return null;
+}
+
+function parseTransformAngle(raw, ctx) {
+  const deg = parseAngleDegrees(raw);
+  if (deg !== null) return deg;
+  const s = String(raw).trim();
+  if (s.toLowerCase().startsWith('calc(') || s.toLowerCase().startsWith('clamp(')
+    || s.toLowerCase().startsWith('min(') || s.toLowerCase().startsWith('max(')) {
+    const res = evaluateCalc(s, ctx || {});
+    if (!res || res.unit !== 'number') return null;
+    return Number.isFinite(res.value) ? res.value : null;
+  }
+  return null;
+}
+
+function parseTransformNumber(raw, ctx) {
+  const parsed = parseScaleFactor(raw, ctx);
+  if (parsed !== null) return parsed;
+  const s = String(raw).trim();
+  if (s.endsWith('%')) {
+    const n = parseFloat(s.slice(0, -1));
+    return Number.isFinite(n) ? n / 100 : null;
+  }
+  return null;
 }
 
 function identityMatrix() {
@@ -1173,7 +1205,11 @@ function checkMathExpressionValid(expression) {
  * translate3d/scale3d by their x/y components, matrix3d whose off-plane
  * terms vanish (column-major, bottom row `[0,0,0,1]`). `perspective()`
  * anywhere in the list and every other true-3D value return null because
- * the frozen 2D matrix shape cannot represent them. Returns null for
+ * the frozen 2D matrix shape cannot represent them. `calc()`/`clamp()`/
+ * `min()`/`max()` arguments evaluating to unitless numbers are accepted for
+ * scale/matrix factors and to unitless degrees for rotate/skew angles
+ * (angle-unit calc results such as `calc(45deg)` stay null because the
+ * shared calc evaluator has no angle unit). Returns null for
  * `none` or malformed input.
  *
  * @param {string} text
@@ -1188,6 +1224,7 @@ export function parseTransform(text, ctx = {}) {
   const viewport = ctx.viewport || { width: 0, height: 0 };
   const parentFontSize = ctx.parentFontSize === undefined ? 16 : ctx.parentFontSize;
   const rootFontSize = ctx.rootFontSize === undefined ? 16 : ctx.rootFontSize;
+  const mathCtx = { parentFontSize, rootFontSize, viewport };
   let combined = identityMatrix();
   let pos = 0;
   let consumed = 0;
@@ -1241,25 +1278,25 @@ export function parseTransform(text, ctx = {}) {
         if (args.length !== 3) return null;
       } else if (args.length !== 1) return null;
       if (fn === 'scalez') {
-        if (parseScaleFactor(args[0]) === null) return null;
+        if (parseScaleFactor(args[0], mathCtx) === null && parseTransformNumber(args[0], mathCtx) === null) return null;
         m = identityMatrix();
       } else if (fn === 'scale3d') {
-        const sx = parseScaleFactor(args[0]);
-        const sy = parseScaleFactor(args[1]);
-        if (sx === null || sy === null || parseScaleFactor(args[2]) === null) return null;
+        const sx = parseTransformNumber(args[0], mathCtx);
+        const sy = parseTransformNumber(args[1], mathCtx);
+        if (sx === null || sy === null || parseTransformNumber(args[2], mathCtx) === null) return null;
         m = [sx, 0, 0, sy, 0, 0];
       } else {
-        const sx = parseScaleFactor(fn === 'scaley' ? '1' : args[0]);
-        const sy = parseScaleFactor(fn === 'scalex' ? '1' : (args.length > 1 ? args[1] : args[0]));
+        const sx = parseTransformNumber(fn === 'scaley' ? '1' : args[0], mathCtx);
+        const sy = parseTransformNumber(fn === 'scalex' ? '1' : (args.length > 1 ? args[1] : args[0]), mathCtx);
         if (sx === null || sy === null) return null;
         m = [sx, 0, 0, sy, 0, 0];
       }
     } else if (fn === 'rotate' || fn === 'rotatez' || fn === 'rotatex' || fn === 'rotatey' || fn === 'rotate3d') {
       if (fn === 'rotate3d') {
         if (args.length !== 4) return null;
-        const axis = args.slice(0, 3).map((a) => Number(a));
-        if (axis.some((n) => !Number.isFinite(n))) return null;
-        const deg = parseAngleDegrees(args[3]);
+        const axis = args.slice(0, 3).map((a) => parseTransformNumber(a, mathCtx));
+        if (axis.some((n) => n === null || !Number.isFinite(n))) return null;
+        const deg = parseTransformAngle(args[3], mathCtx);
         if (deg === null) return null;
         const isFullTurn = Math.abs(deg % 360) < 1e-9;
         if (axis[0] === 0 && axis[1] === 0 && axis[2] !== 0) {
@@ -1274,7 +1311,7 @@ export function parseTransform(text, ctx = {}) {
         }
       } else {
         if (args.length !== 1) return null;
-        const deg = parseAngleDegrees(args[0]);
+        const deg = parseTransformAngle(args[0], mathCtx);
         if (deg === null) return null;
         if (fn === 'rotatex' || fn === 'rotatey') {
           if (Math.abs(deg % 360) >= 1e-9) return null;
@@ -1288,8 +1325,8 @@ export function parseTransform(text, ctx = {}) {
       }
     } else if (fn === 'matrix3d') {
       if (args.length !== 16) return null;
-      const nums = args.map((a) => Number(a));
-      if (nums.some((n) => !Number.isFinite(n))) return null;
+      const nums = args.map((a) => parseTransformNumber(a, mathCtx));
+      if (nums.some((n) => n === null || !Number.isFinite(n))) return null;
       if (nums[2] !== 0 || nums[6] !== 0 || nums[8] !== 0 || nums[9] !== 0
         || nums[10] !== 1 || nums[11] !== 0 || nums[14] !== 0 || nums[15] !== 1
         || nums[3] !== 0 || nums[7] !== 0) return null;
@@ -1298,14 +1335,14 @@ export function parseTransform(text, ctx = {}) {
       if (fn === 'skew') {
         if (args.length < 1 || args.length > 2) return null;
       } else if (args.length !== 1) return null;
-      const ax = fn === 'skewy' ? 0 : parseAngleDegrees(args[0]);
-      const ay = fn === 'skewx' ? 0 : parseAngleDegrees(args.length > 1 ? args[1] : '0deg');
+      const ax = fn === 'skewy' ? 0 : parseTransformAngle(args[0], mathCtx);
+      const ay = fn === 'skewx' ? 0 : parseTransformAngle(args.length > 1 ? args[1] : '0deg', mathCtx);
       if (ax === null || ay === null) return null;
       m = [1, Math.tan((ay * Math.PI) / 180), Math.tan((ax * Math.PI) / 180), 1, 0, 0];
     } else if (fn === 'matrix') {
       if (args.length !== 6) return null;
-      const nums = args.map((a) => Number(a));
-      if (nums.some((n) => !Number.isFinite(n))) return null;
+      const nums = args.map((a) => parseTransformNumber(a, mathCtx));
+      if (nums.some((n) => n === null || !Number.isFinite(n))) return null;
       m = nums;
     } else {
       return null;
@@ -2350,10 +2387,22 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
     const s = backdropRaw.trim().toLowerCase();
     if (s === 'none') writeStyleF32(rec, STYLE_U32.BACKDROP_BLUR, 0);
     else {
-      const m = /blur\(([^)]+)\)/i.exec(backdropRaw);
-      if (m) {
-        const px = resolvePxValue(m[1].trim(), parentFontSize, remBase, viewport);
-        if (px !== null) writeStyleF32(rec, STYLE_U32.BACKDROP_BLUR, Math.max(0, px));
+      const blurMatch = /^blur\(/i.exec(backdropRaw.trim());
+      if (blurMatch) {
+        const argStart = blurMatch[0].length + (backdropRaw.length - backdropRaw.trimStart().length);
+        let depth = 1;
+        let argEnd = -1;
+        for (let i = argStart; i < backdropRaw.length; i += 1) {
+          if (backdropRaw[i] === '(') depth += 1;
+          else if (backdropRaw[i] === ')') {
+            depth -= 1;
+            if (depth === 0) { argEnd = i; break; }
+          }
+        }
+        if (argEnd >= 0) {
+          const px = resolvePxValue(backdropRaw.slice(argStart, argEnd).trim(), parentFontSize, remBase, viewport);
+          if (px !== null) writeStyleF32(rec, STYLE_U32.BACKDROP_BLUR, Math.max(0, px));
+        }
       }
     }
   }
