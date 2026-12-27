@@ -420,3 +420,122 @@ test('M982: raster cache decodes the serialized line icon at the scaled size (de
   assert.equal(decoder.calls[0], svgToDataUrl(serializeSvgNode(svg, { width: 100, height: 100 })));
   cache.clear();
 });
+
+// ---- M982 r2 (review rev-m982-h-n1w8): fold guard pins ----
+
+test('M982 r2 P2-1: CSS-wide inline winner never folds into the presentation attribute', () => {
+  const doc = makeDoc();
+  // `fill="inherit"` as an attribute is viewer-dependent; the inline
+  // declaration must stay the sole wide-keyword carrier and the stale
+  // authored attribute stays exactly as authored (base behavior).
+  const svg = parseSvg(
+    doc,
+    '<svg viewBox="0 0 10 10"><g fill="#00aa00">'
+    + '<path d="M0 0L10 0" fill="red" style="fill: inherit"/></g></svg>',
+  );
+  const tag = pathTag(serializeSvgNode(svg));
+  assert.match(tag, /style="fill: inherit"/);
+  assert.match(tag, /fill="red"/);
+  assert.doesNotMatch(tag, /fill="inherit"/);
+});
+
+test('M982 r2 P2-1: every CSS-wide keyword skips the fold (initial/unset/revert/revert-layer)', () => {
+  const doc = makeDoc();
+  for (const kw of ['initial', 'unset', 'revert', 'revert-layer', 'INHERIT']) {
+    const svg = parseSvg(
+      doc,
+      `<svg viewBox="0 0 10 10"><path d="M0 0L10 0" fill="blue" style="fill: ${kw}"/></svg>`,
+    );
+    const tag = pathTag(serializeSvgNode(svg));
+    assert.match(tag, new RegExp(`style="fill: ${kw}"`), kw);
+    assert.match(tag, /fill="blue"/, kw);
+    assert.doesNotMatch(tag, new RegExp(`fill="${kw.toLowerCase()}"`, 'i'), kw);
+  }
+  // Strict prop with a wide keyword under a parent value: attr stays authored.
+  const svg2 = parseSvg(
+    doc,
+    '<svg viewBox="0 0 10 10"><g stroke-width="7">'
+    + '<path d="M0 0L10 0" stroke-width="9" style="stroke-width: inherit"/></g></svg>',
+  );
+  const tag2 = pathTag(serializeSvgNode(svg2));
+  assert.match(tag2, /stroke-width="9"/);
+  assert.match(tag2, /stroke-width: inherit/);
+  assert.doesNotMatch(tag2, /stroke-width="inherit"/);
+});
+
+test('M982 r2 P2-2: literal-fallback var() folds the strict value over the stale attribute', () => {
+  const doc = makeDoc();
+  // stroke-width: the strict inline substitution consumed the fallback;
+  // the attribute must carry the same concrete value, not the stale `9`.
+  const svg = parseSvg(
+    doc,
+    '<svg viewBox="0 0 10 10"><path d="M0 0L10 0" stroke-width="9" style="stroke-width: var(--w, 2)"/></svg>',
+  );
+  const tag = pathTag(serializeSvgNode(svg));
+  assert.match(tag, /stroke-width="2"/);
+  assert.match(tag, /stroke-width: 2/);
+  assert.doesNotMatch(tag, /stroke-width="9"/);
+
+  // vector-effect: the scaling `none` attribute must not survive.
+  const svg2 = parseSvg(
+    doc,
+    '<svg viewBox="0 0 10 10"><path d="M0 0L10 0" vector-effect="none" '
+    + 'style="vector-effect: var(--ve, non-scaling-stroke)"/></svg>',
+  );
+  const tag2 = pathTag(serializeSvgNode(svg2));
+  assert.match(tag2, /vector-effect="non-scaling-stroke"/);
+  assert.match(tag2, /vector-effect: non-scaling-stroke/);
+  assert.doesNotMatch(tag2, /vector-effect="none"/);
+});
+
+test('M982 r2 P2-2: opacity/dasharray literal-fallback var() folds the strict value', () => {
+  const doc = makeDoc();
+  const svg = parseSvg(
+    doc,
+    '<svg viewBox="0 0 10 10"><path d="M0 0L10 0" fill-opacity="0.9" style="fill-opacity: var(--o, 0.25)"/></svg>',
+  );
+  const tag = pathTag(serializeSvgNode(svg));
+  assert.match(tag, /fill-opacity="0\.25"/);
+  assert.match(tag, /fill-opacity: 0\.25/);
+  assert.doesNotMatch(tag, /fill-opacity="0\.9"/);
+
+  const svg2 = parseSvg(
+    doc,
+    '<svg viewBox="0 0 10 10"><path d="M0 0L10 0" stroke-dasharray="9" style="stroke-dasharray: var(--d, 4 2)"/></svg>',
+  );
+  const tag2 = pathTag(serializeSvgNode(svg2));
+  assert.match(tag2, /stroke-dasharray="4 2"/);
+  assert.doesNotMatch(tag2, /stroke-dasharray="9"/);
+});
+
+test('M982 r2 P2-3: invalid numeric winner keeps the valid authored carrier', () => {
+  const doc = makeDoc();
+  const svg = parseSvg(
+    doc,
+    '<svg viewBox="0 0 10 10"><path d="M0 0L10 0" fill="blue" fill-opacity="0" '
+    + 'style="fill-opacity: bogus-value-xyz"/></svg>',
+  );
+  const tag = pathTag(serializeSvgNode(svg));
+  assert.match(tag, /fill-opacity="0"/);
+  assert.doesNotMatch(tag, /fill-opacity="bogus-value-xyz"/);
+  assert.match(tag, /fill-opacity: bogus-value-xyz/);
+
+  const svg2 = parseSvg(
+    doc,
+    '<svg viewBox="0 0 10 10"><path d="M0 0L10 0" stroke-width="3" style="stroke-width: bogus-value-xyz"/></svg>',
+  );
+  const tag2 = pathTag(serializeSvgNode(svg2));
+  assert.match(tag2, /stroke-width="3"/);
+  assert.doesNotMatch(tag2, /stroke-width="bogus-value-xyz"/);
+});
+
+test('M982 r2: unresolvable var() still skips the fold (authored token preserved)', () => {
+  const doc = makeDoc();
+  const svg = parseSvg(
+    doc,
+    '<svg viewBox="0 0 10 10"><path d="M0 0L10 0" stroke-width="9" style="stroke-width: var(--w)"/></svg>',
+  );
+  const tag = pathTag(serializeSvgNode(svg));
+  assert.match(tag, /stroke-width="9"/);
+  assert.match(tag, /stroke-width: var\(--w\)/);
+});
