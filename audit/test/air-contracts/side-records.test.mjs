@@ -9,6 +9,7 @@ import {
   ANIMATION_FILL_MODE_KEYWORDS,
   ANIMATION_PLAY_STATE_KEYWORDS,
   BOX_EXTRAS_FIELDS,
+  FONT_STYLE_KEYWORDS,
   GRID_STYLE_DEFAULT,
   GRID_STYLE_FIELDS,
   GRID_TRACK_KIND_NAMES,
@@ -112,6 +113,9 @@ test('field lists declare the side shapes without duplicates', () => {
   }
   assert.ok(GRID_STYLE_FIELDS.includes('templateColumns') && GRID_STYLE_FIELDS.includes('columnStart'));
   assert.ok(BOX_EXTRAS_FIELDS.includes('textStroke') && BOX_EXTRAS_FIELDS.includes('animation') && BOX_EXTRAS_FIELDS.includes('transition'));
+  assert.ok(BOX_EXTRAS_FIELDS.includes('fontStyle'), 'resolver always emits fontStyle on BoxExtras; contract must declare it');
+  assert.deepEqual([...FONT_STYLE_KEYWORDS], ['normal', 'italic', 'oblique']);
+  assert.equal(Object.isFrozen(FONT_STYLE_KEYWORDS), true);
   assert.equal(TRANSFORM_ORIGIN_BOX_EXTRAS_FIELD, 'transformOrigin');
   assert.equal(BOX_EXTRAS_FIELDS.includes(TRANSFORM_ORIGIN_BOX_EXTRAS_FIELD), false, 'origin slot stays additive outside the frozen BoxExtras field list');
   assert.equal(Object.isFrozen(TEXT_STROKE_FIELDS), true);
@@ -256,6 +260,42 @@ test('boxExtras additive transformOrigin slot validates as a resolved pixel pair
   assert.equal(validateBoxExtrasRecord({ transformOrigin: null }).ok, true);
   assert.equal(validateBoxExtrasRecord({ bogus: 1 }).ok, true, 'unknown BoxExtras fields tolerated by default');
   assert.equal(validateBoxExtrasRecord({ bogus: 1 }, { strict: true }).ok, false);
+});
+
+test('boxExtras fontStyle accepts only resolver-normalized keywords (M620)', () => {
+  for (const style of FONT_STYLE_KEYWORDS) {
+    assert.equal(validateBoxExtrasRecord({ fontStyle: style }, { strict: true }).ok, true, `fontStyle=${style}`);
+  }
+  // absent / null reads as undeclared, consistent with sibling verbatim fields
+  assert.equal(validateBoxExtrasRecord({}).ok, true);
+  assert.equal(validateBoxExtrasRecord({ fontStyle: null }).ok, true);
+  assert.equal(validateBoxExtrasRecord({ fontStyle: undefined }).ok, true);
+  // raw CSS input is not the producer output shape: parseFontStyle normalizes first
+  for (const bad of ['ITALIC', 'oblique 20deg', 'oblique 14deg', ' italic ', '', 'normal italic']) {
+    const r = validateBoxExtrasRecord({ fontStyle: bad }, { strict: true });
+    assert.equal(r.ok, false, `fontStyle=${JSON.stringify(bad)} must fail`);
+    assert.match(r.errors.join(' '), /fontStyle/);
+  }
+  for (const bad of [42, true, {}, ['italic']]) {
+    assert.equal(validateBoxExtrasRecord({ fontStyle: bad }).ok, false, `fontStyle=${JSON.stringify(bad)} must fail`);
+  }
+  // mutation teeth: dropping the declaration from BOX_EXTRAS_FIELDS must fail self-check
+  const withoutFontStyle = BOX_EXTRAS_FIELDS.filter((f) => f !== 'fontStyle');
+  const mutated = validateSideRecordContracts({ boxExtrasFields: withoutFontStyle });
+  assert.equal(mutated.ok, false);
+  assert.match(mutated.errors.join(' '), /BOX_EXTRAS_FIELDS must declare fontStyle/);
+});
+
+test('boxExtras transformOrigin accepts resolver token form alongside pixel pair (M620)', () => {
+  assert.equal(validateBoxExtrasRecord({ transformOrigin: { x: '0%', y: '0%', z: null } }, { strict: true }).ok, true, 'resolver parseTransformOrigin token form');
+  assert.equal(validateBoxExtrasRecord({ transformOrigin: { x: '100%', y: '50%', z: '10px' } }, { strict: true }).ok, true);
+  assert.equal(validateBoxExtrasRecord({ transformOrigin: { x: 'left', y: 'top' } }).ok, true);
+  assert.equal(validateBoxExtrasRecord({ transformOrigin: { x: '0%', y: 0, z: null } }).ok, false, 'mixed token/pixel axes rejected');
+  assert.equal(validateBoxExtrasRecord({ transformOrigin: { x: '', y: '0%', z: null } }).ok, false, 'empty token rejected');
+  assert.equal(validateBoxExtrasRecord({ transformOrigin: { x: '0%', y: '0%', z: 5 } }).ok, false, 'numeric z rejected');
+  assert.equal(validateBoxExtrasRecord({ transformOrigin: { x: '0%', y: '0%', z: null, bogus: 1 } }, { strict: true }).ok, false, 'unknown token field rejected in strict mode');
+  // pixel-only validator unchanged: token form stays a BoxExtras-only shape
+  assert.equal(validateTransformOriginRecord({ x: '0%', y: '0%', z: null }).ok, false, 'validateTransformOriginRecord remains pixel-pair only');
 });
 
 test('transformOrigin: resolved { x, y } pixel pair matching air-input resolveTransformOrigin', () => {
@@ -558,6 +598,24 @@ test('real resolver getBoxExtras and normalizeBoxExtras outputs validate in stri
   assert.deepEqual(validateBoxExtrasRecord(second, { strict: true }), { ok: true, errors: [] });
 });
 
+test('real resolver fontStyle variants validate in strict mode (M620)', () => {
+  const { resolver, nodes } = resolveWithRules([
+    { selector: '.c0', declarations: { 'font-style': 'italic', 'transform-origin': 'left top' } },
+    { selector: '.c1', declarations: { 'font-style': 'oblique 20deg' } },
+    { selector: '.c2', declarations: { 'font-style': 'normal' } },
+  ]);
+  const italic = resolver.getBoxExtras(nodes[0]);
+  assert.equal(italic.fontStyle, 'italic');
+  assert.deepEqual(italic.transformOrigin, { x: '0%', y: '0%', z: null });
+  assert.deepEqual(validateBoxExtrasRecord(italic, { strict: true }), { ok: true, errors: [] });
+  const oblique = resolver.getBoxExtras(nodes[1]);
+  assert.equal(oblique.fontStyle, 'oblique', 'oblique <angle> normalizes to oblique at the producer');
+  assert.deepEqual(validateBoxExtrasRecord(oblique, { strict: true }), { ok: true, errors: [] });
+  const normal = resolver.getBoxExtras(nodes[2]);
+  assert.equal(normal.fontStyle, 'normal');
+  assert.deepEqual(validateBoxExtrasRecord(normal, { strict: true }), { ok: true, errors: [] });
+});
+
 test('plain-object boundary: Map/Date/Set/class instances rejected, null-prototype objects accepted', () => {
   const classInstance = new (class Record { constructor() { this.width = 1; this.color = { r: 0, g: 0, b: 0, a: 1 }; } })();
   const nonRecords = [new Map(), new Date(), new Set(), classInstance, /re/];
@@ -739,6 +797,7 @@ test('validateSideRecordContracts covers negative branches and validateAllContra
   check({ fields: { ANIMATION_FIELDS: ['name', ''] } }, /ANIMATION_FIELDS has a non-string or empty field name/);
   check({ boxExtrasFields: ['objectFit'] }, /BOX_EXTRAS_FIELDS must declare textStroke/);
   check({ boxExtrasFields: ['textStroke', 'animation'] }, /BOX_EXTRAS_FIELDS must declare transition/);
+  check({ boxExtrasFields: ['textStroke', 'animation', 'transition'] }, /BOX_EXTRAS_FIELDS must declare fontStyle/);
   check({ transformOriginSlot: 'origin' }, /TRANSFORM_ORIGIN_BOX_EXTRAS_FIELD must be the additive/);
   check({ boxExtrasFields: [...BOX_EXTRAS_FIELDS, 'transformOrigin'] }, /TRANSFORM_ORIGIN_BOX_EXTRAS_FIELD must be the additive/);
   check({ fields: { TRANSITION_FIELDS: ['duration', 'delay', 'timingFunction'] } }, /TRANSITION_FIELDS must include property/);

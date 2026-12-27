@@ -19,6 +19,11 @@
  *   声明的原文字符串或 null；air-runtime normalizeBoxExtras 只保留
  *   `typeof === 'string'` 的值（对象一律归一化为 null）。本契约在 BoxExtras 中
  *   只接受「字符串或 null」，与生产/消费两端一致。
+ * - fontStyle（BoxExtras 字段）：resolver getBoxExtras 恒发（非 null 记录内
+ *   始终存在）parseFontStyle 的规范输出 'normal' | 'italic' | 'oblique'
+ *   （`oblique <angle>` 归一化为 'oblique'，默认 'normal'，可继承）。
+ *   本契约按 FONT_STYLE_KEYWORDS 枚举校验（M620 补齐，此前漏声明导致真实
+ *   resolver 输出在 strict 模式下被拒）。
  * - animation / transition（结构化记录）：现行生产方不产出结构化记录；本契约
  *   用 validateAnimationRecord / validateTransitionRecord 固化两份结构化默认形
  *   （ANIMATION_DEFAULT / TRANSITION_DEFAULT）供后续加性槽位使用，不把结构化
@@ -26,9 +31,12 @@
  * - transformOrigin：air-input 的 resolveTransformOrigin(raw, box) 把原始
  *   CSS origin（字符串 / 数组 / {x,y} / null）解析为盒内局部像素
  *   `{ x, y }`（两个有限数，允许负值/超出盒尺寸）；StyleRecord 只存
- *   TRANSFORM_REF 矩阵句柄，原点不入记录。本契约校验 resolveTransformOrigin
- *   的解析结果 `{ x, y }`，不把原始输入形当记录。BoxExtras.transformOrigin 是
- *   本契约预留的加性槽位名（无现行生产方产出），出现时按 `{ x, y }` 校验。
+ *   TRANSFORM_REF 矩阵句柄，原点不入记录。validateTransformOriginRecord
+ *   只校验该解析结果 `{ x, y }`，不把原始输入形当记录。BoxExtras 内的
+ *   transformOrigin 是 resolver parseTransformOrigin 的标记形
+ *   `{ x, y, z }`（x/y 为归一化位置标记字符串，z 为长度标记字符串或
+ *   null），与像素形是两个不同槽位：BoxExtras 校验同时接受两形，
+ *   validateTransformOriginRecord 保持像素形专用（向后兼容）。
  * - grid：air-style resolver 的 buildGridStyle 产物，经 getGridStyle 暴露；
  *   air-layout 消费的是 air-assembly adaptGridStyleRecord 转序列化后的原始
  *   CSS 声明形，本契约只管结构化形，串形由适配器负责。轨道语法逐条镜像
@@ -66,7 +74,8 @@ export const TEXT_STROKE_FIELDS = Object.freeze(['width', 'color']);
 export const TEXT_STROKE_COLOR_FIELDS = Object.freeze(['r', 'g', 'b', 'a']);
 export const ANIMATION_FIELDS = Object.freeze(['name', 'duration', 'delay', 'timingFunction', 'iterationCount', 'direction', 'fillMode', 'playState']);
 export const TRANSITION_FIELDS = Object.freeze(['property', 'duration', 'delay', 'timingFunction']);
-export const BOX_EXTRAS_FIELDS = Object.freeze(['objectFit', 'objectPosition', 'clipPath', 'filter', 'backdropFilter', 'fontVariantNumeric', 'animation', 'transition', 'textStroke']);
+export const FONT_STYLE_KEYWORDS = Object.freeze(['normal', 'italic', 'oblique']);
+export const BOX_EXTRAS_FIELDS = Object.freeze(['objectFit', 'objectPosition', 'clipPath', 'filter', 'backdropFilter', 'fontVariantNumeric', 'fontStyle', 'animation', 'transition', 'textStroke']);
 export const TRANSFORM_ORIGIN_BOX_EXTRAS_FIELD = 'transformOrigin';
 export const TRANSFORM_ORIGIN_FIELDS = Object.freeze(['x', 'y']);
 
@@ -495,6 +504,48 @@ export function validateTransformOriginRecord(record, options) {
   } catch {
     return { ok: false, errors: ['transformOrigin: hostile input could not be validated'] };
   }
+}
+
+const BOX_EXTRAS_ORIGIN_FIELDS = Object.freeze(['x', 'y', 'z']);
+
+/**
+ * BoxExtras 内 transformOrigin 的双形校验（内部）：resolver
+ * parseTransformOrigin 的标记形 `{ x, y, z }`（x/y 为归一化位置标记
+ * 字符串，z 为长度标记字符串或 null）与 air-input 解析后的像素形
+ * `{ x, y }` 都接受。像素形精确性由 validateTransformOriginInner 把关；
+ * 标记形只要求 x/y 为非空字符串、z（出现时）为字符串或 null。
+ * null / undefined 表示未声明。
+ */
+function validateBoxExtrasTransformOriginInner(record, strict) {
+  if (record === null || record === undefined) return { ok: true, errors: [] };
+  if (!isPlainRecord(record)) {
+    return { ok: false, errors: [`boxExtras.transformOrigin must be a plain object, null, or undefined, got ${describeValue(record)}`] };
+  }
+  const xRes = safeGet(record, 'x');
+  const yRes = safeGet(record, 'y');
+  const zRes = safeGet(record, 'z');
+  const looksLikeTokens = (xRes.ok && typeof xRes.value === 'string')
+    || (yRes.ok && typeof yRes.value === 'string')
+    || (zRes.ok && xRes.ok && yRes.ok && zRes.value !== undefined);
+  if (!looksLikeTokens) {
+    const result = validateTransformOriginInner(record, strict);
+    return { ok: result.ok, errors: result.errors.map((e) => `boxExtras.${e}`) };
+  }
+  const errs = [];
+  checkUnknownFields(record, BOX_EXTRAS_ORIGIN_FIELDS, 'boxExtras.transformOrigin', strict, errs);
+  for (const axis of ['x', 'y']) {
+    const r = axis === 'x' ? xRes : yRes;
+    if (!r.ok) errs.push(`boxExtras.transformOrigin.${axis} could not be read`);
+    else if (typeof r.value !== 'string' || r.value === '') {
+      errs.push(`boxExtras.transformOrigin.${axis} must be a normalized position token string (resolver parseTransformOrigin output), got ${describeValue(r.value)}`);
+    }
+  }
+  if (!zRes.ok) {
+    errs.push('boxExtras.transformOrigin.z could not be read');
+  } else if (zRes.value !== undefined && zRes.value !== null && typeof zRes.value !== 'string') {
+    errs.push(`boxExtras.transformOrigin.z must be a length token string or null, got ${describeValue(zRes.value)}`);
+  }
+  return { ok: errs.length === 0, errors: errs };
 }
 
 function isGridLineName(value) {
@@ -1215,11 +1266,19 @@ function validateBoxExtrasInner(record, strict) {
       errors.push(`boxExtras.${field} must be a verbatim CSS string or null (current BoxExtras/normalizeBoxExtras shape; structured records use ${recordValidator}), got ${describeValue(r.value)}`);
     }
   }
+  const fontStyle = safeGet(record, 'fontStyle');
+  if (!fontStyle.ok) {
+    errors.push('boxExtras.fontStyle could not be read');
+  } else if (fontStyle.value !== undefined && fontStyle.value !== null) {
+    if (typeof fontStyle.value !== 'string' || !FONT_STYLE_KEYWORDS.includes(fontStyle.value)) {
+      errors.push(`boxExtras.fontStyle must be one of ${FONT_STYLE_KEYWORDS.join('|')} (resolver-normalized), got ${describeValue(fontStyle.value)}`);
+    }
+  }
   const transformOrigin = safeGet(record, 'transformOrigin');
   if (!transformOrigin.ok) {
     errors.push('boxExtras.transformOrigin could not be read');
   } else if (transformOrigin.value !== undefined) {
-    const result = validateTransformOriginInner(transformOrigin.value, strict);
+    const result = validateBoxExtrasTransformOriginInner(transformOrigin.value, strict);
     for (const e of result.errors) errors.push(e);
   }
   return { ok: errors.length === 0, errors };
@@ -1233,8 +1292,10 @@ function validateBoxExtrasInner(record, strict) {
  * air-runtime normalizeBoxExtras 都只保留字符串），结构化对象不是合法
  * BoxExtras 值——结构化 animation / transition 分别用 validateAnimationRecord /
  * validateTransitionRecord 校验。其余八个字段（objectFit 等）由 air-runtime
- * normalizeBoxExtras 自行归一化，本契约不重复校验。transformOrigin 是本契约
- * 预留的加性槽位名（无现行生产方产出），出现时按 `{ x, y }` 像素契约校验。
+ * normalizeBoxExtras 自行归一化，本契约不重复校验。fontStyle 按
+ * FONT_STYLE_KEYWORDS 枚举校验（resolver 恒发的规范输出，null/缺席视为
+ * 未声明）。transformOrigin 是加性槽位名（不在 BOX_EXTRAS_FIELDS 内），
+ * 出现时同时接受 resolver 的标记形 `{ x, y, z }` 与像素形 `{ x, y }`。
  * strict 模式下未知字段（含与 BOX_EXTRAS_FIELDS 分离的 transformOrigin 槽）
  * 按声明表检查。
  *
