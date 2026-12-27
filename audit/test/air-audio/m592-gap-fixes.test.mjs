@@ -24,9 +24,80 @@ test('M592-G1 connect to AudioParam returns param and records edge until disconn
   assert.equal(lfo._paramConnections.has(gain.gain), true);
   // Node-node edge count is untouched by param edges.
   assert.deepEqual(lfo.getConnections(), []);
+  // Targeted param disconnect removes the edge without an error.
+  lfo.disconnect(gain.gain);
+  assert.equal(lfo._paramConnections.size, 0);
+  // A second targeted disconnect reports the absent edge, not a bad node.
+  assert.throws(() => lfo.disconnect(gain.gain), hasCode(CODES.NOT_CONNECTED));
+  shim.dispose();
+});
+
+// disconnect() is edge-kind symmetric: a node target removes only that node
+// edge, a param target removes only that param edge, and each removal
+// notifies the sink; absent targeted edges throw NOT_CONNECTED.
+test('M592-G1 targeted disconnect keeps the other edge kind intact', () => {
+  const disconnects = [];
+  const sink = { onDisconnect(src, dest) { disconnects.push([src, dest]); } };
+  const { shim } = makeShim({ output: { sink } });
+  const ctx = new shim.AudioContext();
+  const lfo = ctx.createOscillator();
+  const gain = ctx.createGain();
+  const other = ctx.createGain();
+  const master = ctx.createGain();
+  lfo.connect(gain.gain);
+  lfo.connect(other.gain);
+  lfo.connect(master);
+  // Node-target disconnect must not wipe unrelated param edges.
+  lfo.disconnect(master);
+  assert.equal(lfo._paramConnections.size, 2);
+  assert.deepEqual(lfo.getConnections(), []);
+  // Param-target disconnect removes only that param edge.
+  lfo.disconnect(gain.gain);
+  assert.equal(lfo._paramConnections.size, 1);
+  assert.equal(lfo._paramConnections.has(other.gain), true);
+  // Absent edges throw NOT_CONNECTED (never INVALID_NODE).
+  assert.throws(() => lfo.disconnect(gain.gain), hasCode(CODES.NOT_CONNECTED));
+  assert.throws(() => lfo.disconnect(master), hasCode(CODES.NOT_CONNECTED));
+  // The remaining param edge still disconnects cleanly.
+  lfo.disconnect(other.gain);
+  assert.equal(lfo._paramConnections.size, 0);
+  // Sink saw exactly the three targeted removals, param edges included.
+  assert.deepEqual(disconnects.map(([, d]) => d), [master, gain.gain, other.gain]);
+  shim.dispose();
+});
+
+test('M592-G1 no-arg disconnect clears all edges and notifies sink for param edges', () => {
+  const disconnects = [];
+  const sink = { onDisconnect(src, dest) { disconnects.push([src, dest]); } };
+  const { shim } = makeShim({ output: { sink } });
+  const ctx = new shim.AudioContext();
+  const lfo = ctx.createOscillator();
+  const gain = ctx.createGain();
+  const master = ctx.createGain();
+  lfo.connect(gain.gain);
+  lfo.connect(master);
   lfo.disconnect();
   assert.equal(lfo._paramConnections.size, 0);
+  assert.deepEqual(lfo.getConnections(), []);
+  assert.equal(disconnects.length, 2);
+  assert.ok(disconnects.some(([s, d]) => s === lfo && d === gain.gain));
+  assert.ok(disconnects.some(([s, d]) => s === lfo && d === master));
   shim.dispose();
+});
+
+test('M592-G1 dispose notifies sink onDisconnect for param edges', () => {
+  const disconnects = [];
+  const sink = { onDisconnect(src, dest) { disconnects.push([src, dest]); } };
+  const { shim } = makeShim({ output: { sink } });
+  const ctx = new shim.AudioContext();
+  const lfo = ctx.createOscillator();
+  const gain = ctx.createGain();
+  lfo.connect(gain.gain);
+  shim.dispose();
+  assert.equal(lfo._paramConnections.size, 0);
+  assert.equal(disconnects.length, 1);
+  assert.equal(disconnects[0][0], lfo);
+  assert.equal(disconnects[0][1], gain.gain);
 });
 
 test('M592-G1 param connect rejects cross-context and closed contexts', async () => {
@@ -36,15 +107,22 @@ test('M592-G1 param connect rejects cross-context and closed contexts', async ()
   const oscA = a.createOscillator();
   const gainB = b.createGain();
   assert.throws(() => oscA.connect(gainB.gain), hasCode(CODES.INVALID_NODE));
+  // Listener params are owned by the context itself; the same guards apply.
+  assert.throws(() => oscA.connect(b.listener.positionX), hasCode(CODES.INVALID_NODE));
+  assert.equal(oscA._paramConnections.size, 0);
   const gainA = a.createGain();
   await a.close();
   assert.throws(() => oscA.connect(gainA.gain), hasCode(CODES.CLOSED));
+  // Closed-destination listener param from a live source also fails closed.
+  const oscB = b.createOscillator();
+  assert.throws(() => oscB.connect(a.listener.positionX), hasCode(CODES.CLOSED));
+  assert.equal(oscB._paramConnections.size, 0);
   shim.dispose();
 });
 
 test('M592-G1 close clears param edges and notifies sink like node edges', async () => {
   const disconnects = [];
-  const sink = { onDisconnect(src, dest) { disconnects.push(dest); } };
+  const sink = { onDisconnect(src, dest) { disconnects.push([src, dest]); } };
   const { shim } = makeShim({ output: { sink } });
   const ctx = new shim.AudioContext();
   const lfo = ctx.createOscillator();
@@ -52,7 +130,9 @@ test('M592-G1 close clears param edges and notifies sink like node edges', async
   lfo.connect(gain.gain);
   await ctx.close();
   assert.equal(lfo._paramConnections.size, 0);
-  assert.equal(disconnects.length, 0);
+  assert.equal(disconnects.length, 1);
+  assert.equal(disconnects[0][0], lfo);
+  assert.equal(disconnects[0][1], gain.gain);
   shim.dispose();
 });
 
@@ -113,18 +193,15 @@ test('M592-G4 decodeAudioData closed context notifies errorCallback and rejects'
 test('M592-G4 decodeAudioData rejects negative and non-finite byteLength', async () => {
   const { shim } = makeShim();
   const ctx = new shim.AudioContext();
-  await assert.rejects(
-    ctx.decodeAudioData({ byteLength: -1 }),
-    hasCode(CODES.INVALID_ARGUMENT),
-  );
-  await assert.rejects(
-    ctx.decodeAudioData({ byteLength: Number.POSITIVE_INFINITY }),
-    hasCode(CODES.INVALID_ARGUMENT),
-  );
-  await assert.rejects(
-    ctx.decodeAudioData({ byteLength: Number.NaN }),
-    hasCode(CODES.INVALID_ARGUMENT),
-  );
+  const badLengths = [-1, Number.POSITIVE_INFINITY, Number.NaN];
+  for (const byteLength of badLengths) {
+    let callbackError = null;
+    await assert.rejects(
+      ctx.decodeAudioData({ byteLength }, null, (err) => { callbackError = err; }),
+      hasCode(CODES.INVALID_ARGUMENT),
+    );
+    assert.equal(callbackError.code, CODES.INVALID_ARGUMENT);
+  }
   const ok = await ctx.decodeAudioData(new ArrayBuffer(0));
   assert.ok(ok.duration > 0);
   shim.dispose();

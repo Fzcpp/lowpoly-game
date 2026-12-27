@@ -28,7 +28,11 @@
 // than `when`. Callers must not rely on timeline-accurate end timing.
 //
 // Localized gaps implemented (M592): connect() also accepts an AudioParam
-// destination (recorded as a param edge, returns the param); osc/buffer-source
+// destination (recorded as a param edge, returns the param); disconnect(x)
+// mirrors the edge kind — a param target removes only that param edge, a node
+// target removes only that node edge, and no argument removes every edge —
+// and each removed param edge notifies sink.onDisconnect exactly like a node
+// edge, on disconnect(), close() and dispose() alike; osc/buffer-source
 // start/stop reject negative times; BufferSource.start() rejects a non-buffer
 // buffer shape; decodeAudioData rejects on a closed context through
 // errorCallback as well as the promise, and rejects non-finite / negative
@@ -109,7 +113,10 @@ function teardownConnections(context) {
       notifyDisconnect(node, dest);
     }
     node._connections.clear();
-    if (node._paramConnections) node._paramConnections.clear();
+    for (const param of Array.from(node._paramConnections)) {
+      notifyDisconnect(node, param);
+    }
+    node._paramConnections.clear();
   }
   for (const node of nodes) {
     if (Array.isArray(node._inputs)) node._inputs.length = 0;
@@ -366,6 +373,7 @@ export class AudioNodeShim {
     this._context = context;
     this._kind = kind;
     this._connections = new Set();
+    this._paramConnections = new Set();
     this._inputs = [];
     this._onConnect = typeof o.onConnect === 'function' ? o.onConnect : null;
     this._onDisconnect = typeof o.onDisconnect === 'function' ? o.onDisconnect : null;
@@ -388,9 +396,13 @@ export class AudioNodeShim {
     if (destination instanceof AudioParamShim) {
       assertContextOpen(this._context, 'connect', this._kind);
       const owner = destination._owner;
-      if (owner && owner._context) assertContextOpen(owner._context, 'connect', this._kind);
-      assertSameContext(this, owner && isObjectLike(owner) ? owner : null, 'connect');
-      if (!this._paramConnections) this._paramConnections = new Set();
+      // Owner is usually a node (context via owner._context); listener params
+      // are owned by the AudioContext itself (no _context hop).
+      const destCtx = owner && (owner._context
+        || (owner instanceof AudioContextShim ? owner : null));
+      if (destCtx) assertContextOpen(destCtx, 'connect', this._kind);
+      assertSameContext(this, destCtx
+        ? { _context: destCtx, _kind: this._kind } : null, 'connect');
       this._paramConnections.add(destination);
       if (this._onConnect) {
         try { this._onConnect(this, destination); } catch { /* graph recording stays fail-safe */ }
@@ -415,10 +427,23 @@ export class AudioNodeShim {
   disconnect(destination, output, input) {
     void output; void input;
     assertContextOpen(this._context, 'disconnect', this._kind);
+    // Edge-kind symmetry: disconnect(param) removes only that param edge,
+    // disconnect(node) removes only that node edge, disconnect() removes all
+    // edges. A targeted disconnect against an absent edge throws
+    // NOT_CONNECTED, mirroring the node-edge convention.
+    if (destination instanceof AudioParamShim) {
+      if (!this._paramConnections.has(destination)) {
+        throw createAirAudioError(Error, CODES.NOT_CONNECTED,
+          'node is not connected to the given destination', { kind: this._kind });
+      }
+      this._paramConnections.delete(destination);
+      notifyDisconnect(this, destination);
+      return this;
+    }
     if (destination !== undefined && destination !== null) {
       if (!isObjectLike(destination) || destination.__airAudio !== true) {
         throw createAirAudioError(TypeError, CODES.INVALID_NODE,
-          'disconnect requires an audio node destination or no argument', { kind: this._kind });
+          'disconnect requires an audio node, AudioParam destination or no argument', { kind: this._kind });
       }
       if (!this._connections.has(destination)) {
         throw createAirAudioError(Error, CODES.NOT_CONNECTED,
@@ -432,9 +457,11 @@ export class AudioNodeShim {
         notifyDisconnect(this, dest);
       }
       this._connections.clear();
+      for (const param of Array.from(this._paramConnections)) {
+        notifyDisconnect(this, param);
+      }
+      this._paramConnections.clear();
     }
-    // Param edges have no _inputs peer to clean; drop them with the node edges.
-    if (this._paramConnections) this._paramConnections.clear();
     return this;
   }
 
