@@ -17,6 +17,7 @@ const FALLBACK_GL = Object.freeze({
   UNPACK_SKIP_ROWS: 0x0cf6,
   UNPACK_FLIP_Y_WEBGL: 0x9240,
   UNPACK_PREMULTIPLY_ALPHA_WEBGL: 0x9241,
+  TEXTURE_BINDING_2D: 0x8069,
   TEXTURE0: 0x84c0,
   RGBA: 0x1908,
   RGBA8: 0x8058,
@@ -222,6 +223,7 @@ export function createTextureManager(options = {}) {
   const UNPACK_SKIP_ROWS = constOf('UNPACK_SKIP_ROWS');
   const UNPACK_FLIP_Y_WEBGL = constOf('UNPACK_FLIP_Y_WEBGL');
   const UNPACK_PREMULTIPLY_ALPHA_WEBGL = constOf('UNPACK_PREMULTIPLY_ALPHA_WEBGL');
+  const TEXTURE_BINDING_2D = constOf('TEXTURE_BINDING_2D');
 
   const byId = new Map();
   const byKey = new Map();
@@ -356,9 +358,60 @@ export function createTextureManager(options = {}) {
   }
 
   // Requires `unit` to already be the active texture unit (see withActiveUnit).
+  // Dedup is cache-only under the manager's own accounting assumption that
+  // nothing outside this manager rebinds unit 0 between calls. The renderer
+  // and canvas host DO rebind unit 0 directly (every frame draws glyphs and
+  // images through TEXTURE_UNIT_MAIN=0 after uploads), so an upload path
+  // must not trust the cache alone: it verifies the live GL binding first
+  // (M908, see forceBindOnActiveUnit).
   function bindOnActiveUnit(texIdOrNull, handle, unit) {
     if (isCachedBound(unit, handle)) {
       suppressBind();
+      return false;
+    }
+    gl.bindTexture(TEXTURE_2D, handle);
+    recordBind(unit, texIdOrNull, handle);
+    return true;
+  }
+
+  // GL query for the texture currently bound on the active unit. Returns
+  // undefined when the answer is unknown (no getParameter, throwing getter,
+  // non-numeric result) so callers fall back to an explicit bind.
+  function readBoundHandleOnActiveUnit() {
+    const getParameterFn = glMethod('getParameter');
+    if (typeof getParameterFn !== 'function') return undefined;
+    let value;
+    try {
+      value = getParameterFn.call(gl, TEXTURE_BINDING_2D);
+    } catch (_queryError) {
+      return undefined;
+    }
+    // WebGL2 getParameter(TEXTURE_BINDING_2D) returns the texture object or
+    // null; mocks may return numbers/undefined, which count as unknown.
+    if (value === null || (typeof value === 'object' || typeof value === 'function')) return value;
+    return undefined;
+  }
+
+  // Upload-path bind (M908): texSubImage2D targets whichever texture is
+  // bound on unit 0 at call time, so a stale bind cache (external code
+  // rebound unit 0 since the last manager call) would silently upload the
+  // new pixels into the wrong texture — e.g. modal CJK glyphs rasterized
+  // after the menu frame landing in an image/gradient texture while the
+  // atlas texture keeps its stale contents. Verify the live binding via
+  // getParameter(TEXTURE_BINDING_2D) and bind explicitly on mismatch or
+  // unknown; dedup only when GL confirms our handle is bound.
+  function forceBindOnActiveUnit(texIdOrNull, handle, unit) {
+    const live = readBoundHandleOnActiveUnit();
+    if (live !== undefined && Object.is(live, handle)) {
+      if (isCachedBound(unit, handle)) {
+        suppressBind();
+        return false;
+      }
+      // GL already has our handle bound but the cache did not know:
+      // reconcile the cache without a redundant GL bind.
+      boundHandleByUnit.set(unit, handle);
+      boundTexIdByUnit.set(unit, texIdOrNull);
+      if (unit === 0) primaryBoundTexId = texIdOrNull;
       return false;
     }
     gl.bindTexture(TEXTURE_2D, handle);
@@ -572,7 +625,10 @@ export function createTextureManager(options = {}) {
 
       try {
         withActiveUnit(0, () => {
-          bindOnActiveUnit(null, handle, 0);
+          // M908: a fresh handle is never the live binding, but verify the
+          // same way as updateSubTexture so a hostile/echoing getParameter
+          // can never suppress the storage bind this texture needs.
+          forceBindOnActiveUnit(null, handle, 0);
           gl.texStorage2D(TEXTURE_2D, 1, enums.internalFormat, width, height);
           gl.texParameteri(TEXTURE_2D, TEXTURE_MIN_FILTER, minFilter);
           gl.texParameteri(TEXTURE_2D, TEXTURE_MAG_FILTER, magFilter);
@@ -746,7 +802,12 @@ export function createTextureManager(options = {}) {
       }
 
       withActiveUnit(0, () => {
-        bindOnActiveUnit(rec.texId, rec.handle, 0);
+        // M908: never trust the dedup cache alone here. The renderer rebinds
+        // unit 0 directly every frame (TEXTURE_UNIT_MAIN), so after external
+        // binds the cache can claim our handle is bound while GL targets a
+        // different texture; texSubImage2D would then upload new glyph
+        // pixels into the wrong texture and the atlas stays blank.
+        forceBindOnActiveUnit(rec.texId, rec.handle, 0);
         normalizeUnpackState();
         if (hasPixels) {
           gl.texSubImage2D(TEXTURE_2D, 0, x, y, width, height, rec.glFormat, rec.type, pixels);
