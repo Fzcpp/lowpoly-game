@@ -134,6 +134,45 @@ test('M613 normalizeTextStrokeInput: canonical, array, partial and hostile shape
   assert.equal(normalizeTextStrokeInput(colorBomb, [1, 1, 1, 1]), null);
 });
 
+test('M613 normalizeTextStrokeInput: hostile color channel getters degrade to absent (N2)', () => {
+  // Throwing r/g/b/a getters inside the stroke color must not propagate:
+  // cloneStrokeColor is fully wrapped. A hostile explicit color degrades to
+  // the fill-color fallback (same parity as a malformed color already does);
+  // a hostile fallback degrades the stroke to absent. Either way: no throw.
+  const rBomb = { r: 1, g: 0, b: 0, a: 1 };
+  Object.defineProperty(rBomb, 'r', { get() { throw new Error('hostile'); } });
+  assert.deepEqual(
+    normalizeTextStrokeInput({ width: 2, color: rBomb }, [0.2, 0.4, 0.6, 0.9]),
+    { width: 2, color: [0.2, 0.4, 0.6, 0.9], visible: true },
+  );
+  const aBomb = { r: 1, g: 0, b: 0, a: 1 };
+  Object.defineProperty(aBomb, 'a', { get() { throw new Error('hostile'); } });
+  assert.deepEqual(
+    normalizeTextStrokeInput({ width: 2, color: aBomb }, [0.2, 0.4, 0.6, 0.9]),
+    { width: 2, color: [0.2, 0.4, 0.6, 0.9], visible: true },
+  );
+  // Throwing fallback-fill getters likewise degrade to null, never throw.
+  const fillBomb = { r: 1, g: 1, b: 1, a: 1 };
+  Object.defineProperty(fillBomb, 'g', { get() { throw new Error('hostile'); } });
+  assert.equal(normalizeTextStrokeInput({ width: 2 }, fillBomb), null);
+  assert.equal(normalizeTextStrokeInput({ width: 2, color: rBomb }, fillBomb), null);
+
+  // Per-glyph hostile stroke color in emitGlyphQuads must not propagate either:
+  // it degrades to the fill fallback, so the quad keeps a stroke in fill color
+  // exactly like a malformed explicit color does.
+  const atlas = makeAtlas();
+  const lines = linesFor();
+  lines[0].glyphs[0].textStroke = { width: 2, color: rBomb };
+  let quads = null;
+  assert.doesNotThrow(() => {
+    quads = emitGlyphQuads({ lines, atlas, originX: 0, originY: 0, color: [0.2, 0.4, 0.6, 0.9] });
+  });
+  assert.deepEqual(quads[0].textStroke, { width: 2, color: [0.2, 0.4, 0.6, 0.9] });
+  assert.equal(quads[0].strokeVisible, true);
+  // The following glyph (no stroke) is unaffected.
+  assert.equal(quads[1].textStroke, undefined);
+});
+
 test('M613 emitGlyphQuads: missing glyphs never gain stroke quads; 1000-glyph run stays linear', () => {
   const atlas = makeAtlas();
   const missingLines = [{

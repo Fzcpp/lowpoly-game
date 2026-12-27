@@ -130,36 +130,42 @@ export function normalizeTextStrokeInput(textStroke, fallbackColor) {
 }
 
 function cloneStrokeColor(raw) {
-  let r = 0;
-  let g = 0;
-  let b = 0;
-  let a = 1;
-  let hasAlpha = false;
-  if (Array.isArray(raw) || ArrayBuffer.isView(raw)) {
-    if (raw.length < 3) return null;
-    r = Number(raw[0]);
-    g = Number(raw[1]);
-    b = Number(raw[2]);
-    if (raw.length > 3) {
-      a = Number(raw[3]);
-      hasAlpha = true;
+  // Never throws: hostile getters / proxies on color inputs degrade to null so
+  // normalizeTextStroke's never-throws contract holds end-to-end (N2).
+  try {
+    let r = 0;
+    let g = 0;
+    let b = 0;
+    let a = 1;
+    let hasAlpha = false;
+    if (Array.isArray(raw) || ArrayBuffer.isView(raw)) {
+      if (raw.length < 3) return null;
+      r = Number(raw[0]);
+      g = Number(raw[1]);
+      b = Number(raw[2]);
+      if (raw.length > 3) {
+        a = Number(raw[3]);
+        hasAlpha = true;
+      }
+    } else if (raw && typeof raw === 'object') {
+      r = Number(raw.r);
+      g = Number(raw.g);
+      b = Number(raw.b);
+      if (raw.a !== undefined) {
+        a = Number(raw.a);
+        hasAlpha = true;
+      }
+    } else {
+      return null;
     }
-  } else if (raw && typeof raw === 'object') {
-    r = Number(raw.r);
-    g = Number(raw.g);
-    b = Number(raw.b);
-    if (raw.a !== undefined) {
-      a = Number(raw.a);
-      hasAlpha = true;
-    }
-  } else {
+    if (!Number.isFinite(r) || !Number.isFinite(g) || !Number.isFinite(b)) return null;
+    if (hasAlpha && !Number.isFinite(a)) return null;
+    if (!hasAlpha) a = 1;
+    const clamp01 = (v) => (v < 0 ? 0 : (v > 1 ? 1 : v));
+    return [clamp01(r), clamp01(g), clamp01(b), clamp01(a)];
+  } catch (_e) {
     return null;
   }
-  if (!Number.isFinite(r) || !Number.isFinite(g) || !Number.isFinite(b)) return null;
-  if (hasAlpha && !Number.isFinite(a)) return null;
-  if (!hasAlpha) a = 1;
-  const clamp01 = (v) => (v < 0 ? 0 : (v > 1 ? 1 : v));
-  return [clamp01(r), clamp01(g), clamp01(b), clamp01(a)];
 }
 
 function normalizeTextStroke(textStroke, fallbackColor) {

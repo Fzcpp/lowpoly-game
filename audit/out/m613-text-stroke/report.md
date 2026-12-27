@@ -75,10 +75,14 @@ air-render (`src/air-render/shaders.mjs`, `batch.mjs`):
   color. Invalid width/color or non-GLYPH kind => legacy-clean (no flag,
   zeroed slots). Explicit `aExtra` is overwritten only when a valid stroke
   spec is present; explicit borderColor is superseded by stroke color.
-- Fragment: GLYPH+flag computes SDF-style coverages from texel alpha around
-  the 0.5 contour (`fillCov`, `strokeCov` inflated by strokeWidth with
-  sdfRadius soft edge), composites stroke (aBorderColor) under fill
-  (aColor), premultiplied, clipped by covOuter. Non-stroke branches
+- Fragment: GLYPH+flag composites stroke (aBorderColor) under fill
+  (aColor), premultiplied, clipped by covOuter. `fillCov` is the raw texel
+  coverage (P1-1 fix r1: the original SDF-remapped fill term made hard-edged
+  R8 interiors translucent 0.833 and tinted the ring 0.167 at the default
+  sdfRadius 1.5; raw coverage keeps interior=1 and ring=0-fill parity with
+  the legacy path). `strokeCov` is the coverage inflated outward by
+  strokeWidth with an sdfRadius soft edge, floored at `fillCov`, so the
+  stroke only adds coverage outside the ink. Non-stroke branches
   byte-identical. No renderer.mjs change (packed instances only).
 
 Verification [T]: new `test/air-font/m613-text-stroke.test.mjs` (5) +

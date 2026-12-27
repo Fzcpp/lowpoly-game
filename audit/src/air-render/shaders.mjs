@@ -49,10 +49,11 @@
  *   bit6 (64) GLYPH_STROKE   `-webkit-text-stroke` 字形描边（M613）：仅 GLYPH 类生效；
  *                            aExtra = [strokeWidthPx, sdfRadiusPx, 0, 0]（CSS px），
  *                            aBorderColor 为描边色（非预乘 RGBA），aColor 仍为填充 tint。
- *                            片元以贴图覆盖度的 0.5 等值线做 SDF 软边：fillCov 为填充覆盖，
- *                            strokeCov 为向外膨胀 strokeWidth（加 sdfRadius 软边）后的覆盖，
- *                            输出 = stroke 色 * strokeCov 与填充色 * fillCov 的预乘合成
- *                            （描边在下、填充在上）。纹理类非 GLYPH 忽略本位。
+ *                            片元：fillCov 取 texel 原始覆盖度（与无描边路径逐像素一致，
+ *                            平面 R8 覆盖图内层 a=1 时 fillCov=1 不透光）；strokeCov 为在
+ *                            覆盖度基础上向外膨胀 strokeWidth（sdfRadius 软边）后的覆盖，
+ *                            并下限取 fillCov；输出 = stroke 色 * strokeCov 与填充色 *
+ *                            fillCov 的预乘合成（描边在下、填充在上）。非 GLYPH 忽略本位。
  * 注意：style-contract 的 STYLE_U32.FLAGS 是通用 u32 位掩码，消费者不得把原始 style flags 直接写进
  * aParams.w（位 0/1 会与阴影标志冲突）；请使用 createInstanceFields({ shadow, flags })、
  * resolveShadowEncoding 或 sanitizeInstanceFlags 生成标志。
@@ -400,13 +401,15 @@ export const MAIN_FRAGMENT_SHADER = [
   '    float covOuter = clamp(0.5 - sdRoundedBox(vLocalPx, vHalfSizePx, radiiPx), 0.0, 1.0);',
   '    if (kind == KIND_GLYPH && (flags & FLAG_GLYPH_STROKE) != 0) {',
   '      // -webkit-text-stroke (M613): aExtra=[strokeWidthPx, sdfRadiusPx,0,0],',
-  '      // aBorderColor=stroke color, aColor=fill tint. Coverage is treated as a',
-  '      // soft SDF around the 0.5 contour; stroke inflates it outward by',
-  '      // strokeWidth (+ sdfRadius soft edge) and is composited under fill.',
+  '      // aBorderColor=stroke color, aColor=fill tint. Fill coverage is the raw',
+  '      // texel coverage so hard-edged R8 cells stay fully opaque inside the ink',
+  '      // (legacy parity); stroke coverage inflates it outward by strokeWidth',
+  '      // with an sdfRadius soft edge, floored at fillCov, drawn under fill.',
   '      float strokeW = max(vExtra.x * uDpr, 0.0);',
   '      float sdfRadius = max(vExtra.y * uDpr, 0.0001);',
-  '      float fillCov = clamp((texel.a - 0.5) / sdfRadius + 0.5, 0.0, 1.0);',
-  '      float strokeCov = clamp((texel.a - 0.5) / sdfRadius + 0.5 + strokeW / sdfRadius, 0.0, 1.0);',
+  '      float fillCov = clamp(texel.a, 0.0, 1.0);',
+  '      float inflatedCov = clamp(texel.a + strokeW / sdfRadius * 0.5, 0.0, 1.0);',
+  '      float strokeCov = max(fillCov, inflatedCov);',
   '      vec4 strokePremul = vec4(vBorderColor.rgb * vBorderColor.a, vBorderColor.a) * strokeCov;',
   '      vec4 fillPremul = toPremul(vColor) * fillCov;',
   '      vec4 outC = (fillPremul + strokePremul * (1.0 - fillPremul.a)) * covOuter;',

@@ -90,6 +90,54 @@ test('M613 shader: GLYPH_STROKE branch wired with SDF coverage and flag constant
   assert.ok(MAIN_FRAGMENT_SHADER.includes('vBorderColor'), 'stroke color rides aBorderColor');
   assert.ok(MAIN_FRAGMENT_SHADER.includes('vExtra.x * uDpr'), 'strokeWidth in aExtra.x (CSS px * dpr)');
   assert.ok(MAIN_FRAGMENT_SHADER.includes('vExtra.y * uDpr'), 'sdfRadius in aExtra.y');
+  // P1-1 regression teeth: the old SDF-only fill term must not return.
+  assert.equal(MAIN_FRAGMENT_SHADER.includes('(texel.a - 0.5) / sdfRadius + 0.5, 0.0, 1.0);'), false,
+    'fill coverage must come from raw texel coverage, not the SDF-remapped term');
+  assert.ok(MAIN_FRAGMENT_SHADER.includes('float fillCov = clamp(texel.a, 0.0, 1.0);'));
+  assert.ok(MAIN_FRAGMENT_SHADER.includes('float strokeCov = max(fillCov, inflatedCov);'));
+});
+
+test('M613 shader math (P1-1): raw-coverage fill stays opaque inside ink, stroke inflates the ring only', () => {
+  // Mirror of the GLSL in the GLYPH_STROKE branch (uDpr=1, covOuter=1):
+  // covered by an exact-formula assertion against MAIN_FRAGMENT_SHADER so the
+  // mirror cannot drift from the shipped source unnoticed.
+  const clamp01 = (v) => Math.min(1, Math.max(0, v));
+  function strokeComposite(texelA, strokeW, sdfRadius, fill, stroke) {
+    const fillCov = clamp01(texelA);
+    const inflatedCov = clamp01(texelA + strokeW / sdfRadius * 0.5);
+    const strokeCov = Math.max(fillCov, inflatedCov);
+    const strokePremul = [stroke[0] * stroke[3], stroke[1] * stroke[3], stroke[2] * stroke[3], stroke[3]]
+      .map((v) => v * strokeCov);
+    const fillPremul = [fill[0] * fill[3], fill[1] * fill[3], fill[2] * fill[3], fill[3]]
+      .map((v) => v * fillCov);
+    return [0, 1, 2, 3].map((i) => fillPremul[i] + strokePremul[i] * (1 - fillPremul[3]));
+  }
+  const fill = [1, 1, 1, 1];
+  const stroke = [1, 0, 0, 1];
+  // batch.mjs defaults: strokeWidth 2, sdfRadius 1.5 -> inflation 2/1.5*0.5 = 2/3.
+  const W = 2;
+  const R = 1.5;
+  // Interior of a hard-edged R8 cell: fully opaque white fill, NOT the old
+  // translucent (1,0.833,0.833,0.833) SDF-remapped result.
+  assert.deepEqual(strokeComposite(1, W, R, fill, stroke), [1, 1, 1, 1]);
+  // Far transparent ring texel stays transparent (no 0.167 tint halo).
+  assert.deepEqual(strokeComposite(0, W, R, fill, stroke), [2 / 3, 0, 0, 2 / 3]);
+  // Anti-aliased edge texel: partial fill over partial stroke.
+  const edge = strokeComposite(0.5, W, R, fill, stroke);
+  assert.equal(edge[3], 1);
+  assert.deepEqual([edge[0], edge[1], edge[2]], [1, 0.5, 0.5]);
+  // Alpha-0 stroke still draws nothing over the fill.
+  assert.deepEqual(strokeComposite(1, W, R, fill, [1, 0, 0, 0]), [1, 1, 1, 1]);
+  assert.deepEqual(strokeComposite(0, W, R, fill, [1, 0, 0, 0]), [0, 0, 0, 0]);
+  // Wider stroke inflates more of the ring.
+  assert.equal(strokeComposite(0, 4.5, R, fill, stroke)[3], 1);
+  // Zero-width stroke in raw shader math composites stroke under fill at the
+  // same coverage (edge texel: 0.25 + 0.25*0.75 = 0.4375); unreachable through
+  // batch/font, which only set the flag when width > 0.
+  assert.deepEqual(strokeComposite(0.25, 0, R, fill, stroke), [0.4375, 0.25, 0.25, 0.4375]);
+  // The shipped GLSL must match this mirror formula exactly.
+  assert.ok(MAIN_FRAGMENT_SHADER.includes(
+    'float inflatedCov = clamp(texel.a + strokeW / sdfRadius * 0.5, 0.0, 1.0);'));
 });
 
 test('M613 renderer: stroked glyph instances upload with flag/extra/border intact', () => {
