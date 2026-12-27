@@ -1,5 +1,7 @@
 export const POINTER_INPUT_TYPES = Object.freeze([
-  'pointerdown', 'pointermove', 'pointerup', 'pointercancel', 'click',
+  'pointerdown', 'pointermove', 'pointerup', 'pointercancel',
+  'pointerover', 'pointerout', 'pointerenter', 'pointerleave',
+  'click',
 ]);
 
 const SHELL_REF_KEYS = Object.freeze([
@@ -319,6 +321,9 @@ export function createPointerRouter(deps = {}) {
   const announcedCaptures = new Map();
   const activePointers = new Map();
   const endedPointers = new Map();
+  const hoverTargets = new Map();
+  const hoverPositions = new Map();
+  let boundaryDepth = 0;
   const dirtyCaptureIds = new Set();
   let dispatchDepth = 0;
   let inCaptureReconcile = false;
@@ -501,6 +506,9 @@ export function createPointerRouter(deps = {}) {
       timeStamp: overrides.timeStamp ?? input.timeStamp ?? now(),
       target,
       currentTarget: null,
+      relatedTarget: overrides.relatedTarget !== undefined
+        ? overrides.relatedTarget
+        : (input.relatedTarget !== undefined ? input.relatedTarget : null),
       defaultPrevented: Boolean(input.defaultPrevented),
       propagationStopped: false,
       immediatePropagationStopped: false,
@@ -541,6 +549,84 @@ export function createPointerRouter(deps = {}) {
     return eventObj;
   }
 
+  function hoverKeyFor(pointerId, pointerType) {
+    return `${pointerType}:${pointerId}`;
+  }
+
+  function emitBoundaryEvent(target, type, normalizedInput, relatedTarget) {
+    if (!isObject(target)) return null;
+    const isOverOut = type === 'pointerover' || type === 'pointerout';
+    const eventObj = createEventObject(type, normalizedInput, target, {
+      bubbles: isOverOut,
+      cancelable: false,
+      relatedTarget: relatedTarget ?? null,
+      buttons: normalizedInput.buttons !== undefined ? normalizedInput.buttons : 0,
+    });
+    emitThrough(target, eventObj);
+    return eventObj;
+  }
+
+  function dispatchHoverBoundaries(prevTarget, nextTarget, normalizedInput) {
+    if (prevTarget === nextTarget || boundaryDepth >= 8) return [];
+    const prevChain = prevTarget ? [prevTarget, ...ancestorsOf(prevTarget)] : [];
+    const nextChain = nextTarget ? [nextTarget, ...ancestorsOf(nextTarget)] : [];
+    const prevSet = new Set(prevChain);
+    const nextSet = new Set(nextChain);
+    const leaves = prevChain.filter((n) => !nextSet.has(n));
+    const enters = nextChain.filter((n) => !prevSet.has(n)).reverse();
+    const emitted = [];
+    boundaryDepth += 1;
+    try {
+      if (prevTarget && !nextSet.has(prevTarget)) {
+        const evt = emitBoundaryEvent(prevTarget, 'pointerout', normalizedInput, nextTarget);
+        if (evt) emitted.push(evt);
+      }
+      for (const n of leaves) {
+        const evt = emitBoundaryEvent(n, 'pointerleave', normalizedInput, nextTarget);
+        if (evt) emitted.push(evt);
+      }
+      for (const n of enters) {
+        const evt = emitBoundaryEvent(n, 'pointerenter', normalizedInput, prevTarget);
+        if (evt) emitted.push(evt);
+      }
+      if (nextTarget && !prevSet.has(nextTarget)) {
+        const evt = emitBoundaryEvent(nextTarget, 'pointerover', normalizedInput, prevTarget);
+        if (evt) emitted.push(evt);
+      }
+    } finally {
+      boundaryDepth -= 1;
+    }
+    return emitted;
+  }
+
+  function updateHoverTarget(pointerId, pointerType, target, normalizedInput, { emitBoundaries = true } = {}) {
+    const key = hoverKeyFor(pointerId, pointerType);
+    const prevTarget = hoverTargets.get(key) || null;
+    if (target) hoverTargets.set(key, target);
+    else hoverTargets.delete(key);
+    if (normalizedInput) {
+      hoverPositions.set(key, {
+        clientX: normalizedInput.clientX,
+        clientY: normalizedInput.clientY,
+        target: target || null,
+      });
+    }
+    if (!emitBoundaries || prevTarget === target) return [];
+    return dispatchHoverBoundaries(prevTarget, target, normalizedInput);
+  }
+
+  function clearHoverTarget(pointerId, pointerType, normalizedInput) {
+    const key = hoverKeyFor(pointerId, pointerType);
+    const prevTarget = hoverTargets.get(key) || null;
+    hoverTargets.delete(key);
+    if (pointerType === 'touch') hoverPositions.delete(key);
+    else if (normalizedInput) {
+      hoverPositions.set(key, { clientX: normalizedInput.clientX, clientY: normalizedInput.clientY, target: null });
+    }
+    if (!prevTarget) return [];
+    return dispatchHoverBoundaries(prevTarget, null, normalizedInput);
+  }
+
   function syncBackInput(input, eventObj) {
     if (!isObject(input)) return;
     try {
@@ -579,7 +665,9 @@ export function createPointerRouter(deps = {}) {
   }
 
   function hasPointerCaptureFor(target, rawPointerId) {
-    return explicitCaptures.get(normalizePointerId(rawPointerId)) === target;
+    const pointerId = normalizePointerId(rawPointerId);
+    const desired = desiredCaptureFor(pointerId);
+    return desired !== null && desired === target;
   }
 
   function desiredCaptureFor(pointerId) {
@@ -592,7 +680,7 @@ export function createPointerRouter(deps = {}) {
     const evt = createEventObject(typeName, {
       pointerId,
       pointerType: pt,
-      isPrimary: st?.isPrimary !== false,
+      isPrimary: st && typeof st.isPrimary === 'boolean' ? st.isPrimary : pt !== 'touch',
       clientX: clientX ?? st?.lastX ?? 0,
       clientY: clientY ?? st?.lastY ?? 0,
       timeStamp: now(),
@@ -1067,23 +1155,35 @@ export function createPointerRouter(deps = {}) {
       || (existingState && existingState.pointerType)
       || 'mouse';
 
-    let isPrimary = input.isPrimary;
-    if (typeof isPrimary !== 'boolean') {
-      if (pointerType === 'touch') {
-        let otherActiveTouch = 0;
-        for (const [pid, st] of activePointers.entries()) {
-          if (pid !== pointerId && st.pointerType === 'touch') otherActiveTouch += 1;
-        }
-        isPrimary = otherActiveTouch === 0;
+    const stateBeforeEvent = activePointers.get(pointerId) || null;
+    let isPrimary;
+    if (pointerType === 'mouse') {
+      isPrimary = true;
+    } else if (stateBeforeEvent && stateBeforeEvent.pointerType === pointerType && type !== 'pointerdown') {
+      isPrimary = stateBeforeEvent.isPrimary;
+    } else if (pointerType === 'touch') {
+      if (type !== 'pointerdown' && stateBeforeEvent === null && type === 'click') {
+        isPrimary = typeof input.isPrimary === 'boolean' ? input.isPrimary : true;
+      } else if (stateBeforeEvent && stateBeforeEvent.pointerType === 'touch' && type === 'pointerdown') {
+        isPrimary = stateBeforeEvent.isPrimary;
       } else {
-        isPrimary = true;
+        let hasOtherActiveTouch = false;
+        for (const [pid, st] of activePointers.entries()) {
+          if (pid !== pointerId && st.pointerType === 'touch') { hasOtherActiveTouch = true; break; }
+        }
+        isPrimary = !hasOtherActiveTouch;
       }
+    } else if (typeof input.isPrimary === 'boolean') {
+      isPrimary = input.isPrimary;
+    } else {
+      isPrimary = true;
     }
 
     const clientX = Number(input.clientX || 0);
     const clientY = Number(input.clientY || 0);
     const timeStamp = input.timeStamp !== undefined ? input.timeStamp : now();
-    const normalizedInput = Object.assign({}, input, { pointerId, pointerType, isPrimary, clientX, clientY, timeStamp });
+    const hoverButtons = input.buttons !== undefined ? input.buttons : (stateBeforeEvent ? 1 : 0);
+    const normalizedInput = Object.assign({}, input, { pointerId, pointerType, isPrimary, clientX, clientY, timeStamp, buttons: hoverButtons });
 
     const baseResult = {
       type,
@@ -1118,11 +1218,19 @@ export function createPointerRouter(deps = {}) {
       const target = resolved.target;
       state.downTarget = target;
       if (!target) {
+        updateHoverTarget(pointerId, pointerType, null, normalizedInput);
         return Object.assign(baseResult, { blockedReason: resolved.blockedReason });
       }
+      const capturedTarget = explicitCaptures.get(pointerId);
+      const useCaptureTarget = capturedTarget && isCaptureTargetUsable(capturedTarget) ? capturedTarget : null;
+      if (useCaptureTarget) {
+        state.downTarget = useCaptureTarget;
+      }
+      updateHoverTarget(pointerId, pointerType, useCaptureTarget || target, normalizedInput);
       processPendingCaptureBeforeEvent(pointerId);
-      const eventObj = createEventObject('pointerdown', normalizedInput, target, { pointerId, pointerType, isPrimary });
-      const out = emitThrough(target, eventObj);
+      const eventTarget = useCaptureTarget || target;
+      const eventObj = createEventObject('pointerdown', normalizedInput, eventTarget, { pointerId, pointerType, isPrimary });
+      const out = emitThrough(eventTarget, eventObj);
       if (pointerType === 'touch' || pointerType === 'pen') {
         implicitCaptures.set(pointerId, target);
         processPendingCaptureBeforeEvent(pointerId);
@@ -1131,7 +1239,7 @@ export function createPointerRouter(deps = {}) {
       syncBackInput(input, eventObj);
       return Object.assign(baseResult, {
         dispatched: true,
-        target,
+        target: eventTarget,
         hitNode: resolved.hitNode,
         event: eventObj,
         defaultPrevented: out.defaultPrevented,
@@ -1141,6 +1249,9 @@ export function createPointerRouter(deps = {}) {
 
     if (type === 'pointermove') {
       const state = activePointers.get(pointerId) || null;
+      if (!state && pointerType !== 'mouse') {
+        return Object.assign(baseResult, { blockedReason: 'inactive-pointer' });
+      }
       if (state) {
         state.lastX = clientX;
         state.lastY = clientY;
@@ -1150,6 +1261,7 @@ export function createPointerRouter(deps = {}) {
 
       const resolved = resolveMoveUpTarget(normalizedInput, state, pointerId, pointerType);
       const target = resolved.target;
+      updateHoverTarget(pointerId, pointerType, target, normalizedInput);
       if (!target) {
         return Object.assign(baseResult, { blockedReason: resolved.blockedReason || 'no-target' });
       }
@@ -1192,6 +1304,13 @@ export function createPointerRouter(deps = {}) {
       releaseCaptureAfterTerminalEvent(pointerId, pointerType, clientX, clientY);
       activePointers.delete(pointerId);
       markPointerEnded(pointerId, 'up');
+
+      if (pointerType === 'touch') {
+        clearHoverTarget(pointerId, pointerType, normalizedInput);
+      } else {
+        const hoverResolved = resolveUncapturedTarget(normalizedInput, pointerId, pointerType, { forClick: false });
+        updateHoverTarget(pointerId, pointerType, hoverResolved.target, normalizedInput);
+      }
 
       let synthesizedClick = null;
       if (synthesizeClick && state && target && !state.moved && !state.cancelled
@@ -1247,6 +1366,13 @@ export function createPointerRouter(deps = {}) {
       releaseCaptureAfterTerminalEvent(pointerId, pointerType, clientX, clientY);
       activePointers.delete(pointerId);
       markPointerEnded(pointerId, 'cancel');
+
+      if (pointerType === 'touch') {
+        clearHoverTarget(pointerId, pointerType, normalizedInput);
+      } else {
+        const hoverResolved = resolveUncapturedTarget(normalizedInput, pointerId, pointerType, { forClick: false });
+        updateHoverTarget(pointerId, pointerType, hoverResolved.target, normalizedInput);
+      }
       return Object.assign(baseResult, {
         dispatched: Boolean(target),
         target,
@@ -1261,6 +1387,58 @@ export function createPointerRouter(deps = {}) {
       && nowMs - lastSynthClick.time < clickDedupeWindowMs
       && Math.abs(lastSynthClick.x - clientX) <= 1 && Math.abs(lastSynthClick.y - clientY) <= 1) {
       return Object.assign(baseResult, { blockedReason: 'duplicate-click-deduped', deduped: true });
+    }
+
+    if (type !== 'click') {
+      if (!stateBeforeEvent && pointerType !== 'mouse') {
+        return Object.assign(baseResult, { blockedReason: 'inactive-pointer' });
+      }
+      const capturedTarget = explicitCaptures.get(pointerId);
+      const prevHover = hoverTargets.get(hoverKeyFor(pointerId, pointerType)) || null;
+      const isExitType = type === 'pointerout' || type === 'pointerleave';
+      let resolved;
+      if (capturedTarget && isCaptureTargetUsable(capturedTarget)) {
+        resolved = { target: capturedTarget, fromCapture: 'explicit', blockedReason: null };
+      } else if (isObject(input.targetShell) && input.needsHitTest !== true && isEligibleShell(input.targetShell, { forClick: false })) {
+        resolved = { target: input.targetShell, fromCapture: null, blockedReason: null };
+      } else if (isExitType && prevHover) {
+        resolved = { target: prevHover, fromCapture: null, blockedReason: null };
+      } else {
+        const r = resolveUncapturedTarget(normalizedInput, pointerId, pointerType, { forClick: false });
+        resolved = { target: r.target, hitNode: r.hitNode, blockedReason: r.blockedReason, fromCapture: null };
+      }
+      const target = resolved.target;
+      if (type === 'pointerover' || type === 'pointerenter') {
+        updateHoverTarget(pointerId, pointerType, target, normalizedInput, { emitBoundaries: false });
+      } else if (type === 'pointerout' || type === 'pointerleave') {
+        const nextHover = isObject(input.relatedTarget) ? input.relatedTarget : null;
+        updateHoverTarget(pointerId, pointerType, nextHover, normalizedInput, { emitBoundaries: false });
+      }
+      const related = input.relatedTarget !== undefined
+        ? input.relatedTarget
+        : (type === 'pointerout' || type === 'pointerleave' ? null : prevHover);
+      if (!target) {
+        return Object.assign(baseResult, { blockedReason: resolved.blockedReason || 'no-target' });
+      }
+      processPendingCaptureBeforeEvent(pointerId);
+      const eventObj = createEventObject(type, normalizedInput, target, {
+        pointerId,
+        pointerType,
+        isPrimary,
+        bubbles: type === 'pointerover' || type === 'pointerout',
+        cancelable: type === 'pointerover' || type === 'pointerout',
+        relatedTarget: related || null,
+      });
+      const out = emitThrough(target, eventObj);
+      syncBackInput(input, eventObj);
+      return Object.assign(baseResult, {
+        dispatched: true,
+        target,
+        fromCapture: resolved.fromCapture || null,
+        event: eventObj,
+        defaultPrevented: out.defaultPrevented,
+        propagationStopped: out.propagationStopped,
+      });
     }
 
     let target = null;
@@ -1288,6 +1466,10 @@ export function createPointerRouter(deps = {}) {
     }
     if (isDisabled(target)) {
       return Object.assign(baseResult, { blockedReason: 'disabled' });
+    }
+    if (pointerType === 'mouse') {
+      const clickNormalized = Object.assign({}, normalizedInput, { buttons: 0 });
+      updateHoverTarget(pointerId, pointerType, target, clickNormalized);
     }
 
     const eventObj = createEventObject('click', normalizedInput, target, {
@@ -1372,7 +1554,7 @@ export function createPointerRouter(deps = {}) {
     },
     hasPointerCapture(a, b) {
       if (b === undefined && (typeof a === 'number' || typeof a === 'string')) {
-        return explicitCaptures.has(normalizePointerId(a));
+        return desiredCaptureFor(normalizePointerId(a)) !== null;
       }
       const { target, pointerId } = normalizeCaptureArgs(a, b);
       return hasPointerCaptureFor(target, pointerId);
@@ -1387,6 +1569,17 @@ export function createPointerRouter(deps = {}) {
     getActivePointers() {
       return Array.from(activePointers.values()).map((st) => Object.assign({}, st));
     },
+    getHoverTarget(pointerId, pointerType = 'mouse') {
+      const pt = pointerType || 'mouse';
+      return hoverTargets.get(hoverKeyFor(normalizePointerId(pointerId), pt)) || null;
+    },
+    getHoveredTarget(pointerId, pointerType) {
+      return this.getHoverTarget(pointerId, pointerType);
+    },
+    getHoverPosition(pointerId, pointerType = 'mouse') {
+      const pos = hoverPositions.get(hoverKeyFor(normalizePointerId(pointerId), pointerType));
+      return pos ? Object.assign({}, pos) : null;
+    },
     installCaptureApi,
     attach: installCaptureApi,
     enhance: installCaptureApi,
@@ -1396,6 +1589,8 @@ export function createPointerRouter(deps = {}) {
       for (const pid of Array.from(announcedCaptures.keys())) dirtyCaptureIds.add(pid);
       drainCaptureChanges();
       activePointers.clear();
+      hoverTargets.clear();
+      hoverPositions.clear();
     },
     elementFromPoint,
     hitTarget(x, y, options = {}) {
