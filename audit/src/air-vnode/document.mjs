@@ -222,11 +222,22 @@ export class VirtualDocument extends VNode {
   }
   // ---- 工厂 ----
   createElement(tag) {
-    const el = new VElement(tag);
+    // DOM 规范：qualifiedName 必须是非空的合法名（空串/缺失/含空格等非法名抛
+    // InvalidCharacterError）。VElement 对空 tag 会回退 'div'，故在此先行拒绝，
+    // 避免 createElement() 悄悄变成 <div>。
+    const name = tag == null ? '' : String(tag);
+    if (!name || /[\t\n\f\r />]/.test(name)) {
+      throw new DOMException(`Failed to execute 'createElement' on 'Document': The string '${name}' is not a valid element name.`, 'InvalidCharacterError');
+    }
+    const el = new VElement(name);
     el.ownerDocument = this;
     return el;
   }
   createElementNS(ns, tag) {
+    const rawTag = tag == null ? '' : String(tag);
+    if (!rawTag || /[\t\n\f\r />]/.test(rawTag)) {
+      throw new DOMException(`Failed to execute 'createElementNS' on 'Document': The string '${rawTag}' is not a valid element name.`, 'InvalidCharacterError');
+    }
     const namespace = ns == null ? '' : String(ns).trim();
     const isSvg = namespace === SVG_NS;
     const el = isSvg
