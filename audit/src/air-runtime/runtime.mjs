@@ -101,6 +101,7 @@ import {
   createGlyphsUnavailableError,
   formatFontFamilyList,
   normalizeStyle,
+  normalizeTextStrokeRecord,
   packRenderPlan,
   parseFontFamilyList,
   resolveFontFamilyCss,
@@ -1023,6 +1024,9 @@ export function createAirRuntime(deps) {
     const explicitResolver = (fontEngine && typeof fontEngine.keyResolver === 'function' ? fontEngine.keyResolver : null)
       || (typeof deps.glyphKeyResolver === 'function' ? deps.glyphKeyResolver : null);
     const keyResolver = explicitResolver || makeGlyphKeyResolver(atlas, options.font);
+    // M625: forward the node's inherited/resolved -webkit-text-stroke so the atlas
+    // emitter expands quads (M613); absent/invalid strokes omit the option entirely.
+    const stroke = ctx && ctx.style ? normalizeTextStrokeRecord(ctx.style.textStroke) : null;
     const quads = emit({
       lines,
       atlas,
@@ -1033,6 +1037,7 @@ export function createAirRuntime(deps) {
       font: options.font,
       keyResolver,
       skipMissing: true,
+      ...(stroke ? { textStroke: { width: stroke.width, color: { r: stroke.color[0], g: stroke.color[1], b: stroke.color[2], a: stroke.color[3] } } } : null),
     });
     if (!Array.isArray(quads)) return null;
     return quads;

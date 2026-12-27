@@ -71,7 +71,7 @@
  * handle index, or -1 when none / inline.
  *
  * Box extras (`resolver.getBoxExtras(node)` shape: `{ objectFit, objectPosition, clipPath, filter, backdropFilter,
- * fontVariantNumeric, animation, transition }`): `buildRenderPlan` accepts an optional `boxExtrasOf(node)` (alias
+ * fontVariantNumeric, animation, transition, textStroke }`): `buildRenderPlan` accepts an optional `boxExtrasOf(node)` (alias
  * `getBoxExtras`) provider, called at most once per node per plan. The record feeds
  * `normalizeStyle(raw, sideTables, extras)`:
  *   - `objectFit` / `objectPosition`: extras supply normalized style fields when the raw style has no valid
@@ -91,6 +91,14 @@
  *     of exactly `['normal']` normalizes to null. Emitted element items expose the meaningful ones as metadata:
  *     `clipPath`, `filter`, `backdropFilter`, `fontVariantNumeric`. `clipPath` is the CSS clip-path value,
  *     distinct from the `clipRect` scissor rectangle. Absent/empty/default-only extras add no item fields.
+ *   - `textStroke` (`-webkit-text-stroke`, M613/M625): the resolver/extras stroke is validated by
+ *     `normalizeTextStrokeRecord` into `{ width, color: [r,g,b,a] }` and carried on every normalized
+ *     style (`style.textStroke`, null when absent/invalid). GLYPH items expose it as `textStroke`
+ *     (per-glyph quad stroke > run stroke > own/inherited style stroke, alpha premultiplied by the
+ *     accumulated opacity); `renderPlanItemToInstanceFields` encodes it exactly like the air-render
+ *     batcher (flag `GLYPH_STROKE`=64, `aExtra=[width, 1.5, 0, 0]`, stroke color in `aBorderColor`).
+ *     `createAirRuntime` also forwards the style stroke into the atlas `emitGlyphQuads` options so
+ *     quads expand. Absent stroke keeps plans and packed instances byte-identical.
  *
  * `normalizeStyle(raw, sideTables, extras)` accepts an optional pre-fetched extras record directly.
  * Family-list fields win on pre-normalized input: a non-empty `fontFamilyList` (or `fontFamilyCss` when
@@ -241,11 +249,15 @@
  *   - content text: when content is non-empty (or descriptor `runs`/`glyphs` are supplied), a synthetic text
  *     node `{ nodeId: originId, nodeType: 3, tagName: '#TEXT', textContent: content, pseudo, originNode }` is
  *     handed to the existing text provider (`textRunsProvider` / `fontGlyphsOf` / runtime adapter) with
- *     provider context `{ node, style, rawStyle, rect, viewport, pseudo, originNode, content, descriptor }`;
+ *     provider context `{ node, style, rawStyle, rect, viewport, pseudo, originNode, content, descriptor }`
+ *     where `rect` is the pseudo **content box** (M625: descriptor/origin border box inset by the
+ *     pseudo style's border widths + padding widths, falling back to the border box when the insets
+ *     would invert it), so M514 `lines` results anchor at the content origin rather than the border
+ *     origin; the placeholder box below uses the same content rect;
  *     descriptor `runs` / `glyphs` bypass the provider. Resulting glyph runs emit GLYPH items through the
  *     existing emission path and mirror into `plan.textRuns` with `nodeId` + `pseudo` fields. When no run
  *     yields any glyph (no provider, provider returns null, or runs carry zero glyphs) the placeholder box
- *     contract applies: one BOX item role `'pseudo-content'` with `rect` = pseudo box, `color` = pseudo
+ *     contract applies: one BOX item role `'pseudo-content'` with `rect` = pseudo content box, `color` = pseudo
  *     style color scaled by accumulated opacity, `text` = content, `opacity`, `fontSize`, `letterSpacing`,
  *     `placeholder: true` and `pseudo`, plus a matching `plan.boxes` entry (`role: 'pseudo-content'`,
  *     `text`, `placeholder: true`, `pseudo`). Runs whose glyphs are all clipped emit neither glyphs nor a
@@ -338,6 +350,7 @@ export const INSTANCE_FLAGS = Object.freeze({
   ALPHA_FROM_R: 4,
   GRADIENT_REPEAT: 8,
   UV_FLIP_Y: 16,
+  GLYPH_STROKE: 64,
 });
 
 const GRADIENT_TABLE_TEXELS_PER_STOP = 2;
@@ -678,6 +691,8 @@ function defaultNormalizedStyle() {
     fontVariantNumeric: null,
     animation: null,
     transition: null,
+    textStroke: null,
+    paddingWidths: [0, 0, 0, 0],
     whiteSpace: 'normal',
     textAlign: 'left',
     textTransform: 'none',
@@ -707,6 +722,7 @@ function normalizeStyleRecord(record, sideTables, extras) {
     animation: null,
     transition: null,
     backgroundLayers: null,
+    textStroke: null,
   }, extras);
   return {
     bgColor: [clamp01(f(STYLE_U32.BG_COLOR_R)), clamp01(f(STYLE_U32.BG_COLOR_G)), clamp01(f(STYLE_U32.BG_COLOR_B)), clamp01(f(STYLE_U32.BG_COLOR_A))],
@@ -753,6 +769,13 @@ function normalizeStyleRecord(record, sideTables, extras) {
     fontVariantNumeric: boxFields.fontVariantNumeric,
     animation: boxFields.animation,
     transition: boxFields.transition,
+    textStroke: boxFields.textStroke,
+    paddingWidths: [
+      Math.max(0, finiteOr(f(STYLE_U32.PT), 0)),
+      Math.max(0, finiteOr(f(STYLE_U32.PR), 0)),
+      Math.max(0, finiteOr(f(STYLE_U32.PB), 0)),
+      Math.max(0, finiteOr(f(STYLE_U32.PL), 0)),
+    ],
     whiteSpace: enumKeyName(u(STYLE_U32.WHITE_SPACE), WHITE_SPACE, 'normal'),
     textAlign: enumKeyName(u(STYLE_U32.TEXT_ALIGN), TEXT_ALIGN, 'left'),
     textTransform: enumKeyName(u(STYLE_U32.TEXT_TRANSFORM), TEXT_TRANSFORM, 'none'),
@@ -1217,8 +1240,37 @@ export function backdropBlurFromFilterChain(chain) {
 }
 
 /**
+ * Pure: normalize a `-webkit-text-stroke` side record into the runtime form
+ * `{ width, color: [r,g,b,a] }` (M613/M625). Accepts the air-style resolver shape
+ * `{ width, color: { r, g, b, a } }` and runtime array-color/widthPx forms (colors
+ * read through `normalizeColor4`, so string colors are rejected). Returns null for
+ * non-objects, non-finite or non-positive widths, unparseable colors, and
+ * fully transparent strokes; never throws on hostile getters. A missing color
+ * stays null here (callers may fall back to the fill color).
+ */
+export function normalizeTextStrokeRecord(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw) || ArrayBuffer.isView(raw)) return null;
+  let width = 0;
+  try {
+    width = Number(raw.width !== undefined ? raw.width : raw.widthPx);
+  } catch (_e) {
+    return null;
+  }
+  if (!Number.isFinite(width) || width <= 0) return null;
+  let color = null;
+  try {
+    color = normalizeColor4(raw.color !== undefined ? raw.color : raw.strokeColor, null);
+  } catch (_e) {
+    return null;
+  }
+  if (!color) return null;
+  if (color[3] <= 0) return null;
+  return { width, color };
+}
+
+/**
  * Pure: normalize one `resolver.getBoxExtras(node)` side record into cloned, defaulted fields
- * (`{ objectFit, objectPosition, clipPath, filter, backdropFilter, fontVariantNumeric, animation, transition }`).
+ * (`{ objectFit, objectPosition, clipPath, filter, backdropFilter, fontVariantNumeric, animation, transition, textStroke }`).
  * Returns null for non-objects. Invalid object-fit values become null; non-array filter chains become [].
  */
 export function normalizeBoxExtras(raw) {
@@ -1239,6 +1291,7 @@ export function normalizeBoxExtras(raw) {
     animation: typeof raw.animation === 'string' ? raw.animation : null,
     transition: typeof raw.transition === 'string' ? raw.transition : null,
     backgroundLayers: Array.isArray(backgroundLayersRaw) ? cloneExtraValue(backgroundLayersRaw) : null,
+    textStroke: normalizeTextStrokeRecord(raw.textStroke !== undefined ? raw.textStroke : raw.text_stroke),
   };
 }
 
@@ -1296,6 +1349,8 @@ function mergeBoxExtrasFields(explicit, extras) {
     : (box ? box.transition : null);
   let backgroundLayers = explicit.backgroundLayers !== undefined ? explicit.backgroundLayers : null;
   if (backgroundLayers === null && box && Array.isArray(box.backgroundLayers)) backgroundLayers = box.backgroundLayers;
+  let textStroke = explicit.textStroke !== undefined ? explicit.textStroke : null;
+  if (textStroke === null && box && box.textStroke) textStroke = box.textStroke;
   return {
     objectFit,
     objectPosition,
@@ -1307,6 +1362,7 @@ function mergeBoxExtrasFields(explicit, extras) {
     animation,
     transition,
     backgroundLayers: Array.isArray(backgroundLayers) ? backgroundLayers : null,
+    textStroke: textStroke ? { width: textStroke.width, color: textStroke.color.slice() } : null,
   };
 }
 
@@ -1324,6 +1380,7 @@ function explicitBoxFieldsFromStyle(s) {
     animation: typeof s.animation === 'string' ? s.animation : null,
     transition: typeof s.transition === 'string' ? s.transition : null,
     backgroundLayers: Array.isArray(s.backgroundLayers) ? cloneExtraValue(s.backgroundLayers) : null,
+    textStroke: normalizeTextStrokeRecord(s.textStroke !== undefined ? s.textStroke : s.text_stroke),
   };
 }
 
@@ -1440,6 +1497,12 @@ export function normalizeStyle(raw, sideTables, extras) {
     fontVariantNumeric: boxFields.fontVariantNumeric,
     animation: boxFields.animation,
     transition: boxFields.transition,
+    textStroke: boxFields.textStroke,
+    paddingWidths: normalizeSides4(
+      s.paddingWidths !== undefined ? s.paddingWidths
+        : (s.padding !== undefined ? s.padding : [s.paddingTop, s.paddingRight, s.paddingBottom, s.paddingLeft]),
+      ZERO4,
+    ).map((v) => Math.max(0, v)),
     whiteSpace: enumKeyName(s.whiteSpace, WHITE_SPACE, 'normal'),
     textAlign: enumKeyName(s.textAlign, TEXT_ALIGN, 'left'),
     textTransform: enumKeyName(s.textTransform, TEXT_TRANSFORM, 'none'),
@@ -2564,6 +2627,37 @@ function toScreenRect(rect, viewport) {
   return [rect.x - viewport.scrollX, rect.y - viewport.scrollY, rect.w, rect.h];
 }
 
+// M625: clone a normalized text stroke with its alpha premultiplied by the accumulated
+// opacity (mirrors glyph fill opacity scaling); null when absent or fully transparent after scaling.
+function scaledStroke(stroke, opacity) {
+  if (!stroke || typeof stroke !== 'object') return null;
+  const color = Array.isArray(stroke.color) ? stroke.color.slice() : null;
+  if (!color || !(stroke.width > 0)) return null;
+  color[3] = clamp01(finiteOr(color[3], 1) * opacity);
+  if (color[3] <= 0) return null;
+  return { width: stroke.width, color };
+}
+
+function stylePaddingWidths(style) {
+  const widths = style && Array.isArray(style.paddingWidths) ? style.paddingWidths : ZERO4;
+  return [0, 1, 2, 3].map((i) => Math.max(0, finiteOr(Number(widths[i]), 0)));
+}
+
+// M625/G3: content-box rect of a border-box rect, inset by border + padding. Falls back to the
+// border box when the insets would invert the box (defensive against inconsistent layout input).
+function contentBoxRect(rect, style) {
+  if (!rect) return rect;
+  const [borderTop, borderRight, borderBottom, borderLeft] = style.borderWidths || ZERO4;
+  const [padTop, padRight, padBottom, padLeft] = stylePaddingWidths(style);
+  const insetX = borderLeft + padLeft;
+  const insetY = borderTop + padTop;
+  const w = rect.w - insetX - (borderRight + padRight);
+  const h = rect.h - insetY - (borderBottom + padBottom);
+  if (w <= 0 || h <= 0) return rect;
+  if (insetX === 0 && insetY === 0) return rect;
+  return { x: rect.x + insetX, y: rect.y + insetY, w, h };
+}
+
 function contentClipRect(rect, style, parentClip) {
   const clips = style.overflowX !== OVERFLOW.VISIBLE || style.overflowY !== OVERFLOW.VISIBLE;
   if (!clips) return parentClip;
@@ -2631,6 +2725,7 @@ function normalizeGlyph(raw) {
     uvs,
     textureRef,
     color: normalizeColor4(raw.color, null),
+    textStroke: normalizeTextStrokeRecord(raw.textStroke),
   };
 }
 
@@ -2732,6 +2827,7 @@ function textRunsFromLayoutLines(node, raw, fallbackRect) {
     glyphCount: glyphs.length,
     color: normalizeColor4(raw.color, null),
     textureRef: rawPageRef,
+    textStroke: normalizeTextStrokeRecord(raw.textStroke),
   }];
 }
 
@@ -2785,6 +2881,7 @@ function normalizeTextRuns(node, raw, fallbackRect) {
       glyphCount,
       color: normalizeColor4(run.color, null),
       textureRef,
+      textStroke: normalizeTextStrokeRecord(run.textStroke),
     });
   }
   return runs;
@@ -3287,6 +3384,9 @@ export function buildRenderPlan(input = {}) {
     }
     if (fields.fontVariantNumeric !== undefined && Array.isArray(fields.fontVariantNumeric)) {
       item.fontVariantNumeric = fields.fontVariantNumeric.slice();
+    }
+    if (fields.textStroke !== undefined && fields.textStroke !== null) {
+      item.textStroke = { width: fields.textStroke.width, color: fields.textStroke.color.slice() };
     }
     if (fields.layerIndex !== undefined) item.layerIndex = fields.layerIndex;
     if (fields.layerCount !== undefined) item.layerCount = fields.layerCount;
@@ -4332,6 +4432,9 @@ export function buildRenderPlan(input = {}) {
 
   function emitPseudoContent(entry, style, rect, clipScreen, localMatrix, opacity, styleExtras, meta, nodeId) {
     const content = entry.content;
+    // M625/G3: content text anchors at the content box (border box inset by border + padding),
+    // not the border box — the M514 bridge lays lines out from the provider rect origin.
+    const contentRect = contentBoxRect(rect, style);
     const synthetic = {
       nodeId,
       nodeType: 3,
@@ -4348,7 +4451,7 @@ export function buildRenderPlan(input = {}) {
           node: synthetic,
           style,
           rawStyle: entry.rawStyle,
-          rect,
+          rect: contentRect,
           viewport: { width: viewport.width, height: viewport.height },
           pseudo: meta.pseudo,
           originNode: entry.originNode,
@@ -4358,7 +4461,7 @@ export function buildRenderPlan(input = {}) {
         raw = provider(synthetic, providerCtx);
       }
     }
-    const runs = raw !== null && raw !== undefined ? normalizeTextRuns(synthetic, raw, rect) : [];
+    const runs = raw !== null && raw !== undefined ? normalizeTextRuns(synthetic, raw, contentRect) : [];
     let totalGlyphs = 0;
     for (const run of runs) totalGlyphs += run.glyphs.length;
     const pseudoFields = { pseudo: meta.pseudo };
@@ -4377,6 +4480,7 @@ export function buildRenderPlan(input = {}) {
           const textureRef = glyph.textureRef !== null && glyph.textureRef !== undefined
             ? glyph.textureRef
             : (run.textureRef !== null && run.textureRef !== undefined ? run.textureRef : 0);
+          const glyphStroke = scaledStroke(glyph.textStroke || run.textStroke || style.textStroke, opacity);
           const index = emitItem({
             kind: RENDER_KIND.GLYPH,
             role: 'glyph',
@@ -4398,6 +4502,7 @@ export function buildRenderPlan(input = {}) {
             fontSize: style.fontSize,
             letterSpacing: style.letterSpacing,
             text: run.text,
+            ...(glyphStroke ? { textStroke: glyphStroke } : null),
             ...pseudoFields,
             ...(styleExtras || {}),
           });
@@ -4420,7 +4525,7 @@ export function buildRenderPlan(input = {}) {
     // Placeholder box contract: no glyph runs (no provider, null provider output or zero glyphs) -> one
     // BOX role 'pseudo-content' carrying the text so labels stay visible without an atlas.
     if (content === '') return;
-    const screen = toScreenRect(rect, viewport);
+    const screen = toScreenRect(contentRect, viewport);
     if (!rectIntersectsClip(screen, clipScreen)) return;
     const fill = style.color.slice();
     fill[3] = clamp01(fill[3] * opacity);
@@ -4511,6 +4616,10 @@ export function buildRenderPlan(input = {}) {
     const raw = provider(node, providerCtx);
     const runs = normalizeTextRuns(node, raw, layoutRect);
     const opacity = clamp01(ctx.opacity * (distinctOwn ? ownStyle.opacity : 1));
+    // M625: -webkit-text-stroke inherits. A text node's own normalized style wins when it carries
+    // a stroke; otherwise inherit the nearest ancestor stroke carried by the walk context. This
+    // mirrors resolver.getBoxExtras inheritance without forcing providers to re-resolve ancestry.
+    const inheritedStroke = effectiveStyle.textStroke || ctx.inheritedTextStroke || null;
     const textExtras = extrasItemFields(effectiveStyle);
     for (const run of runs) {
       const runRectScreen = toScreenRect(run.rect, viewport);
@@ -4524,6 +4633,7 @@ export function buildRenderPlan(input = {}) {
         const color = glyphBase.slice();
         color[3] = clamp01(color[3] * opacity);
         const textureRef = glyph.textureRef !== null && glyph.textureRef !== undefined ? glyph.textureRef : (run.textureRef !== null && run.textureRef !== undefined ? run.textureRef : 0);
+        const glyphStroke = scaledStroke(glyph.textStroke || run.textStroke || inheritedStroke, opacity);
         const index = emitItem({
           kind: RENDER_KIND.GLYPH,
           role: 'glyph',
@@ -4545,6 +4655,7 @@ export function buildRenderPlan(input = {}) {
           fontSize: effectiveStyle.fontSize,
           letterSpacing: effectiveStyle.letterSpacing,
           text: run.text,
+          ...(glyphStroke ? { textStroke: glyphStroke } : null),
           ...(textExtras || {}),
         });
         if (firstGlyphIndex < 0) firstGlyphIndex = index;
@@ -4603,6 +4714,7 @@ export function buildRenderPlan(input = {}) {
       clipScreen: childClipScreen,
       opacity,
       visible,
+      inheritedTextStroke: style.textStroke || ctx.inheritedTextStroke || null,
       parentStyle: style,
       parentRawStyle: rawStyle,
       parentLayoutRect: rect,
@@ -4625,6 +4737,7 @@ export function buildRenderPlan(input = {}) {
     clipScreen: null,
     opacity: 1,
     visible: true,
+    inheritedTextStroke: null,
     parentStyle: null,
     parentRawStyle: null,
     parentLayoutRect: null,
@@ -4659,7 +4772,7 @@ export function renderPlanItemToInstanceFields(item) {
   const values = [0, 1, 2, 3].map((i) => finiteOr(Number(rect[i]), 0));
   const matrix = Array.isArray(item.matrix) && item.matrix.length === 6
     ? item.matrix.map((v) => finiteOr(Number(v), 0))
-    : IDENTITY_MATRIX;
+    : IDENTITY_MATRIX.slice();
   if (!Array.isArray(item.matrix) || item.matrix.length !== 6) {
     matrix[0] = 1;
     matrix[1] = 0;
@@ -4686,7 +4799,20 @@ export function renderPlanItemToInstanceFields(item) {
   const kind = finiteOr(Number(item.kind), RENDER_KIND.BOX);
   const texPage = exactInt(item.texOrAtlasPage !== undefined ? item.texOrAtlasPage : (typeof item.textureRef === 'number' ? item.textureRef : 0), 0);
   const aux = exactInt(item.auxHandle !== undefined ? item.auxHandle : -1, -1);
-  const flags = exactInt(item.flags, 0);
+  let flags = exactInt(item.flags, 0);
+  let packedExtra = extra;
+  let packedBorderColor = borderColor;
+  // M625: GLYPH text-stroke encodes exactly like air-render batch.mjs (flag bit 6,
+  // aExtra [width, sdfRadiusPx=1.5, 0, 0], stroke color in aBorderColor). Items without
+  // a valid stroke keep their historical flags/extra/borderColor byte-identically.
+  if (kind === RENDER_KIND.GLYPH) {
+    const stroke = normalizeTextStrokeRecord(item.textStroke);
+    if (stroke) {
+      flags |= INSTANCE_FLAGS.GLYPH_STROKE;
+      packedExtra = [stroke.width, 1.5, 0, 0];
+      packedBorderColor = stroke.color;
+    }
+  }
   return {
     aPosSize: values,
     aMatLoc1: [matrix[0], matrix[1], matrix[2], matrix[3]],
@@ -4694,8 +4820,8 @@ export function renderPlanItemToInstanceFields(item) {
     aRadius: radius,
     aColor: color,
     aParams: [kind, Math.max(0, texPage), aux, flags],
-    aExtra: extra,
-    aBorderColor: borderColor,
+    aExtra: packedExtra,
+    aBorderColor: packedBorderColor,
     aClipRect: clip,
     aUVRect: uv,
   };
@@ -4807,6 +4933,7 @@ export const RENDER_PLAN_EXPORTS = Object.freeze({
   resolveObjectFitGeometry,
   normalizeStyle,
   normalizeBoxExtras,
+  normalizeTextStrokeRecord,
   backdropBlurFromFilterChain,
   normalizeRect,
   normalizeColor4,
