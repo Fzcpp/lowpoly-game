@@ -23,6 +23,11 @@
  * (`true` by the runner default, `false` only on explicit opt-out), and `bootOptions`
  * (M812) records the runner-forwarded boot flags (`{ holdClockWhileMediaGated }`, and
  * `audio` when explicitly set by the caller) so the Node report can attribute a capture.
+ * `embedded` (M816) records the resolved iframe presentation (`true` by default; `false`
+ * patches the virtual window's parent/top to itself before boot so hub-exit
+ * affordances stay hidden, matching a standalone Chrome original), and
+ * `frozenClockMs` (M816, null unless pinned) records the frozen-clock capture
+ * seed forwarded as the boot's `virtualTime`.
  * `window.__airSampleProbe()` returns the live page DOM probe (canvas count, visible non-canvas
  * elements) consumed by the Node CDP runner.
  *
@@ -82,6 +87,49 @@ function snapPinnableRenderScale(value) {
   if (!Number.isFinite(n)) return null;
   const snapped = PINNABLE_RENDER_SCALES.find((s) => Math.abs(s - n) < 1e-9);
   return snapped === undefined ? null : snapped;
+}
+
+// M816 (M796 gap #4): frozen-clock seed sanitiser, capped at one hour of
+// virtual ms. `true` pins at 0; a finite non-negative number within the cap
+// survives; anything else is null (live clock). Mirrors the runner-page
+// query parser so direct `bootSampleInPage` callers cannot pin past the cap.
+export const FROZEN_CLOCK_MAX_MS = 3600000;
+
+export function sanitizeFrozenClockMs(value) {
+  if (value === true) return 0;
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > FROZEN_CLOCK_MAX_MS) return null;
+  return value;
+}
+
+// M816 (M796 gap #4): resolved embedded presentation. Default `true` (the
+// webhost always installs an embedded parent/top proxy). Only an explicit
+// `embedded: false` option or `standalone: true` resolves standalone.
+function resolveEmbeddedPresentation(options) {
+  if (options.embedded === false || options.standalone === true) return false;
+  return true;
+}
+
+/**
+ * Present the virtual game window as standalone (M816, M796 gap #4): patch
+ * `win.parent` / `win.top` to the window itself *before* any game script
+ * runs, so iframe checks (`window.parent !== window`) read top-level exactly
+ * like a standalone Chrome original and hub-exit affordances stay hidden
+ * (boxhead's embedded-only「返回游戏厅」label swap, fruit-ninja's footer exit
+ * button). The embedded parent proxy (and its postMessage sink) is left
+ * untouched — only the window's own parent/top references move, mirroring
+ * the self-references a top-level window carries. Best-effort: a frozen or
+ * throwing window keeps its presentation and boot proceeds (the resolved
+ * flag is still recorded on the sample). Returns true when the patch took.
+ */
+export function applyStandalonePresentationToVirtualWindow(winRef) {
+  if (!isObjectLike(winRef)) return false;
+  try {
+    winRef.parent = winRef;
+  } catch { /* frozen window: keep the embedded presentation */ }
+  try {
+    winRef.top = winRef;
+  } catch { /* frozen window: keep the embedded presentation */ }
+  return winRef.parent === winRef && winRef.top === winRef;
 }
 
 // Stage canvas ids preferred by `readStageBackingSize` (M738 round 2): a
@@ -1177,6 +1225,18 @@ export function sampleFailureFromDiagnostics(diagnostics, extraErrors) {
  *                  `createAirGameBoot` (default `false`); an explicit
  *                  `bootOptions.holdClockWhileMediaGated` wins. Recorded on
  *                  the sample as `bootOptions.holdClockWhileMediaGated`.
+ *   embedded       iframe presentation (default `true`): `false` (or
+ *                  `standalone: true`) patches the virtual window's
+ *                  parent/top to itself before game scripts run so hub-exit
+ *                  affordances stay hidden (M816, M796 gap #4). Recorded on
+ *                  the sample as `embedded`.
+ *   frozenClockMs  frozen-clock capture seed (M816, M796 gap #5): a finite
+ *                  non-negative number (capped at `FROZEN_CLOCK_MAX_MS`)
+ *                  forwarded as the boot's `virtualTime` so the game-visible
+ *                  clock pins for deterministic canvas-phase captures; `true`
+ *                  pins at 0 (also via the `frozenClock: true` shorthand).
+ *                  An explicit `bootOptions.virtualTime` wins. Recorded on
+ *                  the sample as `frozenClockMs` (null when unset/junk).
  *   bootOptions    extra `options` forwarded to `createAirGameBoot`
  *
  * Resolves `{ sample, boot, env }`. On failure the sample records `{ message, code }`, the
@@ -1213,6 +1273,10 @@ export async function bootSampleInPage(options = {}) {
     // M812: runner-resolved audio request (filled when boot options are built
     // below; stays null only for a sample that never reaches boot construction).
     audioRequested: null,
+    // M816: resolved embedded presentation + frozen-clock seed (filled when
+    // boot options are built below; true/null defaults mirror the runner page).
+    embedded: true,
+    frozenClockMs: null,
     bootOptions: { holdClockWhileMediaGated: false },
   };
 
@@ -1463,8 +1527,13 @@ export async function bootSampleInPage(options = {}) {
         ? { renderScale: options.pinRenderScale } : {}),
       ...(typeof options.pinAutoQuality === 'boolean' ? { autoQuality: options.pinAutoQuality } : {}),
     };
+    // M816 (M796 gap #4): standalone presentation is patched onto the virtual
+    // window before the first game script can run its iframe check.
+    const embeddedPresentation = resolveEmbeddedPresentation(options);
+    sample.embedded = embeddedPresentation;
     const evaluator = (code, winRef, meta) => {
       installVirtualErrorHooks(winRef);
+      if (!embeddedPresentation) applyStandalonePresentationToVirtualWindow(winRef);
       // M738: pin deterministically before the first game script reads its settings.
       sample.qualityPin = applyQualityPinToVirtualWindow(winRef, qualityPinRequest);
       if (customEvaluator) return customEvaluator(code, winRef, meta);
@@ -1505,6 +1574,24 @@ export async function bootSampleInPage(options = {}) {
       holdClockWhileMediaGated: bootOptions.holdClockWhileMediaGated === true,
       ...(callerAudio !== undefined ? { audio: callerAudio } : (options.audio !== undefined && options.audio !== null ? { audio: options.audio } : {})),
     };
+    // M816 (M796 gap #5): frozen-clock capture. An explicit
+    // `bootOptions.virtualTime` (already spread) wins verbatim and is recorded
+    // when it sanitises; otherwise the top-level `frozenClockMs` request (or
+    // the `frozenClock: true` boolean shorthand) pins the boot virtual clock
+    // at that seed. Unset/junk leaves the live clock untouched.
+    const callerVirtualTime = bootOptions.virtualTime !== undefined && bootOptions.virtualTime !== null
+      ? bootOptions.virtualTime
+      : undefined;
+    const frozenClockRequest = options.frozenClockMs !== undefined && options.frozenClockMs !== null
+      ? options.frozenClockMs
+      : (options.frozenClock === true ? true : undefined);
+    const frozenClockMs = callerVirtualTime !== undefined
+      ? sanitizeFrozenClockMs(callerVirtualTime === true ? 0 : callerVirtualTime)
+      : sanitizeFrozenClockMs(frozenClockRequest);
+    sample.frozenClockMs = frozenClockMs;
+    if (callerVirtualTime === undefined && frozenClockMs !== null) {
+      bootOptions.virtualTime = frozenClockMs;
+    }
     if (options.preserveDrawingBuffer === true) {
       const callerAttrs = isObjectLike(bootOptions.contextAttributes) && !Array.isArray(bootOptions.contextAttributes)
         ? bootOptions.contextAttributes
