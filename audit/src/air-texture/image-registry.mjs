@@ -166,7 +166,11 @@ export function createImageRegistry(options = {}) {
         }
         if (resources.get(resourceId) === entry) {
           entry.state = 'error';
-          entry.error = err;
+          // Normalize falsy thrown values (throw null/undefined/'') so the
+          // settled failure stays observable via getError()/getStats() and the
+          // error state — which is catalogued by states.error — reconciles
+          // with the errorCodes breakdown (M705).
+          entry.error = err ? err : new Error('image-registry.load: decoder or texture creation threw a falsy value');
         }
         throw err;
       }
@@ -242,8 +246,11 @@ export function createImageRegistry(options = {}) {
         if (Object.prototype.hasOwnProperty.call(states, entry.state)) {
           states[entry.state] += 1;
         }
-        if (entry.error) {
-          const code = typeof entry.error.code === 'string' && entry.error.code ? entry.error.code : 'UNKNOWN';
+        // Count every entry settled in the error state (state is the source of
+        // truth), reading code defensively since a decoder may throw any value.
+        if (entry.state === 'error') {
+          const rawCode = entry.error !== null && entry.error !== undefined ? entry.error.code : undefined;
+          const code = typeof rawCode === 'string' && rawCode ? rawCode : 'UNKNOWN';
           errorCodeCounts.set(code, (errorCodeCounts.get(code) || 0) + 1);
         }
       }
