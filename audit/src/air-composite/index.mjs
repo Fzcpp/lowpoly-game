@@ -17,6 +17,7 @@ export {
   normalizeRadii,
   normalizeTintColor,
   computeBackdropComposite,
+  computeDropShadowComposite,
   normalizeBackdropMask,
   computeBackdropMaskCoverage,
   MAX_MASK_POINTS,
@@ -27,6 +28,7 @@ export {
 export {
   createLayerCompositor,
   groupLayerShaderSources,
+  normalizeGroupFilter,
   normalizeLayerBlendMode,
   classifyLayerBlendMode,
   normalizeBlendHook,
