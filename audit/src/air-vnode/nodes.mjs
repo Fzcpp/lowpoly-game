@@ -23,13 +23,30 @@
  *   document._imageLoader 解码（M559，契约见 installImageSurface 注释）并触发 load/error；
  *   canvas 反射 width/height（默认 300/150）并经 document._canvasBackend 委托 getContext/toDataURL；
  * - onclick/onload/onerror 等 on* 事件处理器 IDL 属性经 events.mjs 监听器表分发
- *   （与 addEventListener 同表按注册顺序交错，this=注册元素，置 null 移除）。
+ *   （与 addEventListener 同表按注册顺序交错，this=注册元素，置 null 移除）；
+ * - 命名空间面（M599）：`namespaceURI`/`localName`/`prefix` 按创建时固定的
+ *   SVG/HTML 身份派生（SVG -> SVG_NS + 规范标签本地名；HTML -> HTML_NS + 小写标签），
+ *   `getAttributeNS`/`setAttributeNS`/`hasAttributeNS`/`removeAttributeNS` 是按
+ *   qualified 名路由到同一属性表的别名（null/空 ns 与本地名一律走既有规范化，
+ *   非空外来 ns 不降级、返回 null/false 不写表）；`document.createCDATASection`
+ *   返回 nodeType 4 的 VCDataSection（data/nodeValue 与 VText 同形，序列化输出
+ *   `<![CDATA[...]]>`，textContent 按文本计入、normalize 不合并）；
+ * - `<template>` 的 `content` 是指向自身 `childNodes` 的 DocumentFragment 视图
+ *   （含 ownerDocument）：`template.innerHTML =` 写入该视图，`template.content.*`
+ *   查询/插入直达同一批子节点；模板为 inert 容器，`appendChild`/`insertBefore`/
+ *   `replaceChildren`/`append`/`prepend` 及 `textContent` 写入都落到视图子节点而非
+ *   模板本体。`innerHTML` 读在已接入时返回模板内容序列化；克隆深拷贝内容。
+ * - void 元素可经 DOM 挂载子节点（容错、与 Parsed void 相同）：`appendChild` 等不
+ *   拒绝；但序列化改为保留可见子内容（`<br>x</br>`）而非静默丢弃，`outerHTML`/
+ *   `innerHTML` 不再丢失刚插入的文本/元素子节点（M599 G11 文档化容错；
+ *   静态 HTML 解析的 void 子内容仍由解析器规则决定）。
  */
 import { DIRTY } from '../air-contracts/index.mjs';
 import {
   validateClassToken, parseClassList, datasetKeyToAttrKey, attrKeyToDatasetKey, canonicalAttrName, canonicalSvgTagName,
 } from './helpers.mjs';
 import { createStyleDeclaration, parseStyleTextToEntries } from './style.mjs';
+import { SVG_NS as _SVG_NS, HTML_NS as _HTML_NS } from './helpers.mjs';
 import {
   addListener, removeListener, dispatchTo, VEvent, installEventHandlerProperties,
 } from './events.mjs';
@@ -74,6 +91,11 @@ function assertNodeArg(node, label) {
     throw new TypeError(`${label} must be a VNode`);
   }
 }
+/** `<template>` 的内容视图：自身 childNodes 的单一来源（M599）。 */
+function templateViewOf(node) {
+  if (node && node.nodeType === 1 && node._tagLower === 'template') return node.content;
+  return null;
+}
 function makeTextFor(contextNode, str) {
   const doc = contextNode ? contextNode.ownerDocument : null;
   if (doc && typeof doc.createTextNode === 'function') return doc.createTextNode(str);
@@ -86,6 +108,7 @@ function normalizeNodeItems(contextNode, items) {
   for (const item of items) {
     if (item === null || item === undefined) continue;
     if (typeof item === 'string') out.push(makeTextFor(contextNode, item));
+    else if (item instanceof VCDataSection) out.push(item);
     else if (typeof item === 'object' && typeof item.nodeType === 'number') out.push(item);
     else out.push(makeTextFor(contextNode, String(item)));
   }
@@ -518,6 +541,12 @@ export class VNode {
     while (cur.parentNode) cur = cur.parentNode;
     return cur.nodeType === 9;
   }
+  get namespaceURI() { return null; }
+  set namespaceURI(_v) {}
+  get localName() { return null; }
+  set localName(_v) {}
+  get prefix() { return null; }
+  set prefix(_v) {}
   get firstChild() { return this.childNodes.length ? this.childNodes[0] : null; }
   get lastChild() { return this.childNodes.length ? this.childNodes[this.childNodes.length - 1] : null; }
   get nextSibling() {
@@ -559,17 +588,17 @@ export class VNode {
     return null;
   }
   get textContent() {
-    if (this.nodeType === 3 || this.nodeType === 8) return this.data ?? '';
+    if (this.nodeType === 3 || this.nodeType === 8 || this.nodeType === 4) return this.data ?? '';
     let out = '';
     for (const c of this.childNodes) {
-      if (c.nodeType === 3) out += c.data ?? '';
+      if (c.nodeType === 3 || c.nodeType === 4) out += c.data ?? '';
       else if (c.nodeType === 1 || c.nodeType === 11) out += c.textContent;
     }
     return out;
   }
   set textContent(value) {
     const v = value == null ? '' : String(value);
-    if (this.nodeType === 3 || this.nodeType === 8) {
+    if (this.nodeType === 3 || this.nodeType === 8 || this.nodeType === 4) {
       if ((this.data ?? '') === v) return;
       this.data = v;
       this._enqueueDirty(DIRTY.SUBTREE);
@@ -661,6 +690,8 @@ export class VNode {
   }
   appendChild(node) {
     assertNodeArg(node, 'appendChild argument');
+    const _tpl = templateViewOf(this);
+    if (_tpl) return _tpl.appendChild(node);
     if (node.nodeType === 11) {
       const kids = [...node.childNodes];
       for (const k of kids) this.appendChild(k);
@@ -677,6 +708,8 @@ export class VNode {
   }
   insertBefore(node, ref) {
     assertNodeArg(node, 'insertBefore argument');
+    const _tpl = templateViewOf(this);
+    if (_tpl) return _tpl.insertBefore(node, ref);
     if (ref === null || ref === undefined) return this.appendChild(node);
     if (node === ref) return node;
     if (!this.childNodes.includes(ref)) throw new TypeError('reference node is not a child of this node');
@@ -712,6 +745,8 @@ export class VNode {
     return oldChild;
   }
   append(...items) {
+    const _tpl = templateViewOf(this);
+    if (_tpl) { _tpl.append(...items); return; }
     const nodes = normalizeNodeItems(this, items);
     if (!nodes.length) return;
     assertInsertableNodes(nodes, this);
@@ -719,6 +754,8 @@ export class VNode {
     if (frag.childNodes.length) this.appendChild(frag);
   }
   prepend(...items) {
+    const _tpl = templateViewOf(this);
+    if (_tpl) { _tpl.prepend(...items); return; }
     const nodes = normalizeNodeItems(this, items);
     if (!nodes.length) return;
     assertInsertableNodes(nodes, this);
@@ -729,6 +766,8 @@ export class VNode {
     if (frag.childNodes.length) this.insertBefore(frag, ref);
   }
   replaceChildren(...items) {
+    const _tpl = templateViewOf(this);
+    if (_tpl) { _tpl.replaceChildren(...items); return; }
     const nodes = normalizeNodeItems(this, items);
     if (nodes.length) assertInsertableNodes(nodes, this);
     const old = [...this.childNodes];
@@ -824,6 +863,28 @@ export class VText extends VNode {
     return c;
   }
 }
+export class VCDataSection extends VNode {
+  constructor(data = '') {
+    super(4, '#cdata-section');
+    this._data = String(data ?? '');
+  }
+  get data() { return this._data; }
+  set data(value) {
+    const s = value == null ? '' : String(value);
+    if (s === this._data) return;
+    this._data = s;
+    this._enqueueDirty(DIRTY.TEXT);
+  }
+  get nodeValue() { return this._data; }
+  set nodeValue(v) { this.data = v; }
+  get length() { return this._data.length; }
+  cloneNode() {
+    const c = new VCDataSection(this._data);
+    c.ownerDocument = this.ownerDocument;
+    return c;
+  }
+}
+
 export class VComment extends VNode {
   constructor(data = '') {
     super(8, '#comment');
@@ -1163,6 +1224,80 @@ export class VElement extends VNode {
   }
   hasAttribute(name) { return this._attrs.has(this._attrKey(name)); }
   removeAttribute(name) { this._removeAttrRaw(name); }
+  get namespaceURI() { return this._svgNamespace ? _SVG_NS : _HTML_NS; }
+  set namespaceURI(_v) {}
+  get localName() {
+    const raw = String(this._tagCanonical || this._tagLower || '');
+    const ci = raw.indexOf(':');
+    return ci >= 0 ? raw.slice(ci + 1) : raw;
+  }
+  set localName(_v) {}
+  get prefix() {
+    const raw = String(this._tagCanonical || this._tagLower || '');
+    const ci = raw.indexOf(':');
+    return ci > 0 ? raw.slice(0, ci) : null;
+  }
+  set prefix(_v) {}
+  get content() {
+    if (this._tagLower !== 'template') return undefined;
+    if (this.ownerDocument && this._templateContent) {
+      this._templateContent.ownerDocument = this.ownerDocument;
+    }
+    if (!this._templateContent) {
+      const frag = new VFragment();
+      if (this.ownerDocument) frag.ownerDocument = this.ownerDocument;
+      const view = this;
+      Object.defineProperty(frag, 'childNodes', {
+        configurable: true,
+        get() { return view.childNodes; },
+        set(v) { view.childNodes = v; },
+      });
+      frag.querySelector = function (sel) { return queryOne(this, sel, false); };
+      frag.querySelectorAll = function (sel) { return queryAll(this, sel, false); };
+      frag.getElementsByTagName = function (tag) {
+        const t = String(tag).toUpperCase();
+        return makeNodeList(collectElements(this, false).filter((e) => t === '*' || String(e.tagName).toUpperCase() === t));
+      };
+      frag.getElementsByClassName = function (cls) {
+        const tokens = String(cls).trim().split(/\s+/).filter(Boolean);
+        if (!tokens.length) return makeNodeList([]);
+        return makeNodeList(collectElements(this, false).filter((e) => tokens.every((x) => e.classList.contains(x))));
+      };
+      this._templateContent = frag;
+    }
+    return this._templateContent;
+  }
+  set content(_v) {}
+  setAttributeNS(ns, qualifiedName, value) {
+    const q = qualifiedName == null ? '' : String(qualifiedName);
+    if (!q) throw new TypeError('setAttributeNS: qualifiedName must not be empty');
+    const n = ns == null ? '' : String(ns);
+    if (n === '' || n === _HTML_NS || (this._svgNamespace && n === _SVG_NS)) {
+      this.setAttribute(q, value == null ? '' : String(value));
+      return;
+    }
+    throw new TypeError(`setAttributeNS: foreign namespace "${n}" is not supported`);
+  }
+  getAttributeNS(ns, localName) {
+    const n = ns == null ? '' : String(ns);
+    if (n === '' || n === _HTML_NS || (this._svgNamespace && n === _SVG_NS)) {
+      return this.getAttribute(localName == null ? '' : String(localName));
+    }
+    return null;
+  }
+  hasAttributeNS(ns, localName) {
+    const n = ns == null ? '' : String(ns);
+    if (n === '' || n === _HTML_NS || (this._svgNamespace && n === _SVG_NS)) {
+      return this.hasAttribute(localName == null ? '' : String(localName));
+    }
+    return false;
+  }
+  removeAttributeNS(ns, localName) {
+    const n = ns == null ? '' : String(ns);
+    if (n === '' || n === _HTML_NS || (this._svgNamespace && n === _SVG_NS)) {
+      this.removeAttribute(localName == null ? '' : String(localName));
+    }
+  }
   toggleAttribute(name, force) {
     const key = this._attrKey(name);
     const has = this._attrs.has(key);
@@ -1220,6 +1355,18 @@ export class VElement extends VNode {
     return this.childNodes.map((c) => serializeNode(c)).join('');
   }
   set innerHTML(html) {
+    const _tpl = templateViewOf(this);
+    if (_tpl) {
+      const s2 = html == null ? '' : String(html);
+      const old2 = [..._tpl.childNodes];
+      for (const c of old2) _tpl._detachChild(c);
+      if (s2) {
+        const frag2 = parseHtmlFragment(s2, { ownerDocument: this.ownerDocument, contextElement: this });
+        for (const c of [...frag2.childNodes]) _tpl.appendChild(c);
+      }
+      this._enqueueDirty(DIRTY.CHILD_LIST | DIRTY.SUBTREE);
+      return;
+    }
     const s = html == null ? '' : String(html);
     const old = [...this.childNodes];
     for (const c of old) this._detachChild(c);
@@ -1379,6 +1526,27 @@ export class VElement extends VNode {
   }
   cloneNode(deep) {
     const copy = new VElement(this._tagLower, { svgNamespace: this._svgNamespace, fixed: this._svgFixed });
+    if (this._templateContent) {
+      const tfrag = new VFragment();
+      if (this.ownerDocument) tfrag.ownerDocument = this.ownerDocument;
+      Object.defineProperty(tfrag, 'childNodes', {
+        configurable: true,
+        get() { return copy.childNodes; },
+        set(v) { copy.childNodes = v; },
+      });
+      tfrag.querySelector = function (sel) { return queryOne(this, sel, false); };
+      tfrag.querySelectorAll = function (sel) { return queryAll(this, sel, false); };
+      tfrag.getElementsByTagName = function (tag) {
+        const t = String(tag).toUpperCase();
+        return makeNodeList(collectElements(this, false).filter((e) => t === '*' || String(e.tagName).toUpperCase() === t));
+      };
+      tfrag.getElementsByClassName = function (cls) {
+        const tokens = String(cls).trim().split(/\s+/).filter(Boolean);
+        if (!tokens.length) return makeNodeList([]);
+        return makeNodeList(collectElements(this, false).filter((e) => tokens.every((x) => e.classList.contains(x))));
+      };
+      copy._templateContent = tfrag;
+    }
     if (this._svgNamespace && this._tagCanonical) {
       copy._tagCanonical = this._tagCanonical;
       copy.tagName = this._tagCanonical;

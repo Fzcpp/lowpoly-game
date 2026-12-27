@@ -35,7 +35,7 @@
  * SelectorSyntaxError，合法但未实现的伪类不抛错并按不匹配处理）。
  */
 import { DIRTY, mergeDirtyMask } from '../air-contracts/index.mjs';
-import { VNode, VElement, VText, VComment, VFragment, adoptInto } from './nodes.mjs';
+import { VNode, VElement, VText, VComment, VFragment, VCDataSection, adoptInto } from './nodes.mjs';
 import { VEvent, EVENT_PHASE, installEventHandlerProperties } from './events.mjs';
 import { queryAll, queryOne, collectElements, makeNodeList } from './query.mjs';
 import { parseHtmlFragment } from './html-parser.mjs';
@@ -156,6 +156,11 @@ export class VirtualDocument extends VNode {
   }
   createComment(data) {
     const c = new VComment(data == null ? '' : String(data));
+    c.ownerDocument = this;
+    return c;
+  }
+  createCDATASection(data) {
+    const c = new VCDataSection(data == null ? '' : String(data));
     c.ownerDocument = this;
     return c;
   }
