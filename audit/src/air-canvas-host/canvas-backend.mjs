@@ -6,6 +6,19 @@
 // createHostCanvas(width, height, element) factory (or injected env / options.offscreenCanvasCtor /
 // options.documentRef). The 2D context is cached once per element; repeated getContext calls sync
 // element width/height attributes onto the host canvas and mark it dirty when dimensions change.
+//
+// Synchronous toDataURL support (M559): an OffscreenCanvas backing has no synchronous
+// toDataURL, so factory resolution prefers a real host canvas element when the injected
+// env exposes a document-like createElement (env.realDocument / env.document /
+// env.documentRef or options.documentRef) or an explicit createRealCanvas factory; the
+// OffscreenCanvas ctor and host createCanvas remain fallbacks. When a drawing already
+// landed on an OffscreenCanvas backing without toDataURL, toDataURL() copies pixels into
+// a lazily created real backing (via getImageData / putImageData, or drawImage when
+// getImageData is absent) and encodes there instead of failing. Only when neither the
+// backing nor any real-canvas factory can encode does toDataURL throw the structured
+// TO_DATA_URL_UNSUPPORTED error. options.preferOffscreen === true restores the legacy
+// OffscreenCanvas-first ordering; options.createRealCanvas(width, height, element)
+// supplies the real-canvas factory directly.
 
 import { CANVAS_HOST_ERROR_CODES as CODES, createCanvasHostError } from './errors.mjs';
 
@@ -166,14 +179,35 @@ function readAttrsMapLike(element) {
   return null;
 }
 
-function resolveFactoryFromEnv(env) {
+function makeDocumentCanvasFactory(doc) {
+  return (w, h) => {
+    const c = doc.createElement('canvas');
+    if (c && typeof c === 'object') {
+      c.width = w;
+      c.height = h;
+    }
+    return c;
+  };
+}
+
+function resolveFactoryFromEnv(env, opts = {}) {
   if (!env || typeof env !== 'object') return null;
 
   if (typeof env.createHostCanvas === 'function') {
     return (w, h, el) => env.createHostCanvas(w, h, el);
   }
-  if (typeof env.createCanvas === 'function') {
+  if (typeof opts.createRealCanvas === 'function') {
+    return (w, h, el) => opts.createRealCanvas(w, h, el);
+  }
+  if (typeof env.createRealCanvas === 'function') {
+    return (w, h, el) => env.createRealCanvas(w, h, el);
+  }
+  if (opts.preferOffscreen !== true && typeof env.createCanvas === 'function') {
     return (w, h, el) => env.createCanvas(w, h, el);
+  }
+  const doc = env.realDocument || env.document || env.documentRef;
+  if (opts.preferOffscreen !== true && doc && typeof doc.createElement === 'function') {
+    return makeDocumentCanvasFactory(doc);
   }
   if (typeof env.offscreenCanvasFactory === 'function') {
     return (w, h) => env.offscreenCanvasFactory(w, h);
@@ -183,16 +217,11 @@ function resolveFactoryFromEnv(env) {
   if (typeof OffscreenCtor === 'function') {
     return (w, h) => new OffscreenCtor(w, h);
   }
-  const doc = env.realDocument || env.document || env.documentRef;
   if (doc && typeof doc.createElement === 'function') {
-    return (w, h) => {
-      const c = doc.createElement('canvas');
-      if (c && typeof c === 'object') {
-        c.width = w;
-        c.height = h;
-      }
-      return c;
-    };
+    return makeDocumentCanvasFactory(doc);
+  }
+  if (opts.preferOffscreen !== true && typeof env.createCanvas === 'function') {
+    return (w, h, el) => env.createCanvas(w, h, el);
   }
   const host = env.host || env.platform || env.wx;
   if (host && typeof host.createCanvas === 'function') {
@@ -200,6 +229,28 @@ function resolveFactoryFromEnv(env) {
   }
   if (typeof host === 'object' && host !== null && typeof host.createOffscreenCanvas === 'function') {
     return (w, h) => host.createOffscreenCanvas({ type: '2d', width: w, height: h });
+  }
+  return null;
+}
+
+// Resolve a factory that can mint a real canvas element (synchronous toDataURL) from
+// the injected options/env, or null when the host only offers OffscreenCanvas-shaped
+// factories. Used as the toDataURL encode fallback when the drawing backing itself
+// has no synchronous encoder.
+function resolveRealCanvasFactory(opts, env) {
+  if (typeof opts.createRealCanvas === 'function') {
+    return (w, h, el) => opts.createRealCanvas(w, h, el);
+  }
+  if (env && typeof env.createRealCanvas === 'function') {
+    return (w, h, el) => env.createRealCanvas(w, h, el);
+  }
+  const doc = (env && (env.realDocument || env.document || env.documentRef))
+    || (opts.documentRef && typeof opts.documentRef.createElement === 'function' ? opts.documentRef : null);
+  if (doc && typeof doc.createElement === 'function') {
+    return makeDocumentCanvasFactory(doc);
+  }
+  if (env && typeof env.createCanvas === 'function') {
+    return (w, h, el) => env.createCanvas(w, h, el);
   }
   return null;
 }
@@ -234,20 +285,14 @@ export function createCanvasBackend(options = {}) {
   const env = opts.env && typeof opts.env === 'object' ? opts.env : null;
   const injectedFactory = typeof opts.createHostCanvas === 'function'
     ? opts.createHostCanvas
-    : resolveFactoryFromEnv(env)
+    : resolveFactoryFromEnv(env, opts)
       || (opts.offscreenCanvasCtor && typeof opts.offscreenCanvasCtor === 'function'
         ? (w, h) => new opts.offscreenCanvasCtor(w, h)
         : null)
       || (opts.documentRef && typeof opts.documentRef.createElement === 'function'
-        ? (w, h) => {
-          const c = opts.documentRef.createElement('canvas');
-          if (c) {
-            c.width = w;
-            c.height = h;
-          }
-          return c;
-        }
+        ? makeDocumentCanvasFactory(opts.documentRef)
         : null);
+  const realCanvasFactory = resolveRealCanvasFactory(opts, env);
 
   const getWebGL2 = resolveWebGL2Getter(opts);
   const wrapContexts = opts.wrapContexts !== false;
@@ -266,6 +311,7 @@ export function createCanvasBackend(options = {}) {
   let webgl2Requests = 0;
   let webgl2Passthroughs = 0;
   let toDataURLCalls = 0;
+  let toDataURLFallbackEncodes = 0;
   let unsupportedKindRequests = 0;
   let errors = 0;
   let disposed = false;
@@ -296,6 +342,7 @@ export function createCanvasBackend(options = {}) {
         height: 0,
         sizeInitialized: false,
         directHostCanvas: false,
+        encodeCanvas: null,
       };
       records.set(element, rec);
       allRecords.add(rec);
@@ -590,6 +637,8 @@ export function createCanvasBackend(options = {}) {
     const hostCanvas = ensureHostCanvas(targetRec, width, height, 'toDataURL');
 
     if (typeof hostCanvas.toDataURL !== 'function') {
+      const encoded = tryEncodeViaRealBacking(targetRec, hostCanvas, mime, quality);
+      if (encoded !== null && encoded !== undefined) return encoded;
       if (typeof hostCanvas.convertToBlob === 'function' && opts.asyncToDataURL !== true) {
         errors += 1;
         throw createCanvasHostError(
@@ -622,6 +671,64 @@ export function createCanvasBackend(options = {}) {
         { mime, quality: quality === undefined ? null : quality },
         err,
       );
+    }
+  }
+
+  // Copy the (possibly OffscreenCanvas) drawing backing into a lazily created real
+  // canvas and encode there. Returns null when no real-canvas factory is available,
+  // the minted canvas still lacks toDataURL, or the pixel copy itself fails — the
+  // caller then raises the structured TO_DATA_URL_UNSUPPORTED error as before.
+  function tryEncodeViaRealBacking(rec, hostCanvas, mime, quality) {
+    if (typeof realCanvasFactory !== 'function') return null;
+    const width = Math.max(1, Math.round(readBackingDimension(hostCanvas, 'width') > 0
+      ? readBackingDimension(hostCanvas, 'width')
+      : rec.width));
+    const height = Math.max(1, Math.round(readBackingDimension(hostCanvas, 'height') > 0
+      ? readBackingDimension(hostCanvas, 'height')
+      : rec.height));
+
+    let encodeCanvas = rec.encodeCanvas;
+    if (!encodeCanvas || typeof encodeCanvas.toDataURL !== 'function') {
+      let minted = null;
+      try {
+        minted = realCanvasFactory(width, height, rec.element);
+      } catch {
+        return null;
+      }
+      if (!isHostCanvasLike(minted) || typeof minted.toDataURL !== 'function') return null;
+      encodeCanvas = minted;
+      rec.encodeCanvas = minted;
+    }
+
+    if (readBackingDimension(encodeCanvas, 'width') !== width
+      || readBackingDimension(encodeCanvas, 'height') !== height) {
+      try {
+        encodeCanvas.width = width;
+        encodeCanvas.height = height;
+      } catch {
+        return null;
+      }
+    }
+
+    try {
+      const sourceCtx = rec.rawContext2d || null;
+      let encodeCtx = null;
+      if (typeof encodeCanvas.getContext === 'function') {
+        encodeCtx = encodeCanvas.getContext('2d');
+      }
+      if (encodeCtx && sourceCtx && typeof sourceCtx.getImageData === 'function'
+        && typeof encodeCtx.putImageData === 'function') {
+        const pixels = sourceCtx.getImageData(0, 0, width, height);
+        encodeCtx.putImageData(pixels, 0, 0);
+      } else if (encodeCtx && typeof encodeCtx.drawImage === 'function') {
+        encodeCtx.drawImage(hostCanvas, 0, 0);
+      } else {
+        return null;
+      }
+      toDataURLFallbackEncodes += 1;
+      return quality === undefined ? encodeCanvas.toDataURL(mime) : encodeCanvas.toDataURL(mime, quality);
+    } catch {
+      return null;
     }
   }
 
@@ -733,6 +840,7 @@ export function createCanvasBackend(options = {}) {
       webgl2Passthroughs,
       unsupportedKindRequests,
       toDataURLCalls,
+      toDataURLFallbackEncodes,
       errors,
       disposed,
     };
