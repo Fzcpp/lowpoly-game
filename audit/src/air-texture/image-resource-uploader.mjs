@@ -69,7 +69,12 @@ function positiveIntOrNull(value) {
 function binaryBytes(value) {
   if (value instanceof Uint8Array || value instanceof Uint8ClampedArray) return value;
   if (value instanceof ArrayBuffer) return new Uint8Array(value);
-  if (ArrayBuffer.isView(value)) return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+  // Other typed-array views (Float32Array, Uint16Array, DataView, ...) are
+  // passed through unchanged so the texture manager applies its own
+  // data-type validation (ERR_AIR_TEXTURE_DATA_TYPE for non-Uint8 views in
+  // rgba8) instead of the uploader silently reinterpreting their raw
+  // backing bytes as pixel data.
+  if (ArrayBuffer.isView(value)) return value;
   return null;
 }
 
@@ -254,6 +259,15 @@ export function createImageResourceUploader(options = {}) {
     dropEntry(entry);
   }
 
+  function missingDecodedError(src) {
+    return structuredError(
+      Error,
+      'ERR_AIR_TEXTURE_IMAGE_MISSING',
+      `createImageResourceUploader: no decoded image for src "${src}" in the doc image cache`,
+      { src },
+    );
+  }
+
   function uploadEntry(src, rawEntry, manager, sourceOrigin) {
     const normalized = normalizeDecoded(src, rawEntry);
     if (!normalized) {
@@ -357,11 +371,16 @@ export function createImageResourceUploader(options = {}) {
 
   function decodedForImg(img) {
     if (!doc || !isObjectLike(img)) return null;
+    // img._decodedImage is checked before getDecodedImageFor: a real
+    // VirtualDocument returns img._decodedImage first from inside
+    // getDecodedImageFor, so asking the doc first would mislabel a
+    // node-carried decoded image as doc-cache-sourced (and a later sync
+    // would prune it even though the src never entered the doc cache).
+    if (isObjectLike(img) && img._decodedImage) return img._decodedImage;
     if (typeof doc.getDecodedImageFor === 'function') {
       const decoded = doc.getDecodedImageFor(img);
       if (decoded) return decoded;
     }
-    if (isObjectLike(img) && img._decodedImage) return img._decodedImage;
     const src = srcOfImg(img);
     if (src) {
       const decoded = decodeFromDoc(src);
@@ -430,21 +449,25 @@ export function createImageResourceUploader(options = {}) {
       return { src, decoded: decodeFromDoc(src), origin: 'doc' };
     }
     const img = srcOrImg;
-    // getDecodedImageFor is tried first (it already encodes doc lookup by src);
-    // then img._decodedImage; then a by-src doc lookup. Origin is doc-sourced
-    // only when the bytes came from the doc cache/getters.
+    // img._decodedImage is tried before getDecodedImageFor: a real
+    // VirtualDocument's getDecodedImageFor returns img._decodedImage first,
+    // so the doc-first order would label a node-local decoded image as
+    // doc-sourced, and syncFromDoc would then release it when the src is
+    // absent from the doc image cache. Origin is doc-sourced only when the
+    // bytes actually came from the doc cache/getters (getDecodedImageFor
+    // by-src lookup or decodeFromDoc).
     if (doc) {
+      if (isObjectLike(img) && img._decodedImage) {
+        const decoded = img._decodedImage;
+        const src = srcOfImg(img) || (isObjectLike(decoded) && decoded.src != null ? String(decoded.src) : '');
+        return { src, decoded, origin: 'explicit' };
+      }
       if (typeof doc.getDecodedImageFor === 'function') {
         const decoded = doc.getDecodedImageFor(img);
         if (decoded) {
           const src = srcOfImg(img) || (isObjectLike(decoded) && decoded.src != null ? String(decoded.src) : '');
           return { src, decoded, origin: 'doc' };
         }
-      }
-      if (isObjectLike(img) && img._decodedImage) {
-        const decoded = img._decodedImage;
-        const src = srcOfImg(img) || (isObjectLike(decoded) && decoded.src != null ? String(decoded.src) : '');
-        return { src, decoded, origin: 'explicit' };
       }
       const src = srcOfImg(img);
       const decoded = src ? decodeFromDoc(src) : null;
@@ -506,12 +529,10 @@ export function createImageResourceUploader(options = {}) {
         ));
       }
       if (!decoded) {
-        throw recordError(src, structuredError(
-          Error,
-          'ERR_AIR_TEXTURE_IMAGE_MISSING',
-          `createImageResourceUploader.upload: no decoded image for src "${src}" in the doc image cache`,
-          { src },
-        ));
+        // Fail closed: a missing doc entry must not leave a stale published
+        // texture serving render-plan quads for this src.
+        failClosed(entries.get(src));
+        throw recordError(src, missingDecodedError(src));
       }
       const manager = ensureTextureManager();
       return uploadEntry(src, decoded, manager, resolved.origin);
@@ -542,7 +563,13 @@ export function createImageResourceUploader(options = {}) {
       }
       for (const src of srcs) {
         const decoded = decodeFromDoc(src);
-        if (!decoded) continue;
+        if (!decoded) {
+          // Cached src whose value turned falsy (key still enumerated):
+          // fail closed so no stale texture stays published for it.
+          failClosed(entries.get(src));
+          recordError(src, missingDecodedError(src));
+          continue;
+        }
         try {
           const manager = ensureTextureManager();
           const resource = uploadEntry(src, decoded, manager, 'doc');
