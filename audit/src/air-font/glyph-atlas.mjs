@@ -146,7 +146,9 @@ function fontFields(font) {
     : (f.fontFamily !== undefined && f.fontFamily !== null && f.fontFamily !== '' ? f.fontFamily : 'font');
   const family = String(rawFamily);
   const weight = normalizeAtlasWeight(f.weight);
-  const style = typeof f.style === 'string' && f.style.trim() ? f.style.trim().toLowerCase() : 'normal';
+  const style = typeof f.style === 'string' && f.style.trim()
+    ? f.style.trim().toLowerCase().split(/\s+/)[0]
+    : 'normal';
   const sizeNum = f.sizePx !== undefined ? Number(f.sizePx) : (f.fontSizePx !== undefined ? Number(f.fontSizePx) : 16);
   const sizePx = Number.isFinite(sizeNum) && sizeNum > 0 ? sizeNum : 16;
   return { family, weight, style, sizePx };
@@ -519,7 +521,10 @@ export function createGlyphAtlas(options = {}) {
     lastError = null;
 
     const existing = glyphs.get(glyph.key);
-    if (existing) return publicGlyphInfo(existing);
+    if (existing) {
+      existing.lastUsed = ++clock;
+      return publicGlyphInfo(existing);
+    }
 
     // 0x0 空字形（如空格）不占图集像素，放在页首 0,0 大小为 0 的 UV 区间
     if (width === 0 || height === 0) {
@@ -571,7 +576,10 @@ export function createGlyphAtlas(options = {}) {
   }
 
   function hasGlyph(key) {
-    return lookupRecord(key) !== null;
+    const rec = lookupRecord(key);
+    if (!rec) return false;
+    rec.lastUsed = ++clock;
+    return true;
   }
 
   function getPages() {

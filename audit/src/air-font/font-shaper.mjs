@@ -401,7 +401,9 @@ function normalizeWeight(weight) {
 }
 
 function normalizeStyle(style) {
-  return typeof style === 'string' && style.trim() ? style.trim().toLowerCase() : 'normal';
+  return typeof style === 'string' && style.trim()
+    ? style.trim().toLowerCase().split(/\s+/)[0]
+    : 'normal';
 }
 
 // CSS Fonts 样式偏好序：请求样式最优先，其余斜体类互为次选、normal 兜底（与 air-font-stack 同口径）。
