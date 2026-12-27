@@ -140,11 +140,15 @@ scope 内聚焦测试（探针测试钉住缺口行为），P0 修复以 finding
 
 ## 5. 验证（本轮实跑）
 
-- `node --test test/air-style/m734-random-dice-colormix.test.mjs`（新增，scope 内）：
-  钉住当前缺口行为（parseColor/color-mix=null、含色混合 box-shadow=null、纯色对照正常、
+- `node --test out/m734-random-dice-audit/m734-random-dice-colormix.test.mjs`
+  （新增，scope 内；在 `audit/` 下执行）：5/5 pass, exit 0。钉住当前缺口行为
+  （parseColor/color-mix=null、含色混合 box-shadow=null、纯色对照正常、
   M2 轨迹披露存在）。实现 P0 后该测试应翻红并改写为正向断言
   （mutation teeth：探针断言的是现行行为，修复即转红，正是预期信号）。
-- 定向套件：`node --test test/air-style/*.test.mjs` 实跑结果见交付记录；
-  `node --test test/smoke.test.mjs` 一并复跑。
+  游戏 CSS 经 `AUDIT_GAMES_ROOT`/`TYPORA_GAMES_ROOT` 环境根或仓相对路径定位
+  （无硬编码绝对路径；外部根缺失时 `t.skip` 明示）。
+- 定向套件（三组分开跑、各自独立计数，不是一次合并 glob 运行）：
+  `node --test test/air-style/*.test.mjs` 350/350 exit 0；
+  `node --test test/smoke.test.mjs` 6/6 exit 0；pin 测试 5/5 exit 0。
 - 诚实边界：无 Chrome、无像素结论；`(windowValid=false, perfClaim=false)`；
   性能数字零主张。GLB 字节面（20 模型）不属本轮静态范围，归 wx 包门既有报告。

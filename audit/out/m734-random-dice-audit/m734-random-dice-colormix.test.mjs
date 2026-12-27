@@ -1,11 +1,14 @@
 // M734: pin the current color-mix gap that random-dice main-menu CSS hits.
+// Lives under audit/out/m734-random-dice-audit/ (this mission's scope);
+// run with: node --test out/m734-random-dice-audit/m734-random-dice-colormix.test.mjs
 // These assertions describe TODAY's behavior (parseColor returns null for
 // color-mix outside gradient stops). When the P0 fix lands in air-style
 // `parseColor`, this file must flip to positive assertions — that red->green
 // flip is the intended signal, not a regression.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readFileSync, existsSync } from 'node:fs';
+import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseColor, parseShadowList, parseGradient } from '../../src/air-style/values.mjs';
 
@@ -54,13 +57,41 @@ test('M734 text-shadow (floater shape) still parses', () => {
   assert.ok(layers && layers.length === 2, 'two layers');
 });
 
-test('M734 random-dice menu CSS actually uses the gapped forms (fixture link)', () => {
-  let css;
-  try {
-    css = readFileSync(new URL('../../../../../games/random-dice/styles/game.css', import.meta.url), 'utf8');
-  } catch {
-    css = readFileSync('D:/Projects2027/lowpoly-game/games/random-dice/styles/game.css', 'utf8');
+// game.css is outside this repo (games/random-dice submodule). Resolve it
+// without hardcoded absolute paths, in order:
+//   1. AUDIT_GAMES_ROOT / TYPORA_GAMES_ROOT env root (audit/AGENTS.md §1,
+//      README §7) — points at the `games` dir containing `random-dice/`.
+//   2. Repo-relative: this file sits at
+//      <repo>/audit/out/m734-random-dice-audit/, so games/ is 3 levels up
+//      (out/ -> audit/ -> repo root). Verified against import.meta.url
+//      resolution: '../'x3 lands at <repo>/games/...
+// Returns the first candidate that exists, or null when neither resolves
+// (fresh clone without initialized submodule / no env root) — caller skips
+// with an explicit message instead of failing on a missing sibling tree.
+function resolveGameCss() {
+  const rel = ['random-dice', 'styles', 'game.css'];
+  const envRoots = [process.env.AUDIT_GAMES_ROOT, process.env.TYPORA_GAMES_ROOT].filter(Boolean);
+  for (const root of envRoots) {
+    const candidate = path.join(root, ...rel);
+    if (existsSync(candidate)) return candidate;
   }
+  const relative = path.join(
+    path.dirname(fileURLToPath(import.meta.url)),
+    '..', '..', '..', 'games', ...rel,
+  );
+  return existsSync(relative) ? relative : null;
+}
+
+test('M734 random-dice menu CSS actually uses the gapped forms (fixture link)', (t) => {
+  const cssPath = resolveGameCss();
+  if (!cssPath) {
+    t.skip(
+      'games/random-dice/styles/game.css not found: init the submodule in this ' +
+      'checkout, or set AUDIT_GAMES_ROOT (or TYPORA_GAMES_ROOT) to the games dir',
+    );
+    return;
+  }
+  let css = readFileSync(cssPath, 'utf8');
   css = css.replace(/\r\n?/g, '\n');
   const menuCss = css.slice(css.indexOf('.screen.menu'), css.indexOf('.panel {'));
   const mixes = menuCss.match(/color-mix\(/g) || [];
@@ -69,5 +100,4 @@ test('M734 random-dice menu CSS actually uses the gapped forms (fixture link)', 
   assert.match(css, /color-mix\(in srgb, var\(--cyan\) 42%/, 'menu button border color-mix present');
   assert.match(css, /box-shadow:[^;]*color-mix/, 'a box-shadow carries color-mix (die-logo)');
   assert.equal((css.match(/color-mix\(/g) || []).length, 29, '29 color-mix sites total');
-  void fileURLToPath;
 });
