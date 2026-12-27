@@ -990,3 +990,430 @@ test('P1-1 r2: negative letterSpacing keeps selecting the last fitting opportuni
   assert.equal(r.lines[0].width, 2);
   assertGlyphInvariants(r, '你好abc');
 });
+
+// ---------- M569：CJK 禁则（kinsoku）与 letter-spacing / word-spacing ----------
+
+function layoutWithFake(text, options = {}) {
+  return layoutText({
+    text,
+    font: { sizePx: 16 },
+    lineHeightPx: 20,
+    metricsProvider: makeFakeProvider(),
+    ...options,
+  });
+}
+
+test('M569 wordSpacing adds extra advance to U+0020 spaces only (Latin and CJK)', () => {
+  const latin = layoutWithFake('a b', { wordSpacing: 3 });
+  assert.equal(latin.wordSpacing, 3);
+  assert.equal(latin.letterSpacing, 0);
+  assert.deepEqual(latin.lines[0].glyphs.map((g) => g.advancePx), [10, 7, 10]);
+  assert.deepEqual(latin.lines[0].glyphs.map((g) => g.x), [0, 10, 17]);
+  assert.equal(latin.lines[0].width, 27);
+  assert.equal(latin.rect.width, 27);
+  assertGlyphInvariants(latin, 'wordSpacing latin');
+
+  const cjk = layoutWithFake('你 好', { wordSpacing: 3 });
+  assert.deepEqual(cjk.lines[0].glyphs.map((g) => g.advancePx), [16, 7, 16]);
+  assert.deepEqual(cjk.lines[0].glyphs.map((g) => g.x), [0, 16, 23]);
+  assert.equal(cjk.lines[0].width, 39);
+  assertGlyphInvariants(cjk, 'wordSpacing cjk');
+
+  const noSpace = layoutWithFake('你好', { wordSpacing: 3 });
+  assert.deepEqual(noSpace.lines[0].glyphs.map((g) => g.advancePx), [16, 16]);
+  assert.equal(noSpace.lines[0].width, 32);
+  assertGlyphInvariants(noSpace, 'wordSpacing no space');
+});
+
+test('M569 wordSpacing applies to preserved spaces in pre / pre-wrap and trims spaces in normal', () => {
+  for (const ws of ['pre', 'pre-wrap']) {
+    const r = layoutWithFake(' a ', { whiteSpace: ws, wordSpacing: 5 });
+    assert.equal(r.lines.length, 1, ws);
+    assert.equal(r.lines[0].text, ' a ', ws);
+    assert.deepEqual(r.lines[0].glyphs.map((g) => g.advancePx), [9, 10, 9], ws);
+    assert.deepEqual(r.lines[0].glyphs.map((g) => g.x), [0, 9, 19], ws);
+    assert.equal(r.lines[0].width, 28, ws);
+    assertGlyphInvariants(r, `wordSpacing ${ws}`);
+  }
+  const normal = layoutWithFake(' a ', { whiteSpace: 'normal', wordSpacing: 5 });
+  assert.equal(normal.lines.length, 1);
+  assert.equal(normal.lines[0].text, 'a');
+  assert.equal(normal.lines[0].width, 10);
+  assertGlyphInvariants(normal, 'wordSpacing normal');
+});
+
+test('M569 wordSpacing does not apply to preserved tabs or the ideographic space U+3000', () => {
+  const preWrap = layoutWithFake('a\tb', { whiteSpace: 'pre-wrap', wordSpacing: 5 });
+  assert.equal(preWrap.lines[0].text, 'a\tb');
+  assert.deepEqual(preWrap.lines[0].glyphs.map((g) => g.advancePx), [10, 10, 10]);
+  assert.equal(preWrap.lines[0].width, 30);
+  assertGlyphInvariants(preWrap, 'pre-wrap tab wordSpacing');
+
+  const pre = layoutWithFake('a\tb', { whiteSpace: 'pre', wordSpacing: 5 });
+  assert.equal(pre.lines[0].text, 'a\tb');
+  assert.deepEqual(pre.lines[0].glyphs.map((g) => g.advancePx), [10, 10, 10]);
+  assertGlyphInvariants(pre, 'pre tab wordSpacing');
+
+  const normal = layoutWithFake('a\tb', { whiteSpace: 'normal', wordSpacing: 5 });
+  assert.equal(normal.lines[0].text, 'a b');
+  assert.deepEqual(normal.lines[0].glyphs.map((g) => g.advancePx), [10, 9, 10]);
+  assert.equal(normal.lines[0].width, 29);
+  assertGlyphInvariants(normal, 'normal tab folded wordSpacing');
+
+  const ideographic = layoutWithFake('你\u3000好', { wordSpacing: 5 });
+  assert.deepEqual(ideographic.lines[0].glyphs.map((g) => g.advancePx), [16, 16, 16]);
+  assert.equal(ideographic.lines[0].width, 48);
+  assertGlyphInvariants(ideographic, 'ideographic space wordSpacing');
+});
+
+test('M569 wordSpacing parses CSS px / em / % / normal strings and negative values', () => {
+  const cases = [
+    ['2px', 2],
+    ['0.5em', 8],
+    ['50%', 8],
+    ['normal', 0],
+    ['NORMAL', 0],
+    ['bogus', 0],
+    [-2, -2],
+    [' -1.5px ', -1.5],
+    [3, 3],
+  ];
+  for (const [value, expectedExtra] of cases) {
+    const r = layoutWithFake('a b', { wordSpacing: value });
+    const label = `wordSpacing ${JSON.stringify(value)}`;
+    approx(r.wordSpacing, expectedExtra, 1e-9, label);
+    approx(r.lines[0].glyphs[1].advancePx, 4 + expectedExtra, 1e-9, `${label} space advance`);
+    assert.deepEqual(r.lines[0].glyphs.map((g) => g.codePoint), [97, 32, 98], label);
+    approx(r.lines[0].width, 24 + expectedExtra, 1e-9, `${label} width`);
+    assertGlyphInvariants(r, label);
+  }
+});
+
+test('M569 wordSpacing shifts wrap points while line widths follow measured advances', () => {
+  const base = layoutWithFake('a b c', { maxWidth: 27 });
+  assert.deepEqual(base.lines.map((l) => l.text), ['a b', 'c']);
+  assert.deepEqual(base.lines.map((l) => l.width), [24, 10]);
+
+  const spaced = layoutWithFake('a b c', { maxWidth: 27, wordSpacing: 4 });
+  assert.deepEqual(spaced.lines.map((l) => l.text), ['a', 'b', 'c']);
+  assert.deepEqual(spaced.lines.map((l) => l.width), [10, 10, 10]);
+  assertGlyphInvariants(spaced, 'wordSpacing wrap');
+
+  const tight = layoutWithFake('a b c d', { maxWidth: 50 });
+  assert.deepEqual(tight.lines.map((l) => l.text), ['a b c', 'd']);
+  assert.deepEqual(tight.lines.map((l) => l.width), [38, 10]);
+
+  const loosened = layoutWithFake('a b c d', { maxWidth: 50, wordSpacing: -2 });
+  assert.deepEqual(loosened.lines.map((l) => l.text), ['a b c d']);
+  assert.equal(loosened.lines[0].width, 46);
+  assert.equal(loosened.lines[0].glyphs[1].advancePx, 2);
+  assertGlyphInvariants(loosened, 'negative wordSpacing wrap');
+});
+
+test('M569 wordSpacing respects nowrap and hard breaks without changing line structure', () => {
+  const nowrap = layoutWithFake('a b c', { whiteSpace: 'nowrap', maxWidth: 10, wordSpacing: 3 });
+  assert.equal(nowrap.lines.length, 1);
+  assert.equal(nowrap.lines[0].text, 'a b c');
+  assert.equal(nowrap.lines[0].width, 44); // 30 + 2*4 + 2*3
+  assert.deepEqual(nowrap.lines[0].glyphs.map((g) => g.advancePx), [10, 7, 10, 7, 10]);
+  assertGlyphInvariants(nowrap, 'nowrap wordSpacing');
+
+  const hard = layoutWithFake('a b\nc d', { whiteSpace: 'pre-line', maxWidth: 100, wordSpacing: 3 });
+  assert.deepEqual(hard.lines.map((l) => l.text), ['a b', 'c d']);
+  assert.deepEqual(hard.lines.map((l) => l.width), [27, 27]);
+  assertGlyphInvariants(hard, 'hard break wordSpacing');
+});
+
+test('M569 wordSpacing combines with letterSpacing and space edge kerning', () => {
+  const provider = makeFakeProvider({ kern: (a, b) => (a === 32 ? -1 : (b === 32 ? 0.5 : 0)) });
+  const r = layoutText({
+    text: 'a b',
+    font: { sizePx: 16 },
+    letterSpacing: 2,
+    wordSpacing: 3,
+    metricsProvider: provider,
+  });
+  assert.equal(r.letterSpacing, 2);
+  assert.equal(r.wordSpacing, 3);
+  // a: 10 + letterSpacing 2 = 12；space: 4 + kern(a, space)=0.5 + letterSpacing 2 + wordSpacing 3 = 9.5；
+  // b: 10 + kern(space, b)=-1 + letterSpacing 2 = 11（wordSpacing 不叠加到非空格）。
+  assert.deepEqual(r.lines[0].glyphs.map((g) => g.advancePx), [12, 9.5, 11]);
+  assert.deepEqual(r.lines[0].glyphs.map((g) => g.x), [0, 12, 21.5]);
+  assert.equal(r.lines[0].width, 32.5);
+  assertGlyphInvariants(r, 'wordSpacing + letterSpacing + kern');
+});
+
+test('M569 negative wordSpacing keeps later non-monotonic opportunities (early-exit guard)', () => {
+  const r = layoutWithFake('你好 世界', { maxWidth: 22, wordSpacing: -30 });
+  assert.deepEqual(r.lines.map((l) => l.text), ['你好 世', '界']);
+  assert.deepEqual(r.lines.map((l) => l.width), [22, 16]);
+  assert.equal(r.lines[0].glyphs[2].advancePx, -26);
+  assertGlyphInvariants(r, 'negative wordSpacing guard');
+});
+
+test('M569 letterSpacing applies after every CJK char and shifts CJK wrap points', () => {
+  const cjk = layoutWithFake('中文', { letterSpacing: 2 });
+  assert.equal(cjk.letterSpacing, 2);
+  assert.deepEqual(cjk.lines[0].glyphs.map((g) => g.advancePx), [18, 18]);
+  assert.deepEqual(cjk.lines[0].glyphs.map((g) => g.x), [0, 18]);
+  assert.equal(cjk.lines[0].width, 36);
+  assertGlyphInvariants(cjk, 'letterSpacing CJK');
+
+  const base = layoutWithFake('一二三', { maxWidth: 50 });
+  assert.deepEqual(base.lines.map((l) => l.text), ['一二三']);
+  assert.equal(base.lines[0].width, 48);
+
+  const spaced = layoutWithFake('一二三', { maxWidth: 50, letterSpacing: 2 });
+  assert.deepEqual(spaced.lines.map((l) => l.text), ['一二', '三']);
+  assert.deepEqual(spaced.lines.map((l) => l.width), [36, 18]);
+  assert.equal(spaced.lines[0].glyphs[1].advancePx, 18);
+  assert.equal(spaced.lines[1].glyphs[0].advancePx, 18);
+  assertGlyphInvariants(spaced, 'letterSpacing CJK wrap');
+});
+
+test('M569 letterSpacing parses px / em / % / normal / negative strings', () => {
+  const cases = [
+    ['2px', 2],
+    ['0.1em', 1.6],
+    ['50%', 8],
+    ['normal', 0],
+    ['NORMAL', 0],
+    ['bogus', 0],
+    [-2, -2],
+    [' -1.5px ', -1.5],
+    [2, 2],
+  ];
+  for (const [value, expectedExtra] of cases) {
+    const r = layoutWithFake('中', { letterSpacing: value });
+    const label = `letterSpacing ${JSON.stringify(value)}`;
+    approx(r.letterSpacing, expectedExtra, 1e-9, label);
+    approx(r.lines[0].glyphs[0].advancePx, 16 + expectedExtra, 1e-9, `${label} advance`);
+    approx(r.lines[0].width, 16 + expectedExtra, 1e-9, `${label} width`);
+  }
+});
+
+test('M569 kinsoku constants cover mission closing/opening punctuation and fullwidth bracket variants', () => {
+  const requiredStart = ['。', '，', '、', '；', '：', '？', '！', '）', '》', '」', '』', '】'];
+  const requiredEnd = ['（', '《', '「', '『', '【'];
+  for (const ch of requiredStart) {
+    const cp = ch.codePointAt(0);
+    assert.equal(isProhibitLineStart(cp), true, `${ch} must be line-start prohibited`);
+    assert.equal(isProhibitLineEnd(cp), false, `${ch} is closing, not line-end prohibited`);
+  }
+  for (const ch of requiredEnd) {
+    const cp = ch.codePointAt(0);
+    assert.equal(isProhibitLineEnd(cp), true, `${ch} must be line-end prohibited`);
+    assert.equal(isProhibitLineStart(cp), false, `${ch} is opening, not line-start prohibited`);
+  }
+  for (const ch of ['〉', '〕', '〗', '〙', '〛', '｝', '］', '｡', '｣']) {
+    assert.equal(isProhibitLineStart(ch.codePointAt(0)), true, `${ch} line-start variant`);
+  }
+  for (const ch of ['〈', '〔', '〖', '〘', '〚', '｛', '［', '｢']) {
+    assert.equal(isProhibitLineEnd(ch.codePointAt(0)), true, `${ch} line-end variant`);
+  }
+  for (const ch of ['a', '中']) {
+    const cp = ch.codePointAt(0);
+    assert.equal(isProhibitLineStart(cp), false, `${ch} not line-start prohibited`);
+    assert.equal(isProhibitLineEnd(cp), false, `${ch} not line-end prohibited`);
+  }
+  assert.equal(isProhibitLineStart('（'.codePointAt(0)), false);
+  assert.equal(isProhibitLineEnd('）'.codePointAt(0)), false);
+});
+
+test('M569 kinsoku pushes closing punctuation with the preceding line', () => {
+  const narrow = layoutWithFake('你好，世界', { maxWidth: 32 });
+  assert.deepEqual(narrow.lines.map((l) => l.text), ['你', '好，', '世界']);
+  assert.deepEqual(narrow.lines.map((l) => l.width), [16, 32, 32]);
+  for (let li = 1; li < narrow.lines.length; li += 1) {
+    assert.equal(isProhibitLineStart(narrow.lines[li].text.codePointAt(0)), false, `line ${li} starts prohibited`);
+  }
+  assertGlyphInvariants(narrow, 'push comma narrow');
+
+  const wide = layoutWithFake('你好，世界', { maxWidth: 48 });
+  assert.deepEqual(wide.lines.map((l) => l.text), ['你好，', '世界']);
+  assert.deepEqual(wide.lines.map((l) => l.width), [48, 32]);
+  assertGlyphInvariants(wide, 'push comma wide');
+
+  const run = layoutWithFake('你好，。！世界', { maxWidth: 32 });
+  assert.deepEqual(run.lines.map((l) => l.text), ['你', '好，。！', '世界']);
+  assert.deepEqual(run.lines.map((l) => l.width), [16, 64, 32]);
+  for (let li = 1; li < run.lines.length; li += 1) {
+    assert.equal(isProhibitLineStart(run.lines[li].text.codePointAt(0)), false, `line ${li} starts prohibited`);
+  }
+  assertGlyphInvariants(run, 'push punctuation run');
+});
+
+test('M569 kinsoku pulls opening punctuation to the next line', () => {
+  const single = layoutWithFake('字（字尾', { maxWidth: 32 });
+  assert.deepEqual(single.lines.map((l) => l.text), ['字', '（字', '尾']);
+  assert.deepEqual(single.lines.map((l) => l.width), [16, 32, 16]);
+  for (let li = 0; li < single.lines.length - 1; li += 1) {
+    const t = single.lines[li].text;
+    assert.equal(isProhibitLineEnd(t.codePointAt(t.length - 1)), false, `line ${li} ends opening: ${t}`);
+  }
+  assertGlyphInvariants(single, 'pull opening narrow');
+
+  const wider = layoutWithFake('字（字尾', { maxWidth: 48 });
+  assert.deepEqual(wider.lines.map((l) => l.text), ['字（字', '尾']);
+  assert.deepEqual(wider.lines.map((l) => l.width), [48, 16]);
+  assertGlyphInvariants(wider, 'pull opening wide');
+
+  const pair = layoutWithFake('字（【字尾', { maxWidth: 32 });
+  assert.deepEqual(pair.lines.map((l) => l.text), ['字', '（【字', '尾']);
+  assert.deepEqual(pair.lines.map((l) => l.width), [16, 48, 16]);
+  assertGlyphInvariants(pair, 'pull opening pair');
+});
+
+test('M569 kinsoku: trimmed space after an opening bracket is not a valid line-end break opportunity', () => {
+  const single = layoutWithFake('字（ 字', { maxWidth: 32 });
+  assert.deepEqual(single.lines.map((l) => l.text), ['字', '（ 字']);
+  assert.deepEqual(single.lines.map((l) => l.width), [16, 36]);
+  assert.equal(isProhibitLineEnd(single.lines[0].text.codePointAt(single.lines[0].text.length - 1)), false);
+  assertGlyphInvariants(single, 'opening space single');
+
+  const pair = layoutWithFake('甲（「 乙', { maxWidth: 48 });
+  assert.deepEqual(pair.lines.map((l) => l.text), ['甲', '（「 乙']);
+  assert.deepEqual(pair.lines.map((l) => l.width), [16, 52]);
+  assertGlyphInvariants(pair, 'opening space pair');
+
+  const withHardBreak = layoutWithFake('字（ 字\n下一段', { maxWidth: 32, whiteSpace: 'pre-line' });
+  assert.deepEqual(withHardBreak.lines.map((l) => l.text), ['字', '（ 字', '下一', '段']);
+  assert.deepEqual(withHardBreak.lines.map((l) => l.width), [16, 36, 32, 16]);
+  assertGlyphInvariants(withHardBreak, 'opening space hard break');
+});
+
+test('M569 kinsoku allows breaks after closing punctuation before Latin and keeps ASCII numbers intact', () => {
+  const mixed = layoutWithFake('你好，abc世界', { maxWidth: 36 });
+  assert.deepEqual(mixed.lines.map((l) => l.text), ['你', '好，', 'abc', '世界']);
+  assert.deepEqual(mixed.lines.map((l) => l.width), [16, 32, 30, 32]);
+  for (const line of mixed.lines) assert.ok(line.width <= 36 + 1e-6, `line ${JSON.stringify(line.text)} must fit within 36`);
+  assertGlyphInvariants(mixed, 'closing punctuation before Latin');
+
+  const period = layoutWithFake('你好。world', { maxWidth: 36 });
+  assert.deepEqual(period.lines.map((l) => l.text), ['你', '好。', 'world']);
+  assert.deepEqual(period.lines.map((l) => l.width), [16, 32, 50]);
+  assertGlyphInvariants(period, 'closing full stop before Latin');
+
+  const decimal = layoutWithFake('1.5', { maxWidth: 15 });
+  assert.deepEqual(decimal.lines.map((l) => l.text), ['1.5']);
+  assert.equal(decimal.lines[0].width, 30);
+  assertGlyphInvariants(decimal, 'decimal point');
+
+  const thousand = layoutWithFake('1,000', { maxWidth: 25 });
+  assert.deepEqual(thousand.lines.map((l) => l.text), ['1,000']);
+  assert.equal(thousand.lines[0].width, 50);
+  assertGlyphInvariants(thousand, 'thousands comma');
+});
+
+test('M569 kinsoku plus letter/word spacing stays consistent across whiteSpace modes', () => {
+  for (const ws of ['normal', 'pre-line', 'pre-wrap']) {
+    const r = layoutWithFake('你好 ，世界啊', { maxWidth: 36, whiteSpace: ws, letterSpacing: 1, wordSpacing: 2 });
+    assertGlyphInvariants(r, `kinsoku spacing ${ws}`);
+    assert.equal(stripWhitespace(r.lines.map((l) => l.text).join('')), stripWhitespace('你好 ，世界啊'), `${ws} preserves chars`);
+    for (let li = 1; li < r.lines.length; li += 1) {
+      const t = r.lines[li].text;
+      if (t.length > 0) assert.equal(isProhibitLineStart(t.codePointAt(0)), false, `${ws} line ${li} starts prohibited: ${JSON.stringify(t)}`);
+    }
+    for (const line of r.lines) {
+      for (const g of line.glyphs) {
+        const expectedAdvance = g.codePoint === 32 ? 4 + 1 + 2 : 16 + 1;
+        assert.equal(g.advancePx, expectedAdvance, `${ws} advance for ${JSON.stringify(g.char)}`);
+      }
+    }
+  }
+  const preWrap = layoutWithFake('你好 ，世界', { whiteSpace: 'pre-wrap', maxWidth: 36, letterSpacing: 1, wordSpacing: 2 });
+  assert.equal(preWrap.lines.map((l) => l.text).join(''), '你好 ，世界');
+  assert.deepEqual(preWrap.lines.map((l) => l.text), ['你', '好 ，', '世界']);
+  assertGlyphInvariants(preWrap, 'pre-wrap kinsoku preserves spaces');
+});
+
+test('M569 wordSpacing widens alignment boxes consistently for center text', () => {
+  const centered = layoutWithFake('a b', { maxWidth: 40, textAlign: 'center', wordSpacing: 4 });
+  assert.equal(centered.rect.width, 40);
+  assert.equal(centered.lines[0].width, 28);
+  assert.equal(centered.lines[0].x, 6);
+  assert.deepEqual(centered.lines[0].glyphs.map((g) => g.x), [6, 16, 24]);
+  assert.equal(centered.lines[0].glyphs[1].advancePx, 8);
+  assertGlyphInvariants(centered, 'center wordSpacing');
+});
+
+test('M569 omitted, zero, normal and invalid wordSpacing match legacy advances exactly', () => {
+  for (const options of [{}, { wordSpacing: 0 }, { wordSpacing: 'normal' }, { wordSpacing: 'not-a-length' }]) {
+    const r = layoutWithFake('a b 中', options);
+    assert.equal(r.wordSpacing, 0);
+    assert.equal(r.lines.length, 1);
+    assert.equal(r.lines[0].text, 'a b 中');
+    assert.deepEqual(r.lines[0].glyphs.map((g) => g.advancePx), [10, 4, 10, 4, 16]);
+    assert.equal(r.lines[0].width, 44);
+    assertGlyphInvariants(r, `legacy equivalence ${JSON.stringify(options)}`);
+  }
+});
+
+test('M569 kinsoku fuzz: no prohibited line start or opening line end under normal wrapping', () => {
+  const makeRng = (seed) => {
+    let a = seed >>> 0;
+    return () => {
+      a = (a + 0x6d2b79f5) >>> 0;
+      let t = a;
+      t = Math.imul(t ^ (t >>> 15), t | 1);
+      t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  };
+  const rng = makeRng(569569);
+  const alphabet = ['你', '好', '世', '界', '中', 'a', 'b', 'c', ' ', ' ', '，', '。', '、', '；', '：', '！', '？', '）', '》', '」', '』', '】', '（', '《', '「', '『', '【', '😀', 'é'];
+  const maxWidths = [8, 16, 24, 32, 48, 64];
+  const letterSpacings = [0, 1, -0.5, 2];
+  const wordSpacings = [0, 2, -1, 3];
+  const provider = makeFakeProvider();
+  for (const ws of ['normal', 'pre-line']) {
+    for (let iter = 0; iter < 500; iter += 1) {
+      const len = Math.floor(rng() * 34);
+      let text = '';
+      for (let k = 0; k < len; k += 1) text += alphabet[Math.floor(rng() * alphabet.length)];
+      const maxWidth = maxWidths[Math.floor(rng() * maxWidths.length)];
+      const letterSpacing = letterSpacings[Math.floor(rng() * letterSpacings.length)];
+      const wordSpacing = wordSpacings[Math.floor(rng() * wordSpacings.length)];
+      const r = layoutText({
+        text,
+        font: { sizePx: 16 },
+        whiteSpace: ws,
+        maxWidth,
+        letterSpacing,
+        wordSpacing,
+        lineHeightPx: 20,
+        metricsProvider: provider,
+      });
+      const label = `ws=${ws} iter=${iter} text=${JSON.stringify(text)} maxWidth=${maxWidth} ls=${letterSpacing} word=${wordSpacing}`;
+      assertGlyphInvariants(r, label);
+      assert.equal(stripWhitespace(r.lines.map((l) => l.text).join('')), stripWhitespace(text), `${label} preserves non-whitespace chars`);
+      for (let li = 0; li < r.lines.length; li += 1) {
+        const t = r.lines[li].text;
+        if (t.length === 0) continue;
+        if (li > 0) {
+          assert.equal(isProhibitLineStart(t.codePointAt(0)), false, `${label} line ${li} starts with prohibited punctuation: ${JSON.stringify(t)} all=${JSON.stringify(r.lines.map((l) => l.text))}`);
+        }
+        if (li < r.lines.length - 1) {
+          assert.equal(isProhibitLineEnd(t.codePointAt(t.length - 1)), false, `${label} line ${li} ends with opening punctuation: ${JSON.stringify(t)} all=${JSON.stringify(r.lines.map((l) => l.text))}`);
+        }
+      }
+    }
+  }
+});
+
+test('M569 kinsoku: trailing opening bracket at paragraph end stays on the final line', () => {
+  const fitted = layoutWithFake('字（', { maxWidth: 32 });
+  assert.deepEqual(fitted.lines.map((l) => l.text), ['字（']);
+  assert.equal(fitted.lines[0].width, 32);
+  assertGlyphInvariants(fitted, 'trailing opening fitted');
+
+  const wrapped = layoutWithFake('字（', { maxWidth: 16 });
+  assert.deepEqual(wrapped.lines.map((l) => l.text), ['字', '（']);
+  assert.deepEqual(wrapped.lines.map((l) => l.width), [16, 16]);
+  assertGlyphInvariants(wrapped, 'trailing opening wrapped');
+
+  const padded = layoutWithFake('字（ ', { maxWidth: 16, whiteSpace: 'normal' });
+  assert.deepEqual(padded.lines.map((l) => l.text), ['字', '（']);
+  assert.deepEqual(padded.lines.map((l) => l.width), [16, 16]);
+  assertGlyphInvariants(padded, 'trailing opening with trimmed space');
+});
