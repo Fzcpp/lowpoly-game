@@ -149,7 +149,7 @@ export function validateSideRecordContracts(overrides) {
     }
   }
   const boxList = Array.isArray(boxExtrasFields) ? boxExtrasFields : [];
-  for (const required of ['textStroke', 'animation', 'transition', 'fontStyle']) {
+  for (const required of ['textStroke', 'animation', 'transition', 'fontStyle', 'backgroundLayers']) {
     if (!boxList.includes(required)) errors.push(`BOX_EXTRAS_FIELDS must declare ${required}`);
   }
   if (transformOriginSlot !== 'transformOrigin' || boxList.includes(transformOriginSlot)) {

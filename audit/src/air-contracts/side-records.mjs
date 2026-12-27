@@ -14,11 +14,16 @@
  * 各 shape 与真实生产方的对应关系（本契约不改这些模块，只描述其现行输出）：
  * - textStroke：air-style resolver 的 buildTextStroke 产物，经
  *   StyleResolver#getBoxExtras 暴露为 BoxExtras.textStroke（仅在声明或继承
- *   生效时出现），当前无运行时消费者；颜色 fallback 为元素自身颜色。
- * - animation / transition（BoxExtras 字段）：resolver getBoxExtras 交付 winning
- *   声明的原文字符串或 null；air-runtime normalizeBoxExtras 只保留
- *   `typeof === 'string'` 的值（对象一律归一化为 null）。本契约在 BoxExtras 中
- *   只接受「字符串或 null」，与生产/消费两端一致。
+ *   生效时出现），经 normalizeBoxExtras/textStroke 消费者（M625）以数组色形
+ *   下发；颜色 fallback 为元素自身颜色。
+ * - animation / transition（BoxExtras 字段）：resolver getBoxExtras 交付
+ *   shorthand+longhand 级联后的序列化字符串或 null（M628）；air-runtime
+ *   normalizeBoxExtras 只保留 `typeof === 'string'` 的值（对象一律归一化为
+ *   null）。本契约在 BoxExtras 中只接受「字符串或 null」，与生产/消费两端一致。
+ * - backgroundLayers（BoxExtras 字段）：air-runtime normalizeBoxExtras 恒发
+ *   归一化后的图层数组或 null（resolver getBoxExtras 本身不发该字段，图层经
+ *   getBackgroundLayers/侧表单独交付）。元素形状由生产方负责，本契约仅声明
+ *   字段存在性（与 filter/clipPath 的浅校验同型）。
  * - fontStyle（BoxExtras 字段）：resolver getBoxExtras 恒发（非 null 记录内
  *   始终存在）parseFontStyle 的规范输出 'normal' | 'italic' | 'oblique'
  *   （`oblique <angle>` 归一化为 'oblique'，默认 'normal'，可继承）。
@@ -55,12 +60,14 @@
  * 诚实缺口（本任务不做，后续任务另立）：
  * - @keyframes 规则目前在 air-assembly css-text 的提取阶段被跳过并计数，
  *   本契约不新增 keyframes 字段，animation 只交付引用它的原文字符串。
- * - text-stroke 在 air-runtime 的 normalizeBoxExtras 中被丢弃（无字段），
- *   补消费者需改 air-runtime（不在 M588 scope）。
+ * - text-stroke 已由 air-runtime 消费（M625）：normalizeBoxExtras 保留
+ *   { width, color: [r,g,b,a] } 数组色形并挂到 normalized style / GLYPH
+ *   项；本契约同时接受 resolver 对象色形与归一化数组色形。
  * - 记录层加槽（stride 80→N）会打破冻结 ABI 与多处锁死断言，本契约只做旁路，
  *   不动 STYLE_U32 / STYLE_U32_KIND / writeStyleDefaults。
- * - 结构化 animation/transition 尚无生产方；它们与 BoxExtras 字符串形之间的
- *   转换规则不在本契约范围。
+ * - 结构化 animation/transition 已由 air-style 解析/级联产出
+ *   （parseAnimation*，getAnimationStyle）并序列化进 BoxExtras 字符串；
+ *   记录列表形（数组）不在本契约入口之列，调用方逐条校验。
  *
  * 健壮性保证：所有校验函数为纯函数，对任意输入都不抛错；只把
  * Object.prototype 或 null 原型对象视为记录（Map / Date / Set / class 实例
@@ -75,7 +82,7 @@ export const TEXT_STROKE_COLOR_FIELDS = Object.freeze(['r', 'g', 'b', 'a']);
 export const ANIMATION_FIELDS = Object.freeze(['name', 'duration', 'delay', 'timingFunction', 'iterationCount', 'direction', 'fillMode', 'playState']);
 export const TRANSITION_FIELDS = Object.freeze(['property', 'duration', 'delay', 'timingFunction']);
 export const FONT_STYLE_KEYWORDS = Object.freeze(['normal', 'italic', 'oblique']);
-export const BOX_EXTRAS_FIELDS = Object.freeze(['objectFit', 'objectPosition', 'clipPath', 'filter', 'backdropFilter', 'fontVariantNumeric', 'fontStyle', 'animation', 'transition', 'textStroke']);
+export const BOX_EXTRAS_FIELDS = Object.freeze(['objectFit', 'objectPosition', 'clipPath', 'filter', 'backdropFilter', 'fontVariantNumeric', 'fontStyle', 'animation', 'transition', 'textStroke', 'backgroundLayers']);
 export const TRANSFORM_ORIGIN_BOX_EXTRAS_FIELD = 'transformOrigin';
 export const TRANSFORM_ORIGIN_FIELDS = Object.freeze(['x', 'y']);
 
@@ -84,19 +91,19 @@ export const TEXT_STROKE_ABSENT = null;
 
 export const ANIMATION_DEFAULT = Object.freeze({
   name: null,
-  duration: null,
-  delay: null,
-  timingFunction: null,
-  iterationCount: null,
-  direction: null,
-  fillMode: null,
-  playState: null,
+  duration: 0,
+  delay: 0,
+  timingFunction: 'ease',
+  iterationCount: 1,
+  direction: 'normal',
+  fillMode: 'none',
+  playState: 'running',
 });
 export const TRANSITION_DEFAULT = Object.freeze({
-  property: null,
-  duration: null,
-  delay: null,
-  timingFunction: null,
+  property: 'all',
+  duration: 0,
+  delay: 0,
+  timingFunction: 'ease',
 });
 
 export const GRID_STYLE_FIELDS = Object.freeze([
@@ -129,7 +136,12 @@ export const ANIMATION_PLAY_STATE_KEYWORDS = Object.freeze(['running', 'paused']
 
 const ANIMATION_ACCEPTED_FIELDS = Object.freeze([...ANIMATION_FIELDS, 'property']);
 const CSS_PROPERTY_NAME_RE = /^(?:--[A-Za-z0-9_-]+|-?[A-Za-z][A-Za-z0-9-]*)$/;
+// Mirrors values.mjs CSS_IDENT_RE (animation-name grammar): optional leading
+// '-', then [A-Za-z_][A-Za-z0-9_-]*. Custom-property '--x' names are NOT
+// valid animation names in the producer.
+const ANIMATION_NAME_RE = /^-?[A-Za-z_][A-Za-z0-9_-]*$/;
 const NUMBER_TEXT_RE = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i;
+const LINEAR_STOP_RE = /^[+-]?(?:\d+\.?\d*|\.\d+)%?(?:\s+[+-]?(?:\d+\.?\d*|\.\d+)%?)?$/;
 
 export const GRID_TRACK_KIND_NAMES = Object.freeze(Object.fromEntries(
   Object.entries(GRID_TRACK_KIND).map(([name, value]) => [name.toLowerCase().replace(/_/g, '-'), value]),
@@ -281,8 +293,26 @@ function validateTextStrokeInner(record, strict) {
   const color = safeGet(record, 'color');
   if (!color.ok) {
     errors.push('textStroke.color could not be read');
+  } else if (safeIsArray(color.value)) {
+    // Normalized form (air-runtime normalizeTextStrokeRecord): [r, g, b] or
+    // [r, g, b, a] with alpha defaulting to 1; channels are clamped 0..1
+    // numbers by the producer, so anything outside that range is invalid.
+    const lenRes = safeGet(color.value, 'length');
+    const len = lenRes.ok ? lenRes.value : -1;
+    if (len !== 3 && len !== 4) {
+      errors.push(`textStroke.color array must have 3 or 4 channels, got length ${describeValue(len)}`);
+    } else {
+      for (let i = 0; i < len; i += 1) {
+        const ch = safeGet(color.value, i);
+        if (!ch.ok) {
+          errors.push(`textStroke.color[${i}] could not be read`);
+        } else if (!isFiniteNumber(ch.value) || ch.value < 0 || ch.value > 1) {
+          errors.push(`textStroke.color[${i}] must be a finite number in [0, 1], got ${describeValue(ch.value)}`);
+        }
+      }
+    }
   } else if (!isPlainRecord(color.value)) {
-    errors.push(`textStroke.color must be a plain object { r, g, b, a }, got ${describeValue(color.value)}`);
+    errors.push(`textStroke.color must be a plain object { r, g, b, a } or an [r, g, b, a?] array, got ${describeValue(color.value)}`);
   } else {
     checkUnknownFields(color.value, TEXT_STROKE_COLOR_FIELDS, 'textStroke.color', strict, errors);
     const keys = safeOwnKeys(color.value);
@@ -307,12 +337,14 @@ function validateTextStrokeInner(record, strict) {
 }
 
 /**
- * 校验 text-stroke 旁路记录 `{ width, color: { r, g, b, a } }`。
+ * 校验 text-stroke 旁路记录 `{ width, color }`。
  * null / undefined 表示无 text-stroke（BoxExtras 中该字段缺席），校验通过。
- * width 为有限非负数（px）；color 四通道均为 0..1 有限数。
- * 严格模式下 color 必须四通道齐全；非严格模式缺失通道按元素颜色回退，
- * 合同上视为合法（与 resolver 的 currentColor 回退同型）。
- * 只接受普通对象或 null 原型对象；任意恶意输入都不抛错。
+ * width 为有限非负数（px）；color 支持两种生产形：resolver 的对象形
+ * `{ r, g, b, a }`（四通道 0..1，严格模式下必须齐全）与 air-runtime
+ * normalizeTextStrokeRecord 的归一化数组形 `[r, g, b]` / `[r, g, b, a]`
+ * （长度恰为 3 或 4，通道均为 0..1 有限数）。对象形非严格模式缺失通道按
+ * 元素颜色回退，合同上视为合法（与 resolver 的 currentColor 回退同型）。
+ * 记录本身只接受普通对象或 null 原型对象；任意恶意输入都不抛错。
  *
  * @param {*} record
  * @param {{ strict?: boolean }} [options]
@@ -357,15 +389,17 @@ function isValidTimingFunction(value) {
   if (low.startsWith('linear(') && low.endsWith(')')) {
     const inner = trimmed.slice(trimmed.indexOf('(') + 1, -1).trim();
     if (inner === '') return false;
-    let depth = 0;
-    for (const ch of inner) {
-      if (ch === '(') depth += 1;
-      else if (ch === ')') {
-        depth -= 1;
-        if (depth < 0) return false;
-      }
+    // Stop grammar: comma-separated stops, each `<number>%?` optionally
+    // followed by one `<number>%?` hint (LINEAR_STOP_RE). Empty stops
+    // (leading/trailing/doubled commas) and non-numeric stops are rejected,
+    // matching the producer parser (values.mjs parseCssTime-style tokens).
+    const stops = inner.split(',');
+    if (stops.length < 2) return false;
+    for (const stop of stops) {
+      const s = stop.trim();
+      if (s === '' || !LINEAR_STOP_RE.test(s)) return false;
     }
-    return depth === 0;
+    return true;
   }
   return false;
 }
@@ -400,7 +434,10 @@ function validateAnimationLikeInner(record, strict, kind) {
   }
   if (isTransition) return { ok: errors.length === 0, errors };
 
-  checkOptionalStringField(record, 'name', label, errors);
+  const animName = checkOptionalStringField(record, 'name', label, errors);
+  if (animName.ok && animName.present && !ANIMATION_NAME_RE.test(animName.value)) {
+    errors.push(`${label}.name must be null or a CSS identifier (producer CSS_IDENT_RE), got ${describeValue(animName.value)}`);
+  }
   const direction = checkOptionalStringField(record, 'direction', label, errors);
   if (direction.ok && direction.present && !ANIMATION_DIRECTION_KEYWORDS.includes(direction.value.toLowerCase())) {
     errors.push(`${label}.direction must be one of ${ANIMATION_DIRECTION_KEYWORDS.join('|')}, got ${describeValue(direction.value)}`);
@@ -425,8 +462,11 @@ function validateAnimationLikeInner(record, strict, kind) {
 
 /**
  * 校验结构化 animation 记录 `{ name, duration, delay, timingFunction,
- * iterationCount, direction, fillMode, playState }`（默认形 ANIMATION_DEFAULT）。
- * 现行 BoxExtras 不携带结构化 animation；本校验器供后续加性槽位/解析结果使用。
+ * iterationCount, direction, fillMode, playState }`（默认形 ANIMATION_DEFAULT，
+ * 与 air-style values.mjs 解析器默认形一致）。现行 BoxExtras 不携带结构化
+ * animation（仅序列化字符串）；本校验器校验 getAnimationStyle 暴露的结构化
+ * 记录与解析器产物。name 须为 null 或 CSS 标识符（与生产方 CSS_IDENT_RE 同型；
+ * `--x` 自定义名不是合法 animation-name）。
  * null / undefined 表示未声明。duration 为秒数（有限非负），delay 可为负有限数，
  * iterationCount 为有限正数或 'infinite'。direction / fillMode / playState 按
  * CSS 枚举值域校验，timingFunction 接受关键字或 cubic-bezier()/steps()/linear()。
@@ -1285,19 +1325,21 @@ function validateBoxExtrasInner(record, strict) {
 }
 
 /**
- * 校验 BoxExtras 旁路记录（resolver getBoxExtras 的输出形加可选加性字段）。
+ * 校验 BoxExtras 旁路记录（resolver getBoxExtras 输出形 + air-runtime
+ * normalizeBoxExtras 归一化形的并集）。
  * BoxExtras 是 textStroke 与 animation / transition 的实际容器：textStroke
- * 仅在声明或继承生效时出现，按 textStroke 契约校验；animation / transition
- * 现行一律为 winning 声明的原文字符串或 null（resolver getBoxExtras 与
- * air-runtime normalizeBoxExtras 都只保留字符串），结构化对象不是合法
- * BoxExtras 值——结构化 animation / transition 分别用 validateAnimationRecord /
- * validateTransitionRecord 校验。其余八个字段（objectFit 等）由 air-runtime
- * normalizeBoxExtras 自行归一化，本契约不重复校验。fontStyle 按
+ * 仅在声明或继承生效时出现，按 textStroke 契约校验（同时接受 resolver 对象
+ * 色形与归一化数组色形）；animation / transition 现行一律为序列化字符串或
+ * null（resolver 级联序列化与 normalizeBoxExtras 都只保留字符串），结构化
+ * 对象不是合法 BoxExtras 值——结构化 animation / transition 分别用
+ * validateAnimationRecord / validateTransitionRecord 校验。backgroundLayers
+ * 由 normalizeBoxExtras 恒发（数组或 null），仅作字段存在性声明。fontStyle 按
  * FONT_STYLE_KEYWORDS 枚举校验（resolver 恒发的规范输出，null/缺席视为
- * 未声明）。transformOrigin 是加性槽位名（不在 BOX_EXTRAS_FIELDS 内），
- * 出现时同时接受 resolver 的标记形 `{ x, y, z }` 与像素形 `{ x, y }`。
+ * 未声明；注意 normalizeBoxExtras 当前丢弃 fontStyle，缺席合法）。
+ * transformOrigin 是加性槽位名（不在 BOX_EXTRAS_FIELDS 内），出现时同时
+ * 接受 resolver 的标记形 `{ x, y, z }` 与像素形 `{ x, y }`。
  * strict 模式下未知字段（含与 BOX_EXTRAS_FIELDS 分离的 transformOrigin 槽）
- * 按声明表检查。
+ * 按声明表检查。其余声明字段（objectFit 等）本契约不重复校验值域。
  *
  * @param {*} record
  * @param {{ strict?: boolean }} [options]

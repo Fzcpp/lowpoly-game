@@ -32,7 +32,7 @@ import {
 import { GRID_AUTO_FLOW, GRID_TRACK_KIND, TRANSFORM_ORIGIN } from '../../src/air-contracts/style-contract.mjs';
 import { validateSideRecordContracts } from '../../src/air-contracts/validate.mjs';
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
-import { parseGridTrackList } from '../../src/air-style/values.mjs';
+import { parseAnimationShorthand, parseGridTrackList, parseTransitionLonghands, parseTransitionShorthand, serializeAnimationShorthand, serializeTransitionShorthand } from '../../src/air-style/values.mjs';
 import { resolveTransformOrigin } from '../../src/air-input/transform.mjs';
 import { normalizeBoxExtras } from '../../src/air-runtime/render-plan.mjs';
 
@@ -114,6 +114,7 @@ test('field lists declare the side shapes without duplicates', () => {
   assert.ok(GRID_STYLE_FIELDS.includes('templateColumns') && GRID_STYLE_FIELDS.includes('columnStart'));
   assert.ok(BOX_EXTRAS_FIELDS.includes('textStroke') && BOX_EXTRAS_FIELDS.includes('animation') && BOX_EXTRAS_FIELDS.includes('transition'));
   assert.ok(BOX_EXTRAS_FIELDS.includes('fontStyle'), 'resolver always emits fontStyle on BoxExtras; contract must declare it');
+  assert.ok(BOX_EXTRAS_FIELDS.includes('backgroundLayers'), 'normalizeBoxExtras always carries backgroundLayers; contract must declare it');
   assert.deepEqual([...FONT_STYLE_KEYWORDS], ['normal', 'italic', 'oblique']);
   assert.equal(Object.isFrozen(FONT_STYLE_KEYWORDS), true);
   assert.equal(TRANSFORM_ORIGIN_BOX_EXTRAS_FIELD, 'transformOrigin');
@@ -152,7 +153,7 @@ test('textStroke: canonical, boundary, and rejection matrix', () => {
     assert.equal(r.ok, false, `width=${String(badWidth)} must fail`);
     assert.match(r.errors.join(' '), /width/);
   }
-  for (const badColor of [null, 'red', 4, [1, 0, 0, 1]]) {
+  for (const badColor of [null, 'red', 4]) {
     assert.equal(validateTextStrokeRecord({ width: 1, color: badColor }).ok, false, `color=${String(badColor)} must fail`);
   }
   for (const ch of ['r', 'g', 'b', 'a']) {
@@ -585,10 +586,15 @@ test('real resolver getBoxExtras and normalizeBoxExtras outputs validate in stri
   assert.deepEqual(validateBoxExtrasRecord(raw, { strict: true }), { ok: true, errors: [] });
   assert.deepEqual(validateTextStrokeRecord(raw.textStroke, { strict: true }), { ok: true, errors: [] });
   const normalized = normalizeBoxExtras(raw);
-  assert.equal(Object.prototype.hasOwnProperty.call(normalized, 'textStroke'), false, 'air-runtime normalizeBoxExtras drops textStroke (documented gap)');
+  assert.equal(Object.prototype.hasOwnProperty.call(normalized, 'textStroke'), true, 'M625: normalizeBoxExtras preserves textStroke');
+  assert.equal(normalized.textStroke.width, raw.textStroke.width);
+  assert.deepEqual(normalized.textStroke.color, [raw.textStroke.color.r, raw.textStroke.color.g, raw.textStroke.color.b, raw.textStroke.color.a], 'normalized stroke color is the array form');
   assert.equal(normalized.animation, raw.animation);
   assert.equal(normalized.transition, raw.transition);
+  assert.equal(Object.prototype.hasOwnProperty.call(normalized, 'backgroundLayers'), true, 'normalizeBoxExtras always carries backgroundLayers');
+  assert.equal(Object.prototype.hasOwnProperty.call(normalized, 'fontStyle'), false, 'normalizeBoxExtras still drops fontStyle (contract tolerates absence)');
   assert.deepEqual(validateBoxExtrasRecord(normalized, { strict: true }), { ok: true, errors: [] });
+  assert.deepEqual(validateTextStrokeRecord(normalized.textStroke, { strict: true }), { ok: true, errors: [] });
   // normalizeBoxExtras drops structured objects to null; BoxExtras contract matches that kept shape
   const objectForm = { animation: { name: 'fade', duration: 1 }, transition: { duration: 1 } };
   assert.equal(normalizeBoxExtras(objectForm).animation, null);
@@ -798,6 +804,7 @@ test('validateSideRecordContracts covers negative branches and validateAllContra
   check({ boxExtrasFields: ['objectFit'] }, /BOX_EXTRAS_FIELDS must declare textStroke/);
   check({ boxExtrasFields: ['textStroke', 'animation'] }, /BOX_EXTRAS_FIELDS must declare transition/);
   check({ boxExtrasFields: ['textStroke', 'animation', 'transition'] }, /BOX_EXTRAS_FIELDS must declare fontStyle/);
+  check({ boxExtrasFields: ['textStroke', 'animation', 'transition', 'fontStyle'] }, /BOX_EXTRAS_FIELDS must declare backgroundLayers/);
   check({ transformOriginSlot: 'origin' }, /TRANSFORM_ORIGIN_BOX_EXTRAS_FIELD must be the additive/);
   check({ boxExtrasFields: [...BOX_EXTRAS_FIELDS, 'transformOrigin'] }, /TRANSFORM_ORIGIN_BOX_EXTRAS_FIELD must be the additive/);
   check({ fields: { TRANSITION_FIELDS: ['duration', 'delay', 'timingFunction'] } }, /TRANSITION_FIELDS must include property/);
@@ -838,4 +845,46 @@ test('side-record validators are reachable from the barrel and frozen StyleRecor
   assert.equal(rec.buffer.byteLength, 320);
   assert.equal(air.readStyleU32(rec, air.STYLE_U32.TRANSFORM_REF), air.AUX_NONE);
   assert.equal(air.validateAllContracts().ok, true);
+});
+
+test('textStroke array color form from normalizeBoxExtras validates strictly (M652)', () => {
+  assert.deepEqual(validateTextStrokeRecord({ width: 2, color: [1, 0, 0, 1] }, { strict: true }), { ok: true, errors: [] });
+  assert.deepEqual(validateTextStrokeRecord({ width: 2, color: [1, 0, 0] }, { strict: true }), { ok: true, errors: [] });
+  for (const bad of [[1, 0], [1, 0, 0, 1, 0], [1, 0, 0, 2], [1, 0, 0, -0.1], ['1', 0, 0, 1], [NaN, 0, 0, 1], [Infinity, 0, 0, 1]]) {
+    assert.equal(validateTextStrokeRecord({ width: 1, color: bad }).ok, false, `array color ${JSON.stringify(bad)} must reject`);
+  }
+  const bomb = [0, 0, 0, 1];
+  Object.defineProperty(bomb, '1', { enumerable: true, get() { throw new Error('boom'); } });
+  assert.equal(validateTextStrokeRecord({ width: 1, color: bomb }).ok, false, 'throwing array channel getter must not throw');
+  assert.equal(validateBoxExtrasRecord({ textStroke: { width: 1, color: [0.5, 0, 1, 0.25] } }, { strict: true }).ok, true);
+  assert.equal(validateBoxExtrasRecord({ textStroke: { width: 1, color: [0.5, 0] } }).ok, false);
+  assert.equal(validateTextStrokeRecord({ width: 1, color: [1, 0, 0, 1] }).ok, true, 'array color (normalized producer form) accepted (M652)');
+});
+
+test('contract animation/transition defaults match producer shapes and serialize (M652)', () => {
+  assert.deepEqual({ ...ANIMATION_DEFAULT }, parseAnimationShorthand('none'));
+  assert.deepEqual({ ...TRANSITION_DEFAULT }, parseTransitionShorthand('all'), 'transition default shape (none keeps property:none per producer)');
+  assert.equal(serializeAnimationShorthand(ANIMATION_DEFAULT), 'none');
+  assert.equal(serializeTransitionShorthand(TRANSITION_DEFAULT), 'all');
+  assert.equal(validateAnimationRecord(ANIMATION_DEFAULT, { strict: true }).ok, true);
+  assert.equal(validateTransitionRecord(TRANSITION_DEFAULT, { strict: true }).ok, true);
+  const allNull = { name: null, duration: null, delay: null, timingFunction: null, iterationCount: null, direction: null, fillMode: null, playState: null };
+  assert.equal(validateAnimationRecord(allNull, { strict: true }).ok, true, 'all-null partial record stays accepted (back-compat)');
+});
+
+test('linear() stop grammar and animation name ident checks (M652)', () => {
+  for (const bad of ['linear(0,,1)', 'linear(,)', 'linear(0 0%,)', 'linear(0)', 'linear(foo, bar)', 'linear(0, 1,)']) {
+    assert.equal(validateTransitionRecord({ property: 'opacity', timingFunction: bad }).ok, false, `${bad} must reject`);
+  }
+  assert.equal(parseTransitionLonghands({ 'transition-timing-function': 'linear(0,,1)', 'transition-property': 'opacity' }), null, 'producer also rejects empty stops (probed)');
+  for (const good of ['linear(0, 1)', 'linear(0 0%, 0.5 50%, 1 100%)']) {
+    assert.equal(validateTransitionRecord({ property: 'opacity', timingFunction: good }).ok, true, `${good} must accept`);
+  }
+  for (const badName of ['', '123abc', '--x', 'a b', 'fade!']) {
+    assert.equal(validateAnimationRecord({ name: badName }).ok, false, `name ${JSON.stringify(badName)} must reject`);
+  }
+  for (const goodName of ['fade', '-webkit-fade', 'my_anim-1', 'both']) {
+    assert.equal(validateAnimationRecord({ name: goodName }).ok, true, `name ${goodName} must accept`);
+  }
+  assert.equal(validateAnimationRecord({ name: null }).ok, true);
 });
