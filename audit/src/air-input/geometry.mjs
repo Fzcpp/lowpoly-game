@@ -178,7 +178,8 @@ const TOUCH_ACTION_TOKENS = new Set([
  * 解析 CSS `touch-action` 值：返回允许浏览器接管的手势轴
  * `{ panX, panY, pinchZoom }`。缺省/空/非法值按初始值 `auto`（三者全允许，
  * 与「非法声明被丢弃、computed 回到初始值」一致）。`none` 全关；
- * `manipulation` 关 pan 与 pinch-zoom（仅保留双击缩放类手势）；
+ * `manipulation` 等价 `pan-x pan-y pinch-zoom`（启用平移与缩放手势，
+ * 仅额外禁用双击缩放等非标准手势，故三轴皆开、与 `auto` 一致）；
  * `pan-x`/`pan-left`/`pan-right` 开 x 轴、`pan-y`/`pan-up`/`pan-down` 开 y 轴、
  * `pinch-zoom` 开捏合。方向性 pan（left/right/up/down）按其所属轴计入
  * （门控粒度为轴，与桥的滚动链消费一致）。
@@ -191,10 +192,10 @@ export function parseTouchAction(value) {
   const tokens = value.trim().toLowerCase().split(/\s+/).filter(Boolean);
   if (!tokens.length) return { ...auto };
   if (tokens.some((t) => !TOUCH_ACTION_TOKENS.has(t))) return { ...auto };
-  if (tokens.includes('none') || tokens.includes('manipulation')) {
+  if (tokens.includes('none')) {
     return { panX: false, panY: false, pinchZoom: false };
   }
-  if (tokens.includes('auto')) return { ...auto };
+  if (tokens.includes('auto') || tokens.includes('manipulation')) return { ...auto };
   const out = { panX: false, panY: false, pinchZoom: false };
   for (const t of tokens) {
     if (t === 'pan-x' || t === 'pan-left' || t === 'pan-right') out.panX = true;

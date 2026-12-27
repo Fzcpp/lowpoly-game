@@ -188,10 +188,12 @@
  * - 触摸按压（`options.touchScroll !== false`，缺省启用）：touch 指针
  *   `pointerType === 'touch'` 的 `pointermove` 先经 `touch-action` 门控判定
  *   浏览器将接管的轴：`touch-action` 解析见 `parseTouchAction`（缺省 `auto`
- *   允许两轴；`pan-x`/`pan-y` 方向变体按轴；`manipulation` 双轴皆关；
- *   `none` 全关）。按压目标（显式/隐式捕获生效时为捕获目标）的祖先链上
- *   任一元素声明禁止某轴时该轴被门控（浏览器语义：按压目标到滚动根链上
- *   任一元素的 touch-action 交集决定可接管手势）。位移方向选主导轴后，若
+ *   允许两轴；`manipulation` 等价 `pan-x pan-y pinch-zoom`，两轴皆开；
+ *   `pan-x`/`pan-y` 方向变体按轴；`none` 全关）。按压目标（显式/隐式捕获
+ *   生效时为捕获目标）到「该轴首个手势可滚动容器（含其自身）」链上任一元素
+ *   声明禁止某轴时该轴被门控（浏览器语义：交集只取到实现该手势的滚动容器
+ *   为止，其上的祖先不参与判定）；链上无该轴手势滚动容器时按普通
+ *   `pointermove` 派发。位移方向选主导轴后，若
  *   该轴允许则整条按压序列被浏览器接管：先向按压目标派发 `pointercancel`
  *   （与浏览器一致，cancelable=false），随后按压在表项、捕获与 hover 链一并
  *   清理，剩余 `pointermove`/`up` 不再向原目标派发（序列结束），
@@ -1777,20 +1779,33 @@ export function createAirInputBridge(options = {}) {
     }
   }
 
-  // touch-action 交集：从按压/捕获目标沿祖先链逐元素 AND（浏览器按
-  // 「目标到滚动根」链求可接管手势交集）；未声明元素按初始值 auto 不收紧。
+  // touch-action 交集（逐轴）：从按压/捕获目标沿祖先链逐元素 AND，取到
+  // 「该轴首个手势可滚动容器（含其自身）」为止——浏览器语义为交集取到实现
+  // 该手势的滚动容器为止，其上的祖先不再收紧。未声明元素按初始值 auto 不
+  // 收紧；链上无该轴手势滚动容器时该轴返回 false（无接管者，按普通拖拽走）。
+  // 判定口径：链段内任一元素禁某轴 → 该轴收紧为 false；链段内全允许且
+  // 段内存在该轴手势滚动容器 → true。
   function allowedTouchPanOf(start) {
-    let panX = true;
-    let panY = true;
-    let pinchZoom = true;
+    const out = { x: 'pending', y: 'pending', pinchZoom: true };
     for (const node of elementChainOf(start)) {
       const parsed = parseTouchAction(readTouchActionRaw(node));
-      panX = panX && parsed.panX;
-      panY = panY && parsed.panY;
-      pinchZoom = pinchZoom && parsed.pinchZoom;
-      if (!panX && !panY && !pinchZoom) break;
+      const axes = gestureOverflowAxesOf(node);
+      if (out.x === 'pending') {
+        if (!parsed.panX) out.x = false;
+        else if (axes.x) out.x = true;
+      }
+      if (out.y === 'pending') {
+        if (!parsed.panY) out.y = false;
+        else if (axes.y) out.y = true;
+      }
+      out.pinchZoom = out.pinchZoom && parsed.pinchZoom;
+      if (out.x !== 'pending' && out.y !== 'pending') break;
     }
-    return { x: panX, y: panY, pinchZoom };
+    return {
+      x: out.x === true,
+      y: out.y === true,
+      pinchZoom: out.pinchZoom,
+    };
   }
 
   function hasGestureScroller(start, axis) {
@@ -1800,9 +1815,10 @@ export function createAirInputBridge(options = {}) {
     return false;
   }
 
-  // touch-action 允许轴且链上有手势可滚动容器时浏览器接管手势：向按压目标
-  // 补发 pointercancel 并结束该按压序列（与 handlePointerCancel 同清理口径，
-  // 另记 touchScrollCancels）。返回 handlePointerMove 的约定结果 false。
+  // touch-action 允许轴（已由 allowedTouchPanOf 确认链上存在手势可滚动容器
+  // 且目标到该容器的交集允许）时浏览器接管手势：向按压目标补发 pointercancel
+  // 并结束该按压序列（与 handlePointerCancel 同清理口径，另记
+  // touchScrollCancels）。返回 handlePointerMove 的约定结果 false。
   function cancelTouchPressForScroll(pointerId, press, captureTarget, x, y, norm) {
     const target = captureTarget || press.downTarget;
     ensureCaptureApiOnPath(target);
@@ -2609,10 +2625,11 @@ export function createAirInputBridge(options = {}) {
       stats.pointermove += 1;
       return false;
     }
-    // M887 touch-action 门控：touch 按压位移选出主导轴后，若该轴被
-    // touch-action 允许且目标链上存在手势可滚动容器，浏览器接管手势：
+    // M887 touch-action 门控：touch 按压位移选出主导轴后，若该轴的
+    // touch-action 交集（目标到该轴首个手势滚动容器）允许，浏览器接管手势：
     // 先向按压目标派发 pointercancel 结束序列（与浏览器一致），后续残留
-    // move/up 不再投递。轴不被允许时按普通 pointermove 走页面拖拽。
+    // move/up 不再投递。轴不被允许（或链上无该轴手势滚动容器）时按普通
+    // pointermove 走页面拖拽。
     if (touchScrollEnabled && pointerType === 'touch' && press) {
       const dx = x - press.downX;
       const dy = y - press.downY;
@@ -2622,7 +2639,7 @@ export function createAirInputBridge(options = {}) {
         if (!press.touchPan) press.touchPan = allowedTouchPanOf(captureTarget || press.downTarget);
         const touchPan = press.touchPan;
         const allowed = axis === 'x' ? touchPan.x : touchPan.y;
-        if (allowed && hasGestureScroller(captureTarget || press.downTarget, axis)) {
+        if (allowed) {
           press.lastX = x;
           press.lastY = y;
           return cancelTouchPressForScroll(pointerId, press, captureTarget, x, y, norm);

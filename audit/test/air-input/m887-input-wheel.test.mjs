@@ -10,11 +10,12 @@ import { parseTouchAction, parseOverscrollBehavior, normalizeWheelDeltas } from 
  *   hidden（编程可滚）不吃手势、auto/scroll 吃手势；内容溢出量按后代布局
  *   矩形估算并钳制，剩余向外传播；overscroll-behavior contain/none 在可滚动
  *   容器处截断剩余（传播边界）；落盘后向消费容器派发无冒泡 scroll。
- * - touch 指针按压位移选主导轴后，若 touch-action 允许该轴交集且链上有
- *   手势可滚动容器 → 先 pointercancel 再结束序列（旧按压/捕获清理，残留
- *   move/up 吞掉）；不允许轴按普通 pointermove 走页面拖拽（含 manipulation、
- *   none、pan-x-only 的 y 向、链上祖先收紧）。鼠标/笔与显式 mouse 通道不受
- *   门控；touchScroll=false / defaultScroll=false 恢复旧行为。
+ * - touch 指针按压位移选主导轴后，若 touch-action 在「目标到该轴首个手势
+ *   滚动容器」链段上允许该轴 → 先 pointercancel 再结束序列（旧按压/捕获
+ *   清理，残留 move/up 吞掉）；链段内禁轴（none、pan-x-only 的 y 向、段内
+ *   祖先收紧）按普通 pointermove 走页面拖拽；段外（滚动容器之上）祖先的
+ *   touch-action 不参与交集；manipulation 等价两轴皆开。鼠标/笔与显式
+ *   mouse 通道不受门控；touchScroll=false / defaultScroll=false 恢复旧行为。
  */
 
 function scene(html, extra = {}) {
@@ -49,7 +50,7 @@ test('M887 parseTouchAction: auto/manipulation/none/pan axes/directionals/invali
   assert.deepEqual(parseTouchAction(''), { panX: true, panY: true, pinchZoom: true });
   assert.deepEqual(parseTouchAction('auto'), { panX: true, panY: true, pinchZoom: true });
   assert.deepEqual(parseTouchAction('none'), { panX: false, panY: false, pinchZoom: false });
-  assert.deepEqual(parseTouchAction('manipulation'), { panX: false, panY: false, pinchZoom: false });
+  assert.deepEqual(parseTouchAction('manipulation'), { panX: true, panY: true, pinchZoom: true }, 'manipulation = pan-x pan-y pinch-zoom（三轴皆开，仅关双击缩放等非标准手势）');
   assert.deepEqual(parseTouchAction('pan-x'), { panX: true, panY: false, pinchZoom: false });
   assert.deepEqual(parseTouchAction('pan-y'), { panX: false, panY: true, pinchZoom: false });
   assert.deepEqual(parseTouchAction('pan-left'), { panX: true, panY: false, pinchZoom: false });
@@ -230,8 +231,22 @@ test('M887 touch: vertical pan on y-scroller fires pointercancel and ends sequen
   bridge.dispose();
 });
 
-test('M887 touch: touch-action manipulation / none / pan-x-only block the y gesture (page drag continues)', () => {
-  for (const ta of ['manipulation', 'none', 'pan-x']) {
+test('M887 touch: touch-action manipulation takes over the y gesture; none / pan-x-only block it (page drag continues)', () => {
+  // manipulation = pan-x pan-y pinch-zoom：y 向手势由滚动容器接管（pointercancel）
+  {
+    const { bridge, item } = touchScene('overflow-y:auto;touch-action:manipulation', 'overflow:visible');
+    const log = [];
+    for (const t of ['pointerdown', 'pointermove', 'pointerup', 'pointercancel', 'click']) {
+      item.addEventListener(t, (e) => log.push(e.type));
+    }
+    bridge.handleInput(pointers(bridge, 'touchstart', 30, 30, { identifier: 9, timeStamp: 1 }));
+    assert.equal(bridge.handleInput(pointers(bridge, 'touchmove', 30, 70, { identifier: 9, timeStamp: 2 })), false, 'manipulation 接管 y 手势');
+    bridge.handleInput(pointers(bridge, 'touchend', 30, 95, { identifier: 9, buttons: 0, timeStamp: 3 }));
+    assert.deepEqual(log, ['pointerdown', 'pointercancel'], 'manipulation');
+    assert.equal(bridge.getState().stats.touchScrollCancels, 1, 'manipulation');
+    bridge.dispose();
+  }
+  for (const ta of ['none', 'pan-x']) {
     const { bridge, item } = touchScene(`overflow-y:auto;touch-action:${ta}`, 'overflow:visible');
     const log = [];
     for (const t of ['pointerdown', 'pointermove', 'pointerup', 'pointercancel', 'click']) {
@@ -246,15 +261,49 @@ test('M887 touch: touch-action manipulation / none / pan-x-only block the y gest
   }
 });
 
-test('M887 touch: ancestor touch-action tightens intersection; pan-x gesture on x-scroller cancels', () => {
-  // 祖先 pan-x 收紧：子元素自身 auto 仍不接管 y 手势
+test('M887 touch: touch-action:none above the gesture scroller does not block takeover (intersection stops at scroller)', () => {
+  // 滚动容器之上的祖先 none 不在交集内：内层 y-scroller 仍接管 y 手势
   {
-    const { bridge, item } = touchScene('overflow-y:auto', 'overflow:visible;touch-action:pan-x');
+    const { bridge, item } = touchScene('overflow-y:auto', 'overflow:visible;touch-action:none');
+    const log = [];
+    for (const t of ['pointerdown', 'pointermove', 'pointercancel']) item.addEventListener(t, (e) => log.push(e.type));
+    bridge.handleInput(pointers(bridge, 'touchstart', 30, 30, { identifier: 9, timeStamp: 1 }));
+    assert.equal(bridge.handleInput(pointers(bridge, 'touchmove', 30, 70, { identifier: 9, timeStamp: 2 })), false, '段外 none 不收紧');
+    assert.deepEqual(log, ['pointerdown', 'pointercancel']);
+    assert.equal(bridge.getState().stats.touchScrollCancels, 1);
+    bridge.dispose();
+  }
+  // 链段内祖先 none（目标与 scroller 之间）仍收紧：不接管、走页面拖拽
+  {
+    const { d, bridge, layout } = scene('<div id="outer" style="overflow:visible"><div id="sc" style="overflow-y:auto"><div id="mid" style="touch-action:none"><div id="item">x</div></div></div></div>');
+    const outer = d.getElementById('outer');
+    const sc = d.getElementById('sc');
+    const mid = d.getElementById('mid');
+    const item = d.getElementById('item');
+    layout.set(outer, rect(0, 0, 300, 200));
+    layout.set(sc, rect(10, 10, 200, 100));
+    layout.set(mid, rect(15, 15, 150, 300));
+    layout.set(item, rect(20, 20, 50, 400));
+    const log = [];
+    for (const t of ['pointerdown', 'pointermove', 'pointercancel']) item.addEventListener(t, (e) => log.push(e.type));
+    bridge.handleInput(pointers(bridge, 'touchstart', 30, 30, { identifier: 9, timeStamp: 1 }));
+    assert.equal(bridge.handleInput(pointers(bridge, 'touchmove', 30, 70, { identifier: 9, timeStamp: 2 })), true, '段内 none 收紧');
+    assert.deepEqual(log, ['pointerdown', 'pointermove']);
+    assert.equal(bridge.getState().stats.touchScrollCancels, 0);
+    bridge.dispose();
+  }
+});
+
+test('M887 touch: touch-action on the gesture scroller itself tightens intersection; pan-x gesture on x-scroller cancels', () => {
+  // scroller 自身 pan-x 只允许 x 轴：y 手势不接管、走页面拖拽
+  // （收紧元素在链段内——即 scroller 本身；段外祖先收紧见上方 none 用例）
+  {
+    const { bridge, item } = touchScene('overflow-y:auto;touch-action:pan-x', 'overflow:visible');
     const log = [];
     for (const t of ['pointerdown', 'pointermove', 'pointercancel']) item.addEventListener(t, (e) => log.push(e.type));
     bridge.handleInput(pointers(bridge, 'touchstart', 30, 30, { identifier: 9, timeStamp: 1 }));
     bridge.handleInput(pointers(bridge, 'touchmove', 30, 70, { identifier: 9, timeStamp: 2 }));
-    assert.deepEqual(log, ['pointerdown', 'pointermove'], '祖先交集收紧 y 轴');
+    assert.deepEqual(log, ['pointerdown', 'pointermove'], '滚动容器自身 touch-action 收紧 y 轴');
     bridge.dispose();
   }
   // x 向手势 + pan-x + 横向可滚容器 → pointercancel
