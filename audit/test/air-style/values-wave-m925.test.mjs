@@ -34,6 +34,22 @@ test('m925 drop-shadow resolves rem lengths with the 16px default when lengthCtx
   }]);
 });
 
+test('m925 drop-shadow em uses a distinct parentFontSize without lengthCtx defaults interfering (P2-5)', () => {
+  // With a lengthCtx, em follows parentFontSize (20), rem follows
+  // rootFontSize (10) — the two bases stay distinct.
+  const out = parseFilterList('drop-shadow(1em 1rem)', {
+    lengthCtx: { rootFontSize: 10, parentFontSize: 20, viewport: VP },
+  });
+  assert.ok(out);
+  assert.equal(out[0].offsetX, 20);
+  assert.equal(out[0].offsetY, 10);
+  // Without a lengthCtx both em and rem use the 16px defaults.
+  const bare = parseFilterList('drop-shadow(1em 1rem)');
+  assert.ok(bare);
+  assert.equal(bare[0].offsetX, 16);
+  assert.equal(bare[0].offsetY, 16);
+});
+
 test('m925 drop-shadow rem honors a supplied rootFontSize (including 0) and falls back on NaN', () => {
   const ctx20 = { lengthCtx: { rootFontSize: 20, parentFontSize: 16, viewport: VP } };
   assert.deepEqual(parseFilterList('drop-shadow(1rem 2rem)', ctx20), [{
@@ -66,6 +82,11 @@ test('m925 viewport lengths and viewport calc stay fail-closed without a usable 
   assert.equal(parseFilterList('blur(1vw)'), null);
   assert.equal(parseFilterList('drop-shadow(calc(1vw + 2px) 2px)'), null);
   assert.equal(parseFilterList('drop-shadow(1vw 2px)', { lengthCtx: { rootFontSize: 16 } }), null);
+  // P2-2: calc viewport terms gate on hasUsableViewport even when a
+  // lengthCtx is present without a viewport (literal blur(1vw) parity).
+  assert.equal(parseFilterList('drop-shadow(calc(1vw + 2px) 2px)', { lengthCtx: { rootFontSize: 16 } }), null);
+  assert.equal(parseFilterList('blur(calc(1vh + 2px))', { lengthCtx: { rootFontSize: 16 } }), null);
+  assert.equal(parseFilterList('blur(1vw)', { lengthCtx: { rootFontSize: 16 } }), null);
   assert.equal(parseFilterList('drop-shadow(1rem 1vw 2px)'), null);
   assert.deepEqual(
     parseFilterList('drop-shadow(calc(1vw + 2px) 2px)', { lengthCtx: { viewport: VP } }),
@@ -147,6 +168,11 @@ test('m925 ch roundtrips through parseLength and keeps every existing UNIT index
   assert.equal(UNIT.NONE, 7);
   assert.equal(lengthUnitToEnum('ch'), null);
   assert.equal(lengthUnitToEnum('CH'), null);
+  // P2-5(a): case-insensitive units (mirrors parseLength lowercasing).
+  assert.equal(lengthUnitToEnum('PX'), UNIT.PX);
+  assert.equal(lengthUnitToEnum('Rem'), UNIT.REM);
+  assert.equal(lengthUnitToEnum('VW'), UNIT.VW);
+  assert.equal(lengthUnitToEnum('NONE'), UNIT.NONE);
   assert.equal(lengthUnitToEnum('pt'), null);
   assert.equal(lengthUnitToEnum(''), null);
   assert.equal(lengthUnitToEnum(null), null);
@@ -187,6 +213,44 @@ test('m925 ch resolution never yields NaN or a negative base on hostile contexts
   assert.equal(resolveLength(len, { parentFontSize: NaN }), 16);
   assert.equal(resolveLength(len, { parentFontSize: -10 }), 16);
   assert.equal(resolveLength({ value: NaN, unit: 'ch' }, { parentFontSize: 20 }), null);
+});
+
+test('m925 negative font-size bases fall back to 16 for em/rem (P2-4)', () => {
+  const em = parseLength('2em');
+  const rem = parseLength('2rem');
+  assert.equal(resolveLength(em, { parentFontSize: -10 }), 32);
+  assert.equal(resolveLength(rem, { rootFontSize: -10 }), 32);
+  assert.equal(resolveLength(em, { parentFontSize: 0 }), 0);
+  // Zero length x negative base is still 0, never -0 weirdness.
+  assert.equal(resolveLength(parseLength('0em'), { parentFontSize: -10 }), 0);
+  // calc() paths share the same base handling.
+  assert.deepEqual(evaluateCalc('calc(2rem + 2px)', { rootFontSize: -10 }), { value: 34, unit: 'px' });
+  assert.deepEqual(evaluateCalc('calc(2em + 2px)', { parentFontSize: -10 }), { value: 34, unit: 'px' });
+});
+
+test('m925 self-referential ch context resolves via fallback without stack churn (P2-3)', () => {
+  const len = parseLength('2ch');
+  const selfCtx = { parentFontSize: 20 };
+  selfCtx.font = selfCtx;
+  selfCtx.metrics = selfCtx;
+  const t0 = Date.now();
+  let out;
+  assert.doesNotThrow(() => { out = resolveLength(len, selfCtx); });
+  const elapsed = Date.now() - t0;
+  assert.equal(out, 20);
+  assert.ok(elapsed < 50, `self-referential probe took ${elapsed}ms`);
+  // A long chain of distinct nested objects is also bounded by the depth cap.
+  let chain = { parentFontSize: 20 };
+  const head = chain;
+  for (let i = 0; i < 200; i += 1) {
+    const next = { font: chain };
+    chain = next;
+  }
+  assert.doesNotThrow(() => { out = resolveLength(len, chain); });
+  // The depth cap stops the probe before the deep parentFontSize, so the
+  // top-level 16px default applies.
+  assert.equal(out, 16);
+  void head;
 });
 
 // ---------------------------------------------------------------------------

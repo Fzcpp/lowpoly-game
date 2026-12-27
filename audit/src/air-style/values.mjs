@@ -611,9 +611,26 @@ function toFiniteNumberOrNull(raw) {
   }
 }
 
-function probeMeasuredCh(ctx) {
+// Font-size bases: a negative or non-finite computed font size is not a
+// valid CSS value, so it resolves to the 16px default rather than
+// propagating a negative length (0 stays 0; numeric strings coerce, as
+// they always have through Number()). Viewport/percent bases are left
+// alone — only em/rem/ch bases get this treatment, matching the >= 0
+// guard resolveChBase already applied to its 0.5em fallback.
+function fontSizeBaseOrDefault(raw) {
+  const n = toFiniteNumberOrNull(raw);
+  return n !== null && n >= 0 ? n : 16;
+}
+
+function probeMeasuredCh(ctx, depth = 0, seen = null) {
   try {
-    if (!ctx || typeof ctx !== 'object') return null;
+    // Hostile contexts can be self-referential (ctx.font === ctx) or chain
+    // distinct nested objects; cap the recursion and never revisit an object
+    // so a probe stays O(1)-ish instead of burning stack until RangeError.
+    if (!ctx || typeof ctx !== 'object' || depth > 3) return null;
+    const visited = seen || new Set();
+    if (visited.has(ctx)) return null;
+    visited.add(ctx);
     for (const key of ['chAdvancePx', 'chPx', 'chBase', 'zeroAdvancePx', 'glyphAdvancePx', 'characterAdvancePx']) {
       let raw;
       try {
@@ -652,11 +669,11 @@ function probeMeasuredCh(ctx) {
       metrics = null;
     }
     if (font && typeof font === 'object') {
-      const fontBase = probeMeasuredCh(font);
+      const fontBase = probeMeasuredCh(font, depth + 1, visited);
       if (fontBase !== null) return fontBase;
     }
     if (metrics && typeof metrics === 'object') {
-      const metricsBase = probeMeasuredCh(metrics);
+      const metricsBase = probeMeasuredCh(metrics, depth + 1, visited);
       if (metricsBase !== null) return metricsBase;
     }
   } catch {
@@ -750,8 +767,8 @@ export function evaluateCalc(text, ctx = {}) {
   const vp = context.viewport && typeof context.viewport === 'object' ? context.viewport : {};
   const vwBase = Number.isFinite(Number(vp.width)) ? Number(vp.width) : 0;
   const vhBase = Number.isFinite(Number(vp.height)) ? Number(vp.height) : 0;
-  const parentFontSize = Number.isFinite(Number(context.parentFontSize)) ? Number(context.parentFontSize) : 16;
-  const rootFontSize = Number.isFinite(Number(context.rootFontSize)) ? Number(context.rootFontSize) : 16;
+  const parentFontSize = fontSizeBaseOrDefault(context.parentFontSize);
+  const rootFontSize = fontSizeBaseOrDefault(context.rootFontSize);
   const percentBase = Number.isFinite(Number(context.percentBase)) ? Number(context.percentBase) : vwBase;
   const chBase = resolveChBase(context);
 
@@ -1274,8 +1291,12 @@ function resolveLengthInner(len, ctx = {}) {
   if (!len || typeof len !== 'object') return null;
   const lenValue = toFiniteNumberOrNull(len.value);
   if (lenValue === null && len.unit !== 'calc') return null;
-  const parentFontSize = safeCtxFiniteNumber(ctx, 'parentFontSize', 16);
-  const rootFontSize = safeCtxFiniteNumber(ctx, 'rootFontSize', 16);
+  const parentFontSize = fontSizeBaseOrDefault(
+    (() => { try { return ctx && typeof ctx === 'object' ? ctx.parentFontSize : undefined; } catch { return undefined; } })(),
+  );
+  const rootFontSize = fontSizeBaseOrDefault(
+    (() => { try { return ctx && typeof ctx === 'object' ? ctx.rootFontSize : undefined; } catch { return undefined; } })(),
+  );
   let viewport = { width: 0, height: 0 };
   try {
     const vp = ctx.viewport;
@@ -3880,8 +3901,11 @@ function evaluateFilterMathArgument(tok, lengthCtx, wantUnit) {
  * same 16px defaults `resolveLength`/`evaluateCalc` use otherwise, so a
  * missing `lengthCtx` never invalidates the whole filter for those units.
  * Viewport (`vw`/`vh`) lengths and `calc()` expressions containing
- * viewport/percent terms still require a usable `lengthCtx` viewport and
- * fail closed (null) without one. `color-mix(...)` in the `drop-shadow`
+ * viewport (`vw`/`vh`/`env()`) terms require a usable `lengthCtx` viewport
+ * (`hasUsableViewport`) and fail closed (null) without one — whether
+ * `lengthCtx` is omitted or present without a viewport — matching the
+ * literal-length gate. Percent terms in `calc()` need no viewport.
+ * `color-mix(...)` in the `drop-shadow`
  * color slot resolves through `parseColor` to concrete rgba. Non-px
  * `drop-shadow`/`blur` lengths are resolved to px through `resolveLength`.
  * `calc()`/`clamp()`/`min()`/`max()` arguments are evaluated for the
@@ -3965,11 +3989,17 @@ export function parseFilterList(text, opts = {}) {
         ? lengthCtx
         : { rootFontSize, parentFontSize: rootFontSize });
     } else if (len.unit === 'calc') {
+      // Gate calc viewport terms on hasUsableViewport even when a lengthCtx
+      // is present but carries no viewport, matching the literal vw/vh
+      // path below: evaluateCalc would otherwise silently use a 0 base.
+      // Percent terms need no viewport (filter lengths have no percent
+      // base, so they evaluate against 0) and stay resolvable.
+      const expr = typeof len.expression === 'string' ? len.expression : '';
+      const hasViewportTerm = /(?:vw|vh|env\s*\()/i.test(expr);
+      if (hasViewportTerm && (!lengthCtx || !hasUsableViewport)) return null;
       if (!lengthCtx) {
-        // Font-only calc() resolves with the 16px defaults; any viewport or
-        // percent term genuinely needs the caller's context (fail closed).
-        const expr = typeof len.expression === 'string' ? len.expression : '';
-        if (/(?:vw|vh|%|env\s*\()/i.test(expr)) return null;
+        // Font-only calc() resolves with the 16px defaults.
+        if (/%/.test(expr)) return null;
         px = resolveLength(len, { rootFontSize, parentFontSize: rootFontSize });
         if (px === null) return null;
       } else {
