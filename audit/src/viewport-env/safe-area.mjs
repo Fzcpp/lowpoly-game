@@ -32,8 +32,116 @@ const SAFE_AREA_ENV_TO_EDGE = Object.freeze({
   'safe-area-inset-left': 'left',
 });
 
+const hasOwnPropertyFn = Object.prototype.hasOwnProperty;
+
 function hasOwn(obj, key) {
-  return obj != null && Object.prototype.hasOwnProperty.call(obj, key);
+  return obj != null && hasOwnPropertyFn.call(obj, key);
+}
+
+const EDGE_CAMEL = Object.assign(Object.create(null), {
+  top: 'safeAreaInsetTop',
+  right: 'safeAreaInsetRight',
+  bottom: 'safeAreaInsetBottom',
+  left: 'safeAreaInsetLeft',
+});
+
+const EDGE_KEBAB = Object.assign(Object.create(null), {
+  top: 'safe-area-inset-top',
+  right: 'safe-area-inset-right',
+  bottom: 'safe-area-inset-bottom',
+  left: 'safe-area-inset-left',
+});
+
+const UNCACHEABLE_RAW = Object.freeze({ uncacheable: true });
+const ZERO_INSETS = Object.freeze({ top: 0, right: 0, bottom: 0, left: 0 });
+
+let insetValueMemo = new WeakMap();
+let insetsMemo = new WeakMap();
+let safeAreaPassDepth = 0;
+let safeAreaEdgePassCache = null;
+let safeAreaInsetsPassCache = null;
+
+function camelKeyForEdge(edge) {
+  if (hasOwn(EDGE_CAMEL, edge)) return EDGE_CAMEL[edge];
+  return `safeAreaInset${String(edge)[0].toUpperCase()}${String(edge).slice(1)}`;
+}
+
+function kebabKeyForEdge(edge) {
+  if (hasOwn(EDGE_KEBAB, edge)) return EDGE_KEBAB[edge];
+  return `safe-area-inset-${edge}`;
+}
+
+function readEdgeRawSource(env, edge) {
+  const camel = camelKeyForEdge(edge);
+  if (hasOwn(env, camel)) {
+    const v = env[camel];
+    if (v !== undefined) return v;
+  }
+  const kebab = kebabKeyForEdge(edge);
+  if (hasOwn(env, kebab)) {
+    const v = env[kebab];
+    if (v !== undefined) return v;
+  }
+  const sai = env.safeAreaInsets;
+  if (sai && typeof sai === 'object' && hasOwn(sai, edge)) {
+    const v = sai[edge];
+    if (v !== undefined) return v;
+  }
+  const sa = env.safeArea;
+  if (sa && typeof sa === 'object') {
+    if (hasOwn(sa, edge)) {
+      const v = sa[edge];
+      if (v !== undefined) return v;
+    }
+    if (hasOwn(sa, kebab)) {
+      const v = sa[kebab];
+      if (v !== undefined) return v;
+    }
+  }
+  return undefined;
+}
+
+function isPrimitiveRaw(raw) {
+  return raw === undefined || raw === null || typeof raw !== 'object' && typeof raw !== 'function';
+}
+
+function positiveFiniteOrZero(raw) {
+  const n = Number(raw);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+export function beginSafeAreaPass() {
+  if (safeAreaPassDepth === 0) {
+    safeAreaEdgePassCache = new WeakMap();
+    safeAreaInsetsPassCache = new WeakMap();
+  }
+  safeAreaPassDepth += 1;
+}
+
+export function endSafeAreaPass() {
+  if (safeAreaPassDepth > 0) {
+    safeAreaPassDepth -= 1;
+    if (safeAreaPassDepth === 0) {
+      safeAreaEdgePassCache = null;
+      safeAreaInsetsPassCache = null;
+    }
+  }
+}
+
+export function invalidateSafeAreaCache(env) {
+  if (env && typeof env === 'object') {
+    insetValueMemo.delete(env);
+    insetsMemo.delete(env);
+    if (safeAreaEdgePassCache) safeAreaEdgePassCache.delete(env);
+    if (safeAreaInsetsPassCache) safeAreaInsetsPassCache.delete(env);
+    return;
+  }
+  insetValueMemo = new WeakMap();
+  insetsMemo = new WeakMap();
+  if (safeAreaPassDepth > 0) {
+    safeAreaEdgePassCache = new WeakMap();
+    safeAreaInsetsPassCache = new WeakMap();
+  }
 }
 
 function camelToKebab(name) {
@@ -48,25 +156,37 @@ export function safeAreaEdgeForEnvName(name) {
 
 export function readSafeAreaInset(env, edge) {
   if (!env || typeof env !== 'object') return 0;
-  const camel = `safeAreaInset${edge[0].toUpperCase()}${edge.slice(1)}`;
-  const kebab = `safe-area-inset-${edge}`;
-  let raw;
-  if (hasOwn(env, camel) && env[camel] !== undefined) raw = env[camel];
-  else if (hasOwn(env, kebab) && env[kebab] !== undefined) raw = env[kebab];
-  else if (env.safeAreaInsets && typeof env.safeAreaInsets === 'object'
-    && hasOwn(env.safeAreaInsets, edge) && env.safeAreaInsets[edge] !== undefined) {
-    raw = env.safeAreaInsets[edge];
-  } else if (env.safeArea && typeof env.safeArea === 'object'
-    && hasOwn(env.safeArea, edge) && env.safeArea[edge] !== undefined) {
-    raw = env.safeArea[edge];
-  } else if (env.safeArea && typeof env.safeArea === 'object'
-    && hasOwn(env.safeArea, kebab) && env.safeArea[kebab] !== undefined) {
-    raw = env.safeArea[kebab];
-  } else {
-    return 0;
+  const key = hasOwn(EDGE_CAMEL, edge) ? edge : String(edge);
+  if (safeAreaPassDepth > 0 && safeAreaEdgePassCache) {
+    const passEdges = safeAreaEdgePassCache.get(env);
+    if (passEdges && hasOwn(passEdges, key)) return passEdges[key];
+    const raw = readEdgeRawSource(env, key);
+    const value = raw === undefined ? 0 : positiveFiniteOrZero(raw);
+    let target = passEdges;
+    if (!target) {
+      target = Object.create(null);
+      safeAreaEdgePassCache.set(env, target);
+    }
+    target[key] = value;
+    return value;
   }
-  const n = Number(raw);
-  return Number.isFinite(n) && n > 0 ? n : 0;
+  return readSafeAreaInsetMemoized(env, key);
+}
+
+function readSafeAreaInsetMemoized(env, edge) {
+  const raw = readEdgeRawSource(env, edge);
+  const cacheable = isPrimitiveRaw(raw);
+  const safeRaw = cacheable ? raw : UNCACHEABLE_RAW;
+  let perEnv = insetValueMemo.get(env);
+  const cached = perEnv ? perEnv[edge] : undefined;
+  if (cached && cacheable && cached.raw === safeRaw) return cached.value;
+  const value = raw === undefined ? 0 : positiveFiniteOrZero(raw);
+  if (!perEnv) {
+    perEnv = Object.create(null);
+    insetValueMemo.set(env, perEnv);
+  }
+  perEnv[edge] = { raw: safeRaw, value };
+  return value;
 }
 
 function toFiniteNumber(value, label) {
@@ -176,7 +296,51 @@ export function getSafeAreaInset(env, edgeOrName) {
 }
 
 export function getSafeAreaInsets(env) {
-  const out = {};
-  for (const edge of SAFE_AREA_EDGES) out[edge] = readSafeAreaInset(env, edge);
-  return Object.freeze(out);
+  if (!env || typeof env !== 'object') return ZERO_INSETS;
+  if (safeAreaPassDepth > 0 && safeAreaInsetsPassCache) {
+    const passHit = safeAreaInsetsPassCache.get(env);
+    if (passHit) return passHit.out;
+  }
+  const rawTop = readEdgeRawSource(env, 'top');
+  const rawRight = readEdgeRawSource(env, 'right');
+  const rawBottom = readEdgeRawSource(env, 'bottom');
+  const rawLeft = readEdgeRawSource(env, 'left');
+  const allPrimitive = isPrimitiveRaw(rawTop) && isPrimitiveRaw(rawRight)
+    && isPrimitiveRaw(rawBottom) && isPrimitiveRaw(rawLeft);
+
+  const cached = insetsMemo.get(env);
+  if (cached && allPrimitive
+    && cached.rawTop === rawTop && cached.rawRight === rawRight
+    && cached.rawBottom === rawBottom && cached.rawLeft === rawLeft) {
+    if (safeAreaPassDepth > 0 && safeAreaInsetsPassCache) {
+      safeAreaInsetsPassCache.set(env, {
+        rawTop,
+        rawRight,
+        rawBottom,
+        rawLeft,
+        out: cached.out,
+      });
+    }
+    return cached.out;
+  }
+
+  const out = Object.freeze({
+    top: rawTop === undefined ? 0 : positiveFiniteOrZero(rawTop),
+    right: rawRight === undefined ? 0 : positiveFiniteOrZero(rawRight),
+    bottom: rawBottom === undefined ? 0 : positiveFiniteOrZero(rawBottom),
+    left: rawLeft === undefined ? 0 : positiveFiniteOrZero(rawLeft),
+  });
+  if (allPrimitive) {
+    insetsMemo.set(env, { rawTop, rawRight, rawBottom, rawLeft, out });
+  }
+  if (safeAreaPassDepth > 0 && safeAreaInsetsPassCache) {
+    safeAreaInsetsPassCache.set(env, {
+      rawTop,
+      rawRight,
+      rawBottom,
+      rawLeft,
+      out,
+    });
+  }
+  return out;
 }
