@@ -1285,6 +1285,7 @@ export function createBackdropBlurPass(options = {}) {
           algorithm: geo.algorithm,
           levels: geo.levels,
           tintColor: tintColor.slice(),
+          earlyRelease: Boolean(callOpts.earlyRelease),
           viewportWidth: vpInfo.width > 0 ? vpInfo.width : (geo.region[2] || geo.boundsTarget[2] || 1),
           viewportHeight: vpInfo.height > 0 ? vpInfo.height : (geo.region[3] || geo.boundsTarget[3] || 1),
           item,

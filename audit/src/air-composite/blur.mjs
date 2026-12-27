@@ -730,22 +730,33 @@ function compileShader(gl, type, source) {
 
 function createProgram(gl, fragmentSource, vertexSource = FULLSCREEN_VERTEX) {
   const program = gl.createProgram();
-  const vs = compileShader(gl, enumOf(gl, 'VERTEX_SHADER'), vertexSource);
-  const fs = compileShader(gl, enumOf(gl, 'FRAGMENT_SHADER'), fragmentSource);
-  gl.attachShader(program, vs);
-  gl.attachShader(program, fs);
-  gl.linkProgram(program);
-  if (typeof gl.deleteShader === 'function') {
-    gl.deleteShader(vs);
-    gl.deleteShader(fs);
-  }
-  if (typeof gl.getProgramParameter === 'function') {
-    const ok = gl.getProgramParameter(program, enumOf(gl, 'LINK_STATUS'));
-    if (ok === false) {
-      const log = typeof gl.getProgramInfoLog === 'function' ? gl.getProgramInfoLog(program) : '';
-      callIf(gl, 'deleteProgram', program);
-      throw new Error(`blur: program link failed: ${String(log || '')}`);
+  let vs = null;
+  let fs = null;
+  try {
+    vs = compileShader(gl, enumOf(gl, 'VERTEX_SHADER'), vertexSource);
+    fs = compileShader(gl, enumOf(gl, 'FRAGMENT_SHADER'), fragmentSource);
+    gl.attachShader(program, vs);
+    gl.attachShader(program, fs);
+    gl.linkProgram(program);
+    if (typeof gl.deleteShader === 'function') {
+      gl.deleteShader(vs);
+      gl.deleteShader(fs);
+      vs = null;
+      fs = null;
     }
+    if (typeof gl.getProgramParameter === 'function') {
+      const ok = gl.getProgramParameter(program, enumOf(gl, 'LINK_STATUS'));
+      if (ok === false) {
+        const log = typeof gl.getProgramInfoLog === 'function' ? gl.getProgramInfoLog(program) : '';
+        callIf(gl, 'deleteProgram', program);
+        throw new Error(`blur: program link failed: ${String(log || '')}`);
+      }
+    }
+  } catch (err) {
+    if (vs) callIf(gl, 'deleteShader', vs);
+    if (fs) callIf(gl, 'deleteShader', fs);
+    callIf(gl, 'deleteProgram', program);
+    throw err;
   }
   return program;
 }
