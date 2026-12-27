@@ -63,7 +63,9 @@ export function isCjkCodePoint(cp) {
     || (cp >= 0x4e00 && cp <= 0x9fff)
     || (cp >= 0xac00 && cp <= 0xd7a3)
     || (cp >= 0xf900 && cp <= 0xfaff)
-    || (cp >= 0x20000 && cp <= 0x2fa1f);
+    || (cp >= 0x1b170 && cp <= 0x1b2fb)
+    || (cp >= 0x20000 && cp <= 0x2fa1f)
+    || (cp >= 0x30000 && cp <= 0x323af);
 }
 
 const PROHIBIT_START_SET = new Set(Array.from(LINE_BREAK_PROHIBIT_START).map((c) => c.codePointAt(0)));
@@ -319,26 +321,44 @@ function makeMetricReader(metricsProvider, fontSpec) {
   };
 
   // 根据 getAdvance.length 探测参数签名：标准契约 (face, codePoint) length>=2；简化假 provider (cp) length===1
+  // provider 在一次 layoutText 内为纯函数（结果只取决于固定 face 描述），故按 codePoint / (left,right) 备忘，
+  // 重复字符不再反复跨 provider 调用；输出与逐字查询逐位一致。
   const advanceTakesFace = metricsProvider.getAdvance.length >= 2;
+  const advanceCache = new Map();
   const getAdvance = (cp) => {
+    if (advanceCache.has(cp)) return advanceCache.get(cp);
     const raw = advanceTakesFace
       ? metricsProvider.getAdvance(face, cp)
       : metricsProvider.getAdvance(cp);
     const v = raw && typeof raw === 'object' && raw.advance !== undefined ? raw.advance : raw;
     const n = Number(v);
-    return Number.isFinite(n) ? n : 0;
+    const result = Number.isFinite(n) ? n : 0;
+    advanceCache.set(cp, result);
+    return result;
   };
 
   let kernFn = null;
   if (typeof metricsProvider.getKern === 'function') {
     const takesFace = metricsProvider.getKern.length >= 3;
+    const kernCache = new Map();
     kernFn = (a, b) => {
+      const cacheKey = `${a},${b}`;
+      if (kernCache.has(cacheKey)) return kernCache.get(cacheKey);
       const raw = takesFace ? metricsProvider.getKern(face, a, b) : metricsProvider.getKern(a, b);
       const n = Number(raw);
-      return Number.isFinite(n) ? n : 0;
+      const result = Number.isFinite(n) ? n : 0;
+      kernCache.set(cacheKey, result);
+      return result;
     };
   } else if (typeof metricsProvider.kern === 'function') {
-    kernFn = (a, b) => Number(metricsProvider.kern(a, b)) || 0;
+    const kernCache = new Map();
+    kernFn = (a, b) => {
+      const cacheKey = `${a},${b}`;
+      if (kernCache.has(cacheKey)) return kernCache.get(cacheKey);
+      const result = Number(metricsProvider.kern(a, b)) || 0;
+      kernCache.set(cacheKey, result);
+      return result;
+    };
   }
 
   const rawMetrics = metricsProvider.getMetrics(face);

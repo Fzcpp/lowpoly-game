@@ -127,14 +127,26 @@ function createBlankShelfState(pad) {
 
 // 与 M519 browser-glyph-rasterizer 的 normalizeFontDescriptor 保持同口径：
 // family 必填非空字符串（缺省 'font'）、weight 取正数否则 400、style 非空字符串否则 'normal'、sizePx 缺省 16。
+function normalizeAtlasWeight(value) {
+  if (typeof value === 'string') {
+    const w = value.trim().toLowerCase();
+    if (w === 'normal') return 400;
+    if (w === 'bold') return 700;
+    const n = Number(w);
+    if (Number.isFinite(n) && n > 0) return n;
+    return 400;
+  }
+  const weightNum = Number(value);
+  return Number.isFinite(weightNum) && weightNum > 0 ? weightNum : 400;
+}
+
 function fontFields(font) {
   const f = font && typeof font === 'object' ? font : {};
   const rawFamily = f.family !== undefined && f.family !== null && f.family !== '' ? f.family
     : (f.fontFamily !== undefined && f.fontFamily !== null && f.fontFamily !== '' ? f.fontFamily : 'font');
   const family = String(rawFamily);
-  const weightNum = Number(f.weight);
-  const weight = Number.isFinite(weightNum) && weightNum > 0 ? weightNum : 400;
-  const style = typeof f.style === 'string' && f.style.length > 0 ? f.style : 'normal';
+  const weight = normalizeAtlasWeight(f.weight);
+  const style = typeof f.style === 'string' && f.style.trim() ? f.style.trim().toLowerCase() : 'normal';
   const sizeNum = f.sizePx !== undefined ? Number(f.sizePx) : (f.fontSizePx !== undefined ? Number(f.fontSizePx) : 16);
   const sizePx = Number.isFinite(sizeNum) && sizeNum > 0 ? sizeNum : 16;
   return { family, weight, style, sizePx };
@@ -324,7 +336,8 @@ export function createGlyphAtlas(options = {}) {
     Object.defineProperty(record, '_placement', { value: placement, enumerable: false });
     glyphs.set(key, record);
     placements.push(placement);
-    page.glyphCount += 1;
+    // 替换已有 key 时 prev 已摘除旧 placement：只有新 key 才增加页字形计数，避免 glyphCount 漂移
+    if (!prev || prev.pageIndex !== page.pageIndex) page.glyphCount += 1;
 
     // 若调用方给了 R8 alpha 字节数组，拷入页缓冲；其它宿主位图源保留在 source 由上传层处理。
     if (!isPreset && entry.data != null) {
@@ -794,6 +807,7 @@ export function emitGlyphQuads(options = {}) {
     keyResolver,
     skipMissing = true,
     advanceMissing = false,
+    fallbackFonts = [],
   } = options || {};
 
   const quads = [];
@@ -842,6 +856,14 @@ export function emitGlyphQuads(options = {}) {
         info = resolvedKey !== undefined && resolvedKey !== null ? atlas.getGlyph(resolvedKey) : null;
       } else {
         info = findGlyphForCodePoint(atlas, g, cp, font);
+        // 加法式回退：主 font 未命中时依次尝试 fallbackFonts（精确 key 命中优先，仍不回退裸 codePoint）
+        if (!info && Array.isArray(fallbackFonts)) {
+          for (const fbFont of fallbackFonts) {
+            if (!fbFont || fbFont === font) continue;
+            info = findGlyphForCodePoint(atlas, g, cp, fbFont);
+            if (info) break;
+          }
+        }
         resolvedKey = info ? info.key : undefined;
       }
 

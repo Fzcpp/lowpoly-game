@@ -7,6 +7,9 @@
  *   - getMetrics(face) -> { unitsPerEm, ascent, descent, lineGap, ... }（px，ascent/descent 均为正幅值）
  *
  * face 参数可以是 openFace 返回的 face 句柄、{ family, sizePx, weight, style } 字体描述，或省略（用当前默认 face）。
+ * 同 family 多 face 时按「样式偏好序（italic/oblique 互为次选、normal 最后）+ 字重距离」选最近的 face
+ *（未指定 weight/style 时不参与排序、保持注册序）；字体描述还可带 fallbackFamilies / fallbacks / fallbackFamily
+ * 回退链，主 family 未注册时依次尝试回退 family，全部未注册才抛 FACE_NOT_FOUND。
  * codePoint 参数只接受整数 codePoint 或恰好单个 code point 的字符串；多字符字符串（如 'AV'）抛 INVALID_CODE_POINT。
  * fontMetrics 支持 fontMetrics(faceOrSpec)、fontMetrics(fontBytes, { fontSizePx, faceIndex })（不注册 face、
  * 不改默认 face 的临时解析）与 fontMetrics(unitsPerEm, ascent, descent, lineGap)（纯数值归一化）三种形态。
@@ -400,6 +403,54 @@ function normalizeStyle(style) {
   return typeof style === 'string' && style.trim() ? style.trim().toLowerCase() : 'normal';
 }
 
+// CSS Fonts 样式偏好序：请求样式最优先，其余斜体类互为次选、normal 兜底（与 air-font-stack 同口径）。
+const STYLE_PREFERENCE_ORDER = Object.freeze({
+  normal: Object.freeze(['normal', 'oblique', 'italic']),
+  italic: Object.freeze(['italic', 'oblique', 'normal']),
+  oblique: Object.freeze(['oblique', 'italic', 'normal']),
+});
+
+function stylePreferenceRank(recStyle, wantStyle) {
+  if (recStyle === wantStyle) return 0;
+  const order = STYLE_PREFERENCE_ORDER[wantStyle];
+  if (!order) return 1;
+  const idx = order.indexOf(recStyle);
+  return idx >= 0 ? idx : order.length;
+}
+
+// 在同 family 候选 face 中选样式最近、字重距离最小者；未指定项不参与排序、平局保持注册序。
+function pickBestFace(candidates, wantWeight, wantStyle) {
+  let best = null;
+  let bestStyleRank = Infinity;
+  let bestWeightDist = Infinity;
+  for (const rec of candidates) {
+    const styleRank = wantStyle === undefined ? 0 : stylePreferenceRank(rec.style, wantStyle);
+    const weightDist = wantWeight === undefined ? 0 : Math.abs((Number(rec.weight) || 400) - wantWeight);
+    if (styleRank < bestStyleRank || (styleRank === bestStyleRank && weightDist < bestWeightDist)) {
+      best = rec;
+      bestStyleRank = styleRank;
+      bestWeightDist = weightDist;
+    }
+  }
+  return best;
+}
+
+// 归一化字体描述上的回退 family 链（fallbackFamilies / fallbacks / fallbackFamily，数组或逗号字符串）。
+function fallbackFamilyKeys(target) {
+  if (!target || typeof target !== 'object') return [];
+  const raw = target.fallbackFamilies !== undefined
+    ? target.fallbackFamilies
+    : (target.fallbacks !== undefined ? target.fallbacks : target.fallbackFamily);
+  if (raw === undefined || raw === null) return [];
+  const list = Array.isArray(raw) ? raw : String(raw).split(',');
+  const keys = [];
+  for (const item of list) {
+    const key = normalizeFontFamilyKey(item);
+    if (key && !keys.includes(key)) keys.push(key);
+  }
+  return keys;
+}
+
 export class AirFontShaper {
   constructor(exportsObj) {
     const check = validateFontShaperExports(exportsObj);
@@ -610,11 +661,18 @@ export class AirFontShaper {
       const key = normalizeFontFamilyKey(famInput);
       const wantWeight = typeof target === 'object' && target.weight !== undefined ? normalizeWeight(target.weight) : undefined;
       const wantStyle = typeof target === 'object' && target.style !== undefined ? normalizeStyle(target.style) : undefined;
-      rec = this._faces.find((r) => r.familyKey === key
-        && (wantWeight === undefined || r.weight === wantWeight)
-        && (wantStyle === undefined || r.style === wantStyle))
-        || this._faces.find((r) => r.familyKey === key)
-        || null;
+      rec = null;
+      const candidateKeys = [key];
+      for (const fbKey of fallbackFamilyKeys(target)) {
+        if (fbKey !== key && !candidateKeys.includes(fbKey)) candidateKeys.push(fbKey);
+      }
+      for (const candidateKey of candidateKeys) {
+        const candidates = this._faces.filter((r) => r.familyKey === candidateKey);
+        if (candidates.length > 0) {
+          rec = pickBestFace(candidates, wantWeight, wantStyle);
+          break;
+        }
+      }
       if (!rec) {
         throw new FontShaperError(`no face registered for family "${String(famInput)}"; call openFace(fontBytes, { family }) first`, FONT_SHAPER_ERROR.FACE_NOT_FOUND);
       }
@@ -863,15 +921,29 @@ export class AirFontShaper {
 
   /**
    * 导出纯 FontMetricsProvider 接口，直接传给 layoutText({ metricsProvider })。
+   * defaults 可带 fallbackFamilies / fallbacks 回退链：主 family 未注册时按链依次回退（见 _resolveFace）。
    */
   toMetricsProvider(defaults = {}) {
     const shaper = this;
     const defaultFamily = defaults.family;
     const defaultSizePx = defaults.sizePx !== undefined ? defaults.sizePx : defaults.fontSizePx;
+    const defaultFallbacks = defaults.fallbackFamilies !== undefined ? defaults.fallbackFamilies : defaults.fallbacks;
     const resolveTarget = (face) => {
-      if (face !== undefined && face !== null) return face;
+      if (face !== undefined && face !== null) {
+        if (defaultFallbacks !== undefined
+          && typeof face === 'object'
+          && !face[FACE_REC]
+          && face.fallbackFamilies === undefined
+          && face.fallbacks === undefined
+          && face.fallbackFamily === undefined) {
+          return { ...face, fallbackFamilies: defaultFallbacks };
+        }
+        return face;
+      }
       if (defaultFamily !== undefined) {
-        return { family: defaultFamily, sizePx: defaultSizePx !== undefined ? defaultSizePx : face && face.sizePx };
+        const target = { family: defaultFamily, sizePx: defaultSizePx !== undefined ? defaultSizePx : face && face.sizePx };
+        if (defaultFallbacks !== undefined) target.fallbackFamilies = defaultFallbacks;
+        return target;
       }
       return undefined;
     };
