@@ -232,10 +232,15 @@ test('M742 registry ensure with var color resolves through customProps variant',
   assert.equal(calls.length, 1);
   const markup = decodeURIComponent(calls[0].slice(PREFIX.length));
   assert.match(markup, /stroke="#f3ead8"/);
-  assert.match(resource.resourceId, /var\(--paper\)/);
+  // M742-r2 P2-1: the key color segment resolves to the concrete baked
+  // color (the header invariant), and the scope is fingerprinted in.
+  assert.match(resource.resourceId, /%23f3ead8/);
+  assert.doesNotMatch(resource.resourceId, /var\(--paper\)/);
   const entry = registry.get(svg, { color: 'var(--paper)', customProps: { '--paper': '#f3ead8' } });
   assert.ok(entry);
   assert.equal(entry.colorExplicit, 'var(--paper)');
+  assert.equal(entry.color, '#f3ead8');
+  assert.match(entry.scopeKey, /--paper=%23f3ead8/);
 
   await assert.rejects(
     registry.ensure(svg, { color: 'var(--nope)' }),
@@ -263,4 +268,144 @@ test('M742 registry default variant resolves inline ancestor var without caller 
   const markup = decodeURIComponent(calls[0].slice(PREFIX.length));
   assert.match(markup, /stroke="#f3ead8"/);
   assert.match(resource.resourceId, /%23f3ead8|#f3ead8|color/);
+});
+
+test('M742-r2 P2-1 two customProps scopes for one var token get distinct registry variants', async () => {
+  const doc = makeDoc();
+  const host = doc.createElement('div');
+  host.innerHTML = `<button class="hud-icon">${FRUIT_PAUSE}</button>`;
+  doc.body.appendChild(host);
+  const svg = host.firstChild.firstChild;
+  const { decodeImage, calls } = fakeDecoder();
+  const registry = createSvgResourceRegistry({ doc, decodeImage });
+  doc.flushDirtyBatch({ notify: false });
+
+  // The reviewer probe from round 1: the second scope must NOT silently
+  // reuse the first scope's baked bitmap.
+  const first = await registry.ensure(svg, {
+    color: 'var(--paper)',
+    customProps: { '--paper': '#111111' },
+  });
+  assert.equal(calls.length, 1);
+  assert.match(decodeURIComponent(calls[0].slice(PREFIX.length)), /stroke="#111111"/);
+  assert.match(first.resourceId, /%23111111/);
+
+  const second = await registry.ensure(svg, {
+    color: 'var(--paper)',
+    customProps: { '--paper': '#222222' },
+  });
+  assert.equal(calls.length, 2, 'second scope decodes its own markup');
+  assert.match(decodeURIComponent(calls[1].slice(PREFIX.length)), /stroke="#222222"/);
+  assert.notEqual(second.resourceId, first.resourceId);
+  assert.match(second.resourceId, /%23222222/);
+
+  // get() distinguishes the scopes too, and Map and object forms with
+  // equal values converge on the same variant.
+  const e1 = registry.get(svg, { color: 'var(--paper)', customProps: { '--paper': '#111111' } });
+  const e2 = registry.get(svg, {
+    color: 'var(--paper)',
+    customProps: new Map([['--paper', '#222222']]),
+  });
+  assert.ok(e1 && e2);
+  assert.notEqual(e1.key, e2.key);
+  assert.equal(e1.color, '#111111');
+  assert.equal(e2.color, '#222222');
+  const again = await registry.ensure(svg, {
+    color: 'var(--paper)',
+    customProps: new Map([['--paper', '#111111']]),
+  });
+  assert.equal(again, first);
+  assert.equal(calls.length, 2, 'identical scope reuses the settled entry');
+
+  // rootEffectiveColor honors options.customProps (round-1 nit).
+  assert.equal(
+    rootEffectiveColor(svg, { customProps: { '--paper': '#334455' } }),
+    '',
+  );
+  const styled = parseSvg(
+    doc,
+    '<svg viewBox="0 0 24 24" style="color: var(--paper)">'
+    + '<path d="M8 5v14" stroke="currentColor"/></svg>',
+  );
+  assert.equal(rootEffectiveColor(styled, { customProps: { '--paper': '#334455' } }), '#334455');
+  assert.equal(rootEffectiveColor(styled, { customProps: new Map([['--paper', '#334455']]) }), '#334455');
+  assert.equal(rootEffectiveColor(styled), 'var(--paper)');
+});
+
+test('M742-r2 P2-2 non-strict var() fallback substitutes when the fallback resolves concretely', () => {
+  const doc = makeDoc();
+  // Reviewer probe: fill="var(--missing, var(--paper))" with --paper in
+  // scope previously survived verbatim and standalone rasterizers
+  // dropped it entirely.
+  const svg = parseSvg(
+    doc,
+    '<svg viewBox="0 0 24 24">'
+    + '<path d="M0 0h24v24H0Z" fill="var(--missing, var(--paper))"/>'
+    + '<rect width="3" fill="var(--missing, #123456)"/>'
+    + '<circle r="2" fill="var(--missing)"/>'
+    + '<line x1="0" y1="0" x2="1" y2="1" stroke="var(--missing, var(--also-missing))"/>'
+    + '</svg>',
+  );
+  const out = serializeSvgNode(svg, { customProps: { '--paper': '#abcdef' } });
+  assert.match(out, /fill="#abcdef"/);
+  assert.doesNotMatch(out, /var\(--missing, var\(--paper\)\)/);
+  // Literal fallbacks keep the authored token — the pre-existing P2-2
+  // preservation contract pinned in serialize.test.mjs (round-1 review
+  // accepted it; a nested-var fallback is the only rescued shape).
+  assert.match(out, /fill="var\(--missing, #123456\)"/);
+  // No fallback at all, and a fallback that stays unresolvable, keep
+  // their authored tokens.
+  assert.match(out, /fill="var\(--missing\)"/);
+  assert.match(out, /stroke="var\(--missing, var\(--also-missing\)\)"/);
+
+  // Inline-style carrier gets the same treatment.
+  const inlineSvg = parseSvg(
+    doc,
+    '<svg viewBox="0 0 24 24"><rect width="3" style="fill: var(--missing, var(--paper))"/></svg>',
+  );
+  const inlineOut = serializeSvgNode(inlineSvg, { customProps: { '--paper': '#abcdef' } });
+  assert.match(inlineOut, /style="fill: #abcdef"/);
+});
+
+test('M742-r2 P2-2 opacity presentation attributes substitute var() against the element scope', () => {
+  const doc = makeDoc();
+  const svg = parseSvg(
+    doc,
+    '<svg viewBox="0 0 24 24" style="--o: 0.25; --fo: 40%">'
+    + '<rect width="3" opacity="var(--o)"/>'
+    + '<rect width="3" fill-opacity="var(--fo)"/>'
+    + '<rect width="3" opacity="var(--missing, 0.75)"/>'
+    + '<rect width="3" opacity="var(--missing)"/>'
+    + '<rect width="3" style="opacity: var(--o)"/>'
+    + '<rect width="3" style="stroke-opacity: var(--missing, 0.6)"/>'
+    + '</svg>',
+  );
+  const out = serializeSvgNode(svg);
+  assert.match(out, /opacity="0\.25"/);
+  // Percent opacity values clamp through the same parseOpacityValue
+  // path the resolver bake uses.
+  assert.match(out, /fill-opacity="0\.4"/);
+  // Opacity values are numeric-clamped, so unlike paint attributes a
+  // literal fallback is consumed here (an unclamped `var(...)` token in
+  // a numeric attribute paints nothing standalone).
+  assert.match(out, /opacity="0\.75"/);
+  // Unresolvable token keeps its authored form.
+  assert.match(out, /opacity="var\(--missing\)"/);
+  // Inline-style opacity declarations: defined var substitutes, a
+  // concrete fallback substitutes.
+  assert.match(out, /style="opacity: 0\.25"/);
+  assert.match(out, /style="stroke-opacity: 0\.6"/);
+  assert.doesNotMatch(out, /var\(--o\)|var\(--fo\)/);
+});
+
+test('M742-r2 P2-2 currentColor fallback inside var() keeps the pre-existing bake contract', () => {
+  const doc = makeDoc();
+  const svg = parseSvg(
+    doc,
+    '<svg viewBox="0 0 24 24"><rect width="3" fill="var(--currentColorFill, currentColor)" '
+    + 'stroke="var(--strokeColor, url(#currentColorGrad))"/></svg>',
+  );
+  const out = serializeSvgNode(svg, { color: '#224466' });
+  assert.match(out, /fill="var\(--currentColorFill, #224466\)"/);
+  assert.match(out, /stroke="var\(--strokeColor, url\(#currentColorGrad\)\)"/);
 });

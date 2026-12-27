@@ -1760,8 +1760,11 @@ const CUSTOM_PROP_NAME_RE = /^--[A-Za-z0-9_-]+$/;
 // the element itself) and, when a StyleResolver entry is present, its
 // `rawCustom` map. Undefined names, cycles, malformed tokens and over-deep
 // chains keep the authored `var(...)` slice verbatim (the pre-existing
-// P2-2 contract: a standalone rasterizer applies the fallback, and
-// `bakeCurrentColor` still bakes a `currentColor` fallback). This turns
+// P2-2 contract), with one refinement (M742-r2 P2-2): a nested-var
+// fallback that itself resolves (`var(--missing, var(--paper))` with
+// `--paper` in scope) substitutes, because a standalone rasterizer
+// drops the whole token; literal fallbacks keep the authored token
+// (bakeCurrentColor still bakes a `currentColor` fallback). This turns
 // fruit-ninja HUD icons (`color: var(--paper)` + `stroke="currentColor"`)
 // and clash-royale gradient stops carrying `var()`/currentColor into
 // concrete paints whenever a resolver or inline scope defines the name,
@@ -1805,10 +1808,13 @@ function resolveVarTokens(value, scope, depth = 0, active = new Set(), useFallba
     out += s.slice(i, idx);
     if (raw === undefined || raw === null || active.has(name)) {
       // Undefined or cyclic: preserve the authored token (fallback and
-      // all) so downstream sanitizers/bakes see the pre-M742 value. The
-      // strict option-color path (`useFallback`) instead substitutes the
-      // CSS fallback, matching var() semantics for API-supplied colors.
-      if (useFallback && comma >= 0 && !active.has(name)) {
+      // all) so downstream sanitizers/bakes see the pre-M742 value,
+      // unless the strict option-color path (`useFallback`) applies plain
+      // CSS fallback semantics, or — M742-r2 P2-2 — the fallback is a
+      // nested var() chain that itself resolves, which a standalone
+      // rasterizer would otherwise drop with the whole token.
+      if (comma >= 0 && !active.has(name)
+        && (useFallback || fallbackResolvesConcretely(inner.slice(comma + 1), scope, depth, active))) {
         out += resolveVarTokens(
           inner.slice(comma + 1).trim(), scope, depth + 1, active, useFallback,
         );
@@ -1826,6 +1832,25 @@ function resolveVarTokens(value, scope, depth = 0, active = new Set(), useFallba
     i = close + 1;
   }
   return out;
+}
+
+// M742-r2 P2-2: true when `fallback` is itself a var() chain that
+// resolves (within the same depth budget as resolveVarTokens) to
+// var-free text, so the non-strict path may substitute it — e.g.
+// `var(--missing, var(--paper))` with `--paper` in scope. Literal
+// fallbacks (`var(--x, #123456)`, `var(--x, currentColor)`,
+// `var(--x, url(#g))`) deliberately keep the authored token: that is
+// the pre-existing P2-2 preservation contract (bakeCurrentColor still
+// bakes a currentColor fallback in place), and the round-1 review
+// pinned it. Only a nested var() gives the downstream bakes nothing
+// to work with, so only that shape is rescued here.
+function fallbackResolvesConcretely(fallback, scope, depth, active) {
+  if (depth > 15) return false;
+  const raw = String(fallback ?? '').trim();
+  if (!/var\(/i.test(raw)) return false;
+  const resolved = resolveVarTokens(raw, scope, depth + 1, active);
+  return typeof resolved === 'string' && resolved.trim() !== ''
+    && !/var\(/i.test(resolved);
 }
 
 function customScopeFor(node, resolverEntry) {
@@ -2153,12 +2178,64 @@ function resolveStyleFor(node, resolveStyle) {
 }
 
 /**
+ * Merge caller-supplied `customProps` (plain object or Map of string
+ * values, M742 `options.customProps` semantics) into `scope`. Only
+ * `--name` entries with non-empty string values are kept, matching the
+ * scope serializeSvgNode builds from `options.customProps`. Returns the
+ * scope for chaining.
+ */
+export function mergeCustomPropsIntoScope(scope, customProps) {
+  if (!scope || typeof scope.set !== 'function') return scope;
+  if (customProps === null || customProps === undefined) return scope;
+  const add = (key, value) => {
+    if (typeof key !== 'string' || !CUSTOM_PROP_NAME_RE.test(key)) return;
+    if (typeof value !== 'string') return;
+    const t = value.trim();
+    if (t) scope.set(key, t);
+  };
+  if (customProps instanceof Map) {
+    for (const [k, v] of customProps) add(k, v);
+  } else if (typeof customProps === 'object') {
+    for (const k of Object.keys(customProps)) add(k, customProps[k]);
+  }
+  return scope;
+}
+
+/**
+ * Boot var() scope serializeSvgNode builds for an <svg> root: custom
+ * properties declared on ancestors above the root, refined by caller
+ * `customProps` (object or Map). Exported for the registry (M742-r2
+ * P2-1) so variant identity can resolve a caller `var(--x)` color
+ * exactly the way the serializer's option-color path does.
+ */
+export function buildCustomScopeFor(node, customProps) {
+  const scope = customScopeFor(node && node.parentNode ? node.parentNode : null, null);
+  return mergeCustomPropsIntoScope(scope, customProps);
+}
+
+/**
+ * Strictly resolve `var(...)` tokens in `value` against `scope` (CSS
+ * fallback semantics, same as the options.color/overrideColor path):
+ * returns the resolved string, or null when a token remains
+ * unresolvable (undefined name, cycle, malformed). Non-var values pass
+ * through unchanged.
+ */
+export function resolveVarTokenValue(value, scope) {
+  if (typeof value !== 'string') return null;
+  if (!/var\(/i.test(value)) return value;
+  const out = resolveVarTokens(value, scope, 0, new Set(), true);
+  return /var\(/i.test(out) ? null : out;
+}
+
+/**
  * Effective authored/resolved root color of an <svg> node, mirroring the
  * color resolution serializeSvgNode applies at the root (StyleRecord and
  * resolveStyle values included). Returns '' when the root declares no
- * concrete color.
+ * concrete color. `options.customProps` (plain object or Map) joins the
+ * var() scope exactly as `serializeSvgNode`'s option does, so a root
+ * `color: var(--paper)` resolves against the caller scope (M742-r2 P2-1).
  * @param {object} node
- * @param {{resolveStyle?: *}} [options]
+ * @param {{resolveStyle?: *, customProps?: object|Map}} [options]
  * @returns {string}
  */
 export function rootEffectiveColor(node, options = {}) {
@@ -2190,6 +2267,10 @@ export function rootEffectiveColor(node, options = {}) {
   for (const d of inlineDecls) {
     if (d.prop.startsWith('--')) varScope.set(d.prop, d.value);
   }
+  // M742-r2 P2-1: caller-supplied customProps refines the scope last,
+  // mirroring serializeSvgNode's boot scope (options.customProps wins
+  // over inline/ancestor declarations).
+  mergeCustomPropsIntoScope(varScope, options && options.customProps);
   const resolveVarsIn = (value) => (typeof value === 'string' && /var\(/i.test(value)
     ? resolveVarTokens(value, varScope)
     : value);
@@ -2387,6 +2468,13 @@ function serializeElement(node, ctx, inheritedColor, depth, ancestors, isRoot) {
     const out = resolveVarTokens(value, varScope);
     return out === null ? value : out;
   };
+  // M742-r2 P2-2: opacity-family values parse as numbers, so a
+  // `var(--missing, 0.75)` literal fallback substitutes here (the
+  // strict token resolver) even though paint attributes keep the
+  // authored token per the P2-2 preservation contract.
+  const resolveOpacityVarsIn = (value) => (typeof value === 'string' && /var\(/i.test(value)
+    ? resolveVarTokens(value, varScope, 0, new Set(), true)
+    : value);
 
   const inlineColor = declValue(inlineDecls, 'color');
   const attrColor = attrs.has('color') ? attrs.get('color').value : null;
@@ -2490,6 +2578,25 @@ function serializeElement(node, ctx, inheritedColor, depth, ancestors, isRoot) {
       if (safeInline === null) return null;
       return { prop: d.prop, value: bakeCurrentColor(safeInline, effectiveColor), important: d.important };
     }
+    // M742-r2 P2-2: inline opacity-family declarations get the same
+    // substitution plus a numeric clamp, clamped to the same [0,1]
+    // domain the resolver path uses; tokens that stay unresolvable
+    // (and sanitize) keep their authored form. Opacity values are
+    // numeric-parsed rather than paint-sanitized, so a literal
+    // fallback (`var(--o, 0.5)`) substitutes here even though paint
+    // attributes keep the authored token (see fallbackResolvesConcretely).
+    // Non-OPACITY_PROPS declarations keep the pre-M742 pass-through.
+    if (OPACITY_PROPS.has(propLower) && /var\(/i.test(d.value)) {
+      const sub = resolveOpacityVarsIn(d.value);
+      const n = parseOpacityValue(sub);
+      if (n !== null) {
+        return { prop: d.prop, value: fmtNum(n), important: d.important };
+      }
+      if (/var\(/i.test(sub) && sanitizeCssDeclarationValue(sub) !== null) {
+        return { prop: d.prop, value: sub, important: d.important };
+      }
+      return null;
+    }
     return d;
   }).filter((d) => d !== null);
 
@@ -2499,6 +2606,29 @@ function serializeElement(node, ctx, inheritedColor, depth, ancestors, isRoot) {
       const safeAttr = sanitizeResolvedPresentationValue(propName, resolveVarsIn(entry.value));
       if (safeAttr === null) attrs.delete(propName);
       else entry.value = bakeCurrentColor(safeAttr, effectiveColor);
+    }
+  }
+  // M742-r2 P2-2: authored opacity presentation attributes
+  // (`opacity="var(--o)"`, `fill-opacity="var(--fo, 0.4)"`, …) carry the
+  // same var() tokens as the paint attributes above but historically
+  // passed through untouched because only BAKE_PROPS attrs were
+  // resolved. Substitute against this element's scope and clamp to a
+  // number when the substitution is concrete; keep the authored token
+  // when it stays unresolvable (a following resolver/inline override
+  // still wins via `overrides`). The loop runs before `overrides` are
+  // applied below, so a resolved value never clobbers a resolver bake.
+  for (const propName of OPACITY_PROPS) {
+    const entry = attrs.get(propName);
+    if (!entry || overrides.has(propName)) continue;
+    if (!/var\(/i.test(entry.value)) continue;
+    const sub = resolveOpacityVarsIn(entry.value);
+    const n = parseOpacityValue(sub);
+    if (n !== null) {
+      entry.value = fmtNum(n);
+    } else if (!/var\(/i.test(sub) || sanitizeCssPaintValue(sub) === null) {
+      attrs.delete(propName);
+    } else {
+      entry.value = sub;
     }
   }
   // Per-element var scope for children (custom props inherit down).
