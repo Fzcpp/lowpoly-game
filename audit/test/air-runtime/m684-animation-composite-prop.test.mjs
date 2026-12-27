@@ -115,6 +115,20 @@ test('M684 visibility: any visible endpoint keeps the whole segment visible; exa
   });
   assert.equal(filled.visibility, VISIBILITY.HIDDEN);
 
+  // M684 r1: at eased 0 (exact segment start) the visible-throughout rule yields the
+  // authored first-stop value; strictly inside the segment the visible endpoint wins.
+  const hvInfinite = { a: pair({ visibility: 'hidden' }, { visibility: 'visible' }) };
+  assert.equal(sampleAnimatedStyle({ style: { animation: 'a 1s linear infinite' }, keyframesOf: hvInfinite, timeMs: 0 }).visibility, VISIBILITY.HIDDEN, 'hidden->visible at t=0 is the authored hidden, not visible-throughout');
+  const threeStop = [
+    { offset: 0, declarations: { visibility: 'hidden' } },
+    { offset: 0.5, declarations: { visibility: 'visible' } },
+    { offset: 1, declarations: { visibility: 'hidden' } },
+  ];
+  assert.equal(sampleAnimatedStyle({ style: { animation: 'a 1s linear infinite' }, keyframesOf: { a: threeStop }, timeMs: 0 }).visibility, VISIBILITY.HIDDEN, 'three-stop at t=0 stays authored hidden');
+  assert.equal(sampleAnimatedStyle({ style: { animation: 'a 1s linear infinite' }, keyframesOf: { a: threeStop }, timeMs: 250 }).visibility, VISIBILITY.VISIBLE, 'three-stop inside the segment is visible');
+  assert.equal(sampleAnimatedStyle({ style: { animation: 'a 1s linear 2s backwards' }, keyframesOf: hvInfinite, timeMs: 1000 }).visibility, VISIBILITY.HIDDEN, 'backwards fill before delay is the authored hidden');
+  assert.equal(sampleAnimatedStyle({ style: { animation: 'a 1s linear 2s backwards' }, keyframesOf: hvInfinite, timeMs: 2250 }).visibility, VISIBILITY.VISIBLE, 'active phase after delay is visible');
+
   // Invalid visibility values fail the property (other properties still sample).
   const bogus = sampleAnimatedStyle({
     style: { animation: 'a 1s linear' },
@@ -173,6 +187,50 @@ test('M684 box-shadow: percentage lengths reject the value instead of resolving 
   });
   assert.equal(early.shadowRef.length, 1, 'before the discrete midpoint the valid endpoint still paints');
   close(early.shadowRef[0].color[0], 1);
+
+  // M684 r1: percentages inside color functions are legal colors and must still
+  // interpolate — only percentage LENGTH positions are invalid. A blanket '%'
+  // guard would discard these and flip discretely at eased 0.5 instead.
+  const rgbPct = sampleAnimatedStyle({
+    style: { animation: 'a 1s linear' },
+    keyframesOf: {
+      a: pair(
+        { 'box-shadow': '0px 0px 0px rgb(100%,0%,0%)' },
+        { 'box-shadow': '0px 0px 0px blue' },
+      ),
+    },
+    timeMs: 250,
+  });
+  assert.equal(rgbPct.shadowRef.length, 1, 'percentage color must not reject the shadow value');
+  close(rgbPct.shadowRef[0].color[0], 0.75, 1e-6, 'rgb(100%,0%,0%) -> blue at t=250 premultiplies to 0.75 red');
+  close(rgbPct.shadowRef[0].color[2], 0.25, 1e-6, 'blue channel at t=250');
+
+  const rgbAlpha = sampleAnimatedStyle({
+    style: { animation: 'a 1s linear' },
+    keyframesOf: {
+      a: pair(
+        { 'box-shadow': '0px 0px 0px rgb(255 0 0 / 50%)' },
+        { 'box-shadow': '0px 0px 0px blue' },
+      ),
+    },
+    timeMs: 250,
+  });
+  assert.equal(rgbAlpha.shadowRef.length, 1, 'percentage alpha inside rgb() must not reject the shadow value');
+  close(rgbAlpha.shadowRef[0].color[3], 0.625, 1e-6, 'alpha 0.5 -> 1 at t=250');
+  close(rgbAlpha.shadowRef[0].color[0], 0.6, 1e-6, 'premultiplied red at t=250');
+
+  // Percentage inside calc() in a length position is still a percentage length.
+  const calcPct = sampleAnimatedStyle({
+    style: { animation: 'a 1s linear' },
+    keyframesOf: {
+      a: pair(
+        { 'box-shadow': '0px 0px 0px red' },
+        { 'box-shadow': 'calc(10% + 2px) 0px 0px blue' },
+      ),
+    },
+    timeMs: 500,
+  });
+  assert.deepEqual(calcPct.shadowRef, [], 'calc() percentage length endpoint rejects like a bare % length');
 });
 
 // ---------------------------------------------------------------------------

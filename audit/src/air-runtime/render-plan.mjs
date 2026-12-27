@@ -1527,6 +1527,9 @@ function parseAnimatedVisibility(raw) {
 // CSS Transitions/Animations visibility interpolation: if either endpoint is `visible`,
 // the segment stays visible throughout (flips only at the exact endpoints, which the
 // sampler's first/last-stop paths already return as authored); otherwise discrete at eased 0.5.
+// M684 r1: at eased 0 the visible-throughout rule must yield the authored first-stop
+// value (hidden->visible at t=0 is HIDDEN, matching the discrete sampler convention);
+// only strictly inside the segment (local > 0) does the visible endpoint win.
 function interpolateAnimatedVisibility(stops, progress, easeLocal, easeSegment) {
   const first = stops[0];
   const last = stops[stops.length - 1];
@@ -1538,6 +1541,7 @@ function interpolateAnimatedVisibility(stops, progress, easeLocal, easeSegment) 
     const a = parseAnimatedVisibility(first.value);
     const b = parseAnimatedVisibility(stops[1].value);
     if (a === null || b === null) return eased < 0.5 ? a : b;
+    if (eased === 0) return a;
     if (a === VISIBILITY.VISIBLE || b === VISIBILITY.VISIBLE) return VISIBILITY.VISIBLE;
     return eased < 0.5 ? a : b;
   }
@@ -1604,6 +1608,22 @@ function extractBackgroundColorDecl(decls) {
   return undefined;
 }
 
+// True when a box-shadow value carries a percentage in a length position (a bare
+// `10%` token or a `calc()/clamp()/min()/max()` length containing `%`). Percentages
+// inside color functions never reach here as length tokens: splitValueTokens keeps
+// the whole function as one token and parseColor owns those percents.
+function shadowHasPercentageLength(text) {
+  for (const layerText of splitTopLevel(text, ',')) {
+    for (const tok of splitValueTokens(layerText.trim())) {
+      const len = parseLength(tok);
+      if (!len) continue;
+      if (len.unit === '%') return true;
+      if (len.unit === 'calc' && len.expression && len.expression.includes('%')) return true;
+    }
+  }
+  return false;
+}
+
 function parseAnimatedShadowLayers(raw, currentColor, lengthCtx) {
   if (raw === null || raw === undefined) return null;
   if (typeof raw !== 'string' && (Array.isArray(raw) || ArrayBuffer.isView(raw) || typeof raw === 'object') && !Array.isArray(raw)) {
@@ -1640,8 +1660,11 @@ function parseAnimatedShadowLayers(raw, currentColor, lengthCtx) {
   if (!Array.isArray(parsed)) return null;
   // M684: CSS forbids <percentage> lengths in box-shadow; air-style resolves them against
   // context bases, which would silently mis-size the layer — reject the value instead so
-  // interpolation falls back discretely/static like any malformed endpoint.
-  if (text.includes('%')) return null;
+  // interpolation falls back discretely/static like any malformed endpoint. M684 r1:
+  // percentages inside color functions (rgb(100%,0%,0%), hsl, alpha) are legal and must
+  // still interpolate, so only reject %-length tokens and %-bearing calc() expressions:
+  // tokens that parse as lengths (`10%`, `calc(10% + 2px)`), never color functions.
+  if (shadowHasPercentageLength(text)) return null;
   return parsed.map((layer) => ({
     x: finiteOr(layer.offsetX, 0),
     y: finiteOr(layer.offsetY, 0),
