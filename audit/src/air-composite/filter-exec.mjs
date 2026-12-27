@@ -2021,36 +2021,42 @@ export function createElementFilterPass(options = {}) {
           const contentTarget = geo.contentTarget;
           const windowUvClamp = windowUvClampFor(contentTarget, region);
           const targetFb = targetFramebuffer !== undefined ? targetFramebuffer : (itemSaved.drawFb || null);
-          let compViewport;
-          if (targetFb) {
+          let parentViewport;
+          let subViewport;
+          {
             let tv;
-            if (callOpts.targetViewport !== undefined && callOpts.targetViewport !== null) {
-              tv = resolveTargetViewport(gl, callOpts.targetViewport, scales.scale, 'apply.targetViewport').viewport;
-            } else if (itemSaved.drawFb === targetFb && itemSaved.viewport) {
-              tv = itemSaved.viewport.slice();
-            } else if (vpInfo.viewport) {
-              tv = vpInfo.viewport.slice();
+            if (targetFb) {
+              if (callOpts.targetViewport !== undefined && callOpts.targetViewport !== null) {
+                tv = resolveTargetViewport(gl, callOpts.targetViewport, scales.scale, 'apply.targetViewport').viewport;
+              } else if (itemSaved.drawFb === targetFb && itemSaved.viewport) {
+                tv = itemSaved.viewport.slice();
+              } else if (vpInfo.viewport) {
+                tv = vpInfo.viewport.slice();
+              } else {
+                tv = [0, 0, vpInfo.width || rw, vpInfo.height || rh];
+              }
             } else {
-              tv = [0, 0, rw, rh];
+              tv = itemSaved.viewport || [0, 0, vpInfo.width || rw, vpInfo.height || rh];
             }
             const originX = callOpts.targetOriginX !== undefined ? Number(callOpts.targetOriginX) : 0;
             const originY = callOpts.targetOriginY !== undefined ? Number(callOpts.targetOriginY) : 0;
             if (!Number.isFinite(originX) || !Number.isFinite(originY)) {
               throw new RangeError(`createElementFilterPass: targetOriginX/targetOriginY must be finite, got ${String(originX)}/${String(originY)}`);
             }
-            compViewport = [
+            parentViewport = tv.slice();
+            subViewport = [
               tv[0] + region[0] - originX,
               tv[1] + tv[3] - (region[1] - originY) - rh,
               rw,
               rh,
             ];
-            callIf(gl, 'bindFramebuffer', drawTarget, targetFb);
-          } else {
-            const savedVp = itemSaved.viewport || [0, 0, vpInfo.width || rw, vpInfo.height || rh];
-            compViewport = savedVp.slice();
-            callIf(gl, 'bindFramebuffer', drawTarget, null);
           }
-          callIf(gl, 'viewport', compViewport[0], compViewport[1], compViewport[2], compViewport[3]);
+          const compViewport = parentViewport;
+          const bindTarget = () => {
+            callIf(gl, 'bindFramebuffer', drawTarget, targetFb || null);
+            callIf(gl, 'viewport', parentViewport[0], parentViewport[1], parentViewport[2], parentViewport[3]);
+          };
+          bindTarget();
           callIf(gl, 'disable', enumOf(gl, 'SCISSOR_TEST'));
           callIf(gl, 'disable', enumOf(gl, 'STENCIL_TEST'));
           callIf(gl, 'disable', enumOf(gl, 'DEPTH_TEST'));
@@ -2084,7 +2090,9 @@ export function createElementFilterPass(options = {}) {
                 algorithm: geo.algorithm,
                 levels: geo.levels,
                 windowUvClamp,
-                earlyRelease,
+                // Shadow blur must never early-release the snapshot handle:
+                // the main content composite below still samples it.
+                earlyRelease: false,
                 customBlur: null,
                 baseOpts: {},
               });
@@ -2093,14 +2101,9 @@ export function createElementFilterPass(options = {}) {
             }
             const dxPx = Math.round(shadow.dx * scales.scale);
             const dyPx = Math.round(shadow.dy * scales.scale);
-            let shadowViewport;
-            if (targetFb) {
-              const tv = compViewport;
-              shadowViewport = [tv[0] + dxPx, tv[1] + dyPx, rw, rh];
-            } else {
-              shadowViewport = [compViewport[0] + dxPx, compViewport[1] + dyPx, rw, rh];
-            }
-            callIf(gl, 'viewport', shadowViewport[0], shadowViewport[1], shadowViewport[2], shadowViewport[3]);
+            bindTarget();
+            callIf(gl, 'viewport',
+              subViewport[0] + dxPx, subViewport[1] + dyPx, rw, rh);
             callIf(gl, 'useProgram', programs.shadow);
             callIf(gl, 'activeTexture', texture0);
             callIf(gl, 'bindTexture', textureTarget, shadowWorking.texture);
@@ -2123,7 +2126,7 @@ export function createElementFilterPass(options = {}) {
               }
             }
           }
-          callIf(gl, 'viewport', compViewport[0], compViewport[1], compViewport[2], compViewport[3]);
+          bindTarget();
 
           if (geo.blurPx > 0) {
             stats.blurCalls += 1;
@@ -2165,6 +2168,7 @@ export function createElementFilterPass(options = {}) {
           }
 
           const groupProgram = programs.groupLayer;
+          bindTarget();
           callIf(gl, 'useProgram', groupProgram);
           if (typeof gl.bindVertexArray === 'function') {
             const vao = resolveDefaultVao();
@@ -2177,7 +2181,7 @@ export function createElementFilterPass(options = {}) {
           setU.f1(groupProgram, 'u_opacity', geo.opacity);
           setU.f2(groupProgram, 'u_layerSizePx', geo.contentTarget[2], geo.contentTarget[3]);
           setU.f2(groupProgram, 'u_layerSize', geo.contentTarget[2], geo.contentTarget[3]);
-          setU.f4(groupProgram, 'u_viewport', [region[0], region[1], rw, rh]);
+          setU.f4(groupProgram, 'u_viewport', parentViewport);
           setU.f4(groupProgram, 'u_radius', geo.radius);
           setU.i1(groupProgram, 'u_blendId', 0);
           setU.i1(groupProgram, 'u_premult', 1);
@@ -2221,7 +2225,8 @@ export function createElementFilterPass(options = {}) {
             liveCanvas: sourceTexture === undefined || sourceTexture === null,
             snapshotFlushed,
             snapshotSource: sourceTexture !== undefined && sourceTexture !== null ? 'sourceTexture' : 'live-canvas',
-            compositeViewport: compViewport.slice(),
+            compositeViewport: subViewport.slice(),
+            parentViewport: parentViewport.slice(),
             targetFramebuffer: targetFb,
           };
           itemResult.passCount = itemPassCount;
