@@ -454,12 +454,17 @@ export function shapeZeroDomEvidence(probe, sampleZeroDom) {
  * `presentedFrames` are canvas2d presenter counters and stay 0 in `webgl2-3d`, where rendered
  * frames count into `sharedGlFrames` / `sharedGlPresentedFrames` instead; `presentSkipped` /
  * `presentErrors` are recorded for attribution (a persistent present throw also surfaces in
- * `diagnostics.errors`, which `buildSampleReport` gates on).
+ * `diagnostics.errors`, which `buildSampleReport` gates on). Media-gate evidence (M713):
+ * `mediaGatedFrames` mirrors `frames.mediaGatedFrames` (boot M683 R5); `pendingGameCallbacks`
+ * mirrors `lastFrame.pendingGameCallbacks` (the gated frame result) and falls back to
+ * `frameQueue.pending` when the last frame was not a gated frame — never fabricated.
  */
 export function shapeDiagnosticsSummary(sample) {
   const s = isObjectLike(sample) ? sample : {};
   const diag = isObjectLike(s.diagnostics) ? s.diagnostics : null;
   const frames = diag && isObjectLike(diag.frames) ? diag.frames : null;
+  const lastFrame = diag && isObjectLike(diag.lastFrame) ? diag.lastFrame : null;
+  const frameQueue = diag && isObjectLike(diag.frameQueue) ? diag.frameQueue : null;
   const scripts = diag && isObjectLike(diag.scripts) ? diag.scripts : null;
   const runtimeErrors = Array.isArray(s.runtimeErrors) ? s.runtimeErrors : [];
   const frameCount = typeof s.frameCount === 'number' && Number.isFinite(s.frameCount)
@@ -487,6 +492,10 @@ export function shapeDiagnosticsSummary(sample) {
     sharedGlPresentedFrames: frames && typeof frames.sharedGlPresentedFrames === 'number' && Number.isFinite(frames.sharedGlPresentedFrames) ? frames.sharedGlPresentedFrames : null,
     presentSkipped: frames && typeof frames.presentSkipped === 'number' && Number.isFinite(frames.presentSkipped) ? frames.presentSkipped : null,
     presentErrors: frames && typeof frames.presentErrors === 'number' && Number.isFinite(frames.presentErrors) ? frames.presentErrors : null,
+    mediaGatedFrames: frames && typeof frames.mediaGatedFrames === 'number' && Number.isFinite(frames.mediaGatedFrames) ? frames.mediaGatedFrames : null,
+    pendingGameCallbacks: lastFrame && typeof lastFrame.pendingGameCallbacks === 'number' && Number.isFinite(lastFrame.pendingGameCallbacks)
+      ? lastFrame.pendingGameCallbacks
+      : (frameQueue && typeof frameQueue.pending === 'number' && Number.isFinite(frameQueue.pending) ? frameQueue.pending : null),
     scripts: scripts
       ? {
         executed: typeof scripts.executed === 'number' ? scripts.executed : null,
