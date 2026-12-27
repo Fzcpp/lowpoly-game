@@ -1774,6 +1774,14 @@ function gradientOffsetEpsilon(a, b) {
   return Math.max(Math.abs(a), Math.abs(b), 1) * 1e-12;
 }
 
+// Spacing between adjacent float32 values at `v` (gradient-table positions are stored as float32, so a
+// double-space nudge below one float32 ulp would round back onto its neighbour).
+function float32Spacing(v) {
+  const a = Math.abs(v);
+  if (!(a > 0) || !Number.isFinite(a)) return 0;
+  return Math.pow(2, Math.floor(Math.log2(a)) - 23);
+}
+
 function sliceGradientStops(stops, fraction) {
   const out = [];
   for (let i = 0; i < stops.length; i++) {
@@ -1956,23 +1964,28 @@ function normalizeLayerGradient(raw, ctx) {
 // remaps it onto [0, 1] for the tile quad. The ramp repeats every `period` starting at pFirst (CSS Images
 // 3 §3.3, in both directions), so a span crossing a cycle boundary keeps the boundary stops and the
 // preceding-cycle segment before pFirst. Endpoint colors are evaluated on the full repeated list (span
-// start resolves to the right-limit color, span end to the shader color at the cut).
+// start resolves to the right-limit color, span end to the shader color at the cut). Interior cycle joins
+// keep authored order (preceding-cycle last stop, then next-cycle first stop), with the trailing authored
+// cluster nudged just below the join offset: coincident offsets alone would let the shader's <= walk paint
+// the left color at the join, and float sorting can flip a join pair whose endpoints differ by an ulp.
 function sliceCycleWindow(stops, pFirst, period, lineStart, lineFraction) {
   const pLast = pFirst + period;
   const endLine = lineStart + lineFraction;
   // Generate the repeated cycles (in line units) that can touch the span, plus one cycle of margin on
   // each side for endpoint interpolation. Callers keep lineFraction <= period (tiles) or period >= 1
-  // (clipped), so the generated list stays O(stops).
+  // (clipped), so the generated list stays O(stops). Stops accumulate in authored cycle order (cycles in
+  // increasing order, stops in authored order), never float-sorted: a join pair computed via independent
+  // float paths (a px-length conversion vs a cycle shift) can differ by an ulp, and sorting would then
+  // emit the next cycle's first stop before the preceding cycle's last stop, poisoning both segments.
   const kMin = Math.floor((lineStart - pLast) / period) - 1;
   const kMax = Math.ceil((endLine - pFirst) / period) + 1;
   const cycleStops = [];
   for (let k = kMin; k <= kMax; k++) {
     const shift = k * period;
-    for (const stop of stops) {
-      cycleStops.push({ offset: stop.offset + shift, color: stop.color });
+    for (let s = 0; s < stops.length; s++) {
+      cycleStops.push({ offset: stops[s].offset + shift, color: stops[s].color, cycle: k, stopIndex: s });
     }
   }
-  cycleStops.sort((a, b) => a.offset - b.offset);
   const start = lineStart;
   const fraction = lineFraction;
   const endOffset = endLine;
@@ -2022,11 +2035,34 @@ function sliceCycleWindow(stops, pFirst, period, lineStart, lineFraction) {
   // Start color is the right limit (cluster's last authored stop; the join case is already a single
   // this-cycle-first stop), end color the left limit (cluster's first authored stop).
   const out = [{ offset: 0, color: startCluster[startCluster.length - 1].color.slice() }];
-  for (const stop of cycleStops) {
+  for (let i = 0; i < cycleStops.length; i++) {
+    const stop = cycleStops[i];
     if (!inWindow(stop)) continue;
     const local = (stop.offset - start) / fraction;
     if (local <= gradientOffsetEpsilon(local, 0) || local >= 1 - gradientOffsetEpsilon(local, 1)) continue;
     out.push({ offset: local, color: stop.color.slice() });
+    // Interior cycle join: this stop opens cycle k+1 at (within an ulp of) the preceding cycle's last
+    // authored cluster position. Collapse the pair onto this stop's offset for the following segment, but
+    // shift the trailing preceding-cycle cluster just below the join (by more than a float32 ulp, since
+    // gradient-table positions are stored as float32): at the join itself the shader's <= walk must land
+    // on this stop's color (the CSS right limit), and coincident or ulp-split offsets instead paint the
+    // preceding segment's end color across the whole following segment. Only a float32-ulp sliver on each
+    // side of the join shifts color.
+    const prev = cycleStops[i - 1];
+    const isJoinStart = stop.stopIndex === 0
+      && prev !== undefined
+      && prev.stopIndex === stops.length - 1
+      && prev.cycle === stop.cycle - 1
+      && Math.abs(stop.offset - prev.offset) <= gradientOffsetEpsilon(stop.offset, prev.offset);
+    if (isJoinStart) {
+      const stepLocal = Math.max(
+        float32Spacing(stop.offset) * 4,
+        gradientOffsetEpsilon(stop.offset, prev.offset) * 2,
+      ) / fraction;
+      for (let j = out.length - 2; j >= 1 && local - out[j].offset <= gradientOffsetEpsilon(local, out[j].offset); j--) {
+        out[j] = { offset: out[j].offset - stepLocal, color: out[j].color };
+      }
+    }
   }
   out.push({ offset: 1, color: endCluster[0].color.slice() });
   return out;

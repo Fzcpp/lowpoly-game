@@ -153,7 +153,9 @@ test('repeating negative first stop keeps its position: red -20% blue 30% paints
   assert.deepEqual(plan.items.map((i) => i.rect), [[0, 0, 50, 100], [50, 0, 50, 100]]);
   // Each tile carries its CSS window (wrap at x=30/80), not a cycle-relative ramp: at x=0 we are 40%
   // from red(-20%) to blue(30%), so the tile starts at the 60/40 blend and wraps mid-tile.
-  closeStops(plan.items[0], [0, 0.6, 0.6, 1], [[0.6, 0, 0.4, 1], [0, 0, 1, 1], [1, 0, 0, 1], [0.6, 0, 0.4, 1]]);
+  // The interior join pair keeps authored order with the preceding (blue) stop a float32-visible step below
+  // the join offset, so the shader's <= walk at the join lands on red (the CSS right limit).
+  closeStops(plan.items[0], [0, 0.5999997615814209, 0.6, 1], [[0.6, 0, 0.4, 1], [0, 0, 1, 1], [1, 0, 0, 1], [0.6, 0, 0.4, 1]]);
   // Tile-local shader paint: t=0 at x=0 and mid-tile positions, never a hand-shifted t.
   const at0 = paintAtX(plan, 0.5);
   close(at0.color[0], 0.59, 1e-6, 'x=0 paints 59% red (40% + half pixel)');
@@ -210,7 +212,9 @@ test('repeating period spanning the line clips with preceding-cycle phase: red 5
   assert.equal(item.gradientRepeat, 'clipped');
   // Preceding cycle [-50%, 50%]: at x=0 halfway red->blue (purple); the ramp crosses the cycle boundary
   // at x=50 (blue of the preceding cycle meets red of cycle 1) and is halfway to blue (150%) at x=100.
-  closeStops(item, [0, 0.5, 0.5, 1], [[0.5, 0, 0.5, 1], [0, 0, 1, 1], [1, 0, 0, 1], [0.5, 0, 0.5, 1]]);
+  // The join pair keeps authored order with the preceding (blue) stop a float32-visible step below the join
+  // offset, so the shader's <= walk at the join lands on red (the CSS right limit).
+  closeStops(item, [0, 0.4999997615814209, 0.5, 1], [[0.5, 0, 0.5, 1], [0, 0, 1, 1], [1, 0, 0, 1], [0.5, 0, 0.5, 1]]);
   const mid = sampleTable(plan, item, 0.25);
   close(mid[0], 0.25, 1e-6, 'x=25 is 3/4 from purple to blue on the preceding cycle');
   close(mid[2], 0.75, 1e-6);
@@ -319,4 +323,61 @@ test('1px hard-stop stripes stay solid on axis-aligned sizes h=5/w=5 for 0/90/18
       close(tileAlphaAt(plan, remainder, t), 1, 1e-6, `${css}: shader alpha at t=${t} (not a 0.75/0.25 fade)`);
     }
   }
+});
+
+test('repeating interior cycle join keeps authored order: red -70% blue 10% paints past the wrap', () => {
+  const css = 'repeating-linear-gradient(90deg, red -70%, blue 10%)';
+  for (const w of [100, 97, 103]) {
+    const plan = planFor(css, { x: 0, y: 0, w, h: 20 });
+    assert.equal(plan.items.length, 2, `w=${w} one 80%-of-line tile plus a remainder`);
+    for (let xi = 0; xi < w; xi++) {
+      const x = xi + 0.5;
+      const { color } = paintAtX(plan, x);
+      const wantR = cssRedAt(x / w, -0.7, 0.8);
+      close(color[0], wantR, 1e-6, `w=${w} x=${x} red`);
+      close(color[2], 1 - wantR, 1e-6, `w=${w} x=${x} blue`);
+    }
+  }
+  const plan = planFor(css, { x: 0, y: 0, w: 100, h: 20 });
+  // The join pair keeps authored order (blue before red) with the preceding blue stop a float32-visible
+  // step below the join offset; before the fix the float sort emitted red 1 ulp before blue and the whole
+  // following segment painted blue.
+  closeStops(plan.items[0], [0, 0.12499996274709702, 0.12499999999999997, 1], [[0.125, 0, 0.875, 1], [0, 0, 1, 1], [1, 0, 0, 1], [0.125, 0, 0.875, 1]]);
+  closeStops(plan.items[1], [0, 0.4999988079071038, 0.49999999999999933, 1], [[0.125, 0, 0.875, 1], [0, 0, 1, 1], [1, 0, 0, 1], [0.875, 0, 0.125, 1]]);
+  const pastWrap = paintAtX(plan, 10.5);
+  close(pastWrap.color[0], cssRedAt(10.5 / 100, -0.7, 0.8), 1e-6, 'x=10.5 is just past the 10px wrap: near-pure red, not blue');
+  const beforeWrap = paintAtX(plan, 9.5);
+  close(beforeWrap.color[0], cssRedAt(9.5 / 100, -0.7, 0.8), 1e-6, 'x=9.5 is just before the wrap: approaching blue');
+});
+
+test('repeating clipped interior join resolves to the right limit at the join pixel: red -150% blue -50%', () => {
+  for (const [css, pFirst] of [
+    ['repeating-linear-gradient(90deg, red -150%, blue -50%)', -1.5],
+    ['repeating-linear-gradient(90deg, red 50%, blue 150%)', 0.5],
+  ]) {
+    for (const w of [97, 100, 103]) {
+      const plan = planFor(css, { x: 0, y: 0, w, h: 20 });
+      assert.equal(plan.items.length, 1, `${css} w=${w} single clipped item`);
+      const item = plan.items[0];
+      assert.equal(item.gradientRepeat, 'clipped', `${css} w=${w}`);
+      for (let xi = 0; xi < w; xi++) {
+        const x = xi + 0.5;
+        const { color } = paintAtX(plan, x);
+        const wantR = cssRedAt(x / w, pFirst, 1);
+        close(color[0], wantR, 1e-6, `${css} w=${w} x=${x} red`);
+        close(color[2], 1 - wantR, 1e-6, `${css} w=${w} x=${x} blue`);
+      }
+    }
+  }
+  // The join falls exactly on a pixel centre at w=97 (x=48.5 of the 97px line): the shader's <= walk must
+  // land on red (the CSS right limit), not on the preceding cycle's blue.
+  const plan = planFor('repeating-linear-gradient(90deg, red -150%, blue -50%)', { x: 0, y: 0, w: 97, h: 20 });
+  closeStops(plan.items[0], [0, 0.4999997615814209, 0.5, 1], [[0.5, 0, 0.5, 1], [0, 0, 1, 1], [1, 0, 0, 1], [0.5, 0, 0.5, 1]]);
+  const atJoin = paintAtX(plan, 48.5);
+  close(atJoin.color[0], 1, 1e-6, 'x=48.5 sits on the join: paints red (right limit)');
+  close(atJoin.color[2], 0, 1e-6);
+  const beforeJoin = paintAtX(plan, 47.5);
+  close(beforeJoin.color[0], cssRedAt(47.5 / 97, -1.5, 1), 1e-6, 'x=47.5 still approaches blue');
+  const afterJoin = paintAtX(plan, 49.5);
+  close(afterJoin.color[0], cssRedAt(49.5 / 97, -1.5, 1), 1e-6, 'x=49.5 just past the join: near-pure red');
 });
