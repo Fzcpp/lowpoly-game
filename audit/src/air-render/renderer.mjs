@@ -37,6 +37,9 @@
  *   （uViewport/uDpr/uTexture/uGradTable；location 按 program 对象缓存于 WeakMap，
  *   缺失或不可解析时逐项跳过，绝不抛错），在 program 切换与 resize 后重应用；
  *   主 program 路径的语义与计数不变。
+ * - 具体 clip-path（M788）：plan/spec 携带 resolvedClipPath 时经 clip 数据纹理
+ *   （uClipTable/uClipScroll，TEXTURE_UNIT_CLIP）按槽绘制，clippedInstances
+ *   计入 lastFrame；无 clip 的帧绘制路径不变。
  */
 
 import {
@@ -52,6 +55,8 @@ import {
   INSTANCE_FLAGS,
   TEXTURE_UNIT_MAIN,
   TEXTURE_UNIT_GRAD,
+  TEXTURE_UNIT_CLIP,
+  CLIP_TABLE_WIDTH,
 } from './shaders.mjs';
 import {
   RenderBatcher,
@@ -64,6 +69,9 @@ import {
   expandShadowSpecs,
   ensureGradientTableGLTexture,
   normalizeGradientTableInput,
+  ensureClipTableGLTexture,
+  normalizeClipTableInput,
+  ClipShapeTableBuilder,
   unwrapTextureHandle,
   isTextureHandleLike,
   isTexturedRenderKind,
@@ -114,6 +122,7 @@ const UNKNOWN = Object.freeze({ unknownBinding: true });
 const DEFAULT_CLEAR_COLOR = Object.freeze([0, 0, 0, 0]);
 const FLOAT_BYTES = Float32Array.BYTES_PER_ELEMENT;
 const MAX_GRAD_TEXTURES = 8;
+const MAX_CLIP_TEXTURES = 8;
 const PARAMS_OFFSET = INSTANCE_ATTRIBS.find((a) => a.name === 'aParams').offsetFloats;
 const CLIP_OFFSET = INSTANCE_ATTRIBS.find((a) => a.name === 'aClipRect').offsetFloats;
 const SHADOW_FLAG_MASK = INSTANCE_FLAGS.OUTER_SHADOW | INSTANCE_FLAGS.INSET_SHADOW;
@@ -262,6 +271,7 @@ function makeEmptyFrameStats(frameIndex, instanceBufferBytes, timed) {
     skippedBatches: 0,
     skippedInstances: 0,
     splitBatches: 0,
+    clippedInstances: 0,
   };
 }
 
@@ -286,6 +296,7 @@ function resetFrameStats(stats, frameIndex, instanceBufferBytes, timed) {
   stats.skippedBatches = 0;
   stats.skippedInstances = 0;
   stats.splitBatches = 0;
+  stats.clippedInstances = 0;
   return stats;
 }
 
@@ -307,6 +318,7 @@ function planItemRequiresCanonicalization(item) {
   // become OUTER/INSET_SHADOW instances instead of vanishing.
   if (planItemHasTextShadow(item)) return true;
   if (planItemHasBoxShadow(item)) return true;
+  if (planItemHasResolvedClip(item)) return true;
   return false;
 }
 
@@ -327,6 +339,22 @@ function planItemHasBoxShadow(item) {
   if (!item || typeof item !== 'object') return false;
   try {
     return expandBoxShadowSpecs(item).length > 1;
+  } catch (_e) {
+    return false;
+  }
+}
+
+// M788: a plan item carrying a concrete resolvedClipPath must go through
+// the repack path so its shape is interned (or fail-closed dropped) by
+// writeRenderInstance instead of being silently ignored.
+function planItemHasResolvedClip(item) {
+  if (!item || typeof item !== 'object') return false;
+  try {
+    if (Object.prototype.hasOwnProperty.call(item, 'resolvedClipPath')
+      && item.resolvedClipPath !== undefined && item.resolvedClipPath !== null) return true;
+    const inner = item.fields && typeof item.fields === 'object' ? item.fields : null;
+    return Boolean(inner && Object.prototype.hasOwnProperty.call(inner, 'resolvedClipPath')
+      && inner.resolvedClipPath !== undefined && inner.resolvedClipPath !== null);
   } catch (_e) {
     return false;
   }
@@ -364,6 +392,9 @@ export class WebGL2InstancedRenderer {
     this._frameTextures = null;
     this._frameTextureBindings = null;
     this._frameGradTable = undefined;
+    this._frameClipTable = undefined;
+    this._clipScrollX = 0;
+    this._clipScrollY = 0;
 
     this._gpuCapacityInstances = nextPowerOfTwo(Math.max(1, Math.floor(Number(options.initialCapacity) || 256)));
     this.instanceBufferBytes = nextPowerOfTwo(this._gpuCapacityInstances * INSTANCE_STRIDE_BYTES);
@@ -384,12 +415,17 @@ export class WebGL2InstancedRenderer {
       dpr: typeof gl.getUniformLocation === 'function' ? gl.getUniformLocation(this.program, 'uDpr') : null,
       texture: typeof gl.getUniformLocation === 'function' ? gl.getUniformLocation(this.program, 'uTexture') : null,
       gradTable: typeof gl.getUniformLocation === 'function' ? gl.getUniformLocation(this.program, 'uGradTable') : null,
+      clipTable: typeof gl.getUniformLocation === 'function' ? gl.getUniformLocation(this.program, 'uClipTable') : null,
+      clipScroll: typeof gl.getUniformLocation === 'function' ? gl.getUniformLocation(this.program, 'uClipScroll') : null,
     };
 
     this._gradStatesByData = new WeakMap();
     this._gradStateList = [];
+    this._clipStatesByData = new WeakMap();
+    this._clipStateList = [];
     this._foreignUniforms = new WeakMap();
     this._defaultGradTexture = this._createDefaultGradTexture();
+    this._defaultClipTexture = this._createDefaultClipTexture();
 
     this.vao = gl.createVertexArray();
     this.quadBuffer = gl.createBuffer();
@@ -409,6 +445,7 @@ export class WebGL2InstancedRenderer {
     this._lastClip = [0, 0, -1, 0];
     this._hasLastClip = false;
     this._gradTableCheckedThisFrame = new Set();
+    this._clipTableCheckedThisFrame = new Set();
     this._uploadViewSource = null;
     this._uploadViewCount = -1;
     this._uploadView = null;
@@ -419,17 +456,20 @@ export class WebGL2InstancedRenderer {
     this._fallbackOptions = {
       textures: undefined,
       gradTable: undefined,
+      clipTable: undefined,
       meta: undefined,
       batches: this._fallbackBatches,
       batchPool: this._fallbackPool,
       result: this._fallbackResult,
       gradientTableBuilder: undefined,
     };
-    this._scanResult = { needGrad: false, hasTextured: false, texturedPage: -1, mixedPages: false, backdropCount: 0, backdropPage: -1, mixedBackdropPages: false };
+    this._scanResult = { needGrad: false, hasTextured: false, texturedPage: -1, mixedPages: false, backdropCount: 0, backdropPage: -1, mixedBackdropPages: false, hasClipPath: false };
     this._texResult = { handle: null, page: 0, missing: false };
     this._fallbackGradBuilder = new GradientTableBuilder();
+    this._fallbackClipBuilder = new ClipShapeTableBuilder();
     this._repackBuffer = null;
     this._repackBuilder = new GradientTableBuilder();
+    this._repackClipBuilder = new ClipShapeTableBuilder();
 
     this._resetFrameState(0);
   }
@@ -459,6 +499,33 @@ export class WebGL2InstancedRenderer {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
     const seed = new Float32Array([1, 1, 1, 1, 0, 0, 0, 0]);
     gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 2, 1, gl.RGBA, gl.FLOAT, seed);
+    gl.bindTexture(gl.TEXTURE_2D, null);
+    if (typeof gl.activeTexture === 'function') {
+      gl.activeTexture(prevActive !== undefined && prevActive !== null ? prevActive : (gl.TEXTURE0 !== undefined ? gl.TEXTURE0 : GL.TEXTURE0));
+    }
+    return tex;
+  }
+
+  _createDefaultClipTexture() {
+    const gl = this.gl;
+    let prevActive;
+    if (typeof gl.getParameter === 'function') {
+      try {
+        prevActive = gl.getParameter(GL.ACTIVE_TEXTURE);
+      } catch (err) {
+        prevActive = undefined;
+      }
+    }
+    const tex = gl.createTexture();
+    gl.activeTexture(gl.TEXTURE0 + TEXTURE_UNIT_CLIP);
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA32F, CLIP_TABLE_WIDTH, 1);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    const seed = new Float32Array(CLIP_TABLE_WIDTH * 4);
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, CLIP_TABLE_WIDTH, 1, gl.RGBA, gl.FLOAT, seed);
     gl.bindTexture(gl.TEXTURE_2D, null);
     if (typeof gl.activeTexture === 'function') {
       gl.activeTexture(prevActive !== undefined && prevActive !== null ? prevActive : (gl.TEXTURE0 !== undefined ? gl.TEXTURE0 : GL.TEXTURE0));
@@ -508,6 +575,9 @@ export class WebGL2InstancedRenderer {
     this._frameProgram = UNKNOWN;
     this._frameTexture = UNKNOWN;
     this._frameGradTexture = UNKNOWN;
+    this._frameClipTexture = UNKNOWN;
+    this._clipScrollX = 0;
+    this._clipScrollY = 0;
     this._samplersProgram = UNKNOWN;
     this._uniformsDirty = true;
     this._foreignDirty = false;
@@ -522,6 +592,7 @@ export class WebGL2InstancedRenderer {
     this._uploadViewSource = null;
     this._uploadViewCount = -1;
     if (this._gradTableCheckedThisFrame) this._gradTableCheckedThisFrame.clear();
+    if (this._clipTableCheckedThisFrame) this._clipTableCheckedThisFrame.clear();
   }
 
   _startFrame() {
@@ -545,7 +616,7 @@ export class WebGL2InstancedRenderer {
     try {
       const activeTexture = gl.getParameter(GL.ACTIVE_TEXTURE);
       const textures = {};
-      for (const unit of [TEXTURE_UNIT_MAIN, TEXTURE_UNIT_GRAD]) {
+      for (const unit of [TEXTURE_UNIT_MAIN, TEXTURE_UNIT_GRAD, TEXTURE_UNIT_CLIP]) {
         if (typeof gl.activeTexture === 'function') gl.activeTexture((gl.TEXTURE0 !== undefined ? gl.TEXTURE0 : GL.TEXTURE0) + unit);
         textures[unit] = gl.getParameter(GL.TEXTURE_BINDING_2D);
       }
@@ -606,7 +677,7 @@ export class WebGL2InstancedRenderer {
     const texture0Enum = gl.TEXTURE0 !== undefined ? gl.TEXTURE0 : GL.TEXTURE0;
     if (typeof gl.activeTexture === 'function' && typeof gl.bindTexture === 'function') {
       const target2d = gl.TEXTURE_2D !== undefined ? gl.TEXTURE_2D : GL.TEXTURE_2D;
-      for (const unit of [TEXTURE_UNIT_MAIN, TEXTURE_UNIT_GRAD]) {
+      for (const unit of [TEXTURE_UNIT_MAIN, TEXTURE_UNIT_GRAD, TEXTURE_UNIT_CLIP]) {
         gl.activeTexture(texture0Enum + unit);
         gl.bindTexture(target2d, saved.textures[unit] !== undefined ? saved.textures[unit] : null);
       }
@@ -693,6 +764,8 @@ export class WebGL2InstancedRenderer {
           dpr: gl.getUniformLocation(program, 'uDpr'),
           texture: gl.getUniformLocation(program, 'uTexture'),
           gradTable: gl.getUniformLocation(program, 'uGradTable'),
+          clipTable: gl.getUniformLocation(program, 'uClipTable'),
+          clipScroll: gl.getUniformLocation(program, 'uClipScroll'),
         };
       } catch (err) {
         cached = null;
@@ -715,6 +788,8 @@ export class WebGL2InstancedRenderer {
     if (locs.dpr != null && typeof gl.uniform1f === 'function') gl.uniform1f(locs.dpr, this.dpr);
     if (locs.texture != null && typeof gl.uniform1i === 'function') gl.uniform1i(locs.texture, TEXTURE_UNIT_MAIN);
     if (locs.gradTable != null && typeof gl.uniform1i === 'function') gl.uniform1i(locs.gradTable, TEXTURE_UNIT_GRAD);
+    if (locs.clipTable != null && typeof gl.uniform1i === 'function') gl.uniform1i(locs.clipTable, TEXTURE_UNIT_CLIP);
+    if (locs.clipScroll != null && typeof gl.uniform2f === 'function') gl.uniform2f(locs.clipScroll, this._clipScrollX, this._clipScrollY);
   }
 
   _useProgramTracked(program) {
@@ -744,6 +819,8 @@ export class WebGL2InstancedRenderer {
     if (u.dpr != null && typeof gl.uniform1f === 'function') gl.uniform1f(u.dpr, this.dpr);
     if (u.texture != null && typeof gl.uniform1i === 'function') gl.uniform1i(u.texture, TEXTURE_UNIT_MAIN);
     if (u.gradTable != null && typeof gl.uniform1i === 'function') gl.uniform1i(u.gradTable, TEXTURE_UNIT_GRAD);
+    if (u.clipTable != null && typeof gl.uniform1i === 'function') gl.uniform1i(u.clipTable, TEXTURE_UNIT_CLIP);
+    if (u.clipScroll != null && typeof gl.uniform2f === 'function') gl.uniform2f(u.clipScroll, this._clipScrollX, this._clipScrollY);
   }
 
   _bindMainTexture(texture) {
@@ -834,6 +911,105 @@ export class WebGL2InstancedRenderer {
     }
   }
 
+  _clipStateFor(data) {
+    let state = this._clipStatesByData.get(data);
+    if (!state) {
+      state = { sourceData: data, texture: null, lastUsedFrame: this._frameIndex };
+      this._clipStatesByData.set(data, state);
+      this._clipStateList.push(state);
+      if (this._clipStateList.length > MAX_CLIP_TEXTURES) this._evictClipStates(state);
+    }
+    state.lastUsedFrame = this._frameIndex;
+    return state;
+  }
+
+  _evictClipStates(keep) {
+    while (this._clipStateList.length > MAX_CLIP_TEXTURES) {
+      let victimIndex = -1;
+      let victimFrame = Infinity;
+      for (let i = 0; i < this._clipStateList.length; i += 1) {
+        const cs = this._clipStateList[i];
+        if (cs === keep) continue;
+        if (cs.lastUsedFrame < victimFrame) {
+          victimFrame = cs.lastUsedFrame;
+          victimIndex = i;
+        }
+      }
+      if (victimIndex < 0) break;
+      const victim = this._clipStateList.splice(victimIndex, 1)[0];
+      this._clipStatesByData.delete(victim.sourceData);
+      if (victim.texture && typeof this.gl.deleteTexture === 'function') this.gl.deleteTexture(victim.texture);
+    }
+  }
+
+  _clipTextureFor(tableRef, forceUploadCheck) {
+    if (tableRef === null || tableRef === undefined) return this._defaultClipTexture;
+    let table = tableRef;
+    if (isObjectLike(table) && !ArrayBuffer.isView(table) && typeof table.build === 'function' && !table.data) {
+      table = table.build();
+    }
+    if (isObjectLike(table) && !ArrayBuffer.isView(table) && !table.data && !table.buffer && typeof table.length !== 'number') {
+      const direct = sanitizeTextureHandle(table);
+      return direct || this._defaultClipTexture;
+    }
+    const norm = normalizeClipTableInput(table);
+    if (!norm) return this._defaultClipTexture;
+    if (!norm.isData) {
+      const direct = sanitizeTextureHandle(norm.texture);
+      return direct || this._defaultClipTexture;
+    }
+    const state = this._clipStateFor(norm.data);
+    if (!forceUploadCheck
+      && state.texture
+      && state.uploadedData === norm.data
+      && state.uploadedWidth === norm.width
+      && state.uploadedHeight === norm.height
+      && state.uploadedVersion === norm.version) {
+      return state.texture;
+    }
+    const res = ensureClipTableGLTexture(this.gl, norm, state);
+    if (state.texture) this._frameClipTexture = state.texture;
+    if (res.uploaded) {
+      this._stats.textureUploads += 1;
+      this._stats.textureUploadBytes += res.uploadBytes;
+      this._stats.uploadBytes += res.uploadBytes;
+    }
+    return res.texture || this._defaultClipTexture;
+  }
+
+  _bindClipTexture(texture) {
+    const tex = texture || this._defaultClipTexture;
+    if (tex !== this._frameClipTexture) {
+      const gl = this.gl;
+      gl.activeTexture(gl.TEXTURE0 + TEXTURE_UNIT_CLIP);
+      gl.bindTexture(gl.TEXTURE_2D, tex);
+      this._frameClipTexture = tex;
+    }
+  }
+
+  _applyClipScrollOption(source) {
+    if (!source || typeof source !== 'object' || ArrayBuffer.isView(source)) return false;
+    let x = NaN;
+    let y = NaN;
+    const nested = source.clipScroll;
+    if (nested && typeof nested === 'object') {
+      x = finiteNumber(nested.x !== undefined ? nested.x : nested.scrollX, NaN);
+      y = finiteNumber(nested.y !== undefined ? nested.y : nested.scrollY, NaN);
+    }
+    if (!Number.isFinite(x) || !Number.isFinite(y)) {
+      x = finiteNumber(firstDefined(source.clipScrollX, source.scrollX), NaN);
+      y = finiteNumber(firstDefined(source.clipScrollY, source.scrollY), NaN);
+    }
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return false;
+    if (x !== this._clipScrollX || y !== this._clipScrollY) {
+      this._clipScrollX = x;
+      this._clipScrollY = y;
+      this._uniformsDirty = true;
+      this._foreignDirty = true;
+    }
+    return true;
+  }
+
   _applyViewportOption(viewport) {
     if (!viewport || typeof viewport !== 'object') return false;
     const w = finiteNumber(firstDefined(viewport.width, viewport.w), NaN);
@@ -871,6 +1047,13 @@ export class WebGL2InstancedRenderer {
       opts.packed && typeof opts.packed === 'object' ? opts.packed.gradTable : undefined,
       opts.plan && typeof opts.plan === 'object' ? opts.plan.gradTable : undefined,
     );
+    this._frameClipTable = firstDefined(
+      opts.clipTable,
+      opts.packed && typeof opts.packed === 'object' ? opts.packed.clipTable : undefined,
+      opts.plan && typeof opts.plan === 'object' ? opts.plan.clipTable : undefined,
+    );
+    this._applyClipScrollOption(opts);
+    if (opts.viewport) this._applyClipScrollOption(opts.viewport);
 
     this._applyRenderState();
     this._ensureVaoBound();
@@ -968,9 +1151,11 @@ export class WebGL2InstancedRenderer {
     out.backdropCount = 0;
     out.backdropPage = -1;
     out.mixedBackdropPages = false;
+    out.hasClipPath = false;
     for (let i = first; i < first + n; i += 1) {
       const base = i * INSTANCE_STRIDE_FLOATS;
       const kind = Math.round(instances[base + PARAMS_OFFSET]);
+      if ((Math.round(instances[base + PARAMS_OFFSET + 3]) & INSTANCE_FLAGS.CLIP_PATH) !== 0) out.hasClipPath = true;
       if (kind === RENDER_KIND.BACKDROP_BLUR) {
         out.backdropCount += 1;
         const backdropPage = Math.round(instances[base + PARAMS_OFFSET + 1]);
@@ -1029,6 +1214,7 @@ export class WebGL2InstancedRenderer {
     const clip = this._lastClip;
     for (let i = 0; i < n; i += 1) {
       const base = (first + i) * INSTANCE_STRIDE_FLOATS + CLIP_OFFSET;
+      if ((Math.round(instances[base - CLIP_OFFSET + PARAMS_OFFSET + 3]) & INSTANCE_FLAGS.CLIP_PATH) !== 0) this._stats.clippedInstances += 1;
       const x = instances[base];
       const y = instances[base + 1];
       const w = instances[base + 2];
@@ -1072,7 +1258,7 @@ export class WebGL2InstancedRenderer {
     }
   }
 
-  _repackLegacyPlanItems(items, planGradTable) {
+  _repackLegacyPlanItems(items, planGradTable, planClipTable) {
     const count = items.length;
     // M700 R2 (rev2 P2-2): GLYPH items with text-shadow expand to copies +
     // fill; size the buffer for the expanded count and write through the
@@ -1089,13 +1275,16 @@ export class WebGL2InstancedRenderer {
     }
     const builder = this._repackBuilder;
     builder.reset();
+    const clipBuilder = this._repackClipBuilder;
+    clipBuilder.reset();
     let writeIndex = 0;
     for (let i = 0; i < count; i += 1) {
-      writeIndex = writeInstanceWithTextShadow(this._repackBuffer, writeIndex, items[i], builder);
+      writeIndex = writeInstanceWithTextShadow(this._repackBuffer, writeIndex, items[i], builder, undefined, clipBuilder);
     }
     return {
       data: this._repackBuffer,
       gradTable: builder.stopCount > 0 ? builder.build() : planGradTable,
+      clipTable: clipBuilder.shapeCount > 0 ? clipBuilder.build() : planClipTable,
       instanceCount: writeIndex,
     };
   }
@@ -1139,6 +1328,7 @@ export class WebGL2InstancedRenderer {
     let batchesSource;
     let textures;
     let planGradTable;
+    let planClipTable;
     let planItems = null;
 
     if (ArrayBuffer.isView(plan) || Array.isArray(plan)) {
@@ -1157,6 +1347,7 @@ export class WebGL2InstancedRenderer {
         this._textureBindings,
       );
       planGradTable = firstNonNil(ctxObj.gradTable, this._frameGradTable);
+      planClipTable = firstNonNil(ctxObj.clipTable, this._frameClipTable);
       batchesSource = firstDefined(ctxObj.batchesInfo, ctxObj.batches);
     } else {
       const q = plan && typeof plan === 'object' ? plan : {};
@@ -1183,7 +1374,13 @@ export class WebGL2InstancedRenderer {
         this._textureBindings,
       );
       planGradTable = firstNonNil(q.gradTable, pk.gradTable, ctxObj.gradTable, this._frameGradTable);
+      planClipTable = firstNonNil(q.clipTable, pk.clipTable, ctxObj.clipTable, this._frameClipTable);
     }
+
+    this._applyClipScrollOption(ctxObj);
+    if (ctxObj.viewport) this._applyClipScrollOption(ctxObj.viewport);
+    if (plan && typeof plan === 'object' && !ArrayBuffer.isView(plan)) this._applyClipScrollOption(plan.viewport);
+    if (packedObj && packedObj.viewport) this._applyClipScrollOption(packedObj.viewport);
 
     if (!Number.isInteger(count) || count < 0) {
       throw new RangeError(`drawPlan: invalid instance count ${String(count)}`);
@@ -1205,6 +1402,7 @@ export class WebGL2InstancedRenderer {
     }
 
     let effectivePlanGradTable = planGradTable;
+    let effectivePlanClipTable = planClipTable;
     let sourceInstances = instances;
     let legacyRepacked = false;
     let drawCount = count;
@@ -1217,9 +1415,10 @@ export class WebGL2InstancedRenderer {
         }
       }
       if (needsRepack) {
-        const repacked = this._repackLegacyPlanItems(planItems, effectivePlanGradTable);
+        const repacked = this._repackLegacyPlanItems(planItems, effectivePlanGradTable, effectivePlanClipTable);
         sourceInstances = repacked.data;
         if (repacked.gradTable !== undefined) effectivePlanGradTable = repacked.gradTable;
+        if (repacked.clipTable !== undefined) effectivePlanClipTable = repacked.clipTable;
         if (repacked.instanceCount !== undefined) drawCount = repacked.instanceCount;
         legacyRepacked = true;
       }
@@ -1235,12 +1434,16 @@ export class WebGL2InstancedRenderer {
       const groupOptions = this._fallbackOptions;
       groupOptions.textures = textures;
       groupOptions.gradTable = effectivePlanGradTable;
+      groupOptions.clipTable = effectivePlanClipTable;
       groupOptions.meta = meta;
       if (ArrayBuffer.isView(sourceInstances)) {
         groupOptions.gradientTableBuilder = undefined;
+        groupOptions.clipTableBuilder = undefined;
       } else {
         this._fallbackGradBuilder.reset();
         groupOptions.gradientTableBuilder = this._fallbackGradBuilder;
+        this._fallbackClipBuilder.reset();
+        groupOptions.clipTableBuilder = this._fallbackClipBuilder;
       }
       groupResult = groupInstances(sourceInstances, drawCount, groupOptions);
       batches = groupResult.batches;
@@ -1249,6 +1452,9 @@ export class WebGL2InstancedRenderer {
       }
       if (effectivePlanGradTable === undefined && groupResult.gradTable) {
         effectivePlanGradTable = groupResult.gradTable;
+      }
+      if (effectivePlanClipTable === undefined && groupResult.clipTable) {
+        effectivePlanClipTable = groupResult.clipTable;
       }
     }
 
@@ -1382,6 +1588,18 @@ export class WebGL2InstancedRenderer {
           else this._gradTableCheckedThisFrame.add(checkKey);
         }
         this._bindGradTexture(this._gradTextureFor(tableRef, forceUploadCheck));
+      }
+
+      const needClip = b.hasClipPath === true || scan.hasClipPath;
+      if (needClip) {
+        const clipRef = b.clipTable !== undefined ? b.clipTable : effectivePlanClipTable;
+        const clipKey = clipRef === null || clipRef === undefined ? null : clipRef;
+        let forceClipCheck = true;
+        if (clipKey !== null) {
+          if (this._clipTableCheckedThisFrame.has(clipKey)) forceClipCheck = false;
+          else this._clipTableCheckedThisFrame.add(clipKey);
+        }
+        this._bindClipTexture(this._clipTextureFor(clipRef, forceClipCheck));
       }
 
       this._applyBatchScissor(b.scissor);
@@ -1527,6 +1745,7 @@ export class WebGL2InstancedRenderer {
     v.skippedBatches = s.skippedBatches;
     v.skippedInstances = s.skippedInstances;
     v.splitBatches = s.splitBatches || 0;
+    v.clippedInstances = s.clippedInstances || 0;
   }
 
   endFrame() {
@@ -1566,8 +1785,15 @@ export class WebGL2InstancedRenderer {
         if (state.texture) gl.deleteTexture(state.texture);
         state.texture = null;
       }
+      if (this._defaultClipTexture) gl.deleteTexture(this._defaultClipTexture);
+      for (let i = 0; i < this._clipStateList.length; i += 1) {
+        const clipState = this._clipStateList[i];
+        if (clipState.texture) gl.deleteTexture(clipState.texture);
+        clipState.texture = null;
+      }
     }
     this._gradStateList.length = 0;
+    this._clipStateList.length = 0;
     this._disposed = true;
   }
 }
