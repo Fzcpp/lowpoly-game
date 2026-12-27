@@ -239,7 +239,7 @@ function validateSystemInfo(info, label) {
 function normalizePath(p) {
   let s = String(p).replace(/\\/g, '/');
   while (s.startsWith('./')) s = s.slice(2);
-  if (s === '' || s === '.') return '';
+  if (s === '' || s === '.') return '.';
   // M863: collapse redundant separators and '.' segments, and resolve '..'
   // lexically (clamped at the root) so a package-subtree guard cannot be
   // bypassed through 'a//b', 'a/./b' or 'a/../a/b' spellings of a guarded
@@ -270,12 +270,11 @@ function normalizePath(p) {
     out.push(part);
   }
   const joined = out.join('/');
-  // The empty canonical path (root) stays '' for callers that accept an
-  // empty spelling (e.g. readdir/access with '' or '/'), and '.' for a
-  // spelling of the current directory itself. Callers probing raw file
-  // arguments route '' through assertFsPath first, so nothing here can
-  // materialize a root file.
-  if (joined === '') return s.startsWith('.') ? '.' : '';
+  // M863 round-3 (rev-m863-r2 P2-1): ONE canonical root key '.' for every
+  // root/empty spelling ('', '.', '..', '/', 'wxfile://' after scheme strip,
+  // and any empty-joined clamp) so the seeded _dirs '.' is found for all of
+  // them; '' must never materialize as a parallel root slot/dir.
+  if (joined === '') return '.';
   return joined;
 }
 
@@ -680,10 +679,10 @@ class ShimFileSystem {
       // M863 round-2: p and every pk are canonical keys now, so an absolute
       // or scheme-prefixed spelling of a package path lands on the same key
       // as the canonical one and this guard fires identically. The root key
-      // '' is never a package subtree by itself, but a file inside a package
+      // '.' is never a package subtree by itself, but a file inside a package
       // directory still is (pk === p / prefix arms below).
       for (const pk of self._packageFiles) {
-        if (pk === p || (p !== '' && pk.startsWith(p + '/')) || p.startsWith(`${dirnamePosix(pk)}/`)) return true;
+        if (pk === p || (p !== '.' && pk.startsWith(p + '/')) || p.startsWith(`${dirnamePosix(pk)}/`)) return true;
       }
       return false;
     };
@@ -716,6 +715,10 @@ class ShimFileSystem {
       self._addParentDirs(dstP);
     };
     const renameEntryCore = (oldP, newP) => {
+      // M863 round-3: the canonical root '.' exists by definition and can
+      // never be renamed away (nor materialized as a file) — renaming it
+      // would strand every root spelling on a missing key.
+      if (oldP === '.') throw coreErr(`cannot rename directory ${oldP}`, 'WX_SHIM_IS_DIRECTORY');
       if (oldP === newP) {
         if (self._files.has(oldP) || self._dirs.has(oldP)) return;
         throw coreErr(`no such file ${oldP}`, 'WX_SHIM_FILE_NOT_FOUND');
@@ -767,6 +770,9 @@ class ShimFileSystem {
       self._files.set(p, next);
     };
     const removeDirCore = (p, recursive) => {
+      // M863 round-3: the canonical root '.' is permanent (like the seeded
+      // user-data root) — removing it would strand every root spelling.
+      if (p === '.') throw coreErr(`cannot remove directory ${p}`, 'WX_SHIM_IS_DIRECTORY');
       if (!self._dirs.has(p)) throw coreErr(`no such directory ${p}`, 'WX_SHIM_DIR_NOT_FOUND');
       const prefix = p + '/';
       const hasPackageChild = [...self._packageFiles].some((pk) => pk.startsWith(prefix));
@@ -784,7 +790,7 @@ class ShimFileSystem {
       // exists by definition, so it comes back immediately after removal —
       // matches the constructor seeding that restored the canonical flow.
       const udpKey = normalizePath(self._userDataPath);
-      if (udpKey && udpKey !== '.' && (p === '' || udpKey === p || udpKey.startsWith(p + '/'))) {
+      if (udpKey && udpKey !== '.' && (p === '.' || udpKey === p || udpKey.startsWith(p + '/'))) {
         self._dirs.add(udpKey);
         self._addParentDirs(udpKey + '/_');
       }

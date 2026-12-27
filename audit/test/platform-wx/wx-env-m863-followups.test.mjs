@@ -333,3 +333,70 @@ test('M863 ordinary paths share one slot across / and scheme spellings', () => {
   fsm.unlinkSync('/usr/note.txt');
   assert.throws(() => fsm.accessSync('usr/note.txt'), (e) => e.errCode === 'WX_SHIM_FILE_NOT_FOUND');
 });
+
+// rev-m863-r2 P2-1: the round-2 root arm split the current-directory key by
+// spelling ('.' -> '', '..' -> '.', '/' -> '') while _dirs seeds '.' only, so
+// stat/access('.') threw FILE_NOT_FOUND while stat/access('..') succeeded —
+// the same namespace split at the root. ONE canonical root key '.' now maps
+// every root/empty spelling, so all faces agree and no '' slot materializes.
+test('M863 all root spellings share one directory key (rev-m863-r2 P2-1)', () => {
+  const { wx } = createWxEnv({
+    files: { 'games/audit-smoke/game.js': 'PKGBYTES' },
+    packageFiles: ['games/audit-smoke/game.js'],
+  });
+  const fsm = wx.getFileSystemManager();
+  const ROOT_SPELLINGS = ['.', '..', '/', 'wxfile://'];
+  for (const root of ROOT_SPELLINGS) {
+    assert.equal(fsm.statSync(root).isDirectory, true, `statSync(${root}) is the root directory`);
+    assert.equal(fsm.statSync(root).mode, 0o40755, `statSync(${root}) mode`);
+    assert.equal(fsm.accessSync(root), undefined, `accessSync(${root}) agrees`);
+  }
+  // async mirrors agree too
+  for (const root of ROOT_SPELLINGS) {
+    const seen = { ok: null, fail: null };
+    fsm.stat({ path: root, success: (r) => { seen.ok = r; }, fail: (e) => { seen.fail = e; } });
+    assert.equal(seen.fail, null, `async stat(${root}) agrees`);
+    assert.equal(seen.ok.stats.isDirectory, true, `async stat(${root}) is directory`);
+    const aseen = { ok: null, fail: null };
+    fsm.access({ filePath: root, success: (r) => { aseen.ok = r; }, fail: (e) => { aseen.fail = e; } });
+    assert.equal(aseen.fail, null, `async access(${root}) agrees`);
+  }
+  // writing the root refuses as a directory under every spelling (no file
+  // lands under '' or any side key), and the root stays a directory.
+  for (const root of ROOT_SPELLINGS) {
+    assert.throws(() => fsm.writeFileSync(root, 'x'),
+      (e) => e.errCode === 'WX_SHIM_IS_DIRECTORY', `writeFileSync(${root}) refuses as directory`);
+  }
+  assert.equal(fsm.statSync('.').isDirectory, true, 'root still a directory after refused writes');
+  assert.throws(() => fsm.readFileSync('.'),
+    (e) => e.errCode === 'WX_SHIM_IS_DIRECTORY', 'readFileSync(.) names directory, not a landed root file');
+  assert.throws(() => fsm.unlinkSync('.'),
+    (e) => e.errCode === 'WX_SHIM_IS_DIRECTORY', 'unlinkSync(.) names directory');
+  assert.throws(() => fsm.mkdirSync('..'),
+    (e) => e.errCode === 'WX_SHIM_DIR_EXISTS', 'mkdirSync(..) sees the existing root');
+  // the root is permanent: it cannot be renamed away or removed, which
+  // would otherwise strand every root spelling on a missing key.
+  assert.throws(() => fsm.renameSync('.', 'moved'),
+    (e) => e.errCode === 'WX_SHIM_IS_DIRECTORY', 'renameSync(.) refuses to move the root');
+  assert.throws(() => fsm.rmdirSync('.', { recursive: true }),
+    (e) => e.errCode === 'WX_SHIM_IS_DIRECTORY', 'rmdirSync(.) refuses to remove the root');
+  assert.equal(fsm.statSync('.').isDirectory, true, 'root intact after refused rename/rmdir');
+  assert.throws(() => fsm.accessSync('moved'), (e) => e.errCode === 'WX_SHIM_FILE_NOT_FOUND');
+  // append/truncate on the root refuse as directory as well
+  assert.throws(() => fsm.appendFileSync('.', 'x'),
+    (e) => e.errCode === 'WX_SHIM_IS_DIRECTORY', 'appendFileSync(.) refuses as directory');
+  assert.throws(() => fsm.truncateSync('/', 0),
+    (e) => e.errCode === 'WX_SHIM_IS_DIRECTORY', 'truncateSync(/) refuses as directory');
+  // readdir('.') lists only real children — no spurious '' entry from a
+  // materialized empty-key slot, even after mkdirSync('/') spellings.
+  assert.throws(() => fsm.mkdirSync('/'), (e) => e.errCode === 'WX_SHIM_DIR_EXISTS');
+  const rootListing = fsm.readdirSync('.');
+  assert.equal(rootListing.includes(''), false, "readdirSync('.') has no '' entry");
+  assert.deepEqual(rootListing, ['games', 'usr'], "readdirSync('.') lists only real top-level children");
+  assert.deepEqual(fsm.readdirSync('..'), rootListing, "readdirSync('..') agrees with readdirSync('.')");
+  assert.deepEqual(fsm.readdirSync('/'), rootListing, "readdirSync('/') agrees");
+  // package guards stay closed on every root-adjacent spelling too
+  assert.throws(() => fsm.writeFileSync('../games/audit-smoke/game.js', 'HACK'),
+    (e) => e.errCode === 'WX_SHIM_PACKAGE_READONLY', '../ package spelling still guarded');
+  assert.equal(fsm.readFileSync('games/audit-smoke/game.js', 'utf8'), 'PKGBYTES', 'package bytes intact');
+});

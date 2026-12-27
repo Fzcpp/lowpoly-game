@@ -49,6 +49,15 @@ ordinary one-slot sharing). Probe evidence ran from the gitignored
 `audit/out/m863-platform-wx/probe-r2.mjs` (pre-fix red on every arm,
 post-fix green; not committed, same pattern as `probe.mjs`).
 
+| G13 (round-3, rev-m863-r2 P2-1) | The round-2 root arm split the current-directory key by spelling: `normalizePath('.')` -> `''` (early return) while `normalizePath('..')` -> `'.'` and `'/'`/`'wxfile://'` -> `''`, with `_dirs` seeded `'.'` only — so `statSync('.')`/`accessSync('.')` threw `WX_SHIM_FILE_NOT_FOUND` while `'..'` succeeded (inverted vs base), `writeFileSync('..')` flipped OK->`IS_DIRECTORY`, and `readdirSync('.')` could list a spurious `''` entry. | ONE canonical root key `'.'` in `normalizePath` for every root/empty spelling (`''`, `'.'`, `'..'`, `'/'`, `'wxfile://'`, empty-joined clamp); the comment and the `isPackageSubtree`/`removeDirCore` root arms aligned to `'.'`, and `readdir`'s existing `|| '.'` fold is now a no-op safety net. The root is permanent like the seeded user-data root: `renameEntryCore`/`removeDirCore` refuse to move/remove `'.'` (`WX_SHIM_IS_DIRECTORY`), so no root spelling can be stranded. All root faces agree (`stat`/`access` directory, `write`/`append`/`truncate`/`readFile`/`unlink`/`getFileInfo`/`saveFile`/`copy`-onto/`rename`-onto `IS_DIRECTORY`, `mkdir` `DIR_EXISTS`), `readdirSync('.')` lists only real children (no `''`), and every round-2 package guard stays green. |
+
+Round-3 delta above; G1–G12 unchanged. Tests: one new case in
+`wx-env-m863-followups.test.mjs` (`all root spellings share one directory
+key`) pinning stat/access agreement for `'.'`/`'..'`/`'/'`/`'wxfile://'`
+(sync + async), write refusal as directory, rename/rmdir permanence, and
+the `''`-free readdir. Probe (base-vs-tip arms from the review) re-run
+green inline before the fix was committed.
+
 ## Verification (real exit codes from worktree `audit/`)
 
 - Fix-pass delta: `node --test test/platform-wx/wx-env-m863-followups.test.mjs`
@@ -66,5 +75,14 @@ post-fix green; not committed, same pattern as `probe.mjs`).
   adjacent `test/air-platform/` wasm-loader suite):
   `node --test test/platform-wx/*.test.mjs test/air-platform/*.test.mjs`
   -> 420 pass / 0 fail, exit 0 (417 at the pre-fix-pass tip + 3 new).
+- Round-3 delta (this fix): `node --test
+  test/platform-wx/wx-env-m863-followups.test.mjs` -> 14 pass / 0 fail,
+  exit 0 (+1 rev-m863-r2 root-key pin; wx contract still 44/76).
+  `node --test test/platform-wx/*.test.mjs` -> 262 pass / 0 fail, exit 0;
+  `node --test test/air-platform/*.test.mjs` -> 162 pass / 0 fail,
+  exit 0 (424 total) at pre-rebase tip `552e5b38` + round-3 delta.
+  These numbers are void after the rebase onto the current
+  `tower-base-20261224` and are re-run at the rebased tip before
+  completion (see the completing commit message).
 - Full `npm test` not run (directed module evidence only, L1-static;
   same bound as M832/M803).
