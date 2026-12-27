@@ -6,6 +6,9 @@
 // releases. A failed load caches its rejected promise until the resource is
 // re-registered or released (see load()); getStats() makes that retention and
 // unbounded registry growth observable without changing lifecycle semantics.
+// M705: a settled load failure always records a truthy Error on the entry (a
+// falsy thrown value is wrapped), so states.error and the errorCodes breakdown
+// stay reconciled and getError() never returns a falsy error for an error state.
 
 function isObjectLike(value) {
   return value !== null && (typeof value === 'object' || typeof value === 'function');
