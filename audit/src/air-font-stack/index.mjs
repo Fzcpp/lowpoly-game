@@ -73,6 +73,127 @@ export function fontStackError(code, message, details = undefined) {
   return new FontStackError(code, message, details);
 }
 
+// Minimal grapheme-cluster join detector for segmentRuns (mirrors the
+// air-font UAX #29 tracker subset that matters for font fallback):
+// combining marks (incl. VS), ZWJ sequences, skin-tone modifiers and RI
+// pairs always stay with their base. Intl.Segmenter is deliberately not
+// used so the host stays browser/wx/Node-agnostic.
+function isCombiningMark(cp) {
+  return (cp >= 0x300 && cp <= 0x36f)
+    || (cp >= 0x483 && cp <= 0x489)
+    || (cp >= 0x591 && cp <= 0x5bd)
+    || cp === 0x5bf || (cp >= 0x5c1 && cp <= 0x5c2) || (cp >= 0x5c4 && cp <= 0x5c5) || cp === 0x5c7
+    || (cp >= 0x610 && cp <= 0x61a)
+    || (cp >= 0x64b && cp <= 0x65f) || cp === 0x670
+    || (cp >= 0x6d6 && cp <= 0x6dc) || (cp >= 0x6df && cp <= 0x6e4)
+    || (cp >= 0x6e7 && cp <= 0x6e8) || (cp >= 0x6ea && cp <= 0x6ed)
+    || (cp >= 0x711 && cp <= 0x730) || (cp >= 0x74a && cp <= 0x74a)
+    || (cp >= 0x7a6 && cp <= 0x7b0) || (cp >= 0x7eb && cp <= 0x7f3)
+    || (cp >= 0x816 && cp <= 0x819) || (cp >= 0x81b && cp <= 0x823) || (cp >= 0x825 && cp <= 0x829) || (cp >= 0x82d && cp <= 0x82d) || (cp >= 0x859 && cp <= 0x85b)
+    || (cp >= 0x8d3 && cp <= 0x902) || (cp >= 0x93a && cp <= 0x93c)
+    || (cp >= 0x941 && cp <= 0x948) || (cp >= 0x94d && cp <= 0x94d) || (cp >= 0x951 && cp <= 0x957) || (cp >= 0x962 && cp <= 0x963)
+    || (cp >= 0x981 && cp <= 0x983) || cp === 0x9bc || (cp >= 0x9c1 && cp <= 0x9c4)
+    || (cp >= 0x9cd && cp <= 0x9cd) || (cp >= 0x9e2 && cp <= 0x9e3) || (cp >= 0xfe00 && cp <= 0xfe0f)
+    || (cp >= 0xfe20 && cp <= 0xfe2f) || (cp >= 0x101fd && cp <= 0x102e0) || (cp >= 0x10376 && cp <= 0x1037a)
+    || (cp >= 0x10a01 && cp <= 0x10a03) || (cp >= 0x17b4 && cp <= 0x17d3) || (cp >= 0x180b && cp <= 0x180d) || (cp >= 0x18a9 && cp <= 0x18aa)
+    || (cp >= 0x1ab0 && cp <= 0x1ac0) || (cp >= 0x1dc0 && cp <= 0x1dff) || (cp >= 0x20d0 && cp <= 0x20f0)
+    || (cp >= 0x302a && cp <= 0x302f) || (cp >= 0x3099 && cp <= 0x309a)
+    || (cp >= 0xa66f && cp <= 0xa672) || (cp >= 0xa674 && cp <= 0xa67d) || (cp >= 0xa69e && cp <= 0xa69f)
+    || (cp >= 0xa6f0 && cp <= 0xa6f1) || (cp >= 0xa802 && cp <= 0xa806)
+    || (cp >= 0x1d165 && cp <= 0x1d169) || (cp >= 0x1d16d && cp <= 0x1d172) || (cp >= 0x1d17b && cp <= 0x1d182) || (cp >= 0x1d185 && cp <= 0x1d18b) || (cp >= 0x1d1aa && cp <= 0x1d1ad)
+    || (cp >= 0x1d242 && cp <= 0x1d244) || (cp >= 0x1da00 && cp <= 0x1da36) || (cp >= 0x1da3b && cp <= 0x1da6c) || (cp >= 0x1da75 && cp <= 0x1da75) || (cp >= 0x1da84 && cp <= 0x1da84)
+    || (cp >= 0x1da9b && cp <= 0x1da9f) || (cp >= 0x1daa1 && cp <= 0x1daaf) || (cp >= 0x1e000 && cp <= 0x1e006) || (cp >= 0x1e008 && cp <= 0x1e018) || (cp >= 0x1e01b && cp <= 0x1e021) || (cp >= 0x1e023 && cp <= 0x1e024) || (cp >= 0x1e026 && cp <= 0x1e02a) || (cp >= 0x1e08f && cp <= 0x1e08f) || (cp >= 0x1e130 && cp <= 0x1e136) || (cp >= 0x1e2ae && cp <= 0x1e2ae) || (cp >= 0x1e2ec && cp <= 0x1e2ef) || (cp >= 0x1e4ec && cp <= 0x1e4ef)
+    || (cp >= 0x1e5ee && cp <= 0x1e5ef) || (cp >= 0x1e6e3 && cp <= 0x1e6e3) || (cp >= 0x1e6e6 && cp <= 0x1e6e6) || (cp >= 0x1e6ee && cp <= 0x1e6ef) || (cp >= 0x1e6f5 && cp <= 0x1e6f5) || (cp >= 0x1e8d0 && cp <= 0x1e8d6) || (cp >= 0x1e944 && cp <= 0x1e94a)
+    || (cp >= 0xe0020 && cp <= 0xe007f) || (cp >= 0xe0100 && cp <= 0xe01ef);
+}
+
+function isEmojiPictographic(cp) {
+  // Astral pictographs are broad (a missed ZWJ second element would split
+  // a sequence); the BMP ranges below stay enumerated.
+  if (cp >= 0x1f000 && cp <= 0x1faff) return true;
+  return (cp >= 0x1f004 && cp <= 0x1f004) || (cp >= 0x1f0cf && cp <= 0x1f0cf) || (cp >= 0x1f18e && cp <= 0x1f18e)
+    || (cp >= 0x1f191 && cp <= 0x1f19a) || (cp >= 0x1f201 && cp <= 0x1f20f) || (cp >= 0x1f21a && cp <= 0x1f21a)
+    || (cp >= 0x1f22f && cp <= 0x1f22f) || (cp >= 0x1f232 && cp <= 0x1f23a) || (cp >= 0x1f23c && cp <= 0x1f23f)
+    || (cp >= 0x1f249 && cp <= 0x1f25f) || (cp >= 0x1f266 && cp <= 0x1f266) || (cp >= 0x1f321 && cp <= 0x1f324)
+    || (cp >= 0x1f393 && cp <= 0x1f393) || (cp >= 0x1f396 && cp <= 0x1f397) || (cp >= 0x1f399 && cp <= 0x1f399)
+    || (cp >= 0x1f39b && cp <= 0x1f39b) || (cp >= 0x1f39e && cp <= 0x1f39e) || (cp >= 0x1f3f0 && cp <= 0x1f3f3)
+    || (cp >= 0x1f3f5 && cp <= 0x1f3f7) || (cp >= 0x1f3fa && cp <= 0x1f3fa) || (cp >= 0x1f400 && cp <= 0x1f400)
+    || (cp >= 0x1f4fd && cp <= 0x1f4ff) || (cp >= 0x1f53d && cp <= 0x1f53d) || (cp >= 0x1f549 && cp <= 0x1f549)
+    || (cp >= 0x1f54e && cp <= 0x1f54e) || (cp >= 0x1f550 && cp <= 0x1f567) || (cp >= 0x1f57a && cp <= 0x1f587)
+    || (cp >= 0x1f58a && cp <= 0x1f58d) || (cp >= 0x1f590 && cp <= 0x1f590) || (cp >= 0x1f595 && cp <= 0x1f596)
+    || (cp >= 0x1f5a4 && cp <= 0x1f5a8) || (cp >= 0x1f5b1 && cp <= 0x1f5b2) || (cp >= 0x1f5bc && cp <= 0x1f5bc)
+    || (cp >= 0x1f5c2 && cp <= 0x1f5c4) || (cp >= 0x1f5d1 && cp <= 0x1f5d3) || (cp >= 0x1f5dc && cp <= 0x1f5de)
+    || (cp >= 0x1f5e1 && cp <= 0x1f5e3) || (cp >= 0x1f5e8 && cp <= 0x1f5e8) || (cp >= 0x1f5ef && cp <= 0x1f5ef)
+    || (cp >= 0x1f5f3 && cp <= 0x1f5f3) || (cp >= 0x1f5fa && cp <= 0x1f64f) || (cp >= 0x1f680 && cp <= 0x1f6c5)
+    || (cp >= 0x1f6cb && cp <= 0x1f6d2) || (cp >= 0x1f6d5 && cp <= 0x1f6e5) || (cp >= 0x1f6e9 && cp <= 0x1f6eb)
+    || (cp >= 0x1f6f0 && cp <= 0x1f6f3) || (cp >= 0x1f6ff && cp <= 0x1f6ff) || (cp >= 0x1f7da && cp <= 0x1f7ff)
+    || (cp >= 0x1f80c && cp <= 0x1f80f) || (cp >= 0x1f848 && cp <= 0x1f84f) || (cp >= 0x1f85a && cp <= 0x1f85f)
+    || (cp >= 0x1f888 && cp <= 0x1f88f) || (cp >= 0x1f8ae && cp <= 0x1f8af) || (cp >= 0x1f8bc && cp <= 0x1f8bf)
+    || (cp >= 0x1f8c2 && cp <= 0x1f8cf) || (cp >= 0x1f8d9 && cp <= 0x1f8ff) || (cp >= 0x1f90c && cp <= 0x1f93a)
+    || (cp >= 0x1f93c && cp <= 0x1f945) || (cp >= 0x1f947 && cp <= 0x1f9ff) || (cp >= 0x1fa58 && cp <= 0x1fa5f)
+    || (cp >= 0x1fa6e && cp <= 0x1faff) || (cp >= 0x1fc00 && cp <= 0x1fffd)
+    // BMP emoji ranges also recognised by the fallback shaper path.
+    || (cp >= 0x203c && cp <= 0x203c) || (cp >= 0x2049 && cp <= 0x2049) || (cp >= 0x2122 && cp <= 0x2122)
+    || (cp >= 0x2139 && cp <= 0x2139) || (cp >= 0x2194 && cp <= 0x2199) || (cp >= 0x21a9 && cp <= 0x21aa)
+    || (cp >= 0x231a && cp <= 0x231b) || (cp >= 0x2328 && cp <= 0x2328) || (cp >= 0x23cf && cp <= 0x23cf)
+    || (cp >= 0x23e9 && cp <= 0x23f3) || (cp >= 0x23f8 && cp <= 0x23fa) || (cp >= 0x24c2 && cp <= 0x24c2)
+    || (cp >= 0x25aa && cp <= 0x25ab) || (cp >= 0x25b6 && cp <= 0x25b6) || (cp >= 0x25c0 && cp <= 0x25c0)
+    || (cp >= 0x25fb && cp <= 0x25fe) || (cp >= 0x2600 && cp <= 0x2604) || (cp >= 0x260e && cp <= 0x260e)
+    || (cp >= 0x2611 && cp <= 0x2611) || (cp >= 0x2614 && cp <= 0x2615) || (cp >= 0x2618 && cp <= 0x2618)
+    || (cp >= 0x261d && cp <= 0x261d) || (cp >= 0x2620 && cp <= 0x2620) || (cp >= 0x2622 && cp <= 0x2623)
+    || (cp >= 0x2626 && cp <= 0x2626) || (cp >= 0x262a && cp <= 0x262a) || (cp >= 0x262e && cp <= 0x262f)
+    || (cp >= 0x2638 && cp <= 0x263a) || (cp >= 0x2640 && cp <= 0x2640) || (cp >= 0x2642 && cp <= 0x2642)
+    || (cp >= 0x2648 && cp <= 0x2653) || (cp >= 0x265f && cp <= 0x2663) || (cp >= 0x2660 && cp <= 0x2663)
+    || (cp >= 0x2665 && cp <= 0x2668) || (cp >= 0x267b && cp <= 0x267b) || (cp >= 0x267e && cp <= 0x267f)
+    || (cp >= 0x2692 && cp <= 0x2697) || (cp >= 0x2699 && cp <= 0x2699) || (cp >= 0x269b && cp <= 0x269c)
+    || (cp >= 0x26a0 && cp <= 0x26a1) || (cp >= 0x26a7 && cp <= 0x26a7) || (cp >= 0x26aa && cp <= 0x26ab)
+    || (cp >= 0x26b0 && cp <= 0x26b1) || (cp >= 0x26bd && cp <= 0x26be) || (cp >= 0x26c4 && cp <= 0x26c5)
+    || (cp >= 0x26c8 && cp <= 0x26c8) || (cp >= 0x26ce && cp <= 0x26cf) || (cp >= 0x26d1 && cp <= 0x26d1)
+    || (cp >= 0x26d3 && cp <= 0x26d4) || (cp >= 0x26e9 && cp <= 0x26ea) || (cp >= 0x26f0 && cp <= 0x26f5)
+    || (cp >= 0x26f7 && cp <= 0x26fa) || (cp >= 0x26fd && cp <= 0x26fd) || (cp >= 0x2702 && cp <= 0x2702)
+    || (cp >= 0x2705 && cp <= 0x2705) || (cp >= 0x2708 && cp <= 0x270d) || (cp >= 0x270f && cp <= 0x270f)
+    || (cp >= 0x2712 && cp <= 0x2712) || (cp >= 0x2714 && cp <= 0x2714) || (cp >= 0x2716 && cp <= 0x2716)
+    || (cp >= 0x271d && cp <= 0x271d) || (cp >= 0x2721 && cp <= 0x2721) || (cp >= 0x2728 && cp <= 0x2728)
+    || (cp >= 0x2733 && cp <= 0x2734) || (cp >= 0x2744 && cp <= 0x2744) || (cp >= 0x2747 && cp <= 0x2747)
+    || (cp >= 0x274c && cp <= 0x274c) || (cp >= 0x274e && cp <= 0x274e) || (cp >= 0x2753 && cp <= 0x2755)
+    || (cp >= 0x2757 && cp <= 0x2757) || (cp >= 0x2763 && cp <= 0x2764) || (cp >= 0x2795 && cp <= 0x2797)
+    || (cp >= 0x27a1 && cp <= 0x27a1) || (cp >= 0x27b0 && cp <= 0x27b0) || (cp >= 0x27bf && cp <= 0x27bf)
+    || (cp >= 0x2934 && cp <= 0x2935) || (cp >= 0x2b05 && cp <= 0x2b05) || (cp >= 0x2b07 && cp <= 0x2b07)
+    || (cp >= 0x2b1b && cp <= 0x2b1c) || (cp >= 0x2b50 && cp <= 0x2b50) || (cp >= 0x2b55 && cp <= 0x2b55)
+    || (cp >= 0x3030 && cp <= 0x3030) || (cp >= 0x303d && cp <= 0x303d) || (cp >= 0x3297 && cp <= 0x3297) || (cp >= 0x3299 && cp <= 0x3299);
+}
+
+const STACK_EP_TAIL_NONE = 0;
+const STACK_EP_TAIL_EXTEND = 1;
+const STACK_EP_TAIL_ZWJ = 2;
+
+function createStackGraphemeTracker() {
+  let prevCp = -1;
+  let prevIsRi = false;
+  let epTail = STACK_EP_TAIL_NONE;
+  let riRun = 0;
+  return function feed(cp) {
+    const isRi = cp >= 0x1f1e6 && cp <= 0x1f1ff;
+    let join = false;
+    if (prevCp >= 0) {
+      if (cp === 0x200d || cp === 0x200c) join = true;
+      else if (isCombiningMark(cp)) join = true;
+      else if (cp >= 0x1f3fb && cp <= 0x1f3ff) join = true;
+      else if (epTail === STACK_EP_TAIL_ZWJ && isEmojiPictographic(cp)) join = true;
+      else if (prevIsRi && isRi && (riRun % 2 === 1)) join = true;
+    }
+    if (isEmojiPictographic(cp)) epTail = STACK_EP_TAIL_EXTEND;
+    else if (cp === 0x200d) epTail = epTail === STACK_EP_TAIL_EXTEND ? STACK_EP_TAIL_ZWJ : STACK_EP_TAIL_NONE;
+    else if (epTail === STACK_EP_TAIL_EXTEND && isCombiningMark(cp)) { /* Extend* tail */ }
+    else epTail = STACK_EP_TAIL_NONE;
+    if (!isRi) riRun = 0;
+    else riRun = join ? riRun + 1 : 1;
+    prevCp = cp;
+    prevIsRi = isRi;
+    return join;
+  };
+}
+
 function errorMessage(err) {
   if (err && typeof err.message === 'string') return err.message;
   return String(err);
@@ -1352,18 +1473,20 @@ export function createFontStack(options = {}) {
   }
 
   /**
-   * Group consecutive code points by their first covering face in the
-   * resolved chain. Async only when byte loading / the detector is async;
-   * each async step attaches its handler exactly once. Unknown coverage
-   * (unsupported cmap / unavailable bytes) is treated as covered by the
-   * chain head, so segmentation never throws on hostile bytes.
+   * Group consecutive grapheme clusters by their base code point's first
+   * covering face in the resolved chain. Combining marks, variation
+   * selectors, ZWJ sequences, skin-tone modifiers and RI pairs are never
+   * torn from their base. Iterative over clusters (no recursion depth on
+   * long text); async only when byte loading / the detector is async.
+   * Unknown coverage (unsupported cmap / unavailable bytes) is treated as
+   * covered by the chain head, so segmentation never throws on hostile
+   * bytes.
    */
   function segmentRuns(cssFamilyList, matchOptions, text) {
     const points = decodeTextCodePoints(text);
     if (points.length === 0) return [];
     const chain = coverageChain(cssFamilyList, matchOptions);
     const head = chain.length > 0 ? chain[0] : null;
-    const unknownCovers = new Set();
     const verdict = (face, cp) => {
       try {
         return cachedCoverage(face, cp);
@@ -1372,55 +1495,84 @@ export function createFontStack(options = {}) {
         if (code === FONT_STACK_ERROR.UNSUPPORTED_CMAP || code === FONT_STACK_ERROR.INVALID_FONT_BYTES
           || code === FONT_STACK_ERROR.CMAP_UNAVAILABLE || code === FONT_STACK_ERROR.INVALID_FACE
           || code === FONT_STACK_ERROR.FONT_LOAD_FAILED) {
-          unknownCovers.add(face);
           return true;
         }
         throw err;
       }
     };
-    const visit = (pointIndex) => {
-      if (pointIndex >= points.length) return [];
-      const { codePoint: cp, index, length } = points[pointIndex];
-      const probe = (faceIndex) => {
-        if (faceIndex >= chain.length) return { face: head, covered: false };
-        const face = chain[faceIndex];
-        const hit = verdict(face, cp);
-        if (isThenable(hit)) {
-          return hit.then((covered) => (covered ? { face, covered: true } : probe(faceIndex + 1)));
-        }
-        return hit ? { face, covered: true } : probe(faceIndex + 1);
-      };
-      const picked = probe(0);
-      const finish = (outcome) => {
-        const face = outcome ? outcome.face : head;
-        const covered = outcome ? outcome.covered : head !== null;
-        const run = {
-          text: text.slice(index, index + length),
-          start: index,
-          end: index + length,
-          codePoints: [cp],
-          face,
-          fontId: face ? faceKeyOf(face) : null,
-          covered,
-          cjk: inRanges(cjkRanges, cp),
-        };
-        const tail = visit(pointIndex + 1);
-        const drain = (tailRuns) => {
-          const next = tailRuns.length > 0 ? tailRuns[0] : null;
-          if (next && next.face === face && next.covered === covered) {
-            next.text = run.text + next.text;
-            next.start = index;
-            next.codePoints = [cp, ...next.codePoints];
-            return tailRuns;
+    const tracker = createStackGraphemeTracker();
+    const clusters = [];
+    for (const point of points) {
+      const joined = tracker(point.codePoint);
+      if (!joined || clusters.length === 0) {
+        clusters.push({
+          baseCp: point.codePoint,
+          start: point.index,
+          end: point.index + point.length,
+          codePoints: [point.codePoint],
+        });
+      } else {
+        const cluster = clusters[clusters.length - 1];
+        cluster.end = point.index + point.length;
+        cluster.codePoints.push(point.codePoint);
+      }
+    }
+    const pickCluster = (cluster) => {
+      const cp = cluster.baseCp;
+      let faceIndex = 0;
+      const stepFace = () => {
+        while (faceIndex < chain.length) {
+          const face = chain[faceIndex];
+          faceIndex += 1;
+          const hit = verdict(face, cp);
+          if (isThenable(hit)) {
+            return hit.then((covered) => (covered ? { face, covered: true } : stepFace()));
           }
-          return [run, ...tailRuns];
-        };
-        if (isThenable(tail)) return tail.then(drain);
-        return drain(tail);
+          if (hit) return { face, covered: true };
+        }
+        return { face: head, covered: false };
       };
-      return isThenable(picked) ? picked.then(finish) : finish(picked);
+      return stepFace();
     };
-    return visit(0);
+    const runs = [];
+    const mergeOutcome = (cluster, outcome) => {
+      const face = outcome ? outcome.face : head;
+      const covered = outcome ? outcome.covered : head !== null;
+      const last = runs.length > 0 ? runs[runs.length - 1] : null;
+      if (last && last.face === face && last.covered === covered) {
+        last.end = cluster.end;
+        last.text = text.slice(last.start, cluster.end);
+        for (const cp of cluster.codePoints) last.codePoints.push(cp);
+        return;
+      }
+      runs.push({
+        text: text.slice(cluster.start, cluster.end),
+        start: cluster.start,
+        end: cluster.end,
+        codePoints: cluster.codePoints.slice(),
+        face,
+        fontId: face ? faceKeyOf(face) : null,
+        covered,
+        cjk: inRanges(cjkRanges, cluster.baseCp),
+      });
+    };
+    let clusterIndex = 0;
+    const loop = () => {
+      while (clusterIndex < clusters.length) {
+        const cluster = clusters[clusterIndex];
+        const outcome = pickCluster(cluster);
+        clusterIndex += 1;
+        if (isThenable(outcome)) {
+          return outcome.then((resolved) => {
+            mergeOutcome(cluster, resolved);
+            return loop();
+          });
+        }
+        mergeOutcome(cluster, outcome);
+      }
+      return runs;
+    };
+    return loop();
   }
 
   function faceKeyOf(face) {

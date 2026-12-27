@@ -561,7 +561,6 @@ export function segmentFallbackRuns(text, resolveFontId) {
   let index = 0;
   let clusterStart = 0;
   let clusterCp = null;
-  let prevCp = -1;
   const flushCluster = (end) => {
     if (clusterCp === null) return;
     const clusterText = text.slice(clusterStart, end);
@@ -584,13 +583,12 @@ export function segmentFallbackRuns(text, resolveFontId) {
   };
   for (const ch of text) {
     const cp = ch.codePointAt(0);
-    const joined = prevCp >= 0 ? tracker(cp) : false;
+    const joined = tracker(cp);
     if (!joined) {
       flushCluster(index);
       clusterStart = index;
       clusterCp = cp;
     }
-    prevCp = cp;
     index += ch.length;
   }
   flushCluster(index);

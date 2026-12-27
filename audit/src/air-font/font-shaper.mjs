@@ -1332,7 +1332,6 @@ export class AirFontShaper {
         let index = 0;
         let clusterStart = 0;
         let clusterCp = null;
-        let prevCp = -1;
         const flush = (end) => {
           if (clusterCp === null) return;
           const resolution = resolveFor(face, clusterCp);
@@ -1358,13 +1357,12 @@ export class AirFontShaper {
         };
         for (const ch of str) {
           const cp = ch.codePointAt(0);
-          const joined = prevCp >= 0 ? tracker(cp) : false;
+          const joined = tracker(cp);
           if (!joined) {
             flush(index);
             clusterStart = index;
             clusterCp = cp;
           }
-          prevCp = cp;
           index += ch.length;
         }
         flush(index);
