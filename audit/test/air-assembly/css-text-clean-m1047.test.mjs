@@ -174,3 +174,47 @@ test('m1047 splitTopLevelCss keeps escaped delimiters and parenthesised content 
   assert.deepEqual(splitTopLevelCss(String.raw`.a\,b, .c`, ','), [String.raw`.a\,b`, ' .c']);
   assert.deepEqual(splitTopLevelCss('url(data:a;b), x', ','), ['url(data:a;b)', ' x']);
 });
+
+test('m1047 r1 P2-1: comment glue space before `(` / `+` / `%` / `/` keeps media keywords and calc tokens separate', () => {
+  const media = parseCssTextToRules('@media screen/**/and/**/(min-width:1px){a{b:c}}');
+  assert.equal(media.rules[0].media, 'screen and (min-width:1px)');
+
+  assert.equal(stripCssComments('calc(1px/**/+(/**/2px))'), 'calc(1px +( 2px))');
+  assert.equal(stripCssComments('width:calc(100%/**/-/**/2px)'), 'width:calc(100% - 2px)');
+  assert.equal(stripCssComments('background:linear-gradient(90deg,red 10%/**/,blue 90%)'), 'background:linear-gradient(90deg,red 10%,blue 90%)');
+
+  // Non-gluing punctuation neighbours stay glued so comparison operators and selectors are unchanged
+  assert.equal(stripCssComments('@media (width/*c*/>=100px){a{b:c}}'), '@media (width>=100px){a{b:c}}');
+  assert.equal(stripCssComments('.a{color/*c*/:red; width/*c*/:1px}'), '.a{color:red; width:1px}');
+  assert.equal(stripCssComments('.a/**/.b{x:y}'), '.a .b{x:y}');
+});
+
+test('m1047 r1 P2-2: @import layer/supports() tails preserve trailing media queries', () => {
+  assert.deepEqual(parseCssImport('"x.css" layer screen'), { href: 'x.css', media: null });
+  assert.deepEqual(parseCssImport('url(x.css) supports(display:grid) screen'), {
+    href: 'x.css',
+    media: 'screen',
+  });
+  assert.deepEqual(parseCssImport('url(x.css) layer supports(display:grid) screen'), {
+    href: 'x.css',
+    media: 'screen',
+  });
+  assert.deepEqual(parseCssImport('"a.css" layer base supports(selector(.a > .b)) screen and (max-width: 900px)'), {
+    href: 'a.css',
+    media: 'screen and (max-width: 900px)',
+  });
+  assert.deepEqual(parseCssImport('"a.css" layer app.components supports(display: grid) print, screen'), {
+    href: 'a.css',
+    media: 'print, screen',
+  });
+  assert.deepEqual(parseCssImport('"a.css" supports(display: grid)'), { href: 'a.css', media: null });
+  assert.deepEqual(parseCssImport('"a.css" layer base'), { href: 'a.css', media: null });
+  assert.equal(parseCssImport('"a.css" supports(display: grid'), null);
+
+  const parsed = parseCssTextToRules('@import "a.css" layer supports(display:grid) screen; @import url(b.css) layer theme screen and (min-width: 600px); .x{y:z}');
+  assert.deepEqual(parsed.imports.map((i) => [i.href, i.media]), [
+    ['a.css', 'screen'],
+    ['b.css', 'screen and (min-width: 600px)'],
+  ]);
+  assert.deepEqual(parsed.rules.map((r) => r.selector), ['.x']);
+});

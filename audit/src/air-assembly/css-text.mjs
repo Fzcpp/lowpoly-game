@@ -16,10 +16,11 @@
  * `@keyframes` blocks are skipped and counted in stats like other at-rules. Top-level
  * `@import` rules are collected (in source order) into the additive `imports` result field
  * (`{ href, media, order }` records; `media` is the trailing media-query text or null) instead
- * of producing rules; a nested or malformed `@import` is skipped and counted. Other at-rules
+ * of producing rules; optional `layer` / `supports()` segments are skipped before the media tail.
+ * A nested or malformed `@import` is skipped and counted. Other at-rules
  * (`@font-face`, `@layer`, ...) are skipped and counted in stats. Block comments are replaced
- * by a single space only where the neighbouring characters would otherwise glue into a
- * different token; comment-like text inside quoted strings and `url(...)` tokens is preserved.
+ * by a single space where the neighbouring characters would otherwise glue into a different
+ * token; comment-like text inside quoted strings and `url(...)` tokens is preserved.
  * Invalid complex selectors are dropped individually (browser-like recovery); a rule whose
  * selector list has no valid complex selector left is skipped entirely.
  */
@@ -90,11 +91,29 @@ function isBareUrlStart(text, i) {
   return text[j] !== '"' && text[j] !== "'";
 }
 
+const NON_GLUING_NEXT_DELIMS = new Set([
+  ':', ';', ',', '{', '}', ')', ']', '>', '<', '=', '!', '?', '~', '|', '^', '$',
+]);
+
+function needsCommentBoundarySpace(prev, next) {
+  if (!prev || !next || isSpaceChar(prev) || isSpaceChar(next)) return false;
+  if (prev === '/' && next === '*') return true;
+  if (NON_GLUING_NEXT_DELIMS.has(next)) return false;
+  if (isIdentChar(prev)) {
+    if (isIdentChar(next)) return true;
+    return next === '(' || next === '/' || next === '%' || next === '+' || next === '.';
+  }
+  if (isIdentChar(next)) {
+    return prev === '(' || prev === '[' || prev === '.' || prev === '+' || prev === '%' || prev === '@' || prev === '#';
+  }
+  return prev === '+' && (next === '+' || next === '.');
+}
+
 /**
- * Remove block comments while preserving string literals verbatim. A closed comment is
- * replaced by a single space only when its neighbours are both name/number characters
- * (e.g. a number directly followed by a comment and a unit must not glue together);
- * otherwise it is dropped entirely.
+ * Remove block comments while preserving string literals and bare url(...) verbatim. A closed
+ * comment is replaced by a single space when its neighbours would otherwise glue into a different
+ * token (name/number pairs, ident before `(`, `%`, `+`, `/`, `.`, or sign/prefix characters before
+ * numbers/names); otherwise it is dropped entirely.
  */
 export function stripCssComments(text) {
   const src = String(text == null ? '' : text);
@@ -154,7 +173,7 @@ export function stripCssComments(text) {
       if (end < 0) break;
       const prev = out.length > 0 ? out[out.length - 1] : '';
       const next = end + 2 < src.length ? src[end + 2] : '';
-      if (prev && next && isIdentChar(prev) && isIdentChar(next)) out += ' ';
+      if (needsCommentBoundarySpace(prev, next)) out += ' ';
       i = end + 2;
       continue;
     }
@@ -252,9 +271,122 @@ function extractUrlTarget(args) {
   return { href: href.trim(), rest: rest.slice(j + 1).trim() };
 }
 
+/** Find the matching `)` for the `(` at `openIndex` (quote/escape/paren-depth aware), or -1. */
+function findMatchingParen(text, openIndex) {
+  let depth = 0;
+  let quote = null;
+  for (let i = openIndex; i < text.length; i += 1) {
+    const ch = text[i];
+    if (quote) {
+      if (ch === '\\') {
+        const width = consumeCssEscape(text, i);
+        if (width > 0) {
+          i += width - 1;
+          continue;
+        }
+      }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '\\') {
+      const width = consumeCssEscape(text, i);
+      if (width > 0) {
+        i += width - 1;
+        continue;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === '(') depth += 1;
+    else if (ch === ')') {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+/** Width of a `<layer-name>` token (`ident` with optional `.ident` parts) at `i`, or 0. */
+function consumeLayerName(text, i) {
+  let j = i;
+  let sawIdent = false;
+  while (j < text.length) {
+    const ch = text[j];
+    if (ch === '\\') {
+      const width = consumeCssEscape(text, j);
+      if (width <= 0) break;
+      j += width;
+      sawIdent = true;
+      continue;
+    }
+    if (isIdentChar(ch)) {
+      j += 1;
+      sawIdent = true;
+      continue;
+    }
+    if (
+      ch === '.' &&
+      sawIdent &&
+      j + 1 < text.length &&
+      (isIdentChar(text[j + 1]) || (text[j + 1] === '\\' && consumeCssEscape(text, j + 1) > 0))
+    ) {
+      j += 1;
+      continue;
+    }
+    break;
+  }
+  return sawIdent ? j - i : 0;
+}
+
+/** Strip leading `layer` / `layer(...)` / `supports(...)` segments, returning remaining media text (or null if unclosed). */
+function stripImportConditionTails(tail) {
+  let rest = String(tail == null ? '' : tail).trim();
+  while (rest) {
+    const lower = rest.toLowerCase();
+    if (lower.startsWith('supports(')) {
+      const close = findMatchingParen(rest, rest.indexOf('('));
+      if (close < 0) return null;
+      rest = rest.slice(close + 1).trim();
+      continue;
+    }
+    if (lower.startsWith('layer(')) {
+      const close = findMatchingParen(rest, rest.indexOf('('));
+      if (close < 0) return null;
+      rest = rest.slice(close + 1).trim();
+      continue;
+    }
+    if (/^layer(?![A-Za-z0-9_-])/i.test(rest)) {
+      let j = 5;
+      while (j < rest.length && isSpaceChar(rest[j])) j += 1;
+      if (j < rest.length && !rest.slice(j).toLowerCase().startsWith('supports(') && rest[j] !== '(') {
+        const nameLength = consumeLayerName(rest, j);
+        j = nameLength > 0 ? j + nameLength : 5;
+      }
+      rest = rest.slice(j).trim();
+      continue;
+    }
+    break;
+  }
+  return rest;
+}
+
+function parseImportMediaTail(rawTail) {
+  const rest = stripImportConditionTails(rawTail);
+  if (rest === null) return null;
+  if (!rest) return { media: null };
+  if (rest.includes('"') || rest.includes("'") || rest.includes(';') || rest.includes('{') || rest.includes('}')) {
+    return null;
+  }
+  return { media: rest.replace(/\s+/g, ' ') };
+}
+
 /**
  * Parse an `@import` prelude body (text after the at-keyword) into {href, media}.
- * `media` is the trailing media-query text (collapsed whitespace) or null when absent.
+ * Optional `layer` / `supports()` segments are skipped; `media` is the trailing media-query text
+ * (collapsed whitespace) or null when absent.
  */
 export function parseCssImport(preludeBody) {
   const args = String(preludeBody == null ? '' : preludeBody).trim();
@@ -280,21 +412,15 @@ export function parseCssImport(preludeBody) {
     if (j >= args.length) return null;
     const tail = args.slice(j + 1).trim();
     if (extractUrlTarget(tail) !== null) return null;
-    const lowerTail = tail.toLowerCase();
-    if (tail === '' || lowerTail.startsWith('supports(') || lowerTail.startsWith('layer')) {
-      return { href, media: null };
-    }
-    if (tail.includes('"') || tail.includes("'") || tail.includes(';') || tail.includes('{') || tail.includes('}')) return null;
-    return { href, media: tail.replace(/\s+/g, ' ') };
+    const media = parseImportMediaTail(tail);
+    if (media === null) return null;
+    return { href, media: media.media };
   }
   const url = extractUrlTarget(args);
   if (url === null || !url.href) return null;
-  const tail = url.rest;
-  const lowerTail = tail.toLowerCase();
-  if (tail === '' || lowerTail.startsWith('supports(') || lowerTail.startsWith('layer')) {
-    return { href: url.href, media: null };
-  }
-  return { href: url.href, media: tail.replace(/\s+/g, ' ') };
+  const media = parseImportMediaTail(url.rest);
+  if (media === null) return null;
+  return { href: url.href, media: media.media };
 }
 
 /** Split text at top-level delimiters (outside quotes, backslash escapes, parentheses, and brackets). */
