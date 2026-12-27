@@ -220,14 +220,14 @@ test('M744 registry: usesSafeArea / per-edge opts flags and envMask opt-ins', ()
   assert.equal(recovered.changedEnvBits & ENV_SAFE_AREA_INSET_TOP, ENV_SAFE_AREA_INSET_TOP);
 });
 
-test('M744 integration gap (documented): air-style evaluator still rejects env() until wired', () => {
-  // The resolver half lives in viewport-env (this mission scope). air-style
-  // remains the other half: evaluateCalc has no env() term and returns null,
-  // which is exactly the M730/M735 symptom. viewport-env's substitution is
-  // what air-style must call; pin the current boundary so the follow-up
-  // wiring cannot silently pass by accident.
+test('M789 air-style wiring: evaluateCalc consumes env(safe-area-inset-*) via viewport-env', () => {
+  // M744 pinned the pre-wiring boundary (evaluateCalc returned null, the
+  // M730/M735 symptom). M789 wires air-style evaluateCalc/resolveLength to
+  // viewport-env resolveSafeAreaLengthPx, so env() now resolves: desktop
+  // (inset 0) keeps the plain 16px length, notched (inset 47) wins the max().
   const env = createEnvState({ width: 390, height: 844, safeAreaInsets: NOTCHED });
-  assert.equal(evaluateCalc('max(16px, env(safe-area-inset-top))', { viewport: { width: 390, height: 844 } }), null);
+  assert.deepEqual(evaluateCalc('max(16px, env(safe-area-inset-top))', { viewport: { width: 390, height: 844 } }), { value: 16, unit: 'px' });
+  assert.deepEqual(evaluateCalc('max(16px, env(safe-area-inset-top))', { viewport: { width: 390, height: 844, safeAreaInsets: NOTCHED } }), { value: 47, unit: 'px' });
   assert.equal(resolveSafeAreaLengthPx('max(16px, env(safe-area-inset-top))', env), 47);
 });
 
