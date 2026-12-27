@@ -44,6 +44,13 @@ test('default host without virtual clock keeps native Date semantics and never t
 
     const parsed = new win.Date('2026-01-02T03:04:05Z');
     assert.equal(parsed.toISOString(), '2026-01-02T03:04:05.000Z');
+
+    const bareBefore = Date.now();
+    const bare = win.Date();
+    const bareAfter = Date.now();
+    assert.equal(typeof bare, 'string', 'default host bare Date() returns a string like native');
+    const bareMs = Date.parse(bare);
+    assert.ok(bareMs >= bareBefore - 1000 && bareMs <= bareAfter + 1000, 'bare Date() string is current wall time');
   } finally {
     host.dispose();
   }
@@ -99,11 +106,27 @@ test('virtual clock host: Date.now tracks injected clock, instanceof/statics hol
     assert.equal(new win.Date(2026, 0, 2, 3, 4, 5).getTime(), new Date(2026, 0, 2, 3, 4, 5).getTime());
     assert.equal(new win.Date(12345).getTime(), 12345);
 
+    // Bare calls (no `new`) mirror native Date: args ignored, returns the
+    // current-time string on the virtual timeline, never throws.
+    assert.equal(win.Date.name, 'Date');
+    assert.equal(win.Date.length, 7);
+    const expectedBare = new win.Date().toString();
+    assert.equal(win.Date(), expectedBare);
+    assert.equal(typeof win.Date(), 'string');
+    assert.equal(win.Date(0), expectedBare);
+    assert.equal(win.Date('2026-01-02T03:04:05Z'), expectedBare);
+    assert.equal(win.Date(Symbol('bare')), expectedBare);
+    assert.equal(Reflect.apply(win.Date, null, [Symbol('bare')]), expectedBare);
+    assert.equal(Reflect.apply(win.Date, undefined, []), expectedBare);
+    current += 1;
+    assert.equal(win.Date(), new win.Date().toString(), 'bare Date() string tracks virtual clock advances');
+    assert.notEqual(win.Date.prototype.constructor, Date, 'win.Date.prototype.constructor stays win.Date');
+
     class SubDate extends win.Date {}
     const sub0 = new SubDate();
     const subArg = new SubDate(42);
     assert.ok(sub0 instanceof SubDate && sub0 instanceof win.Date && sub0 instanceof Date);
-    assert.equal(sub0.getTime(), DEFAULT_EPOCH + 1250);
+    assert.equal(sub0.getTime(), DEFAULT_EPOCH + 1251);
     assert.equal(subArg.getTime(), 42);
 
     assert.equal(host.Date, win.Date);

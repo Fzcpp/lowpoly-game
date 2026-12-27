@@ -199,57 +199,77 @@ function safeProperty(source, key) {
 }
 
 /**
- * Subclass of the native Date whose zero-arg construction and static now()
- * read the host virtual timeline (timeOrigin + monotonic now()). Explicit
- * constructor args behave like native Date, and invalid/hostile args yield
- * an Invalid Date instance instead of throwing. Subclassing keeps
- * Object.getPrototypeOf(Ctor) === RealDate, real Date internal slots,
- * `instanceof` against both Ctor and RealDate, and untouched RealDate.prototype.
+ * Callable ctor mirroring the native Date whose zero-arg construction,
+ * bare-call string form and static now() read the host virtual timeline
+ * (timeOrigin + monotonic now()). Explicit constructor args behave like
+ * native Date, and invalid/hostile args yield an Invalid Date instance
+ * instead of throwing. A plain function (not a class) so bare calls like
+ * native Date(...) return a string instead of throwing; the prototype
+ * chain is then rewired to match the class-subclass shape:
+ * Object.getPrototypeOf(Ctor) === RealDate and
+ * Object.getPrototypeOf(Ctor.prototype) === RealDate.prototype keep real
+ * Date internal slots, `instanceof` against both Ctor and RealDate,
+ * static inheritance, subclassing via `new`, and untouched
+ * RealDate.prototype.
  */
 function createVirtualDateCtor(epochNow) {
-  return class AirVirtualDate extends RealDate {
-    constructor(...args) {
-      const target = typeof new.target === 'function' ? new.target : AirVirtualDate;
-      if (args.length === 0) {
+  function AirVirtualDate(...args) {
+    if (new.target === undefined) {
+      // Bare call: native Date(...) ignores its args and returns the
+      // current-time string; mirror that on the virtual timeline.
+      try {
+        return Reflect.construct(RealDate, [epochNow()]).toString();
+      } catch {
         try {
-          return Reflect.construct(RealDate, [epochNow()], target);
+          return Reflect.construct(RealDate, [NaN]).toString();
         } catch {
-          // fall through to safe Invalid Date construction
-        }
-      } else {
-        try {
-          return Reflect.construct(RealDate, args, target);
-        } catch {
-          // Symbol/BigInt/throwing coercion args never escape as throws
+          return '';
         }
       }
+    }
+    const target = typeof new.target === 'function' ? new.target : AirVirtualDate;
+    if (args.length === 0) {
       try {
-        return Reflect.construct(RealDate, [NaN], target);
+        return Reflect.construct(RealDate, [epochNow()], target);
       } catch {
-        return Reflect.construct(RealDate, [NaN]);
+        // fall through to safe Invalid Date construction
+      }
+    } else {
+      try {
+        return Reflect.construct(RealDate, args, target);
+      } catch {
+        // Symbol/BigInt/throwing coercion args never escape as throws
       }
     }
-
-    static now() {
-      return epochNow();
+    try {
+      return Reflect.construct(RealDate, [NaN], target);
+    } catch {
+      return Reflect.construct(RealDate, [NaN]);
     }
-
-    static parse(value) {
-      try {
-        return RealDate.parse(value);
-      } catch {
-        return NaN;
-      }
-    }
-
-    static UTC(...args) {
-      try {
-        return RealDate.UTC(...args);
-      } catch {
-        return NaN;
-      }
-    }
-  };
+  }
+  Object.setPrototypeOf(AirVirtualDate, RealDate);
+  Object.setPrototypeOf(AirVirtualDate.prototype, RealDate.prototype);
+  Object.defineProperty(AirVirtualDate, 'name', { value: 'Date', configurable: true });
+  Object.defineProperty(AirVirtualDate, 'length', { value: 7, configurable: true });
+  Object.defineProperties(AirVirtualDate, {
+    now: {
+      value: function now() { return epochNow(); },
+      writable: true, enumerable: false, configurable: true,
+    },
+    parse: {
+      value: function parse(value) {
+        try { return RealDate.parse(value); } catch { return NaN; }
+      },
+      writable: true, enumerable: false, configurable: true,
+    },
+    UTC: {
+      value: function UTC(...utcArgs) {
+        try { return RealDate.UTC(...utcArgs); } catch { return NaN; }
+      },
+      writable: true, enumerable: false, configurable: true,
+    },
+  });
+  return AirVirtualDate;
 }
 
 export function createAirWebHost(options = {}) {
