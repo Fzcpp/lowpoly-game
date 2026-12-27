@@ -319,11 +319,27 @@ function createPixel2DContext(canvas) {
   // textAlign/direction placement and a maxWidth squeeze. fillText inks the
   // glyph block; strokeText inks a lineWidth-wide outline band. Pixels are
   // really written so sub-rect parity vs full upload is observable.
+  // M943 round-3 P1: the fake ALSO honours ctx.letterSpacing / ctx.wordSpacing
+  // (advance = glyphAdvance + letterSpacing, plus wordSpacing after each
+  // space) so letter-spaced HUD text inks past the fontPx-only estimate —
+  // the reviewer probe shape the old fake (which ignored spacing) could not
+  // catch. Spacing accepts numbers or 'Npx' strings; 'normal'/absent = 0.
+  const spacingPx = (v) => {
+    if (typeof v === 'number') return Number.isFinite(v) ? v : 0;
+    if (typeof v === 'string') {
+      const s = v.trim().toLowerCase();
+      if (s === '' || s === 'normal') return 0;
+      const n = parseFloat(s);
+      return Number.isFinite(n) ? n : 0;
+    }
+    return 0;
+  };
   const paintText = (text, x, y, maxWidth, stroke) => {
     const str = String(text ?? '');
     const fp = fontPxOf();
-    const adv = fp * 0.6;
-    let wEst = str.length * adv;
+    const adv = fp * 0.6 + spacingPx(ctx.letterSpacing);
+    const wordsAdv = adv * str.length + spacingPx(ctx.wordSpacing) * (str.match(/ /g) || []).length;
+    let wEst = wordsAdv;
     if (Number.isFinite(maxWidth) && maxWidth > 0 && maxWidth < wEst) wEst = maxWidth;
     const rtl = ctx.direction === 'rtl';
     let lx = x;
@@ -1109,6 +1125,83 @@ test('M943 P2-1 null dirty box after version bump still full-uploads untracked w
   const last = subCalls(gl).at(-1);
   assert.deepEqual(last.args.slice(0, 6), [GL.TEXTURE_2D, 0, 0, 0, GL.RGBA, GL.UNSIGNED_BYTE]);
   assert.deepEqual(Uint8ClampedArray.from(tex.pixels), fullTexImage2DReference(host, false, false));
+});
+
+// M943 round-3 P1: ctx.letterSpacing (and wordSpacing) push glyph advances
+// far past the fontPx-only estimate. The fake ctx honours spacing, so these
+// paint real ink outside the pre-fix box — the four reviewer probes verbatim
+// (ms at 16px on 'HELLO') plus a wordSpacing case. Each asserts the dirty box
+// COVERS the painted ink bounds (derived from the fake's advance math, not
+// from the backend) AND final texture pixels deep-equal the full reference.
+test('M943 round-3 P1 letterSpacing/wordSpacing probes cover ink and stay pixel-equal', () => {
+  const probes = [
+    {
+      name: 'reviewer ls=30px start x=600 on 1200x200 (ink 600..798)',
+      w: 1200, h: 200, font: '16px sans-serif', letterSpacing: '30px', align: 'start',
+      text: 'HELLO', x: 600, y: 100,
+      inkX0: 600, inkX1: 600 + 5 * (16 * 0.6 + 30),
+    },
+    {
+      name: 'reviewer ls=50px start x=600 on 1200x200 (ink 600..898)',
+      w: 1200, h: 200, font: '16px sans-serif', letterSpacing: '50px', align: 'start',
+      text: 'HELLO', x: 600, y: 100,
+      inkX0: 600, inkX1: 600 + 5 * (16 * 0.6 + 50),
+    },
+    {
+      name: 'reviewer ls=50px right x=600 on 1200x200 (ink 302..600)',
+      w: 1200, h: 200, font: '16px sans-serif', letterSpacing: '50px', align: 'right',
+      text: 'HELLO', x: 600, y: 100,
+      inkX0: 600 - 5 * (16 * 0.6 + 50), inkX1: 600,
+    },
+    {
+      name: 'reviewer ls=100px center x=400 on 800x200 (ink 126..674)',
+      w: 800, h: 200, font: '16px sans-serif', letterSpacing: '100px', align: 'center',
+      text: 'HELLO', x: 400, y: 100,
+      inkX0: 400 - 5 * (16 * 0.6 + 100) / 2, inkX1: 400 + 5 * (16 * 0.6 + 100) / 2,
+    },
+    {
+      name: 'wordSpacing on spaces widens the run by spaces*wordSpacing',
+      w: 1200, h: 200, font: '16px sans-serif', letterSpacing: 'normal', wordSpacing: '80px', align: 'start',
+      text: 'A B C', x: 200, y: 100,
+      inkX0: 200, inkX1: 200 + 5 * (16 * 0.6) + 2 * 80,
+    },
+  ];
+  for (const p of probes) {
+    const { gl, backend, el, ctx, presenter, tex } = setupPixel(p.w, p.h);
+    const host = backend.getHostCanvas(el);
+    ctx.font = p.font;
+    ctx.fillStyle = '#ffffff';
+    ctx.textAlign = p.align;
+    if (p.letterSpacing !== undefined) ctx.letterSpacing = p.letterSpacing;
+    if (p.wordSpacing !== undefined) ctx.wordSpacing = p.wordSpacing;
+    ctx.fillText(p.text, p.x, p.y);
+    const dr = backend.peekDirtyRect(el);
+    assert.ok(dr && dr !== 'full', `${p.name}: spaced text dirties a bounded box (got ${JSON.stringify(dr)})`);
+    assert.ok(dr.x <= p.inkX0 && dr.x + dr.width >= p.inkX1,
+      `${p.name}: dirty box [${dr.x},${dr.x + dr.width}] must cover ink [${p.inkX0},${p.inkX1}]`);
+    // Scan the painted backing for the true ink bounds (independent of both
+    // the backend estimate and the probe arithmetic above).
+    let trueX0 = Infinity;
+    let trueX1 = -Infinity;
+    for (let yy = 0; yy < host.height; yy += 1) {
+      for (let xx = 0; xx < host.width; xx += 1) {
+        const i = (yy * host.width + xx) * 4;
+        if (host.__pixels[i] === 255 && host.__pixels[i + 1] === 255 && host.__pixels[i + 2] === 255) {
+          if (xx < trueX0) trueX0 = xx;
+          if (xx > trueX1) trueX1 = xx;
+        }
+      }
+    }
+    assert.ok(trueX1 >= trueX0, `${p.name}: fake ctx actually painted white ink`);
+    assert.ok(dr.x <= trueX0 && dr.x + dr.width > trueX1,
+      `${p.name}: dirty box [${dr.x},${dr.x + dr.width}] must cover painted ink [${trueX0},${trueX1}]`);
+    const res = presenter.upload(el, { backend });
+    assert.equal(res.uploaded, true, p.name);
+    assert.ok(res.dirtyRect, `${p.name}: spaced text must take the bounded sub-rect path`);
+    assert.deepEqual(Uint8ClampedArray.from(tex.pixels), fullTexImage2DReference(host, false, false),
+      `pixel parity: ${p.name} (dirty=${JSON.stringify(dr)})`);
+    void gl;
+  }
 });
 
 test('M943 switching backend instance for same element forces full upload (never stale sub-rect)', () => {

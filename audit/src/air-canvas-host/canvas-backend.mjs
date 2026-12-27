@@ -285,6 +285,36 @@ function readFontPx(ctx) {
   }
 }
 
+// M943 (round-3 P1): additional per-character advance a Canvas2D host adds on
+// top of glyph advances from ctx.letterSpacing (and ctx.wordSpacing on space
+// characters) — `fillText('HELLO', 600, 100)` at 16px with letterSpacing 50px
+// inks out to x=898, far past the `str.length * fontPx` estimate, so the
+// sub-rect upload silently missed ink. Accepts a finite number or a CSS
+// length string ('30px', '30', '-2px'); reads guarded like every other state
+// prop (hostile getter / Symbol / bigint -> 0, never throw). Only a positive
+// spacing widens the bound: a negative spacing contracts the run, and the
+// baseline estimate already over-covers non-spaced advances, so clamping at
+// zero keeps the old bound safe instead of shrinking it.
+function readTextSpacingPx(ctx, key) {
+  try {
+    const v = ctx ? ctx[key] : undefined;
+    if (v === undefined || v === null || typeof v === 'symbol' || typeof v === 'bigint') return 0;
+    let n;
+    if (typeof v === 'number') {
+      n = v;
+    } else if (typeof v === 'string') {
+      const s = v.trim().toLowerCase();
+      if (s === '' || s === 'normal') return 0;
+      n = parseFloat(s);
+    } else {
+      n = Number(v);
+    }
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  } catch {
+    return 0;
+  }
+}
+
 function textRectForOp(ctx, name, args) {
   const text = args[0];
   const x = safeNum(args[1]);
@@ -304,6 +334,16 @@ function textRectForOp(ctx, name, args) {
   // letterSpacing and advances can exceed it safely only when the bound stays
   // wide). The box must span [lx - padX, x + w + padX] (equivalently
   // lx + w + padX on the right) for every textAlign/direction combination.
+  // M943 round-3 P1: the per-char estimate must also cover the host's
+  // letterSpacing/wordSpacing advances — a real host lays out each glyph at
+  // glyphAdvance + letterSpacing (plus wordSpacing after spaces), which at
+  // e.g. 50-100px spacing dwarfs fontPx, so the pad grows by the full spaced
+  // run length on BOTH sides (covers start/center/right/end + rtl flips
+  // without depending on the alignment branch below). The pad keeps its
+  // fontPx*2 glyph-overhang margin so the no-spacing bounds are unchanged.
+  const spaceCount = (str.match(/ /g) || []).length;
+  const spacedExtra = str.length * readTextSpacingPx(ctx, 'letterSpacing')
+    + spaceCount * readTextSpacingPx(ctx, 'wordSpacing');
   const wEst = str.length * fontPx;
   let align = 'start';
   try {
@@ -328,7 +368,10 @@ function textRectForOp(ctx, name, args) {
   // Conservative overestimate (never calls host measureText, never touches
   // host opLog): also covers direction:rtl (start/end flip, so union both
   // sides), italic overhang, wide glyphs, and every textBaseline alignment.
-  const padX = wEst + fontPx * 2;
+  // spacedExtra widens both sides so letter-spaced ink stays inside the box
+  // for every alignment (start extends right, right/end extend left, center
+  // extends both — the symmetric pad covers all three without branching).
+  const padX = wEst + spacedExtra + fontPx * 2;
   x0 -= padX;
   x1 += padX;
   // M943 P1-1: strokeText ink extends by half the stroke width beyond the
