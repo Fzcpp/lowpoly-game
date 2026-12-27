@@ -82,11 +82,17 @@ function normalizeFormatName(value, label) {
   return value.trim().toLowerCase().replace(/[_-]/g, '');
 }
 
+function isResolvedFormatObject(value) {
+  return Boolean(value && typeof value === 'object' && typeof value.key === 'string'
+    && 'internalFormat' in value && 'bytesPerPixel' in value);
+}
+
 function resolveColorFormat(options, fallback) {
   const raw = options.format !== undefined ? options.format
     : options.colorFormat !== undefined ? options.colorFormat
     : options.internalFormat !== undefined ? options.internalFormat
     : fallback;
+  if (isResolvedFormatObject(raw)) return raw;
   if (raw !== undefined && raw !== null && typeof raw === 'number') {
     const numeric = new Map([
       [GL_FALLBACK.RGBA8, COLOR_FORMATS.get('rgba8')],
@@ -109,6 +115,7 @@ function resolveDepthFormat(options, fallback, needDepth) {
     : options.depthInternalFormat !== undefined ? options.depthInternalFormat
     : fallback;
   if (!needDepth && (raw === undefined || raw === null || raw === '')) return null;
+  if (isResolvedFormatObject(raw)) return raw;
   if (raw !== undefined && raw !== null && typeof raw === 'number') {
     if (raw === GL_FALLBACK.DEPTH24_STENCIL8) return DEPTH_FORMATS.get('depth24stencil8');
     return Object.freeze({ key: `enum:${raw}`, internalFormat: raw, bytesPerPixel: 4, enumValue: raw });
@@ -521,8 +528,8 @@ export function createFboPool(options = {}) {
     if (reqW > maxWidth || reqH > maxHeight) {
       throw new RangeError(`fboPool.acquire: requested ${reqW}x${reqH} exceeds pool max ${maxWidth}x${maxHeight}`);
     }
-    const colorFormat = resolveColorFormat(request, defaultColorFormat.key);
-    const depthFormat = Boolean(needDepth) ? resolveDepthFormat(request, defaultDepthFormat.key, true) : null;
+    const colorFormat = resolveColorFormat(request, defaultColorFormat);
+    const depthFormat = Boolean(needDepth) ? resolveDepthFormat(request, defaultDepthFormat, true) : null;
     const { width: bw, height: bh } = computeBucket(reqW, reqH);
     const key = bucketKey(bw, bh, colorFormat, depthFormat);
     let list = slotsByKey.get(key);
@@ -559,7 +566,16 @@ export function createFboPool(options = {}) {
     const lease = makeLease(slot, reqW, reqH);
     handleSlots.set(lease, slot);
     slot.handle = lease;
-    if (clearOnAcquire) clearSlot(slot);
+    if (clearOnAcquire) {
+      try {
+        clearSlot(slot);
+      } catch (err) {
+        slot.inUse = false;
+        inUseCount -= 1;
+        touchSlot(slot);
+        throw err;
+      }
+    }
     return lease;
   }
 

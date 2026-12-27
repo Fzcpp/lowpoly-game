@@ -274,6 +274,88 @@ test('m1031 fbo failed-acquire: incomplete framebuffer leaves no bucket residue 
   assert.deepEqual(env.errors, []);
 });
 
+test('m1031 fbo format: numeric-enum pool defaults resolve at acquire time (not a delayed RangeError)', () => {
+  const env = createMockGL();
+  // RGBA16F (0x881a) as a pool-level numeric default.
+  const pool = createFboPool({ gl: env.gl, maxWidth: 512, maxHeight: 512, bucketSize: 32, format: 0x881a });
+  const h = pool.acquire({ width: 64, height: 64 });
+  assert.equal(h.format, 'enum:34842');
+  assert.equal(h.internalFormat, 0x881a, 'numeric RGBA16F pool default is honored');
+  assert.deepEqual(env.callsTo('texStorage2D').map((c) => c.args[2]), [0x881a]);
+  pool.release(h);
+  // A second format-less acquire reuses the same slot: the default key round-trips.
+  const h2 = pool.acquire({ width: 64, height: 64 });
+  assert.equal(h2.slotId, h.slotId);
+  pool.release(h2);
+  // Per-acquire numeric enum for the same value lands in the same bucket.
+  const h3 = pool.acquire({ width: 64, height: 64, format: 0x881a });
+  assert.equal(h3.slotId, h.slotId);
+  pool.release(h3);
+  pool.dispose();
+
+  // DEPTH32F_STENCIL8 (0x8f03) as a pool-level numeric depth default.
+  const env2 = createMockGL();
+  const pool2 = createFboPool({ gl: env2.gl, maxWidth: 512, maxHeight: 512, depthFormat: 0x8f03 });
+  const d = pool2.acquire({ width: 64, height: 64, needDepth: true });
+  assert.equal(d.depthFormat, 'enum:36611');
+  assert.equal(d.depthInternalFormat, 0x8f03, 'numeric depth pool default is honored');
+  assert.deepEqual(env2.callsTo('renderbufferStorage').map((c) => c.args[1]), [0x8f03]);
+  pool2.release(d);
+  const d2 = pool2.acquire({ width: 64, height: 64, needDepth: true });
+  assert.equal(d2.slotId, d.slotId);
+  pool2.release(d2);
+  // Color-only acquire on the same pool is unaffected by the depth default.
+  const c = pool2.acquire({ width: 64, height: 64 });
+  assert.equal(c.depthStencil, false);
+  pool2.release(c);
+  pool2.dispose();
+  assert.deepEqual(env.errors, []);
+  assert.deepEqual(env2.errors, []);
+});
+
+test('m1031 fbo clear: a throwing gl.clear rolls the slot back to idle (no stranded in-use leak)', () => {
+  const env = createMockGL();
+  const pool = createFboPool({ gl: env.gl, maxWidth: 512, maxHeight: 512, clearOnAcquire: true });
+  const origClear = env.gl.clear;
+  let shouldThrow = true;
+  const boom = new Error('clear boom');
+  env.gl.clear = (...args) => {
+    origClear(...args);
+    if (shouldThrow) {
+      shouldThrow = false;
+      throw boom;
+    }
+  };
+  assert.throws(() => pool.acquire({ width: 64, height: 64 }), (err) => err === boom);
+  const afterFail = pool.getStats();
+  assert.equal(afterFail.inUse, 0, 'failed clear-on-acquire must not strand the slot in-use');
+  assert.equal(afterFail.allocated, 1, 'the slot itself is retained for reuse');
+  assert.equal(afterFail.free, 1);
+
+  // Retry succeeds (clear no longer throws) and reuses the same slot — no leak,
+  // no second allocation.
+  const h = pool.acquire({ width: 64, height: 64 });
+  assert.equal(h.slotId, 1);
+  assert.equal(pool.getStats().allocated, 1, 'retry reuses the rolled-back slot instead of leaking a new one');
+  assert.equal(env.callsTo('createFramebuffer').length, 1);
+  assert.equal(pool.getStats().inUse, 1);
+  pool.release(h);
+  assert.equal(pool.getStats().inUse, 0);
+
+  // Repeated failures also roll back each time.
+  shouldThrow = true;
+  assert.throws(() => pool.acquire({ width: 64, height: 64 }), /clear boom/);
+  assert.equal(pool.getStats().inUse, 0);
+  assert.equal(pool.getStats().allocated, 1);
+  const h2 = pool.acquire({ width: 64, height: 64 });
+  pool.release(h2);
+  pool.dispose();
+  assert.equal(env.callsTo('createFramebuffer').length, 1);
+  assert.equal(env.callsTo('deleteFramebuffer').length, 1);
+  assert.equal(env.state.framebuffersCreated.size, 0);
+  assert.deepEqual(env.errors, []);
+});
+
 test('m1031 fbo API: format lists are exported consts matching the resolvable names', () => {
   assert.deepEqual([...FBO_COLOR_FORMATS], ['rgba8', 'rgba16f', 'rgba32f']);
   assert.deepEqual([...FBO_DEPTH_FORMATS], ['depth24_stencil8', 'depth32f_stencil8']);
