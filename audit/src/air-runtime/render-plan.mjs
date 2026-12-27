@@ -111,6 +111,13 @@
  *     eases each keyframe segment's local fraction. Missing clock or
  *     keyframes, unknown names, malformed records, and fill-none outside the active phase all
  *     fall through to the static style, so no-animation plans stay byte-identical.
+ *   - Play-state / per-keyframe timing / easing range (M655): a record whose `playState` is
+ *     `paused` freezes at the clock origin (elapsed 0; delay/fill still apply upstream), the
+ *     honest stateless model for an animation paused since creation — resuming needs runtime
+ *     state. A keyframe block's own `animation-timing-function` eases the segment starting at
+ *     that block (CSS Animations), falling back to the animation-level function. Eased
+ *     fractions are not clamped to [0, 1], so cubic-bezier overshoot/undershoot and
+ *     `steps(jump-*)` starts reach transform/colors (opacity and color channels still clamp).
  *
  * `normalizeStyle(raw, sideTables, extras)` accepts an optional pre-fetched extras record directly.
  * Family-list fields win on pre-normalized input: a non-empty `fontFamilyList` (or `fontFamilyCss` when
@@ -1341,7 +1348,9 @@ function animatedPropertyValue(keyframeDecls, prop) {
 // CSS keyframe property endpoint synthesis: collect the (offset, value) stops for one
 // property from the frames, sorted by offset with duplicate offsets keeping the last
 // declaration (CSS cascade inside @keyframes). Missing 0/1 endpoints fall back to the
-// element's static value supplied by the caller.
+// element's static value supplied by the caller. Each stop also carries its block's
+// `animation-timing-function` (M655; last declaration per offset wins, like the property
+// cascade) so the segment starting at that keyframe can be eased per CSS Animations.
 function keyframeStopsFor(frames, prop) {
   const byOffset = new Map();
   for (const frame of frames) {
@@ -1350,12 +1359,15 @@ function keyframeStopsFor(frames, prop) {
     if (!Number.isFinite(offset) || offset < 0 || offset > 1) continue;
     const value = animatedPropertyValue(frame.declarations, prop);
     if (value === undefined) continue;
-    byOffset.set(offset, value);
+    const timing = animatedPropertyValue(frame.declarations, 'animation-timing-function');
+    byOffset.set(offset, {
+      offset,
+      value,
+      timingFunction: typeof timing === 'string' && timing.trim() ? timing : null,
+    });
   }
   if (byOffset.size === 0) return null;
-  return [...byOffset.entries()]
-    .map(([offset, value]) => ({ offset, value }))
-    .sort((a, b) => a.offset - b.offset);
+  return [...byOffset.values()].sort((a, b) => a.offset - b.offset);
 }
 
 function parseAnimatedOpacity(raw) {
@@ -1408,11 +1420,28 @@ function mixAnimatedColors(c0, c1, f) {
   return [clamp01(r), clamp01(g), clamp01(b), clamp01(a)];
 }
 
-function interpolateAnimatedStops(stops, progress, parseValue, mixValues, discreteValue, easeLocal) {
+function interpolateAnimatedStops(stops, progress, parseValue, mixValues, discreteValue, easeLocal, easeSegment) {
   const first = stops[0];
   const last = stops[stops.length - 1];
-  if (progress <= first.offset) return parseValue(first.value);
   if (progress >= last.offset) return parseValue(last.value);
+  // M655: at/below the first stop, still run the segment easing at local 0 so
+  // `steps(jump-start/jump-both)` yields its first jump instead of the authored
+  // value; linear/ease-like functions return 0 there and mix back to it. The
+  // last stop above keeps the authored value (every timing function is 1 at 1).
+  if (progress <= first.offset) {
+    if (stops.length < 2) return parseValue(first.value);
+    const segmentEased = easeSegment ? easeSegment(first, 0) : null;
+    const eased = segmentEased !== null && segmentEased !== undefined
+      ? segmentEased
+      : (easeLocal ? easeLocal(0) : null);
+    if (eased === null || eased === undefined || eased === 0) return parseValue(first.value);
+    const a = parseValue(first.value);
+    const b = parseValue(stops[1].value);
+    if (a === null || a === undefined || b === null || b === undefined) {
+      return discreteValue(eased < 0.5 ? first.value : stops[1].value);
+    }
+    return mixValues(a, b, eased);
+  }
   for (let i = 1; i < stops.length; i++) {
     const prev = stops[i - 1];
     const next = stops[i];
@@ -1427,7 +1456,9 @@ function interpolateAnimatedStops(stops, progress, parseValue, mixValues, discre
     // CSS Animations applies the timing function to the segment-local fraction
     // between the two surrounding keyframes, so authored keyframes are hit exactly
     // at their offsets under any timing function (including the default ease).
-    return mixValues(a, b, easeLocal ? easeLocal(local) : local);
+    // M655: the starting keyframe's own timing function wins when present.
+    const eased = easeSegment ? easeSegment(prev, local) : null;
+    return mixValues(a, b, eased !== null && eased !== undefined ? eased : (easeLocal ? easeLocal(local) : local));
   }
   return parseValue(last.value);
 }
@@ -1451,6 +1482,15 @@ function interpolateAnimatedStops(stops, progress, parseValue, mixValues, discre
  * discretely at the segment midpoint (CSS interpolation fallback). Missing
  * keyframe endpoints synthesize from the static style values. Multiple comma
  * animations compose with later records winning per property.
+ *
+ * M655 additions: a record with `playState: 'paused'` freezes at the clock
+ * origin (`elapsedMs` 0; delay/fill still apply) — exact for animations
+ * paused since creation, since this stateless layer has no pause instant.
+ * A keyframe block's `animation-timing-function` eases the segment starting
+ * at that block (invalid values fall back to the animation-level function).
+ * Eased fractions keep their full range (no [0, 1] clamp), so bezier
+ * overshoot and `steps(jump-*)` first jumps apply; opacity/colors clamp
+ * their own final channels as before.
  *
  * @param {{ style: object, keyframesOf?: *, timeMs: number, startMs?: number, viewport?: object, rootFontSize?: number, sideTables?: object, staticTransform?: * }} input
  * @returns {{ opacity?: number, transform?: number[], color?: number[], bgColor?: number[], borderColor?: number[] } | null}
@@ -1511,28 +1551,47 @@ export function sampleAnimatedStyle(input = {}) {
     if (!name) continue;
     const frames = lookup(name);
     if (!frames) continue;
+    // M655: `paused` freezes this record at the clock origin (delay/fill still
+    // apply upstream); running records sample the live elapsed time.
+    const recordElapsedMs = typeof spec.playState === 'string' && spec.playState.toLowerCase() === 'paused'
+      ? 0
+      : elapsedMs;
     let sampled = null;
     try {
-      sampled = sampleAnimationProgress(spec, elapsedMs);
+      sampled = sampleAnimationProgress(spec, recordElapsedMs);
     } catch (_sampleError) {
       sampled = null;
     }
     if (!sampled || !Number.isFinite(sampled.progress)) continue;
-    const easeLocal = (local) => {
+    const easeWith = (timingFunction, local) => {
       try {
-        const evaluated = evaluateTimingFunction(spec.timingFunction, local);
-        return Number.isFinite(evaluated) ? Math.min(1, Math.max(0, evaluated)) : local;
+        const evaluated = evaluateTimingFunction(timingFunction, local);
+        // M655: keep the full eased range (bezier overshoot/undershoot);
+        // shrinking to [0, 1] flattened authored pop curves (e.g. opacity
+        // saturated at 1 from 30% of a 1s overshoot fade).
+        return Number.isFinite(evaluated) ? evaluated : null;
       } catch (_timingError) {
-        // Keep the segment fraction when the timing spec cannot be evaluated.
-        return local;
+        return null;
       }
+    };
+    const easeLocal = (local) => {
+      const evaluated = easeWith(spec.timingFunction, local);
+      // Keep the segment fraction when the timing spec cannot be evaluated.
+      return evaluated === null ? local : evaluated;
+    };
+    // M655: the starting keyframe's timing function wins for its segment;
+    // an invalid one falls back to the animation-level function (null keeps
+    // the caller's easeLocal path, so unevaluable specs stay linear).
+    const easeSegment = (stop, local) => {
+      if (!stop || typeof stop.timingFunction !== 'string' || !stop.timingFunction.trim()) return null;
+      return easeWith(stop.timingFunction, local);
     };
     const applySegments = (prop, synthValue, parseValue, mixValues) => {
       const stops = keyframeStopsFor(frames, prop);
       if (!stops) return null;
       const full = stops.slice();
-      if (full[0].offset > 0) full.unshift({ offset: 0, value: synthValue });
-      if (full[full.length - 1].offset < 1) full.push({ offset: 1, value: synthValue });
+      if (full[0].offset > 0) full.unshift({ offset: 0, value: synthValue, timingFunction: null });
+      if (full[full.length - 1].offset < 1) full.push({ offset: 1, value: synthValue, timingFunction: null });
       return interpolateAnimatedStops(
         full,
         Math.min(1, Math.max(0, sampled.progress)),
@@ -1540,6 +1599,7 @@ export function sampleAnimatedStyle(input = {}) {
         mixValues,
         parseValue,
         easeLocal,
+        easeSegment,
       );
     };
     const opacityStops = keyframeStopsFor(frames, 'opacity');
