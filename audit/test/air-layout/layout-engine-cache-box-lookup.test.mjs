@@ -4,15 +4,16 @@ import { el, text, charMeasurer, makeStyle } from './helpers.mjs';
 import { createLayoutEngine } from '../../src/air-layout/engine.mjs';
 import { STYLE_U32, writeStyleF32, writeStyleU32, UNIT } from '../../src/air-contracts/style-contract.mjs';
 
-// M1044 (layengrect): engine.mjs result cache + canonical box lookup.
+// M1044 (layengrect): engine.mjs result cache + per-result box lookup.
 // The survey reported layoutBoxes() carrying non-zero rects while
 // getLayoutBox(liveDocEl) returned null, and layoutCount staying 1 after
 // dynamic mutations. The JS layout core (js-layout.mjs) has no whole-tree
-// cache — engine.mjs now caches the last successful pass per engine
-// instance, keyed on node identity + StyleRecord words + text content +
-// style string fields + viewport + effective hook/measurer identity, and
-// resolves getLayoutBox()/layoutBoxes()/layoutOf() through one canonical
-// identity (integer nodeId first, then object identity).
+// cache — engine.mjs caches the last successful pass per engine instance,
+// keyed on node identity/topology + all 80 StyleRecord words + text content +
+// style side fields + transform side-table values + viewport + recorded hook
+// calls, and resolves getLayoutBox()/layoutOf() against the same lastResult.nodes
+// Map that layoutBoxes() snapshots (object identity first, unique nodeId only
+// for pure id tokens).
 
 function setWidth(node, px) {
   writeStyleU32(node.record, STYLE_U32.WIDTH_U, UNIT.PX);
