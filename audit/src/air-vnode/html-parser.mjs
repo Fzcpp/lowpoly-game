@@ -12,7 +12,7 @@
  * 本文件维护标签集合的本地副本，不从本文件导出 VOID_TAGS/RAWTEXT_TAGS
  * （唯一导出来源是 nodes.mjs / index.mjs）。
  */
-import { VElement, VText, VComment, VFragment } from './nodes.mjs';
+import { VElement, VText, VComment, VFragment, VCDataSection } from './nodes.mjs';
 import { decodeEntities } from './serialize.mjs';
 import { canonicalAttrName, canonicalSvgTagName, SVG_NS } from './helpers.mjs';
 
@@ -49,6 +49,11 @@ function makeText(ownerDocument, data) {
   const t = new VText(data);
   if (ownerDocument) t.ownerDocument = ownerDocument;
   return t;
+}
+function makeCData(ownerDocument, data) {
+  const c = new VCDataSection(data);
+  if (ownerDocument) c.ownerDocument = ownerDocument;
+  return c;
 }
 function makeComment(ownerDocument, data) {
   if (ownerDocument && typeof ownerDocument.createComment === 'function') {
@@ -168,6 +173,13 @@ export function parseHtmlFragment(html, options = {}) {
       const end = s.indexOf('-->', i + 4);
       const data = end < 0 ? s.slice(i + 4) : s.slice(i + 4, end);
       append(top(), makeComment(ownerDocument, data));
+      i = end < 0 ? n : end + 3;
+      continue;
+    }
+    if (s.startsWith('<![CDATA[', i)) {
+      const end = s.indexOf(']]>', i + 9);
+      const data = end < 0 ? s.slice(i + 9) : s.slice(i + 9, end);
+      append(top(), makeCData(ownerDocument, data));
       i = end < 0 ? n : end + 3;
       continue;
     }

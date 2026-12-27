@@ -24,6 +24,7 @@ const RCDATA_TAGS_FOR_SERIALIZE = new Set(['textarea', 'title']);
 export function serializeNode(node) {
   if (!node) return '';
   if (node.nodeType === 3) return escapeText(node.data ?? '');
+  if (node.nodeType === 4) return `<![CDATA[${node.data ?? ''}]]>`;
   if (node.nodeType === 8) return `<!--${node.data ?? ''}-->`;
   if (node.nodeType === 11) return (node.childNodes || []).map(serializeNode).join('');
   if (node.nodeType === 9) return (node.childNodes || []).map(serializeNode).join('');
@@ -43,14 +44,15 @@ export function serializeNode(node) {
         attrs += ` ${name}="${escapeAttr(v ?? '')}"`;
       }
     }
-    if (!isSvg && VOID_TAGS_FOR_SERIALIZE.has(tagLower)) return `<${tag}${attrs}>`;
     const raw = !isSvg && RAWTEXT_TAGS_FOR_SERIALIZE.has(tagLower);
     const rcdata = !isSvg && RCDATA_TAGS_FOR_SERIALIZE.has(tagLower);
-    const inner = (node.childNodes || []).map((c) => {
-      if (raw && c.nodeType === 3) return String(c.data ?? '');
+    const kids = node.childNodes || [];
+    const inner = kids.map((c) => {
+      if (raw && (c.nodeType === 3 || c.nodeType === 4)) return String(c.data ?? '');
       if (rcdata && c.nodeType === 3) return escapeText(c.data ?? '');
       return serializeNode(c);
     }).join('');
+    if (!isSvg && VOID_TAGS_FOR_SERIALIZE.has(tagLower) && !kids.length) return `<${tag}${attrs}>`;
     return `<${tag}${attrs}>${inner}</${tag}>`;
   }
   return '';
