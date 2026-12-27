@@ -22,6 +22,18 @@
  * bypass the wrapped methods. Call `invalidateAtlasContent(atlas, page)` (or the pipeline's
  * `invalidate(page)`): the next sync re-hashes that page (or every page when `page` is omitted)
  * and uploads only pages whose pixel hash actually changed.
+ *
+ * Per-frame residency (M1056): dynamic text screens swap glyph subsets between frames
+ * (menu -> battle -> deck), so the tracker also records which atlas pages the glyph runs of
+ * the frame currently being built reference. The contract is a double buffer: while frame N
+ * is building (`beginFrame()` .. `endFrame()`), reads report the completed frame N-1 pinned
+ * set, so a page referenced by the frame under construction is also pinned by the previous
+ * frame and can never be evicted mid-frame; `endFrame()` swaps the building set in as the
+ * pinned set and unpins everything the completed frame did not reference. Repeated references
+ * to the same page increment once (Set semantics), releasing a page that was never recorded is
+ * a safe no-op, and an unbalanced `endFrame()` is a safe no-op. Consult `isResident(page)` /
+ * `residentPages()` / `evictablePages()` before evicting atlas pages; note the atlas itself
+ * still owns placement and eviction, this tracker only reports residency.
  */
 
 const MUTATING_METHODS = Object.freeze([
@@ -90,7 +102,12 @@ function snapshotPages(atlas) {
  * Install (or fetch) the idempotent mutation tracker for a glyph atlas.
  * @param {object} atlas
  * @returns {{ tracksPages: boolean, generation: number, invalidation: number,
- *   pageToken: function(object): string, invalidate: function(object=): void } | null}
+ *   pageToken: function(object): string, invalidate: function(object=): void,
+ *   beginFrame: function(): void, recordPageReference: function(object): void,
+ *   releasePageReference: function(object): boolean,
+ *   endFrame: function(): number, isResident: function(object): boolean,
+ *   residentPages: function(): object[], evictablePages: function(): object[],
+ *   frameIndex: number, buildingFrame: boolean } | null}
  */
 export function trackAtlasMutations(atlas) {
   if (!atlas || (typeof atlas !== 'object' && typeof atlas !== 'function')) return null;
@@ -102,6 +119,24 @@ export function trackAtlasMutations(atlas) {
   let generation = 0;
   let invalidation = 0;
   const tracksPages = snapshotPages(atlas) !== null;
+
+  let frameIndex = 0;
+  let building = null;
+  let pinned = new Set();
+
+  function livePages() {
+    if (!tracksPages) return [];
+    const states = snapshotPages(atlas);
+    return states ? states.map((state) => state.page) : [];
+  }
+
+  function unpinVanishedPages() {
+    if (pinned.size === 0 || !tracksPages) return;
+    const live = new Set(livePages());
+    for (const page of pinned) {
+      if (!live.has(page)) pinned.delete(page);
+    }
+  }
 
   function markPage(page) {
     touchSeq += 1;
@@ -127,6 +162,57 @@ export function trackAtlasMutations(atlas) {
       } else {
         invalidation += 1;
       }
+    },
+    get frameIndex() {
+      return frameIndex;
+    },
+    get buildingFrame() {
+      return building !== null;
+    },
+    beginFrame() {
+      if (building !== null) return;
+      unpinVanishedPages();
+      building = new Set();
+    },
+    recordPageReference(page) {
+      if (!page || typeof page !== 'object') return;
+      if (building === null) building = new Set();
+      building.add(page);
+    },
+    releasePageReference(page) {
+      if (!page || typeof page !== 'object') return false;
+      const fromBuilding = building !== null ? building.delete(page) : false;
+      const fromPinned = pinned.delete(page);
+      return fromBuilding || fromPinned;
+    },
+    endFrame() {
+      if (building === null) return frameIndex;
+      pinned = building;
+      building = null;
+      frameIndex += 1;
+      unpinVanishedPages();
+      return frameIndex;
+    },
+    isResident(page) {
+      if (!page || typeof page !== 'object') return false;
+      if (pinned.has(page)) return true;
+      return building !== null && building.has(page);
+    },
+    residentPages() {
+      const resident = new Set(pinned);
+      if (building !== null) {
+        for (const page of building) resident.add(page);
+      }
+      const live = tracksPages ? livePages() : [];
+      const liveSet = new Set(live);
+      const ordered = live.filter((page) => resident.has(page));
+      for (const page of resident) {
+        if (!liveSet.has(page)) ordered.push(page);
+      }
+      return ordered;
+    },
+    evictablePages() {
+      return livePages().filter((page) => !pinned.has(page) && !(building !== null && building.has(page)));
     },
   };
 
