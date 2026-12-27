@@ -1663,3 +1663,132 @@ test('M569 r2 fix P1-2: repeated opening-bracket runs scan linearly without cubi
     assertGlyphInvariants(r, label);
   }
 });
+
+// ---------- M569 复评 r3：pre-wrap 长空白串 O(1) 断点查表（修复 O(n^2) 前向扫描） ----------
+
+function makeLeanWhitespaceProvider() {
+  return {
+    getAdvance(face, cp) {
+      if (cp === 32) return 4;
+      if (cp === 9) return 10;
+      if (cp > 0x2e80) return 16;
+      return 10;
+    },
+    getMetrics() { return { ascent: 12, descent: 4, lineGap: 0 }; },
+  };
+}
+
+test('M569 r3 fix P1-1: pre-wrap long space/tab runs wrap with preserved characters and bounded widths', () => {
+  const provider = makeLeanWhitespaceProvider();
+  const cases = [
+    [' '.repeat(100) + '字', 60, [60, 60, 60, 60, 60, 60, 56]],
+    ['\t'.repeat(40) + '字', 60, [60, 60, 60, 60, 60, 60, 56]],
+    [' \t'.repeat(20) + '字', 60, [60, 56, 56, 56, 52, 16]],
+  ];
+  for (const [text, maxWidth, expectedWidths] of cases) {
+    const r = layoutText({
+      text,
+      font: { sizePx: 16 },
+      whiteSpace: 'pre-wrap',
+      maxWidth,
+      lineHeightPx: 20,
+      metricsProvider: provider,
+    });
+    const label = `r3 pre-wrap long run ${text.length} chars @${maxWidth}`;
+    assert.deepEqual(r.lines.map((l) => l.width), expectedWidths, `${label} widths`);
+    assert.equal(r.lines.map((l) => l.text).join(''), text, `${label} preserves every space/tab/CJK char`);
+    for (const line of r.lines) {
+      assert.ok(line.width <= maxWidth + 1e-6, `${label} line width ${line.width} exceeds ${maxWidth}`);
+    }
+    assertGlyphInvariants(r, label);
+  }
+
+  // 连续空白后紧跟行首禁则标点时，空白之间不存在合法断点：整串空白连同 '，' 留在本行，
+  // '，' 之后才允许折行（不得把 '，' 推到下一行行首）。
+  const prohibitedText = `${' '.repeat(30)}，字`;
+  const prohibited = layoutText({
+    text: prohibitedText,
+    font: { sizePx: 16 },
+    whiteSpace: 'pre-wrap',
+    maxWidth: 60,
+    lineHeightPx: 20,
+    metricsProvider: provider,
+  });
+  assert.deepEqual(prohibited.lines.map((l) => l.text), [`${' '.repeat(30)}，`, '字']);
+  assert.deepEqual(prohibited.lines.map((l) => l.width), [136, 16]);
+  assert.equal(prohibited.lines.map((l) => l.text).join(''), prohibitedText);
+  assertPreWrapKinsoku(prohibited, 'r3 long spaces before prohibited start');
+  assertGlyphInvariants(prohibited, 'r3 long spaces before prohibited start');
+});
+
+test('M569 r3 fix P1-1: pre-wrap long space and tab runs scan linearly without quadratic lookahead', () => {
+  const provider = makeLeanWhitespaceProvider();
+  const spaces32k = `${' '.repeat(32000)}字`;
+  const cases = [
+    {
+      label: '32k spaces',
+      text: spaces32k,
+      maxWidth: 300,
+      minLines: 400,
+      bounded: true,
+    },
+    {
+      label: '32k tabs',
+      text: `${'\t'.repeat(32000)}字`,
+      maxWidth: 300,
+      minLines: 1000,
+      bounded: true,
+    },
+    {
+      label: '16k mixed pairs',
+      text: `${' \t'.repeat(16000)}字`,
+      maxWidth: 300,
+      minLines: 700,
+      bounded: true,
+    },
+    {
+      label: '32k spaces wide',
+      text: spaces32k,
+      maxWidth: 10_000_000,
+      expectedTexts: [spaces32k],
+    },
+    {
+      label: '32k spaces before prohibited punctuation',
+      text: `${' '.repeat(32000)}，字`,
+      maxWidth: 300,
+      expectedTexts: [`${' '.repeat(32000)}，`, '字'],
+    },
+  ];
+  for (const c of cases) {
+    const opts = {
+      text: c.text,
+      font: { sizePx: 16 },
+      whiteSpace: 'pre-wrap',
+      maxWidth: c.maxWidth,
+      lineHeightPx: 20,
+      metricsProvider: provider,
+    };
+    layoutText(opts); // 预热 JIT
+    const t0 = performance.now();
+    let r;
+    for (let k = 0; k < 3; k += 1) r = layoutText(opts);
+    const elapsedMs = (performance.now() - t0) / 3;
+    const label = `r3 perf ${c.label} (${c.text.length} chars)`;
+    // 旧实现每个空白候选都前向扫描整段连续空白（O(n^2)）：32k 空格/制表符约 1.2-1.6s。
+    // 预计算 nextNonSpaceFrom 后为 O(n) 线性扫描；阈值 250ms 对正常 ~5ms 留足 CI 抖动余量。
+    assert.ok(elapsedMs < 250, `${label} took ${elapsedMs.toFixed(1)}ms (expected linear-time scan <250ms)`);
+    assert.equal(r.lines.map((l) => l.text).join(''), c.text, `${label} preserves every character`);
+    if (c.expectedTexts) {
+      assert.deepEqual(r.lines.map((l) => l.text), c.expectedTexts, `${label} lines`);
+    }
+    if (c.minLines !== undefined) {
+      assert.ok(r.lines.length >= c.minLines, `${label} must wrap into many lines, got ${r.lines.length}`);
+    }
+    if (c.bounded) {
+      for (const line of r.lines) {
+        assert.ok(line.width <= c.maxWidth + 1e-6, `${label} line width ${line.width} exceeds ${c.maxWidth}`);
+      }
+    }
+    assertGlyphInvariants(r, label);
+  }
+});

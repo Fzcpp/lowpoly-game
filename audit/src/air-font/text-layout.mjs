@@ -268,16 +268,16 @@ function isSpaceLikeItem(item) {
   return !!item && (item.kind === 'space' || item.cp === 0x09);
 }
 
-function canBreakAtBoundary(items, i, preserveSpaces) {
+function canBreakAtBoundary(items, i, preserveSpaces, nextNonSpaceFrom) {
   const left = items[i];
   const right = items[i + 1];
   if (!left || left.kind === 'hard-break') return false;
   if (!right || right.kind === 'hard-break') return false;
   if (isSpaceLikeItem(left)) {
     if (!preserveSpaces) return true; // 空格后允许断行（含折行时裁掉空格）
-    // pre / pre-wrap：保留空格也必须跳过后续连续空白看首个有效字符，禁止下一行以空白 + 行首禁则标点开头
-    let j = i + 1;
-    while (j < items.length && isSpaceLikeItem(items[j])) j += 1;
+    // pre / pre-wrap：保留空格也必须跳过后续连续空白看首个有效字符，禁止下一行以空白 + 行首禁则标点开头；
+    // nextNonSpaceFrom 在 O(n) 预处理里算出，每个空白候选 O(1) 查表，避免长空白串 O(n^2) 前向扫描。
+    const j = nextNonSpaceFrom[i + 1];
     if (j >= items.length || items[j].kind === 'hard-break') return true;
     return !isProhibitLineStart(items[j].cp);
   }
@@ -490,6 +490,15 @@ export function layoutText(options = {}) {
     prevNonSpaceBefore[n] = lastNonSpace;
   }
 
+  // 空白断点 O(1) 查表：nextNonSpaceFrom[k] = 从 k 起（含 k）跳过连续 space / 制表符后的首个非空白 item 索引，
+  // 无则 n；硬换行不是空白 item，所以扫描在硬换行处自然停止（与逐候选前向扫描语义一致）。
+  // 仅多一趟 O(n) 预处理，替代 pre-wrap 每个空白候选上的重复前向扫描（长空白串曾是 O(n^2)）。
+  const nextNonSpaceFrom = new Int32Array(n + 1);
+  nextNonSpaceFrom[n] = n;
+  for (let k = n - 1; k >= 0; k -= 1) {
+    nextNonSpaceFrom[k] = isSpaceLikeItem(items[k]) ? nextNonSpaceFrom[k + 1] : k;
+  }
+
   const rawLines = [];
   const emptyLine = () => ({ text: '', width: 0, glyphs: [] });
 
@@ -549,7 +558,7 @@ export function layoutText(options = {}) {
         prefixWidth[i + 1] = prefixWidth[i] + items[i].baseAdvance + (i > start ? items[i].kern : 0)
           + letterSpacing + (items[i].kind === 'space' ? wordSpacing : 0);
         const isLastItem = i === n - 1;
-        if (!isLastItem && !canBreakAtBoundary(items, i, preserveSpaces)) continue;
+        if (!isLastItem && !canBreakAtBoundary(items, i, preserveSpaces, nextNonSpaceFrom)) continue;
         const rawEnd = isLastItem ? n : i + 1;
         const trimmedEnd = lineEndInfo(start, rawEnd, false);
         // 行尾禁则：开括号不能留在上一行行尾——把断点回退到尾部开括号（及其前空白）之前，
