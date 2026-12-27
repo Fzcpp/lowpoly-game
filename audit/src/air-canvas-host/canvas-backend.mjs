@@ -64,6 +64,33 @@
 //   element so getContext never mints a second record/backing for the same
 //   canvas. syncElement through a host-canvas alias syncs from the record's
 //   element attributes exactly like syncElement(element).
+// - Dirty sub-rect tracking (M943, additive, opt-in consumption): every
+//   successful painting call also faults `rect` (or null / 'full') into the
+//   record's cumulative device-pixel bounding box alongside the version bump:
+//   fillRect/clearRect/strokeRect, drawImage (destination rect in 3/5/9-arg
+//   forms; unbounded when only 2 coords), fillText/strokeText (measureText
+//   estimate, padded by the font size), putImageData (3/7-arg destination
+//   rect), and fill/stroke of paths whose traced points stay finite and
+//   tightly bounded. Any op that cannot be tightly bounded (shadow blur/offset
+//   or filter with content, shadowColor alpha, a composite op that reads
+//   destination pixels, a clip change, complex path fills/strokes, a custom
+//   transform reader that throws or sees a non-finite matrix, or an op whose
+//   own rect covers > 50% of the canvas) faults 'full'. The cumulative box
+//   coarsens to 'full' once its area exceeds 50% of the canvas. A probed
+//   context state value that is throws / NaN / Symbol faulted 'full' (never
+//   NaN dimensions, never a throw through the wrapper once the host call has
+//   succeeded). peekDirtyRect() returns a detached { x, y, width, height }
+//   copy clipped to [0,W]x[0,H] (null when clean, 'full' when the whole
+//   canvas is dirty); consumeDirtyRects() returns that and resets the box
+//   only when the caller's upload actually succeeded (resetDirtyRects()
+//   resets unconditionally). peek/consume never throw when disposed (they
+//   return null / 'full') and resolve every record alias exactly like
+//   getDirtyVersion (an unknown alias falls back to that element's
+//   __drawVersion/dirtyVersion signals: a bump flips the box to 'full', an
+//   unchanged version leaves it clean). A resize resets the box to 'full' so
+//   the next upload is always a full one, and records start 'full' until
+//   their first successful consume. Painting through the raw context or with
+//   wrapContexts:false faults 'full' (no observation, never a stale box).
 // - Shared raw-context wrappers (M645): when two backends wrap the same raw 2D
 //   context, the wrapper fans dirty callbacks out to every live owner (M635)
 //   and resolves drawImage/createPattern/putImageData sources through each
@@ -130,6 +157,324 @@ const NON_PAINTING_CONTEXT_METHODS = new Set([
 // numbers are never touched.
 const SOURCE_FIRST_METHODS = new Set(['drawImage', 'createPattern', 'putImageData']);
 
+// ---- M943 dirty sub-rect tracking (pure helpers, never throw) ----
+// Sentinel returned by faultRectForOp for ops whose affected region cannot be
+// tightly bounded: the caller faults the whole canvas.
+const FULL_DIRTY = Symbol('m943.fullDirty');
+
+function rectFromNumbers(x, y, w, h, nonFiniteMode) {
+  const rx = safeNum(x);
+  const ry = safeNum(y);
+  const rw = safeNum(w);
+  const rh = safeNum(h);
+  // Canvas rect painting silently ignores non-finite arguments (spec), so
+  // the fillRect family passes 'null' (a true no-op fault); other ops keep
+  // the conservative FULL_DIRTY default.
+  if (!Number.isFinite(rx) || !Number.isFinite(ry) || !Number.isFinite(rw) || !Number.isFinite(rh)) {
+    return nonFiniteMode === 'null' ? null : FULL_DIRTY;
+  }
+  if (rw === 0 || rh === 0) return null;
+  if (rw < 0 || rh < 0) {
+    return { x: rw < 0 ? rx + rw : rx, y: rh < 0 ? ry + rh : ry, width: Math.abs(rw), height: Math.abs(rh) };
+  }
+  return { x: rx, y: ry, width: rw, height: rh };
+}
+
+function clipRectToCanvas(raw, cw, ch) {
+  if (!raw || typeof raw !== 'object') return raw;
+  const W = Number.isFinite(cw) && cw > 0 ? Math.floor(cw) : 0;
+  const H = Number.isFinite(ch) && ch > 0 ? Math.floor(ch) : 0;
+  if (W <= 0 || H <= 0) return null;
+  const x0 = Math.max(0, Math.floor(raw.x));
+  const y0 = Math.max(0, Math.floor(raw.y));
+  const x1 = Math.min(W, Math.ceil(raw.x + raw.width));
+  const y1 = Math.min(H, Math.ceil(raw.y + raw.height));
+  if (!(x1 > x0) || !(y1 > y0)) return null;
+  return { x: x0, y: y0, width: x1 - x0, height: y1 - y0 };
+}
+
+function unionDirtyRect(acc, next, cw, ch) {
+  if (acc === FULL_DIRTY || next === FULL_DIRTY) return FULL_DIRTY;
+  if (next === null || next === undefined) return acc;
+  if (acc === null || acc === undefined) return next;
+  const x0 = Math.min(acc.x, next.x);
+  const y0 = Math.min(acc.y, next.y);
+  const x1 = Math.max(acc.x + acc.width, next.x + next.width);
+  const y1 = Math.max(acc.y + acc.height, next.y + next.height);
+  const out = { x: x0, y: y0, width: x1 - x0, height: y1 - y0 };
+  const W = Number.isFinite(cw) && cw > 0 ? cw : 0;
+  const H = Number.isFinite(ch) && ch > 0 ? ch : 0;
+  if (W > 0 && H > 0 && out.width * out.height > 0.5 * W * H) return FULL_DIRTY;
+  return out;
+}
+
+// Expand a local-space rect by the affine AABB of its four corners. A
+// non-finite transform faulted 'full'.
+function transformRectAABB(rect, matrix) {
+  if (!rect || typeof rect !== 'object') return rect;
+  const [a, b, c, d, e, f] = matrix;
+  if (![a, b, c, d, e, f].every((n) => Number.isFinite(n))) return FULL_DIRTY;
+  const corners = [
+    [rect.x, rect.y],
+    [rect.x + rect.width, rect.y],
+    [rect.x, rect.y + rect.height],
+    [rect.x + rect.width, rect.y + rect.height],
+  ].map(([x, y]) => [a * x + c * y + e, b * x + d * y + f]);
+  const xs = corners.map((p) => p[0]);
+  const ys = corners.map((p) => p[1]);
+  return {
+    x: Math.min(...xs),
+    y: Math.min(...ys),
+    width: Math.max(...xs) - Math.min(...xs),
+    height: Math.max(...ys) - Math.min(...ys),
+  };
+}
+
+const FULL_CANVAS_COMPOSITE_OPS = new Set([
+  'destination-out', 'destination-in', 'source-in', 'source-out', 'source-atop',
+  'destination-atop', 'xor', 'copy',
+]);
+
+// Tracked enhanced state value: throws / NaN / Symbol fault 'full' (never a
+// NaN dimension, never a throw once the host call has succeeded).
+function trackedStateNum(obj, key) {
+  try {
+    const v = obj && typeof obj === 'object' ? obj[key] : undefined;
+    if (typeof v === 'symbol' || typeof v === 'bigint') return FULL_DIRTY;
+    const n = Number(v);
+    return Number.isFinite(n) ? n : FULL_DIRTY;
+  } catch {
+    return FULL_DIRTY;
+  }
+}
+
+function contextHasShadowOrFilter(ctx) {
+  let blur = 0;
+  let ox = 0;
+  let oy = 0;
+  let filter;
+  let color;
+  try {
+    blur = ctx.shadowBlur;
+    ox = ctx.shadowOffsetX;
+    oy = ctx.shadowOffsetY;
+    filter = ctx.filter;
+    color = ctx.shadowColor;
+  } catch {
+    return FULL_DIRTY;
+  }
+  if (blur === FULL_DIRTY || ox === FULL_DIRTY || oy === FULL_DIRTY) return FULL_DIRTY;
+  if (typeof blur !== 'number' && blur !== undefined) return FULL_DIRTY;
+  if (typeof ox !== 'number' && ox !== undefined) return FULL_DIRTY;
+  if (typeof oy !== 'number' && oy !== undefined) return FULL_DIRTY;
+  const b = Number.isFinite(blur) ? blur : 0;
+  const x = Number.isFinite(ox) ? ox : 0;
+  const y = Number.isFinite(oy) ? oy : 0;
+  if (b > 0 || x !== 0 || y !== 0) return true;
+  if (typeof filter === 'string' && filter.trim() !== '' && filter.trim().toLowerCase() !== 'none') return true;
+  if (typeof color === 'string') {
+    const m = /rgba\(\s*[\d.]+\s*,\s*[\d.]+\s*,\s*[\d.]+\s*,\s*([\d.]+)\s*\)/.exec(color);
+    if (m) {
+      const a = Number(m[1]);
+      if (Number.isFinite(a) && a > 0) return true;
+    }
+    if (color.trim() !== '' && !/rgba\(0,\s*0,\s*0,\s*0\)/.test(color)) {
+      // A non-transparent shadow color with zero blur/offset still cannot
+      // paint outside the geometry; treat only alpha-bearing forms above as
+      // shadow evidence and stay bounded otherwise.
+    }
+  }
+  return false;
+}
+
+function readCurrentTransform(ctx) {
+  try {
+    const fn = ctx && typeof ctx.getTransform === 'function' ? ctx.getTransform : null;
+    if (!fn) return [1, 0, 0, 1, 0, 0];
+    const t = Reflect.apply(fn, ctx, []);
+    if (t === null || t === undefined) return FULL_DIRTY;
+    const keys = ['a', 'b', 'c', 'd', 'e', 'f'];
+    const out = [];
+    for (const k of keys) {
+      let v;
+      try {
+        v = t[k];
+      } catch {
+        return FULL_DIRTY;
+      }
+      if (typeof v === 'symbol' || typeof v === 'bigint') return FULL_DIRTY;
+      const n = Number(v);
+      if (!Number.isFinite(n)) return FULL_DIRTY;
+      out.push(n);
+    }
+    return out;
+  } catch {
+    return FULL_DIRTY;
+  }
+}
+
+function readFontPx(ctx) {
+  try {
+    return parseFontSizePx(ctx.font);
+  } catch {
+    return 10;
+  }
+}
+
+function textRectForOp(ctx, name, args) {
+  const text = args[0];
+  const x = safeNum(args[1]);
+  const y = safeNum(args[2]);
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return FULL_DIRTY;
+  let str = '';
+  if (text !== undefined && text !== null && typeof text !== 'symbol') {
+    try {
+      str = String(text);
+    } catch {
+      return FULL_DIRTY;
+    }
+  }
+  let measured = NaN;
+  try {
+    const fn = ctx && typeof ctx.measureText === 'function' ? ctx.measureText : null;
+    if (fn) {
+      const m = Reflect.apply(fn, ctx, [str]);
+      if (m && typeof m.width === 'number' && Number.isFinite(m.width)) measured = m.width;
+    }
+  } catch {
+    return FULL_DIRTY;
+  }
+  const fontPx = readFontPx(ctx);
+  if (!Number.isFinite(measured) || measured < 0) measured = str.length * fontPx * 0.6;
+  let align = 'start';
+  try {
+    const a = ctx.textAlign;
+    if (typeof a === 'string') align = a;
+  } catch {
+    return FULL_DIRTY;
+  }
+  let w = measured;
+  const maxW = args.length > 3 ? safeNum(args[3]) : NaN;
+  if (Number.isFinite(maxW) && maxW > 0 && maxW < w) w = maxW;
+  let lx = x;
+  if (align === 'center') lx = x - w / 2;
+  else if (align === 'right' || align === 'end') lx = x - w;
+  const pad = fontPx;
+  const top = y - fontPx * 1.1 - pad;
+  const bottom = y + fontPx * 0.4 + pad;
+  return { x: lx - pad, y: top, width: w + pad * 2, height: bottom - top };
+}
+
+// Path tracing state for fill/stroke bounds (shared wrapper state).
+function ensurePathState(state) {
+  if (!state.path) {
+    state.path = { points: [], complex: false, lineWidth: null };
+  }
+  return state.path;
+}
+
+function pathPoint(state, x, y) {
+  const p = ensurePathState(state);
+  const px = safeNum(x);
+  const py = safeNum(y);
+  if (!Number.isFinite(px) || !Number.isFinite(py)) {
+    p.complex = true;
+    return;
+  }
+  p.points.push([px, py]);
+  if (p.points.length > 4096) p.complex = true;
+}
+
+function pathRectForOp(state) {
+  const p = ensurePathState(state);
+  if (p.complex || p.points.length === 0) return FULL_DIRTY;
+  const xs = p.points.map((pt) => pt[0]);
+  const ys = p.points.map((pt) => pt[1]);
+  const lw = trackedStateNum(state, 'lineWidth');
+  const half = lw === FULL_DIRTY ? 0 : Math.max(0, lw) / 2;
+  // Shadows/filters widen the stroke/fill footprint: fault full.
+  return {
+    x: Math.min(...xs) - half,
+    y: Math.min(...ys) - half,
+    width: (Math.max(...xs) - Math.min(...xs)) + half * 2,
+    height: (Math.max(...ys) - Math.min(...ys)) + half * 2,
+  };
+}
+
+// Returns null (no-op), FULL_DIRTY, or a local-space rect. Never throws.
+function faultRectForOp(ctx, state, name, args) {
+  if (name === 'fillRect' || name === 'clearRect' || name === 'strokeRect') {
+    const r = rectFromNumbers(args[0], args[1], args[2], args[3], 'null');
+    if (r === FULL_DIRTY || r === null) return r;
+    if (name === 'strokeRect') {
+      const lw = Number.isFinite(Number(ctx.lineWidth)) ? Math.abs(Number(ctx.lineWidth)) : 1;
+      const half = lw / 2;
+      return { x: r.x - half, y: r.y - half, width: r.width + half * 2, height: r.height + half * 2 };
+    }
+    return r;
+  }
+  if (name === 'drawImage') {
+    if (args.length === 3) {
+      const sx = safeNum(args[1]);
+      const sy = safeNum(args[2]);
+      if (!Number.isFinite(sx) || !Number.isFinite(sy)) return FULL_DIRTY;
+      let sw = NaN;
+      let sh = NaN;
+      try {
+        const src = args[0];
+        if (src && typeof src.width === 'number' && Number.isFinite(src.width)) sw = src.width;
+        if (src && typeof src.height === 'number' && Number.isFinite(src.height)) sh = src.height;
+      } catch {
+        return FULL_DIRTY;
+      }
+      if (!Number.isFinite(sw) || !Number.isFinite(sh)) return FULL_DIRTY;
+      if (sw <= 0 || sh <= 0) return null;
+      return { x: sx, y: sy, width: sw, height: sh };
+    }
+    if (args.length === 5) return rectFromNumbers(args[1], args[2], args[3], args[4]);
+    if (args.length === 9) return rectFromNumbers(args[5], args[6], args[7], args[8]);
+    return FULL_DIRTY;
+  }
+  if (name === 'putImageData') {
+    if (args.length === 3) {
+      const dx = safeNum(args[1]);
+      const dy = safeNum(args[2]);
+      if (!Number.isFinite(dx) || !Number.isFinite(dy)) return FULL_DIRTY;
+      let w = NaN;
+      let h = NaN;
+      try {
+        if (args[0] && typeof args[0].width === 'number' && Number.isFinite(args[0].width)) w = args[0].width;
+        if (args[0] && typeof args[0].height === 'number' && Number.isFinite(args[0].height)) h = args[0].height;
+      } catch {
+        return FULL_DIRTY;
+      }
+      if (!Number.isFinite(w) || !Number.isFinite(h)) return FULL_DIRTY;
+      if (w <= 0 || h <= 0) return null;
+      return { x: dx, y: dy, width: w, height: h };
+    }
+    if (args.length === 7) {
+      const dx = safeNum(args[1]);
+      const dy = safeNum(args[2]);
+      const sx = safeNum(args[3]);
+      const sy = safeNum(args[4]);
+      const sw = safeNum(args[5]);
+      const sh = safeNum(args[6]);
+      if (!Number.isFinite(dx) || !Number.isFinite(dy) || !Number.isFinite(sx) || !Number.isFinite(sy)
+        || !Number.isFinite(sw) || !Number.isFinite(sh)) return FULL_DIRTY;
+      if (sw <= 0 || sh <= 0) return null;
+      return { x: dx, y: dy, width: sw, height: sh };
+    }
+    return FULL_DIRTY;
+  }
+  if (name === 'fillText' || name === 'strokeText') {
+    return textRectForOp(ctx, name, args);
+  }
+  if (name === 'fill' || name === 'stroke') {
+    return pathRectForOp(state);
+  }
+  return FULL_DIRTY;
+}
+
 const WRAPPED_CONTEXTS = new WeakMap();
 const RAW_CONTEXTS = new WeakMap();
 // Same intrinsic reference as the built-in function-to-string method, reached without a bare
@@ -182,8 +527,100 @@ function registerWrappedOwner(context, owner) {
     shadowOffsetX: 0,
     shadowOffsetY: 0,
     composite: 'source-over',
+    // M943: path tracing + transform-seen flag for dirty-rect faults.
+    path: null,
+    seenTransform: false,
   };
   if (state.enhance) seedEnhancedStateFromHost(state, context);
+  // M943: compute the dirty fault for a successful painting call. Non-painting
+  // ops only update path tracing / flags. Never throws.
+  function noteCallForDirty(name, args) {
+    try {
+      if (name === 'beginPath') {
+        state.path = { points: [], complex: false, lineWidth: null };
+        return null;
+      }
+      if (name === 'moveTo' || name === 'lineTo') {
+        pathPoint(state, args[0], args[1]);
+        return undefined;
+      }
+      if (name === 'rect' || name === 'roundRect') {
+        const p = ensurePathState(state);
+        const x = safeNum(args[0]);
+        const y = safeNum(args[1]);
+        const w = safeNum(args[2]);
+        const h = safeNum(args[3]);
+        if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(w) || !Number.isFinite(h)) {
+          p.complex = true;
+        } else {
+          p.points.push([x, y], [x + w, y], [x, y + h], [x + w, y + h]);
+        }
+        return undefined;
+      }
+      if (name === 'arc' || name === 'ellipse') {
+        const p = ensurePathState(state);
+        const cx = safeNum(args[0]);
+        const cy = safeNum(args[1]);
+        const rx = name === 'ellipse' ? safeNum(args[2]) : safeNum(args[2]);
+        const ry = name === 'ellipse' ? safeNum(args[3]) : safeNum(args[2]);
+        if (!Number.isFinite(cx) || !Number.isFinite(cy) || !Number.isFinite(rx) || !Number.isFinite(ry)) {
+          p.complex = true;
+        } else {
+          p.points.push([cx - Math.abs(rx), cy - Math.abs(ry)], [cx + Math.abs(rx), cy + Math.abs(ry)]);
+        }
+        return undefined;
+      }
+      if (name === 'bezierCurveTo' || name === 'quadraticCurveTo') {
+        const p = ensurePathState(state);
+        const pairs = name === 'bezierCurveTo' ? 3 : 2;
+        for (let i = 0; i < pairs; i += 1) {
+          pathPoint(state, args[i * 2], args[i * 2 + 1]);
+        }
+        return undefined;
+      }
+      if (name === 'closePath') return undefined;
+      if (name === 'clip') return FULL_DIRTY;
+      if (name === 'save' || name === 'restore' || name === 'translate' || name === 'rotate'
+        || name === 'scale' || name === 'transform' || name === 'setTransform' || name === 'resetTransform') {
+        state.seenTransform = true;
+        return undefined;
+      }
+      // Painting op: decide the fault.
+      const shadow = contextHasShadowOrFilter(context);
+      if (shadow === FULL_DIRTY || shadow === true) return FULL_DIRTY;
+      let comp = null;
+      try {
+        comp = context.globalCompositeOperation;
+      } catch {
+        return FULL_DIRTY;
+      }
+      if (state.enhance) {
+        const tracked = trackedStateNum(state, 'shadowBlur');
+        const sx = trackedStateNum(state, 'shadowOffsetX');
+        const sy = trackedStateNum(state, 'shadowOffsetY');
+        if (tracked === FULL_DIRTY || sx === FULL_DIRTY || sy === FULL_DIRTY) return FULL_DIRTY;
+        if (tracked > 0 || sx !== 0 || sy !== 0) return FULL_DIRTY;
+        comp = typeof state.composite === 'string' ? state.composite : comp;
+      }
+      if (typeof comp !== 'string') return FULL_DIRTY;
+      if (FULL_CANVAS_COMPOSITE_OPS.has(comp)) return FULL_DIRTY;
+      const raw = faultRectForOp(context, state, name, args);
+      if (raw === FULL_DIRTY || raw === null) return raw;
+      let matrix;
+      if (state.enhance && state.seenTransform) {
+        matrix = state.matrix;
+        if (!matrix || !matrix.every((n) => Number.isFinite(n))) return FULL_DIRTY;
+      } else {
+        matrix = readCurrentTransform(context);
+        if (matrix === FULL_DIRTY) return FULL_DIRTY;
+      }
+      const moved = transformRectAABB(raw, matrix);
+      if (moved === FULL_DIRTY) return FULL_DIRTY;
+      return moved;
+    } catch {
+      return FULL_DIRTY;
+    }
+  }
   function callEnhanced(name, args) {
     const target = context;
     // Source resolution runs exactly like the generic bound path.
@@ -214,9 +651,12 @@ function registerWrappedOwner(context, owner) {
     }
     const paint = !NON_PAINTING_CONTEXT_METHODS.has(name);
     if (paint) {
+      const fault = noteCallForDirty(name, callArgs);
       for (const owner of owners) {
-        try { owner.onMutate(); } catch { /* never throw on enhanced path */ }
+        try { owner.onMutate(fault); } catch { /* never throw on enhanced path */ }
       }
+    } else {
+      noteCallForDirty(name, callArgs);
     }
     return result;
   }
@@ -428,7 +868,15 @@ function registerWrappedOwner(context, owner) {
           // Bump dirty only after the host call succeeds: a throwing paint or a
           // throwing source resolver must not advance the version (M694).
           if (paint) {
-            for (const owner of owners) owner.onMutate();
+            let fault;
+            try {
+              fault = noteCallForDirty(name, args);
+            } catch {
+              fault = FULL_DIRTY;
+            }
+            for (const owner of owners) owner.onMutate(fault === undefined ? FULL_DIRTY : fault);
+          } else {
+            try { noteCallForDirty(name, args); } catch { /* tracing must never throw */ }
           }
           return result;
         });
@@ -1067,6 +1515,7 @@ export function createCanvasBackend(options = {}) {
 
   const records = new WeakMap();
   const allRecords = new Set();
+  const externalBaselines = new WeakMap();
 
   let getContextCalls = 0;
   let contextCacheHits = 0;
@@ -1112,11 +1561,16 @@ export function createCanvasBackend(options = {}) {
         directHostCanvas: false,
         encodeCanvas: null,
         wrapperOwner: null,
+        // M943 dirty sub-rect state: FULL_DIRTY until the first successful
+        // consume proves a sub-rect upload; null = clean.
+        dirtyRect: FULL_DIRTY,
+        dirtyFull: true,
+        lastExternalVersion: undefined,
       };
       // One registration object per record for the shared-wrapper owner set
       // (M645); release()/dispose() unregister exactly this object.
       rec.wrapperOwner = {
-        onMutate: () => markRecordDirty(rec),
+        onMutate: (fault) => markRecordDirty(rec, fault),
         resolveDrawSource: (src) => resolveDrawSourceForBackend(src),
         enhance: enhanceContext,
         onMeasureText: () => { enhancedMeasureTextCalls += 1; },
@@ -1127,8 +1581,107 @@ export function createCanvasBackend(options = {}) {
     return rec;
   }
 
-  function markRecordDirty(rec) {
+  function markRecordDirty(rec, fault) {
     rec.dirtyVersion += 1;
+    faultRecordRect(rec, fault);
+  }
+
+  // M943: fold one painting call's fault into the record's cumulative box.
+  // `undefined` (custom onMutate without a fault) faults 'full' — never stale.
+  function faultRecordRect(rec, fault) {
+    if (fault === undefined || fault === FULL_DIRTY) {
+      rec.dirtyRect = FULL_DIRTY;
+      rec.dirtyFull = true;
+      return;
+    }
+    if (fault === null) return;
+    // A 'full' accumulation is sticky until a reset/upload: a later small
+    // rect must not shrink it back to a sub-rect.
+    if (rec.dirtyRect === FULL_DIRTY || rec.dirtyFull === true) return;
+    if (rec.dirtyRect !== null) {
+      rec.dirtyRect = unionDirtyRect(rec.dirtyRect, fault, rec.width, rec.height);
+      rec.dirtyFull = rec.dirtyRect === FULL_DIRTY;
+      return;
+    }
+    // Clean box: a fresh rect starts a new accumulation. An over-50% single
+    // op coarsens to 'full' at consume time via union semantics.
+    const clipped = clipRectToCanvas(fault, rec.width, rec.height);
+    rec.dirtyRect = clipped === null ? null : (fault && Number.isFinite(fault.width) && Number.isFinite(fault.height)
+      && rec.width > 0 && rec.height > 0 && fault.width * fault.height > 0.5 * rec.width * rec.height
+      ? FULL_DIRTY : clipped);
+    rec.dirtyFull = rec.dirtyRect === FULL_DIRTY;
+  }
+
+  function peekRecordDirtyRect(rec) {
+    try {
+      // Unwrapped recording is impossible: never claim a sub-rect (M943).
+      if (wrapContexts === false) return 'full';
+      if (rec.dirtyRect === FULL_DIRTY || rec.dirtyFull === true) return 'full';
+      if (rec.dirtyRect === null || rec.dirtyRect === undefined) return null;
+      const clipped = clipRectToCanvas(rec.dirtyRect, rec.width, rec.height);
+      if (clipped === null) return null;
+      if (rec.width > 0 && rec.height > 0 && clipped.width * clipped.height > 0.5 * rec.width * rec.height) return 'full';
+      return { x: clipped.x, y: clipped.y, width: clipped.width, height: clipped.height };
+    } catch {
+      return 'full';
+    }
+  }
+
+  function resetRecordDirtyRect(rec) {
+    rec.dirtyRect = null;
+    rec.dirtyFull = false;
+  }
+
+  // M943: unknown-alias signals (mirrors getDirtyVersion's fallbacks). A
+  // changed version faults 'full'; an unchanged one leaves the box clean.
+  // Baselines live on the input element itself (WeakMap), so peek/consume
+  // called with different aliases of one element share one baseline.
+  function externalVersionSignal(input) {
+    try {
+      if (typeof input.__drawVersion === 'function') {
+        try {
+          const v = input.__drawVersion();
+          if (typeof v === 'number' && Number.isFinite(v)) return v;
+        } catch { /* fall through */ }
+      }
+      if (typeof input.drawVersion === 'number' && Number.isFinite(input.drawVersion)) return input.drawVersion;
+      if (typeof input.dirtyVersion === 'number' && Number.isFinite(input.dirtyVersion)) return input.dirtyVersion;
+      if (typeof input.getDirtyVersion === 'function' && input !== api) {
+        try {
+          const v = input.getDirtyVersion();
+          if (typeof v === 'number' && Number.isFinite(v)) return v;
+        } catch { /* fall through */ }
+      }
+    } catch { /* never throw */ }
+    return undefined;
+  }
+
+  function syncExternalDirtyRect(input, rec) {
+    try {
+      // Tracked records record through the wrapper: their element carries no
+      // external signal (reading input.getDirtyVersion here would be the
+      // backend itself, guarded by `input !== api`, and reading __drawVersion
+      // on a tracked element must never clobber the accumulated box).
+      if (lookupRecord(input) === rec && rec.element === input) return;
+      if (input === rec.element && rec.hostCanvas) {
+        // Direct element spelling of a tracked record: wrapper-driven only.
+        return;
+      }
+      const v = externalVersionSignal(input);
+      if (v === undefined) return;
+      const key = rec.element;
+      if (!isObjectLike(key)) return;
+      if (!externalBaselines.has(key)) {
+        externalBaselines.set(key, v);
+        return;
+      }
+      const prev = externalBaselines.get(key);
+      if (!Object.is(prev, v)) {
+        externalBaselines.set(key, v);
+        rec.dirtyRect = FULL_DIRTY;
+        rec.dirtyFull = true;
+      }
+    } catch { /* never throw */ }
   }
 
   function assertSizeWithinCap(width, height, operation) {
@@ -1252,10 +1805,13 @@ export function createCanvasBackend(options = {}) {
     }
 
     if (sizeChanged) {
-      markRecordDirty(rec);
+      markRecordDirty(rec, FULL_DIRTY);
       rec.width = targetW;
       rec.height = targetH;
       rec.sizeInitialized = true;
+      // M943: a resize always forces the next upload full.
+      rec.dirtyRect = FULL_DIRTY;
+      rec.dirtyFull = true;
     }
   }
 
@@ -1762,8 +2318,57 @@ export function createCanvasBackend(options = {}) {
     if (!isObjectLike(canvasEl)) return false;
     const rec = lookupRecord(canvasEl);
     if (!rec) return false;
-    markRecordDirty(rec);
+    markRecordDirty(rec, FULL_DIRTY);
     return true;
+  }
+
+  // M943 dirty-rect read/consume/reset. Never throw when disposed: peek
+  // returns null and consume returns 'full' (a disposed backend uploads full).
+  function peekDirtyRect(canvasElOrInput) {
+    try {
+      if (disposed) return null;
+      if (!isObjectLike(canvasElOrInput)) return null;
+      const rec = lookupRecord(canvasElOrInput);
+      if (!rec) return null;
+      syncExternalDirtyRect(canvasElOrInput, rec);
+      return peekRecordDirtyRect(rec);
+    } catch {
+      return 'full';
+    }
+  }
+
+  function consumeDirtyRects(canvasElOrInput, options) {
+    try {
+      if (disposed) return 'full';
+      if (!isObjectLike(canvasElOrInput)) return null;
+      const rec = lookupRecord(canvasElOrInput);
+      if (!rec) {
+        const v = externalVersionSignal(canvasElOrInput);
+        if (v === undefined) return null;
+        return 'full';
+      }
+      syncExternalDirtyRect(canvasElOrInput, rec);
+      const rect = peekRecordDirtyRect(rec);
+      const opts = options && typeof options === 'object' ? options : {};
+      const doReset = opts.reset !== false && rect !== null;
+      if (doReset) resetRecordDirtyRect(rec);
+      return rect;
+    } catch {
+      return 'full';
+    }
+  }
+
+  function resetDirtyRects(canvasElOrInput) {
+    try {
+      if (disposed) return false;
+      if (!isObjectLike(canvasElOrInput)) return false;
+      const rec = lookupRecord(canvasElOrInput);
+      if (!rec) return false;
+      resetRecordDirtyRect(rec);
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   function syncElement(canvasEl) {
@@ -1863,6 +2468,9 @@ export function createCanvasBackend(options = {}) {
     getOrCreateHostCanvas,
     getRawContext2D,
     getDirtyVersion,
+    peekDirtyRect,
+    consumeDirtyRects,
+    resetDirtyRects,
     markDirty,
     syncElement,
     getCanvasElements,
