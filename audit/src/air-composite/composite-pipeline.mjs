@@ -86,6 +86,7 @@ import {
   createBackdropBlurPass,
   collectBackdropBlurItems,
   extractBackdropSegmentItems,
+  resolveSnapshotSegmentItems,
   BACKDROP_BLUR_ERROR_CODES,
 } from './backdrop-blur-pass.mjs';
 import {
@@ -1170,19 +1171,40 @@ export function createCompositePipeline(options = {}) {
         break;
       }
       exec.timestamp = rawCtx.timestamp !== undefined ? rawCtx.timestamp : null;
-      const segmentItems = extractBackdropSegmentItems(rawCtx, callOpts);
-      const backdropSegItems = segmentItems || [];
-      const filterSegItems = extractFilterSegmentItems(rawCtx, callOpts);
-      const hasFilterSeg = Boolean(filterSegItems && filterSegItems.length > 0);
-      if (backdropSegItems.length === 0 && !hasFilterSeg) {
-        throw makeError(
-          COMPOSITE_PIPELINE_ERROR_CODES.INVALID_CONTEXT,
-          'createCompositePipeline.snapshot: backdropItems/backdropBlurs or filterItems segment is required',
-          { stage: 'context' },
-          undefined,
-          TypeError,
-        );
+      // M872: explicit filterItems segment wins verbatim and bypasses backdrop
+      // derivation so filter-only segments never drag in plan backdrop items.
+      const explicitFilterItems = extractFilterSegmentItems(rawCtx, callOpts);
+      // M890: tolerate plain composite ctx ({ viewport, plan, packed, timestamp })
+      // with no segment arrays by deriving the segment from ctx.plan's
+      // BACKDROP_BLUR items (the same fallback composite() uses). When neither
+      // backdrop nor filter segments yield items, return null so hosts
+      // (boot.compositeHook.snapshot) fall back to the classic composite pair
+      // instead of throwing into the frame (M876: 16x
+      // 'backdropItems or backdropBlurs segment is required' on sheep-sheep).
+      // Malformed explicit segment arrays still fail closed in the resolvers.
+      const explicitBackdropItems = extractBackdropSegmentItems(rawCtx, callOpts);
+      const backdropDerived = explicitFilterItems !== null && explicitBackdropItems === null
+        ? null
+        : resolveSnapshotSegmentItems(rawCtx, callOpts, planLike);
+      const backdropSegItems = backdropDerived || [];
+      let filterSegItems = explicitFilterItems;
+      if (filterSegItems === null && explicitBackdropItems === null) {
+        const filterPlanSource = planLike !== null && planLike !== undefined
+          ? planLike
+          : (Array.isArray(rawCtx.items) || Array.isArray(rawCtx.filters) ? rawCtx : null);
+        if (filterPlanSource !== null) {
+          const hasFilterPlanSource = Array.isArray(filterPlanSource)
+            || (typeof filterPlanSource === 'object'
+              && ((filterPlanSource.items !== undefined && filterPlanSource.items !== null)
+                || (filterPlanSource.filters !== undefined && filterPlanSource.filters !== null)));
+          if (hasFilterPlanSource) {
+            filterSegItems = collectFilterItems(filterPlanSource).map((entry) => entry.item);
+          }
+        }
       }
+      const filterList = filterSegItems || [];
+      const hasFilterSeg = filterList.length > 0;
+      if (backdropSegItems.length === 0 && !hasFilterSeg) return null;
       if (backdropSegItems.length > 0 && typeof backdropPass.snapshot !== 'function') {
         throw makeError(
           COMPOSITE_PIPELINE_ERROR_CODES.FAILED,
@@ -1207,8 +1229,10 @@ export function createCompositePipeline(options = {}) {
       const snapshotCtx = { plan: planLike, packed, timestamp: exec.timestamp };
       if (exec.viewport !== null && exec.viewport !== undefined) snapshotCtx.viewport = exec.viewport;
       if (rawCtx.backdropItems !== undefined) snapshotCtx.backdropItems = rawCtx.backdropItems;
+      else if (backdropSegItems.length > 0) snapshotCtx.backdropItems = backdropSegItems;
       if (rawCtx.backdropBlurs !== undefined) snapshotCtx.backdropBlurs = rawCtx.backdropBlurs;
       if (rawCtx.filterItems !== undefined) snapshotCtx.filterItems = rawCtx.filterItems;
+      else if (filterList.length > 0) snapshotCtx.filterItems = filterList;
       if (rawCtx.filters !== undefined) snapshotCtx.filters = rawCtx.filters;
       if (rawCtx.segmentIndex !== undefined) snapshotCtx.segmentIndex = rawCtx.segmentIndex;
       if (rawCtx.backdropHover !== undefined) snapshotCtx.backdropHover = rawCtx.backdropHover;
@@ -1357,7 +1381,7 @@ export function createCompositePipeline(options = {}) {
         if (backdropSegItems.length > 0) {
           passSnap = backdropPass.snapshot(snapshotCtx, snapshotForward);
         } else {
-          const filterSnapCtx = { ...snapshotCtx, filterItems: rawCtx.filterItems, filters: rawCtx.filters, segmentIndex: rawCtx.segmentIndex, backdropHover: rawCtx.backdropHover, phase: rawCtx.phase };
+          const filterSnapCtx = { ...snapshotCtx, filterItems: rawCtx.filterItems !== undefined ? rawCtx.filterItems : filterList, filters: rawCtx.filters, segmentIndex: rawCtx.segmentIndex, backdropHover: rawCtx.backdropHover, phase: rawCtx.phase };
           passSnap = elementFilterPass.snapshot(filterSnapCtx, snapshotForward);
         }
       } catch (err) {
