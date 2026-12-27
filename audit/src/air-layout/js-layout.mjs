@@ -74,15 +74,17 @@
  *   display:none 整棵子树不产生 LayoutBox（不在 nodes Map 中）。
  * - vertical-align（M658 旁路通道，80 字 StyleRecord 无该槽位）：`layoutTree(root, { getVerticalAlign(node) })`
  *   返回字符串（`baseline` / `top` / `middle` / `bottom` / `text-top` / `text-bottom`）或 style
- *   记录/节点 style 上的字符串字段（`verticalAlign` / `vertical-align`、cssText 声明）时，仅影响
+ *   记录/节点 style 上的字符串字段（`verticalAlign` / `vertical-align`、cssText 或字符串 style 声明）时，仅影响
  *   块流行内运行（`layoutInlineRun`）中行内级元素（含 inline-block / inline-flex / inline-grid 降级盒）与
- *   文本项的行框对齐；flex/grid 项与出流盒忽略。未声明（旁路无值/非字符串/空值）时偏移恒为 0，
- *   保持既有行顶对齐几何（M605 守卫）；显式声明 `baseline` 时行内项底边与行基线对齐，
- *   行基线取行内最高文本行框底边（无文本项时取首项底边），行高仍由最高项底边决定。`top` 贴行顶，
- *   `bottom` 贴行底，`middle` 按 margin-box 中心与行中心对齐，`text-top` 贴最高文本项顶边，
- *   `text-bottom` 贴最高文本项底边；px 数值 / 百分比 / `sub` / `super` 及未知字符串值按已声明
- *   baseline 回退（不猜测基线偏移量）。行内文本项的
- *   `vertical-align` 仅在存在其他行内项（行项数 >1）时生效，单文本项行不偏移。
+ *   文本项的行框对齐；flex/grid 项与出流盒忽略。空字符串/纯空白不遮蔽后续渠道（记录字段 -> style 字段 ->
+ *   pseudo/node 字段 -> hook），全部为空或非字符串时视为未声明、偏移恒为 0（保持 M605 守卫）；
+ *   `!important` 后缀统一剥除。显式声明 `baseline` 时行内项 margin-box 底边与行基线对齐，
+ *   行基线取行内最高文本底边（无文本项时取首项底边），行高仍由最高项底边决定。`top` 贴当前行游标顶边
+ *   （单行时即行顶；多行文本后的接续行对齐当前行游标），`bottom` 贴行底，`middle` 按 margin-box 中心与
+ *   行中心对齐，`text-top` 贴当前行文本顶边（多行文本项取其末行框顶边，不回溯早先折行的首行），
+ *   `text-bottom` 贴最高文本底边；px 数值 / 百分比 / `sub` / `super` 及未知字符串值按已声明
+ *   baseline 回退（不猜测基线偏移量）。单行文本项的 `vertical-align` 仅在存在其他行内项（行项数 >1）时
+ *   生效；跨多行的文本盒不按单盒整体平移（多片段行内盒留待后续专项），仍以其末行框顶边参与当前行 `text-top` 参照。
  * - 表格显示类型（M658）：`air-contracts` 的 `DISPLAY` 枚举无 table / table-row / table-cell 等值，
  *   布局读取快照时将超出已知枚举（0..8，含 CONTENTS）的 `display` 值归一为 `BLOCK`（包含块流级），
  *   保证未知值（如 resolver 侧表未来扩展的 table-* 字符串经数值化错误落入记录）走确定性块流而非
@@ -1687,12 +1689,15 @@ function computeInlineItemBorderW(env, item, cbW) {
 
 const VERTICAL_ALIGN_VALUES = new Set(['baseline', 'top', 'middle', 'bottom', 'text-top', 'text-bottom']);
 
+function cleanVerticalAlignString(raw) {
+  return typeof raw === 'string' ? raw.trim().replace(/\s*!important\s*$/i, '').trim() : '';
+}
+
 function normalizeVerticalAlignValue(raw) {
   // Undeclared (null) is distinct from a declared 'baseline': undeclared keeps
-  // the pre-M658 zero offset; only a declared string applies alignment, with
+  // the pre-M658 zero offset; only a declared non-empty string applies alignment, with
   // unknown strings falling back to declared baseline (see header note).
-  if (typeof raw !== 'string') return null;
-  const s = raw.trim().toLowerCase();
+  const s = cleanVerticalAlignString(raw).toLowerCase();
   if (!s) return null;
   return VERTICAL_ALIGN_VALUES.has(s) ? s : 'baseline';
 }
@@ -1702,28 +1707,41 @@ function verticalAlignOf(env, node, record) {
     return env.verticalAlignCache.get(node);
   }
   let value = null;
+  const hasText = (v) => cleanVerticalAlignString(v).length > 0;
+  const fromDeclarations = (text) => {
+    const decls = text.split(';');
+    let found = null;
+    for (let i = 0; i < decls.length; i++) {
+      const idx = decls[i].indexOf(':');
+      if (idx < 0) continue;
+      if (decls[i].slice(0, idx).trim().toLowerCase() === 'vertical-align') {
+        const val = decls[i].slice(idx + 1).trim();
+        if (hasText(val)) found = val;
+      }
+    }
+    return found;
+  };
   const consider = (src) => {
-    if (value != null || src == null || typeof src !== 'object') return;
+    if (value != null || src == null) return;
     try {
-      const direct = src.verticalAlign !== undefined ? src.verticalAlign : src['vertical-align'];
-      if (typeof direct === 'string') { value = direct; return; }
+      if (typeof src === 'string') {
+        const fromStr = fromDeclarations(src);
+        if (fromStr != null) value = fromStr;
+        return;
+      }
+      if (typeof src !== 'object') return;
+      const direct = hasText(src.verticalAlign) ? src.verticalAlign : src['vertical-align'];
+      if (hasText(direct)) { value = direct; return; }
       const css = src.cssText;
       if (typeof css === 'string') {
-        const decls = css.split(';');
-        for (let i = 0; i < decls.length; i++) {
-          const idx = decls[i].indexOf(':');
-          if (idx < 0) continue;
-          if (decls[i].slice(0, idx).trim().toLowerCase() === 'vertical-align') {
-            value = decls[i].slice(idx + 1).trim().replace(/\s*!important\s*$/i, '');
-            return;
-          }
-        }
+        const fromCss = fromDeclarations(css);
+        if (fromCss != null) { value = fromCss; return; }
       }
       const getProp = src.getPropertyValue;
       if (typeof getProp === 'function') {
         try {
           const v = getProp.call(src, 'vertical-align');
-          if (typeof v === 'string' && v.trim()) value = v;
+          if (hasText(v)) value = v;
         } catch (_getError) { /* ignore */ }
       }
     } catch (_fieldError) { /* ignore malformed style fields */ }
@@ -1732,10 +1750,10 @@ function verticalAlignOf(env, node, record) {
   if (node && typeof node === 'object') {
     consider(node.style);
   }
-  if (value == null && node && typeof node === 'object' && node.pseudoVerticalAlign !== undefined) {
+  if (value == null && node && typeof node === 'object' && hasText(node.pseudoVerticalAlign)) {
     value = node.pseudoVerticalAlign;
   }
-  if (value == null && node && typeof node === 'object' && node.verticalAlign !== undefined) {
+  if (value == null && node && typeof node === 'object' && hasText(node.verticalAlign)) {
     value = node.verticalAlign;
   }
   if (value == null && typeof env.getVerticalAlign === 'function') {
@@ -1752,8 +1770,9 @@ function layoutInlineRun(env, items, ctx) {
   // [marginTopOffset, borderBottom)，再按声明的 vertical-align 相对行框
   // （基线取最高文本行框底边、无文本时取首项底边）平移各已建记录；显式声明
   // baseline 时按 dy = 基线 - 外框底边对齐，未声明（null）时偏移恒为 0，
-  // 旧顶齐结果逐字保持。文本换行（多行行框）按
-  // 既有下推逻辑参与行分组，vertical-align 仅在多项同行时对文本项生效。
+  // 旧顶齐结果逐字保持。文本换行（多行行框）按既有下推逻辑参与行分组；
+  // 跨多行文本盒提供末行框的 top 作为 text-top 参照但自身不按单盒平移（M679），
+  // 单行文本项 vertical-align 仅在多项同行时生效，元素 top 对齐当前行游标 itemBaseY。
   const containerWidth = Number.isFinite(ctx.width) ? ctx.width : null;
   let cursorX = 0;
   let lineBottom = ctx.top;
@@ -1764,6 +1783,7 @@ function layoutInlineRun(env, items, ctx) {
   let lineItems = [];
   const finishLine = () => {
     if (!lineItems.length) return;
+    const currentRowTop = itemBaseY;
     const textTops = [];
     const textBottoms = [];
     for (let i = 0; i < lineItems.length; i++) {
@@ -1771,15 +1791,16 @@ function layoutInlineRun(env, items, ctx) {
       if (li.kind === 'text') { textTops.push(li.top); textBottoms.push(li.marginBottom); }
     }
     const baseline = textBottoms.length ? Math.max.apply(null, textBottoms) : lineItems[0].marginBottom;
-    const textTop = textTops.length ? Math.min.apply(null, textTops) : lineItems[0].top;
+    const textTop = textTops.length ? Math.min.apply(null, textTops) : currentRowTop;
     const textBottom = textBottoms.length ? Math.max.apply(null, textBottoms) : lineItems[0].marginBottom;
     const rowTop = lineItems[0].lineTop;
     const rowBottom = lineBottom;
     for (let i = 0; i < lineItems.length; i++) {
       const li = lineItems[i];
+      if (li.kind === 'text' && li.multiLine) continue;
       let dy = 0;
       if (li.verticalAlign === 'baseline') dy = baseline - li.marginBottom;
-      else if (li.verticalAlign === 'top') dy = rowTop - li.top;
+      else if (li.verticalAlign === 'top') dy = currentRowTop - li.top;
       else if (li.verticalAlign === 'bottom') dy = rowBottom - li.marginBottom;
       else if (li.verticalAlign === 'middle') dy = (rowTop + rowBottom) / 2 - (li.top + li.marginBottom) / 2;
       else if (li.verticalAlign === 'text-top') dy = textTop - li.top;
@@ -1859,9 +1880,10 @@ function layoutInlineRun(env, items, ctx) {
         kind: 'text',
         startIdx,
         endIdx: env.records.length,
-        top: y,
+        top: measured.lines.length > 1 && placedLast ? placedLast.y : y,
         marginBottom: textBottom,
         lineTop: itemBaseY,
+        multiLine: measured.lines.length > 1,
         verticalAlign: items.length > 1 ? verticalAlignOf(env, item.node, item.S && env.getStyle(item.node)) : null,
       });
       if (lastLine) {
