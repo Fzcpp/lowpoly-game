@@ -982,11 +982,18 @@ function installSelectSurface(el) {
     remove: {
       configurable: true, enumerable: false, writable: true,
       value: function remove(index) {
+        // 无参时走 ChildNode.remove() 从父节点摘除 select 本身（与其它元素一致）；
+        // 带数值参时按 HTMLSelectElement.remove(index) 摘除第 index 个 option。
+        if (arguments.length === 0) {
+          if (this.parentNode) this.parentNode._detachChild(this);
+          return undefined;
+        }
         const opts = selectOptionList(this);
         const i = Math.trunc(Number(index));
-        if (!Number.isFinite(i) || i < 0 || i >= opts.length) return;
+        if (!Number.isFinite(i) || i < 0 || i >= opts.length) return undefined;
         const victim = opts[i];
         if (victim && victim.parentNode) victim.parentNode._detachChild(victim);
+        return undefined;
       },
     },
     options: {
@@ -1405,11 +1412,12 @@ function installValidationSurface(el) {
 /**
  * form 面（M689）：noValidate 属性反射、checkValidity/reportValidity（任一 listed
  * 后代控件无效即 false；无效控件各发 invalid 后返回 false——顺序按 form.elements
- * 树序）、reset（恢复各控件 defaultValue/checked/selectedness 后发 reset 事件
- * bubbles=true cancelable=true，返回事件是否未被 preventDefault——spec reset()
- * 不返回值，返回值仅供测试观测，调用方忽略）、submit/requestSubmit 按按钮型
- * 区分：submit() 跳过校验直接发 submit(bubbles,cancelable)；requestSubmit
- * 先校验后发 submit。
+ * 树序）、reset（先发 reset 事件 bubbles=true cancelable=true，被
+ * preventDefault 则中止不恢复；未被取消才恢复各控件
+ * defaultValue/checked/selectedness 并清脏/自定义校验；返回 !defaultPrevented
+ * 仅供测试观测——spec reset() 不返回值）、submit/requestSubmit 按规范区分：
+ * submit() 不发事件、跳过校验直接提交且返回 undefined；requestSubmit()
+ * 先校验（novalidate 跳过），通过后才发 submit(bubbles,cancelable)。
  */
 function installFormSurface(el) {
   Object.defineProperties(el, {
@@ -1441,6 +1449,10 @@ function installFormSurface(el) {
     reset: {
       configurable: true, enumerable: false, writable: true,
       value: function reset() {
+        // 规范顺序：先发起 reset 事件，preventDefault 可否决恢复。
+        const ev = new VEvent('reset', { bubbles: true, cancelable: true });
+        this.dispatchEvent(ev);
+        if (ev.defaultPrevented) return false;
         for (const c of formElementsOf(this)) {
           const tag = c._tagLower;
           if (tag === 'input' || tag === 'button') {
@@ -1459,17 +1471,15 @@ function installFormSurface(el) {
         }
         for (const c of formElementsOf(this)) c._enqueueDirty(DIRTY.ATTR | DIRTY.TEXT);
         this._enqueueDirty(DIRTY.ATTR | DIRTY.TEXT);
-        const ev = new VEvent('reset', { bubbles: true, cancelable: true });
-        this.dispatchEvent(ev);
-        return !ev.defaultPrevented;
+        return true;
       },
     },
     submit: {
       configurable: true, enumerable: false, writable: true,
       value: function submit() {
-        const ev = new VEvent('submit', { bubbles: true, cancelable: true });
-        this.dispatchEvent(ev);
-        return !ev.defaultPrevented;
+        // 规范 submit() 不发 submit 事件、不校验，直接进入提交（vnode 无网络，
+        // 仅占位返回 undefined）；发事件是 requestSubmit() 的职责。
+        return undefined;
       },
     },
     requestSubmit: {

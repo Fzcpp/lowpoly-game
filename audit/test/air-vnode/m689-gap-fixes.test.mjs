@@ -233,24 +233,49 @@ test('form reset restores defaults and fires reset; submit/requestSubmit gate on
   assert.equal(ta.value, 'init');
   assert.equal(i.validity.customError, false);
   assert.deepEqual(events, ['reset']);
-  // submit() skips validation; requestSubmit() enforces it unless novalidate.
+  // submit() fires NO submit event and skips validation (spec); requestSubmit()
+  // enforces validity and only then fires submit, unless novalidate.
   i.setAttribute('required', ''); i.value = '';
   const submitted = [];
   f.addEventListener('submit', () => submitted.push('submit'));
   assert.equal(f.checkValidity(), false);
-  f.submit();
-  assert.deepEqual(submitted, ['submit']);
+  assert.equal(f.submit(), undefined);
+  assert.deepEqual(submitted, []);
   assert.equal(f.requestSubmit(), false);
-  assert.equal(submitted.length, 1);
+  assert.equal(submitted.length, 0);
   f.setAttribute('novalidate', '');
   assert.equal(f.noValidate, true);
   assert.equal(f.requestSubmit(), true);
-  assert.equal(submitted.length, 2);
+  assert.equal(submitted.length, 1);
   f.removeAttribute('novalidate');
   assert.equal(f.noValidate, false);
   // form surface is form-only.
   assert.equal(doc.createElement('div').reset, undefined);
   assert.equal(doc.createElement('div').noValidate, undefined);
+});
+
+test('form reset is vetoable: preventDefault on the reset event aborts restoration', () => {
+  const doc = createVirtualDocument();
+  doc.body.innerHTML = '<form id="f"><input id="i" value="def"></form>';
+  const f = doc.getElementById('f');
+  const i = doc.getElementById('i');
+  i.value = 'typed';
+  i.setCustomValidity('stale');
+  let veto = true;
+  f.addEventListener('reset', (ev) => {
+    assert.equal(ev.bubbles, true);
+    assert.equal(ev.cancelable, true);
+    if (veto) ev.preventDefault();
+  });
+  // Canceled: typed value and custom validity survive; reset returns false.
+  assert.equal(f.reset(), false);
+  assert.equal(i.value, 'typed');
+  assert.equal(i.validity.customError, true);
+  // Uncanceled: restoration proceeds and reset returns true.
+  veto = false;
+  assert.equal(f.reset(), true);
+  assert.equal(i.value, 'def');
+  assert.equal(i.validity.customError, false);
 });
 
 test('select add()/remove() and NodeList.item() truncation', () => {
@@ -277,6 +302,16 @@ test('select add()/remove() and NodeList.item() truncation', () => {
   // Query-result NodeLists share makeNodeList.item semantics.
   const list = doc.querySelectorAll('option');
   assert.equal(list.item(0.5).value, 'a');
+  // No-arg remove() keeps the inherited ChildNode contract: detaches the select
+  // itself from its parent (options untouched), like every other element.
+  const host = doc.createElement('div');
+  doc.body.appendChild(host);
+  host.appendChild(s);
+  assert.equal(s.parentNode, host);
+  s.remove();
+  assert.equal(s.parentNode, null);
+  assert.equal(host.childNodes.length, 0);
+  assert.deepEqual([...s.options].map((o) => o.value), ['a', 'c', 'd']);
 });
 
 test('perf guard: sanitization and validation stay linear per control', () => {
