@@ -319,6 +319,9 @@ function planItemRequiresCanonicalization(item) {
   if (planItemHasTextShadow(item)) return true;
   if (planItemHasBoxShadow(item)) return true;
   if (planItemHasResolvedClip(item)) return true;
+  // M788 R2 (P2-1): a plain descendant of a clipped ancestor also forces
+  // the repack so the propagation sweep can stamp the inherited shape.
+  if (planItemClipSignal(item).hasSignal) return true;
   return false;
 }
 
@@ -341,6 +344,101 @@ function planItemHasBoxShadow(item) {
     return expandBoxShadowSpecs(item).length > 1;
   } catch (_e) {
     return false;
+  }
+}
+
+// M788 R2 (rev-m788-r1 P2-1): nearest-ancestor clip propagation across
+// the flat plan item list. The air-runtime walker emits items in tree
+// pre-order (an ancestor always precedes its descendants) but stamps no
+// inherited resolvedClipPath on descendant items, so the repack sweep
+// below threads the active ancestor shape onto later plain descendants.
+// Approximation, documented: the active frame pops when an item's rect
+// is disjoint from the clip rect (the next painted subtree has begun),
+// an item's own resolved shape replaces the inherited one (nested-clip
+// intersection stays the multi-clip follow-up), symbolic-only clipPath
+// signals and explicit prepacked slots clear the frame (their geometry
+// cannot be re-interned here), and items carrying either are never
+// stamped. True tree inheritance belongs in the walker (follow-up).
+function planItemClipSignal(item) {
+  const out = { shape: null, hasSignal: false, hasSlot: false };
+  if (!item || typeof item !== 'object') return out;
+  try {
+    const inner = item.fields && typeof item.fields === 'object' ? item.fields : null;
+    const pick = (key) => {
+      if (Object.prototype.hasOwnProperty.call(item, key) && item[key] !== undefined) return item[key];
+      if (inner && Object.prototype.hasOwnProperty.call(inner, key) && inner[key] !== undefined) return inner[key];
+      return undefined;
+    };
+    const shape = pick('resolvedClipPath');
+    if (shape !== undefined && shape !== null) { out.shape = shape; out.hasSignal = true; }
+    const slot = pick('clipSlot') !== undefined ? pick('clipSlot') : pick('clipHandle');
+    if (typeof slot === 'number' && Number.isFinite(slot) && Math.round(slot) >= 0) out.hasSlot = true;
+    const symbolic = pick('clipPath');
+    if (symbolic !== undefined && symbolic !== null) out.hasSignal = true;
+    return out;
+  } catch (_e) {
+    return out;
+  }
+}
+
+function planItemClipRect(item) {
+  const read = (value) => {
+    if (!value || typeof value !== 'object') return null;
+    if (typeof value.length === 'number' && value.length >= 4) {
+      const r = [Number(value[0]), Number(value[1]), Number(value[2]), Number(value[3])];
+      return r.every(Number.isFinite) ? r : null;
+    }
+    const r = [
+      Number(value.x !== undefined ? value.x : value.left),
+      Number(value.y !== undefined ? value.y : value.top),
+      Number(value.w !== undefined ? value.w : (value.width !== undefined ? value.width : 0)),
+      Number(value.h !== undefined ? value.h : (value.height !== undefined ? value.height : 0)),
+    ];
+    return r.every(Number.isFinite) ? r : null;
+  };
+  try {
+    const inner = item && item.fields && typeof item.fields === 'object' ? item.fields : null;
+    return read(item && item.clipBox) || read(inner && inner.clipBox)
+      || read(item && item.rect) || read(inner && inner.rect);
+  } catch (_e) {
+    return null;
+  }
+}
+
+function rectsOverlap(a, b) {
+  if (!a || !b) return false;
+  return a[0] <= b[0] + b[2] && b[0] <= a[0] + a[2] && a[1] <= b[1] + b[3] && b[1] <= a[1] + a[3];
+}
+
+function planItemInheritedClipShapes(items) {
+  const inherited = new Map();
+  const stack = [];
+  for (let i = 0; i < items.length; i += 1) {
+    const item = items[i];
+    const signal = planItemClipSignal(item);
+    const rect = planItemClipRect(item);
+    if (!signal.hasSignal && !signal.hasSlot) {
+      while (stack.length > 0 && rect && !rectsOverlap(rect, stack[stack.length - 1].rect)) stack.pop();
+      if (rect && stack.length > 0) inherited.set(i, stack[stack.length - 1].shape);
+    }
+    if (signal.shape !== null) {
+      stack.push({ shape: signal.shape, rect: rect || [0, 0, 0, 0] });
+    } else if (signal.hasSignal || signal.hasSlot) {
+      stack.length = 0;
+    }
+  }
+  return inherited;
+}
+
+function withInheritedClip(item, shape) {
+  if (!item || typeof item !== 'object' || Array.isArray(item) || ArrayBuffer.isView(item)) return item;
+  try {
+    if (item.fields && typeof item.fields === 'object' && !Array.isArray(item.fields)) {
+      return { ...item, fields: { ...item.fields, resolvedClipPath: shape } };
+    }
+    return { ...item, resolvedClipPath: shape };
+  } catch (_e) {
+    return item;
   }
 }
 
@@ -1277,9 +1375,26 @@ export class WebGL2InstancedRenderer {
     builder.reset();
     const clipBuilder = this._repackClipBuilder;
     clipBuilder.reset();
+    // M788 R2 (rev-m788-r1 P2-1): descendant propagation on the repack
+    // path. The plan walker (air-runtime) does not stamp an inherited
+    // resolvedClipPath on descendant items, so this sweep threads the
+    // nearest ancestor shape to every later plain descendant by
+    // paint order (paint order = tree pre-order: an ancestor always
+    // precedes its descendants). Rules mirror the walker contract:
+    // nearest ancestor shape wins, an item's own shape replaces the
+    // inherited one (nested intersection stays the documented
+    // multi-clip follow-up), and a descendant of a clipped subtree
+    // outside the clip rect is skipped (it cannot paint anyway).
+    // Explicit slots (clipSlot/clipHandle >= 0) and resolves with no
+    // clip signal are never overridden.
+    const inheritedByIndex = planItemInheritedClipShapes(items);
     let writeIndex = 0;
     for (let i = 0; i < count; i += 1) {
-      writeIndex = writeInstanceWithTextShadow(this._repackBuffer, writeIndex, items[i], builder, undefined, clipBuilder);
+      const inherited = inheritedByIndex.get(i);
+      writeIndex = writeInstanceWithTextShadow(
+        this._repackBuffer, writeIndex, inherited ? withInheritedClip(items[i], inherited) : items[i],
+        builder, undefined, clipBuilder,
+      );
     }
     return {
       data: this._repackBuffer,

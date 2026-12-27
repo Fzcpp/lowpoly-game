@@ -45,6 +45,20 @@ painted as full boxes.
   auxHandle pointing at the ancestor's interned row; shadow copies made by
   `expandShadowSpecs` inherit it too. Clips are per-instance shader state,
   so clipped and plain instances still merge into one draw batch.
+- **R2 (rev-m788-r1 P2-1)**: the renderer legacy-plan repack now threads
+  the nearest ancestor resolved shape onto plain descendants (paint
+  order = tree pre-order; an item's own shape replaces the inherited
+  one, disjoint-from-clip-rect siblings pop the frame, explicit slots
+  and symbolic-only signals are never stamped). Owner+descendant plans
+  clip both instances on the repack path. The walker-level stamp in
+  `air-runtime/render-plan.mjs` and the `packRenderPlan` clipTable route
+  stay follow-ups (outside the air-render scope): today propagation
+  happens when the plan goes through the renderer repack.
+- **R2 (P2-2)**: valid-but-degenerate shapes (negative-size `inset`,
+  zero-radius `circle`/`ellipse`) normalize to an always-empty shape
+  (coverage 0 everywhere, one shared empty row) instead of null, so
+  they paint nothing rather than falling back to the full box. The
+  GLSL circle branch guards `radius <= 0` identically.
 
 ## Verification
 
@@ -54,9 +68,11 @@ painted as full boxes.
   reconciliation, batcher interning + descendant slot sharing,
   byte-identical no-clip regression, renderer unit-2 binding + stats,
   legacy-plan repack, scroll uniform, shader seam text pins.
-- Directed suite: `node --test test/air-render/*.test.mjs` → **202/202 pass**
-  (190 pre-existing incl. 3 updated pins: known-mask `0xff` in
-  m643/review-fixes, glyph-stroke tail `* clipCov` in m668).
+- Directed suite: `node --test test/air-render/*.test.mjs` → **205/205 pass**
+  (202 pre-existing incl. 3 updated pins: known-mask `0xff` in
+  m643/review-fixes, glyph-stroke tail `* clipCov` in m668; +3 R2 tests:
+  P2-2 degenerate-empty normalization, P2-1 repack descendant clip with
+  disjoint-sibling rail, nearest-shape replacement).
 - Mock-GL only: GLSL is pinned textually + via the CPU reference; no real
   GPU pixel evidence is claimed 【未证实待验】 for on-device rasterization.
 
@@ -82,3 +98,12 @@ painted as full boxes.
 6. **GradTable-style LRU uploads for clip tables beyond 8 resident data
    arrays** share the gradTable eviction shape; a dedicated byte budget
    can follow once real pages exist.
+7. **Walker-level inheritance + `packRenderPlan` route** (P2-1 full
+   closure): thread the nearest ancestor shape through
+   `air-runtime/render-plan.mjs` `visit()` ctx into descendant items
+   (mirror `inheritedTextStroke`), route `packRenderPlan` through
+   `ClipShapeTableBuilder` returning `clipTable` (mirror `gradTable`),
+   and forward it in `runtime.mjs` `buildDrawInput`. Until then
+   propagation is delivered on the renderer-repack path only, and the
+   repack sweep approximates ancestry from paint order + clip-rect
+   overlap (nearest own shape wins; explicit slots untouched).

@@ -2390,10 +2390,25 @@ function clipPolygonSignedDistance(points, fillRule, px, py) {
   return isInside ? -minDist : minDist;
 }
 
+// M788 R2 (rev-m788-r1 P2-2): valid-but-degenerate CSS shapes paint
+// NOTHING, so they normalize to an always-empty shape instead of null
+// (null paints the full box — the opposite of fail-closed). A negative-
+// size inset (offsets exceeding the box) and a zero-radius circle/ellipse
+// are all the empty shape; clamp01 normalization would otherwise emit a
+// half-coverage dot at the center for r=0. Encoded as a zero-radius
+// circle at a far corner — coverage 0 everywhere a painted instance can
+// reach, and the GLSL circle branch shares the CPU semantics exactly.
+const EMPTY_CLIP_CENTER = [-1e9, -1e9];
+function emptyClipShape() {
+  return { type: 'circle', center: EMPTY_CLIP_CENTER.slice(), radius: 0 };
+}
+
 // Normalize one resolved clip shape into the CPU reference form shared by
 // the table builder and clipShapeCoveragePx. Returns null for absent /
 // unsupported / non-finite / over-bound geometry (fail closed: callers
-// paint unclipped rather than from partial geometry).
+// paint unclipped rather than from partial geometry). Valid degenerate
+// shapes (negative-size inset, zero radius) normalize to the empty shape
+// above instead of null (P2-2).
 export function normalizeResolvedClipShape(shape) {
   if (!shape || typeof shape !== 'object' || Array.isArray(shape) || ArrayBuffer.isView(shape)) return null;
   try {
@@ -2424,7 +2439,11 @@ export function normalizeResolvedClipShape(shape) {
       const ry = clipFinite(ArrayBuffer.isView(rect) || Array.isArray(rect) ? rect[1] : (rect.y !== undefined ? rect.y : rect.top));
       const rw = clipFinite(ArrayBuffer.isView(rect) || Array.isArray(rect) ? rect[2] : (rect.width !== undefined ? rect.width : rect.w));
       const rh = clipFinite(ArrayBuffer.isView(rect) || Array.isArray(rect) ? rect[3] : (rect.height !== undefined ? rect.height : rect.h));
-      if (rx === null || ry === null || rw === null || rh === null || rw < 0 || rh < 0) return null;
+      if (rx === null || ry === null || rw === null || rh === null) return null;
+      // P2-2: offsets exceeding the box are valid CSS for the empty shape;
+      // normalize to always-empty (coverage 0) instead of dropping to the
+      // full-box rect-only paint.
+      if (rw < 0 || rh < 0) return emptyClipShape();
       let horizontal = [0, 0, 0, 0];
       let vertical = [0, 0, 0, 0];
       const round = shape.round;
@@ -2479,6 +2498,9 @@ export function normalizeResolvedClipShape(shape) {
           : null);
       const radius = clipFinite(shape.radius);
       if (!center || center[0] === null || center[1] === null || radius === null || radius < 0) return null;
+      // P2-2: a zero-radius circle is the empty shape (a point paints no
+      // area); the AA ramp would otherwise leave a half-coverage dot.
+      if (radius === 0) return emptyClipShape();
       return { type: 'circle', center, radius };
     }
     if (shape.type === 'ellipse') {
@@ -2490,6 +2512,8 @@ export function normalizeResolvedClipShape(shape) {
       const radiusY = clipFinite(shape.radiusY);
       if (!center || center[0] === null || center[1] === null
         || radiusX === null || radiusY === null || radiusX < 0 || radiusY < 0) return null;
+      // P2-2: either axis at zero is the empty shape.
+      if (radiusX === 0 || radiusY === 0) return emptyClipShape();
       return { type: 'ellipse', center, radiusX, radiusY };
     }
     return null;
@@ -2512,6 +2536,9 @@ export function clipShapeCoveragePx(shape, x, y) {
     return clamp01(0.5 - clipPolygonSignedDistance(normalized.points, normalized.fillRule, px, py));
   }
   if (normalized.type === 'circle') {
+    // P2-2: the empty shape (zero radius) covers nothing anywhere — the
+    // AA ramp alone would leave a half-coverage dot at the center.
+    if (normalized.radius <= 0) return 0;
     return clamp01(0.5 - (Math.hypot(px - normalized.center[0], py - normalized.center[1]) - normalized.radius));
   }
   if (normalized.type === 'ellipse') {

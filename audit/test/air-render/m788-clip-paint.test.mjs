@@ -405,3 +405,123 @@ test('M788 documented follow-ups: raw arrays, multi-clip, url/path/mask stay out
   assert.equal(normalizeResolvedClipShape({ type: 'path', d: 'M0 0h10v10z' }), null);
   assert.equal(clipShapeCoveragePx({ type: 'path', d: 'M0 0h10v10z' }, 5, 5), 1, 'unsupported shapes report full coverage (rect-only fallback)');
 });
+
+// M788 R2 (rev-m788-r1 P2-2): valid-but-degenerate CSS shapes normalize to
+// the always-empty shape (coverage 0 everywhere) instead of null, which
+// would paint the full box — the opposite of fail-closed.
+test('M788 R2 P2-2: degenerate shapes normalize to empty, paint nothing', () => {
+  const negativeInset = { type: 'inset', rect: { x: 60, y: 60, w: -20, h: -20 }, round: null };
+  const zeroCircle = { type: 'circle', center: { x: 50, y: 50 }, radius: 0 };
+  const zeroEllipseX = { type: 'ellipse', center: { x: 50, y: 50 }, radiusX: 0, radiusY: 10 };
+  const zeroEllipseY = { type: 'ellipse', center: { x: 50, y: 50 }, radiusX: 10, radiusY: 0 };
+
+  for (const shape of [negativeInset, zeroCircle, zeroEllipseX, zeroEllipseY]) {
+    const norm = normalizeResolvedClipShape(shape);
+    assert.notEqual(norm, null, 'degenerate shapes must not drop to rect-only full paint');
+    assert.equal(clipShapeCoveragePx(shape, 50, 50), 0, 'center paints nothing');
+    assert.equal(clipShapeCoveragePx(shape, 60, 60), 0);
+    assert.equal(clipShapeCoveragePx(shape, 0, 0), 0);
+    assert.equal(clipShapeCoveragePx(shape, 1000, 1000), 0);
+  }
+
+  // Fields carry the clip bit (empty shape is a real shape), and the
+  // batcher interns exactly one shared empty row for all four forms.
+  for (const shape of [negativeInset, zeroCircle, zeroEllipseX, zeroEllipseY]) {
+    const fields = createInstanceFields(boxSpec({ resolvedClipPath: shape }));
+    assert.equal(fields.aParams[3] & CLIP, CLIP, 'degenerate shape is clipped, never full-box');
+  }
+  const b = new RenderBatcher();
+  const idx0 = b.push(boxSpec({ resolvedClipPath: negativeInset }));
+  const idx1 = b.push(boxSpec({ rect: [200, 10, 40, 40], resolvedClipPath: zeroCircle }));
+  const built = b.build();
+  assert.equal(built.clipTable.shapeCount, 1, 'all degenerate forms share the single empty row');
+  assert.equal(paramsAt(built.instances, idx0)[3] & CLIP, CLIP);
+  assert.equal(paramsAt(built.instances, idx1)[3] & CLIP, CLIP);
+  assert.equal(paramsAt(built.instances, idx0)[2], paramsAt(built.instances, idx1)[2]);
+
+  // GLSL circle branch shares the CPU empty semantics.
+  assert.ok(MAIN_FRAGMENT_SHADER.includes('if (c.z <= 0.0) return 0.0;'), 'shader zero-radius circle discards');
+});
+
+// M788 R2 (rev-m788-r1 P2-1): the renderer legacy-plan repack threads the
+// nearest ancestor resolved shape onto plain descendants (paint order =
+// tree pre-order), so the owner+descendant probe clips both instances.
+test('M788 R2 P2-1: repacked plan clips descendant, disjoint sibling stays plain', () => {
+  const gl = createMockGL2();
+  const r = createWebGL2Renderer({ gl, width: 800, height: 600 });
+  const owner = {
+    kind: RENDER_KIND.BOX, role: 'background', nodeId: 1, rect: [10, 10, 100, 100],
+    color: [1, 0, 0, 1], extra: [0, 0, 0, 0], flags: 0,
+    clipPath: { type: 'polygon', fillRule: 'nonzero', points: [{ x: 0, y: 0 }, { x: 1, y: 0 }, { x: 0, y: 1 }] },
+    resolvedClipPath: TRIANGLE, clipBox: { x: 10, y: 10, w: 100, h: 100 },
+  };
+  const descendant = {
+    kind: RENDER_KIND.BOX, role: 'background', nodeId: 2, rect: [20, 20, 50, 50],
+    color: [0, 1, 0, 1], extra: [0, 0, 0, 0], flags: 0,
+  };
+  const sibling = {
+    kind: RENDER_KIND.BOX, role: 'background', nodeId: 3, rect: [500, 500, 50, 50],
+    color: [0, 0, 1, 1], extra: [0, 0, 0, 0], flags: 0,
+  };
+  const items = [owner, descendant, sibling];
+  const packedBuffer = new Float32Array(items.length * INSTANCE_STRIDE_FLOATS);
+  for (let i = 0; i < items.length; i += 1) writeRenderInstance(packedBuffer, i, items[i]);
+  const packed = { buffer: packedBuffer, instanceCount: items.length };
+  const plan = {
+    items, count: items.length, instances: packedBuffer, clipTable: undefined,
+    viewport: { width: 800, height: 600, scrollX: 0, scrollY: 0, dpr: 1 },
+  };
+  r.beginFrame({ plan, packed, viewport: plan.viewport });
+  const stats = r.drawPlan(plan, packed, { viewport: plan.viewport });
+  r.endFrame();
+
+  assert.equal(stats.clippedInstances, 2, 'owner + descendant clip; disjoint sibling does not');
+  assert.equal(stats.instanceCount, 3);
+  const draw = gl.state.draws.find((d) => d.type === 'drawArraysInstanced');
+  assert.ok(draw, 'draw issued');
+  for (let i = 0; i < 2; i += 1) {
+    const aParams = fetchInstancedAttribute(draw, LOC.aParams, i);
+    assert.equal(Math.round(aParams[3]) & CLIP, CLIP, `instance ${i} carries CLIP_PATH`);
+    assert.equal(Math.round(aParams[2]), 0, `instance ${i} auxHandle is the ancestor row`);
+  }
+  const siblingParams = fetchInstancedAttribute(draw, LOC.aParams, 2);
+  assert.equal(Math.round(siblingParams[3]) & CLIP, 0, 'disjoint sibling outside the clip rect stays unclipped');
+});
+
+// M788 R2 P2-1 rail: an item's own resolved shape replaces the inherited
+// ancestor shape (nearest wins; nested intersection is the documented
+// multi-clip follow-up), and shadow copies of a clipped owner clip too.
+test('M788 R2 P2-1: own shape replaces inherited, shadow copies inherit', () => {
+  const gl = createMockGL2();
+  const r = createWebGL2Renderer({ gl, width: 800, height: 600 });
+  const owner = {
+    kind: RENDER_KIND.BOX, role: 'background', nodeId: 1, rect: [10, 10, 100, 100],
+    color: [1, 0, 0, 1], extra: [0, 0, 0, 0], flags: 0,
+    resolvedClipPath: TRIANGLE, clipBox: { x: 10, y: 10, w: 100, h: 100 },
+  };
+  const child = {
+    kind: RENDER_KIND.BOX, role: 'background', nodeId: 2, rect: [20, 20, 50, 50],
+    color: [0, 1, 0, 1], extra: [0, 0, 0, 0], flags: 0,
+    resolvedClipPath: { type: 'circle', center: { x: 45, y: 45 }, radius: 20 },
+    clipBox: { x: 20, y: 20, w: 50, h: 50 },
+  };
+  const items = [owner, child];
+  const packedBuffer = new Float32Array(items.length * INSTANCE_STRIDE_FLOATS);
+  for (let i = 0; i < items.length; i += 1) writeRenderInstance(packedBuffer, i, items[i]);
+  const packed = { buffer: packedBuffer, instanceCount: items.length };
+  const plan = {
+    items, count: items.length, instances: packedBuffer, clipTable: undefined,
+    viewport: { width: 800, height: 600, scrollX: 0, scrollY: 0, dpr: 1 },
+  };
+  r.beginFrame({ plan, packed, viewport: plan.viewport });
+  const stats = r.drawPlan(plan, packed, { viewport: plan.viewport });
+  r.endFrame();
+
+  assert.equal(stats.clippedInstances, 2, 'both shapes paint clipped');
+  const draw = gl.state.draws.find((d) => d.type === 'drawArraysInstanced');
+  const a0 = fetchInstancedAttribute(draw, LOC.aParams, 0);
+  const a1 = fetchInstancedAttribute(draw, LOC.aParams, 1);
+  assert.equal(Math.round(a0[3]) & CLIP, CLIP);
+  assert.equal(Math.round(a1[3]) & CLIP, CLIP);
+  assert.notEqual(Math.round(a0[2]), Math.round(a1[2]), 'child keeps its own (nearest) shape row');
+});

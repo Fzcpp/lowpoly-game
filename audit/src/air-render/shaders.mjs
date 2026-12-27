@@ -398,6 +398,7 @@ export const MAIN_FRAGMENT_SHADER = [
   '  }',
   '  if (shapeKind == CLIP_KIND_CIRCLE) {',
   '    vec4 c = texelFetch(uClipTable, ivec2(1, slot), 0);',
+  '    if (c.z <= 0.0) return 0.0;',
   '    return clamp(0.5 - (length(p - c.xy) - c.z) * uDpr, 0.0, 1.0);',
   '  }',
   '  if (shapeKind == CLIP_KIND_ELLIPSE) {',
