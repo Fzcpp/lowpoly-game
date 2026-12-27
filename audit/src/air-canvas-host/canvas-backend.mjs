@@ -130,6 +130,28 @@
 //   the raw context, and when two backends share one raw context an
 //   enhanceContext owner upgrades the shared tracking state (seeded from
 //   the host) for every owner, surfaced truthfully via getStats().
+// - globalAlpha / color alpha composition (M1048): effective alpha is
+//   globalAlpha * colorAlpha applied exactly ONCE. fillStyle/strokeStyle
+//   (rgba() strings included) forward VERBATIM and the validated
+//   globalAlpha writes through unchanged, so the host composites the
+//   product a single time (rgba(...,0.35) at globalAlpha=0.5 reaches the
+//   host as 0.35 x 0.5 = 0.175; no backend pass rewrites the color string
+//   or multiplies again). Enhanced writes ignore NaN/Infinity/<0/>1
+//   (previous value retained, never clamped, NaN never reaches the
+//   host); globalAlpha=0 forwards so the host draws fully transparent.
+//   save/restore rolls host globalAlpha back to the pre-save value (M1048
+//   write-back, same pattern as shadow/smoothing M980/M1016) so tracked
+//   and host state agree even on hosts without a save stack — the count-
+//   door countdown ring paints per-frame inside save/restore, so a stale
+//   host alpha here is the M937 brighter-than-Chrome symptom. Readback of
+//   globalAlpha answers the tracked value (never the host's).
+// - Plain wrapper (enhanceContext off, the boot default): the Proxy is a
+//   pure pass-through — globalAlpha/fillStyle/strokeStyle writes reach the
+//   host verbatim and readbacks answer the host state, so alpha
+//   composition is the host's single application. The spec-ignore rule
+//   then belongs to the host; a host that stores raw writes (NaN, 2, -1)
+//   is a host-fidelity divergence (pinned by M1048), not something the
+//   plain wrapper may silently fix without changing its contract.
 // - WebGL2 context identity (M988): only the designated primary/screen
 //   canvas (screenCanvas option/env, or host.getScreenCanvas()) — or, with
 //   no designator, a connected canvas / first live binding — receives the
@@ -870,6 +892,14 @@ function registerWrappedOwner(context, owner) {
           // M1016: same write-back for imageSmoothingEnabled so the host
           // readback (which wins over tracked) also rolls back.
           try { context.imageSmoothingEnabled = state.smoothing; } catch { /* tracked value still answers */ }
+          // M1048: same write-back for globalAlpha so the host (which
+          // applies globalAlpha * colorAlpha once) rolls back to the
+          // pre-save value even on hosts without a save stack. The
+          // tracked value was validated on write (finite, in [0, 1]) and
+          // the snapshot predates any later invalid write, so exactly
+          // one validated value reaches the host; guarded like the
+          // shadow/smoothing write-backs above.
+          try { context.globalAlpha = state.alpha; } catch { /* tracked value still answers */ }
         }
         return result;
       };
