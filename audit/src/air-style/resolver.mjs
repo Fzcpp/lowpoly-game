@@ -17,9 +17,12 @@
  * (b/strong/h1..h6/th), heading font sizes and margins, monospace font-family
  * (kbd/code/pre/samp), and basic margins (p/headings/ul/ol/pre/blockquote/
  * figure/dl/dd/hr). Inherited properties: color, font-size, font-weight,
- * font-family, line-height, letter-spacing, text-align, white-space,
+ * font-family, font-style, line-height, letter-spacing, text-align, white-space,
  * text-transform, visibility, pointer-events, text-shadow,
- * font-variant-numeric, text-stroke-width, text-stroke-color.
+ * font-variant-numeric, text-stroke-width, text-stroke-color. There is no
+ * FONT_STYLE StyleRecord slot (stride is frozen at 80 words); the computed
+ * font-style ('normal' | 'italic' | 'oblique') is exposed additively as
+ * `getBoxExtras().fontStyle` (`oblique <angle>` normalizes to 'oblique').
  *
  * Unit ruling: `em` resolves against the parent font size, `rem` against the
  * root element font size (16px when unset); `%` / `vw` / `vh` stay as UNIT
@@ -111,6 +114,7 @@
  *         filter: FilterFunction[],   // parsed function chain; [] for none/invalid/unset
  *         backdropFilter: FilterFunction[], // parsed function chain; [] for none/invalid/unset
  *         fontVariantNumeric: string[], // validated keywords; ['normal'] default, inherited
+ *         fontStyle: string,          // 'normal' | 'italic' | 'oblique'; default 'normal', inherited
  *         animation: string|null,     // winning `animation` declaration verbatim; null when unset
  *         transition: string|null,    // winning `transition` declaration verbatim; null when unset
  *         textStroke?: { width: number, color: {r,g,b,a} }, // emitted only when effective
@@ -231,6 +235,7 @@ import {
   parseCssContent,
   parseFilterList,
   parseFlexBasis,
+  parseFontStyle,
   parseFontVariantNumeric,
   parseGradient,
   parseGridAutoFlow,
@@ -252,6 +257,7 @@ const INHERITED_PROPS = Object.freeze([
   'font-size',
   'font-weight',
   'font-family',
+  'font-style',
   'line-height',
   'letter-spacing',
   'text-align',
@@ -446,6 +452,9 @@ export const UA_DEFAULT_RULES = Object.freeze([
   freezeUaRule('h5', { 'font-size': '0.83em', margin: '1.3861em 0' }),
   freezeUaRule('h6', { 'font-size': '0.67em', margin: '1.5611em 0' }),
   freezeUaRule('kbd, code, pre, samp, tt', { 'font-family': 'monospace' }),
+  freezeUaRule('em, i', { 'font-style': 'italic' }),
+  freezeUaRule('small', { 'font-size': 'smaller' }),
+  freezeUaRule('sub, sup', { 'font-size': 'smaller', 'line-height': 'normal' }),
   freezeUaRule('pre', { 'white-space': 'pre' }),
   // `body`/`html` default to display:block only; the browser's 8px body margin is
   // intentionally omitted so existing layout fixtures keep their elements at (0, 0).
@@ -1015,7 +1024,11 @@ function cleanMatrix(m) {
 /**
  * Parse a CSS transform list into a 2D affine matrix `[a, b, c, d, tx, ty]`.
  * Supports translate/translateX/translateY, scale/scaleX/scaleY, rotate,
- * skew/skewX/skewY, matrix. Returns null for `none` or malformed input.
+ * skew/skewX/skewY, matrix, plus the exact 2D projections translateZ
+ * (identity), scaleZ (identity) and rotateZ (== rotate). True 3D functions
+ * (rotateX/rotateY, matrix3d, translate3d/scale3d, perspective) return null
+ * because the frozen 2D matrix shape cannot represent them. Returns null for
+ * `none` or malformed input.
  *
  * @param {string} text
  * @param {{parentFontSize?:number, rootFontSize?:number, viewport?:{width:number,height:number}}} [ctx]
@@ -1052,25 +1065,35 @@ export function parseTransform(text, ctx = {}) {
     consumed += 1;
     const args = argsRaw.split(',').map((a) => a.trim()).filter((a) => a !== '');
     let m;
-    if (fn === 'translate' || fn === 'translatex' || fn === 'translatey') {
+    if (fn === 'translate' || fn === 'translatex' || fn === 'translatey' || fn === 'translatez') {
       if (fn === 'translate') {
         if (args.length < 1 || args.length > 2) return null;
       } else if (args.length !== 1) return null;
-      const txRaw = fn === 'translatey' ? '0' : args[0];
-      const tyRaw = fn === 'translatex' ? '0' : (args.length > 1 ? args[1] : '0');
-      const tx = parseTransformLength(txRaw, parentFontSize, rootFontSize, viewport, viewport.width);
-      const ty = parseTransformLength(tyRaw, parentFontSize, rootFontSize, viewport, viewport.height);
-      if (tx === null || ty === null) return null;
-      m = [1, 0, 0, 1, tx, ty];
-    } else if (fn === 'scale' || fn === 'scalex' || fn === 'scaley') {
+      if (fn === 'translatez') {
+        if (parseTransformLength(args[0], parentFontSize, rootFontSize, viewport, viewport.width) === null) return null;
+        m = identityMatrix();
+      } else {
+        const txRaw = fn === 'translatey' ? '0' : args[0];
+        const tyRaw = fn === 'translatex' ? '0' : (args.length > 1 ? args[1] : '0');
+        const tx = parseTransformLength(txRaw, parentFontSize, rootFontSize, viewport, viewport.width);
+        const ty = parseTransformLength(tyRaw, parentFontSize, rootFontSize, viewport, viewport.height);
+        if (tx === null || ty === null) return null;
+        m = [1, 0, 0, 1, tx, ty];
+      }
+    } else if (fn === 'scale' || fn === 'scalex' || fn === 'scaley' || fn === 'scalez') {
       if (fn === 'scale') {
         if (args.length < 1 || args.length > 2) return null;
       } else if (args.length !== 1) return null;
-      const sx = parseScaleFactor(fn === 'scaley' ? '1' : args[0]);
-      const sy = parseScaleFactor(fn === 'scalex' ? '1' : (args.length > 1 ? args[1] : args[0]));
-      if (sx === null || sy === null) return null;
-      m = [sx, 0, 0, sy, 0, 0];
-    } else if (fn === 'rotate') {
+      if (fn === 'scalez') {
+        if (parseScaleFactor(args[0]) === null) return null;
+        m = identityMatrix();
+      } else {
+        const sx = parseScaleFactor(fn === 'scaley' ? '1' : args[0]);
+        const sy = parseScaleFactor(fn === 'scalex' ? '1' : (args.length > 1 ? args[1] : args[0]));
+        if (sx === null || sy === null) return null;
+        m = [sx, 0, 0, sy, 0, 0];
+      }
+    } else if (fn === 'rotate' || fn === 'rotatez') {
       if (args.length !== 1) return null;
       const deg = parseAngleDegrees(args[0]);
       if (deg === null) return null;
@@ -1187,6 +1210,7 @@ const BOX_EXTRAS_PROPS = Object.freeze([
   'filter',
   'backdrop-filter',
   'font-variant-numeric',
+  'font-style',
   'animation',
   'transition',
 ]);
@@ -1316,6 +1340,7 @@ function isValidSideTableValue(prop, value, filterOpts) {
     return parseFilterList(text, filterOpts || {}) !== null;
   }
   if (prop === 'font-variant-numeric') return parseFontVariantNumeric(text) !== null;
+  if (prop === 'font-style') return parseFontStyle(text) !== null;
   if (prop === 'animation' || prop === 'transition') return true;
   if (MARGIN_LONGHAND_SET.has(prop)) return isValidMarginValue(text, filterOpts);
   if (prop === 'content') return parseCssContent(text) !== null;
@@ -1528,6 +1553,12 @@ function buildBoxExtras(effective, declared, fontSize, rootFontSize, viewport, c
     const parsed = parseFontVariantNumeric(fvnRaw);
     if (parsed !== null) fontVariantNumeric = parsed;
   }
+  const fontStyleRaw = effective.get('font-style');
+  let fontStyle = 'normal';
+  if (fontStyleRaw !== undefined) {
+    const parsedStyle = parseFontStyle(fontStyleRaw);
+    if (parsedStyle !== null) fontStyle = parsedStyle;
+  }
   const animationRaw = effective.get('animation');
   const transitionRaw = effective.get('transition');
   const extras = {
@@ -1537,6 +1568,7 @@ function buildBoxExtras(effective, declared, fontSize, rootFontSize, viewport, c
     filter,
     backdropFilter,
     fontVariantNumeric,
+    fontStyle,
     animation: animationRaw === undefined ? null : animationRaw,
     transition: transitionRaw === undefined ? null : transitionRaw,
   };
@@ -2415,7 +2447,8 @@ export class StyleResolver {
    * Read the box-extras side record of a resolved node (or of its resolved
    * pseudo-element when `pseudoElement` is given). Covers `object-fit`,
    * `object-position`, structured `clip-path`, parsed `filter` /
-   * `backdrop-filter` function chains, `font-variant-numeric` keywords,
+   * `backdrop-filter` function chains, `font-variant-numeric` keywords, the
+   * inherited computed `font-style`,
    * `text-stroke` / `-webkit-text-stroke` (width/color, inherited) and the
    * verbatim `animation` / `transition` declarations. Returns null when the
    * node is not resolved, is not an element, was dropped from the cache, or

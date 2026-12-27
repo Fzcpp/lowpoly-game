@@ -1092,10 +1092,12 @@ function expandFont(value) {
   if (lineHeight) out['line-height'] = lineHeight;
   if (prefix) {
     const tokens = splitValueTokens(prefix);
-    for (const tok of tokens) {
+    for (let ti = 0; ti < tokens.length; ti += 1) {
+      const tok = tokens[ti];
       const low = tok.toLowerCase();
       if (low === 'italic' || low === 'oblique') {
         out['font-style'] = low;
+        if (low === 'oblique' && ti + 1 < tokens.length && parseAngleDegrees(tokens[ti + 1]) !== null) ti += 1;
       } else if (low === 'bold' || low === 'bolder' || low === 'lighter') {
         out['font-weight'] = low;
       } else if (/^[1-9]00$/.test(low)) {
@@ -1624,6 +1626,24 @@ function parseDirectionDegrees(text) {
     case 'to left top': return 315;
     default: return null;
   }
+}
+
+/**
+ * Parse a CSS `font-style` value into 'normal' | 'italic' | 'oblique'.
+ * `oblique <angle>` normalizes to 'oblique' (the angle has no slot yet);
+ * an oblique angle range and any other value yield null.
+ *
+ * @param {string} text
+ * @returns {string|null}
+ */
+export function parseFontStyle(text) {
+  if (typeof text !== 'string') return null;
+  const tokens = text.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  if (tokens.length === 1) {
+    return tokens[0] === 'normal' || tokens[0] === 'italic' || tokens[0] === 'oblique' ? tokens[0] : null;
+  }
+  if (tokens.length === 2 && tokens[0] === 'oblique' && parseAngleDegrees(tokens[1]) !== null) return 'oblique';
+  return null;
 }
 
 const GRID_MATH_FUNCTIONS = new Set(['calc', 'clamp', 'min', 'max']);
