@@ -521,12 +521,25 @@ export function createAirWebHost(options = {}) {
   const computedCssTexts = Array.isArray(options.cssTexts)
     ? options.cssTexts
     : (Array.isArray(env.cssTexts) ? env.cssTexts : []);
+  // M991: lazy computed-style hooks. `getComputedStyleResolver` supplies a
+  // borrowed resolver that only exists after host creation (boot's assembly
+  // resolver); `getComputedCssTexts` supplies fetched stylesheet texts
+  // (boot's ordered cssTexts, link sheets included) that arrive after the
+  // initial fetch. Both are re-polled by the service on every resolve.
+  const lazyComputedResolver = typeof options.getComputedStyleResolver === 'function'
+    ? options.getComputedStyleResolver
+    : (typeof env.getComputedStyleResolver === 'function' ? env.getComputedStyleResolver : null);
+  const lazyComputedCssTexts = typeof options.getComputedCssTexts === 'function'
+    ? options.getComputedCssTexts
+    : (typeof env.getComputedCssTexts === 'function' ? env.getComputedCssTexts : null);
   const computedStyleService = createComputedStyleService({
     doc,
     getViewport: getViewportCopy,
     resolver: borrowedStyleResolver,
     mapNode: borrowedNodeMapper,
     cssTexts: computedCssTexts,
+    getResolver: lazyComputedResolver,
+    getCssTexts: lazyComputedCssTexts,
     uaDefaults: options.uaDefaults,
   });
   function hostGetComputedStyle(element, pseudoElement) {

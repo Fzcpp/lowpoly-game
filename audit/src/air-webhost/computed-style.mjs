@@ -47,6 +47,16 @@
  * assembly node so selector matching, inheritance and pseudo states reflect
  * the rendered cascade exactly.
  *
+ * External stylesheets (M991): games that load all of their CSS through
+ * `<link rel="stylesheet">` elements never carry it in `<style>` texts, so
+ * the owned resolver also collects fetched link texts — interleaved with
+ * `<style>` texts in document order, each wrapped in its `media` attribute
+ * query when present — from the link element's own sheet/text carrier or
+ * from injected `options.cssTexts` / `options.linkedStylesheets` entries
+ * keyed by href. Media queries (attribute and `@media` alike) re-evaluate
+ * against the live viewport on every resolve, so a viewport change flips
+ * gated rules with no rule rebuild.
+ *
  * Pure JS: no host globals, no dynamic code generation and no host builtin
  * imports are used in this module.
  */
@@ -683,6 +693,90 @@ function formatMatrix(matrix) {
   return `matrix(${matrix.map(fmtNum).join(', ')})`;
 }
 
+function safeElementAttr(el, name) {
+  try {
+    if (el && typeof el.getAttribute === 'function') {
+      const value = el.getAttribute(name);
+      return value === null || value === undefined ? null : String(value);
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+// Text of one linked stylesheet element, from whichever carrier the host
+// populated: an accessor-owned `sheet.cssText` / `sheet.text`, a
+// `cssText`/`_cssText`/`sheetText` own field, or the resource text the
+// document stashes alongside the link. Returns '' when the stylesheet was
+// never fetched (the caller then consults injected cssTexts keyed by href).
+function linkedSheetText(el) {
+  if (!el || typeof el !== 'object') return '';
+  try {
+    const sheet = el.sheet;
+    if (sheet && typeof sheet === 'object') {
+      if (typeof sheet.cssText === 'string' && sheet.cssText.trim()) return sheet.cssText;
+      if (typeof sheet.text === 'string' && sheet.text.trim()) return sheet.text;
+      if (typeof sheet._cssText === 'string' && sheet._cssText.trim()) return sheet._cssText;
+      if (Array.isArray(sheet.cssRules)) {
+        const text = sheet.cssRules
+          .map((rule) => (rule && typeof rule.cssText === 'string' ? rule.cssText : ''))
+          .filter(Boolean)
+          .join('\n');
+        if (text.trim()) return text;
+      }
+    }
+  } catch {
+    // fall through to the element-level carriers below
+  }
+  for (const key of ['cssText', '_cssText', 'sheetText', '_sheetText', 'resourceText', '_resourceText']) {
+    try {
+      const value = el[key];
+      if (typeof value === 'string' && value.trim()) return value;
+    } catch {
+      // hostile getter: try the next carrier
+    }
+  }
+  return '';
+}
+
+function linkedSheetMedia(el) {
+  const media = safeElementAttr(el, 'media');
+  return media !== null && media.trim() !== '' ? media.trim() : null;
+}
+
+function isStylesheetLink(el) {
+  const rel = safeElementAttr(el, 'rel');
+  if (rel === null) return false;
+  return rel.toLowerCase().split(/\s+/).filter(Boolean).includes('stylesheet');
+}
+
+// Wrap one stylesheet text in its `media` attribute query (when present) so
+// the compiler attaches the query to every rule it produces; the resolver
+// then re-evaluates it against the live viewport on every resolve. Nested
+// `@media` blocks inside the text combine with the attribute query in the
+// compiler.
+function wrapSheetTextWithMedia(text, media) {
+  if (typeof text !== 'string' || !text.trim()) return text;
+  const query = typeof media === 'string' ? media.trim() : '';
+  if (!query) return text;
+  return `@media ${query} {\n${text}\n}`;
+}
+
+// Flatten one injected linked-stylesheet entry to its CSS text (media
+// wrapped). Entries are either bare strings or
+// `{ href?, url?, media?, text|cssText }` records (the shape boot's CSS
+// source collection produces). Non-string / textless entries yield ''.
+function linkedEntryText(entry) {
+  if (typeof entry === 'string') return entry.trim() ? entry : '';
+  if (!entry || typeof entry !== 'object') return '';
+  const raw = typeof entry.text === 'string' && entry.text.trim()
+    ? entry.text
+    : (typeof entry.cssText === 'string' ? entry.cssText : '');
+  if (!raw.trim()) return '';
+  return wrapSheetTextWithMedia(raw, entry.media);
+}
+
 function collectDocumentStyleTexts(doc) {
   const out = [];
   if (!doc || typeof doc.querySelectorAll !== 'function') return out;
@@ -697,6 +791,100 @@ function collectDocumentStyleTexts(doc) {
     if (text.trim()) out.push(text);
   }
   return out;
+}
+
+// Document-order stylesheet texts for the owned resolver: `<style>` element
+// texts and fetched `<link rel="stylesheet">` texts interleaved in document
+// order (cascade order matters when both target the same element). A link
+// contributes its own sheet text when available; otherwise the injected
+// `linkedTexts` entry keyed by its href/url. A link whose text is nowhere
+// available contributes nothing — the resolver then falls back to UA and
+// inline values for its rules, exactly as before this collection existed.
+function collectDocumentStylesheetTexts(doc, linkedTexts) {
+  const out = [];
+  if (!doc || typeof doc.querySelectorAll !== 'function') return out;
+  const injected = Array.isArray(linkedTexts) ? linkedTexts : [];
+  const injectedByKey = new Map();
+  for (const entry of injected) {
+    if (!entry || typeof entry !== 'object') continue;
+    const raw = typeof entry.text === 'string' && entry.text.trim()
+      ? entry.text
+      : (typeof entry.cssText === 'string' ? entry.cssText : '');
+    if (!raw.trim()) continue;
+    for (const key of [entry.href, entry.url]) {
+      if (typeof key === 'string' && key.trim() !== '' && !injectedByKey.has(key)) {
+        injectedByKey.set(key, { text: raw, media: entry.media });
+      }
+    }
+  }
+  walkStyleElements(doc, (el) => {
+    const tag = el && typeof el.tagName === 'string' ? el.tagName.toLowerCase() : '';
+    if (tag === 'style') {
+      const text = typeof el.textContent === 'string' ? el.textContent : '';
+      if (text.trim()) out.push(text);
+      return;
+    }
+    if (tag !== 'link' || !isStylesheetLink(el)) return;
+    if (safeElementAttr(el, 'disabled') !== null) return;
+    const href = safeElementAttr(el, 'href');
+    const ownText = linkedSheetText(el);
+    if (ownText.trim()) {
+      out.push(wrapSheetTextWithMedia(ownText, linkedSheetMedia(el)));
+      return;
+    }
+    if (href !== null && injectedByKey.has(href)) {
+      const hit = injectedByKey.get(href);
+      // The link element's own `media` attribute gates the fetched text;
+      // fall back to the entry's media when the element carries none.
+      out.push(wrapSheetTextWithMedia(hit.text, linkedSheetMedia(el) || hit.media));
+    }
+  });
+  return out;
+}
+
+// Depth-first document-order walk over element nodes. Falls back to a
+// tag-union query when the tree shape is unavailable (a bare node without
+// childNodes), keeping <style> handling identical to the query-only path.
+function walkStyleElements(doc, visit) {
+  const root = doc && typeof doc === 'object' ? doc : null;
+  if (!root) return;
+  const seen = new Set();
+  const stack = [root];
+  let guard = 0;
+  while (stack.length && guard < 100000) {
+    guard += 1;
+    const node = stack.pop();
+    if (!node || typeof node !== 'object' || seen.has(node)) continue;
+    seen.add(node);
+    if (node.nodeType === 1) visit(node);
+    let children = null;
+    try {
+      children = node.childNodes;
+    } catch {
+      children = null;
+    }
+    if (Array.isArray(children) || ArrayBuffer.isView(children)) {
+      for (let i = children.length - 1; i >= 0; i -= 1) stack.push(children[i]);
+    }
+  }
+  if (guard >= 100000 || seen.size <= 1) {
+    // No usable tree (stub document): fall back to tag queries so <style>
+    // collection keeps working on query-only documents.
+    try {
+      for (const el of doc.querySelectorAll('style') || []) {
+        if (el && typeof el === 'object' && !seen.has(el)) visit(el);
+      }
+    } catch {
+      // best effort
+    }
+    try {
+      for (const el of doc.querySelectorAll('link') || []) {
+        if (el && typeof el === 'object' && !seen.has(el)) visit(el);
+      }
+    } catch {
+      // best effort
+    }
+  }
 }
 
 function readEffective(entry) {
@@ -1630,7 +1818,17 @@ function buildSnapshotValues(input) {
  *   node itself (bare-host mode) and the owned resolver is fed from document
  *   style elements plus `cssTexts`.
  * - `cssTexts`: extra CSS texts appended after document style elements
- *   (owned mode only).
+ *   (owned mode only). String entries join the cascade in order; record
+ *   entries (`{ href?, url?, media?, text|cssText }`) act as the fetched
+ *   text for the matching `<link>` element (document-order position and
+ *   the link's own `media` attribute win), or append at the end when no
+ *   link matches.
+ * - `linkedStylesheets`: same record entry shape, dedicated to external
+ *   link texts (merged into the owned cascade the same way `cssTexts`
+ *   records are).
+ * - `getResolver()`: optional lazy borrowed-resolver supplier, consulted
+ *   when no resolver was injected at construction (boot passes the
+ *   assembly handle's `styleResolver` once the assembly exists).
  * - `uaDefaults`: forwarded to the owned resolver (default true).
  *
  * Returned service API (the host getter hook contract):
@@ -1661,11 +1859,35 @@ export function createComputedStyleService(options = {}) {
   let borrowedResolver = options.resolver && typeof options.resolver === 'object' ? options.resolver : null;
   let nodeMapper = typeof options.mapNode === 'function' ? options.mapNode : null;
   let cssTexts = Array.isArray(options.cssTexts) ? options.cssTexts.slice() : [];
+  let linkedStylesheets = Array.isArray(options.linkedStylesheets) ? options.linkedStylesheets.slice() : [];
+  const getResolverFn = typeof options.getResolver === 'function' ? options.getResolver : null;
+  const getCssTextsFn = typeof options.getCssTexts === 'function' ? options.getCssTexts : null;
   let ownedResolver = null;
   let ownedSnapshot = '';
   let detachedResolver = null;
   let detachedMapper = null;
   let hasDetached = false;
+
+  // Lazy borrowed mode (M991): boot owns the assembly resolver only after
+  // the assembly is created, long after the webhost exists. A resolver
+  // supplied through `options.getResolver()` is adopted on first use (and
+  // re-checked when it changes identity); the owned rule set is never
+  // pushed onto a borrowed resolver.
+  function pollBorrowedResolver() {
+    if (borrowedResolver || !getResolverFn) return borrowedResolver;
+    try {
+      const supplied = getResolverFn();
+      if (supplied && typeof supplied === 'object') {
+        detachedResolver = null;
+        detachedMapper = null;
+        hasDetached = false;
+        borrowedResolver = supplied;
+      }
+    } catch {
+      // supplier failure keeps the owned fallback resolver
+    }
+    return borrowedResolver;
+  }
 
   function makeOwnedResolver() {
     const resolver = new StyleResolver({
@@ -1676,10 +1898,57 @@ export function createComputedStyleService(options = {}) {
     return resolver;
   }
 
+  // Lazily supplied cssTexts (boot fetches link sheets after host creation
+  // and publishes them on its ordered list): re-polled on every owned-mode
+  // collect so the signature check in `ensureOwnedCurrent` rebuilds the
+  // owned rule set as soon as the fetched texts land. Explicit
+  // `setCssTexts` calls replace the injected list, not the supplier.
+  let lazyCssTexts = [];
+
+  function pollLazyCssTexts() {
+    if (!getCssTextsFn) return;
+    try {
+      const supplied = getCssTextsFn();
+      if (Array.isArray(supplied)) lazyCssTexts = supplied.slice();
+    } catch {
+      // supplier failure keeps the last injected list
+    }
+  }
+
+  // Owned-mode cascade texts in effective order: document `<style>` texts
+  // and fetched `<link>` texts interleaved in document order, then any
+  // injected entries with no matching link element, then bare string
+  // `cssTexts` in their given order.
+  function collectOwnedTexts() {
+    pollLazyCssTexts();
+    const injected = cssTexts.concat(linkedStylesheets).concat(lazyCssTexts);
+    const docTexts = collectDocumentStylesheetTexts(doc, injected);
+    const docHrefs = new Set();
+    walkStyleElements(doc, (el) => {
+      if (el && typeof el.tagName === 'string' && el.tagName.toLowerCase() === 'link' && isStylesheetLink(el)) {
+        const href = safeElementAttr(el, 'href');
+        if (href !== null) docHrefs.add(href);
+      }
+    });
+    const extras = [];
+    for (const entry of injected) {
+      const text = linkedEntryText(entry);
+      if (!text) continue;
+      if (typeof entry === 'string') {
+        extras.push(text);
+        continue;
+      }
+      const href = typeof entry.href === 'string' ? entry.href : null;
+      const url = typeof entry.url === 'string' ? entry.url : null;
+      if ((href && docHrefs.has(href)) || (url && docHrefs.has(url))) continue;
+      extras.push(text);
+    }
+    return docTexts.concat(extras);
+  }
+
   function refreshOwned() {
     if (!ownedResolver) ownedResolver = new StyleResolver({ uaDefaults: options.uaDefaults !== false });
-    const docTexts = collectDocumentStyleTexts(doc);
-    const all = docTexts.concat(cssTexts.filter((t) => typeof t === 'string' && t.trim()));
+    const all = collectOwnedTexts();
     const signature = all.join('\n---\n');
     ownedSnapshot = signature;
     const compiled = compileCssTextsToRules(all);
@@ -1690,17 +1959,16 @@ export function createComputedStyleService(options = {}) {
   }
 
   function ensureOwnedCurrent() {
-    if (borrowedResolver) return borrowedResolver;
+    if (pollBorrowedResolver()) return borrowedResolver;
     if (!ownedResolver) return makeOwnedResolver();
-    const docTexts = collectDocumentStyleTexts(doc);
-    const all = docTexts.concat(cssTexts.filter((t) => typeof t === 'string' && t.trim()));
+    const all = collectOwnedTexts();
     const signature = all.join('\n---\n');
     if (signature !== ownedSnapshot) refreshOwned();
     return ownedResolver;
   }
 
   function activeResolver() {
-    if (borrowedResolver) return borrowedResolver;
+    if (pollBorrowedResolver()) return borrowedResolver;
     return ensureOwnedCurrent();
   }
 
@@ -1987,6 +2255,11 @@ export function createComputedStyleService(options = {}) {
     if (!borrowedResolver) refreshOwned();
   }
 
+  function setLinkedStylesheets(entries) {
+    linkedStylesheets = Array.isArray(entries) ? entries.slice() : [];
+    if (!borrowedResolver) refreshOwned();
+  }
+
   function attachResolver(resolver, mapper) {
     if (!resolver || typeof resolver !== 'object') return false;
     detachedResolver = borrowedResolver;
@@ -2025,6 +2298,7 @@ export function createComputedStyleService(options = {}) {
     detachedMapper = null;
     hasDetached = false;
     cssTexts = [];
+    linkedStylesheets = [];
   }
 
   if (!borrowedResolver) makeOwnedResolver();
@@ -2032,6 +2306,7 @@ export function createComputedStyleService(options = {}) {
   return {
     getComputedStyle: computeStyleFor,
     setCssTexts,
+    setLinkedStylesheets,
     refresh: () => {
       if (!borrowedResolver) refreshOwned();
     },
