@@ -133,7 +133,6 @@ const MAX_TRACKED_ENDED_NODES = 1024;
 // this cap and the oldest non-live nodes are evicted first (bounded-graph
 // backstop for retrigger loops that never disconnect).
 const MAX_TRACKED_NODES = 2048;
-const RETRIGGER_NODE_WINDOW = 32;
 // Largest frame count the plain decoder-result wrap will allocate
 // (about 12.4 hours at 48 kHz); larger results fail closed as DECODE_FAILED.
 const MAX_DECODE_WRAP_FRAMES = 2 ** 31 - 1;
@@ -1579,29 +1578,59 @@ export class AudioContextShim {
     this._nodes.delete(node);
   }
 
+  // Live set (M917 round-2): transitive reachability from seeds —
+  // the destination, nodes wired straight into it, started-not-ended
+  // one-shots, and nodes with a param-automation edge out. From a live
+  // node, reachability runs forward to its non-ended outputs (so a
+  // wired chain master->...->tail stays fully live even though only
+  // its head touches the destination) and backward to its inputs, but
+  // a backward step only crosses to an input that could still carry
+  // signal: one with no inputs, or with at least one non-ended input.
+  // A retrigger gain fed only by its ended source therefore never
+  // becomes live through the live master it feeds, and the hard-cap
+  // sweep evicts it, while an unstarted oscillator wired toward the
+  // destination stays live. Computed over the whole tracked registry
+  // once per sweep (not per node) so the sweep stays linear.
+  _liveNodeSet() {
+    const live = new Set();
+    const queue = [];
+    const mark = (node) => {
+      if (node && !live.has(node)) {
+        live.add(node);
+        queue.push(node);
+      }
+    };
+    const feedsDestination = (node) => node._connections
+      && Array.from(node._connections).some((d) => d && d._kind === 'destination');
+    for (const node of this._nodes) {
+      if (!node) continue;
+      if (node._kind === 'destination' || feedsDestination(node)) mark(node);
+      else if (node._started && !node._endedFired) mark(node);
+      else if (node._paramConnections && node._paramConnections.size > 0) mark(node);
+    }
+    for (let head = 0; head < queue.length; head += 1) {
+      const node = queue[head];
+      if (node._connections) {
+        for (const dest of node._connections) {
+          if (dest && !dest._endedFired) mark(dest);
+        }
+      }
+      if (Array.isArray(node._inputs)) {
+        for (const src of node._inputs) {
+          if (!src || src._endedFired || live.has(src)) continue;
+          const canCarry = !Array.isArray(src._inputs) || src._inputs.length === 0
+            || src._inputs.some((up) => up && !up._endedFired);
+          if (canCarry) mark(src);
+        }
+      }
+    }
+    return live;
+  }
+
   _isLiveEdgeNode(node) {
     if (!node) return false;
     if (node._kind === 'destination') return true;
-    const endedSrc = (src) => src && src._endedFired;
-    if (node._started && !node._endedFired) return true;
-    if (node._connections && node._connections.size > 0) {
-      // Outgoing edge to a live destination/consumer only; edges into an
-      // ended one-shot are not liveness.
-      const liveOut = Array.from(node._connections).some((d) => d && !endedSrc(d));
-      if (liveOut) return true;
-    }
-    if (node._paramConnections && node._paramConnections.size > 0) return true;
-    if (Array.isArray(node._inputs) && node._inputs.length > 0) {
-      const hasLiveInput = node._inputs.some(
-        (src) => src && !src._endedFired && src._started,
-      );
-      if (hasLiveInput) return true;
-      // Fed only by ended sources: non-live for cap purposes. A node with
-      // no _started flag at all (gain/filter) relies on the outgoing-edge
-      // test above; an input-only node is evictable.
-      return false;
-    }
-    return false;
+    return this._liveNodeSet().has(node);
   }
 
   _trimEndedNodes() {
@@ -1619,29 +1648,31 @@ export class AudioContextShim {
         }
       }
     }
-    // Second pass: disconnected/unreferenced nodes already untrack on
-    // disconnect. When the total breaches the hard cap, sweep every
-    // non-live node so retrigger storms that never disconnect still
-    // converge to a small live working set.
-    if (this._nodes.size <= MAX_TRACKED_NODES
-      && this._nodes.size <= RETRIGGER_NODE_WINDOW) return;
-    if (this._nodes.size > RETRIGGER_NODE_WINDOW) {
-      let excess = this._nodes.size - RETRIGGER_NODE_WINDOW;
-      for (const node of Array.from(this._nodes)) {
-        if (excess <= 0) break;
-        if (node && node._kind !== 'destination' && !this._isLiveEdgeNode(node)) {
-          this._nodes.delete(node);
-          excess -= 1;
-        }
+    // Second pass (M917): only the hard cap drives eviction of non-live
+    // nodes. A live wired chain must stay tracked whole
+    // (getNodes()/diagnostics mirror the graph), so there is no small
+    // window evicting live nodes; retrigger gains fed only by ended
+    // sources are unreachable in the live set and drop here whenever
+    // the registry actually breaches the cap.
+    if (this._nodes.size <= MAX_TRACKED_NODES) return;
+    const live = this._liveNodeSet();
+    let excess = this._nodes.size - MAX_TRACKED_NODES;
+    for (const node of Array.from(this._nodes)) {
+      if (excess <= 0) break;
+      if (node && node._kind !== 'destination' && !live.has(node)) {
+        this._nodes.delete(node);
+        excess -= 1;
       }
     }
     if (this._nodes.size > MAX_TRACKED_NODES) {
-      let excess = this._nodes.size - MAX_TRACKED_NODES;
+      // Last-resort backstop: even a registry full of live nodes must
+      // stay bounded (oldest non-destination first).
+      let over = this._nodes.size - MAX_TRACKED_NODES;
       for (const node of Array.from(this._nodes)) {
-        if (excess <= 0) break;
+        if (over <= 0) break;
         if (node && node._kind !== 'destination') {
           this._nodes.delete(node);
-          excess -= 1;
+          over -= 1;
         }
       }
     }

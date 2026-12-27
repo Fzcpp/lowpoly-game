@@ -311,15 +311,114 @@ test('M917 retrigger gains without disconnect stay bounded via cap enforcement',
     src.start(0);
     src.stop(0.01);
     // Deliberately no gain.disconnect(): cap enforcement must bound tracking.
+    // A retrigger gain fed only by its (soon-ended) source is reachable
+    // from the destination only through that ended source, so it is not
+    // part of the live set and the hard-cap sweep drops it; the live
+    // master itself stays tracked.
   }
   await flushTicks(6);
   assert.ok(
-    ctx.getNodes('gain').length <= 40,
-    'undisconnected retrigger gains must stay bounded (tracked gains='
-      + ctx.getNodes('gain').length + ')',
+    ctx.getNodes().length <= 2048,
+    'undisconnected retrigger graphs must stay bounded by the hard cap (tracked='
+      + ctx.getNodes().length + ')',
   );
   assert.ok(ctx.getNodes('gain').includes(live), 'live wired gain stays tracked');
   assert.equal(shim.diagnostics().nodesByKind.gain, 201);
+  shim.dispose();
+});
+
+test('M917 live wired gain chain stays tracked whole across a retrigger storm (round-1 P2)', async () => {
+  const { shim } = makeShim();
+  const ctx = new shim.AudioContext();
+  const buffer = ctx.createBuffer(1, 4800, 48000);
+  const master = ctx.createGain();
+  master.connect(ctx.destination);
+  // 60-gain chain master -> g0 -> ... -> g59. Only the head (master)
+  // touches the destination; every chain node must still read live via
+  // transitive reachability from that head.
+  const chain = [];
+  let prev = master;
+  for (let i = 0; i < 60; i += 1) {
+    const gain = ctx.createGain();
+    gain.gain.value = 0.5;
+    prev.connect(gain);
+    chain.push(gain);
+    prev = gain;
+  }
+  const tail = prev;
+  for (let i = 0; i < 200; i += 1) {
+    const src = ctx.createBufferSource();
+    src.buffer = buffer;
+    src.connect(master);
+    src.start(0);
+    src.stop(0.01);
+  }
+  await flushTicks(6);
+  const trackedGains = ctx.getNodes('gain');
+  assert.ok(trackedGains.includes(master), 'chain head (destination-connected) stays tracked');
+  for (const gain of chain) {
+    assert.ok(
+      trackedGains.includes(gain),
+      'every live wired chain gain stays tracked (tracked chain='
+        + chain.filter((g) => trackedGains.includes(g)).length + '/60)',
+    );
+  }
+  assert.ok(trackedGains.includes(tail), 'chain tail stays tracked');
+  const diag = shim.diagnostics();
+  assert.equal(diag.nodesByKind.gain, 61, 'cumulative gain creations preserved');
+  assert.equal(
+    diag.nodeCount,
+    trackedGains.length + ctx.getNodes('buffer-source').length
+      + ctx.getNodes('oscillator').length + 1,
+    'diagnostics nodeCount mirrors the tracked registry (incl. destination)',
+  );
+  // Reconnecting an evicted-or-live chain node re-tracks without
+  // double-counting cumulative creations.
+  tail.connect(ctx.destination);
+  assert.equal(shim.diagnostics().nodesByKind.gain, 61);
+  assert.ok(ctx.getNodes('gain').includes(tail));
+  shim.dispose();
+});
+
+test('M917 retrigger storm past the hard cap drops ended-fed gains, keeps the live chain', async () => {
+  const { shim } = makeShim();
+  const ctx = new shim.AudioContext();
+  const buffer = ctx.createBuffer(1, 4800, 48000);
+  const master = ctx.createGain();
+  master.connect(ctx.destination);
+  const chain = [];
+  let prev = master;
+  for (let i = 0; i < 60; i += 1) {
+    const gain = ctx.createGain();
+    prev.connect(gain);
+    chain.push(gain);
+    prev = gain;
+  }
+  // 2600 one-shot retriggers (each a source + gain) blow past the 2048
+  // hard cap; ended sources untrack on ended-fire, but a connect() sweep
+  // while they are still flagged ended must evict the non-live gains
+  // first and never a live chain node.
+  for (let i = 0; i < 2600; i += 1) {
+    const src = ctx.createBufferSource();
+    src.buffer = buffer;
+    const gain = ctx.createGain();
+    src.connect(gain);
+    gain.connect(master);
+    src.start(0);
+    src.stop(0.01);
+  }
+  // A connect() on the live chain triggers the trim sweep.
+  chain[59].connect(ctx.destination);
+  await flushTicks(6);
+  assert.ok(
+    ctx.getNodes().length <= 2048,
+    'registry stays bounded past the hard cap (tracked=' + ctx.getNodes().length + ')',
+  );
+  assert.ok(ctx.getNodes('gain').includes(master), 'live master stays tracked');
+  for (const gain of chain) {
+    assert.ok(ctx.getNodes('gain').includes(gain), 'live chain gain stays tracked');
+  }
+  assert.equal(shim.diagnostics().nodesByKind.gain, 2661, 'cumulative creations preserved');
   shim.dispose();
 });
 
