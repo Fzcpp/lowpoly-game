@@ -223,6 +223,87 @@ test('M750 registry throwing host release never masks stale settles and releaseA
   assert.equal(reg2.getStats().releases, 1);
 });
 
+test('M750 uploader hostile normalization on re-upload fails closed over a published entry', () => {
+  const cache = new Map([['a.png', decodedPixels()]]);
+  const doc = {
+    imageCache: cache,
+    getDecodedImage(src) { return cache.get(src) || null; },
+  };
+  const uploader = createImageResourceUploader({ textureManager: fakeManager(), doc });
+  uploader.upload('a.png');
+  assert.equal(uploader.has('a.png'), true);
+  assert.equal(uploader.resourceMap.has('a.png'), true);
+
+  const evil = {};
+  Object.defineProperty(evil, 'width', { get() { throw new Error('evil width'); } });
+  evil.height = 2;
+  evil.data = new Uint8Array(16);
+
+  // Direct upload re-upload over the published entry.
+  assert.throws(() => uploader.upload('a.png', evil), /evil width/);
+  assert.equal(uploader.has('a.png'), false, 'hostile-normalize failure must unpublish the stale entry');
+  assert.equal(uploader.resourceMap.has('a.png'), false);
+  assert.match(uploader.getError('a.png').message, /evil width/);
+
+  // Re-publish, then the same failure through syncFromDoc.
+  uploader.upload('a.png');
+  assert.equal(uploader.has('a.png'), true);
+  cache.set('a.png', evil);
+  assert.deepEqual(uploader.syncFromDoc(), []);
+  assert.equal(uploader.has('a.png'), false, 'sync hostile-normalize failure must fail closed');
+  assert.equal(uploader.resourceMap.has('a.png'), false);
+  assert.match(uploader.getError('a.png').message, /evil width/);
+
+  // Re-publish via a good cache entry, then updateImageTexture with the
+  // hostile override.
+  cache.set('a.png', decodedPixels());
+  const resource = uploader.upload('a.png');
+  assert.equal(uploader.has('a.png'), true);
+  assert.throws(() => uploader.updateImageTexture(resource.page, evil), /evil width/);
+  assert.equal(uploader.has('a.png'), false, 'updateImageTexture hostile-normalize failure must fail closed');
+  assert.equal(uploader.resourceMap.has('a.png'), false);
+  assert.match(uploader.getError('a.png').message, /evil width/);
+});
+
+test('M750 uploader manager allocation failures on re-upload fail closed over a published entry', () => {
+  let failCreate = false;
+  let failUpdate = false;
+  const manager = fakeManager({
+    createTexture() {
+      if (failCreate) throw new Error('create boom');
+      this._next += 1;
+      return this._next;
+    },
+    updateSubTexture() {
+      if (failUpdate) throw new Error('update boom');
+    },
+  });
+  const uploader = createImageResourceUploader({ textureManager: manager });
+
+  // createTexture failure on a re-upload with changed dimensions.
+  uploader.upload('a.png', { width: 2, height: 2, source: {} });
+  assert.equal(uploader.has('a.png'), true);
+  assert.equal(uploader.resourceMap.has('a.png'), true);
+  failCreate = true;
+  assert.throws(() => uploader.upload('a.png', { width: 3, height: 3, source: {} }), /create boom/);
+  assert.equal(uploader.has('a.png'), false, 'failed re-allocation must not leave the stale texture published');
+  assert.equal(uploader.resourceMap.has('a.png'), false);
+  assert.match(uploader.getError('a.png').message, /create boom/);
+  failCreate = false;
+
+  // updateSubTexture failure on an in-place pixel-data re-upload.
+  uploader.upload('b.png', decodedPixels());
+  assert.equal(uploader.has('b.png'), true);
+  failUpdate = true;
+  assert.throws(() => uploader.upload('b.png', decodedPixels()), /update boom/);
+  assert.equal(uploader.has('b.png'), false, 'failed in-place update must fail closed');
+  assert.equal(uploader.resourceMap.has('b.png'), false);
+  assert.match(uploader.getError('b.png').message, /update boom/);
+  failUpdate = false;
+
+  assert.equal(errorEntryCount(uploader.getStats().errorCodes), uploader.getStats().errors);
+});
+
 test('M750 registry explicit release propagates host throws and keeps the entry retryable', async () => {
   let failRelease = true;
   const released = [];

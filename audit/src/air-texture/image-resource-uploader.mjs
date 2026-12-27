@@ -458,6 +458,9 @@ export function createImageResourceUploader(options = {}) {
           data: normalized.data,
         });
       } catch (err) {
+        // Fail closed: a failed in-place update must not leave the stale
+        // texture published under a recorded error (P2-1).
+        failClosed(entries.get(src));
         throw recordError(src, err);
       }
       noteUpload(normalized.width * normalized.height * 4);
@@ -494,6 +497,9 @@ export function createImageResourceUploader(options = {}) {
     try {
       texId = manager.createTexture(createOptions);
     } catch (err) {
+      // Fail closed: a failed re-allocation unpublishes any previously
+      // published entry for the src so no stale quad can draw (P2-1).
+      failClosed(entries.get(src));
       throw recordError(src, err);
     }
 
@@ -749,6 +755,7 @@ export function createImageResourceUploader(options = {}) {
       } catch (err) {
         // Manager construction failure (e.g. neither textureManager nor gl
         // supplied) is recorded like every other upload failure (M750).
+        failClosed(entries.get(src));
         throw recordError(src, err);
       }
       try {
@@ -756,7 +763,10 @@ export function createImageResourceUploader(options = {}) {
       } catch (err) {
         // uploadEntry already records manager/dimension failures; anything
         // escaping it unrecorded (hostile decoded getters in normalization)
-        // fails closed and records here (M750).
+        // fails closed and records here (M750). Allocation/normalization
+        // stage failures also unpublish any previously published entry so a
+        // recorded error never coexists with a stale published texture.
+        failClosed(entries.get(src));
         if (!errors.has(src) || errors.get(src) !== err) {
           const recorded = recordError(src, err);
           if (recorded !== err) throw recorded;
@@ -843,8 +853,10 @@ export function createImageResourceUploader(options = {}) {
           const resource = uploadEntry(src, decoded, manager, 'doc');
           uploaded.push(resource.src);
         } catch (entryError) {
-          // Fail-closed per entry: record under the src (idempotent when
-          // uploadEntry already recorded it) and continue with the rest.
+          // Fail-closed per entry: unpublish any stale entry and record
+          // under the src (idempotent when uploadEntry already recorded
+          // it), then continue with the rest.
+          failClosed(entries.get(src));
           if (!errors.has(src)) recordError(src, entryError);
         }
       }
@@ -919,6 +931,7 @@ export function createImageResourceUploader(options = {}) {
       try {
         manager = ensureTextureManager();
       } catch (err) {
+        failClosed(entries.get(src));
         throw recordError(src, err);
       }
       // Force: an explicit update must re-upload even when the fingerprint is
@@ -930,6 +943,10 @@ export function createImageResourceUploader(options = {}) {
       try {
         return uploadEntry(src, decoded, manager, origin, { force: true });
       } catch (err) {
+        // Fail closed like upload(): an allocation/normalization failure
+        // unpublishes the stale entry instead of leaving it published
+        // under a recorded error.
+        failClosed(entries.get(src));
         if (!errors.has(src) || errors.get(src) !== err) {
           const recorded = recordError(src, err);
           if (recorded !== err) throw recorded;
