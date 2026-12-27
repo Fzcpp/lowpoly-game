@@ -250,17 +250,153 @@ test('stored keys shadowing Object.prototype members stay reachable via getItem/
   assert.equal(storage.getItem('toString'), 't1');
   assert.equal(storage.getItem('hasOwnProperty'), 'h1');
   assert.equal(storage.getItem('__proto__'), 'p1');
-  assert.equal(typeof storage.constructor, 'function');
-  assert.equal(typeof storage.toString, 'function');
-  assert.equal(typeof storage.hasOwnProperty, 'function');
+  // Named access resolves the stored value, not the inherited member
+  // (WHATWG named getter wins for non-built-in names).
+  assert.equal(storage.constructor, 'c1');
+  assert.equal(storage.toString, 't1');
+  assert.equal(storage.hasOwnProperty, 'h1');
+  assert.equal(storage.__proto__, 'p1');
+  assert.equal(Object.keys(storage).includes('constructor'), true);
+  assert.equal(Object.keys(storage).includes('toString'), true);
+  assert.equal(Object.keys(storage).includes('__proto__'), true);
+  assert.deepEqual(Object.getOwnPropertyDescriptor(storage, 'toString'), {
+    value: 't1', writable: true, enumerable: true, configurable: true,
+  });
   assert.equal(Object.prototype.p1, undefined);
   assert.equal({}.p1, undefined);
+  assert.equal(Object.getPrototypeOf(storage), Object.prototype);
 
   assert.equal(storage.key(0), 'constructor');
   assert.equal(storage.key(1), 'toString');
   assert.equal(storage.key(2), 'hasOwnProperty');
   assert.equal(storage.key(3), '__proto__');
   assert.equal(storage.length, 4);
+});
+
+test('named writes to inherited names (__proto__/toString/constructor) store instead of falling through to the prototype', () => {
+  const storage = createMemoryStorage();
+
+  storage.__proto__ = 'via-named';
+  assert.equal(storage.length, 1);
+  assert.equal(storage.getItem('__proto__'), 'via-named');
+  assert.equal(storage.__proto__, 'via-named');
+  assert.equal(storage.key(0), '__proto__');
+  assert.equal(Object.keys(storage).includes('__proto__'), true);
+  // The write must not have mutated the prototype chain.
+  assert.equal(Object.getPrototypeOf(storage), Object.prototype);
+  assert.equal({}.viaNamed, undefined);
+  assert.equal(Object.prototype.viaNamed, undefined);
+
+  storage.toString = 'ts-val';
+  storage.constructor = 'ctor-val';
+  storage.hasOwnProperty = 'hop-val';
+  assert.equal(storage.getItem('toString'), 'ts-val');
+  assert.equal(storage.getItem('constructor'), 'ctor-val');
+  assert.equal(storage.getItem('hasOwnProperty'), 'hop-val');
+  assert.equal(storage.toString, 'ts-val');
+  assert.equal(storage.constructor, 'ctor-val');
+  assert.equal(storage.hasOwnProperty, 'hop-val');
+  assert.equal(storage.length, 4);
+  assert.equal(Object.keys(storage).includes('toString'), true);
+  assert.equal(Object.keys(storage).includes('constructor'), true);
+
+  assert.equal(delete storage.__proto__, true);
+  assert.equal(storage.getItem('__proto__'), null);
+  assert.equal(storage.__proto__, undefined);
+  assert.equal(storage.length, 3);
+
+  // Unstored inherited names: named read is a missing key (undefined),
+  // never the inherited member or the prototype object.
+  const fresh = createMemoryStorage();
+  assert.equal(fresh.__proto__, undefined);
+  assert.equal('__proto__' in fresh, false);
+  assert.equal(Object.getOwnPropertyDescriptor(fresh, '__proto__'), undefined);
+  assert.equal(typeof fresh.toString, 'function');
+});
+
+test('Object.defineProperty routes to the named setter for stored keys', () => {
+  const storage = createMemoryStorage();
+
+  Object.defineProperty(storage, 'y', {
+    value: '2', enumerable: true, configurable: true, writable: true,
+  });
+  assert.equal(storage.getItem('y'), '2');
+  assert.equal(storage.y, '2');
+  assert.equal(storage.length, 1);
+  assert.equal(Object.keys(storage).includes('y'), true);
+  assert.deepEqual(Object.getOwnPropertyDescriptor(storage, 'y'), {
+    value: '2', writable: true, enumerable: true, configurable: true,
+  });
+  // Plain definitions stay map-backed: deletable by name like a write.
+  assert.equal(delete storage.y, true);
+  assert.equal(storage.getItem('y'), null);
+
+  Object.defineProperty(storage, '__proto__', {
+    value: 'dp-val', enumerable: true, configurable: true,
+  });
+  assert.equal(storage.getItem('__proto__'), 'dp-val');
+  assert.equal(storage.__proto__, 'dp-val');
+  assert.equal(Object.getPrototypeOf(storage), Object.prototype);
+  assert.equal(Object.keys(storage).includes('__proto__'), true);
+});
+
+test('Object.freeze/seal/preventExtensions on non-empty storage complete without Proxy-invariant errors', () => {
+  const frozen = createMemoryStorage({ alpha: '1', beta: '' });
+  assert.doesNotThrow(() => Object.freeze(frozen));
+  assert.equal(Object.isFrozen(frozen), true);
+  // Stored keys stay enumerable own properties after freezing.
+  assert.equal(Object.keys(frozen).includes('alpha'), true);
+  assert.equal(Object.keys(frozen).includes('beta'), true);
+  assert.equal(Object.getOwnPropertyDescriptor(frozen, 'alpha').value, '1');
+  assert.equal(Object.getOwnPropertyDescriptor(frozen, 'beta').value, '');
+  assert.equal(Object.getOwnPropertyDescriptor(frozen, 'alpha').configurable, false);
+  assert.equal(frozen.alpha, '1');
+  assert.equal(frozen.getItem('alpha'), '1');
+
+  // Named writes to a frozen storage are rejected (strict mode throws),
+  // exactly like writes to a frozen plain object.
+  assert.throws(() => { frozen.delta = '4'; }, TypeError);
+  assert.throws(() => { frozen.alpha = 'changed'; }, TypeError);
+  assert.equal(frozen.getItem('delta'), null);
+  assert.equal(frozen.getItem('alpha'), '1');
+
+  // The Storage methods keep operating on the backing map.
+  frozen.setItem('gamma', '3');
+  assert.equal(frozen.getItem('gamma'), '3');
+  assert.equal(frozen.length, 3);
+  assert.equal(frozen.gamma, '3');
+  // A key added via setItem after freezing is not an own property
+  // (Proxy invariant: it cannot be materialized on a non-extensible
+  // target), but a second freeze still does not throw.
+  assert.equal(Object.getOwnPropertyDescriptor(frozen, 'gamma'), undefined);
+  assert.doesNotThrow(() => Object.freeze(frozen));
+  assert.equal(Object.keys(frozen).includes('gamma'), false);
+
+  const sealed = createMemoryStorage({ one: '1' });
+  assert.doesNotThrow(() => Object.seal(sealed));
+  assert.equal(Object.isSealed(sealed), true);
+  assert.equal(Object.keys(sealed).includes('one'), true);
+  assert.equal(Object.getOwnPropertyDescriptor(sealed, 'one').value, '1');
+  // Sealing keeps properties writable.
+  sealed.one = 'changed';
+  assert.equal(sealed.getItem('one'), 'changed');
+
+  const prevented = createMemoryStorage({ two: '2' });
+  assert.doesNotThrow(() => Object.preventExtensions(prevented));
+  assert.equal(Object.isExtensible(prevented), false);
+  assert.equal(Object.keys(prevented).includes('two'), true);
+  assert.equal(Object.getOwnPropertyDescriptor(prevented, 'two').value, '2');
+
+  const frozenProto = createMemoryStorage(JSON.parse('{"__proto__":"pp","toString":"tt"}'));
+  assert.equal(frozenProto.getItem('__proto__'), 'pp');
+  assert.doesNotThrow(() => Object.freeze(frozenProto));
+  assert.equal(Object.getOwnPropertyDescriptor(frozenProto, '__proto__').value, 'pp');
+  assert.equal(Object.getOwnPropertyDescriptor(frozenProto, 'toString').value, 'tt');
+  assert.equal(Object.getPrototypeOf(frozenProto), Object.prototype);
+
+  const frozenEmpty = createMemoryStorage();
+  assert.doesNotThrow(() => Object.freeze(frozenEmpty));
+  assert.equal(Object.isFrozen(frozenEmpty), true);
 });
 
 test('enumeration surfaces stored keys with descriptors and the in operator', () => {
