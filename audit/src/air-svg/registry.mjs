@@ -502,6 +502,7 @@ export function createSvgResourceRegistry(options = {}) {
       dpr: defaultDpr,
       color: rootColorFor(node, resolveStyle),
       explicitColor: null,
+      customProps: null,
     };
   }
 
@@ -521,19 +522,36 @@ export function createSvgResourceRegistry(options = {}) {
     } else if (v.color !== null && v.color !== undefined && typeof v.color !== 'string') {
       throw new SvgRegistryError('BAD_DIMENSIONS', 'createSvgResourceRegistry: color must be a string');
     }
+    // M742: a caller-supplied `var(--x)` color is forwarded unchanged as the
+    // spec color (and hence the variant key segment); rasterize resolves it
+    // against `customProps`/ancestor scope and fails closed with
+    // SERIALIZE_FAILED when it remains unresolvable, so the key never
+    // claims a concrete color the markup did not bake.
     const color = explicitColor !== null ? explicitColor : rootColorFor(node, resolveStyle);
+    const customProps = v.customProps !== null && v.customProps !== undefined
+      ? v.customProps
+      : null;
+    if (customProps !== null
+      && !(customProps instanceof Map)
+      && (typeof customProps !== 'object' || Array.isArray(customProps))) {
+      throw new SvgRegistryError(
+        'BAD_DIMENSIONS',
+        'createSvgResourceRegistry: customProps must be an object or a Map',
+      );
+    }
     const explicitWidth = v.width !== null && v.width !== undefined;
     const explicitHeight = v.height !== null && v.height !== undefined;
     if (explicitWidth !== explicitHeight) {
       const scaled = scaleOneSided(width, height, node, explicitWidth, explicitHeight);
-      return { width: scaled.width, height: scaled.height, dpr, color, explicitColor };
+      return { width: scaled.width, height: scaled.height, dpr, color, explicitColor, customProps };
     }
-    return { width, height, dpr, color, explicitColor };
+    return { width, height, dpr, color, explicitColor, customProps };
   }
 
   function hasVariantOptions(v) {
     if (!v || typeof v !== 'object') return false;
-    return v.width != null || v.height != null || v.dpr != null || v.color != null;
+    return v.width != null || v.height != null || v.dpr != null || v.color != null
+      || v.customProps != null;
   }
 
   function removeEntry(entry) {
@@ -596,6 +614,9 @@ export function createSvgResourceRegistry(options = {}) {
       color: spec.color,
       colorExplicit: spec.explicitColor !== null && spec.explicitColor !== undefined
         ? spec.explicitColor
+        : null,
+      customProps: spec.customProps !== null && spec.customProps !== undefined
+        ? spec.customProps
         : null,
       version: state.version,
       status: 'pending',
@@ -839,6 +860,9 @@ export function createSvgResourceRegistry(options = {}) {
     } else if (spec.color) {
       rasterOptions.color = spec.color;
     }
+    if (spec.customProps !== null && spec.customProps !== undefined) {
+      rasterOptions.customProps = spec.customProps;
+    }
     return rasterOptions;
   }
 
@@ -860,6 +884,9 @@ export function createSvgResourceRegistry(options = {}) {
     entry.color = spec.color;
     entry.colorExplicit = spec.explicitColor !== null && spec.explicitColor !== undefined
       ? spec.explicitColor
+      : null;
+    entry.customProps = spec.customProps !== null && spec.customProps !== undefined
+      ? spec.customProps
       : null;
     const v = variantOptions && typeof variantOptions === 'object' ? variantOptions : {};
     const textureRef = typeof v.textureRef === 'number' && Number.isFinite(v.textureRef)
@@ -987,6 +1014,7 @@ export function createSvgResourceRegistry(options = {}) {
         dpr: entry.dpr,
         color: entry.color,
         explicitColor: entry.colorExplicit ?? null,
+        customProps: entry.customProps ?? null,
       };
       try {
         await decodeEntry(entry.node, entry, spec, variantOptions);

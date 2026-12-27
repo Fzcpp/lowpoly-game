@@ -1753,6 +1753,129 @@ function formatRecordColor(rec) {
   return `rgba(${r}, ${g}, ${b}, ${fmtNum(a)})`;
 }
 
+const CUSTOM_PROP_NAME_RE = /^--[A-Za-z0-9_-]+$/;
+
+// M742: substitute `var(--name[, fallback])` tokens whose name is defined
+// in a custom-property scope collected from inline styles (ancestors and
+// the element itself) and, when a StyleResolver entry is present, its
+// `rawCustom` map. Undefined names, cycles, malformed tokens and over-deep
+// chains keep the authored `var(...)` slice verbatim (the pre-existing
+// P2-2 contract: a standalone rasterizer applies the fallback, and
+// `bakeCurrentColor` still bakes a `currentColor` fallback). This turns
+// fruit-ninja HUD icons (`color: var(--paper)` + `stroke="currentColor"`)
+// and clash-royale gradient stops carrying `var()`/currentColor into
+// concrete paints whenever a resolver or inline scope defines the name,
+// instead of baking `currentColor` to an unresolvable `var(--paper)`.
+function resolveVarTokens(value, scope, depth = 0, active = new Set(), useFallback = false) {
+  const s = String(value ?? '');
+  if (!/var\(/i.test(s)) return s;
+  if (depth > 16) return s;
+  let out = '';
+  let i = 0;
+  while (i < s.length) {
+    const idx = s.toLowerCase().indexOf('var(', i);
+    if (idx < 0) {
+      out += s.slice(i);
+      break;
+    }
+    const prev = idx > 0 ? s[idx - 1] : '';
+    if (isCssIdentChar(prev)) {
+      out += s.slice(i, idx + 4);
+      i = idx + 4;
+      continue;
+    }
+    const open = idx + 3;
+    const close = findMatchingParen(s, open);
+    if (close < 0) {
+      out += s.slice(i);
+      break;
+    }
+    const inner = s.slice(open + 1, close);
+    const comma = indexOfTopLevelComma(inner);
+    const name = (comma < 0 ? inner : inner.slice(0, comma)).trim();
+    if (!CUSTOM_PROP_NAME_RE.test(name)) {
+      out += s.slice(i, close + 1);
+      i = close + 1;
+      continue;
+    }
+    let raw = scope && typeof scope.get === 'function' ? scope.get(name) : undefined;
+    if (raw === undefined && scope && typeof scope === 'object' && !(scope instanceof Map)) {
+      raw = scope[name];
+    }
+    out += s.slice(i, idx);
+    if (raw === undefined || raw === null || active.has(name)) {
+      // Undefined or cyclic: preserve the authored token (fallback and
+      // all) so downstream sanitizers/bakes see the pre-M742 value. The
+      // strict option-color path (`useFallback`) instead substitutes the
+      // CSS fallback, matching var() semantics for API-supplied colors.
+      if (useFallback && comma >= 0 && !active.has(name)) {
+        out += resolveVarTokens(
+          inner.slice(comma + 1).trim(), scope, depth + 1, active, useFallback,
+        );
+      } else {
+        out += s.slice(idx, close + 1);
+      }
+    } else {
+      active.add(name);
+      const sub = resolveVarTokens(
+        String(raw).trim(), scope, depth + 1, active, useFallback,
+      );
+      active.delete(name);
+      out += sub;
+    }
+    i = close + 1;
+  }
+  return out;
+}
+
+function customScopeFor(node, resolverEntry) {
+  const scope = new Map();
+  const collectFrom = (el) => {
+    let decls = [];
+    try { decls = collectInlineDecls(el); } catch { decls = []; }
+    for (const d of decls) {
+      if (d && typeof d.prop === 'string' && d.prop.startsWith('--')) {
+        scope.set(d.prop, d.value);
+      }
+    }
+  };
+  // Resolution order mirrors the cascade for inherited custom properties:
+  // ancestors first, the element itself last (its own declarations win).
+  // The resolver entry's rawCustom already reflects the fully cascaded
+  // value for this element when a StyleResolver is in play; inline-style
+  // declarations above override it for plain-object/no-resolver paths.
+  const ancestors = [];
+  const seen = new Set();
+  let cur = node && node.parentNode ? node.parentNode : null;
+  while (cur && typeof cur === 'object' && !seen.has(cur)) {
+    seen.add(cur);
+    ancestors.push(cur);
+    cur = cur.parentNode;
+  }
+  for (let i = ancestors.length - 1; i >= 0; i -= 1) collectFrom(ancestors[i]);
+  if (resolverEntry && resolverEntry.rawCustom instanceof Map) {
+    for (const [k, v] of resolverEntry.rawCustom) scope.set(String(k), String(v ?? ''));
+  }
+  collectFrom(node);
+  return scope;
+}
+
+function resolvedCustomScopeFor(node, resolveStyle) {
+  if (resolveStyle === null || resolveStyle === undefined) return null;
+  if (typeof resolveStyle === 'object' && typeof resolveStyle.resolveNode === 'function') {
+    let entry = null;
+    try { entry = readResolverEntry(resolveStyle, node); } catch { entry = null; }
+    if (entry && entry.rawCustom instanceof Map) {
+      return { entry, scope: customScopeFor(node, entry) };
+    }
+    // No cascaded entry (detached node / live bridge without an assembly
+    // entry): fall through to the inline/ancestor scope so plain inline
+    // `color: var(--x)` still resolves when --x is declared inline.
+    return { entry: null, scope: customScopeFor(node, null) };
+  }
+  return { entry: null, scope: customScopeFor(node, null) };
+}
+
 function normalizeResolved(raw) {
   if (raw === null || raw === undefined) return null;
   if (isStyleRecord(raw)) {
@@ -1776,8 +1899,20 @@ function normalizeResolved(raw) {
       if (t) out[prop] = t;
     }
   }
+  // M742: custom properties carried on a plain-object resolveStyle value
+  // (e.g. `{ '--paper': '#f3ead8', color: 'var(--paper)' }`) join the node's
+  // var() scope so the bake below resolves instead of emitting var().
+  const custom = {};
+  for (const key of Object.keys(source)) {
+    if (key.startsWith('--') && typeof source[key] === 'string') {
+      custom[key] = source[key];
+    }
+  }
+  if (Object.keys(custom).length > 0) out[CUSTOM_PROPS] = custom;
   return Object.keys(out).length > 0 ? out : null;
 }
+
+const CUSTOM_PROPS = Symbol('airSvgCustomProps');
 
 function readResolverEntry(resolver, node) {
   if (!resolver || typeof resolver !== 'object') return null;
@@ -1990,6 +2125,15 @@ function resolveStyleFor(node, resolveStyle) {
     if (cascaded && base) merged = Object.assign({}, cascaded, base);
     else if (cascaded) merged = { ...cascaded };
     else if (base) merged = base;
+    if (entry && entry.rawCustom instanceof Map && entry.rawCustom.size > 0) {
+      if (!merged) merged = {};
+      // M742: expose the cascaded custom-property scope so serializeElement
+      // can resolve var() tokens the resolver left unresolved (live bridge
+      // entries map to assembly nodes whose rawCustom holds tokens).
+      const scope = new Map();
+      for (const [k, v] of entry.rawCustom) scope.set(String(k), String(v ?? ''));
+      merged[CUSTOM_PROPS] = Object.fromEntries(scope);
+    }
     if (direct !== null) {
       if (!merged) merged = {};
       merged[RESOLVED_DIRECT_CASCADES] = direct;
@@ -2036,8 +2180,21 @@ export function rootEffectiveColor(node, options = {}) {
   try { attrs = buildAttrMap(node, ctx); } catch { attrs = new Map(); }
   const inlineColor = declValue(inlineDecls, 'color');
   const attrColor = attrs.has('color') ? attrs.get('color').value : null;
+  // M742: mirror serializeElement's var() resolution so the registry key
+  // color matches the baked root color (a resolved `var(--paper)` must not
+  // key as the literal token).
+  const varScope = customScopeFor(node, null);
+  if (resolved && resolved[CUSTOM_PROPS] && typeof resolved[CUSTOM_PROPS] === 'object') {
+    for (const [k, v] of Object.entries(resolved[CUSTOM_PROPS])) varScope.set(k, v);
+  }
+  for (const d of inlineDecls) {
+    if (d.prop.startsWith('--')) varScope.set(d.prop, d.value);
+  }
+  const resolveVarsIn = (value) => (typeof value === 'string' && /var\(/i.test(value)
+    ? resolveVarTokens(value, varScope)
+    : value);
   let ownColor = resolved && resolved.color !== undefined
-    ? normalizeColorCandidate(resolved.color)
+    ? normalizeColorCandidate(resolveVarsIn(resolved.color))
     : null;
   // M720: mirror serializeElement — an inherited-only resolver color does
   // not outrank an authored color attribute on the root.
@@ -2050,8 +2207,8 @@ export function rootEffectiveColor(node, options = {}) {
     && normalizeColorCandidate(attrColor) !== null) {
     ownColor = null;
   }
-  if (ownColor === null) ownColor = normalizeColorCandidate(inlineColor);
-  if (ownColor === null) ownColor = normalizeColorCandidate(attrColor);
+  if (ownColor === null) ownColor = normalizeColorCandidate(resolveVarsIn(inlineColor));
+  if (ownColor === null) ownColor = normalizeColorCandidate(resolveVarsIn(attrColor));
   if (ownColor === null) return '';
   if (ownColor === 'inherit' || ownColor === 'unset'
     || ownColor === 'currentcolor' || ownColor === 'initial') return '';
@@ -2212,6 +2369,25 @@ function serializeElement(node, ctx, inheritedColor, depth, ancestors, isRoot) {
   const inlineDecls = sanitizeStyleDecls(collectInlineDecls(node));
   const attrs = buildAttrMap(node, ctx);
 
+  // M742: var() scope for this element. Precedence low→high: ancestor
+  // scopes above the svg root (bootstrapped once from inline styles on the
+  // parent chain), ctx scope inherited from ancestors, resolver-entry
+  // rawCustom, inline custom declarations on this element, plain-object
+  // custom props from a function/Map resolveStyle. Unresolvable var()
+  // tokens keep their authored form (see resolveVarTokens).
+  const varScope = new Map(ctx.varScope || undefined);
+  if (resolved && resolved[CUSTOM_PROPS] && typeof resolved[CUSTOM_PROPS] === 'object') {
+    for (const [k, v] of Object.entries(resolved[CUSTOM_PROPS])) varScope.set(k, v);
+  }
+  for (const d of inlineDecls) {
+    if (d.prop.startsWith('--')) varScope.set(d.prop, d.value);
+  }
+  const resolveVarsIn = (value) => {
+    if (typeof value !== 'string' || !/var\(/i.test(value)) return typeof value === 'string' ? value : value;
+    const out = resolveVarTokens(value, varScope);
+    return out === null ? value : out;
+  };
+
   const inlineColor = declValue(inlineDecls, 'color');
   const attrColor = attrs.has('color') ? attrs.get('color').value : null;
   const rootOverride = isRoot && ctx.overrideColor !== null && ctx.overrideColor !== undefined
@@ -2226,7 +2402,7 @@ function serializeElement(node, ctx, inheritedColor, depth, ancestors, isRoot) {
     ? resolved[RESOLVED_DIRECT_CASCADES]
     : null;
   const colorFromResolver = resolved && resolved.color !== undefined
-    ? normalizeColorCandidate(resolved.color)
+    ? normalizeColorCandidate(resolveVarsIn(resolved.color))
     : null;
   const inheritedOnlyColor = colorFromResolver !== null
     && directCascades !== null
@@ -2236,8 +2412,8 @@ function serializeElement(node, ctx, inheritedColor, depth, ancestors, isRoot) {
     ? normalizeColorCandidate(rootOverride)
     : (inheritedOnlyColor ? null : colorFromResolver);
   if (rootOverride === null) {
-    if (ownColor === null) ownColor = normalizeColorCandidate(inlineColor);
-    if (ownColor === null) ownColor = normalizeColorCandidate(attrColor);
+    if (ownColor === null) ownColor = normalizeColorCandidate(resolveVarsIn(inlineColor));
+    if (ownColor === null) ownColor = normalizeColorCandidate(resolveVarsIn(attrColor));
   }
   if (ownColor !== null) {
     if (ownColor === 'inherit' || ownColor === 'unset' || ownColor === 'currentcolor') {
@@ -2261,7 +2437,7 @@ function serializeElement(node, ctx, inheritedColor, depth, ancestors, isRoot) {
       }
       if (v === null || v === undefined) continue;
       if (OPACITY_PROPS.has(prop)) {
-        const n = parseOpacityValue(v);
+        const n = parseOpacityValue(resolveVarsIn(v));
         if (n === null) continue;
         if (prop === 'opacity'
           && resolved[RECORD_NORMALIZED]
@@ -2271,7 +2447,7 @@ function serializeElement(node, ctx, inheritedColor, depth, ancestors, isRoot) {
         }
         v = fmtNum(n);
       } else {
-        const safe = sanitizeResolvedPresentationValue(prop, v);
+        const safe = sanitizeResolvedPresentationValue(prop, resolveVarsIn(v));
         if (safe === null) continue;
         if (prop === 'color' && inheritedOnlyColor) continue;
         // M720: an inherited-only cascade value must not clobber an
@@ -2303,18 +2479,31 @@ function serializeElement(node, ctx, inheritedColor, depth, ancestors, isRoot) {
   if (overrides.size > 0) {
     finalInlineDecls = finalInlineDecls.filter((d) => !overrides.has(d.prop.toLowerCase()));
   }
-  finalInlineDecls = finalInlineDecls.map((d) => (
-    BAKE_PROPS.has(d.prop.toLowerCase())
-      ? { prop: d.prop, value: bakeCurrentColor(d.value, effectiveColor), important: d.important }
-      : d
-  ));
+  finalInlineDecls = finalInlineDecls.map((d) => {
+    const propLower = d.prop.toLowerCase();
+    // M742: resolve var() in inline paint/color declarations before the
+    // currentColor bake so `fill: var(--ink)` / `fill: var(--ink, currentColor)`
+    // become concrete in standalone markup; tokens with no in-scope value
+    // keep their authored form (resolveVarTokens preserves them).
+    if (BAKE_PROPS.has(propLower)) {
+      const safeInline = sanitizeResolvedPresentationValue(propLower, resolveVarsIn(d.value));
+      if (safeInline === null) return null;
+      return { prop: d.prop, value: bakeCurrentColor(safeInline, effectiveColor), important: d.important };
+    }
+    return d;
+  }).filter((d) => d !== null);
 
   for (const propName of BAKE_PROPS) {
     const entry = attrs.get(propName);
     if (entry && !overrides.has(propName)) {
-      entry.value = bakeCurrentColor(entry.value, effectiveColor);
+      const safeAttr = sanitizeResolvedPresentationValue(propName, resolveVarsIn(entry.value));
+      if (safeAttr === null) attrs.delete(propName);
+      else entry.value = bakeCurrentColor(safeAttr, effectiveColor);
     }
   }
+  // Per-element var scope for children (custom props inherit down).
+  const prevVarScope = ctx.varScope;
+  ctx.varScope = varScope;
   for (const [prop, v] of overrides) {
     const existing = attrs.get(prop);
     if (existing) existing.value = v;
@@ -2329,6 +2518,7 @@ function serializeElement(node, ctx, inheritedColor, depth, ancestors, isRoot) {
     }
   } finally {
     ancestors.delete(node);
+    ctx.varScope = prevVarScope;
   }
 
   if (isRoot) {
@@ -2404,9 +2594,17 @@ function deriveDims(node) {
 /**
  * Serialize an <svg> VNode subtree to a standalone SVG string.
  *
+ * `var(--name)` tokens in paint/color/opacity values are substituted from
+ * the custom-property scope (resolver-entry `rawCustom`, inline ancestor /
+ * element declarations, plain-object resolveStyle custom entries, and
+ * `options.customProps`); tokens with no in-scope value keep their authored
+ * form. `options.color` / `options.overrideColor` values containing
+ * `var(...)` are resolved against that same scope before the bake and
+ * throw when they remain unresolvable.
+ *
  * @param {object} svgNode element node whose tag is `svg`
  * @param {{width?:number|string, height?:number|string, color?:string,
- *   overrideColor?:string,
+ *   overrideColor?:string, customProps?:object|Map,
  *   resolveStyle?:Function|Map|WeakMap|{resolveNode:Function}}} [options]
  *   width/height override the root size attributes (or derive from viewBox
  *   when absent everywhere); `color` seeds the inherited color used to bake
@@ -2429,41 +2627,6 @@ export function serializeSvgNode(svgNode, options = {}) {
   const width = normalizeDimOption(opts.width, 'width');
   const height = normalizeDimOption(opts.height, 'height');
 
-  let color = null;
-  if (opts.color !== null && opts.color !== undefined) {
-    if (typeof opts.color !== 'string') {
-      throw new TypeError('serializeSvgNode: color must be a string');
-    }
-    const t = opts.color.trim();
-    if (!t) throw new TypeError('serializeSvgNode: color must be a non-empty string');
-    if (isCurrentColorValue(t)) {
-      color = null;
-    } else {
-      const safeColor = sanitizeCssPaintValue(t);
-      if (safeColor === null) {
-        throw new TypeError('serializeSvgNode: color must be a safe CSS color value');
-      }
-      color = safeColor;
-    }
-  }
-
-  let overrideColor = null;
-  if (opts.overrideColor !== null && opts.overrideColor !== undefined) {
-    if (typeof opts.overrideColor !== 'string') {
-      throw new TypeError('serializeSvgNode: overrideColor must be a string');
-    }
-    const t = opts.overrideColor.trim();
-    if (!t) throw new TypeError('serializeSvgNode: overrideColor must be a non-empty string');
-    if (isCurrentColorValue(t)) {
-      throw new TypeError('serializeSvgNode: overrideColor must be a concrete CSS color value');
-    }
-    const safeOverride = sanitizeCssPaintValue(t);
-    if (safeOverride === null) {
-      throw new TypeError('serializeSvgNode: overrideColor must be a safe CSS color value');
-    }
-    overrideColor = safeOverride;
-  }
-
   const resolveStyle = opts.resolveStyle ?? null;
   if (resolveStyle !== null
     && typeof resolveStyle !== 'function'
@@ -2471,6 +2634,68 @@ export function serializeSvgNode(svgNode, options = {}) {
     throw new TypeError(
       'serializeSvgNode: resolveStyle must be a function, a Map/WeakMap, or a resolver object with resolveNode()',
     );
+  }
+
+  // M742: bootstrap the var() scope from custom properties declared on
+  // ancestors above the svg root (fruit-ninja declares `--paper` on
+  // `:root` and consumes it via `.hud-icon { color: var(--paper) }` whose
+  // computed value arrives through resolveStyle; the inline-ancestor path
+  // covers no-resolver callers). `options.customProps` (plain object or
+  // Map) then refines the scope, and resolver `rawCustom` entries refine
+  // it per element during serialization.
+  const bootScope = customScopeFor(svgNode.parentNode, null);
+  if (opts.customProps !== null && opts.customProps !== undefined) {
+    const cp = opts.customProps;
+    if (cp instanceof Map) {
+      for (const [k, v] of cp) {
+        if (typeof k === 'string' && CUSTOM_PROP_NAME_RE.test(k) && typeof v === 'string') {
+          bootScope.set(k, v);
+        }
+      }
+    } else if (typeof cp === 'object') {
+      for (const k of Object.keys(cp)) {
+        if (CUSTOM_PROP_NAME_RE.test(k) && typeof cp[k] === 'string') {
+          bootScope.set(k, cp[k]);
+        }
+      }
+    } else {
+      throw new TypeError('serializeSvgNode: customProps must be an object or a Map');
+    }
+  }
+  const resolveOptionColor = (raw, label) => {
+    if (typeof raw !== 'string') {
+      throw new TypeError(`serializeSvgNode: ${label} must be a string`);
+    }
+    const t = raw.trim();
+    if (!t) throw new TypeError(`serializeSvgNode: ${label} must be a non-empty string`);
+    const resolved = /var\(/i.test(t) ? resolveVarTokens(t, bootScope, 0, new Set(), true) : t;
+    if (/var\(/i.test(resolved)) {
+      throw new TypeError(`serializeSvgNode: ${label} must be a safe CSS color value`);
+    }
+    const safe = sanitizeCssPaintValue(resolved);
+    if (safe === null) {
+      throw new TypeError(`serializeSvgNode: ${label} must be a safe CSS color value`);
+    }
+    return safe;
+  };
+
+  let color = null;
+  if (opts.color !== null && opts.color !== undefined) {
+    const t = typeof opts.color === 'string' ? opts.color.trim() : null;
+    if (t !== null && isCurrentColorValue(t)) {
+      color = null;
+    } else {
+      color = resolveOptionColor(opts.color, 'color');
+    }
+  }
+
+  let overrideColor = null;
+  if (opts.overrideColor !== null && opts.overrideColor !== undefined) {
+    const t = typeof opts.overrideColor === 'string' ? opts.overrideColor.trim() : null;
+    if (t !== null && isCurrentColorValue(t)) {
+      throw new TypeError('serializeSvgNode: overrideColor must be a concrete CSS color value');
+    }
+    overrideColor = resolveOptionColor(opts.overrideColor, 'overrideColor');
   }
 
   const ctx = {
@@ -2481,6 +2706,7 @@ export function serializeSvgNode(svgNode, options = {}) {
     overrideColor,
     usesXlink: false,
     derived: deriveDims(svgNode),
+    varScope: bootScope,
   };
   return serializeElement(svgNode, ctx, color ?? DEFAULT_COLOR, 0, new Set(), true);
 }
