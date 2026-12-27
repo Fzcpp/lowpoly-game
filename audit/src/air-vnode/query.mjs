@@ -16,7 +16,7 @@
  * `<template>` 内容惰性（M614）：文档/祖先作用域查询跳过 template 子树，
  * 仅 template 自身作用域与其 content 视图可查到内容元素。
  */
-import { parseClassList } from './helpers.mjs';
+import { parseClassList, isAncestorFieldsetDisabled } from './helpers.mjs';
 
 export class SelectorSyntaxError extends TypeError {
   constructor(message, selector) {
@@ -42,7 +42,18 @@ function hasPseudo(el, name) {
 function isDisabled(el) {
   if (hasPseudo(el, 'disabled')) return true;
   if (el && el.disabled === true) return true;
-  return hasAttr(el, 'disabled');
+  if (hasAttr(el, 'disabled')) return true;
+  // M751: 祖先 <fieldset disabled> 继承（legend 豁免）；同 nodes 的 effective-disabled 口径。
+  if (isAncestorFieldsetDisabled(el)) return true;
+  // M751: option 在 disabled <optgroup> 内同样 :disabled（规范 effective-disabled）。
+  if (el && el._tagLower === 'option') {
+    let cur = el.parentNode;
+    while (cur && !(cur.nodeType === 1 && cur._tagLower === 'select')) {
+      if (cur.nodeType === 1 && cur._tagLower === 'optgroup' && cur._attrs && cur._attrs.has('disabled')) return true;
+      cur = cur.parentNode;
+    }
+  }
+  return false;
 }
 function isChecked(el) {
   if (hasPseudo(el, 'checked')) return true;
@@ -529,8 +540,42 @@ function matchesPseudo(el, p, scopeRoot) {
   if (p.name === 'checked') return isChecked(el);
   if (p.name === 'disabled') return isDisableable(el) && isDisabled(el);
   if (p.name === 'enabled') return isDisableable(el) && !isDisabled(el);
-  if (p.name === 'required') return hasPseudo(el, 'required') || hasAttr(el, 'required');
-  if (p.name === 'optional') return !(hasPseudo(el, 'required') || hasAttr(el, 'required'));
+  // M751: :required/:optional 只命中可校验候选族（input 非 hidden/submit/reset/
+  // button/image、textarea、select；button 不在内），:read-only/:read-write
+  // 只命中 input（非 hidden）/textarea。伪态注入（_pseudo）仍可强制命中，
+  // 与 :checked/:disabled 同口径；disabled 本身不改变 :required 归属。
+  if (p.name === 'required') {
+    if (hasPseudo(el, 'required')) return true;
+    if (!hasAttr(el, 'required')) return false;
+    const t = el._tagLower;
+    if (t === 'textarea' || t === 'select') return true;
+    if (t !== 'input') return false;
+    const it = String((el._attrs && el._attrs.get('type')) || 'text').toLowerCase();
+    return it !== 'hidden' && it !== 'submit' && it !== 'reset' && it !== 'button' && it !== 'image';
+  }
+  if (p.name === 'optional') {
+    if (hasPseudo(el, 'optional')) return true;
+    const t = el._tagLower;
+    let candidate = t === 'textarea' || t === 'select';
+    if (t === 'input') {
+      const it = String((el._attrs && el._attrs.get('type')) || 'text').toLowerCase();
+      candidate = it !== 'hidden' && it !== 'submit' && it !== 'reset' && it !== 'button' && it !== 'image';
+    }
+    if (!candidate) return false;
+    return !(hasPseudo(el, 'required') || hasAttr(el, 'required'));
+  }
+  if (p.name === 'read-only' || p.name === 'read-write') {
+    if (hasPseudo(el, p.name)) return true;
+    const t = el._tagLower;
+    let candidate = t === 'textarea';
+    if (t === 'input') {
+      const it = String((el._attrs && el._attrs.get('type')) || 'text').toLowerCase();
+      candidate = it !== 'hidden';
+    }
+    if (!candidate) return false;
+    const ro = hasAttr(el, 'readonly');
+    return p.name === 'read-only' ? ro : !ro;
+  }
   if (p.name === 'focus' || p.name === 'focus-visible') {
     if (hasPseudo(el, p.name)) return true;
     const doc = el.ownerDocument;
