@@ -176,6 +176,10 @@ function airCollectPageRules(pageArg) {
       var rule = ruleList[i];
       if (!rule || typeof rule !== 'object') continue;
       var type = typeof rule.type === 'number' ? rule.type : -1;
+      // CSSKeyframesRule (8) and CSSPageRule (6) are not element style rules:
+      // keyframe selectors (from/to/50%) and page selectors (:first) must not
+      // leak into the rule table as parse errors or bogus selectors.
+      if (type === 8 || type === 6) continue;
       var selectorText = typeof rule.selectorText === 'string' ? rule.selectorText : '';
       var hasStyle = !!(rule.style && typeof rule.style.length === 'number');
       var childRules = rule.cssRules && typeof rule.cssRules.length === 'number' ? rule.cssRules : null;
