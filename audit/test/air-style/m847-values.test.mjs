@@ -310,3 +310,75 @@ test('m847 shorthandLonghands background lists all eight longhands', () => {
     'background-clip', 'background-color',
   ]);
 });
+
+// ---------------------------------------------------------------------------
+// Review r1 regressions (rev-m847-80na P2-1 / P2-2).
+// ---------------------------------------------------------------------------
+
+test('m847 ch empty nested font/metrics falls back to outer parentFontSize', () => {
+  // P2-1: an empty nested context carries no measured advance, so the outer
+  // 0.5em fallback must win (1ch @ 20px = 10, not the 16px-default 8).
+  assert.equal(resolveLength({ value: 1, unit: 'ch' }, { parentFontSize: 20, font: {} }), 10);
+  assert.equal(resolveLength({ value: 1, unit: 'ch' }, { parentFontSize: 20, metrics: {} }), 10);
+  assert.deepEqual(evaluateCalc('calc(1ch)', { parentFontSize: 20, font: {} }), { value: 10, unit: 'px' });
+  assert.deepEqual(evaluateCalc('calc(1ch)', { parentFontSize: 20, metrics: {} }), { value: 10, unit: 'px' });
+  // A nested font size alone is not a measured advance and must not
+  // shadow the outer parentFontSize.
+  assert.equal(resolveLength({ value: 1, unit: 'ch' }, { parentFontSize: 20, font: { parentFontSize: 30 } }), 10);
+  // Throwing nested callbacks fall through to the outer fallback too.
+  assert.equal(
+    resolveLength({ value: 1, unit: 'ch' }, {
+      parentFontSize: 20,
+      font: { chAdvance: () => { throw new Error('no metrics'); } },
+    }),
+    10,
+  );
+  // Measured advances nested in font/metrics still win over the fallback.
+  assert.equal(resolveLength({ value: 3, unit: 'ch' }, { parentFontSize: 20, font: { chAdvancePx: 4 } }), 12);
+  assert.equal(resolveLength({ value: 3, unit: 'ch' }, { parentFontSize: 20, metrics: { glyphAdvancePx: 4 } }), 12);
+  assert.equal(resolveLength({ value: 2, unit: 'ch' }, { parentFontSize: 20, font: { chAdvance: () => 7 } }), 14);
+});
+
+test('m847 logicalToPhysical maps sideways writing modes', () => {
+  // P2-2: sideways-* lines are vertical (inline axis top/bottom, block axis
+  // top-to-bottom per CSS Writing Modes 4). sideways-rl starts inline at
+  // top (ltr); sideways-lr starts inline at bottom (ltr).
+  assert.equal(logicalToPhysical('margin-inline-start', { writingMode: 'sideways-rl' }), 'margin-top');
+  assert.equal(logicalToPhysical('margin-inline-end', { writingMode: 'sideways-rl' }), 'margin-bottom');
+  assert.equal(logicalToPhysical('margin-block-start', { writingMode: 'sideways-rl' }), 'margin-top');
+  assert.equal(logicalToPhysical('margin-block-end', { writingMode: 'sideways-rl' }), 'margin-bottom');
+  assert.equal(logicalToPhysical('margin-inline-start', { writingMode: 'sideways-rl', direction: 'rtl' }), 'margin-bottom');
+  assert.equal(logicalToPhysical('margin-block-start', { writingMode: 'sideways-rl', direction: 'rtl' }), 'margin-top');
+  assert.equal(logicalToPhysical('margin-inline-start', { writingMode: 'sideways-lr' }), 'margin-bottom');
+  assert.equal(logicalToPhysical('margin-inline-end', { writingMode: 'sideways-lr' }), 'margin-top');
+  assert.equal(logicalToPhysical('margin-block-start', { writingMode: 'sideways-lr' }), 'margin-top');
+  assert.equal(logicalToPhysical('margin-block-end', { writingMode: 'sideways-lr' }), 'margin-bottom');
+  assert.equal(logicalToPhysical('margin-inline-start', { writingMode: 'sideways-lr', direction: 'rtl' }), 'margin-top');
+  assert.equal(logicalToPhysical('margin-block-start', { writingMode: 'sideways-lr', direction: 'rtl' }), 'margin-top');
+  // Vertical lines keep the inline/block sizes swapped.
+  assert.equal(logicalToPhysical('inline-size', { writingMode: 'sideways-rl' }), 'height');
+  assert.equal(logicalToPhysical('block-size', { writingMode: 'sideways-lr' }), 'width');
+  assert.equal(logicalToPhysical('background-position-inline', { writingMode: 'sideways-lr' }), 'background-position-y');
+  assert.equal(logicalToPhysical('background-position-block', { writingMode: 'sideways-lr' }), 'background-position-x');
+  // Writing-mode matching is case/whitespace tolerant.
+  assert.equal(logicalToPhysical('margin-inline-start', { writingMode: ' Sideways-RL ' }), 'margin-top');
+  // Shorthand expansion flows through the same mapping.
+  assert.deepEqual(expandLogicalShorthand('margin-inline', '1px 2px', { writingMode: 'sideways-lr' }), {
+    'margin-bottom': '1px', 'margin-top': '2px',
+  });
+  assert.deepEqual(expandLogicalShorthand('margin-block', '1px 2px', { writingMode: 'sideways-rl' }), {
+    'margin-top': '1px', 'margin-bottom': '2px',
+  });
+});
+
+test('m847 logicalToPhysical rejects unknown writing modes', () => {
+  // P2-2: unknown modes must not silently resolve as vertical.
+  assert.equal(logicalToPhysical('margin-inline-start', { writingMode: 'bogus' }), null);
+  assert.equal(logicalToPhysical('margin-block-start', { writingMode: 'bogus' }), null);
+  assert.equal(logicalToPhysical('inline-size', { writingMode: 'bogus' }), null);
+  assert.equal(logicalToPhysical('margin-inline-start', { writingMode: 'inherit' }), null);
+  assert.equal(expandLogicalShorthand('margin-inline', '1px', { writingMode: 'bogus' }), null);
+  // Omitted / empty writingMode still defaults to horizontal-tb.
+  assert.equal(logicalToPhysical('margin-inline-start', {}), 'margin-left');
+  assert.equal(logicalToPhysical('margin-inline-start', { writingMode: '' }), 'margin-left');
+});

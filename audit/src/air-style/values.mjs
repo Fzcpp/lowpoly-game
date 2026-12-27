@@ -599,31 +599,36 @@ function isMathExpression(text) {
   return lower.startsWith('calc(') || lower.startsWith('clamp(') || lower.startsWith('min(') || lower.startsWith('max(');
 }
 
-function resolveChBase(ctx) {
-  if (ctx && typeof ctx === 'object') {
-    for (const key of ['chAdvancePx', 'chPx', 'chBase', 'zeroAdvancePx', 'glyphAdvancePx', 'characterAdvancePx']) {
-      const raw = ctx[key];
-      if (Number.isFinite(Number(raw)) && Number(raw) > 0) return Number(raw);
-    }
-    if (typeof ctx.chAdvance === 'function' || typeof ctx.glyphAdvance === 'function' || typeof ctx.characterAdvance === 'function') {
-      for (const fnKey of ['chAdvance', 'glyphAdvance', 'characterAdvance']) {
-        try {
-          const v = ctx[fnKey]();
-          if (Number.isFinite(Number(v)) && Number(v) > 0) return Number(v);
-        } catch {
-          // Fall through to the numeric fallback below.
-        }
+function probeMeasuredCh(ctx) {
+  if (!ctx || typeof ctx !== 'object') return null;
+  for (const key of ['chAdvancePx', 'chPx', 'chBase', 'zeroAdvancePx', 'glyphAdvancePx', 'characterAdvancePx']) {
+    const raw = ctx[key];
+    if (Number.isFinite(Number(raw)) && Number(raw) > 0) return Number(raw);
+  }
+  if (typeof ctx.chAdvance === 'function' || typeof ctx.glyphAdvance === 'function' || typeof ctx.characterAdvance === 'function') {
+    for (const fnKey of ['chAdvance', 'glyphAdvance', 'characterAdvance']) {
+      try {
+        const v = ctx[fnKey]();
+        if (Number.isFinite(Number(v)) && Number(v) > 0) return Number(v);
+      } catch {
+        // Fall through to the numeric fallback below.
       }
     }
-    if (ctx.font && typeof ctx.font === 'object') {
-      const fontBase = resolveChBase(ctx.font);
-      if (fontBase !== null) return fontBase;
-    }
-    if (ctx.metrics && typeof ctx.metrics === 'object') {
-      const metricsBase = resolveChBase(ctx.metrics);
-      if (metricsBase !== null) return metricsBase;
-    }
   }
+  if (ctx.font && typeof ctx.font === 'object') {
+    const fontBase = probeMeasuredCh(ctx.font);
+    if (fontBase !== null) return fontBase;
+  }
+  if (ctx.metrics && typeof ctx.metrics === 'object') {
+    const metricsBase = probeMeasuredCh(ctx.metrics);
+    if (metricsBase !== null) return metricsBase;
+  }
+  return null;
+}
+
+function resolveChBase(ctx) {
+  const measured = probeMeasuredCh(ctx);
+  if (measured !== null) return measured;
   const parentFontSize = ctx && Number.isFinite(Number(ctx.parentFontSize)) ? Number(ctx.parentFontSize) : 16;
   return parentFontSize * 0.5;
 }
@@ -1380,38 +1385,56 @@ export const LOGICAL_BACKGROUND_LONGHANDS = Object.freeze([
   'background-position-block', 'background-position-inline',
 ]);
 
+const LOGICAL_WRITING_MODES = new Set([
+  'horizontal-tb', 'vertical-rl', 'vertical-lr', 'sideways-rl', 'sideways-lr',
+]);
+
 /**
  * Resolve a logical property to its physical counterpart under a writing
  * context `{ writingMode, direction }` (both optional; defaults
- * `horizontal-tb` / `ltr`). Axis mapping follows CSS Logical Properties 1:
- * horizontal writing modes put the inline axis on left/right (swapped under
- * `rtl`) and the block axis on top/bottom; vertical modes put the inline
- * axis on top/bottom (swapped under `rtl` for `vertical-rl`, `lr` keeps
- * `top` first) and the block axis on right/left (`vertical-rl` starts at
- * `right`, `vertical-lr` at `left`). `sideways-rl/lr` share the inline
- * direction of `vertical-rl/lr` with the block running top-to-bottom.
- * Unknown properties (including already-physical ones) yield null.
+ * `horizontal-tb` / `ltr`). Axis mapping follows CSS Writing Modes 4:
+ * the block axis comes solely from `writing-mode` (`horizontal-tb` and
+ * `sideways-*` progress top-to-bottom; `vertical-rl` right-to-left,
+ * `vertical-lr` left-to-right) and the inline axis flips with `direction`
+ * (`horizontal-tb`: left/right; vertical lines: top/bottom, except
+ * `sideways-lr` ltr which starts at the bottom). Unknown writing modes
+ * and unknown properties (including already-physical ones) yield null.
  *
  * @param {string} prop kebab-case logical property name
  * @param {{writingMode?:string, direction?:string}} [ctx]
  * @returns {string|null}
  */
+
 export function logicalToPhysical(prop, ctx = {}) {
   if (typeof prop !== 'string') return null;
   const p = prop.trim().toLowerCase();
-  const writingMode = String(ctx && ctx.writingMode ? ctx.writingMode : 'horizontal-tb').trim().toLowerCase();
+  const writingModeRaw = String(ctx && ctx.writingMode ? ctx.writingMode : 'horizontal-tb').trim().toLowerCase();
+  if (!LOGICAL_WRITING_MODES.has(writingModeRaw)) return null;
+  const writingMode = writingModeRaw;
   const direction = String(ctx && ctx.direction ? ctx.direction : 'ltr').trim().toLowerCase();
   const rtl = direction === 'rtl';
   const vertical = writingMode !== 'horizontal-tb';
-  const verticalRl = writingMode === 'vertical-rl' || writingMode === 'sideways-rl';
   // [inline-start, inline-end, block-start, block-end] physical sides.
-  const sides = vertical
-    ? (verticalRl
-      ? (rtl ? ['bottom', 'top', 'right', 'left'] : ['top', 'bottom', 'right', 'left'])
-      : (rtl ? ['bottom', 'top', 'left', 'right'] : ['top', 'bottom', 'left', 'right']))
-    : (writingMode === 'sideways-lr'
-      ? (rtl ? ['right', 'left', 'top', 'bottom'] : ['left', 'right', 'top', 'bottom'])
-      : (rtl ? ['right', 'left', 'top', 'bottom'] : ['left', 'right', 'top', 'bottom']));
+  // Block axis comes solely from writing-mode: horizontal-tb and sideways-*
+  // progress top->bottom (sideways-* lines are vertical but glyphs stay in
+  // horizontal typographic mode, so block flow mirrors horizontal-tb);
+  // vertical-rl progresses right->left, vertical-lr left->right. Inline
+  // start flips with direction; its axis is horizontal for horizontal-tb,
+  // vertical (top-first, except sideways-lr which is bottom-first in ltr)
+  // otherwise.
+  let sides;
+  if (writingMode === 'horizontal-tb') {
+    sides = rtl ? ['right', 'left', 'top', 'bottom'] : ['left', 'right', 'top', 'bottom'];
+  } else if (writingMode === 'vertical-rl') {
+    sides = rtl ? ['bottom', 'top', 'right', 'left'] : ['top', 'bottom', 'right', 'left'];
+  } else if (writingMode === 'vertical-lr') {
+    sides = rtl ? ['bottom', 'top', 'left', 'right'] : ['top', 'bottom', 'left', 'right'];
+  } else if (writingMode === 'sideways-rl') {
+    sides = rtl ? ['bottom', 'top', 'top', 'bottom'] : ['top', 'bottom', 'top', 'bottom'];
+  } else {
+    // sideways-lr
+    sides = rtl ? ['top', 'bottom', 'top', 'bottom'] : ['bottom', 'top', 'top', 'bottom'];
+  }
   const [is, ie, bs, be] = sides;
   switch (p) {
     case 'margin-inline-start': return `margin-${is}`;
