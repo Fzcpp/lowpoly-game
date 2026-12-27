@@ -5,11 +5,13 @@
  * handles through an injected decoder (browser: an <img> or
  * createImageBitmap backed decode; Node/tests: a fake). Results are cached
  * by the serialized markup plus target size, device-pixel ratio and color,
- * so identical renders decode once. Concurrent requests for the same key
- * share one in-flight decode; failures reject with a structured
- * `SvgRasterError` and are never cached. markDirty(node) drops every entry
- * derived from that node (including in-flight slots, which then resolve
- * with a stale error instead of populating the cache).
+ * so identical renders decode once. The optional `color` option seeds the
+ * inherited color (serializeSvgNode semantics); `overrideColor` forces the
+ * root color and overrides any authored/resolved root color. Concurrent
+ * requests for the same key share one in-flight decode; failures reject with
+ * a structured `SvgRasterError` and are never cached. markDirty(node) drops
+ * every entry derived from that node (including in-flight slots, which then
+ * resolve with a stale error instead of populating the cache).
  *
  * Pure JS: no host builtin imports, no host globals, no DOM access.
  */
@@ -192,6 +194,9 @@ export function createSvgRasterCache(options = {}) {
     const color = typeof opts.color === 'string' && opts.color.trim()
       ? opts.color.trim()
       : undefined;
+    const overrideColor = typeof opts.overrideColor === 'string' && opts.overrideColor.trim()
+      ? opts.overrideColor.trim()
+      : undefined;
 
     let markup;
     try {
@@ -199,6 +204,7 @@ export function createSvgRasterCache(options = {}) {
         width,
         height,
         color,
+        overrideColor,
         resolveStyle: opts.resolveStyle,
       });
     } catch (err) {
@@ -210,7 +216,8 @@ export function createSvgRasterCache(options = {}) {
       );
     }
 
-    const key = `${base.width}x${base.height}@${dpr}|${color ?? ''}|${markup}`;
+    const keyColor = overrideColor !== undefined ? overrideColor : (color ?? '');
+    const key = `${base.width}x${base.height}@${dpr}|${keyColor}|${markup}`;
     const existing = entries.get(key);
     if (existing) {
       linkNode(svgNode, key, existing);

@@ -4,6 +4,7 @@ import {
   createSvgResourceRegistry,
   SvgRegistryError,
 } from '../../src/air-svg/index.mjs';
+import { StyleResolver } from '../../src/air-style/index.mjs';
 import { parseSvg, makeDoc, deferred, fakeDecoder } from './helpers.mjs';
 
 const SIMPLE = '<svg viewBox="0 0 24 24"><path d="M0 0" fill="red"/></svg>';
@@ -73,10 +74,13 @@ test('a nested inline svg gets its own entry independent of the outer svg', asyn
   assert.equal(fake.calls.length, 1);
   assert.equal(innerResource.width, 8);
   assert.equal(registry.get(outer).status, 'pending');
-  assert.equal(registry.markDirty(inner), 1);
+  // The outer svg serializes the inner svg's subtree, so it is invalidated too.
+  assert.equal(registry.markDirty(inner), 2);
   assert.equal(registry.get(inner).version, 2);
-  assert.equal(registry.get(outer).version, 1);
+  assert.equal(registry.get(outer).version, 2);
+  assert.equal(registry.get(outer).status, 'pending');
   assert.equal(registry.resourceMap.has(innerResource.src), false);
+  assert.equal(registry.resourceMap.size, 0);
   const outerResource = await registry.ensure(outer);
   assert.equal(outerResource.width, 24);
   assert.equal(fake.calls.length, 2);
@@ -671,4 +675,373 @@ test('fake plain-object document without dirty support still scans and refreshes
   assert.equal(resource.width, 24);
   assert.equal(fake.calls.length, 1);
   registry.dispose();
+});
+
+function makeFakeSvg(extra = {}) {
+  return {
+    nodeType: 1,
+    tagName: 'svg',
+    _tagLower: 'svg',
+    _svgNamespace: true,
+    _attrs: new Map([['viewBox', '0 0 24 24']]),
+    childNodes: [],
+    parentNode: null,
+    getAttribute(name) { return this._attrs.get(name) ?? null; },
+    ...extra,
+  };
+}
+
+function makeFakeRegistry(svgs, options = {}) {
+  const root = {
+    nodeType: 1,
+    tagName: 'div',
+    _tagLower: 'div',
+    childNodes: svgs,
+    parentNode: null,
+  };
+  for (const svg of svgs) svg.parentNode = root;
+  const fakeDoc = {
+    nodeType: 9,
+    childNodes: [root],
+    documentElement: root,
+    parentNode: null,
+  };
+  root.parentNode = fakeDoc;
+  const fake = fakeDecoder();
+  const registry = createSvgResourceRegistry({
+    doc: fakeDoc,
+    decodeImage: fake.decodeImage,
+    ...options,
+  });
+  return { registry, fake, fakeDoc, root };
+}
+
+test('regression P1-1: dirty batch inside nested svg invalidates outer svg ancestors too', async () => {
+  const { doc, host, registry, fake } = setup(
+    '<svg width="24" height="24"><path fill="red"/><svg width="8" height="8"><rect width="1" height="1"/></svg></svg>',
+  );
+  const outer = host.firstChild;
+  const inner = outer.childNodes[1];
+  const outerResource = await registry.ensure(outer);
+  const innerResource = await registry.ensure(inner);
+  assert.equal(registry.resourceMap.size, 2);
+  assert.equal(registry.get(outer).status, 'ready');
+  assert.equal(registry.get(inner).status, 'ready');
+  assert.equal(fake.calls.length, 2);
+  inner.firstChild.setAttribute('fill', 'blue');
+  doc.flushDirtyBatch();
+  assert.equal(fake.calls.length, 2);
+  assert.equal(registry.get(inner).version, 2);
+  assert.equal(registry.get(inner).status, 'pending');
+  assert.equal(registry.get(outer).version, 2);
+  assert.equal(registry.get(outer).status, 'pending');
+  assert.equal(registry.resourceMap.size, 0);
+  assert.equal(registry.resourceMap.has(outerResource.src), false);
+  assert.equal(registry.resourceMap.has(innerResource.src), false);
+  const fresh = await registry.ensure(outer);
+  assert.equal(fresh.src, registry.get(outer).key);
+  const markup = decodeURIComponent(fake.calls[2].slice(PREFIX.length));
+  assert.match(markup, /<path[^>]*fill="red"/);
+  assert.match(markup, /<rect[^>]*fill="blue"/);
+});
+
+test('regression P1-1: dirty batch under group-nested svg invalidates every registered svg ancestor', async () => {
+  const { doc, host, registry } = setup(
+    '<svg viewBox="0 0 24 24"><g><svg viewBox="0 0 8 8"><rect width="1" height="1"/></svg></g></svg>',
+  );
+  const outer = host.firstChild;
+  const inner = outer.firstChild.firstChild;
+  const rect = inner.firstChild;
+  await registry.ensure(inner);
+  await registry.ensure(outer);
+  assert.equal(registry.resourceMap.size, 2);
+  rect.setAttribute('width', '4');
+  doc.flushDirtyBatch();
+  assert.equal(registry.get(inner).version, 2);
+  assert.equal(registry.get(outer).version, 2);
+  assert.equal(registry.get(outer).status, 'pending');
+  assert.equal(registry.get(inner).status, 'pending');
+  assert.equal(registry.resourceMap.size, 0);
+});
+
+test('regression P1-2: duplicate nodeId values never merge distinct svg nodes into one key', async () => {
+  const s1 = makeFakeSvg({ nodeId: 7 });
+  const s2 = makeFakeSvg({ nodeId: 7 });
+  const { registry, fake } = makeFakeRegistry([s1, s2]);
+  assert.equal(registry.size(), 2);
+  const e1 = registry.get(s1);
+  const e2 = registry.get(s2);
+  assert.ok(e1 && e2);
+  assert.notEqual(e1, e2);
+  assert.notEqual(e1.key, e2.key);
+  assert.equal(e1.node, s1);
+  assert.equal(e2.node, s2);
+  const [r1, r2] = await Promise.all([registry.ensure(s1), registry.ensure(s2)]);
+  assert.equal(r1.src, e1.key);
+  assert.equal(r2.src, e2.key);
+  assert.equal(registry.get(s1).status, 'ready');
+  assert.equal(registry.get(s2).status, 'ready');
+  assert.equal(registry.resourceMap.size, 2);
+  assert.equal(registry.resourceMap.get(e1.key), r1);
+  assert.equal(registry.resourceMap.get(e2.key), r2);
+  assert.equal(fake.calls.length >= 1, true);
+});
+
+test('regression P1-2: nodeId tokens cannot collide with the identity counter', async () => {
+  const plain = makeFakeSvg();
+  const numbered = makeFakeSvg({ nodeId: 1 });
+  const idOnly = makeFakeSvg({ id: 1 });
+  const { registry } = makeFakeRegistry([plain, numbered, idOnly]);
+  assert.equal(registry.size(), 3);
+  const keys = [plain, numbered, idOnly].map((node) => registry.get(node).key);
+  assert.equal(new Set(keys).size, 3);
+  const settled = await Promise.allSettled([
+    registry.ensure(plain),
+    registry.ensure(numbered),
+    registry.ensure(idOnly),
+  ]);
+  assert.deepEqual(settled.map((item) => item.status), ['fulfilled', 'fulfilled', 'fulfilled']);
+  assert.equal(registry.resourceMap.size, 3);
+});
+
+test('regression P1-3: capped-out svg leaves no phantom state and registers once capacity frees', async () => {
+  const doc = makeDoc();
+  const host = doc.createElement('div');
+  host.innerHTML = '<svg viewBox="0 0 8 8"><rect width="1" height="1"/></svg>'
+    + '<svg viewBox="0 0 6 6"><rect width="1" height="1"/></svg>';
+  doc.body.appendChild(host);
+  const fake = fakeDecoder();
+  const registry = createSvgResourceRegistry({
+    doc,
+    decodeImage: fake.decodeImage,
+    maxEntries: 1,
+  });
+  doc.flushDirtyBatch({ notify: false });
+  const [a, b] = host.childNodes;
+  assert.equal(registry.size(), 1);
+  assert.equal(registry.has(a), true);
+  assert.equal(registry.has(b), false);
+  assert.equal(registry.lastErrors.length, 1);
+  assert.equal(registry.lastErrors[0].node, b);
+  assert.equal(registry.lastErrors[0].error.code, 'CAP_EXCEEDED');
+
+  a.remove();
+  doc.flushDirtyBatch({ notify: false });
+  const summary = registry.refresh();
+  assert.equal(summary.removed, 1);
+  assert.equal(summary.added, 1);
+  assert.equal(summary.changed, 0);
+  assert.equal(summary.unchanged, 0);
+  assert.equal(summary.errors.length, 0);
+  assert.equal(registry.size(), 1);
+  assert.equal(registry.has(b), true);
+  assert.equal(registry.get(b).status, 'pending');
+  assert.equal(registry.lastErrors.length, 0);
+
+  const resource = await registry.ensure(b);
+  assert.equal(resource.width, 6);
+  assert.equal(registry.get(b).status, 'ready');
+  const again = registry.scan();
+  assert.equal(again.unchanged, 1);
+  assert.equal(again.errors.length, 0);
+});
+
+test('regression P1-3: dirty-batch registration does not evict ready entries and reports CAP_EXCEEDED', async () => {
+  const { doc, host, registry } = setup(SIMPLE, { registryOptions: { maxEntries: 1 } });
+  const existing = host.firstChild;
+  const existingResource = await registry.ensure(existing);
+  assert.equal(registry.get(existing).status, 'ready');
+  const other = doc.createElement('div');
+  doc.body.appendChild(other);
+  doc.flushDirtyBatch({ notify: false });
+  const holder = doc.createElement('div');
+  holder.innerHTML = '<svg viewBox="0 0 5 5"><rect width="1" height="1"/></svg>';
+  const incoming = holder.firstChild;
+  other.appendChild(holder);
+  doc.flushDirtyBatch();
+  assert.equal(registry.get(existing).status, 'ready');
+  assert.equal(registry.resourceMap.get(existingResource.src), existingResource);
+  assert.equal(registry.resourceMap.size, 1);
+  assert.equal(registry.get(incoming), undefined);
+  assert.equal(registry.size(), 1);
+  assert.equal(registry.lastErrors.length, 1);
+  assert.equal(registry.lastErrors[0].node, incoming);
+  assert.equal(registry.lastErrors[0].error.code, 'CAP_EXCEEDED');
+
+  existing.remove();
+  doc.flushDirtyBatch();
+  assert.equal(registry.get(existing), undefined);
+  assert.equal(registry.size(), 0);
+  const summary = registry.scan();
+  assert.equal(summary.added, 1);
+  assert.equal(registry.has(incoming), true);
+});
+
+test('regression P2-1: StyleRecord colors from a real StyleResolver drive key color and baked markup', async () => {
+  const doc = makeDoc();
+  const host = doc.createElement('div');
+  host.innerHTML = '<svg class="icon" viewBox="0 0 24 24"><path d="M0 0" fill="currentColor"/></svg>';
+  doc.body.appendChild(host);
+  const svg = host.firstChild;
+  const resolver = new StyleResolver();
+  resolver.setRules([{ selector: '.icon', declarations: { color: 'rgb(10, 20, 30)' } }]);
+  const fake = fakeDecoder();
+  const registry = createSvgResourceRegistry({
+    doc,
+    decodeImage: fake.decodeImage,
+    resolveStyle: resolver,
+  });
+  const entry = registry.get(svg);
+  assert.equal(entry.color, 'rgb(10, 20, 30)');
+  assert.match(entry.key, /\|rgb\(10%2C%2020%2C%2030\)\|v1$/);
+  const resource = await registry.ensure(svg);
+  assert.equal(resource.src, entry.key);
+  const markup = decodeURIComponent(fake.calls[0].slice(PREFIX.length));
+  assert.match(markup, /<svg[^>]*color="rgb\(10, 20, 30\)"/);
+  assert.match(markup, /<path[^>]*fill="rgb\(10, 20, 30\)"/);
+
+  const record = resolver.resolveNode(svg);
+  const fake2 = fakeDecoder();
+  const registry2 = createSvgResourceRegistry({
+    doc,
+    decodeImage: fake2.decodeImage,
+    resolveStyle: new Map([[svg, record]]),
+  });
+  const entry2 = registry2.get(svg);
+  assert.equal(entry2.color, 'rgb(10, 20, 30)');
+  assert.match(entry2.key, /\|rgb\(10%2C%2020%2C%2030\)\|v1$/);
+  await registry2.ensure(svg);
+  const markup2 = decodeURIComponent(fake2.calls[0].slice(PREFIX.length));
+  assert.match(markup2, /<svg[^>]*color="rgb\(10, 20, 30\)"/);
+});
+
+test('regression P2-1: explicit color option overrides authored root color in key and markup', async () => {
+  const { host, registry, fake } = setup(
+    '<svg viewBox="0 0 24 24" color="blue" style="color: blue"><path d="M0 0" fill="currentColor"/></svg>',
+  );
+  const svg = host.firstChild;
+  const defaultEntry = registry.get(svg);
+  assert.equal(defaultEntry.color, 'blue');
+  assert.match(defaultEntry.key, /\|blue\|v1$/);
+  const defaultResource = await registry.ensure(svg);
+  const defaultMarkup = decodeURIComponent(fake.calls[0].slice(PREFIX.length));
+  assert.match(defaultMarkup, /color="blue"/);
+  assert.match(defaultMarkup, /fill="blue"/);
+
+  const overrideResource = await registry.ensure(svg, { color: '#ff0000' });
+  assert.notEqual(overrideResource.src, defaultResource.src);
+  const overrideEntry = registry.get(svg, { color: '#ff0000' });
+  assert.equal(overrideEntry.color, '#ff0000');
+  assert.match(overrideEntry.key, /\|%23ff0000\|v1$/);
+  const overrideMarkup = decodeURIComponent(fake.calls[1].slice(PREFIX.length));
+  assert.match(overrideMarkup, /<svg[^>]*color="#ff0000"/);
+  assert.match(overrideMarkup, /<path[^>]*fill="#ff0000"/);
+  assert.doesNotMatch(overrideMarkup, /blue/);
+  assert.equal(registry.get(svg).status, 'ready');
+  assert.equal(registry.resourceMap.size, 2);
+  assert.equal(registry.resourceMap.get(defaultResource.src), defaultResource);
+  assert.equal(registry.resourceMap.get(overrideResource.src), overrideResource);
+});
+
+test('regression P2-2: refresh detects resolveStyle-only mutations and drops stale resources', async () => {
+  const doc = makeDoc();
+  const host = doc.createElement('div');
+  host.innerHTML = '<svg viewBox="0 0 24 24"><path d="M0 0" fill="red"/></svg>';
+  doc.body.appendChild(host);
+  const svg = host.firstChild;
+  const path = svg.firstChild;
+  let currentFill = '#00ff00';
+  const fake = fakeDecoder();
+  const registry = createSvgResourceRegistry({
+    doc,
+    decodeImage: fake.decodeImage,
+    resolveStyle: (node) => (node === path ? { fill: currentFill } : null),
+  });
+  doc.flushDirtyBatch({ notify: false });
+  const first = await registry.ensure(svg);
+  assert.match(decodeURIComponent(fake.calls[0].slice(PREFIX.length)), /fill="#00ff00"/);
+  currentFill = '#0000ff';
+  const summary = registry.refresh();
+  assert.equal(summary.changed, 1);
+  assert.equal(registry.get(svg).version, 2);
+  assert.equal(registry.get(svg).status, 'pending');
+  assert.equal(registry.resourceMap.has(first.src), false);
+  const second = await registry.ensure(svg);
+  assert.notEqual(second.src, first.src);
+  assert.match(decodeURIComponent(fake.calls[1].slice(PREFIX.length)), /fill="#0000ff"/);
+});
+
+test('regression P2-2: refresh detects silent mutations deeper than 64 levels', async () => {
+  const depth = 70;
+  const html = '<svg viewBox="0 0 24 24">' + '<g>'.repeat(depth)
+    + '<rect width="1" height="1"/>' + '</g>'.repeat(depth) + '</svg>';
+  const { doc, host, registry, fake } = setup(html);
+  const svg = host.firstChild;
+  let node = svg;
+  for (let i = 0; i < depth; i += 1) node = node.firstChild;
+  const rect = node.firstChild;
+  assert.equal(rect.tagName, 'rect');
+  const first = await registry.ensure(svg);
+  rect.setAttribute('width', '5');
+  doc.flushDirtyBatch({ notify: false });
+  const summary = registry.refresh();
+  assert.equal(summary.changed, 1);
+  assert.equal(summary.unchanged, 0);
+  assert.equal(registry.get(svg).version, 2);
+  assert.equal(registry.resourceMap.has(first.src), false);
+  const second = await registry.ensure(svg);
+  assert.notEqual(second.src, first.src);
+  const markup = decodeURIComponent(fake.calls[1].slice(PREFIX.length));
+  assert.match(markup, /<rect[^>]*width="5"/);
+});
+
+test('regression P2-2: a detached registered svg fails closed with NOT_IN_DOCUMENT before dirty flush', async () => {
+  const { doc, host, registry, fake } = setup(SIMPLE);
+  const svg = host.firstChild;
+  const ready = await registry.ensure(svg);
+  assert.equal(registry.get(svg).status, 'ready');
+  svg.remove();
+  await assert.rejects(registry.ensure(svg), (err) => {
+    assert.ok(err instanceof SvgRegistryError);
+    assert.equal(err.code, 'NOT_IN_DOCUMENT');
+    return true;
+  });
+  await assert.rejects(registry.ensure(svg, { dpr: 2 }), (err) => err.code === 'NOT_IN_DOCUMENT');
+  assert.equal(fake.calls.length, 1);
+  assert.equal(registry.resourceMap.size, 1);
+  assert.equal(registry.resourceMap.get(ready.src), ready);
+  assert.equal(registry.get(svg, { dpr: 2 }), undefined);
+  doc.flushDirtyBatch();
+  assert.equal(registry.get(svg), undefined);
+  assert.equal(registry.size(), 0);
+  assert.equal(registry.resourceMap.size, 0);
+});
+
+test('evicting a settled variant does not stale an in-flight sibling variant on the same node', async () => {
+  const gate = deferred();
+  const { host, registry } = setup(
+    '<svg viewBox="0 0 10 10"><rect width="1" height="1"/></svg>'
+    + '<svg viewBox="0 0 12 12"><rect width="1" height="1"/></svg>',
+    {
+      registryOptions: { maxEntries: 3 },
+      behavior: async (src, count, request) => {
+        if (request.dpr === 2) await gate.promise;
+        return { image: `img${request.dpr}`, width: request.width, height: request.height };
+      },
+    },
+  );
+  const [a, b] = host.childNodes;
+  await registry.ensure(a);
+  await registry.ensure(b);
+  await registry.ensure(a);
+  const inFlight = registry.ensure(b, { dpr: 2 });
+  await Promise.resolve();
+  const evicting = registry.ensure(b, { dpr: 3 });
+  gate.resolve();
+  const [r2, r3] = await Promise.all([inFlight, evicting]);
+  assert.match(r2.src, /:12x12@2\|.*\|v1$/);
+  assert.match(r3.src, /:12x12@3\|.*\|v1$/);
+  assert.equal(registry.get(b, { dpr: 2 }).status, 'ready');
+  assert.equal(registry.get(b, { dpr: 3 }).status, 'ready');
+  assert.equal(registry.size(), 3);
 });
