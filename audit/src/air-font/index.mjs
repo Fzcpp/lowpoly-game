@@ -36,4 +36,5 @@ export {
   ATLAS_DEFAULTS,
   createGlyphAtlas,
   emitGlyphQuads,
+  normalizeTextStrokeInput,
 } from './glyph-atlas.mjs';
