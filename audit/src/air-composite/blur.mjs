@@ -1335,6 +1335,11 @@ export function runBackdropPass(options = {}) {
     callIf(gl, 'viewport', compViewport[0], compViewport[1], compViewport[2], compViewport[3]);
     disablePassCaps();
     callIf(gl, 'enable', enumOf(gl, 'BLEND'));
+    if (typeof gl.blendEquationSeparate === 'function') {
+      gl.blendEquationSeparate(enumOf(gl, 'FUNC_ADD'), enumOf(gl, 'FUNC_ADD'));
+    } else if (typeof gl.blendEquation === 'function') {
+      gl.blendEquation(enumOf(gl, 'FUNC_ADD'));
+    }
     if (typeof gl.blendFuncSeparate === 'function') {
       gl.blendFuncSeparate(
         enumOf(gl, 'ONE'),
@@ -1342,6 +1347,8 @@ export function runBackdropPass(options = {}) {
         enumOf(gl, 'ONE'),
         enumOf(gl, 'ONE_MINUS_SRC_ALPHA'),
       );
+    } else if (typeof gl.blendFunc === 'function') {
+      gl.blendFunc(enumOf(gl, 'ONE'), enumOf(gl, 'ONE_MINUS_SRC_ALPHA'));
     }
     callIf(gl, 'useProgram', programs.composite);
     bindInput(0, working.texture);

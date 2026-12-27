@@ -417,6 +417,54 @@ test('m706 filters: step descriptor rejects non-finite alpha/matrix/offset; null
   assert.deepEqual(overOff.unsupported, []);
 });
 
+// G1 apply half (rev2-m706-r1 P2): runBackdropPass composite enabled BLEND but never set the
+// blend equation and only called blendFuncSeparate, so the composite draw inherited the caller's
+// FUNC_SUBTRACT equation on full GL and the caller's blend factors on partial contexts missing
+// the Separate entry points.
+test('m706 backdrop composite: forces FUNC_ADD equation and premult-over factors; restores caller state after', () => {
+  const env = createMockGL({ defaultViewportWidth: 400, defaultViewportHeight: 300 });
+  env.gl.viewport(0, 0, 400, 300);
+  env.gl.blendEquationSeparate(GL.FUNC_SUBTRACT, GL.FUNC_SUBTRACT);
+  const pool = createFboPool({ gl: env.gl, maxWidth: 512, maxHeight: 512 });
+  const res = runBackdropPass({
+    gl: env.gl,
+    fboPool: pool,
+    region: [10, 10, 50, 50],
+    blurPx: 2,
+  });
+  assert.equal(res.skipped, false);
+  const compositeDraw = env.state.drawHistory[env.state.drawHistory.length - 1];
+  assert.deepEqual(compositeDraw.blendEquation, [GL.FUNC_ADD, GL.FUNC_ADD], 'composite draw uses FUNC_ADD, not the caller FUNC_SUBTRACT');
+  assert.deepEqual(compositeDraw.blendFunc, [GL.ONE, GL.ONE_MINUS_SRC_ALPHA, GL.ONE, GL.ONE_MINUS_SRC_ALPHA]);
+  assert.deepEqual(env.state.blendEquation, [GL.FUNC_SUBTRACT, GL.FUNC_SUBTRACT], 'caller equation restored after the pass');
+  assert.equal(pool.getStats().inUse, 0);
+  assert.deepEqual(env.errors, []);
+});
+
+test('m706 backdrop composite: premult-over factors and FUNC_ADD applied via blendFunc/blendEquation fallbacks when Separate entry points are missing', () => {
+  const env = createMockGL({ defaultViewportWidth: 400, defaultViewportHeight: 300 });
+  env.gl.viewport(0, 0, 400, 300);
+  env.state.blendFunc = [9, 9, 9, 9];
+  env.state.blendEquation = [GL.FUNC_SUBTRACT, GL.FUNC_SUBTRACT];
+  delete env.gl.blendFuncSeparate;
+  env.gl.blendEquationSeparate = undefined;
+  const pool = createFboPool({ gl: env.gl, maxWidth: 512, maxHeight: 512 });
+  const res = runBackdropPass({
+    gl: env.gl,
+    fboPool: pool,
+    region: [10, 10, 50, 50],
+    blurPx: 2,
+  });
+  assert.equal(res.skipped, false);
+  const compositeDraw = env.state.drawHistory[env.state.drawHistory.length - 1];
+  assert.deepEqual(compositeDraw.blendFunc, [GL.ONE, GL.ONE_MINUS_SRC_ALPHA, GL.ONE, GL.ONE_MINUS_SRC_ALPHA], 'blendFunc fallback applies premult-over factors (RGB + alpha mirror in mock)');
+  assert.deepEqual(compositeDraw.blendEquation, [GL.FUNC_ADD, GL.FUNC_ADD], 'blendEquation fallback applies FUNC_ADD');
+  assert.deepEqual(env.state.blendFunc, [9, 9, 9, 9], 'caller blend factors restored via fallback');
+  assert.deepEqual(env.state.blendEquation, [GL.FUNC_SUBTRACT, GL.FUNC_SUBTRACT], 'caller equation restored via fallback');
+  assert.equal(pool.getStats().inUse, 0);
+  assert.deepEqual(env.errors, []);
+});
+
 // G12: nullable layer fields (name/order) defaulted on null, but phase:null threw INVALID_LAYER.
 test('m706 pipeline: layer phase null defaults to after-blur; unknown phases still fail closed', () => {
   const env = createMockGL();
