@@ -13,9 +13,12 @@
 import {
   VEvent,
   EVENT_PHASE,
+  EVENT_HANDLER_TYPES,
   addListener,
   removeListener,
   getListenerMap,
+  getEventHandler,
+  setEventHandler,
   callListener,
 } from '../air-vnode/events.mjs';
 
@@ -329,6 +332,53 @@ function safeSet(target, key, value) {
 }
 
 /**
+ * Window on* IDL handler properties. The virtual window is a plain object
+ * (not a VWindow prototype instance), so each on<type> accessor is installed
+ * directly on the target and backed by the shared air-vnode listener table
+ * (getEventHandler/setEventHandler): first assignment appends a bubble
+ * record at the end of the list, reassignment only swaps handlerValue
+ * (registration order is preserved, same function twice still fires once),
+ * and assigning null / a non-callable removes the slot without throwing.
+ * `removeEventListener` never matches the handler record, so it cannot
+ * clear the on* slot, and listeners added via addEventListener keep firing
+ * alongside it.
+ *
+ * Host lifecycle code (host.mjs resize/hashchange/popstate/message/error)
+ * and scripts.mjs load invoke `win.on<type>.call(win, event)` directly
+ * AFTER calling dispatchEvent, with their own error reporting (for
+ * onerror, the legacy 5-argument call, suppressed when a listener called
+ * preventDefault). To fire the slot exactly once on those paths, the
+ * window-target dispatch (AT_TARGET phase) skips the handler record for
+ * those lifecycle event types and lets the direct call deliver it. Every
+ * other type -- and the capture/bubble phases of document-targeted
+ * dispatch -- fires the slot from the listener table like an element,
+ * interleaved in registration order (in-place replacement keeps its
+ * registration position on reassignment), with this=target,
+ * currentTarget=target and return-false handling.
+ */
+const WINDOW_EVENT_HANDLER_TYPES = Object.freeze([
+  ...EVENT_HANDLER_TYPES,
+  'beforeunload',
+]);
+
+function installWindowEventHandlerProperties(target) {
+  for (const type of WINDOW_EVENT_HANDLER_TYPES) {
+    const prop = `on${type}`;
+    if (Object.prototype.hasOwnProperty.call(target, prop)) continue;
+    try {
+      Object.defineProperty(target, prop, {
+        configurable: true,
+        enumerable: true,
+        get() { return getEventHandler(target, type); },
+        set(value) { setEventHandler(target, type, value); },
+      });
+    } catch {
+      // A frozen or hostile target simply keeps its existing shape.
+    }
+  }
+}
+
+/**
  * Attach addEventListener / removeEventListener / dispatchEvent to a plain
  * virtual window object and provide internal helpers for lifecycle dispatch.
  *
@@ -336,6 +386,7 @@ function safeSet(target, key, value) {
  * @param {{ onListenerError?: (err: any, event: object) => void }} [options]
  */
 export function bindWindowEventTarget(target, options = {}) {
+  installWindowEventHandlerProperties(target);
   const opts = options && typeof options === 'object' ? options : {};
   const onListenerError = typeof opts.onListenerError === 'function' ? opts.onListenerError : null;
 
@@ -345,6 +396,25 @@ export function bindWindowEventTarget(target, options = {}) {
 
   function removeEventListener(type, listener, listenerOptions) {
     removeListener(target, type, listener, listenerOptions);
+  }
+
+  // Event types whose on* slot host lifecycle code invokes directly after
+  // dispatching to listeners (host.mjs / scripts.mjs). AT_TARGET dispatch
+  // skips the handler record for these so the slot fires exactly once,
+  // from the direct call, with the established error reporting.
+  const LIFECYCLE_HANDLER_TYPES = new Set([
+    'resize', 'hashchange', 'popstate', 'message', 'error', 'load',
+  ]);
+
+  // Invoke the window on* slot for an event type directly, with
+  // this=target. Host code that reads the getter and calls it itself keeps
+  // working unchanged; the record stays in the listener table either way.
+  function invokeWindowHandler(type, event, ...args) {
+    const slot = getEventHandler(target, type);
+    if (slot == null) return false;
+    if (typeof slot === 'function') slot.call(target, event, ...args);
+    else if (typeof slot.handleEvent === 'function') slot.handleEvent(event, ...args);
+    return true;
   }
 
   function runListeners(event, phase) {
@@ -362,6 +432,9 @@ export function bindWindowEventTarget(target, options = {}) {
         if (rec.removed) continue;
         if (phase === EVENT_PHASE.CAPTURING_PHASE && !rec.capture) continue;
         if (phase === EVENT_PHASE.BUBBLING_PHASE && rec.capture) continue;
+        // Lifecycle types: the on* record is delivered by host code's direct
+        // win.on<type>.call(win, event) after dispatch, not from the table.
+        if (phase === EVENT_PHASE.AT_TARGET && rec.eventHandler === true && LIFECYCLE_HANDLER_TYPES.has(event.type)) continue;
         if (rec.once) {
           rec.removed = true;
           if (rec.abortHandler && rec.signal && typeof rec.signal.removeEventListener === 'function') {
@@ -482,5 +555,6 @@ export function bindWindowEventTarget(target, options = {}) {
     dispatchCaptured,
     dispatchBubbled,
     dispatchDocumentEvent,
+    invokeWindowHandler,
   };
 }
