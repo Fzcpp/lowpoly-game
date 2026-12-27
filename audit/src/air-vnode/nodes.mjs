@@ -4258,6 +4258,25 @@ export class VElement extends VNode {
       for (const k of kids) this.appendChild(k);
     }
   }
+  insertAdjacentElement(position, element) {
+    const pos = String(position).toLowerCase();
+    if (pos !== 'beforebegin' && pos !== 'afterbegin' && pos !== 'beforeend' && pos !== 'afterend') {
+      throw new TypeError(`insertAdjacentElement position "${position}" is not valid`);
+    }
+    if (!element || typeof element !== 'object' || element.nodeType !== 1 || !Array.isArray(element.childNodes)) {
+      throw new TypeError('insertAdjacentElement parameter 2 must be an Element');
+    }
+    if (pos === 'beforebegin' || pos === 'afterend') {
+      const parent = this.parentNode;
+      if (!parent) return null;
+      const ref = pos === 'beforebegin' ? this : this.nextSibling;
+      parent.insertBefore(element, ref);
+      return element;
+    }
+    if (pos === 'afterbegin') this.insertBefore(element, this.firstChild);
+    else this.appendChild(element);
+    return element;
+  }
   get innerText() { return this.textContent; }
   set innerText(v) { this.textContent = v; }
   // 伪类状态
