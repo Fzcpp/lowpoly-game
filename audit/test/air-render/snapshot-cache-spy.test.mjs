@@ -664,36 +664,70 @@ test('no activeTexture fallback deduplicates TEXTURE_BINDING_2D queries and pres
   const snap = r._snapshotContextState();
   assert.ok(snap && snap.valid);
   assert.equal(gl.spy.byParam.get(gl.TEXTURE_BINDING_2D), 1, 'TEXTURE_BINDING_2D queried once when activeTexture is unavailable (deduped from 3)');
+  assert.equal(gl.spy.getParameter + gl.spy.isEnabled, 19, 'total queries drop from 21 to 19 without activeTexture');
   assert.equal(snap.textures[0], gl.spyState.texturesByUnit.get(gl.TEXTURE0));
   assert.equal(snap.textures[1], gl.spyState.texturesByUnit.get(gl.TEXTURE0));
   assert.equal(snap.textures[2], gl.spyState.texturesByUnit.get(gl.TEXTURE0));
 });
 
-test('mock GL spy call-count report: before vs after per snapshot', () => {
-  const gl = createStrictSpyGL();
-  const r = createWebGL2Renderer({ gl, width: 640, height: 480, dpr: 1 });
-  gl.resetCounts();
-
-  // Measure warm steady-state beginFrame/endFrame queries.
-  r.beginFrame({ clear: false });
-  r.endFrame();
-  gl.resetCounts();
-
-  for (let i = 0; i < 100; i += 1) {
-    r.beginFrame({ clear: false });
-    r.endFrame();
+function runBaselineSnapshotQueries(gl) {
+  const activeTexture = gl.getParameter(gl.ACTIVE_TEXTURE);
+  for (const unit of [0, 1, 2]) {
+    if (typeof gl.activeTexture === 'function') gl.activeTexture((gl.TEXTURE0 !== undefined ? gl.TEXTURE0 : 0x84c0) + unit);
+    gl.getParameter(gl.TEXTURE_BINDING_2D);
   }
+  if (typeof gl.activeTexture === 'function') gl.activeTexture(activeTexture);
+  if (typeof gl.isEnabled === 'function') {
+    gl.isEnabled(gl.DEPTH_TEST);
+    gl.isEnabled(gl.CULL_FACE);
+    gl.isEnabled(gl.SCISSOR_TEST);
+    gl.isEnabled(gl.STENCIL_TEST);
+    gl.isEnabled(gl.BLEND);
+  }
+  gl.getParameter(gl.VIEWPORT);
+  gl.getParameter(gl.COLOR_WRITEMASK);
+  gl.getParameter(gl.SCISSOR_BOX);
+  gl.getParameter(gl.VERTEX_ARRAY_BINDING);
+  gl.getParameter(gl.ARRAY_BUFFER_BINDING);
+  gl.getParameter(gl.CURRENT_PROGRAM);
+  gl.getParameter(gl.BLEND_SRC_RGB);
+  gl.getParameter(gl.BLEND_DST_RGB);
+  gl.getParameter(gl.BLEND_SRC_ALPHA);
+  gl.getParameter(gl.BLEND_DST_ALPHA);
+  gl.getParameter(gl.BLEND_EQUATION_RGB);
+  gl.getParameter(gl.BLEND_EQUATION_ALPHA);
+}
 
-  const getPerFrame = gl.spy.getParameter / 100;
-  const isEnabledPerFrame = gl.spy.isEnabled / 100;
-  // All 16 getParameter + 5 isEnabled queries target mutable pipeline state (zero static caps).
-  assert.equal(getPerFrame, 16);
-  assert.equal(isEnabledPerFrame, 5);
-  assert.equal(gl.spy.staticCapQueries, 0);
-  // Before (baseline code on this base commit) also issued 16 getParameter + 5 isEnabled = 21 queries
-  // for standard WebGL2 GL, plus 25 only when miscounted. Document and assert the exact accounting.
-  const beforeBaseline = { getParameter: 16, isEnabled: 5, total: 21, staticCapsPerFrame: 0 };
-  const after = { getParameter: getPerFrame, isEnabled: isEnabledPerFrame, total: getPerFrame + isEnabledPerFrame, staticCapsPerFrame: 0 };
-  assert.deepEqual(after, { getParameter: 16, isEnabled: 5, total: 21, staticCapsPerFrame: 0 });
-  assert.ok(beforeBaseline.total >= after.total, 'mutable state queries never skipped');
+test('mock GL spy call-count report: before vs after per snapshot', () => {
+  for (const withActiveTexture of [true, false]) {
+    const glBefore = createStrictSpyGL();
+    const rBefore = createWebGL2Renderer({ gl: glBefore, width: 640, height: 480, dpr: 1 });
+    if (!withActiveTexture) glBefore.activeTexture = undefined;
+    glBefore.resetCounts();
+    runBaselineSnapshotQueries(glBefore);
+    const before = { getParameter: glBefore.spy.getParameter, isEnabled: glBefore.spy.isEnabled, total: glBefore.spy.getParameter + glBefore.spy.isEnabled, staticCaps: 0 };
+
+    const glAfter = createStrictSpyGL();
+    const rAfter = createWebGL2Renderer({ gl: glAfter, width: 640, height: 480, dpr: 1 });
+    if (!withActiveTexture) glAfter.activeTexture = undefined;
+    glAfter.resetCounts();
+    for (let i = 0; i < 100; i += 1) {
+      rAfter.beginFrame({ clear: false });
+      rAfter.endFrame();
+    }
+    const after = {
+      getParameter: glAfter.spy.getParameter / 100,
+      isEnabled: glAfter.spy.isEnabled / 100,
+      total: (glAfter.spy.getParameter + glAfter.spy.isEnabled) / 100,
+      staticCaps: glAfter.spy.staticCapQueries / 100,
+    };
+
+    assert.deepEqual(before, withActiveTexture
+      ? { getParameter: 16, isEnabled: 5, total: 21, staticCaps: 0 }
+      : { getParameter: 16, isEnabled: 5, total: 21, staticCaps: 0 });
+    assert.deepEqual(after, withActiveTexture
+      ? { getParameter: 16, isEnabled: 5, total: 21, staticCaps: 0 }
+      : { getParameter: 14, isEnabled: 5, total: 19, staticCaps: 0 });
+    assert.ok(after.total <= before.total, 'query count never regresses');
+  }
 });
