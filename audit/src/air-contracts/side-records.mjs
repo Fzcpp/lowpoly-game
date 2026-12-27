@@ -44,9 +44,16 @@
  *   `{ x, y }`（两个有限数，允许负值/超出盒尺寸）；StyleRecord 只存
  *   TRANSFORM_REF 矩阵句柄，原点不入记录。validateTransformOriginRecord
  *   只校验该解析结果 `{ x, y }`，不把原始输入形当记录。BoxExtras 内的
- *   transformOrigin 是 resolver parseTransformOrigin 的标记形
- *   `{ x, y, z }`（x/y 为归一化位置标记字符串，z 为长度标记字符串或
- *   null），与像素形是两个不同槽位：BoxExtras 校验同时接受两形，
+ *   transformOrigin 有两条存活通道：resolver parseTransformOrigin 的标记形
+ *   `{ x, y, z }`（关键字折叠为 0%/50%/100%，长度标记原样保留在 x/y，
+ *   z 必须为长度标记或 null——M833 起按长度形校验，与生产方同型）与
+ *   air-runtime normalizeTransformOriginRecord 的归一化形（字符串输入经
+ *   位置拆分后关键字原样保留左/top 等、单 token 时另一轴填 '50%'；对象
+ *   输入的关键字/长度串与数值像素都会原样存活、缺轴填 '50%'）。两条通道的
+ *   并集即本契约的 token 形：x/y 须为长度标记或轴合法关键字（x 轴允许
+ *   left/right/center，y 轴允许 top/bottom/center，center 双轴皆可），
+ *   z 出现时须为长度标记或 null；与像素形是两个不同槽位，BoxExtras 校验
+ *   同时接受两形且两轴必须同为字符串形或同为数值形，
  *   validateTransformOriginRecord 保持像素形专用（向后兼容）。
  * - grid：air-style resolver 的 buildGridStyle 产物，经 getGridStyle 暴露；
  *   air-layout 消费的是 air-assembly adaptGridStyleRecord 转序列化后的原始
@@ -68,11 +75,15 @@
  *   校验：validateClipPathInner 按四形、长度载体与关键字形校验，非负半径拒绝
  *   负值与 provablyNegative calc（与 parseClipLengthToken 同型）；未知 type
  *   在契约层拒绝（render-plan 对未知 type 的宽容克隆属消费侧回退，不在此定义）。
- * - resolvedClipPath / clipBox（BoxExtras 字段，M775）：air-assembly
- *   attachResolvedClipPath 产出（resolveClipPathForBox 绝对 px 几何 + 归一化
- *   参考盒）；normalizeBoxExtras 恒发（对象形克隆或 null），故声明进
- *   BOX_EXTRAS_FIELDS 并按已解析几何形校验。孤儿几何由 render-plan 清理，
- *   契约只保证单字段形合法，不在 BoxExtras 层强制 resolved 与 clip 配对。
+ * - resolvedClipPath / clipBox（BoxExtras 字段，M775；M833 补严）：
+ *   air-assembly attachResolvedClipPath 产出（resolveClipPathForBox 绝对 px
+ *   几何 + 归一化参考盒）；normalizeBoxExtras 恒发（对象形克隆或 null），
+ *   故声明进 BOX_EXTRAS_FIELDS 并按已解析几何形校验。孤儿几何由 render-plan
+ *   清理，契约只保证单字段形合法，不在 BoxExtras 层强制 resolved 与 clip
+ *   配对。已解析 inset 的 rect 只要求有限数值：偏移过度时 w/h 可为负（与
+ *   生产方同型，空几何由消费方按空形处理），不设 w/h>0 约束（那是 clipBox
+ *   参考盒的口径）。polygon 点与 circle/ellipse center 的未知附加字段在
+ *   strict 模式报错（与 rect 同型封闭）。
  *
  * 诚实缺口（本任务不做，后续任务另立）：
  * - @keyframes 规则目前在 air-assembly css-text 的提取阶段被跳过并计数，
@@ -726,14 +737,73 @@ export function validateTransformOriginRecord(record, options) {
 }
 
 const BOX_EXTRAS_ORIGIN_FIELDS = Object.freeze(['x', 'y', 'z']);
+const TRANSFORM_ORIGIN_X_KEYWORDS = Object.freeze(['left', 'right', 'center']);
+const TRANSFORM_ORIGIN_Y_KEYWORDS = Object.freeze(['top', 'bottom', 'center']);
+
+/**
+ * transform-origin 标记轴是否为生产方可能输出的位置标记（M833）：resolver
+ * parseTransformOrigin 把关键字折叠为 0%/50%/100% 后输出的只有长度标记
+ * （含 calc()/clamp()/min()/max() 数学标记，calc 内部 +/- 必须空格分隔、
+ * 与生产方 hasSpacedCalcOps 同型）；air-runtime
+ * normalizeTransformOriginRecord 对字符串输入保留关键字原形（左/右/上/下/
+ * center，大小写原样）。两条通道并集即：长度标记（数值+px/%/em/rem/vw/vh
+ * 或裸 0，单位大小写不敏感、与生产方 parseLength 同型）或本轴关键字
+ * （大小写不敏感，center 双轴皆可）。裸非零数字串、deg 等非长度单位、
+ * 另一轴关键字（x 轴的 top/bottom 与 y 轴的 left/right）都拒绝。
+ */
+function checkMathSpacedCalcOps(token) {
+  let depth = 0;
+  for (let i = 0; i < token.length; i += 1) {
+    const ch = token[i];
+    if (ch === '(') depth += 1;
+    else if (ch === ')') depth = Math.max(0, depth - 1);
+    else if (depth >= 1 && (ch === '+' || ch === '-')) {
+      let prevIdx = i - 1;
+      while (prevIdx >= 0 && /\s/.test(token[prevIdx])) prevIdx -= 1;
+      if (prevIdx < 0) continue;
+      const prevChar = token[prevIdx];
+      if (prevChar === '(' || prevChar === ',' || prevChar === '+' || prevChar === '-' || prevChar === '*' || prevChar === '/') continue;
+      if ((prevChar === 'e' || prevChar === 'E') && prevIdx >= 1 && /[0-9.]/.test(token[prevIdx - 1])) continue;
+      if (!/\s/.test(token[i - 1] || '') || !/\s/.test(token[i + 1] || '')) return false;
+    }
+  }
+  return true;
+}
+
+function isTransformOriginLengthToken(token) {
+  const low = token.toLowerCase();
+  if (low.startsWith('calc(') || low.startsWith('clamp(') || low.startsWith('min(') || low.startsWith('max(')) {
+    // 生产方保留数学标记原形（含大小写与内部空格）；calc 的 +/- 空格规则
+    // 与 math 合法性逐形镜像（objectPosition 的 math 分支同型，另加空格规则）。
+    return checkMathSpacedCalcOps(token) && checkMathExpressionLocal(token).valid;
+  }
+  return parseObjectPositionLengthToken(token);
+}
+
+function isTransformOriginAxisToken(value, axis) {
+  if (typeof value !== 'string' || value === '' || value !== value.trim()) return false;
+  const low = value.toLowerCase();
+  const keywords = axis === 'x' ? TRANSFORM_ORIGIN_X_KEYWORDS : TRANSFORM_ORIGIN_Y_KEYWORDS;
+  if (keywords.includes(low)) return true;
+  return isTransformOriginLengthToken(value);
+}
+
+function isTransformOriginZToken(value) {
+  if (typeof value !== 'string' || value === '' || value !== value.trim()) return false;
+  // z 只可能是长度标记（生产方 parseTransformOrigin 第 3 token 须为 length）；
+  // normalize 通道透传的字符串 z 同样只接受长度标记，关键字 z 拒绝。
+  return isTransformOriginLengthToken(value);
+}
 
 /**
  * BoxExtras 内 transformOrigin 的双形校验（内部）：resolver
- * parseTransformOrigin 的标记形 `{ x, y, z }`（x/y 为归一化位置标记
- * 字符串，z 为长度标记字符串或 null）与 air-input 解析后的像素形
- * `{ x, y }` 都接受。像素形精确性由 validateTransformOriginInner 把关；
- * 标记形只要求 x/y 为非空字符串、z（出现时）为字符串或 null。
- * null / undefined 表示未声明。
+ * parseTransformOrigin 的标记形 `{ x, y, z }` 与 air-runtime
+ * normalizeTransformOriginRecord 的归一化形（关键字保留原形、缺轴填
+ * '50%'、数值像素原样存活）都接受，须按轴校验标记合法性（M833）；
+ * air-input 解析后的像素形 `{ x, y }` 由 validateTransformOriginInner
+ * 把关。两轴必须同形：任一轴为字符串即走标记形并要求另一轴同为合法
+ * 字符串标记（混形由标记形分支拒绝），z 出现时只允许在标记形下且须为
+ * 长度标记或 null。null / undefined 表示未声明。
  */
 function validateBoxExtrasTransformOriginInner(record, strict) {
   if (record === null || record === undefined) return { ok: true, errors: [] };
@@ -743,9 +813,10 @@ function validateBoxExtrasTransformOriginInner(record, strict) {
   const xRes = safeGet(record, 'x');
   const yRes = safeGet(record, 'y');
   const zRes = safeGet(record, 'z');
-  const looksLikeTokens = (xRes.ok && typeof xRes.value === 'string')
-    || (yRes.ok && typeof yRes.value === 'string')
-    || (zRes.ok && xRes.ok && yRes.ok && zRes.value !== undefined);
+  const xIsString = xRes.ok && typeof xRes.value === 'string';
+  const yIsString = yRes.ok && typeof yRes.value === 'string';
+  const hasZ = zRes.ok && zRes.value !== undefined;
+  const looksLikeTokens = xIsString || yIsString || hasZ;
   if (!looksLikeTokens) {
     const result = validateTransformOriginInner(record, strict);
     return { ok: result.ok, errors: result.errors.map((e) => `boxExtras.${e}`) };
@@ -755,13 +826,13 @@ function validateBoxExtrasTransformOriginInner(record, strict) {
   for (const axis of ['x', 'y']) {
     const r = axis === 'x' ? xRes : yRes;
     if (!r.ok) errs.push(`boxExtras.transformOrigin.${axis} could not be read`);
-    else if (typeof r.value !== 'string' || r.value === '') {
-      errs.push(`boxExtras.transformOrigin.${axis} must be a normalized position token string (resolver parseTransformOrigin output), got ${describeValue(r.value)}`);
+    else if (!isTransformOriginAxisToken(r.value, axis)) {
+      errs.push(`boxExtras.transformOrigin.${axis} must be a '${axis}'-axis position token (length token or ${axis === 'x' ? TRANSFORM_ORIGIN_X_KEYWORDS.join('|') : TRANSFORM_ORIGIN_Y_KEYWORDS.join('|')}), got ${describeValue(r.value)}`);
     }
   }
   if (!zRes.ok) {
     errs.push('boxExtras.transformOrigin.z could not be read');
-  } else if (zRes.value !== undefined && zRes.value !== null && typeof zRes.value !== 'string') {
+  } else if (zRes.value !== undefined && zRes.value !== null && !isTransformOriginZToken(zRes.value)) {
     errs.push(`boxExtras.transformOrigin.z must be a length token string or null, got ${describeValue(zRes.value)}`);
   }
   return { ok: errs.length === 0, errors: errs };
@@ -1675,11 +1746,15 @@ function validateClipPathInner(clipPath, strict) {
   return errors;
 }
 
-function validateResolvedClipPoint(point, label, errors) {
+function validateResolvedClipPoint(point, label, errors, strict = false) {
   if (!isPlainRecord(point)) {
     errors.push(`${label} must be a plain { x, y } point with finite numbers, got ${describeValue(point)}`);
     return;
   }
+  // M833: strict closes point/center shapes too (rect already closed; the
+  // symbolic clipPath point/position checks close theirs the same way).
+  // Non-strict tolerance of extra fields is unchanged.
+  checkUnknownFields(point, CLIP_POSITION_FIELDS, label, strict, errors);
   for (const axis of ['x', 'y']) {
     const res = safeGet(point, axis);
     if (!res.ok) errors.push(`${label}.${axis} could not be read`);
@@ -1730,7 +1805,7 @@ function validateResolvedClipPathInner(record, strict) {
     for (let i = 0; i < length; i += 1) {
       const entry = safeGet(pointsRes.value, i);
       if (!entry.ok) errors.push(`resolvedClipPath.points[${i}] could not be read`);
-      else validateResolvedClipPoint(entry.value, `resolvedClipPath.points[${i}]`, errors);
+      else validateResolvedClipPoint(entry.value, `resolvedClipPath.points[${i}]`, errors, strict);
     }
     return errors;
   }
@@ -1767,7 +1842,7 @@ function validateResolvedClipPathInner(record, strict) {
     checkUnknownFields(record, Object.freeze(['type', 'center', 'radius']), 'resolvedClipPath', strict, errors);
     const centerRes = safeGet(record, 'center');
     if (!centerRes.ok) errors.push('resolvedClipPath.center could not be read');
-    else validateResolvedClipPoint(centerRes.value, 'resolvedClipPath.center', errors);
+    else validateResolvedClipPoint(centerRes.value, 'resolvedClipPath.center', errors, strict);
     const radiusRes = safeGet(record, 'radius');
     if (!radiusRes.ok) errors.push('resolvedClipPath.radius could not be read');
     else if (!isFiniteNumber(radiusRes.value) || radiusRes.value < 0) errors.push(`resolvedClipPath.radius must be a finite non-negative number, got ${describeValue(radiusRes.value)}`);
@@ -1777,7 +1852,7 @@ function validateResolvedClipPathInner(record, strict) {
     checkUnknownFields(record, Object.freeze(['type', 'center', 'radiusX', 'radiusY']), 'resolvedClipPath', strict, errors);
     const centerRes = safeGet(record, 'center');
     if (!centerRes.ok) errors.push('resolvedClipPath.center could not be read');
-    else validateResolvedClipPoint(centerRes.value, 'resolvedClipPath.center', errors);
+    else validateResolvedClipPoint(centerRes.value, 'resolvedClipPath.center', errors, strict);
     for (const field of ['radiusX', 'radiusY']) {
       const res = safeGet(record, field);
       if (!res.ok) errors.push(`resolvedClipPath.${field} could not be read`);
