@@ -23,7 +23,8 @@
  * - 节点变换来自样式：`getStyleOf` 返回的普通样式对象 `transform`（矩阵/字符串）/`transformRef`，或
  *   StyleRecord（`node.styleRecord`）的 `TRANSFORM_REF` 句柄经 `options.sideTables`（对象或返回对象的函数）
  *   或 `options.getSideTables()` 解析（侧表键 `transform` / `transforms`：数组、TypedArray、Map、对象或函数）。
- *   每次命中测试实时解析 `getSideTables()`，便于样式解析器逐帧更新侧表。
+ *   每次命中测试实时解析 `getSideTables()`，便于样式解析器逐帧更新侧表。桥选项未提供侧表时回退到
+ *   文档级 `doc._transformSideTables`（对象或返回对象的函数）；显式选项始终优先。
  * - 指针坐标先按节点变换的逆映射回未变换文档空间再判定布局盒（旋转/缩放/平移/斜切/矩阵组合精确判定，
  *   transform-origin 缺省 50% 50% 盒中心）；节点 `clipRect` 经变换后 AABB 与祖先裁剪求交；z-index 层叠、
  *   pointer-events 穿透、visibility 与文本上溯规则不变；无变换/恒等矩阵沿用原路径（结果不变）。
@@ -73,6 +74,11 @@
  *   未含 `focus`，例如外部 `node.focus()` 只改了 `activeElement`），保证 `:focus` 依赖样式获得
  *   `DIRTY.PSEUDO_CLASS`。桥会跟踪自己设置过 `focus` 伪类的元素：只要仍有被跟踪元素，就在文档上挂捕获阶段
  *   的 `blur`/`focus` 监听，使外部 `node.blur()/focus()` 即时对账；每个被处理的输入与焦点切换也会对账。
+ *   仅桥驱动的焦点切换（指针按压、Tab）在不冒泡的 `blur`/`focus` 之后附加冒泡的
+ *   `focusout`/`focusin`（不可取消，`relatedTarget` 与对应事件一致；`focusout` 仅当焦点不归属
+ *   原元素时派发，避免重入改焦后过期）。已知边界：桥外的程序化 `node.focus()/blur()` 只发不冒泡
+ *   事件，桥不为其合成 `focusin`/`focusout`（文档捕获观察仅做 `:focus` 伪类对账；给外部调用补齐
+ *   冒泡对偶需基于真实 `activeElement` 跳变跟踪的后续任务）。
  *   外部 `node.blur()/focus()` 或直接改 `doc.activeElement` 留下的过期 `focus` 伪类会被清除并入脏队列；
  *   跟踪集合清空或 `dispose()` 时移除该监听。
  * - 伪类同步一律走 `doc.setPseudoState(node, name, active)`（入队 `DIRTY.PSEUDO_CLASS` 脏位），
@@ -255,6 +261,7 @@ export function createAirInputBridge(options = {}) {
   const touchHoverOrder = [];
   const bridgeFocusNodes = new Set();
   let focusObserverAttached = false;
+  let syntheticFocusPairDepth = 0;
   let activeSet = new Set();
   let activeChain = [];
   let captureNoticeDepth = 0;
@@ -299,6 +306,18 @@ export function createAirInputBridge(options = {}) {
         return tables && typeof tables === 'object' ? tables : null;
       }
       if (sideTablesOption && typeof sideTablesOption === 'object') return sideTablesOption;
+    } catch {
+      stats.errors += 1;
+    }
+    // 文档级侧表回退（附加式）：桥选项未提供侧表时读取 doc._transformSideTables
+    // （对象或返回对象的函数），与 hitTestDocument 的入参回退保持同一契约。
+    try {
+      const attached = doc._transformSideTables;
+      if (typeof attached === 'function') {
+        const tables = attached();
+        return tables && typeof tables === 'object' ? tables : null;
+      }
+      if (attached && typeof attached === 'object') return attached;
     } catch {
       stats.errors += 1;
     }
@@ -790,15 +809,43 @@ export function createAirInputBridge(options = {}) {
     return active && typeof active === 'object' && active.nodeType === 1 ? active : null;
   }
 
+  function dispatchFocusPair(bubbleType, target, relatedTarget) {
+    if (syntheticFocusPairDepth >= 8) return;
+    syntheticFocusPairDepth += 1;
+    try {
+      dispatchEventSafe(target, buildEvent(bubbleType, {
+        bubbles: true,
+        cancelable: false,
+        detail: 0,
+        relatedTarget: relatedTarget || null,
+        timeStamp: now(),
+      }));
+    } finally {
+      syntheticFocusPairDepth -= 1;
+    }
+  }
+
   function dispatchFocusEvent(type, target, relatedTarget) {
-    const ev = buildEvent(type, {
-      bubbles: false,
-      cancelable: false,
-      detail: 0,
-      relatedTarget: relatedTarget || null,
-      timeStamp: now(),
-    });
-    dispatchEventSafe(target, ev);
+    syntheticFocusPairDepth += 1;
+    try {
+      dispatchEventSafe(target, buildEvent(type, {
+        bubbles: false,
+        cancelable: false,
+        detail: 0,
+        relatedTarget: relatedTarget || null,
+        timeStamp: now(),
+      }));
+    } finally {
+      syntheticFocusPairDepth -= 1;
+    }
+    // 冒泡对应事件（附加式，与规范顺序一致）：focusout 紧随 blur、focusin 紧随 focus。
+    // 仅在焦点仍归属目标时派发，避免处理器内重入改焦后发出过期通知；
+    // focusout/focusin 处理器 preventDefault 不影响既成焦点状态（cancelable=false）。
+    if (type === 'blur' && activeElementNode() !== target) {
+      dispatchFocusPair('focusout', target, relatedTarget);
+    } else if (type === 'focus' && activeElementNode() === target) {
+      dispatchFocusPair('focusin', target, relatedTarget);
+    }
   }
 
   function focusElement(el, relatedTarget = null) {
