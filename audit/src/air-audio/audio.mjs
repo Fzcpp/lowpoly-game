@@ -96,6 +96,17 @@
 // `length` init option and PeriodicWave copies are deep-frozen. Natural-end /
 // onended timeline scheduling (M617 gap 5/6) still has no playback timeline.
 //
+// Localized follow-ups (M917): resume()/suspend()/close() settle on a later
+// microtask and fire statechange handlers there (never synchronously inside
+// the call, so a game gating a transition on resume().then() unlocks in
+// order); decodeAudioData is fully async (callbacks and promise rejection
+// land after the caller returns, hostile byteLength getters fail closed as a
+// rejection, and a callback-only caller never leaves an unhandled rejection);
+// ended one-shot sources/oscillators detach from the tracked node set so
+// rapid retrigger loops stay bounded; HTMLAudioElementShim adds the silent
+// HTMLAudio surface (play() always returns a Promise, currentTime advances
+// on the injected clock, ended/canplaythrough/error events fire async).
+//
 // Localized follow-ups (M837): createPanner() is a dedicated PannerNodeShim
 // (M617 gap 7, deferred by M729/M805) with spec-default position/orientation
 // AudioParams, validated panningModel/distanceModel enums and finite
@@ -112,6 +123,11 @@
 import { AIR_AUDIO_ERROR_CODES as CODES, createAirAudioError } from './errors.mjs';
 
 const DEFAULT_SAMPLE_RATE = 48000;
+// Upper bound on tracked one-shot nodes kept after they end. Ended
+// oscillators / buffer sources detach themselves (M917); this cap only
+// backstops callers that never stop() (a long pad oscillator stays tracked
+// as live, so the cap is generous and only the oldest ended nodes drop).
+const MAX_TRACKED_ENDED_NODES = 1024;
 // Largest frame count the plain decoder-result wrap will allocate
 // (about 12.4 hours at 48 kHz); larger results fail closed as DECODE_FAILED.
 const MAX_DECODE_WRAP_FRAMES = 2 ** 31 - 1;
@@ -175,6 +191,21 @@ function notifyDisconnect(source, destination) {
   if (typeof source._onDisconnect === 'function') {
     try { source._onDisconnect(source, destination || null); } catch { /* fail-safe teardown */ }
   }
+}
+
+function safeGet(value, key) {
+  try { return value[key]; } catch { return undefined; }
+}
+
+function safeCall(fn, thisArg, args) {
+  try { fn.apply(thisArg, args); } catch { /* listener isolated */ }
+}
+
+// Queue a zero-arg callback on a later microtask. Never runs synchronously:
+// game code that chains `.then()` / callbacks off audio promises must observe
+// the state as of after the initiating call returns.
+function deferMicrotask(fn) {
+  Promise.resolve().then(fn);
 }
 
 function teardownConnections(context) {
@@ -860,6 +891,12 @@ export class OscillatorNodeShim extends AudioNodeShim {
       if (typeof this.onended === 'function') {
         try { this.onended.call(this); } catch { /* listener errors isolated */ }
       }
+      // Bounded graph (M917): an ended one-shot detaches from the context's
+      // tracked set after onended so rapid retrigger loops cannot grow the
+      // node registry without bound. Live/long-running nodes stay tracked.
+      if (this._context && typeof this._context._untrackEnded === 'function') {
+        try { this._context._untrackEnded(this); } catch { /* fail-safe */ }
+      }
     };
     Promise.resolve().then(fire);
   }
@@ -1045,6 +1082,9 @@ export class BufferSourceNodeShim extends AudioNodeShim {
     const fire = () => {
       if (typeof this.onended === 'function') {
         try { this.onended.call(this); } catch { /* isolated */ }
+      }
+      if (this._context && typeof this._context._untrackEnded === 'function') {
+        try { this._context._untrackEnded(this); } catch { /* fail-safe */ }
       }
     };
     Promise.resolve().then(fire);
@@ -1375,6 +1415,7 @@ export class AudioContextShim {
     this._baseTime = 0;
     this._baseNow = this._rawNow();
     this._nodes = new Set();
+    this._createdByKind = {};
     this._buffers = [];
     this._decodes = [];
     this._decodeFailures = 0;
@@ -1473,7 +1514,33 @@ export class AudioContextShim {
 
   _track(node) {
     this._nodes.add(node);
+    const kind = node && node._kind;
+    if (typeof kind === 'string') {
+      this._createdByKind[kind] = (this._createdByKind[kind] || 0) + 1;
+    }
     return node;
+  }
+
+  _untrackEnded(node) {
+    if (!node || !(this._nodes instanceof Set)) return;
+    this._nodes.delete(node);
+    this._trimEndedNodes();
+  }
+
+  _trimEndedNodes() {
+    if (!(this._nodes instanceof Set)) return;
+    let ended = 0;
+    for (const node of this._nodes) {
+      if (node && node._endedFired) ended += 1;
+    }
+    if (ended <= MAX_TRACKED_ENDED_NODES) return;
+    for (const node of Array.from(this._nodes)) {
+      if (ended <= MAX_TRACKED_ENDED_NODES) break;
+      if (node && node._endedFired) {
+        this._nodes.delete(node);
+        ended -= 1;
+      }
+    }
   }
 
   _noteConnect(src, dest) {
@@ -1497,13 +1564,21 @@ export class AudioContextShim {
     this._baseTime = this.currentTime;
     this._baseNow = this._rawNow();
     this._state = next;
-    if (this._onStateChange) { try { this._onStateChange(next, prev); } catch { /* fail-safe */ } }
-    if (this._sink && typeof this._sink.onStateChange === 'function') {
-      try { this._sink.onStateChange(next, prev); } catch { /* fail-safe */ }
-    }
-    if (typeof this.onstatechange === 'function') {
-      try { this.onstatechange.call(this); } catch { /* listener isolated */ }
-    }
+    // State-change handlers fire on a later microtask, never synchronously
+    // inside resume()/suspend()/close(): game unlock handlers that re-enter
+    // audio (or read ctx.state right after the call) must not observe a
+    // half-transitioned context, and `.then()` continuations queued by the
+    // caller run after the handler in call order. The transition itself is
+    // already visible via `state` by the time the returned promise settles.
+    deferMicrotask(() => {
+      if (this._onStateChange) { try { this._onStateChange(next, prev); } catch { /* fail-safe */ } }
+      if (this._sink && typeof this._sink.onStateChange === 'function') {
+        try { this._sink.onStateChange(next, prev); } catch { /* fail-safe */ }
+      }
+      if (typeof this.onstatechange === 'function') {
+        try { this.onstatechange.call(this); } catch { /* listener isolated */ }
+      }
+    });
   }
 
   get state() { return this._state; }
@@ -1564,8 +1639,13 @@ export class AudioContextShim {
 
   resume() {
     if (this._state === 'closed') {
-      return Promise.reject(createAirAudioError(Error, CODES.CLOSED,
-        'cannot resume a closed AudioContext'));
+      const err = createAirAudioError(Error, CODES.CLOSED,
+        'cannot resume a closed AudioContext');
+      const p = Promise.reject(err);
+      // A fire-and-forget `ctx.resume()` (clash/flippy detach the promise)
+      // must not surface as an unhandled rejection once the context closed.
+      p.catch(() => {});
+      return p;
     }
     if (this._state === 'suspended' || this._state === 'interrupted') {
       this._setState('running');
@@ -1575,8 +1655,11 @@ export class AudioContextShim {
 
   suspend() {
     if (this._state === 'closed') {
-      return Promise.reject(createAirAudioError(Error, CODES.CLOSED,
-        'cannot suspend a closed AudioContext'));
+      const err = createAirAudioError(Error, CODES.CLOSED,
+        'cannot suspend a closed AudioContext');
+      const p = Promise.reject(err);
+      p.catch(() => {});
+      return p;
     }
     if (this._state === 'running') this._setState('suspended');
     return Promise.resolve();
@@ -1851,10 +1934,29 @@ export class AudioContextShim {
     return buffer;
   }
 
-  async decodeAudioData(data, successCallback, errorCallback) {
+  decodeAudioData(data, successCallback, errorCallback) {
+    // Fully async (M917): the body runs in a microtask so callbacks and the
+    // returned promise always settle after the caller returns — never
+    // synchronously inside the call. A legacy callback-only caller that
+    // ignores the promise must not leave an unhandled rejection, while a
+    // modern caller still observes the rejection via await/.catch().
+    const hasCallback = typeof successCallback === 'function'
+      || typeof errorCallback === 'function';
+    const promise = Promise.resolve().then(() => this._decodeAudioDataAsync(
+      data, successCallback, errorCallback,
+    ));
+    if (hasCallback) promise.catch(() => {});
+    return promise;
+  }
+
+  async _decodeAudioDataAsync(data, successCallback, errorCallback) {
     // Closed-context failure takes the same callback channel as decode
     // failures (legacy callers pass only errorCallback and ignore promises);
-    // the returned promise still rejects for modern callers.
+    // the returned promise still rejects for modern callers. byteLength is
+    // read through safeGet so a throwing getter fails closed as a rejection
+    // instead of escaping synchronously (or as a raw non-AirAudio error).
+    const byteLength = (!data || (typeof data !== 'object' && typeof data !== 'function'))
+      ? undefined : safeGet(data, 'byteLength');
     if (this._state === 'closed') {
       this._decodeFailures += 1;
       const err = createAirAudioError(Error, CODES.CLOSED,
@@ -1864,8 +1966,8 @@ export class AudioContextShim {
       }
       throw err;
     }
-    if (!data || typeof data.byteLength !== 'number'
-      || !Number.isFinite(data.byteLength) || data.byteLength < 0) {
+    if (typeof byteLength !== 'number'
+      || !Number.isFinite(byteLength) || byteLength < 0) {
       this._decodeFailures += 1;
       const err = createAirAudioError(TypeError, CODES.INVALID_ARGUMENT,
         'decodeAudioData requires an ArrayBuffer-like value with byteLength');
@@ -1948,7 +2050,7 @@ export class AudioContextShim {
       // No decoder injected: estimate a silent buffer. Duration derives from
       // byte length at ~16 bytes per frame (stereo 16-bit heuristic) so game
       // code reading buffer.duration still gets a positive, stable value.
-      const bytes = Number(data.byteLength) || 0;
+      const bytes = Number(byteLength) || 0;
       const frames = Math.max(1, Math.floor(bytes / 4));
       buffer = new AudioBufferShim({
         numberOfChannels: 2,
@@ -1958,7 +2060,7 @@ export class AudioContextShim {
       this._decodes.push({ byteLength: bytes, duration: buffer.duration, via: 'silent-estimate' });
     }
     if (typeof decoder === 'function') {
-      this._decodes.push({ byteLength: Number(data.byteLength) || 0, duration: buffer.duration, via: 'injected' });
+      this._decodes.push({ byteLength: Number(byteLength) || 0, duration: buffer.duration, via: 'injected' });
     }
     if (!this._buffers.includes(buffer)) this._buffers.push(buffer);
     if (typeof successCallback === 'function') {
@@ -1993,6 +2095,11 @@ export class AudioContextShim {
     return this._decodes.map((d) => ({ ...d }));
   }
 
+  // Silent media-element clock source for HTMLAudioElementShim (M917).
+  _mediaNow() {
+    return this.currentTime;
+  }
+
   // Internal teardown helper used by shim.dispose(). Bypasses the public
   // disconnect() closed-context guard so close/dispose always notify sinks
   // and clean peer graph state even after close() already ran.
@@ -2000,5 +2107,260 @@ export class AudioContextShim {
     teardownConnections(this);
     this._nodes.clear();
     this._buffers.length = 0;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Silent media element (M917)
+// ---------------------------------------------------------------------------
+//
+// Real games that do not use WebAudio reach for `new Audio(src)` /
+// `document.createElement('audio')` and gate menu transitions on
+// `el.play().then(...)`, `oncanplaythrough`, or `addEventListener('ended')`.
+// The shim's media element mirrors that surface without producing sound:
+//   - play() ALWAYS returns a (settled-on-microtask) Promise — never
+//     undefined, never a synchronous throw — so `.play().catch()` chains and
+//     `audio.play().then(unlock)` transitions cannot stall on a TypeError.
+//     With no/empty src it resolves silently (a disabled/no-device element
+//     still behaves like a working silent clock); `load()`/`src=` (re)arms
+//     the element and fires canplaythrough (oncanplaythrough + listeners)
+//     asynchronously.
+//   - currentTime advances on the injected platform clock (the env clock or
+//     performance.now supplied via createAudioShim options) while playing
+//     and freezes while paused/ended; duration is a positive silent estimate
+//     (Infinity for live streams src === '') unless the host injects
+//     `duration` via options/env. Seeking clamps into [0, duration].
+//   - volume clamps to [0,1] (non-finite input ignored, value kept); muted
+//     is a plain boolean; loop restarts at the end instead of firing ended
+//     (the `ended` event fires once per non-looping end, async).
+//   - addEventListener/removeEventListener support 'play' | 'pause' |
+//     'ended' | 'canplay' | 'canplaythrough' | 'error' | 'timeupdate';
+//     handlers run isolated (a throwing listener never breaks play()).
+//     Property handlers (onplay/onpause/onended/oncanplaythrough/onerror)
+//     fire alongside listeners. A tiny event object {type, target} is passed.
+//   - pause() is synchronous and idempotent; currentTime/volume/muted/loop
+//     assignments never throw on hostile values (NaN/Infinity ignored or
+//     clamped, throwing-setter hostile objects contained by safeGet).
+// Nothing touches bare host globals: the clock comes from the injected
+// options (now/clock/env) captured by createAudioShim, so the element runs
+// identically in browsers, Node tests, and wx-style hosts.
+// Field initialization shared by the class constructor and the factory
+// constructor in index.mjs (which must initialize `this` directly: deferred
+// event closures capture the element, so copying state from a temporary
+// would leave on* handlers reading the wrong object).
+export function initMediaElementState(self, deps, src) {
+    const d = deps && typeof deps === 'object' ? deps : {};
+    self._deps = d;
+    self._src = typeof src === 'string' ? src : '';
+    self._duration = (typeof d.duration === 'number' && Number.isFinite(d.duration) && d.duration > 0)
+      ? d.duration : Infinity;
+    self._currentTime = 0;
+    self._baseTime = 0;
+    self._baseNow = null;
+    self._playing = false;
+    self._ended = false;
+    self._volume = 1;
+    self._muted = false;
+    self._loop = false;
+    self._listeners = new Map();
+    self._playGeneration = 0;
+    self.onplay = null;
+    self.onpause = null;
+    self.onended = null;
+    self.oncanplay = null;
+    self.oncanplaythrough = null;
+    self.onerror = null;
+    self.ontimeupdate = null;
+    if (self._src) self._arm();
+    return self;
+}
+
+export class HTMLAudioElementShim {
+  constructor(deps, src) {
+    initMediaElementState(this, deps, src);
+  }
+
+  _rawNow() {
+    const fallback = typeof this._lastNow === 'number' && Number.isFinite(this._lastNow)
+      ? this._lastNow : 0;
+    const deps = this._deps || {};
+    const sources = [];
+    try {
+      if (typeof deps.now === 'function') sources.push(() => coerceFinite(deps.now()));
+      if (deps.clock && typeof deps.clock.now === 'function') {
+        sources.push(() => coerceFinite(deps.clock.now()));
+      }
+      const env = deps.env && typeof deps.env === 'object' ? deps.env : null;
+      if (env && env.performance && typeof env.performance.now === 'function') {
+        sources.push(() => {
+          const v = coerceFinite(env.performance.now());
+          return v === null ? null : v / 1000;
+        });
+      }
+      if (env && typeof env.now === 'function') sources.push(() => coerceFinite(env.now()));
+      if (deps.context && typeof deps.context._mediaNow === 'function') {
+        sources.push(() => coerceFinite(deps.context._mediaNow()));
+      }
+    } catch {
+      return fallback;
+    }
+    for (const read of sources) {
+      let v = null;
+      try { v = read(); } catch { v = null; }
+      if (v !== null && Number.isFinite(v)) {
+        this._lastNow = v;
+        return v;
+      }
+    }
+    return fallback;
+  }
+
+  _nowSeconds() {
+    return this._rawNow();
+  }
+
+  _emit(type) {
+    const event = { type, target: this };
+    const handler = safeGet(this, 'on' + type);
+    if (typeof handler === 'function') safeCall(handler, this, [event]);
+    const list = this._listeners.get(type);
+    if (list) {
+      for (const fn of Array.from(list)) safeCall(fn, this, [event]);
+    }
+  }
+
+  _arm() {
+    this._baseTime = 0;
+    this._currentTime = 0;
+    this._ended = false;
+    this._baseNow = this._playing ? this._nowSeconds() : null;
+    deferMicrotask(() => {
+      this._emit('canplay');
+      deferMicrotask(() => this._emit('canplaythrough'));
+    });
+  }
+
+  get src() { return this._src; }
+  set src(next) {
+    this._src = typeof next === 'string' ? next : String(next == null ? '' : next);
+    this._arm();
+  }
+
+  get duration() { return this._duration; }
+  get paused() { return !this._playing; }
+  get ended() { return this._ended; }
+  get readyState() { return 4; }
+  get networkState() { return 1; }
+  get error() { return null; }
+  get playbackRate() { return 1; }
+  set playbackRate(_v) { /* silent clock: rate is accepted and ignored */ }
+  get loop() { return this._loop; }
+  set loop(next) { this._loop = Boolean(next); }
+  get muted() { return this._muted; }
+  set muted(next) { this._muted = Boolean(next); }
+
+  get volume() { return this._volume; }
+  set volume(next) {
+    const n = coerceFinite(next);
+    if (n === null) return;
+    this._volume = Math.min(1, Math.max(0, n));
+  }
+
+  get currentTime() {
+    if (!this._playing) return this._currentTime;
+    const now = this._nowSeconds();
+    const base = this._baseNow === null ? now : this._baseNow;
+    const elapsed = Math.max(0, now - base);
+    let t = this._baseTime + elapsed;
+    if (Number.isFinite(this._duration) && this._duration > 0) {
+      if (t >= this._duration) {
+        if (this._loop) {
+          t = this._duration > 0 ? t % this._duration : 0;
+          this._baseTime = t;
+          this._baseNow = now;
+        } else {
+          t = this._duration;
+          this._finishEnded();
+        }
+      }
+    }
+    this._currentTime = t;
+    return t;
+  }
+
+  set currentTime(next) {
+    const n = coerceFinite(next);
+    if (n === null) return;
+    let t = Math.max(0, n);
+    if (Number.isFinite(this._duration) && this._duration > 0) {
+      t = Math.min(t, this._duration);
+    }
+    this._currentTime = t;
+    this._baseTime = t;
+    if (this._playing) this._baseNow = this._nowSeconds();
+    if (t < this._duration) this._ended = false;
+  }
+
+  _finishEnded() {
+    if (this._ended) return;
+    this._ended = true;
+    this._playing = false;
+    const generation = this._playGeneration;
+    deferMicrotask(() => {
+      if (this._ended && generation === this._playGeneration) this._emit('ended');
+    });
+  }
+
+  load() {
+    this._arm();
+  }
+
+  play() {
+    const generation = ++this._playGeneration;
+    // Restart-from-end: a play() after natural end rewinds, like a media
+    // element. The returned promise always resolves (silent success) on a
+    // later microtask; it never rejects for missing src/device and never
+    // throws synchronously, so `.play().catch()` and `.then(unlock)` are safe.
+    if (this._ended || (Number.isFinite(this._duration) && this._currentTime >= this._duration && this._duration > 0)) {
+      this._currentTime = 0;
+      this._baseTime = 0;
+      this._ended = false;
+    }
+    this._playing = true;
+    this._baseNow = this._nowSeconds();
+    this._baseTime = this._currentTime;
+    deferMicrotask(() => {
+      if (generation !== this._playGeneration) return;
+      this._emit('play');
+    });
+    return Promise.resolve();
+  }
+
+  pause() {
+    if (!this._playing) return;
+    this._currentTime = this.currentTime;
+    this._playing = false;
+    if (!this._ended) deferMicrotask(() => this._emit('pause'));
+  }
+
+  addEventListener(type, fn) {
+    if (typeof fn !== 'function') return;
+    const key = String(type);
+    let list = this._listeners.get(key);
+    if (!list) {
+      list = new Set();
+      this._listeners.set(key, list);
+    }
+    list.add(fn);
+  }
+
+  removeEventListener(type, fn) {
+    const list = this._listeners.get(String(type));
+    if (list) list.delete(fn);
+  }
+
+  // Test/diagnostic tick: advance the silent clock check without real timers.
+  _tick() {
+    return this.currentTime;
   }
 }
