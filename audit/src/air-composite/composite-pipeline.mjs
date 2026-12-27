@@ -38,8 +38,8 @@
  * backdrop step is skipped only when there are no backdrop items.
  *
  * GL-state isolation: the whole composite (all phases) runs inside a snapshot/restore of the
- * draw/read framebuffer bindings, viewport, program, VAO, texture unit 0 + active unit bindings,
- * cap enables and blend state, restored in `finally` on success and failure. The internal
+ * draw/read framebuffer bindings, viewport, scissor box, program, VAO, texture unit 0 + active
+ * unit bindings, cap enables and blend state, restored in `finally` on success and failure. The internal
  * backdrop pass additionally snapshots per item. Layers therefore cannot leak GL bindings to
  * the host; a layer that needs persistent bindings must re-establish them after composite.
  *
@@ -79,6 +79,7 @@ const GL_FALLBACK = Object.freeze({
   ACTIVE_TEXTURE: 0x84e0,
   BLEND: 0x0be2,
   SCISSOR_TEST: 0x0c11,
+  SCISSOR_BOX: 0x0c10,
   STENCIL_TEST: 0x0b90,
   DEPTH_TEST: 0x0b71,
   BLEND_SRC_RGB: 0x80c9,
@@ -180,6 +181,10 @@ function snapshotGLState(gl) {
   const viewport = vpRaw && typeof vpRaw.length === 'number' && vpRaw.length >= 4
     ? [Number(vpRaw[0]), Number(vpRaw[1]), Number(vpRaw[2]), Number(vpRaw[3])]
     : null;
+  const scissorRaw = safeGetParameter(gl, enumOf(gl, 'SCISSOR_BOX'));
+  const scissorBox = scissorRaw && typeof scissorRaw.length === 'number' && scissorRaw.length >= 4
+    ? [Number(scissorRaw[0]), Number(scissorRaw[1]), Number(scissorRaw[2]), Number(scissorRaw[3])]
+    : null;
   const activeRaw = safeGetParameter(gl, enumOf(gl, 'ACTIVE_TEXTURE'));
   const texture0 = enumOf(gl, 'TEXTURE0');
   const activeTex = activeRaw === undefined || activeRaw === null ? texture0 : activeRaw;
@@ -212,6 +217,7 @@ function snapshotGLState(gl) {
     drawFb: drawFb || null,
     readFb: readFb === undefined ? (drawFb || null) : readFb,
     viewport,
+    scissorBox,
     activeTex,
     unit0Binding: unit0Raw === undefined ? null : unit0Raw,
     activeBinding: activeBinding === undefined ? null : activeBinding,
@@ -232,6 +238,9 @@ function restoreGLState(gl, saved) {
   callIf(gl, 'bindFramebuffer', readTarget, saved.readFb);
   if (saved.viewport) {
     callIf(gl, 'viewport', saved.viewport[0], saved.viewport[1], saved.viewport[2], saved.viewport[3]);
+  }
+  if (saved.scissorBox) {
+    callIf(gl, 'scissor', saved.scissorBox[0], saved.scissorBox[1], saved.scissorBox[2], saved.scissorBox[3]);
   }
   callIf(gl, 'useProgram', saved.prog || null);
   if (saved.vao !== undefined && typeof gl.bindVertexArray === 'function') {
