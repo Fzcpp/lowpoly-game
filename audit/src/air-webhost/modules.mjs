@@ -44,6 +44,18 @@
  * <expression>` is rewritten as `const __airDefault = <expression>`, preserving
  * native ESM continuation/ASI behavior across line breaks.
  *
+ * A regex literal on a new line after an unterminated import/export-from
+ * declaration (including import attributes), a bare local export clause,
+ * `break`/`continue` (with or without a same-line label) or `debugger` is
+ * lexed as a regex, not division: those statements are complete at the line
+ * break under ASI rules, so `/.../` cannot continue them. The tokenizer
+ * tracks those statement ends (statement-level context, including import
+ * clauses and attributes) and marks the final token so the `/` decision can
+ * accept a regex after the line break; inner regex characters (quotes,
+ * braces) therefore never enter the token stream as code. Division after
+ * ordinary expressions (identifiers, strings, numbers, templates, calls)
+ * across a line break stays division.
+ *
  * Structured error codes thrown while transforming a module:
  * - MODULE_DYNAMIC_IMPORT_UNSUPPORTED for dynamic import(...)
  * - MODULE_IMPORT_UNRESOLVED for bare, empty or otherwise unresolvable specifiers
@@ -415,6 +427,234 @@ function tokenizeModuleSource(source) {
 
     const recentTokens = [];
 
+    let stmtEndRegex = false;
+    let stmtPhase = null;
+
+    function resetStatementTracking() {
+      stmtEndRegex = false;
+      stmtPhase = null;
+    }
+
+    function completeStatement(target) {
+      stmtPhase = { kind: 'complete', target };
+      stmtEndRegex = true;
+    }
+
+    function beginStatementTracking(token) {
+      if (!isStatementContext()) return;
+      if (prev && prev.type === 'punct' && (prev.value === '.' || prev.value === '?.')) return;
+      if (!startsStatement(token, prev, prev2)) return;
+      if (token.value === 'import') {
+        stmtPhase = { kind: 'importStart', target: nest };
+        stmtEndRegex = false;
+      } else if (token.value === 'export') {
+        stmtPhase = { kind: 'exportStart', target: nest };
+        stmtEndRegex = false;
+      } else if (token.value === 'break' || token.value === 'continue') {
+        stmtPhase = { kind: 'breakContinue', target: nest, sawLabel: false };
+        stmtEndRegex = true;
+      } else if (token.value === 'debugger') {
+        stmtPhase = { kind: 'complete', target: nest };
+        stmtEndRegex = true;
+      }
+    }
+
+    function noteStatementToken(token) {
+      if (token.type === 'punct') {
+        noteStatementPunct(token);
+        return;
+      }
+      let phase = stmtPhase;
+      if (phase && token.depth < phase.target) {
+        resetStatementTracking();
+        phase = null;
+      }
+      if (!phase) {
+        if (token.type === 'ident') beginStatementTracking(token);
+        return;
+      }
+      const restart = () => {
+        resetStatementTracking();
+        if (token.type === 'ident') beginStatementTracking(token);
+      };
+      switch (phase.kind) {
+        case 'complete':
+          restart();
+          return;
+        case 'breakContinue':
+          if (token.type === 'ident' && !phase.sawLabel && !token.lineBreakBefore) {
+            phase.sawLabel = true;
+            return;
+          }
+          restart();
+          return;
+        case 'importStart':
+          if (token.type === 'string') {
+            phase.kind = 'importAfterSpec';
+            stmtEndRegex = true;
+          } else if (token.type === 'ident') {
+            phase.kind = 'importDefault';
+          } else {
+            resetStatementTracking();
+          }
+          return;
+        case 'importDefault':
+          if (isIdentToken(token, 'from')) phase.kind = 'importExpectSpec';
+          else resetStatementTracking();
+          return;
+        case 'importStar':
+          if (isIdentToken(token, 'as')) phase.kind = 'importStarAs';
+          else resetStatementTracking();
+          return;
+        case 'importStarAs':
+          if (token.type === 'ident') phase.kind = 'importAfterClauseName';
+          else resetStatementTracking();
+          return;
+        case 'importAfterClause':
+        case 'importAfterClauseName':
+          if (isIdentToken(token, 'from')) phase.kind = 'importExpectSpec';
+          else resetStatementTracking();
+          return;
+        case 'importExpectSpec':
+          if (token.type === 'string') {
+            phase.kind = 'importAfterSpec';
+            stmtEndRegex = true;
+          } else {
+            resetStatementTracking();
+          }
+          return;
+        case 'importAfterSpec':
+          if (token.type === 'ident' && !token.lineBreakBefore
+            && (token.value === 'with' || token.value === 'assert')) {
+            phase.kind = 'importAttrBrace';
+            stmtEndRegex = false;
+          } else {
+            restart();
+          }
+          return;
+        case 'importAttrBrace':
+          resetStatementTracking();
+          return;
+        case 'importAttrBody':
+        case 'importClause':
+        case 'exportClause':
+          return;
+        case 'exportStart':
+          resetStatementTracking();
+          return;
+        case 'exportAfterClause':
+          if (isIdentToken(token, 'from')) {
+            phase.kind = 'exportExpectSpec';
+            stmtEndRegex = false;
+          } else {
+            restart();
+          }
+          return;
+        case 'exportStar':
+          if (isIdentToken(token, 'as')) {
+            phase.kind = 'exportStarAs';
+          } else if (isIdentToken(token, 'from')) {
+            phase.kind = 'exportExpectSpec';
+          } else {
+            resetStatementTracking();
+          }
+          return;
+        case 'exportStarAs':
+          if (token.type === 'ident' || token.type === 'string') phase.kind = 'exportStarFrom';
+          else resetStatementTracking();
+          return;
+        case 'exportStarFrom':
+          if (isIdentToken(token, 'from')) phase.kind = 'exportExpectSpec';
+          else resetStatementTracking();
+          return;
+        case 'exportExpectSpec':
+          if (token.type === 'string') completeStatement(phase.target);
+          else resetStatementTracking();
+          return;
+        default:
+          resetStatementTracking();
+      }
+    }
+
+    function noteStatementPunct(token) {
+      const phase = stmtPhase;
+      if (!phase) return;
+      if (token.depth < phase.target) {
+        resetStatementTracking();
+        return;
+      }
+      if (token.value === ';') {
+        resetStatementTracking();
+        return;
+      }
+      switch (phase.kind) {
+        case 'importStart':
+          if (token.value === '*') phase.kind = 'importStar';
+          else if (token.value === '{') { phase.kind = 'importClause'; phase.braceDepth = 1; }
+          else resetStatementTracking();
+          return;
+        case 'importAfterComma':
+          if (token.value === '*') phase.kind = 'importStar';
+          else if (token.value === '{') { phase.kind = 'importClause'; phase.braceDepth = 1; }
+          else resetStatementTracking();
+          return;
+        case 'importDefault':
+          if (token.value === ',') phase.kind = 'importAfterComma';
+          else resetStatementTracking();
+          return;
+        case 'importClause':
+          if (token.value === '{') phase.braceDepth += 1;
+          else if (token.value === '}') {
+            phase.braceDepth -= 1;
+            if (phase.braceDepth === 0) phase.kind = 'importAfterClause';
+          }
+          return;
+        case 'importAttrBrace':
+          if (token.value === '{') {
+            phase.kind = 'importAttrBody';
+            phase.braceDepth = 1;
+          } else {
+            resetStatementTracking();
+          }
+          return;
+        case 'importAttrBody':
+          if (token.value === '{') phase.braceDepth += 1;
+          else if (token.value === '}') {
+            phase.braceDepth -= 1;
+            if (phase.braceDepth === 0) {
+              phase.kind = 'importAfterSpec';
+              stmtEndRegex = true;
+            }
+          }
+          return;
+        case 'exportStart':
+          if (token.value === '{') {
+            phase.kind = 'exportClause';
+            phase.braceDepth = 1;
+          } else if (token.value === '*') {
+            phase.kind = 'exportStar';
+          } else {
+            resetStatementTracking();
+          }
+          return;
+        case 'exportClause':
+          if (token.value === '{') phase.braceDepth += 1;
+          else if (token.value === '}') {
+            phase.braceDepth -= 1;
+            if (phase.braceDepth === 0) {
+              phase.kind = 'exportAfterClause';
+              stmtEndRegex = true;
+            }
+          }
+          return;
+        case 'exportAfterClause':
+          resetStatementTracking();
+          return;
+        default:
+          resetStatementTracking();
+      }
+    }
+
     function setPrev(token) {
       prev3 = prev2;
       prev2 = prev;
@@ -558,6 +798,8 @@ function tokenizeModuleSource(source) {
 
     function finishToken(token) {
       if (token.type !== 'punct') noteMemberToken(token);
+      noteStatementToken(token);
+      if (stmtEndRegex === true) token.regexAfterAsi = true;
       updatePendingClass(token);
       sink.push(token);
       setPrev(token);
@@ -622,7 +864,7 @@ function tokenizeModuleSource(source) {
         sawBreak = false;
         continue;
       }
-      if (ch === '/' && regexAllowed(prev)) {
+      if (ch === '/' && (regexAllowed(prev) || (sawBreak && prev && prev.regexAfterAsi === true))) {
         const token = readRegex(i, templateId, sawBreak);
         if (token) {
           finishToken(token);

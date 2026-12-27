@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
+import { execFileSync } from 'node:child_process';
 
 import {
   createAirWebHost,
@@ -2417,4 +2418,198 @@ test('cached module source load failures keep per-entry attribution and are fetc
   assert.match(responseFail.summary.errors[0].message, /Script load failed for https:\/\/example\.com\/app\/missing\.js: fetch failed \(404\)/);
   assert.match(responseFail.summary.errors[1].message, /imported by https:\/\/example\.com\/app\/e1\.js failed to load: fetch failed \(404\)/);
   responseFail.host.dispose();
+});
+
+function nativeCheck(source) {
+  const script = [
+    'const src = process.argv[1];',
+    'try {',
+    '  const m = new (require("node:vm").SourceTextModule)(src);',
+    '  const dep = new (require("node:vm").SourceTextModule)("export const a = 5; export const ok = 6; export default 7;");',
+    '  m.link(() => dep).then(() => m.evaluate()).then(() => {',
+    '    process.stdout.write("ok:" + JSON.stringify(Object.keys(m.namespace).sort()));',
+    '  }).catch((err) => {',
+    '    process.stdout.write("err:" + String(err && err.message).split("\\n")[0]);',
+    '  });',
+    '} catch (err) {',
+    '  process.stdout.write("err:" + String(err && err.message).split("\\n")[0]);',
+    '}',
+  ].join('\n');
+  try {
+    const out = execFileSync(
+      process.execPath,
+      ['--experimental-vm-modules', '-e', script, '--', source],
+      { encoding: 'utf8', timeout: 15000, stdio: ['ignore', 'pipe', 'ignore'] },
+    );
+    return out;
+  } catch (err) {
+    return `exit:${err.status}`;
+  }
+}
+
+test('regex literals on a new line after unterminated import/export declarations and break/continue/debugger keep native meaning', async () => {
+  const sideUrl = 'https://example.com/app/side.js';
+  const sideSource = [
+    'export const a = 5;',
+    'export const ok = 6;',
+    'export default 7;',
+    'window.__sideRan = (window.__sideRan || 0) + 1;',
+  ].join('\n');
+  const probes = [
+    '/export/.test("export")',
+    '/import("x")/.test("x")',
+    "/don't/",
+    '/export const fake = 99/.test("x")',
+    '/export default 123/.test("x")',
+    '/re/.source',
+  ];
+  const unterminatedForms = [
+    ['side-effect import', 'import "./side.js"'],
+    ['default import', 'import d from "./side.js"'],
+    ['named import', 'import { a } from "./side.js"'],
+    ['namespace import', 'import * as ns from "./side.js"'],
+    ['default+named import', 'import d, { a } from "./side.js"'],
+    ['local export clause', 'const a = 5;\nexport { a }'],
+    ['re-export clause', 'export { a } from "./side.js"'],
+    ['export star', 'export * from "./side.js"'],
+    ['export namespace', 'export * as ns from "./side.js"'],
+  ];
+  const importLabels = new Set([
+    'side-effect import', 'default import', 'named import', 'namespace import', 'default+named import',
+  ]);
+  const cases = [];
+  for (const [label, head] of unterminatedForms) {
+    for (let pi = 0; pi < probes.length; pi += 1) {
+      const probe = probes[pi];
+      let tail = '';
+      if (importLabels.has(label) || label === 'local export clause' || label === 'export star') {
+        tail = '\nexport const ok = 1;';
+      }
+      cases.push({ id: `${label} probe ${pi}`, label, probe, pi, source: `${head}\n${probe};${tail}` });
+    }
+  }
+  const statementForms = [
+    ['break with label', 'let hit = false;\nouter: for (let i = 0; i < 1; i += 1) { break outer', ' }'],
+    ['break without label', 'let hit = false;\nfor (let i = 0; i < 1; i += 1) { break', ' }'],
+    ['continue with label', 'let hit = false;\nouter: for (let i = 0; i < 1; i += 1) { continue outer', ' }'],
+    ['continue without label', 'let hit = false;\nfor (let i = 0; i < 1; i += 1) { continue', ' }'],
+    ['debugger', 'debugger', ''],
+  ];
+  for (const [label, head, suffix] of statementForms) {
+    for (let pi = 0; pi < probes.length; pi += 1) {
+      const probe = probes[pi];
+      cases.push({ id: `${label} probe ${pi}`, label, probe, pi, source: `${head}\n${probe};${suffix}\nexport const ok = 1;` });
+    }
+  }
+
+  const transformed = cases.map((entry) => {
+    let keys = null;
+    let error = null;
+    try {
+      const result = transformModuleSource(entry.source, { url: BASE });
+      keys = result.exportNames.slice().sort();
+    } catch (err) {
+      error = err;
+    }
+    return { ...entry, keys, error };
+  });
+  for (const entry of transformed) {
+    const native = nativeCheck(entry.source);
+    assert.ok(native.startsWith('ok:'), `${entry.id}: native ESM rejected the case (${native})`);
+    const nativeKeys = JSON.parse(native.slice(3));
+    assert.equal(entry.error, null, `${entry.id}: host transform failed (${entry.error && entry.error.message})`);
+    if (entry.label === 'export star') {
+      const localKeys = entry.keys.filter((name) => nativeKeys.includes(name)).sort();
+      assert.deepEqual(localKeys, entry.keys.slice().sort(), `${entry.id}: host local export names diverge from native`);
+      assert.deepEqual(entry.keys, ['ok'], `${entry.id}: star re-export contributes no static names in the host`);
+    } else {
+      assert.deepEqual(entry.keys, nativeKeys, `${entry.id}: host export names diverge from native`);
+    }
+  }
+
+  const runtimeProbeValues = {
+    0: [true],
+    1: [false],
+    2: ["don't"],
+    3: [false],
+    4: [false],
+    5: ['re'],
+  };
+  for (const entry of transformed) {
+    if (!importLabels.has(entry.label)) continue;
+    const lines = entry.source.split('\n');
+    const probeExpr = entry.probe === "/don't/" ? `(${entry.probe}).source` : entry.probe;
+    lines[1] = `window.__hits.push(${probeExpr});`;
+    lines.splice(1, 0, 'window.__hits = [];');
+    const runtimeSource = lines.join('\n');
+    const env = await runHtml(scriptForModule(runtimeSource), { files: { [sideUrl]: sideSource } });
+    assert.equal(env.summary.failed, 0, `${entry.id} runtime failed: ${JSON.stringify(env.summary.errors)}`);
+    assert.deepEqual(plain(env.win.__hits), runtimeProbeValues[entry.pi], `${entry.id}: probe value`);
+    env.host.dispose();
+  }
+
+  const namespaceCases = [
+    {
+      id: 'side-effect import /export/',
+      source: 'import "./side.js"\n/export/.test("export");\nexport const ok = 1;',
+      expectedKeys: ['ok'],
+    },
+    {
+      id: 'side-effect import fake export regex',
+      source: 'import "./side.js"\n/export const fake = 99/.test("x");\nexport const ok = 1;',
+      expectedKeys: ['ok'],
+    },
+    {
+      id: 'side-effect import default regex',
+      source: 'import "./side.js"\n/export default 123/.test("x");\nexport const ok = 1;',
+      expectedKeys: ['ok'],
+    },
+    {
+      id: 'local export clause /export/',
+      source: 'const a = 5;\nexport { a }\n/export/.test("export");\nexport const ok = 1;',
+      expectedKeys: ['a', 'ok'],
+    },
+    {
+      id: 're-export clause /export/',
+      source: 'export { a } from "./side.js"\n/export/.test("export");',
+      expectedKeys: ['a'],
+    },
+  ];
+  for (const entry of namespaceCases) {
+    const importer = [
+      "import * as ns from './probe.js';",
+      'window.__keys = Object.keys(ns);',
+      'window.__ok = ns.ok;',
+    ].join('\n');
+    const env = await runHtml(scriptForModule(importer), {
+      files: {
+        [sideUrl]: sideSource,
+        'https://example.com/app/probe.js': entry.source,
+      },
+    });
+    assert.equal(env.summary.failed, 0, `${entry.id} namespace run failed: ${JSON.stringify(env.summary.errors)}`);
+    assert.deepEqual(plain(env.win.__keys), entry.expectedKeys.slice().sort(), `${entry.id}: namespace keys`);
+    if (entry.expectedKeys.includes('ok')) {
+      assert.equal(env.win.__ok, 1, `${entry.id}: ok value`);
+    }
+    env.host.dispose();
+  }
+
+  const divisionSources = [
+    'export const v = 8\n/ 2;',
+    'export const v = (8)\n/ 2;',
+  ];
+  for (const source of divisionSources) {
+    const native = nativeCheck(source);
+    assert.ok(native.startsWith('ok:'), `division case native rejected (${native})`);
+    const result = transformModuleSource(source, { url: BASE });
+    assert.equal(result.passthrough, false);
+    const env = await runHtml(scriptForModule(source), { files: {} });
+    assert.equal(env.summary.failed, 0, `division case failed: ${JSON.stringify(env.summary.errors)}`);
+    env.host.dispose();
+  }
+  const divValue = await runHtml(scriptForModule('export const v = 8\n/ 2;\nwindow.__divValue = v;'), { files: {} });
+  assert.equal(divValue.summary.failed, 0);
+  assert.equal(divValue.win.__divValue, 4);
+  divValue.host.dispose();
 });
