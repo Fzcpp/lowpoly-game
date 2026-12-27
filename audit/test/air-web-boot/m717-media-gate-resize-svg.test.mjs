@@ -9,8 +9,9 @@
 // - SVG registry: an ensure() rejection with code STALE (entry invalidated while decoding)
 //   or CAP_EXCEEDED is not a decode failure of the live entry; it must not pollute
 //   `svg.lastError` / `svgFailedTotal` (pre-fix the stale message sat next to `error: 0`).
-//   R2: CAP rejection driven through boot via `options.svgOptions.maxEntries` (registry
-//   exposes the cap as `maxEntries`; scan-overflow CAP stays in `registry.lastErrors`).
+//   R2: cap-1 scan overflow pins `svgOptions.maxEntries` forwarding; scan-overflow CAP stays
+//   in `registry.lastErrors` (boot svgDiagnostics never surfaces it — see report follow-up).
+//   R3: a stubbed registry whose ensure() rejects CAP_EXCEEDED pins the boot handler skip.
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -153,7 +154,7 @@ test('m717: gate budget is measured from the first pending tick even when media 
 });
 
 // ---------------------------------------------------------------------------
-// Resize flush cap diagnostics (M701 R6 bound)
+// Resize flush cap diagnostics (M701 bound, pinned here as M717 G2)
 // ---------------------------------------------------------------------------
 
 function resizeBoot({ present, mode = 'canvas2d' } = {}) {
@@ -209,7 +210,7 @@ function resizeBoot({ present, mode = 'canvas2d' } = {}) {
   return { boot, hostBundle, harness };
 }
 
-test('m717 R6: a resize listener emitting a new viewport on every flush pass is capped and counted (flushCapped)', async () => {
+test('m717: a resize listener emitting a new viewport on every flush pass is capped and counted (flushCapped)', async () => {
   const t = resizeBoot({
     present(ctx, harness, hostBundle) {
       hostBundle.emitResize({ width: 500, height: 300, dpr: 1 });
@@ -304,11 +305,11 @@ test('m717: STALE svg ensure rejection (entry invalidated mid-decode) does not p
 });
 
 test('m717 r2: CAP_EXCEEDED scan overflow stays out of boot svg diagnostics (registry.lastErrors carries it)', async () => {
-  // Review R1 P2-1: at the registry default cap (256) an overflowing node is never
-  // registered, so boot's ensure never sees CAP_EXCEEDED. Forwarding a small cap via
-  // options.svgOptions.maxEntries=1 makes the *second* boot-ensured svg exceed capacity
-  // while the first entry is still pending (tryEvict skips pending), so ensure()
-  // rejects CAP_EXCEEDED — this pins the G3 skip on a real boot-traversed CAP.
+  // Review R1 P2-1 (scan-overflow half): at the registry default cap (256) an overflowing
+  // node is never registered, so boot's ensure() is never called for it. Forwarding a small
+  // cap via options.svgOptions.maxEntries=1 pins the reachable symptom end-to-end (the next
+  // test pins the ensure()-rejection handler branch): registration is refused at scan
+  // (registry.lastErrors carries CAP_EXCEEDED), no decode starts for svg2, no ensure rejection.
   const gates = [];
   const envBundle = createFakeEnv();
   const env = envBundle.env;
@@ -348,15 +349,15 @@ test('m717 r2: CAP_EXCEEDED scan overflow stays out of boot svg diagnostics (reg
     assert.equal(gates.length, 1, 'first svg decode in flight (pending at cap)');
 
     // Second svg overflows the cap while the first is still pending: registration is
-    // refused (registry.lastErrors carries CAP) and boot's ensure for the variant
-    // rejects CAP_EXCEEDED without starting a decode.
+    // refused at scan (registry.lastErrors carries CAP); no decode starts and no
+    // ensure() rejection occurs — reconcile refuses registration before any ensure.
     const svg2 = makeSvg(6, 6);
     boot.doc.getElementById('host2').appendChild(svg2);
     assert.equal(boot.render(32).reason, 'images-pending');
     await flushAsync();
-    assert.equal(gates.length, 1, 'CAP rejection starts no decode');
+    assert.equal(gates.length, 1, 'scan overflow starts no decode for svg2');
     let diag = boot.getDiagnostics().imageResources;
-    assert.equal(diag.svg.lastError, null, 'CAP_EXCEEDED is not a decode failure');
+    assert.equal(diag.svg.lastError, null, 'scan-overflow CAP is not a decode failure');
     assert.equal(diag.svg.failedTotal, 0);
     assert.equal(diag.svg.error, 0);
     assert.equal(diag.svg.entries, 1, 'only the first svg is registered at cap 1');
@@ -377,6 +378,97 @@ test('m717 r2: CAP_EXCEEDED scan overflow stays out of boot svg diagnostics (reg
   }
 });
 
+test('m717 r3: boot handler skip keeps CAP_EXCEEDED ensure rejection out of lastError/failedTotal', async () => {
+  // P2-1 (handler half): the scan-overflow test above never calls ensure() for the
+  // capped svg, so this test pins the boot.mjs handler branch itself. After boot.init()
+  // the live registry's ensure is stubbed to reject with a CAP_EXCEEDED-coded error —
+  // the same shape registry.ensure() throws at the cap when all entries are pending
+  // (registry.mjs capError); the rejection is delivered to the version-2 pending entry
+  // created by the mutation below, so removing CAP_EXCEEDED from the handler skip must
+  // redden lastError/failedTotal below.
+  const gates = [];
+  const envBundle = createFakeEnv();
+  const env = envBundle.env;
+  env.createImageBitmap = () => {
+    const gate = deferred();
+    gates.push(gate);
+    return gate.promise;
+  };
+  const stub = createStubAssemblyFactory({});
+  const boot = createAirGameBoot({
+    env,
+    baseUrl: BASE,
+    options: {
+      html: '<html><body><div id="host"></div></body></html>',
+      mode: 'dom-ui',
+      virtualTime: 0,
+      evaluator: createRecordingEvaluator().evaluate,
+      deps: { createAssembly: stub },
+    },
+  });
+  try {
+    await boot.init();
+    const svg = boot.doc.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.setAttribute('viewBox', '0 0 10 10');
+    const rect = boot.doc.createElementNS('http://www.w3.org/2000/svg', 'rect');
+    rect.setAttribute('width', '2');
+    rect.setAttribute('height', '2');
+    svg.appendChild(rect);
+    boot.doc.getElementById('host').appendChild(svg);
+    assert.equal(boot.render(16).reason, 'images-pending');
+    assert.equal(boot.svgRegistry.entries.size, 1);
+    assert.equal(gates.length, 1, 'first decode in flight and pending');
+
+    // Resolve the real decode so the lone entry is settled (ready, not pending), then
+    // wrap ensure() so the *next* boot ensure rejects CAP_EXCEEDED. The CAP stub fires
+    // once; the handler's ensureSvgResources() retry then runs the real ensure, which
+    // starts the replacement decode asserted below.
+    gates[0].resolve({ image: { id: 'first' }, width: 10, height: 10 });
+    await flushAsync();
+    assert.equal(boot.render(32).rendered, true);
+    let diag = boot.getDiagnostics().imageResources;
+    assert.equal(diag.svg.ready, 1);
+    assert.equal(diag.svg.entries, 1);
+
+    const registry = boot.svgRegistry;
+    const originalEnsure = registry.ensure;
+    let capCalls = 0;
+    registry.ensure = (node, variantOptions) => {
+      if (capCalls > 0) return originalEnsure.call(registry, node, variantOptions);
+      capCalls += 1;
+      const err = new Error('createSvgResourceRegistry: maxEntries (256) reached');
+      err.code = 'CAP_EXCEEDED';
+      return Promise.reject(err);
+    };
+
+    // ensureSvgResources only ensures pending entries and the ready entry is settled,
+    // so drive a *pending* variant: mutate the svg so refresh registers a new pending
+    // version-2 entry, whose boot ensure() then hits the CAP stub. The replacement
+    // entry decodes via the handler retry.
+    svg.setAttribute('viewBox', '0 0 20 20');
+    assert.equal(boot.render(48).reason, 'images-pending');
+    await flushAsync();
+    assert.equal(capCalls, 1, 'boot ensured the replacement entry exactly once into the CAP stub');
+    diag = boot.getDiagnostics().imageResources;
+    assert.equal(diag.svg.lastError, null, 'CAP_EXCEEDED rejection is not recorded as a decode failure');
+    assert.equal(diag.svg.failedTotal, 0);
+    assert.equal(diag.svg.error, 0);
+    assert.equal(gates.length, 2, 'handler retry decodes the replacement entry');
+
+    gates[1].resolve({ image: { id: 'second' }, width: 20, height: 20 });
+    await flushAsync();
+    assert.equal(boot.render(64).rendered, true);
+    diag = boot.getDiagnostics().imageResources;
+    assert.equal(diag.svg.ready, 1);
+    assert.equal(diag.svg.entries, 1);
+    assert.equal(diag.svg.lastError, null);
+    assert.equal(diag.svg.failedTotal, 0);
+    assert.equal(diag.svg.error, 0);
+  } finally {
+    boot.dispose();
+  }
+});
+
 test('m717 r2: svgOptions.maxEntries validation rejects non-positive-integer caps', async () => {
   const envBundle = createFakeEnv();
   const stub = createStubAssemblyFactory({});
@@ -392,5 +484,47 @@ test('m717 r2: svgOptions.maxEntries validation rejects non-positive-integer cap
         deps: { createAssembly: stub },
       },
     }), /svgOptions\.maxEntries/, `maxEntries=${String(bad)}`);
+  }
+});
+
+test('m717 r3: svgOptions validation pins Infinity/array rejection and null/undefined default', async () => {
+  const envBundle = createFakeEnv();
+  const stub = createStubAssemblyFactory({});
+  const baseOptions = {
+    html: '<html><body><div id="host"></div></body></html>',
+    mode: 'dom-ui',
+    virtualTime: 0,
+    evaluator: createRecordingEvaluator().evaluate,
+    deps: { createAssembly: stub },
+  };
+  // (a) Infinity is not an integer -> INVALID_OPTIONS.
+  assert.throws(() => createAirGameBoot({
+    env: envBundle.env, baseUrl: BASE,
+    options: { ...baseOptions, svgOptions: { maxEntries: Infinity } },
+  }), /svgOptions\.maxEntries/, 'maxEntries=Infinity');
+  // (c) an array svgOptions is not a plain options object -> INVALID_OPTIONS.
+  assert.throws(() => createAirGameBoot({
+    env: envBundle.env, baseUrl: BASE,
+    options: { ...baseOptions, svgOptions: [] },
+  }), /svgOptions must be an object/, 'svgOptions=[]');
+  // A non-object svgOptions is rejected by the same guard.
+  assert.throws(() => createAirGameBoot({
+    env: envBundle.env, baseUrl: BASE,
+    options: { ...baseOptions, svgOptions: 'cap' },
+  }), /svgOptions must be an object/, 'svgOptions="cap"');
+  // (b) null/undefined maxEntries deliberately means "use the registry default" (256) —
+  // a specified semantic, pinned so a refactor treating null as invalid fails here.
+  for (const opt of [{ maxEntries: null }, { maxEntries: undefined }, {}]) {
+    const boot = createAirGameBoot({
+      env: envBundle.env, baseUrl: BASE,
+      options: { ...baseOptions, svgOptions: opt },
+    });
+    try {
+      await boot.init();
+      assert.equal(boot.svgRegistry.maxEntries, 256, `maxEntries default for ${JSON.stringify(opt)}`);
+      assert.equal(boot.svgRegistry.entries.size, 0);
+    } finally {
+      boot.dispose();
+    }
   }
 });

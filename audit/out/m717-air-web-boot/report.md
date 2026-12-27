@@ -55,14 +55,30 @@ skip `lastSvgError`/`svgFailedTotal`/`svgEnsureRejected` and just re-run
 refresh) decodes. Real decode failures of still-registered entries keep the M566/M701
 accounting byte-for-byte.
 
-R2 (review P2-1): at the registry default cap (256) a scan-overflow node is never
-registered, so its `CAP_EXCEEDED` stays in `registry.lastErrors`/scan errors and never
-reaches boot's ensure (empirically verified by review sim). Boot now forwards
-`options.svgOptions.maxEntries` (validated positive integer) to the registry, and the
-R2 test drives a cap-1 boot (first svg pending) so the second svg's overflow is pinned
-end-to-end: no decode starts, `svg.lastError`/`failedTotal`/`error` stay clean,
-`entries=1`, and the CAP surfaces in `registry.lastErrors` — while the handler's
-STALE/CAP skip stays as belt-and-braces for any caught CAP rejection.
+R2 (review P2-1, scan-overflow half): at the registry default cap (256) a scan-overflow
+node is never registered, so its `CAP_EXCEEDED` stays in `registry.lastErrors`/scan errors
+and never reaches boot's ensure (empirically verified by review sim). Boot now forwards
+`options.svgOptions.maxEntries` (validated positive integer) to the registry, and the R2
+test drives a cap-1 boot (first svg pending) so the second svg's overflow is pinned
+end-to-end: registration refused at scan, no decode starts, no ensure() rejection occurs,
+`svg.lastError`/`failedTotal`/`error` stay clean, `entries=1`, and the CAP surfaces in
+`registry.lastErrors`.
+
+R3 (review2 P2-1/P2-2/P2-3/P2-4/P2-5): the handler-skip half is now exercised directly —
+with the scan-overflow test still pinning forwarding, a new test stubs the live registry's
+`ensure()` to reject `CAP_EXCEEDED`-coded on the mutation-created pending entry and asserts
+`lastError`/`failedTotal`/`error` stay clean while the handler retry decodes. Removing
+`CAP_EXCEEDED` from the handler skip reddens exactly that test (`lastError` becomes the CAP
+message), verified by mutation then byte-identical restore. The svgOptions matrix gains
+`maxEntries: Infinity` (rejected), `svgOptions: []`/non-object (rejected), and
+`maxEntries: null`/undefined/absent (pinned to the registry default 256). Test comments in
+the scan-overflow test now state "registration refused at scan; no decode, no ensure
+rejection". The G2 test name drops the leftover M701 "R6" label (now `m717: ...`).
+Follow-up (P2-5, pre-existing, scope-out for M717): boot `svgDiagnostics` is load-side only
+(`lastError`/`failedTotal`/`error`/`entries`); a scan-overflow CAP is visible only via
+`boot.svgRegistry.lastErrors`, so a diagnostics-only consumer sees a silently-missing svg
+(`entries=1`, no CAP in boot output). Backlog: surface `registry.lastErrors` count/code into
+boot svgDiagnostics when `svgOptions.maxEntries` lands in a production caller. Not fixed here.
 
 ## Files changed
 
@@ -72,9 +88,10 @@ STALE/CAP skip stays as belt-and-braces for any caught CAP rejection.
   G3 STALE/CAP skip in the SVG ensure rejection handler; module header updated.
   R2: `options.svgOptions.maxEntries` forwarded (+validated) to the registry; G1
   staggered-join comment corrected to remaining-budget wording.
-- `audit/test/air-web-boot/m717-media-gate-resize-svg.test.mjs` — 6 focused tests
-  (G1 swap + settle-before-tick, G2 cap, G3 stale-mid-decode, R2 CAP-over-boot +
-  `svgOptions.maxEntries` validation).
+- `audit/test/air-web-boot/m717-media-gate-resize-svg.test.mjs` — 8 focused tests
+  (G1 swap + settle-before-tick, G2 cap, G3 stale-mid-decode, R2 CAP-over-boot scan
+  overflow + `svgOptions.maxEntries` validation, R3 CAP handler-skip + svgOptions
+  edge validation).
 - `audit/test/air-web-boot/m701-media-gate-resize.test.mjs` — five additive-fields
   deep-equals gain `flushCapped: 0` (only non-new-file edit).
 - `audit/out/m717-air-web-boot/report.md` — this report (under the gitignored `out/`
@@ -82,12 +99,15 @@ STALE/CAP skip stays as belt-and-braces for any caught CAP rejection.
 
 ## Verification [T]
 
-- New file: **6/6 pass, exit 0** (R1: 4/4; R2 adds the CAP-over-boot and
-  `svgOptions.maxEntries`-validation tests).
+- New file: **8/8 pass, exit 0** (R1: 4/4; R2 adds the CAP-over-boot scan-overflow and
+  `svgOptions.maxEntries`-validation tests; R3 adds the CAP handler-skip and svgOptions
+  edge-validation tests).
 - Mutation teeth (each reverted in isolation → exactly its focused test red, restored
   → green, `cmp` byte-identical restore verified): G3 skip disabled (STALE test red,
-  "STALE rejection is not recorded as a decode failure"); G1 `episodeStale` forced
-  false (swap test red); G2 counter increment removed (cap test red).
+  "STALE rejection is not recorded as a decode failure"); removing `CAP_EXCEEDED` alone
+  from the handler skip (R3 handler test red, `lastError` = CAP message; R2 scan-overflow
+  test stays green as documented); G1 `episodeStale` forced false (swap test red); G2
+  counter increment removed (cap test red).
 - Directed suites: `m701` + `m683` + `m669` + `m566` + `m680` + `m711` + `m717` =
   **72/72 pass, exit 0**.
 - Full module suite `node --test test/air-web-boot/*.test.mjs`: R1 **242/242 pass,
