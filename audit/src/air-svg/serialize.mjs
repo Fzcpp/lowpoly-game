@@ -2533,22 +2533,37 @@ function parseViewBox(raw) {
 const PAR_ALIGN_RE = /^(xMin|xMid|xMax)(YMin|YMid|YMax)$/;
 
 /**
- * Parse a `preserveAspectRatio` attribute (M910). Returns
- * `{alignX, alignY, meetOrSlice}` with `meetOrSlice` in
+ * Parse a `preserveAspectRatio` attribute (M910; M1053 case-sensitivity).
+ * Returns `{alignX, alignY, meetOrSlice}` with `meetOrSlice` in
  * `'meet'|'slice'`, or `{align: 'none'}` for `none`, or null for
  * missing/garbage input (callers apply the SVG default `xMidYMid meet`).
  * A bare alignment without a meet/slice token defaults to `meet`.
+ *
+ * The SVG grammar is case-sensitive and whitespace-trimmed: only the
+ * exact tokens `none`, `xMin`/`xMid`/`xMax` + `YMin`/`YMid`/`YMax`, and
+ * `meet`/`slice` are valid — `NONE`, `xmidymid`, `MEET` and `Slice` are
+ * invalid values and fall back to the default. A leading `defer`
+ * keyword (SVG2, for `<image>` references) is accepted and skipped.
+ * Any token beyond the grammar (`xMinYMin meet extra`, `none extra`)
+ * invalidates the whole value, which also falls back to the default.
  */
 function parsePreserveAspectRatio(raw) {
   if (typeof raw !== 'string') return null;
   const tokens = raw.trim().split(/\s+/).filter(Boolean);
   if (tokens.length === 0) return null;
-  if (tokens[0].toLowerCase() === 'none') return { align: 'none' };
-  const m = PAR_ALIGN_RE.exec(tokens[0]);
+  let i = 0;
+  if (tokens[0] === 'defer') i += 1;
+  if (i >= tokens.length) return null;
+  if (tokens[i] === 'none') {
+    return i === tokens.length - 1 ? { align: 'none' } : null;
+  }
+  const m = PAR_ALIGN_RE.exec(tokens[i]);
   if (!m) return null;
   let meetOrSlice = 'meet';
-  if (tokens.length > 1) {
-    const t = tokens[1].toLowerCase();
+  if (tokens.length > i + 1) {
+    // Exactly one optional meet/slice token may follow the alignment.
+    if (tokens.length !== i + 2) return null;
+    const t = tokens[i + 1];
     if (t === 'meet' || t === 'slice') meetOrSlice = t;
     else return null;
   }
@@ -2574,14 +2589,24 @@ function parAlignOffset(align, viewportSize, viewBoxSize) {
  * (possibly negative under slice) distributed by xMin/xMid/xMax and
  * YMin/YMid/YMax. Returns null for non-positive/non-finite inputs.
  */
+function allFiniteMatrix(m) {
+  return m.every((n) => Number.isFinite(n));
+}
+
 function viewportTransform(viewportW, viewportH, viewBox, par) {
   if (!(viewportW > 0) || !(viewportH > 0)
     || !Number.isFinite(viewportW) || !Number.isFinite(viewportH)) return null;
-  if (!viewBox || !(viewBox.width > 0) || !(viewBox.height > 0)) return null;
+  if (!viewBox || !(viewBox.width > 0) || !(viewBox.height > 0)
+    || !Number.isFinite(viewBox.width) || !Number.isFinite(viewBox.height)
+    || !Number.isFinite(viewBox.minX) || !Number.isFinite(viewBox.minY)) return null;
   if (par && par.align === 'none') {
     const sx = viewportW / viewBox.width;
     const sy = viewportH / viewBox.height;
-    return [sx, 0, 0, sy, -viewBox.minX * sx, -viewBox.minY * sy];
+    const m = [sx, 0, 0, sy, -viewBox.minX * sx, -viewBox.minY * sy];
+    // M1053: a subnormal viewBox can overflow sx to Infinity (and
+    // Infinity * 0 to NaN in the translation); never hand callers a
+    // non-finite matrix — the degenerate-viewBox contract is null.
+    return allFiniteMatrix(m) ? m : null;
   }
   const sx = viewportW / viewBox.width;
   const sy = viewportH / viewBox.height;
@@ -2593,7 +2618,10 @@ function viewportTransform(viewportW, viewportH, viewBox, par) {
   const alignY = par ? par.alignY : 'YMid';
   const e = parAlignOffset(alignX, viewportW, scaledW) - viewBox.minX * s;
   const f = parAlignOffset(alignY, viewportH, scaledH) - viewBox.minY * s;
-  return [s, 0, 0, s, e, f];
+  const m = [s, 0, 0, s, e, f];
+  // M1053: `minX * s` can overflow to Infinity for extreme (but finite)
+  // inputs even when s itself is finite; fail closed to null instead.
+  return allFiniteMatrix(m) ? m : null;
 }
 
 /**
@@ -2630,17 +2658,30 @@ function resolveNestedViewport(node, parentW, parentH) {
     const pct = /^(\d+\.?\d*|\.\d+)%$/.exec(t);
     if (pct) {
       const n = Number(pct[1]);
-      return parentSize > 0 && Number.isFinite(n)
-        ? (n / 100) * parentSize
-        : null;
+      // M1053: a percentage result must stay finite — an extreme
+      // percentage of a huge parent overflows to Infinity, which the
+      // caller's `> 0` gate would wrongly accept (Infinity > 0) and
+      // bake. Non-finite resolutions stay unresolvable (null).
+      if (!(parentSize > 0) || !Number.isFinite(n) || !Number.isFinite(parentSize)) return null;
+      const v = (n / 100) * parentSize;
+      return Number.isFinite(v) ? v : null;
     }
     const abs = /^(\d+\.?\d*|\.\d+)(?:px)?$/.exec(t);
     if (!abs) return null;
     const n = Number(abs[1]);
     return Number.isFinite(n) && n > 0 ? n : null;
   };
-  let w = parseLen(attrValueFor(node, 'width'), parentW);
-  let h = parseLen(attrValueFor(node, 'height'), parentH);
+  // M1053: a `0%` length is a concrete 0 here (unlike the unresolvable
+  // `0` absolute below, which stays null per the M615 root-size
+  // contract): 0% of any parent — including an unknown one — is 0, so
+  // the axis resolves to 0 and the caller's `> 0` viewport gate rejects
+  // the bake instead of silently falling through to the viewBox size.
+  const parseLenOrZeroPct = (raw, parentSize) => {
+    if (typeof raw !== 'string' || raw.trim() !== '0%') return parseLen(raw, parentSize);
+    return 0;
+  };
+  let w = parseLenOrZeroPct(attrValueFor(node, 'width'), parentW);
+  let h = parseLenOrZeroPct(attrValueFor(node, 'height'), parentH);
   // One resolved attribute axis does NOT aspect-fill here yet: the
   // caller (serializeElement) first lets an inline-style declaration
   // supply the other axis, and only aspect-fills when both channels
@@ -2653,7 +2694,13 @@ function resolveNestedViewport(node, parentW, parentH) {
     if (w !== null && h === null) h = (w * vb.height) / vb.width;
     else if (h !== null && w === null) w = (h * vb.width) / vb.height;
   }
-  return { width: w, height: h };
+  // M1053: aspect-filled axes must stay finite and non-negative; an
+  // extreme fill (e.g. 0 * Infinity ratio) can yield NaN/Infinity that
+  // leaks into the public size or slips past the bake's `> 0` gate.
+  return {
+    width: w !== null && Number.isFinite(w) && w >= 0 ? w : null,
+    height: h !== null && Number.isFinite(h) && h >= 0 ? h : null,
+  };
 }
 
 /**
@@ -2674,10 +2721,12 @@ export function svgNestedViewportSize(node, parentW, parentH) {
     const vb = parseViewBox(attrValueFor(node, 'viewbox'));
     if (!vb) return { width, height };
     if (width !== null && height === null) {
-      return { width, height: (width * vb.height) / vb.width };
+      const filled = (width * vb.height) / vb.width;
+      return { width, height: Number.isFinite(filled) && filled >= 0 ? filled : null };
     }
     if (height !== null && width === null) {
-      return { width: (height * vb.width) / vb.height, height };
+      const filled = (height * vb.width) / vb.height;
+      return { width: Number.isFinite(filled) && filled >= 0 ? filled : null, height };
     }
     return { width, height };
   } catch {
@@ -3763,7 +3812,8 @@ function serializeElement(node, ctx, inheritedColor, depth, ancestors, isRoot) {
       if (resolved.height === null) resolved.height = h;
     }
     if (resolved.width !== null && resolved.height !== null
-      && resolved.width > 0 && resolved.height > 0) {
+      && resolved.width > 0 && resolved.height > 0
+      && Number.isFinite(resolved.width) && Number.isFinite(resolved.height)) {
       const vb = parseViewBox(attrValueFor(node, 'viewbox'));
       if (vb) {
         let x = parseSvgLengthAttr(attrValueFor(node, 'x'));
