@@ -18,8 +18,9 @@
  *     LINEAR_GRAD：[angleDeg, stopBase, stopCount, borderWidth]
  *       angleDeg 为 CSS 角度（0deg 向上、90deg 向右、180deg 向下）；stopBase/stopCount 为
  *       gradTable 中的 stop 索引与数量；borderWidth 可选描边宽度（CSS px）。
- *     RADIAL_GRAD：[rx, ry, centerX, centerY]（rx/ry 为椭圆半径 CSS px，centerX/centerY 为
- *       相对盒中心的偏移 CSS px）；其 stopBase 存 aUVRect.x、stopCount 存 aUVRect.y。
+ *     RADIAL_GRAD：[rx, ry, centerX, centerY]（rx/ry 为椭圆半径 CSS px，rx != ry 时等值线为真椭圆；
+ *       centerX/centerY 为相对盒中心的偏移 CSS px，片段先换算到盒左上角帧再减去 half+center）；
+ *       其 stopBase 存 aUVRect.x、stopCount 存 aUVRect.y。
  *     CONIC_GRAD（M900，kind=CONTRACT_KIND.CONIC_GRAD=10）：[fromAngleDeg, centerX, centerY, borderWidth]
  *       fromAngleDeg 为 CSS conic-gradient 的 `from` 角（度，0deg 向上、顺时针为正，
  *       与 LINEAR_GRAD angleDeg 同口径）；centerX/centerY 为渐变中心相对盒左上角的偏移
@@ -743,8 +744,12 @@ export const MAIN_FRAGMENT_SHADER = [
   '    return;',
   '  }',
   '  if (kind == KIND_RADIAL_GRAD) {',
-  '    vec2 localCss = vLocalPx / max(uDpr, 0.0001);',
-  '    vec2 center = vExtra.zw;',
+  '    // M981: vLocalPx is center-origin and vExtra.zw is a box-center offset;',
+  '    // convert to the top-left frame (like KIND_CONIC_GRAD) so the default',
+  '    // packed center (0,0) lands on the box center. radii stay separate rx/ry',
+  '    // so a non-square default ellipse keeps rx != ry elliptical contours.',
+  '    vec2 localCss = vLocalPx / max(uDpr, 0.0001) + vHalfSizePx / max(uDpr, 0.0001);',
+  '    vec2 center = vHalfSizePx / max(uDpr, 0.0001) + vExtra.zw;',
   '    vec2 radii = max(vExtra.xy, vec2(0.0001));',
   '    float t = length((localCss - center) / radii);',
   '    if ((flags & FLAG_GRADIENT_REPEAT) != 0) {',
@@ -861,6 +866,72 @@ export function conicGradientT(relX, relY, fromAngleDeg) {
   const angle = (dx === 0 && dy === 0) ? Math.PI : Math.atan2(dx, -dy);
   const raw = angle / (2 * Math.PI) - from / 360;
   return raw - Math.floor(raw);
+}
+
+// M981: CPU mirror of the KIND_RADIAL_GRAD branch in MAIN_FRAGMENT_SHADER.
+// `localRelX/Y` are fragment offsets from the box center in CSS px (down =
+// positive y, exactly `vLocalPx / uDpr`); `centerOffX/Y` are the packed
+// vExtra.zw box-center offsets; `rx`/`ry` are the packed ellipse radii in
+// CSS px. The shader works in the top-left frame, where the box center is
+// at (halfW, halfH) and the gradient center is half + offset, so the
+// top-left frame cancels and the normalized elliptical distance is
+// hypot((localRelX - centerOffX) / rx, (localRelY - centerOffY) / ry) —
+// with rx != ry a non-square box keeps true elliptical contours instead of
+// a forced circle. Non-finite inputs degrade like conicGradientT (offsets
+// and center to 0; radii floor at 0.0001 as in the GLSL max()).
+export function radialGradientT(localRelX, localRelY, centerOffsetX, centerOffsetY, rx, ry) {
+  const dx = finiteNumber(localRelX, 0) - finiteNumber(centerOffsetX, 0);
+  const dy = finiteNumber(localRelY, 0) - finiteNumber(centerOffsetY, 0);
+  const radX = Math.max(finiteNumber(rx, 0), 0.0001);
+  const radY = Math.max(finiteNumber(ry, 0), 0.0001);
+  return Math.hypot(dx / radX, dy / radY);
+}
+
+// M981: CPU mirror of sampleGradientPremul over an in-memory stop list
+// (`stops`: `[{ pos|offset, color: [r,g,b,a] }]` non-premultiplied, as
+// packed in the grad table). Interpolation mixes premultiplied rgb
+// (`r*a` etc.) and alpha together and returns premultiplied output for the
+// ONE / ONE_MINUS_SRC_ALPHA blend pipeline — a transparent stop therefore
+// fades its hue out instead of darkening toward gray. Edge behavior
+// mirrors the GLSL: `t <= p0` returns the first stop premultiplied,
+// `t >= plast` returns the last stop premultiplied, a single stop is
+// constant, and a zero-width segment (p1 == p0) resolves to the earlier
+// stop's premul color. Positions are walked in authored order (never
+// sorted): the first segment whose end position reaches `t` wins.
+// Non-finite `t` degrades to the same walk on 0 (first stop when
+// p0 >= 0); stops clamp to MAX_GRADIENT_STOPS like the shader loop.
+export function sampleGradient(startStops, t) {
+  const stops = Array.isArray(startStops) ? startStops.slice(0, GRADIENT_TABLE_LAYOUT.MAX_STOPS) : [];
+  if (!stops.length) return [0, 0, 0, 0];
+  const tt = finiteNumber(t, 0);
+  const read = (stop) => {
+    const color = stop && stop.color && typeof stop.color.length === 'number'
+      ? stop.color
+      : [0, 0, 0, 0];
+    const posRaw = stop ? (stop.pos !== undefined ? stop.pos : stop.offset) : undefined;
+    return {
+      premul: [
+        finiteNumber(color[0], 0) * finiteNumber(color[3], 0),
+        finiteNumber(color[1], 0) * finiteNumber(color[3], 0),
+        finiteNumber(color[2], 0) * finiteNumber(color[3], 0),
+        finiteNumber(color[3], 0),
+      ],
+      pos: finiteNumber(posRaw, 0),
+    };
+  };
+  const first = read(stops[0]);
+  if (stops.length <= 1 || tt <= first.pos) return first.premul;
+  let prev = first;
+  for (let i = 1; i < stops.length; i += 1) {
+    const cur = read(stops[i]);
+    if (tt <= cur.pos) {
+      const span = cur.pos - prev.pos;
+      const f = span > 0 ? Math.min(1, Math.max(0, (tt - prev.pos) / span)) : 0;
+      return prev.premul.map((v, k) => v + (cur.premul[k] - v) * f);
+    }
+    prev = cur;
+  }
+  return prev.premul;
 }
 
 function finiteNumber(value, fallback) {
