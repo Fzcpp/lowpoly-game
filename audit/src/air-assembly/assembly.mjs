@@ -65,8 +65,10 @@
  * Layout options:
  *   - `options.layoutOptions` is passed through to air-layout's `createLayoutEngine`, and the
  *     same layoutEngine object (returned as `handle.layoutEngine` and used by the runtime) carries
- *     the wrapped `layoutTree` that fails closed while font/image resources are pending or failed
- *     and merges resolver-backed hooks per call (the original method is restored on `dispose()`).
+ *     the wrapped `layoutTree` / `layoutPseudos` that fail closed while font/image resources are
+ *     pending or failed and merge resolver-backed hooks per call (the original methods are
+ *     restored on `dispose()`); `layoutPseudos` routes through the same wrapper so per-call
+ *     viewports and dynamic pseudo rules behave exactly as `layoutTree(...).pseudos`.
  *     When the caller does not supply `getGridStyle` / `getFlexBasis` / `getRootFontSize` /
  *     `getMarginAuto` / `getPseudoStyle` / `getPseudoBox` / `getPseudoContent` (and no explicit
  *     `rootFontSize`), per-call layoutTree contexts receive resolver-backed hooks
@@ -347,7 +349,9 @@ export function createAir1RuntimeAssembly(options = {}) {
   let layoutEngine = null;
   let layoutHooks = null;
   let originalLayoutTree = null;
+  let originalLayoutPseudos = null;
   let wrappedLayoutTree = null;
+  let wrappedLayoutPseudos = null;
   let fontEngine = null;
   let texturePipeline = null;
   let imageResources = null;
@@ -473,35 +477,24 @@ export function createAir1RuntimeAssembly(options = {}) {
     layoutHooks = createResolverLayoutHooks(styleResolver, { viewport: initialViewport });
     const userLayoutOptions = isPlainObject(options.layoutOptions) ? options.layoutOptions : {};
     const layoutEngineOptions = { ...userLayoutOptions };
-    // Engine-level resolver defaults keep direct `handle.layoutEngine.layoutPseudos(...)` /
-    // unwrapped engine usage consistent with the per-call hooks installed below. Explicit caller
-    // options always win; pseudo defaults are only added when the resolver captured pseudo rules.
+    // Margin-auto may stay an engine-level default (it has no per-call suppression semantics);
+    // pseudo hooks must not (see the note at createLayoutEngine below).
     if (typeof layoutEngineOptions.getMarginAuto !== 'function' && typeof layoutHooks.getMarginAuto === 'function') {
       layoutEngineOptions.getMarginAuto = (node) => layoutHooks.getMarginAuto(node, resolvedViewport);
     }
-    const userHasPseudoStyleHook = typeof userLayoutOptions.getPseudoStyle === 'function'
-      || typeof userLayoutOptions.getPseudoBox === 'function';
-    const userHasPseudoContentHook = typeof userLayoutOptions.getPseudoContent === 'function';
-    if (
-      !userHasPseudoStyleHook
-      && typeof layoutHooks.getPseudoStyle === 'function'
-      && resolverHasPseudoRules(styleResolver)
-    ) {
-      layoutEngineOptions.getPseudoStyle = (node, pseudo) => layoutHooks.getPseudoStyle(node, pseudo, resolvedViewport);
-      if (!userHasPseudoContentHook && typeof layoutHooks.getPseudoContent === 'function') {
-        layoutEngineOptions.getPseudoContent = (node, pseudo) => layoutHooks.getPseudoContent(
-          node,
-          pseudo,
-          resolvedViewport,
-        );
-      }
-    }
+    // Resolver-backed pseudo hooks are deliberately NOT installed as engine-level defaults:
+    // createJsLayout backfills engine defaults into every call context that omits them, which
+    // would bypass the per-call pseudoEnabled gate (rules removed after construction would keep
+    // resolving pseudos) and suppress a per-call getPseudoStyle/getPseudoBox with resolver
+    // content. Pseudo resolution is injected per call by buildLayoutCallContext instead, and
+    // direct layoutPseudos calls route through the same wrapper below.
     layoutEngine = createLayoutEngine(layoutEngineOptions);
     // Install the guarded/adapter layoutTree directly on the engine object so direct
     // `handle.layoutEngine.layoutTree(...)` calls and the runtime share one wrapper (gates + grid/
     // flex/root-font-size/margin-auto/pseudo hooks + pseudo-element paint descriptors). The
     // original method is restored on dispose().
     originalLayoutTree = layoutEngine.layoutTree;
+    originalLayoutPseudos = typeof layoutEngine.layoutPseudos === 'function' ? layoutEngine.layoutPseudos : null;
     wrappedLayoutTree = function wrappedLayoutTreeCall(rootNode, ctx) {
       assertFontReadyForFrame();
       assertImagesReadyForFrame();
@@ -530,6 +523,14 @@ export function createAir1RuntimeAssembly(options = {}) {
       return layoutResult;
     };
     layoutEngine.layoutTree = wrappedLayoutTree;
+    // Route layoutPseudos through the same wrapper so per-call viewports, dynamic pseudo rules,
+    // and the post-dispose restore behave exactly as layoutTree(...).pseudos.
+    if (originalLayoutPseudos) {
+      wrappedLayoutPseudos = function wrappedLayoutPseudosCall(rootNode, ctx) {
+        return wrappedLayoutTree(rootNode, ctx).pseudos;
+      };
+      layoutEngine.layoutPseudos = wrappedLayoutPseudos;
+    }
 
     fontEngine = createAssemblyFontEngine({
       shaperWasmBytes: options.shaperWasmBytes,
@@ -1063,6 +1064,13 @@ export function createAir1RuntimeAssembly(options = {}) {
           // Best-effort restore; the engine may be frozen by an external consumer.
         }
       }
+      if (layoutEngine && wrappedLayoutPseudos && layoutEngine.layoutPseudos === wrappedLayoutPseudos) {
+        try {
+          layoutEngine.layoutPseudos = originalLayoutPseudos;
+        } catch (_layoutPseudosRestoreError) {
+          // Best-effort restore; the engine may be frozen by an external consumer.
+        }
+      }
       if (typeof unsubscribeResize === 'function') {
         try {
           unsubscribeResize();
@@ -1166,6 +1174,13 @@ export function createAir1RuntimeAssembly(options = {}) {
       try {
         layoutEngine.layoutTree = originalLayoutTree;
       } catch (_layoutRestoreError) {
+        // Best-effort rollback.
+      }
+    }
+    if (layoutEngine && wrappedLayoutPseudos && layoutEngine.layoutPseudos === wrappedLayoutPseudos) {
+      try {
+        layoutEngine.layoutPseudos = originalLayoutPseudos;
+      } catch (_layoutPseudosRestoreError) {
         // Best-effort rollback.
       }
     }

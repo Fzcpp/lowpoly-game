@@ -31,7 +31,10 @@
  *       * descriptor style/content come from `pseudoHooks` when supplied (the effective layout
  *         hooks — resolver-backed by default, explicit caller hooks when configured); otherwise
  *         from `styleResolver.resolvePseudo(origin, pseudo, { viewport })` / `getPseudoContent`;
- *         `layoutBox` is the layout box from the map;
+ *         `layoutBox` is the layout box from the map. Hook precedence mirrors air-layout
+ *         `readPseudoSpec`: a `getPseudoBox` result is authoritative only when it is a non-null
+ *         object (non-object values fall back to `getPseudoStyle`), and absent/empty hook content
+ *         defers to wrapper `content` / `text` fields instead of forcing `''`;
  *       * returns `null` when the map is missing/empty, the resolver lacks `resolvePseudo` or
  *         `getPseudoContent`, or no descriptor survives, so callers can leave runtime
  *         `deps.pseudoElements` unset and keep plans byte-identical.
@@ -202,7 +205,14 @@ export function createPseudoElementsFromLayout(input = {}) {
       } catch (_pseudoBoxError) {
         boxValue = null;
       }
-      if (boxValue !== null && boxValue !== undefined) authoritative = true;
+      // Match air-layout readPseudoSpec: only a non-null, non-array object return is
+      // authoritative; primitives (eg true) and arrays fall back to getPseudoStyle.
+      if (boxValue !== null
+        && boxValue !== undefined
+        && typeof boxValue === 'object'
+        && !Array.isArray(boxValue)) {
+        authoritative = true;
+      }
     }
     if (authoritative) return preparedStyleFromHookValue(boxValue);
     if (typeof pseudoHooks.getPseudoStyle === 'function') {
@@ -234,11 +244,15 @@ export function createPseudoElementsFromLayout(input = {}) {
     const name = normalizePseudoElementName(pseudo);
     if (name === null) return '';
     if (pseudoHooks) {
-      if (!hookContent) return '';
+      if (!hookContent) return undefined;
       try {
-        return hookPseudoContentValue(hookContent(node, name));
+        const value = hookPseudoContentValue(hookContent(node, name));
+        // Empty/absent hook content means "no opinion": return undefined so
+        // preparePseudoElements falls back to wrapper content/text fields (or ''), matching
+        // air-layout's descriptor-content precedence in readPseudoSpec.
+        return value === '' ? undefined : value;
       } catch (_pseudoContentHookError) {
-        return '';
+        return undefined;
       }
     }
     let info;
