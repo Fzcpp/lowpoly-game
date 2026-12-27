@@ -3,7 +3,7 @@
  * value computation into the frozen StyleRecord (STYLE_STRIDE_U32 = 80) plus
  * side tables for shadows / transforms / gradients / images / font families /
  * background layer metadata and node-keyed side tables for grid layout, box
- * extras and background layers.
+ * extras, background layers, margin auto markers and pseudo-element content.
  *
  * Pure JS (browser / Node compatible): no host builtin module imports, no host global
  * access. Viewport, pseudo states and inline style are passed in via arguments.
@@ -34,8 +34,10 @@
  * and `::placeholder` are accepted by the selector parser. Rules containing
  * them are split out of the element cascade and stored as pseudo rules;
  * `resolvePseudo(node, '::before', { viewport })` computes a StyleRecord for
- * the originating element's pseudo-element (null when no rule matches) and
- * `getPseudoRules()` lists the captured pseudo rules.
+ * the originating element's pseudo-element (null when no rule matches),
+ * `getPseudoRules()` lists the captured pseudo rules and
+ * `getPseudoContent(node, pseudoElement)` exposes the parsed winning `content`
+ * declaration (see below).
  *
  * Node-keyed side tables (StyleRecord stays 80 words; none of these add slots):
  *
@@ -136,6 +138,42 @@
  *     them. Multi-layer lists never write `GRAD_REF` (metadata only). Single
  *     `url()` keeps `BG_IMAGE_RES_ID`; multi-URL lists stay metadata-only.
  *
+ *   resolver.getMarginAuto(node, pseudoElement?) -> { top, right, bottom, left }
+ *     Returns a frozen boolean map flagging the sides whose computed margin is
+ *     the CSS `auto` keyword, read from the winning `margin` / `margin-*`
+ *     cascade: shorthand and longhand declarations, inline style, var(),
+ *     !important, `inherit` copying the parent/origin element computed value
+ *     and `initial`/`unset` resetting to non-auto. Invalid declarations are
+ *     ignored by the cascade, so a valid lower-priority declaration still
+ *     wins. The 80-word StyleRecord layout is unchanged: the MT/ML/MR/MB float
+ *     slots keep their existing value 0 for `auto` margins. A resolved element
+ *     (or a resolved pseudo-element when `pseudoElement` is given, e.g.
+ *     `'::before'`) without auto margins yields the shared all-false object;
+ *     null is returned when the node is unresolved / not an element or the
+ *     pseudo-element name is malformed / not resolved. The second argument
+ *     also accepts `{ viewport, pseudoStates }` options to resolve the element
+ *     on demand (mirrors `getFlexBasis`).
+ *
+ *   resolver.getPseudoContent(node, pseudoElement, options?) -> ContentInfo | null
+ *     Returns the parsed winning `content` declaration of a pseudo-element as
+ *     `{ kind, raw, text, unsupported }`:
+ *       - `kind: 'string'`: one or more CSS string literals; `text` is the
+ *         decoded concatenation (hex/character escapes, line continuations);
+ *       - `kind: 'none'` / `'normal'`: those keywords, with empty `text`;
+ *       - `kind: 'unsupported'`: `attr()`, `counter()`, `counters()`, `url()`
+ *         or quote keywords (`open-quote`, ...) appear outside strings; `text`
+ *         is empty so the runtime treats it as no text and `unsupported` lists
+ *         the encountered names. Mixed values (`"x" attr(data-y)`) are
+ *         unsupported as a whole.
+ *     `raw` is the trimmed winning declaration value. Same cascade, cache
+ *     validation and optional `{ viewport, pseudoStates }` context as
+ *     `resolvePseudo`; without `options` the cached pseudo entry populated by
+ *     `resolvePseudo` is read (null when not resolved). Invalid content
+ *     declarations are ignored by the cascade. Returns null when the node is
+ *     unresolved / not an element, the pseudo-element has no matching rule or
+ *     is not resolved, or no effective content declaration exists (absent or
+ *     `content: initial`).
+ *
  * Side records are computed with each cached entry from the post-cascade
  * longhand map, so specificity/order/!important/inline priority, var()
  * resolution, explicit `inherit`/`initial`/`unset` keywords, pseudo-element
@@ -190,6 +228,7 @@ import {
   parseBackgroundImageLayers,
   parseClipPath,
   parseColor,
+  parseCssContent,
   parseFilterList,
   parseFlexBasis,
   parseFontVariantNumeric,
@@ -1151,8 +1190,14 @@ const BOX_EXTRAS_PROPS = Object.freeze([
 ]);
 const OBJECT_FIT_KEYWORDS = new Set(['fill', 'contain', 'cover', 'none', 'scale-down']);
 const FLEX_CASCADE_PROPS = Object.freeze(['flex-basis', 'flex']);
+const MARGIN_LONGHANDS = Object.freeze(['margin-top', 'margin-right', 'margin-bottom', 'margin-left']);
+const MARGIN_LONGHAND_SET = new Set(MARGIN_LONGHANDS);
+const NO_MARGIN_AUTO = Object.freeze({ top: false, right: false, bottom: false, left: false });
 
 const SIDE_TABLE_CASCADE_PROPS = new Set([
+  ...MARGIN_LONGHANDS,
+  'margin',
+  'content',
   ...GRID_TRACK_PROPS,
   ...GRID_LINE_PROPS,
   ...GRID_AUTO_FLOW_PROPS,
@@ -1175,6 +1220,22 @@ const SIDE_TABLE_CASCADE_PROPS = new Set([
 
 function isSideTableCascadeProp(prop) {
   return SIDE_TABLE_CASCADE_PROPS.has(prop) || GRID_EXTRA_LONGHANDS.has(prop);
+}
+
+function isValidMarginValue(value, filterOpts) {
+  const text = typeof value === 'string' ? value.trim() : String(value);
+  if (!text) return false;
+  if (text.toLowerCase() === 'auto') return true;
+  const len = parseLength(text);
+  if (!len || len.unit === 'none') return false;
+  if (len.unit === 'calc') {
+    const baseCtx = filterOpts && filterOpts.lengthCtx ? filterOpts.lengthCtx : {};
+    const viewport = baseCtx.viewport && typeof baseCtx.viewport === 'object' ? baseCtx.viewport : {};
+    const percentBase = Number.isFinite(Number(viewport.width)) ? Number(viewport.width) : baseCtx.percentBase;
+    const res = evaluateCalc(len.expression, { ...baseCtx, percentBase });
+    return !!(res && res.unit === 'px' && Number.isFinite(res.value));
+  }
+  return Number.isFinite(len.value);
 }
 
 function isValidSideTableValue(prop, value, filterOpts) {
@@ -1215,6 +1276,8 @@ function isValidSideTableValue(prop, value, filterOpts) {
   }
   if (prop === 'font-variant-numeric') return parseFontVariantNumeric(text) !== null;
   if (prop === 'animation' || prop === 'transition') return true;
+  if (MARGIN_LONGHAND_SET.has(prop)) return isValidMarginValue(text, filterOpts);
+  if (prop === 'content') return parseCssContent(text) !== null;
   if (prop === 'text-stroke-width') {
     const len = parseLength(text);
     if (!len || len.unit === 'auto' || len.unit === 'none' || len.unit === '%') return false;
@@ -1248,6 +1311,14 @@ function isValidSideTableValue(prop, value, filterOpts) {
 }
 
 function isValidSideTableShorthand(prop, value, filterOpts) {
+  if (prop === 'margin') {
+    const expanded = expandShorthand(prop, value);
+    if (!expanded) return false;
+    for (const lp of MARGIN_LONGHANDS) {
+      if (!isValidSideTableValue(lp, expanded[lp], filterOpts)) return false;
+    }
+    return true;
+  }
   if (prop === 'flex') {
     const expanded = expandShorthand(prop, value);
     if (!expanded) return false;
@@ -1430,6 +1501,19 @@ function buildBoxExtras(effective, declared, fontSize, rootFontSize, viewport, c
   };
   if (textStroke !== null && textStroke !== undefined) extras.textStroke = textStroke;
   return extras;
+}
+
+function isAutoMarginRaw(raw) {
+  return typeof raw === 'string' && raw.trim().toLowerCase() === 'auto';
+}
+
+function buildMarginAuto(effective) {
+  const top = isAutoMarginRaw(effective.get('margin-top'));
+  const right = isAutoMarginRaw(effective.get('margin-right'));
+  const bottom = isAutoMarginRaw(effective.get('margin-bottom'));
+  const left = isAutoMarginRaw(effective.get('margin-left'));
+  if (!top && !right && !bottom && !left) return NO_MARGIN_AUTO;
+  return Object.freeze({ top, right, bottom, left });
 }
 
 function buildFlexBasis(effective, hasDeclaration, fontSize, rootFontSize, viewport) {
@@ -1974,10 +2058,14 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
     viewport,
   );
   const boxExtras = buildBoxExtras(effective, hasLonghandDeclaration, fontSize, remBase, viewport, color, textStroke);
+  const marginAuto = buildMarginAuto(effective);
+  const contentRaw = effective.has('content') ? effective.get('content') : null;
+  const contentInfo = contentRaw === null ? null : parseCssContent(contentRaw);
   const flexBasis = buildFlexBasis(effective, declaredSideProps.has('flex-basis') || longhands.has('flex-basis'), fontSize, remBase, viewport);
   // `fb` covers explicit `flex-basis: inherit` on descendants, `ts` covers inherited
-  // text-stroke: when the parent's resolved value changes (DIRTY.STYLE-only update),
-  // its fingerprint changes and children re-resolve.
+  // text-stroke, `ma`/`ct` cover explicit `margin: inherit` / `content: inherit` on
+  // descendants and pseudo-elements: when the parent's resolved value changes
+  // (DIRTY.STYLE-only update), its fingerprint changes and children re-resolve.
   const inheritedFingerprint = JSON.stringify({
     fs: fontSize,
     rfs: rootFontSizeForChildren,
@@ -1986,6 +2074,8 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
     inh: inheritedEntries,
     fb: flexBasis,
     ts: textStroke,
+    ma: marginAuto,
+    ct: contentRaw,
   });
 
   return {
@@ -2009,6 +2099,8 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
     enumComputed,
     gridStyle,
     boxExtras,
+    marginAuto,
+    contentInfo,
     flexBasis,
     textStroke,
     backgroundLayers,
@@ -2200,6 +2292,49 @@ export class StyleResolver {
   }
 
   /**
+   * Read the auto-margin marker map of a resolved node (or of its resolved
+   * pseudo-element when `pseudoElement` is given): `{ top, right, bottom, left }`
+   * booleans flagging the sides whose computed margin is `auto`. Derived from
+   * the winning `margin` / `margin-*` cascade (shorthand/longhand, inline,
+   * var(), !important, inherit copying the parent computed value, initial/unset
+   * resetting to non-auto, invalid declarations ignored). The 80-word
+   * StyleRecord layout is unchanged and its MT/ML/MR/MB float slots stay 0 for
+   * `auto` margins. Returns null when the node is unresolved, not an element,
+   * or the pseudo-element name is malformed / not resolved; a resolved node
+   * without auto margins yields the shared all-false object.
+   *
+   * The second argument accepts either a pseudo-element selector string
+   * (looked up after `resolvePseudo`, like `getGridStyle`) or a resolve
+   * options object `{ viewport, pseudoStates }` mirroring `getFlexBasis` that
+   * resolves/refreshes the element entry on demand.
+   *
+   * @param {object} node
+   * @param {string|{viewport?:{width:number,height:number}, pseudoStates?:*}} [pseudoElementOrOptions]
+   * @returns {{top:boolean, right:boolean, bottom:boolean, left:boolean}|null}
+   */
+  getMarginAuto(node, pseudoElementOrOptions) {
+    if (
+      pseudoElementOrOptions !== null
+      && typeof pseudoElementOrOptions === 'object'
+      && !Array.isArray(pseudoElementOrOptions)
+    ) {
+      if (!isElementNode(node)) return null;
+      const prepared = this._prepareContext(pseudoElementOrOptions);
+      const styles = this._styles || (this._styles = new Map());
+      const ctx = {
+        ...prepared,
+        styles,
+        counters: { recomputed: 0, cacheHits: 0, recomputedNodes: [] },
+        visited: new Set(),
+      };
+      const entry = this._resolveNodeEntry(node, ctx);
+      return entry ? entry.marginAuto : null;
+    }
+    const entry = this._lookupSideEntry(node, pseudoElementOrOptions);
+    return entry ? entry.marginAuto : null;
+  }
+
+  /**
    * Read the grid side record of a resolved node (or of its resolved
    * pseudo-element when `pseudoElement` is given, e.g. `'::before'`).
    * Returns null when the node is not resolved, is not an element, was
@@ -2253,6 +2388,39 @@ export class StyleResolver {
   getBoxExtras(node, pseudoElement) {
     const entry = this._lookupSideEntry(node, pseudoElement);
     return entry ? entry.boxExtras : null;
+  }
+
+  /**
+   * Read the parsed winning `content` declaration of a pseudo-element (same
+   * cascade/cache validation as `resolvePseudo`). Returns
+   * `{ kind, raw, text, unsupported }` where `kind` is `'string'` (one or more
+   * CSS string literals, `text` decoded), `'none'` / `'normal'` (keywords,
+   * empty `text`) or `'unsupported'` (`attr()` / `counter()` / `counters()` /
+   * `url()` or quote keywords, empty `text`, names in `unsupported`), `raw` is
+   * the trimmed winning declaration value. Returns null when the node is
+   * unresolved / not an element, the pseudo-element name is malformed or has
+   * no matching rule / is not resolved, or no effective content declaration
+   * exists. Without `options` the clean cached pseudo entry populated by
+   * `resolvePseudo` is read (null when not resolved); passing
+   * `{ viewport, pseudoStates }` resolves/refreshes it through the same cache
+   * validation as `resolvePseudo`.
+   *
+   * @param {object} node
+   * @param {string} pseudoElement e.g. '::before', ':after'
+   * @param {{viewport?:{width:number,height:number}, pseudoStates?:*}} [options]
+   * @returns {{kind:'string'|'none'|'normal'|'unsupported', raw:string, text:string, unsupported:string[]}|null}
+   */
+  getPseudoContent(node, pseudoElement, options) {
+    if (!isElementNode(node)) return null;
+    const wanted = normalizePseudoElement(pseudoElement);
+    if (wanted === null) return null;
+    if (options === undefined || options === null) {
+      const byPseudo = this._pseudoCache.get(node);
+      const cached = byPseudo ? byPseudo.get(wanted) : null;
+      return cached && cached.pseudoElement === wanted ? (cached.contentInfo || null) : null;
+    }
+    const entry = this._resolvePseudoEntry(node, pseudoElement, options);
+    return entry ? entry.contentInfo : null;
   }
 
   /** Clear cached entries (side tables stay valid and deduplicated). */
@@ -2411,6 +2579,11 @@ export class StyleResolver {
    * @returns {object|null} StyleRecord (`{buffer,f32,u32,i32}`)
    */
   resolvePseudo(node, pseudoElement, options = {}) {
+    const entry = this._resolvePseudoEntry(node, pseudoElement, options);
+    return entry ? entry.record : null;
+  }
+
+  _resolvePseudoEntry(node, pseudoElement, options = {}) {
     if (!isElementNode(node)) return null;
     const wanted = normalizePseudoElement(pseudoElement);
     if (wanted === null) return null;
@@ -2442,11 +2615,12 @@ export class StyleResolver {
       cached.pseudoElement === wanted
     ) {
       this.stats.cacheHitCount += 1;
-      return cached.record;
+      return cached;
     }
-    byPseudo.set(wanted, computeElementEntry(this, node, elementEntry, ctx, pseudoKey, wanted));
+    const entry = computeElementEntry(this, node, elementEntry, ctx, pseudoKey, wanted);
+    byPseudo.set(wanted, entry);
     this.stats.recomputedCount += 1;
-    return byPseudo.get(wanted).record;
+    return entry;
   }
 
   /**
