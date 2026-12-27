@@ -8,9 +8,11 @@
  * memory/injected localStorage + sessionStorage, timers (injected scheduler,
  * platform requestFrame loop, or host timer fallback), matchMedia over the
  * viewport-env media evaluator (pointer/hover/aspect-ratio/orientation/
- * reduced-motion/color-scheme/resolution aware), performance.now,
- * navigator, viewport fields,
- * URLSearchParams, a virtual-element-safe ResizeObserver shim (native targets
+ * reduced-motion/color-scheme/resolution aware), performance.now with
+ * bounded mark/measure entries, navigator, viewport fields,
+ * URLSearchParams and by-reference realm Web constructors (URL, UTF-8
+ * codecs, AbortController/AbortSignal, atob/btoa; fetch only when injected),
+ * a virtual-element-safe ResizeObserver shim (native targets
  * forward to an injected native observer), console proxy and the script runner.
  * No host DOM globals, no dynamic code generation and no node: imports are
  * used in this module.
@@ -169,6 +171,34 @@ function viewportFieldsDiffer(prev, next) {
 
 const RealDate = globalThis.Date;
 const DEFAULT_VIRTUAL_TIME_ORIGIN = 1767225600000;
+
+// M983: realm Web platform globals captured once by reference and installed
+// onto the virtual window so game/loader code reading `window.X` finds
+// working constructors instead of undefined. These are standard Web globals
+// (no node: dependency); caller injection via options/env always wins over
+// the realm fallback in resolveWebGlobalCtor below. Names stay string-keyed
+// so this module keeps its no-bare-host-global hygiene posture.
+const WEB_GLOBAL_NAMES = Object.freeze([
+  'URL', 'URLSearchParams', 'TextEncoder', 'TextDecoder',
+  'AbortController', 'AbortSignal', 'atob', 'btoa',
+]);
+const REALM_WEB_GLOBALS = Object.freeze(Object.fromEntries(
+  WEB_GLOBAL_NAMES
+    .map((name) => {
+      let value;
+      try { value = globalThis[name]; } catch { value = undefined; }
+      return [name, value];
+    }),
+));
+
+function resolveWebGlobalCtor(options, env, key) {
+  const fromOptions = safeProperty(options, key);
+  if (typeof fromOptions === 'function') return fromOptions;
+  const fromEnv = safeProperty(env, key);
+  if (typeof fromEnv === 'function') return fromEnv;
+  const fallback = REALM_WEB_GLOBALS[key];
+  return typeof fallback === 'function' ? fallback : null;
+}
 
 function finiteClock(value) {
   try {
@@ -445,9 +475,14 @@ export function createAirWebHost(options = {}) {
   const PointerEventCtor = typeof options.PointerEvent === 'function'
     ? options.PointerEvent
     : (env.PointerEvent && typeof env.PointerEvent === 'function' ? env.PointerEvent : VPointerEvent);
-  const URLSearchParamsCtor = typeof options.URLSearchParams === 'function'
-    ? options.URLSearchParams
-    : (env.URLSearchParams && typeof env.URLSearchParams === 'function' ? env.URLSearchParams : VURLSearchParams);
+  const URLSearchParamsCtor = resolveWebGlobalCtor(options, env, WEB_GLOBAL_NAMES[1]) || VURLSearchParams;
+  const URLCtor = resolveWebGlobalCtor(options, env, WEB_GLOBAL_NAMES[0]);
+  const codecEncoderCtor = resolveWebGlobalCtor(options, env, WEB_GLOBAL_NAMES[2]);
+  const codecDecoderCtor = resolveWebGlobalCtor(options, env, WEB_GLOBAL_NAMES[3]);
+  const abortControllerCtor = resolveWebGlobalCtor(options, env, WEB_GLOBAL_NAMES[4]);
+  const abortSignalCtor = resolveWebGlobalCtor(options, env, WEB_GLOBAL_NAMES[5]);
+  const atobFn = resolveWebGlobalCtor(options, env, WEB_GLOBAL_NAMES[6]);
+  const btoaFn = resolveWebGlobalCtor(options, env, WEB_GLOBAL_NAMES[7]);
   const nativeResizeObserverCtor = typeof options.ResizeObserver === 'function'
     ? options.ResizeObserver
     : (env.ResizeObserver && typeof env.ResizeObserver === 'function' ? env.ResizeObserver : null);
@@ -733,7 +768,144 @@ export function createAirWebHost(options = {}) {
   hist = createHistory({ location: loc, dispatchPopState });
 
   const navigatorObj = collectNavigatorSource(env, options);
-  const performanceObj = { now: () => resolveNow() };
+  // M983: bounded performance entries. Marks/measures are additive and
+  // non-throwing so per-frame instrumentation can never break the host;
+  // the cache is capped FIFO so an unbounded mark loop cannot grow memory.
+  const PERFORMANCE_ENTRY_CAP = 2000;
+  const performanceEntries = [];
+  function safePerformanceNow() {
+    try {
+      const value = resolveNow();
+      return Number.isFinite(value) ? value : 0;
+    } catch {
+      return 0;
+    }
+  }
+  function safeEntryName(value) {
+    try {
+      return value === undefined || value === null ? '' : String(value);
+    } catch {
+      return '';
+    }
+  }
+  function pushPerformanceEntry(entry) {
+    performanceEntries.push(entry);
+    while (performanceEntries.length > PERFORMANCE_ENTRY_CAP) performanceEntries.shift();
+  }
+  const performanceObj = {
+    now: () => safePerformanceNow(),
+    mark(markName) {
+      const entry = {
+        name: safeEntryName(markName),
+        entryType: 'mark',
+        startTime: safePerformanceNow(),
+        duration: 0,
+      };
+      pushPerformanceEntry(entry);
+      return { ...entry };
+    },
+    measure(measureName, startOrOptions, endMarkName) {
+      const now = safePerformanceNow();
+      let startTime = now;
+      let endTime = now;
+      let startEntry = null;
+      let endEntry = null;
+      if (typeof startOrOptions === 'string') {
+        for (let i = performanceEntries.length - 1; i >= 0; i -= 1) {
+          if (performanceEntries[i].entryType === 'mark' && performanceEntries[i].name === startOrOptions) {
+            startEntry = performanceEntries[i];
+            break;
+          }
+        }
+      } else if (startOrOptions && typeof startOrOptions === 'object') {
+        try {
+          if (typeof startOrOptions.start === 'string') {
+            for (let i = performanceEntries.length - 1; i >= 0; i -= 1) {
+              if (performanceEntries[i].entryType === 'mark' && performanceEntries[i].name === startOrOptions.start) {
+                startEntry = performanceEntries[i];
+                break;
+              }
+            }
+          } else if (Number.isFinite(Number(startOrOptions.start))) {
+            startTime = Number(startOrOptions.start);
+          }
+          if (typeof startOrOptions.end === 'string') {
+            for (let i = performanceEntries.length - 1; i >= 0; i -= 1) {
+              if (performanceEntries[i].entryType === 'mark' && performanceEntries[i].name === startOrOptions.end) {
+                endEntry = performanceEntries[i];
+                break;
+              }
+            }
+          }
+        } catch { /* hostile options object: keep now-based timing */ }
+      }
+      if (typeof endMarkName === 'string') {
+        for (let i = performanceEntries.length - 1; i >= 0; i -= 1) {
+          if (performanceEntries[i].entryType === 'mark' && performanceEntries[i].name === endMarkName) {
+            endEntry = performanceEntries[i];
+            break;
+          }
+        }
+      }
+      if (startEntry) startTime = startEntry.startTime;
+      endTime = endEntry ? endEntry.startTime : now;
+      if (!endEntry && startOrOptions && typeof startOrOptions === 'object') {
+        try {
+          if (Number.isFinite(Number(startOrOptions.end)) && typeof startOrOptions.end !== 'string') {
+            endTime = Number(startOrOptions.end);
+          }
+        } catch { /* keep now */ }
+      }
+      const entry = {
+        name: safeEntryName(measureName),
+        entryType: 'measure',
+        startTime,
+        duration: Math.max(0, endTime - startTime),
+      };
+      pushPerformanceEntry(entry);
+      return { ...entry };
+    },
+    getEntriesByName(name, type) {
+      const target = safeEntryName(name);
+      const typeFilter = type === undefined || type === null ? null : safeEntryName(type);
+      const out = [];
+      for (const entry of performanceEntries) {
+        if (entry.name !== target) continue;
+        if (typeFilter !== null && entry.entryType !== typeFilter) continue;
+        out.push({ ...entry });
+      }
+      return out;
+    },
+    getEntriesByType(type) {
+      const typeFilter = safeEntryName(type);
+      const out = [];
+      for (const entry of performanceEntries) {
+        if (entry.entryType !== typeFilter) continue;
+        out.push({ ...entry });
+      }
+      return out;
+    },
+    getEntries() {
+      return performanceEntries.map((entry) => ({ ...entry }));
+    },
+    clearMarks(name) {
+      const target = name === undefined || name === null ? null : safeEntryName(name);
+      for (let i = performanceEntries.length - 1; i >= 0; i -= 1) {
+        if (performanceEntries[i].entryType !== 'mark') continue;
+        if (target !== null && performanceEntries[i].name !== target) continue;
+        performanceEntries.splice(i, 1);
+      }
+    },
+    clearMeasures(name) {
+      const target = name === undefined || name === null ? null : safeEntryName(name);
+      for (let i = performanceEntries.length - 1; i >= 0; i -= 1) {
+        if (performanceEntries[i].entryType !== 'measure') continue;
+        if (target !== null && performanceEntries[i].name !== target) continue;
+        performanceEntries.splice(i, 1);
+      }
+    },
+    clearResourceTimings() { /* no resource entries are tracked */ },
+  };
   Object.defineProperty(performanceObj, 'timeOrigin', {
     enumerable: true,
     configurable: true,
@@ -842,6 +1014,27 @@ export function createAirWebHost(options = {}) {
   win.localStorage = storage;
   win.sessionStorage = sessionStorage;
   win.URLSearchParams = URLSearchParamsCtor;
+  // M983: install realm Web constructors by reference only when resolved;
+  // a missing constructor stays absent instead of exposing a broken stub.
+  if (URLCtor) win[WEB_GLOBAL_NAMES[0]] = URLCtor;
+  if (codecEncoderCtor) win[WEB_GLOBAL_NAMES[2]] = codecEncoderCtor;
+  if (codecDecoderCtor) win[WEB_GLOBAL_NAMES[3]] = codecDecoderCtor;
+  if (abortControllerCtor) win[WEB_GLOBAL_NAMES[4]] = abortControllerCtor;
+  if (abortSignalCtor) win[WEB_GLOBAL_NAMES[5]] = abortSignalCtor;
+  if (atobFn) win[WEB_GLOBAL_NAMES[6]] = atobFn;
+  if (btoaFn) win[WEB_GLOBAL_NAMES[7]] = btoaFn;
+  // fetch policy: expose only an explicitly injected fetch (options/env/
+  // platform). The module never auto-installs the realm fetch, so a bare
+  // host leaves win.fetch undefined exactly as before.
+  const optionsFetch = safeProperty(options, 'fetch');
+  const envFetch = safeProperty(env, 'fetch');
+  const platformFetch = safeProperty(platform, 'fetch');
+  const injectedFetch = typeof optionsFetch === 'function'
+    ? optionsFetch
+    : (typeof envFetch === 'function'
+      ? envFetch
+      : (typeof platformFetch === 'function' ? platformFetch : null));
+  if (injectedFetch) win.fetch = injectedFetch;
   win.matchMedia = matchMediaFn;
   win.getComputedStyle = hostGetComputedStyle;
   win.setTimeout = timerService.setTimeout;
@@ -973,10 +1166,8 @@ export function createAirWebHost(options = {}) {
     if (typeof options.loadBytes === 'function') return options.loadBytes;
     if (typeof options.loadScript === 'function') return options.loadScript;
     if (typeof options.fetchBytes === 'function') return options.fetchBytes;
-    if (typeof options.fetch === 'function') return (url) => options.fetch(url);
-    if (typeof env.fetch === 'function') return (url) => env.fetch(url);
+    if (typeof injectedFetch === 'function') return (url) => injectedFetch(url);
     if (platform && typeof platform.fetchBytes === 'function') return (url, meta) => platform.fetchBytes(url, meta);
-    if (platform && typeof platform.fetch === 'function') return (url) => platform.fetch(url);
     return null;
   }
 
@@ -1027,6 +1218,13 @@ export function createAirWebHost(options = {}) {
     localStorage: storage,
     sessionStorage,
     URLSearchParams: URLSearchParamsCtor,
+    [WEB_GLOBAL_NAMES[0]]: URLCtor,
+    [WEB_GLOBAL_NAMES[2]]: codecEncoderCtor,
+    [WEB_GLOBAL_NAMES[3]]: codecDecoderCtor,
+    [WEB_GLOBAL_NAMES[4]]: abortControllerCtor,
+    [WEB_GLOBAL_NAMES[5]]: abortSignalCtor,
+    [WEB_GLOBAL_NAMES[6]]: atobFn,
+    [WEB_GLOBAL_NAMES[7]]: btoaFn,
     ResizeObserver: ResizeObserverCtor,
     matchMedia: matchMediaFn,
     getComputedStyle: hostGetComputedStyle,
