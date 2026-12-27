@@ -149,6 +149,8 @@ export function createAudioShim(options = {}) {
   const nowFn = typeof options.now === 'function' ? options.now : null;
   const clock = options.clock && isObjectLike(options.clock) && typeof options.clock.now === 'function'
     ? options.clock : null;
+  const mediaDuration = options.duration !== undefined ? options.duration
+    : (env && typeof env === 'object' && env.duration !== undefined ? env.duration : undefined);
 
   const contexts = new Set();
   const automationLog = [];
@@ -220,7 +222,7 @@ export function createAudioShim(options = {}) {
         'audio shim is disposed; cannot create a media element');
     }
     const el = new HTMLAudioElementShim({
-      env, now: nowFn, clock, duration: options.duration,
+      env, now: nowFn, clock, duration: mediaDuration,
     }, src);
     mediaElements.add(el);
     return el;
@@ -236,7 +238,7 @@ export function createAudioShim(options = {}) {
     // closures capture the element, so state must live on the returned
     // object itself, not on a temporary that gets copied over.
     initMediaElementState(this, {
-      env, now: nowFn, clock, duration: options.duration,
+      env, now: nowFn, clock, duration: mediaDuration,
     }, src);
     mediaElements.add(this);
     return this;

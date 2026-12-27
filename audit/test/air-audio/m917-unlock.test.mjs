@@ -281,11 +281,45 @@ test('M917 rapid play/pause-style retrigger loops stay bounded (one-shot graph)'
   // Creation counts remain visible in diagnostics for existing consumers.
   const diag = shim.diagnostics();
   assert.equal(diag.nodesByKind['buffer-source'], 200);
+  assert.equal(diag.nodesByKind.gain, 200);
+  assert.ok(
+    ctx.getNodes('gain').length <= 8,
+    'disconnect()ed retrigger gains must leave the tracked registry (tracked gains='
+      + ctx.getNodes('gain').length + ')',
+  );
   // Context still fully usable after the storm.
   const osc = ctx.createOscillator();
   osc.start(0);
   osc.stop(0.1);
   await flushTicks();
+  shim.dispose();
+});
+
+test('M917 retrigger gains without disconnect stay bounded via cap enforcement', async () => {
+  const { shim } = makeShim();
+  const ctx = new shim.AudioContext();
+  const buffer = ctx.createBuffer(1, 4800, 48000);
+  const live = ctx.createGain();
+  live.connect(ctx.destination);
+  for (let i = 0; i < 200; i += 1) {
+    const src = ctx.createBufferSource();
+    src.buffer = buffer;
+    const gain = ctx.createGain();
+    gain.gain.value = 0.5;
+    src.connect(gain);
+    gain.connect(live);
+    src.start(0);
+    src.stop(0.01);
+    // Deliberately no gain.disconnect(): cap enforcement must bound tracking.
+  }
+  await flushTicks(6);
+  assert.ok(
+    ctx.getNodes('gain').length <= 40,
+    'undisconnected retrigger gains must stay bounded (tracked gains='
+      + ctx.getNodes('gain').length + ')',
+  );
+  assert.ok(ctx.getNodes('gain').includes(live), 'live wired gain stays tracked');
+  assert.equal(shim.diagnostics().nodesByKind.gain, 201);
   shim.dispose();
 });
 
@@ -460,6 +494,46 @@ test('M917 media element hostile inputs: throwing listeners and disposed shim', 
   assert.equal(el.paused, true, 'dispose pauses media elements');
   assert.throws(() => shim.createMediaElement('y.mp3'), hasCode(CODES.DISPOSED));
   assert.throws(() => new shim[MEDIA_KEY]('y.mp3'), hasCode(CODES.DISPOSED));
+});
+
+test('M917 media setters never throw on throwing-valueOf or Symbol hostile values', async () => {
+  const { shim } = makeShim({ duration: 2 });
+  const el = shim.createMediaElement('hostile.mp3');
+  el.volume = 0.4;
+  assert.equal(el.volume, 0.4);
+  const throwingValueOf = { valueOf() { throw new Error('boom-valueOf'); } };
+  assert.doesNotThrow(() => { el.volume = throwingValueOf; });
+  assert.equal(el.volume, 0.4, 'hostile volume assignment is ignored, value kept');
+  assert.doesNotThrow(() => { el.volume = Symbol('v'); });
+  assert.equal(el.volume, 0.4);
+  el.currentTime = 1;
+  assert.equal(el.currentTime, 1);
+  assert.doesNotThrow(() => { el.currentTime = throwingValueOf; });
+  assert.equal(el.currentTime, 1, 'hostile seek is ignored, position kept');
+  assert.doesNotThrow(() => { el.currentTime = Symbol('t'); });
+  assert.equal(el.currentTime, 1);
+  // AudioParam explicit throw-contract is preserved (hostile input becomes the
+  // structured INVALID_ARGUMENT, not a raw TypeError from Number()).
+  const ctx = new shim.AudioContext();
+  const gain = ctx.createGain();
+  assert.throws(() => { gain.gain.value = throwingValueOf; }, hasCode(CODES.INVALID_ARGUMENT));
+  assert.throws(() => { gain.gain.value = Symbol('p'); }, hasCode(CODES.INVALID_ARGUMENT));
+  assert.equal(gain.gain.value, 1);
+  shim.dispose();
+});
+
+test('M917 media env.duration fallback with options.duration precedence', async () => {
+  const envOnly = makeShim({ env: { duration: 5 } });
+  const envEl = envOnly.shim.createMediaElement('env.mp3');
+  assert.equal(envEl.duration, 5);
+  envOnly.shim.dispose();
+  const both = makeShim({ env: { duration: 5 }, duration: 7 });
+  const bothEl = both.shim.createMediaElement('both.mp3');
+  assert.equal(bothEl.duration, 7, 'options.duration wins over env.duration');
+  both.shim.dispose();
+  const invalid = makeShim({ env: { duration: Number.NaN } });
+  assert.equal(invalid.shim.createMediaElement('invalid.mp3').duration, Infinity);
+  invalid.shim.dispose();
 });
 
 test('M917 hostile clock values keep context currentTime finite', async () => {

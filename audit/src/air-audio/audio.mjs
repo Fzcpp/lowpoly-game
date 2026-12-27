@@ -128,6 +128,12 @@ const DEFAULT_SAMPLE_RATE = 48000;
 // backstops callers that never stop() (a long pad oscillator stays tracked
 // as live, so the cap is generous and only the oldest ended nodes drop).
 const MAX_TRACKED_ENDED_NODES = 1024;
+// Hard bound on the tracked-node registry per context. Ended one-shots and
+// disconnect()ed nodes untrack immediately; everything else counts toward
+// this cap and the oldest non-live nodes are evicted first (bounded-graph
+// backstop for retrigger loops that never disconnect).
+const MAX_TRACKED_NODES = 2048;
+const RETRIGGER_NODE_WINDOW = 32;
 // Largest frame count the plain decoder-result wrap will allocate
 // (about 12.4 hours at 48 kHz); larger results fail closed as DECODE_FAILED.
 const MAX_DECODE_WRAP_FRAMES = 2 ** 31 - 1;
@@ -151,7 +157,12 @@ function finiteNumber(value) {
 }
 
 function coerceFinite(value) {
-  const n = Number(value);
+  let n;
+  try {
+    n = Number(value);
+  } catch {
+    return null;
+  }
   return Number.isFinite(n) ? n : null;
 }
 
@@ -720,6 +731,7 @@ export class AudioNodeShim {
       if (destCtx) assertContextOpen(destCtx, 'connect', this._kind);
       assertSameContext(this, destCtx
         ? { _context: destCtx, _kind: this._kind } : null, 'connect');
+      this._reTrackIfDetached();
       // One recorded edge, one sink notification: re-connecting the same
       // param is a graph no-op and must not double-notify the host sink.
       if (!this._paramConnections.has(destination)) {
@@ -738,6 +750,14 @@ export class AudioNodeShim {
     assertContextOpen(destination._context, 'connect', this._kind);
     assertPortWithinChannels(destination, input, 'connect input', this._kind);
     assertSameContext(this, destination, 'connect');
+    this._reTrackIfDetached();
+    if (destination._context && typeof destination._context._track === 'function') {
+      try {
+        if (!destination._context._nodes.has(destination)) {
+          destination._context._track(destination, false);
+        }
+      } catch { /* fail-safe */ }
+    }
     if (!this._connections.has(destination)) {
       this._connections.add(destination);
       if (!destination._inputs.includes(this)) destination._inputs.push(this);
@@ -746,6 +766,31 @@ export class AudioNodeShim {
       }
     }
     return destination;
+  }
+
+  _untrackIfIdle() {
+    // Bounded registry: a non-one-shot node with no edges left is no longer
+    // reachable through the graph, so drop it from context tracking (the
+    // cumulative creation counts in diagnostics are preserved separately).
+    // One-shots untrack only on ended, so a source between finish and
+    // onended keeps its registry slot until the ended microtask runs.
+    if (this._kind === 'oscillator' || this._kind === 'buffer-source') return;
+    if (this._connections && this._connections.size > 0) return;
+    if (this._paramConnections && this._paramConnections.size > 0) return;
+    const ctx = this._context;
+    if (ctx && typeof ctx._untrack === 'function') {
+      try { ctx._untrack(this); } catch { /* fail-safe */ }
+    }
+  }
+
+  _reTrackIfDetached() {
+    const ctx = this._context;
+    if (!ctx || !(ctx._nodes instanceof Set)) return;
+    if (!ctx._nodes.has(this)) {
+      try { ctx._track(this, false); } catch { /* fail-safe */ }
+      return;
+    }
+    try { ctx._trimEndedNodes(); } catch { /* fail-safe */ }
   }
 
   disconnect(destination, output, input) {
@@ -765,6 +810,7 @@ export class AudioNodeShim {
       }
       this._paramConnections.delete(destination);
       notifyDisconnect(this, destination);
+      this._untrackIfIdle();
       return this;
     }
     if (destination !== undefined && destination !== null) {
@@ -778,6 +824,7 @@ export class AudioNodeShim {
       }
       detachEdge(this, destination);
       notifyDisconnect(this, destination);
+      this._untrackIfIdle();
     } else {
       for (const dest of Array.from(this._connections)) {
         detachEdge(this, dest);
@@ -788,6 +835,7 @@ export class AudioNodeShim {
         notifyDisconnect(this, param);
       }
       this._paramConnections.clear();
+      this._untrackIfIdle();
     }
     return this;
   }
@@ -1512,10 +1560,10 @@ export class AudioContextShim {
     return fallback;
   }
 
-  _track(node) {
+  _track(node, countCreation = true) {
     this._nodes.add(node);
     const kind = node && node._kind;
-    if (typeof kind === 'string') {
+    if (countCreation && typeof kind === 'string') {
       this._createdByKind[kind] = (this._createdByKind[kind] || 0) + 1;
     }
     return node;
@@ -1524,7 +1572,36 @@ export class AudioContextShim {
   _untrackEnded(node) {
     if (!node || !(this._nodes instanceof Set)) return;
     this._nodes.delete(node);
-    this._trimEndedNodes();
+  }
+
+  _untrack(node) {
+    if (!node || !(this._nodes instanceof Set)) return;
+    this._nodes.delete(node);
+  }
+
+  _isLiveEdgeNode(node) {
+    if (!node) return false;
+    if (node._kind === 'destination') return true;
+    const endedSrc = (src) => src && src._endedFired;
+    if (node._started && !node._endedFired) return true;
+    if (node._connections && node._connections.size > 0) {
+      // Outgoing edge to a live destination/consumer only; edges into an
+      // ended one-shot are not liveness.
+      const liveOut = Array.from(node._connections).some((d) => d && !endedSrc(d));
+      if (liveOut) return true;
+    }
+    if (node._paramConnections && node._paramConnections.size > 0) return true;
+    if (Array.isArray(node._inputs) && node._inputs.length > 0) {
+      const hasLiveInput = node._inputs.some(
+        (src) => src && !src._endedFired && src._started,
+      );
+      if (hasLiveInput) return true;
+      // Fed only by ended sources: non-live for cap purposes. A node with
+      // no _started flag at all (gain/filter) relies on the outgoing-edge
+      // test above; an input-only node is evictable.
+      return false;
+    }
+    return false;
   }
 
   _trimEndedNodes() {
@@ -1533,12 +1610,39 @@ export class AudioContextShim {
     for (const node of this._nodes) {
       if (node && node._endedFired) ended += 1;
     }
-    if (ended <= MAX_TRACKED_ENDED_NODES) return;
-    for (const node of Array.from(this._nodes)) {
-      if (ended <= MAX_TRACKED_ENDED_NODES) break;
-      if (node && node._endedFired) {
-        this._nodes.delete(node);
-        ended -= 1;
+    if (ended > MAX_TRACKED_ENDED_NODES) {
+      for (const node of Array.from(this._nodes)) {
+        if (ended <= MAX_TRACKED_ENDED_NODES) break;
+        if (node && node._endedFired) {
+          this._nodes.delete(node);
+          ended -= 1;
+        }
+      }
+    }
+    // Second pass: disconnected/unreferenced nodes already untrack on
+    // disconnect. When the total breaches the hard cap, sweep every
+    // non-live node so retrigger storms that never disconnect still
+    // converge to a small live working set.
+    if (this._nodes.size <= MAX_TRACKED_NODES
+      && this._nodes.size <= RETRIGGER_NODE_WINDOW) return;
+    if (this._nodes.size > RETRIGGER_NODE_WINDOW) {
+      let excess = this._nodes.size - RETRIGGER_NODE_WINDOW;
+      for (const node of Array.from(this._nodes)) {
+        if (excess <= 0) break;
+        if (node && node._kind !== 'destination' && !this._isLiveEdgeNode(node)) {
+          this._nodes.delete(node);
+          excess -= 1;
+        }
+      }
+    }
+    if (this._nodes.size > MAX_TRACKED_NODES) {
+      let excess = this._nodes.size - MAX_TRACKED_NODES;
+      for (const node of Array.from(this._nodes)) {
+        if (excess <= 0) break;
+        if (node && node._kind !== 'destination') {
+          this._nodes.delete(node);
+          excess -= 1;
+        }
       }
     }
   }
