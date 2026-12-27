@@ -81,7 +81,7 @@
  *   `!important` 后缀统一剥除。显式声明 `baseline` 时行内项 margin-box 底边与行基线对齐，
  *   行基线取行内最高文本底边（无文本项时取首项底边），行高仍由最高项底边决定。`top` 贴当前行游标顶边
  *   （单行时即行顶；多行文本后的接续行对齐当前行游标），`bottom` 贴行底，`middle` 按 margin-box 中心与
- *   行中心对齐，`text-top` 贴当前行文本顶边（多行文本项取其末行框顶边，不回溯早先折行的首行），
+ *   行中心对齐，`text-top` 贴该项所属行的文本顶边（多行文本折行前的项取首行、折行后的项取末行），
  *   `text-bottom` 贴最高文本底边；px 数值 / 百分比 / `sub` / `super` 及未知字符串值按已声明
  *   baseline 回退（不猜测基线偏移量）。单行文本项的 `vertical-align` 仅在存在其他行内项（行项数 >1）时
  *   生效；跨多行的文本盒不按单盒整体平移（多片段行内盒留待后续专项），仍以其末行框顶边参与当前行 `text-top` 参照。
@@ -1771,8 +1771,8 @@ function layoutInlineRun(env, items, ctx) {
   // （基线取最高文本行框底边、无文本时取首项底边）平移各已建记录；显式声明
   // baseline 时按 dy = 基线 - 外框底边对齐，未声明（null）时偏移恒为 0，
   // 旧顶齐结果逐字保持。文本换行（多行行框）按既有下推逻辑参与行分组；
-  // 跨多行文本盒提供末行框的 top 作为 text-top 参照但自身不按单盒平移（M679），
-  // 单行文本项 vertical-align 仅在多项同行时生效，元素 top 对齐当前行游标 itemBaseY。
+  // 跨多行文本盒按行提供 top 参照（折行前项取首行、折行后项取末行）但自身不按单盒平移（M679/R1），
+  // 单行文本项 vertical-align 仅在多项同行时生效，元素 top/text-top 按该项所属行的 lineTop/firstTop 解析。
   const containerWidth = Number.isFinite(ctx.width) ? ctx.width : null;
   let cursorX = 0;
   let lineBottom = ctx.top;
@@ -1783,15 +1783,25 @@ function layoutInlineRun(env, items, ctx) {
   let lineItems = [];
   const finishLine = () => {
     if (!lineItems.length) return;
-    const currentRowTop = itemBaseY;
-    const textTops = [];
     const textBottoms = [];
+    // M679 R1: top/text-top references are per-item rows, not one run-wide
+    // value. A wrapping text spans several rows: items placed BEFORE it sit
+    // on its first row (reference = its first-line top), items placed AFTER
+    // it sit on its tail row (reference = its last-line top). Key text tops
+    // by row top: first row -> firstTop, tail row -> last-line top.
+    const textTopByRow = new Map();
     for (let i = 0; i < lineItems.length; i++) {
       const li = lineItems[i];
-      if (li.kind === 'text') { textTops.push(li.top); textBottoms.push(li.marginBottom); }
+      if (li.kind !== 'text') continue;
+      textBottoms.push(li.marginBottom);
+      const prevFirst = textTopByRow.get(li.lineTop);
+      if (prevFirst === undefined || li.firstTop < prevFirst) textTopByRow.set(li.lineTop, li.firstTop);
+      if (li.multiLine) {
+        const prevTail = textTopByRow.get(li.top);
+        if (prevTail === undefined || li.top < prevTail) textTopByRow.set(li.top, li.top);
+      }
     }
     const baseline = textBottoms.length ? Math.max.apply(null, textBottoms) : lineItems[0].marginBottom;
-    const textTop = textTops.length ? Math.min.apply(null, textTops) : currentRowTop;
     const textBottom = textBottoms.length ? Math.max.apply(null, textBottoms) : lineItems[0].marginBottom;
     const rowTop = lineItems[0].lineTop;
     const rowBottom = lineBottom;
@@ -1800,10 +1810,13 @@ function layoutInlineRun(env, items, ctx) {
       if (li.kind === 'text' && li.multiLine) continue;
       let dy = 0;
       if (li.verticalAlign === 'baseline') dy = baseline - li.marginBottom;
-      else if (li.verticalAlign === 'top') dy = currentRowTop - li.top;
+      else if (li.verticalAlign === 'top') dy = li.lineTop - li.top;
       else if (li.verticalAlign === 'bottom') dy = rowBottom - li.marginBottom;
       else if (li.verticalAlign === 'middle') dy = (rowTop + rowBottom) / 2 - (li.top + li.marginBottom) / 2;
-      else if (li.verticalAlign === 'text-top') dy = textTop - li.top;
+      else if (li.verticalAlign === 'text-top') {
+        const ownTextTop = textTopByRow.get(li.lineTop);
+        dy = (ownTextTop === undefined ? li.lineTop : ownTextTop) - li.top;
+      }
       else if (li.verticalAlign === 'text-bottom') dy = textBottom - li.marginBottom;
       if (dy !== 0) shiftRecords(env, li.startIdx, 0, dy, li.endIdx);
     }
@@ -1881,6 +1894,7 @@ function layoutInlineRun(env, items, ctx) {
         startIdx,
         endIdx: env.records.length,
         top: measured.lines.length > 1 && placedLast ? placedLast.y : y,
+        firstTop: box.lines.length ? box.lines[0].y : y,
         marginBottom: textBottom,
         lineTop: itemBaseY,
         multiLine: measured.lines.length > 1,

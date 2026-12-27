@@ -141,6 +141,27 @@ test('M679: element vertical-align top after multi-line text aligns to current r
   }
 });
 
+test('M679 R1: element va=top/text-top BEFORE wrapping text keeps its own row top, not the last wrapped line', () => {
+  const mk = (va) => {
+    const ib = el({ display: 'inline-block', width: 15, height: 50 });
+    const t = text('aaaa bbbb cccc');
+    const root = el({ width: 60 }, [ib, t]);
+    const res = layout(root, {
+      measureTextRun: charMeasurer(10, 20),
+      getVerticalAlign: (n) => (n === ib ? va : undefined),
+    });
+    return { ib, t, root, res };
+  };
+  const base = mk(undefined);
+  for (const va of ['top', 'text-top']) {
+    const cur = mk(va);
+    assert.equal(cur.res.nodes.get(cur.ib).y, 0, va);
+    assert.equal(cur.res.nodes.get(cur.ib).y, base.res.nodes.get(base.ib).y, va);
+    assert.deepEqual(cur.res.nodes.get(cur.t).lines, base.res.nodes.get(base.t).lines, va);
+    assert.equal(cur.res.nodes.get(cur.root).h, base.res.nodes.get(base.root).h, va);
+  }
+});
+
 test('M679: multi-line text va=bottom does not shift the whole text box onto or below siblings', () => {
   const build = () => {
     const t = text('abcdefghij');
