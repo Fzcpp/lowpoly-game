@@ -416,12 +416,21 @@ class ShimImage {
     this.complete = false;
     this.onload = null;
     this.onerror = null;
+    // M863: settled load outcome so decode() after a failure rejects
+    // immediately instead of hanging on a never-again load event.
+    this._loadState = null; // null | 'loaded' | 'failed'
+    this._loadError = null;
+    this._loadToken = null;
   }
   get src() { return this._src; }
   set src(v) {
     const s = v === null || v === undefined ? '' : String(v);
     this._src = s;
     this.complete = false;
+    this._loadState = null;
+    this._loadError = null;
+    const token = {};
+    this._loadToken = token;
     this.width = 0; this.height = 0; this.naturalWidth = 0; this.naturalHeight = 0;
     if (!s) return;
     // 异步解码形态：队列后回调，等同真实 wx.createImage 的异步 onload。
@@ -431,11 +440,13 @@ class ShimImage {
       return;
     }
     env._schedule(() => {
+      if (this._loadToken !== token) return; // superseded by a newer src assignment
       const res = env._resolveImage(s);
       if (!res || res.ok !== true) {
         this._fail(new Error(`image load failed: ${s}`));
         return;
       }
+      this._loadState = 'loaded';
       this.width = res.width || 0;
       this.height = res.height || 0;
       this.naturalWidth = this.width;
@@ -448,6 +459,8 @@ class ShimImage {
   }
   _fail(err) {
     this.complete = false;
+    this._loadState = 'failed';
+    this._loadError = err instanceof Error ? err : new Error(String(err));
     if (typeof this.onerror === 'function') {
       try { this.onerror({ type: 'error', target: this, error: err }); } catch { /* ignore */ }
     }
@@ -458,6 +471,9 @@ class ShimImage {
   decode() {
     if (this.complete) return Promise.resolve(undefined);
     if (!this._src) return Promise.reject(new Error('shim image decode: no src'));
+    // M863: a load that already failed will never fire again — settle now
+    // instead of hanging on handlers that only the (past) load would trigger.
+    if (this._loadState === 'failed') return Promise.reject(this._loadError || new Error('shim image decode: image load failed'));
     return new Promise((resolve, reject) => {
       const prevLoad = this.onload;
       const prevErr = this.onerror;
@@ -549,6 +565,11 @@ class ShimFileSystem {
     if (Array.isArray(pf)) {
       for (const p of pf) if (typeof p === 'string') this._packageFiles.add(normalizePath(p));
     }
+    // M863: packageOnly trees (declared package files without seeded bytes)
+    // still have directory topology — a package file's parents exist as
+    // directories so stat/access/readdir traversal agrees with the file's
+    // own reachability (the M832-r3 rename guard assumes the same shape).
+    for (const pk of this._packageFiles) this._addParentDirs(pk);
     this._userDataPath = opts.userDataPath !== undefined ? String(opts.userDataPath) : 'wxfile://usr';
   }
   _addParentDirs(filePath) {
@@ -613,6 +634,12 @@ class ShimFileSystem {
     };
     const appendBytesCore = (p, add) => {
       if (self._packageFiles.has(p)) throw coreErr(`cannot append to package file ${p}`, 'WX_SHIM_PACKAGE_READONLY');
+      // M863: M832-r2/r3 guarded copy/rename destinations inside the package
+      // tree; plain write/append of a NEW path there must refuse too, or the
+      // read-only namespace gains writable/readable files. Existing-dir
+      // refusal mirrors copy/rename cross-kind guards (WX_SHIM_IS_DIRECTORY).
+      if (isPackageSubtree(p)) throw coreErr(`cannot append into package directory ${p}`, 'WX_SHIM_PACKAGE_READONLY');
+      if (self._dirs.has(p)) throw coreErr(`cannot append to directory ${p}`, 'WX_SHIM_IS_DIRECTORY');
       const prev = self._files.has(p) ? toUint8Array(self._files.get(p)) : new Uint8Array(0);
       const merged = new Uint8Array(prev.length + add.length);
       merged.set(prev, 0); merged.set(add, prev.length);
@@ -676,6 +703,8 @@ class ShimFileSystem {
         throw coreErr(`offset must be a non-negative integer, got ${String(offset)}`, 'WX_SHIM_INVALID_ARGUMENT');
       }
       if (self._packageFiles.has(p)) throw coreErr(`cannot truncate package file ${p}`, 'WX_SHIM_PACKAGE_READONLY');
+      // M863: truncating a directory must not silently materialize it as a file.
+      if (self._dirs.has(p)) throw coreErr(`cannot truncate directory ${p}`, 'WX_SHIM_IS_DIRECTORY');
       const hit = lookupWritableFile(p);
       const cur = toUint8Array(hit.value);
       const next = new Uint8Array(off);
@@ -736,6 +765,10 @@ class ShimFileSystem {
           assertFsPath(o.filePath, 'writeFile');
           const p = normalizePath(o.filePath);
           if (self._packageFiles.has(p)) return done(cb, fsError('writeFile', `cannot overwrite package file ${p}`, 'WX_SHIM_PACKAGE_READONLY'));
+          // M863: package-subtree creation + directory overwrite guards
+          // (mirror appendBytesCore / copyFile cross-kind guards).
+          if (isPackageSubtree(p)) return done(cb, fsError('writeFile', `cannot write into package directory ${p}`, 'WX_SHIM_PACKAGE_READONLY'));
+          if (self._dirs.has(p)) return done(cb, fsError('writeFile', `cannot write to directory ${p}`, 'WX_SHIM_IS_DIRECTORY'));
           let bytes;
           if (typeof o.data === 'string') bytes = stringToBytes(o.data, o.encoding);
           else bytes = toUint8Array(o.data);
@@ -748,6 +781,8 @@ class ShimFileSystem {
         assertFsPath(filePath, 'writeFileSync');
         const p = normalizePath(filePath);
         if (self._packageFiles.has(p)) throw Object.assign(new Error(`writeFileSync:fail cannot overwrite package file ${p}`), { errCode: 'WX_SHIM_PACKAGE_READONLY' });
+        if (isPackageSubtree(p)) throw Object.assign(new Error(`writeFileSync:fail cannot write into package directory ${p}`), { errCode: 'WX_SHIM_PACKAGE_READONLY' });
+        if (self._dirs.has(p)) throw Object.assign(new Error(`writeFileSync:fail cannot write to directory ${p}`), { errCode: 'WX_SHIM_IS_DIRECTORY' });
         const bytes = typeof data === 'string' ? stringToBytes(data, encoding) : toUint8Array(data);
         self._files.set(p, bytes);
         self._addParentDirs(p);
@@ -771,6 +806,15 @@ class ShimFileSystem {
           const p = normalizePath(o.dirPath);
           if (self._dirs.has(p) || self._files.has(p)) {
             if (o.recursive !== true) return done(cb, fsError('mkdir', `directory already exists ${p}`, 'WX_SHIM_DIR_EXISTS'));
+          }
+          // M863: non-recursive mkdir requires an existing parent (real wx
+          // fails instead of synthesizing intermediates); recursive:true is
+          // the only form that may create the whole chain.
+          if (o.recursive !== true) {
+            const parent = dirnamePosix(p);
+            if (parent !== '.' && parent !== '/' && !self._dirs.has(parent)) {
+              return done(cb, fsError('mkdir', `parent directory does not exist ${parent}`, 'WX_SHIM_DIR_NOT_FOUND'));
+            }
           }
           self._dirs.add(p);
           self._addParentDirs(p + '/_');
@@ -798,6 +842,12 @@ class ShimFileSystem {
         const recursive = isRecursiveOpt(opts);
         if ((self._dirs.has(p) || self._files.has(p)) && !recursive) {
           throw syncFail('mkdirSync', coreErr(`directory already exists ${p}`, 'WX_SHIM_DIR_EXISTS'));
+        }
+        if (!recursive) {
+          const parent = dirnamePosix(p);
+          if (parent !== '.' && parent !== '/' && !self._dirs.has(parent)) {
+            throw syncFail('mkdirSync', coreErr(`parent directory does not exist ${parent}`, 'WX_SHIM_DIR_NOT_FOUND'));
+          }
         }
         self._dirs.add(p);
         self._addParentDirs(p + '/_');
@@ -1257,6 +1307,9 @@ export function createWxEnv(options = {}) {
       if (typeof segments[Symbol.iterator] !== 'function') return;
       const next = Array.from(segments, (v) => Number(v));
       if (!next.every((v) => Number.isFinite(v))) return;
+      // M863: 负段按浏览器语义整次忽略（Chrome 对负虚线段 no-op），
+      // 旧垫片原样存入会让 getLineDash 回读出浏览器从不产生的形态。
+      if (next.some((v) => v < 0)) return;
       _lineDash = next;
     };
     ctx.getLineDash = () => _lineDash.slice();
@@ -1279,6 +1332,11 @@ export function createWxEnv(options = {}) {
       const [a, b] = args;
       if (a && typeof a === 'object' && a.data instanceof Uint8ClampedArray
         && Number.isInteger(a.width) && Number.isInteger(a.height) && a.width > 0 && a.height > 0) {
+        // M863: 与 putImageData(M777 G2) 同口径——data 长度必须与
+        // width*height*4 精确一致，旧垫片静默接受短缓冲造出残缺拷贝。
+        if (a.data.length !== a.width * a.height * 4) {
+          throw new WxShimError('2d.createImageData: ImageData dimensions do not match data length', 'WX_SHIM_INVALID_IMAGE_DATA');
+        }
         // ImageData 形态：新缓冲拷贝源像素（不与源共享同一 data）。
         return { data: new Uint8ClampedArray(a.data), width: a.width, height: a.height, colorSpace: 'srgb' };
       }
