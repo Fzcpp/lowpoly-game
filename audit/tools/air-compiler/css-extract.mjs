@@ -169,6 +169,11 @@ function airCollectPageRules(pageArg) {
     return declarations;
   }
 
+  function conditionTextOf(rule) {
+    if (typeof rule.conditionText === 'string') return rule.conditionText;
+    return '';
+  }
+
   function walkRuleList(ruleList, context) {
     if (!ruleList) return;
     var count = typeof ruleList.length === 'number' ? ruleList.length : 0;
@@ -193,11 +198,18 @@ function airCollectPageRules(pageArg) {
           selectorText: effectiveSelector,
           cssText: typeof rule.cssText === 'string' ? rule.cssText : '',
           mediaText: context.mediaText || '',
+          supportsText: (context.supportsText || ''),
+          containerText: (context.containerText || ''),
           declarations: collectDeclarations(rule.style),
           orderInPage: result.rules.length,
         });
         if (childRules) {
-          walkRuleList(childRules, { selectorText: effectiveSelector, mediaText: context.mediaText });
+          walkRuleList(childRules, {
+            selectorText: effectiveSelector,
+            mediaText: context.mediaText,
+            supportsText: context.supportsText,
+            containerText: context.containerText,
+          });
         }
         continue;
       }
@@ -214,13 +226,44 @@ function airCollectPageRules(pageArg) {
           walkRuleList(childRules, {
             selectorText: context.selectorText,
             mediaText: combineMedia(context.mediaText, mediaText),
+            supportsText: context.supportsText,
+            containerText: context.containerText,
           });
         }
         continue;
       }
 
-      if (type === 12 || typeof rule.conditionText === 'string') {
-        if (childRules) walkRuleList(childRules, context);
+      // @supports (CSS rule type 12) and @container (CSSContainerRule, type
+      // 14): record the condition text so the compiler can emit it on the
+      // emitted rule. Multiple nested conditions combine as "outer and
+      // inner" with each level parenthesised; evaluation stays with the
+      // runtime consumer (this collector only preserves the text).
+      var isSupports = type === 12;
+      var isContainer = type === 14
+        || (typeof rule.name === 'string' && typeof rule.conditionText === 'string' && type !== 12);
+      if ((isSupports || isContainer || typeof rule.conditionText === 'string') && childRules) {
+        var cond = collapse(conditionTextOf(rule));
+        var nextContext = {
+          selectorText: context.selectorText,
+          mediaText: context.mediaText,
+          supportsText: context.supportsText,
+          containerText: context.containerText,
+        };
+        if (cond) {
+          if (isContainer) {
+            var named = typeof rule.name === 'string' && rule.name
+              ? rule.name + ' ' + cond
+              : cond;
+            nextContext.containerText = context.containerText
+              ? '(' + context.containerText + ') and (' + named + ')'
+              : named;
+          } else {
+            nextContext.supportsText = context.supportsText
+              ? '(' + context.supportsText + ') and (' + cond + ')'
+              : cond;
+          }
+        }
+        walkRuleList(childRules, nextContext);
         continue;
       }
 
@@ -250,7 +293,7 @@ function airCollectPageRules(pageArg) {
       continue;
     }
     if (!cssRules) continue;
-    walkRuleList(cssRules, { selectorText: '', mediaText: '' });
+    walkRuleList(cssRules, { selectorText: '', mediaText: '', supportsText: '', containerText: '' });
   }
   return result;
 }
@@ -447,11 +490,15 @@ export async function extractRulesFromPage(evaluateFn, options = {}) {
     selectorCount += compiled.ast.type === 'selectorList' && Array.isArray(compiled.ast.selectors)
       ? compiled.ast.selectors.length
       : 1;
+    const supportsText = String(rawRule.supportsText == null ? '' : rawRule.supportsText).trim();
+    const containerText = String(rawRule.containerText == null ? '' : rawRule.containerText).trim();
     rules.push({
       selectorAst: compiled.ast,
       selectorKey: compiled.key,
       specificity: compiled.specificity,
       media,
+      supports: supportsText ? supportsText : null,
+      container: containerText ? containerText : null,
       order,
       declarations,
     });

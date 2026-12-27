@@ -27,7 +27,9 @@ const SIMPLE_PSEUDO_CLASSES = new Set([
   'placeholder-shown', 'default',
 ]);
 
-const FUNCTIONAL_PSEUDO_CLASSES = new Set(['nth-child', 'nth-last-child', 'not']);
+const FUNCTIONAL_PSEUDO_CLASSES = new Set([
+  'nth-child', 'nth-last-child', 'nth-of-type', 'nth-last-of-type', 'not', 'is', 'where', 'has', 'lang', 'dir',
+]);
 
 const ATTR_OPERATORS = ['~=', '|=', '^=', '$=', '*=', '='];
 
@@ -39,6 +41,47 @@ function isIdentStartChar(ch) {
 function isIdentChar(ch) {
   if (typeof ch !== 'string' || ch.length === 0) return false;
   return /[A-Za-z0-9_\-\u00A0-\uFFFF]/.test(ch);
+}
+
+function isHexDigit(ch) {
+  return typeof ch === 'string' && /[0-9A-Fa-f]/.test(ch);
+}
+
+function isIdentStartCodePoint(cp) {
+  return cp >= 0x80 || (cp >= 0x41 && cp <= 0x5a) || (cp >= 0x61 && cp <= 0x7a) || cp === 0x5f;
+}
+
+function isIdentCodePoint(cp) {
+  return isIdentStartCodePoint(cp) || (cp >= 0x30 && cp <= 0x39) || cp === 0x2d;
+}
+
+// Decode one CSS escape at index (text[index] === '\\') per CSS Syntax:
+// hex escape (1-6 hex digits + optional single whitespace terminator, CRLF
+// counts as one) or single-character escape. Returns { value, next } where
+// value is the decoded string (U+FFFD for EOF/NUL/surrogate/out-of-range).
+function decodeEscapeAt(text, index) {
+  let i = index + 1;
+  if (i >= text.length) return { value: '\uFFFD', next: i };
+  const ch = text[i];
+  if (isHexDigit(ch)) {
+    let hex = '';
+    while (i < text.length && hex.length < 6 && isHexDigit(text[i])) {
+      hex += text[i];
+      i++;
+    }
+    if (i < text.length && isWhitespace(text[i])) {
+      if (text[i] === '\r' && text[i + 1] === '\n') i += 2;
+      else i += 1;
+    }
+    let cp = parseInt(hex, 16);
+    if (cp === 0 || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) cp = 0xfffd;
+    return { value: String.fromCodePoint(cp), next: i };
+  }
+  if (ch === '\n' || ch === '\r' || ch === '\f') {
+    return { value: '\uFFFD', next: i };
+  }
+  const cp = text.codePointAt(i);
+  return { value: String.fromCodePoint(cp), next: i + (cp > 0xffff ? 2 : 1) };
 }
 
 function isWhitespace(ch) {
@@ -88,6 +131,8 @@ class SelectorParser {
     this.baseOffset = baseOffset;
     this.fullText = fullText;
     this.insideNot = Boolean(options.insideNot);
+    this.relationalHas = Boolean(options.relationalHas);
+    this.depth = typeof options.depth === 'number' ? options.depth : 0;
   }
 
   fail(message, at = this.pos) {
@@ -112,19 +157,79 @@ class SelectorParser {
   }
 
   readIdent(label) {
-    const start = this.pos;
     if (this.eof()) this.fail(`expected ${label}`);
-    const first = this.peek();
-    if (!isIdentStartChar(first)) this.fail(`expected ${label}`);
-    if (first === '-') {
-      const second = this.peek(1);
-      if (second === undefined || !(isIdentStartChar(second) || second === '-')) {
-        this.fail(`expected ${label}`);
+    return this.readIdentDecoded(label);
+  }
+
+  // Read a CSS identifier, decoding backslash escapes into the resulting
+  // name (matching browser attribute/class semantics). Grammar (CSS Syntax
+  // ident-start / ident): an identifier may start with '-', '--', a name
+  // start code point, a non-ASCII code point, or an escape; subsequent
+  // code points additionally allow digits. An escape may not decode to a
+  // newline (that is not a valid identifier escape).
+  readIdentDecoded(label) {
+    let name = '';
+    let count = 0;
+    for (;;) {
+      if (this.eof()) break;
+      const ch = this.peek();
+      if (ch === '\\') {
+        const at = this.pos;
+        const decoded = decodeEscapeAt(this.text, this.pos);
+        if (decoded.value === '\uFFFD' && (this.text[this.pos + 1] === '\n'
+          || this.text[this.pos + 1] === '\r' || this.text[this.pos + 1] === '\f')) {
+          this.fail(`expected ${label}`, at);
+        }
+        const cp = decoded.value.codePointAt(0);
+        // Escapes may decode to any code point at identifier start
+        // (e.g. .\31 23 is the class "123"); only control code points
+        // are invalid decoded identifier starts.
+        if (count === 0 && cp !== 0x2d && !isIdentStartCodePoint(cp)
+          && !(cp >= 0x30 && cp <= 0x39) && cp < 0x80) {
+          this.fail(`expected ${label}`, at);
+        }
+        if (count === 1 && name === '-' && !(isIdentStartCodePoint(cp) || cp === 0x2d)) {
+          this.fail(`expected ${label}`);
+        }
+        name += decoded.value;
+        this.pos = decoded.next;
+        count++;
+        continue;
       }
+      if (count > 0 && isIdentChar(ch)) {
+        name += ch;
+        this.pos++;
+        count++;
+        continue;
+      }
+      if (count === 0 && isIdentStartChar(ch)) {
+        name += ch;
+        this.pos++;
+        count++;
+        continue;
+      }
+      break;
     }
-    this.pos++;
-    while (!this.eof() && isIdentChar(this.peek())) this.pos++;
-    return this.text.slice(start, this.pos);
+    if (count === 0) this.fail(`expected ${label}`);
+    if (name === '-') this.fail(`expected ${label}`);
+    return name;
+  }
+
+  // Optional leading anchor for :has() arguments: a relative selector may
+  // start with an explicit combinator ('>', '+', '~') or carry an implicit
+  // descendant anchor. Returns the anchor combinator value or null.
+  parseHasAnchor() {
+    const ch = this.peek();
+    if (ch === '>' || ch === '+' || ch === '~') {
+      this.pos++;
+      this.skipWs();
+      if (this.eof() || this.peek() === ',' || this.peek() === ')'
+        || this.peek() === '>' || this.peek() === '+' || this.peek() === '~') {
+        this.fail(`expected selector after combinator "${ch}"`, this.pos - 1);
+      }
+      return ch;
+    }
+    return null;
   }
 
   parseComplexSelector(allowCombinators) {
@@ -158,6 +263,44 @@ class SelectorParser {
     return { type: 'complexSelector', compounds, combinators };
   }
 
+  // Optional namespace prefix at compound start: '*|', 'ns|', or '|'
+  // (empty prefix = no namespace). Returns '' (no namespace), '*', or a
+  // decoded prefix name; null when no namespace prefix is present.
+  tryParseNamespacePrefix() {
+    const ch = this.peek();
+    if (ch === '*') {
+      if (this.peek(1) === '|') {
+        this.pos += 2;
+        return '*';
+      }
+      return null;
+    }
+    if (ch === '|') {
+      // A lone '|' opener must be followed by a type/universal selector;
+      // '[lang|="en"]' style namespace lookahead is handled by the caller
+      // only when a type/attribute name actually follows the bar.
+      this.pos++;
+      return '';
+    }
+    if (ch === '\\' || isIdentStartChar(ch)) {
+      const saved = this.pos;
+      let name;
+      try {
+        name = this.readIdentDecoded('namespace prefix');
+      } catch (err) {
+        this.pos = saved;
+        return null;
+      }
+      if (this.peek() === '|') {
+        this.pos++;
+        return name;
+      }
+      this.pos = saved;
+      return null;
+    }
+    return null;
+  }
+
   parseCompoundSelector() {
     const parts = [];
     for (;;) {
@@ -166,6 +309,19 @@ class SelectorParser {
       if (isWhitespace(ch) || ch === ',' || ch === '>' || ch === '+' || ch === '~' || ch === ')') break;
       if (ch === '*') {
         if (parts.length > 0) this.fail('universal selector must be first in a compound selector');
+        const ns = this.tryParseNamespacePrefix();
+        if (ns !== null) {
+          if (this.peek() === '*') {
+            this.pos++;
+            parts.push({ type: 'universal', namespace: ns });
+          } else if (!this.eof() && (this.peek() === '\\' || isIdentStartChar(this.peek()))) {
+            const name = this.readIdent('type selector');
+            parts.push({ type: 'type', name: name.toLowerCase(), namespace: ns });
+          } else {
+            this.fail('expected type or universal selector after namespace prefix');
+          }
+          continue;
+        }
         this.pos++;
         parts.push({ type: 'universal' });
         continue;
@@ -188,8 +344,21 @@ class SelectorParser {
         parts.push(this.parsePseudoSelector());
         continue;
       }
-      if (isIdentStartChar(ch)) {
+      if (ch === '|' || ch === '\\' || isIdentStartChar(ch)) {
         if (parts.length > 0) this.fail('type selector must be first in a compound selector');
+        const ns = this.tryParseNamespacePrefix();
+        if (ns !== null) {
+          if (this.peek() === '*') {
+            this.pos++;
+            parts.push({ type: 'universal', namespace: ns });
+          } else if (!this.eof() && (this.peek() === '\\' || isIdentStartChar(this.peek()))) {
+            const name = this.readIdent('type selector');
+            parts.push({ type: 'type', name: name.toLowerCase(), namespace: ns });
+          } else {
+            this.fail('expected type or universal selector after namespace prefix');
+          }
+          continue;
+        }
         const name = this.readIdent('type selector');
         parts.push({ type: 'type', name: name.toLowerCase() });
         continue;
@@ -205,12 +374,28 @@ class SelectorParser {
     this.pos++;
     this.skipWs();
     if (this.eof()) this.fail('unterminated attribute selector', openAt);
+    let namespace = null;
+    {
+      const saved = this.pos;
+      const ns = this.tryParseNamespacePrefix();
+      if (ns !== null && this.peek() === '=') {
+        // `name|=` is the attribute operator, not a namespace prefix
+        // (e.g. [lang|="en"]); rewind and let the operator parse below win.
+        this.pos = saved;
+      } else if (ns !== null) {
+        namespace = ns;
+      } else {
+        this.pos = saved;
+      }
+    }
     const name = this.readIdent('attribute name').toLowerCase();
     this.skipWs();
     if (this.eof()) this.fail('unterminated attribute selector', openAt);
     if (this.peek() === ']') {
       this.pos++;
-      return { type: 'attr', name, op: null, value: null, insensitive: false };
+      const plain = { type: 'attr', name, op: null, value: null, insensitive: false };
+      if (namespace !== null) plain.namespace = namespace;
+      return plain;
     }
     let op = null;
     for (const candidate of ATTR_OPERATORS) {
@@ -261,7 +446,9 @@ class SelectorParser {
     }
     if (this.eof() || this.peek() !== ']') this.fail('unterminated attribute selector (missing "]")', openAt);
     this.pos++;
-    return { type: 'attr', name, op, value, insensitive };
+    const node = { type: 'attr', name, op, value, insensitive };
+    if (namespace !== null) node.namespace = namespace;
+    return node;
   }
 
   parsePseudoSelector() {
@@ -308,12 +495,26 @@ class SelectorParser {
     const content = this.text.slice(contentStart, this.pos);
     const contentOffset = this.baseOffset + contentStart;
     this.pos++;
-    if (name === 'nth-child' || name === 'nth-last-child') {
-      const arg = parseAnPlusB(content, contentOffset, this.fullText);
+    if (name === 'nth-child' || name === 'nth-last-child' || name === 'nth-of-type' || name === 'nth-last-of-type') {
+      const arg = parseNthArgument(content, contentOffset, this.fullText, this.depth);
+      return { type: 'pseudo', name, arg };
+    }
+    if (name === 'lang' || name === 'dir') {
+      if (!content.trim()) this.fail(`empty :${name}() argument`, contentStart);
+      const arg = parseLangDirArgument(content, contentOffset, this.fullText, name);
       return { type: 'pseudo', name, arg };
     }
     if (this.insideNot) this.fail('nested :not() is not supported', colonAt);
-    const selectors = parseNotArgument(content, contentOffset, this.fullText);
+    if (name === 'has') {
+      if (this.relationalHas) this.fail('nested :has() inside a :has() argument is not supported', colonAt);
+      const selectors = parseHasArgument(content, contentOffset, this.fullText, this.depth);
+      return { type: 'pseudo', name: 'has', arg: { type: 'relative-selector-list', selectors } };
+    }
+    if (name === 'is' || name === 'where') {
+      const selectors = parseSelectorListArgument(content, contentOffset, this.fullText, `:${name}()`, this.depth);
+      return { type: 'pseudo', name, arg: { type: 'complex-selector-list', selectors } };
+    }
+    const selectors = parseNotArgument(content, contentOffset, this.fullText, this.depth);
     return { type: 'pseudo', name: 'not', arg: { type: 'simple-selector-list', selectors } };
   }
 }
@@ -356,7 +557,15 @@ function parseAnPlusB(content, baseOffset, fullText) {
   return { type: 'an-plus-b', a, b, raw: formatAnPlusB(a, b) };
 }
 
-function parseNotArgument(content, baseOffset, fullText) {
+const MAX_SELECTOR_NESTING = 32;
+
+function assertNestingDepth(depth, baseOffset, fullText) {
+  if (depth > MAX_SELECTOR_NESTING) {
+    throw new SelectorCompileError('selector nesting is too deep', baseOffset, fullText);
+  }
+}
+
+function parseNotArgument(content, baseOffset, fullText, depth = 0) {
   if (!content.trim()) throw new SelectorCompileError('empty :not() argument', baseOffset, fullText);
   const segments = splitTopLevelWithOffsets(content, ',');
   const selectors = [];
@@ -365,7 +574,7 @@ function parseNotArgument(content, baseOffset, fullText) {
     if (!slice.trim()) {
       throw new SelectorCompileError('empty selector inside :not()', baseOffset + segment.start, fullText);
     }
-    const sub = new SelectorParser(slice, baseOffset + segment.start, fullText, { insideNot: true });
+    const sub = new SelectorParser(slice, baseOffset + segment.start, fullText, { insideNot: true, depth: depth + 1 });
     sub.skipWs();
     const compound = sub.parseCompoundSelector();
     sub.skipWs();
@@ -376,10 +585,155 @@ function parseNotArgument(content, baseOffset, fullText) {
   return selectors;
 }
 
+// Parse a comma-separated complex selector list (the :is()/:where() argument
+// grammar, and the `of S` tail of :nth-*()).
+function parseSelectorListArgument(content, baseOffset, fullText, label, depth = 0) {
+  assertNestingDepth(depth, baseOffset, fullText);
+  if (!content.trim()) throw new SelectorCompileError(`empty ${label} argument`, baseOffset, fullText);
+  const segments = splitTopLevelWithOffsets(content, ',');
+  const selectors = [];
+  for (const segment of segments) {
+    const slice = content.slice(segment.start, segment.end);
+    if (!slice.trim()) {
+      throw new SelectorCompileError(`empty selector inside ${label}`, baseOffset + segment.start, fullText);
+    }
+    const sub = new SelectorParser(slice, baseOffset + segment.start, fullText, { depth: depth + 1 });
+    sub.skipWs();
+    const complex = sub.parseComplexSelector(true);
+    sub.skipWs();
+    if (!sub.eof()) sub.fail(`unexpected character inside ${label}`);
+    selectors.push(complex);
+  }
+  return selectors;
+}
+
+// Parse the :has() argument: a relative selector list where each entry may
+// carry a leading combinator anchor ('>', '+', '~'); a missing anchor means
+// an implicit descendant relationship to the :has() subject.
+function parseHasArgument(content, baseOffset, fullText, depth = 0) {
+  assertNestingDepth(depth, baseOffset, fullText);
+  if (!content.trim()) throw new SelectorCompileError('empty :has() argument', baseOffset, fullText);
+  const segments = splitTopLevelWithOffsets(content, ',');
+  const selectors = [];
+  for (const segment of segments) {
+    const slice = content.slice(segment.start, segment.end);
+    if (!slice.trim()) {
+      throw new SelectorCompileError('empty selector inside :has()', baseOffset + segment.start, fullText);
+    }
+    const sub = new SelectorParser(slice, baseOffset + segment.start, fullText, { depth: depth + 1 });
+    sub.relationalHas = true;
+    sub.skipWs();
+    const anchor = sub.parseHasAnchor();
+    const complex = sub.parseComplexSelector(true);
+    sub.skipWs();
+    if (!sub.eof()) sub.fail('unexpected character inside :has()');
+    selectors.push({ anchor: anchor === null ? ' ' : anchor, selector: complex });
+  }
+  return selectors;
+}
+
+// Find the top-level `of` keyword separating An+B from the `of S` selector
+// list in :nth-child()/:nth-of-type() arguments. Returns the index of the
+// whitespace-delimited keyword, or -1 when absent.
+function findNthOfKeyword(content) {
+  let depth = 0;
+  let quote = null;
+  for (let i = 0; i < content.length; i++) {
+    const ch = content[i];
+    if (quote) {
+      if (ch === '\\') i++;
+      else if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") { quote = ch; continue; }
+    if (ch === '(' || ch === '[') { depth++; continue; }
+    if (ch === ')' || ch === ']') { if (depth > 0) depth--; continue; }
+    if (depth === 0 && (ch === 'o' || ch === 'O') && content.slice(i, i + 2).toLowerCase() === 'of') {
+      const prev = i > 0 ? content[i - 1] : ' ';
+      const next = i + 2 < content.length ? content[i + 2] : ' ';
+      if (isWhitespace(prev) && isWhitespace(next)) return i;
+    }
+  }
+  return -1;
+}
+
+function parseNthArgument(content, baseOffset, fullText, depth = 0) {
+  const ofAt = findNthOfKeyword(content);
+  if (ofAt === -1) return parseAnPlusB(content, baseOffset, fullText);
+  const anPlusB = parseAnPlusB(content.slice(0, ofAt), baseOffset, fullText);
+  const listText = content.slice(ofAt + 2);
+  const listOffset = baseOffset + ofAt + 2;
+  if (!listText.trim()) {
+    throw new SelectorCompileError('empty selector list after "of" in :nth-*()', listOffset, fullText);
+  }
+  const of = parseSelectorListArgument(listText, listOffset, fullText, ':nth-*() of', depth + 1);
+  const raw = `${formatAnPlusB(anPlusB.a, anPlusB.b)} of ${serializeSelectorAst({ type: 'selectorList', selectors: of })}`;
+  return { type: 'an-plus-b', a: anPlusB.a, b: anPlusB.b, raw, of };
+}
+
+function decodeCssIdentifierText(text, baseOffset, fullText, label) {
+  const parser = new SelectorParser(text, baseOffset, fullText, {});
+  const value = parser.readIdentDecoded(label);
+  parser.skipWs();
+  if (!parser.eof()) parser.fail(`unexpected trailing characters in ${label}`);
+  return value;
+}
+
+function parseLangDirArgument(content, baseOffset, fullText, name) {
+  const trimmed = content.trim();
+  // Leading offset of the first token, for positioned errors.
+  const lead = content.length - content.trimStart().length;
+  const tokenOffset = baseOffset + lead;
+  if (name === 'dir') {
+    let value;
+    if (trimmed.startsWith('"') || trimmed.startsWith("'")) {
+      const quote = trimmed[0];
+      if (trimmed.length < 2 || trimmed[trimmed.length - 1] !== quote) {
+        throw new SelectorCompileError('unterminated string in :dir()', tokenOffset, fullText);
+      }
+      value = trimmed.slice(1, -1).replace(/\\(.)/g, '$1').toLowerCase();
+    } else {
+      value = decodeCssIdentifierText(trimmed, tokenOffset, fullText, ':dir() argument').toLowerCase();
+    }
+    if (value !== 'ltr' && value !== 'rtl') {
+      throw new SelectorCompileError(`invalid :dir() argument "${value}" (expected "ltr" or "rtl")`, tokenOffset, fullText);
+    }
+    return { type: 'dir', value };
+  }
+  const segments = splitTopLevelWithOffsets(content, ',');
+  const languages = [];
+  for (const segment of segments) {
+    const rawSlice = content.slice(segment.start, segment.end);
+    const slice = rawSlice.trim();
+    const sliceOffset = baseOffset + segment.start + (rawSlice.length - rawSlice.trimStart().length);
+    if (!slice) throw new SelectorCompileError('empty language range inside :lang()', sliceOffset, fullText);
+    let value;
+    if (slice.startsWith('"') || slice.startsWith("'")) {
+      const quote = slice[0];
+      if (slice.length < 2 || slice[slice.length - 1] !== quote) {
+        throw new SelectorCompileError('unterminated string in :lang()', sliceOffset, fullText);
+      }
+      value = slice.slice(1, -1).replace(/\\(.)/g, '$1');
+    } else {
+      value = decodeCssIdentifierText(slice, sliceOffset, fullText, ':lang() argument');
+    }
+    if (!value) throw new SelectorCompileError('empty language range inside :lang()', sliceOffset, fullText);
+    languages.push(value);
+  }
+  return { type: 'lang-list', languages };
+}
+
 /**
  * 解析选择器文本为规范 AST。
  * AST 形状：selectorList -> selectors: complexSelector[]；complexSelector -> compounds + combinators；
- * compoundSelector -> parts（type/universal/id/class/attr/pseudo）。
+ * compoundSelector -> parts（type/universal/id/class/attr/pseudo）。支持:
+ *  - 标识符转义解码（十六进制/单字符；class/id/类型/属性名存解码后名）；
+ *  - 命名空间前缀（'' 空前缀、'*'、或前缀名，存于 type/universal/attr 的 namespace);
+ *  - :is()/:where() 复杂选择器列表、:has() 相对选择器列表（anchor 为首列组合符，
+ *    缺省为后代 ' '）、:nth-of-type/:nth-last-of-type 与各 :nth-* 的 `of S` 尾部
+ *    (an-plus-b.of)、:lang() 语言范围列表、:dir(ltr/rtl)。
+ * 不支持（抛 SelectorCompileError）: 伪元素、:not() 内嵌套与组合符、:has() 内再嵌 :has()。
+ * 特异性: :where() 恒零, :is()/:not()/:has() 取参数最大值, :lang()/:dir() 计一伪类。
  */
 export function parseSelectorText(selectorText) {
   if (typeof selectorText !== 'string') {
@@ -419,7 +773,17 @@ function maxSpecificity(a, b) {
   return compareSpecificity(a, b) >= 0 ? a : b;
 }
 
-/** 计算 [a, b, c] 特异性；selectorList 取各分支最大值，:not() 取内部最大值。 */
+function pseudoArgMaxSpecificity(arg) {
+  const selectors = arg && Array.isArray(arg.selectors) ? arg.selectors : [];
+  let best = [0, 0, 0];
+  for (const selector of selectors) {
+    const target = selector && selector.selector ? selector.selector : selector;
+    best = maxSpecificity(best, computeSpecificity(target));
+  }
+  return best;
+}
+
+/** 计算 [a, b, c] 特异性；selectorList 取各分支最大值，:not()/:is()/:has() 取内部最大值，:where() 恒零。 */
 export function computeSpecificity(ast) {
   if (!ast || typeof ast !== 'object') {
     throw new SelectorCompileError('invalid selector AST', 0, '');
@@ -453,17 +817,51 @@ export function computeSpecificity(ast) {
     case 'attr':
       return [0, 1, 0];
     case 'pseudo': {
-      if (ast.name === 'not') {
-        const inner = ast.arg && Array.isArray(ast.arg.selectors) ? ast.arg.selectors : [];
-        let best = [0, 0, 0];
-        for (const selector of inner) best = maxSpecificity(best, computeSpecificity(selector));
-        return best;
+      if (ast.name === 'where') return [0, 0, 0];
+      if (ast.name === 'not' || ast.name === 'is' || ast.name === 'has') {
+        return pseudoArgMaxSpecificity(ast.arg);
       }
       return [0, 1, 0];
     }
     default:
       throw new SelectorCompileError(`unknown selector AST node type "${String(ast.type)}"`, 0, '');
   }
+}
+
+// Minimal CSS identifier serialization: escape a code point only when it
+// would otherwise change tokenization (leading digit, lone '-', or a
+// character outside the identifier set). Hex escapes carry a trailing
+// space terminator when the next character could extend the escape.
+function escapeIdentifier(name) {
+  const text = String(name == null ? '' : name);
+  let out = '';
+  const points = Array.from(text);
+  for (let i = 0; i < points.length; i++) {
+    const ch = points[i];
+    const cp = ch.codePointAt(0);
+    const isDigit = cp >= 0x30 && cp <= 0x39;
+    const needsHex = (i === 0 && isDigit)
+      || (i === 0 && cp === 0x2d && points.length === 1)
+      || (i === 1 && cp >= 0x30 && cp <= 0x39 && points[0] === '-')
+      || cp < 0x20 || cp === 0x7f;
+    if (needsHex) {
+      const hex = cp.toString(16);
+      const next = points[i + 1];
+      const nextExtends = next !== undefined && /[0-9A-Fa-f]/.test(next);
+      out += `\\${hex}${nextExtends || isWhitespace(next || ' ') ? ' ' : ''}`;
+      continue;
+    }
+    if (isIdentChar(ch) && !(i === 0 && isDigit)) {
+      out += ch;
+      continue;
+    }
+    if (i === 0 && ch === '-' && points.length > 1) {
+      out += ch;
+      continue;
+    }
+    out += `\\${ch}`;
+  }
+  return out;
 }
 
 function quoteAttributeValue(value) {
@@ -501,15 +899,22 @@ export function serializeSelectorAst(ast) {
       return parts.map((part) => serializeSelectorAst(part)).join('');
     }
     case 'type':
-      return ast.name;
+      return ast.namespace !== undefined && ast.namespace !== null
+        ? `${ast.namespace === '*' ? '*' : escapeIdentifier(ast.namespace)}|${escapeIdentifier(ast.name)}`
+        : escapeIdentifier(ast.name);
     case 'universal':
-      return '*';
+      return ast.namespace !== undefined && ast.namespace !== null
+        ? `${ast.namespace === '*' ? '*' : escapeIdentifier(ast.namespace)}|*`
+        : '*';
     case 'id':
-      return `#${ast.name}`;
+      return `#${escapeIdentifier(ast.name)}`;
     case 'class':
-      return `.${ast.name}`;
+      return `.${escapeIdentifier(ast.name)}`;
     case 'attr': {
-      let text = `[${ast.name}`;
+      const prefix = ast.namespace !== undefined && ast.namespace !== null
+        ? `${ast.namespace === '*' ? '*' : escapeIdentifier(ast.namespace)}|`
+        : '';
+      let text = `[${prefix}${escapeIdentifier(ast.name)}`;
       if (ast.op) {
         text += `${ast.op}${quoteAttributeValue(ast.value)}`;
         if (ast.insensitive) text += ' i';
@@ -521,9 +926,25 @@ export function serializeSelectorAst(ast) {
       if (ast.arg.type === 'an-plus-b') {
         return `:${ast.name}(${ast.arg.raw || formatAnPlusB(ast.arg.a, ast.arg.b)})`;
       }
-      if (ast.arg.type === 'simple-selector-list') {
+      if (ast.arg.type === 'simple-selector-list' || ast.arg.type === 'complex-selector-list') {
         const selectors = Array.isArray(ast.arg.selectors) ? ast.arg.selectors : [];
         return `:${ast.name}(${selectors.map((selector) => serializeSelectorAst(selector)).join(', ')})`;
+      }
+      if (ast.arg.type === 'relative-selector-list') {
+        const selectors = Array.isArray(ast.arg.selectors) ? ast.arg.selectors : [];
+        const parts = selectors.map((entry) => {
+          const anchor = entry && entry.anchor ? entry.anchor : ' ';
+          const inner = serializeSelectorAst(entry && entry.selector ? entry.selector : entry);
+          return anchor === ' ' ? inner : `${anchor} ${inner}`;
+        });
+        return `:${ast.name}(${parts.join(', ')})`;
+      }
+      if (ast.arg.type === 'lang-list') {
+        const languages = Array.isArray(ast.arg.languages) ? ast.arg.languages : [];
+        return `:${ast.name}(${languages.join(', ')})`;
+      }
+      if (ast.arg.type === 'dir') {
+        return `:${ast.name}(${ast.arg.value})`;
       }
       throw new SelectorCompileError(`unknown pseudo argument type "${String(ast.arg.type)}"`, 0, '');
     }
@@ -549,6 +970,72 @@ function parseMediaWidthValue(raw) {
   if (!match) return null;
   const px = Number(match[1]);
   return Number.isFinite(px) && px >= 0 ? px : null;
+}
+
+// Parse a Media Queries Level 4 range feature such as
+// (width >= 600px), (600px <= width <= 900px) or (900px >= height).
+// Strict operators (<, >) are folded to their inclusive neighbour: the
+// bounds model has no strictness flag, and at integer-centipixel precision
+// the difference is below rendering noise. Returns a list of
+// { axis: 'width'|'height', kind: 'min'|'max'|'exact', px } or null.
+function parseMediaRangeFeature(inner) {
+  const text = inner.trim();
+  const axisOf = (feature) => (feature === 'height' ? 'height' : 'width');
+  // (width >= N) means width is at least N: a lower bound ("min").
+  const lowerBoundKind = (op) => (op === '>=' || op === '>' ? 'min' : op === '=' ? 'exact' : null);
+  const upperBoundKind = (op) => (op === '<=' || op === '<' ? 'max' : op === '=' ? 'exact' : null);
+  const flipped = (op) => (op === '<=' ? '>=' : op === '>=' ? '<=' : op === '<' ? '>' : op === '>' ? '<' : op);
+  let match = /^(width|height)\s*(<=|>=|<|>|=)\s*(.+)$/i.exec(text);
+  if (match) {
+    const kind = match[2] === '=' ? 'exact' : (match[2] === '>=' || match[2] === '>' ? 'min' : 'max');
+    const px = parseMediaWidthValue(match[3]);
+    if (px === null) return null;
+    return [{ axis: axisOf(match[1].toLowerCase()), kind, px }];
+  }
+  // Chained form: lo (op1) feature (op2) hi. The left operand comparison is
+  // flipped so both sides read as feature-vs-value bounds.
+  match = /^(.+?)\s*(<=|>=|<|>|=)\s*(width|height)\s*(<=|>=|<|>|=)\s*(.+)$/i.exec(text);
+  if (match) {
+    const leftPx = parseMediaWidthValue(match[1]);
+    const rightPx = parseMediaWidthValue(match[5]);
+    if (leftPx === null || rightPx === null) return null;
+    const axis = axisOf(match[3].toLowerCase());
+    // `lo <= width` flips to `width >= lo` (a min bound); `width <= hi`
+    // is itself an upper bound (max). Mixed directions use both helpers.
+    const leftKind = lowerBoundKind(flipped(match[2]));
+    const rightKind = match[4] === '=' ? 'exact' : (match[4] === '<=' || match[4] === '<' ? 'max' : 'min');
+    if (leftKind === null) return null;
+    if (leftKind === 'exact' || rightKind === 'exact') {
+      if (leftKind !== 'exact' || rightKind !== 'exact') return null;
+      return [
+        { axis, kind: 'min', px: leftPx },
+        { axis, kind: 'max', px: rightPx },
+      ];
+    }
+    if (leftKind === rightKind) return null;
+    return [
+      { axis, kind: leftKind, px: leftPx },
+      { axis, kind: rightKind, px: rightPx },
+    ];
+  }
+  match = /^(.+?)\s*(<=|>=|<|>|=)\s*(width|height)$/i.exec(text);
+  if (match) {
+    if (match[2] === '=') {
+      const eqPx = parseMediaWidthValue(match[1]);
+      if (eqPx === null) return null;
+      return [{ axis: axisOf(match[3].toLowerCase()), kind: 'exact', px: eqPx }];
+    }
+    // N (op) feature reads as feature (flipped op) N: 600px <= width is
+    // width >= 600px (min), 900px >= width is width <= 900px (max).
+    const readOp = flipped(match[2]);
+    const kind = readOp === '>=' || readOp === '>' ? 'min'
+      : readOp === '<=' || readOp === '<' ? 'max' : null;
+    if (kind === null) return null;
+    const px = parseMediaWidthValue(match[1]);
+    if (px === null) return null;
+    return [{ axis: axisOf(match[3].toLowerCase()), kind, px }];
+  }
+  return null;
 }
 
 function splitMediaAndTokens(text) {
@@ -627,6 +1114,30 @@ function normalizeSingleMediaQuery(trimmed) {
       const inner = token.slice(1, -1).trim();
       const colon = inner.indexOf(':');
       if (colon === -1) {
+        const range = parseMediaRangeFeature(inner);
+        if (range) {
+          for (const bound of range) {
+            sawConstraint = true;
+            if (bound.axis === 'width') {
+              if (bound.kind === 'min') minWidth = minWidth === undefined ? bound.px : Math.max(minWidth, bound.px);
+              else if (bound.kind === 'max') maxWidth = maxWidth === undefined ? bound.px : Math.min(maxWidth, bound.px);
+              else {
+                exactWidth = exactWidth === undefined ? bound.px : Math.max(exactWidth, bound.px);
+                exactWidthMin = exactWidthMin === undefined ? bound.px : Math.max(exactWidthMin, bound.px);
+                exactWidthMax = exactWidthMax === undefined ? bound.px : Math.min(exactWidthMax, bound.px);
+              }
+            } else if (bound.kind === 'min') {
+              minHeight = minHeight === undefined ? bound.px : Math.max(minHeight, bound.px);
+            } else if (bound.kind === 'max') {
+              maxHeight = maxHeight === undefined ? bound.px : Math.min(maxHeight, bound.px);
+            } else {
+              exactHeight = exactHeight === undefined ? bound.px : Math.max(exactHeight, bound.px);
+              exactHeightMin = exactHeightMin === undefined ? bound.px : Math.max(exactHeightMin, bound.px);
+              exactHeightMax = exactHeightMax === undefined ? bound.px : Math.min(exactHeightMax, bound.px);
+            }
+          }
+          continue;
+        }
         unsupported.push(token);
         continue;
       }
@@ -686,6 +1197,7 @@ function normalizeSingleMediaQuery(trimmed) {
  * 归一化媒体查询文本。
  * 返回 null（全匹配，含空/screen/all）或 { minWidth?, maxWidth?, minHeight?, maxHeight?, unsupported? }；
  * 解析 px 的 min/max-width、min/max-height 与 exact width/height（折入同轴 min/max 界），
+ * 含 MQ4 范围语法 (width >= Npx) / (Npx <= width <= Mpx)（严格不等号折入为包含界）；
  * 其余特性/媒体类型记入 unsupported。运行时 air-style resolver 已消费 minHeight/maxHeight。
  */
 export function normalizeMediaQuery(mediaText) {
@@ -799,7 +1311,7 @@ const CSS_WIDE_KEYWORDS = new Set(['inherit', 'initial', 'unset', 'revert', 'rev
 const KEYWORD_LIST_RE = /^[a-z][a-z0-9-]*(?: [a-z0-9-]+)*$/;
 const UNSUPPORTED_FUNCTION_RE = /[a-z-]+\(/i;
 const NUMBER_RE = /^[+-]?(?:\d+\.?\d*|\.\d+)$/;
-const LENGTH_RE = /^([+-]?(?:\d+\.?\d*|\.\d+))(px|em|rem|%|vw|vh)$/;
+const LENGTH_RE = /^([+-]?(?:\d+\.?\d*|\.\d+))(px|em|rem|%|vw|vh|svw|svh|lvw|lvh|dvw|dvh|vmin|vmax|vi|vb|ch|ex|cap|ic|lh|rlh|in|cm|mm|q|pt|pc)$/;
 
 function roundAlpha(value) {
   return Math.round(value * 10000) / 10000;
@@ -983,6 +1495,218 @@ function parseHslFunction(inner) {
   };
 }
 
+// Perceptual color spaces (CSS Color 4): OKLab/OKLCH and Lab/LCH convert
+// to sRGB through a linear-light intermediate, then clamp to gamut. The
+// Oklab inverse matrix matches tools/state-baker/field-plan.mjs.
+function clamp01(value) {
+  return Math.min(1, Math.max(0, value));
+}
+
+function linearToSrgbByte(linear) {
+  const encoded = linear <= 0.0031308 ? 12.92 * linear : 1.055 * Math.pow(Math.max(0, linear), 1 / 2.4) - 0.055;
+  return Math.round(clamp01(encoded) * 255);
+}
+
+function parseOkLabChannel(token, percentScale) {
+  const text = token.trim();
+  if (!text) return null;
+  if (text.endsWith('%')) {
+    const pct = Number(text.slice(0, -1));
+    if (!Number.isFinite(pct)) return null;
+    return (pct / 100) * percentScale;
+  }
+  const value = Number(text);
+  return Number.isFinite(value) ? value : null;
+}
+
+function parseSpaceSeparatedColor(inner) {
+  const text = inner.trim();
+  if (!text || text.includes(',')) return null;
+  const slashParts = text.split('/');
+  if (slashParts.length > 2) return null;
+  const channelTokens = slashParts[0].trim().split(/\s+/).filter(Boolean);
+  let alphaToken = null;
+  if (slashParts.length === 2) {
+    const alphaTokens = slashParts[1].trim().split(/\s+/).filter(Boolean);
+    if (alphaTokens.length !== 1) return null;
+    alphaToken = alphaTokens[0];
+  }
+  return { channelTokens, alphaToken };
+}
+
+function parseOklabFunction(inner) {
+  const parsed = parseSpaceSeparatedColor(inner);
+  if (!parsed || parsed.channelTokens.length !== 3) return null;
+  const lightness = parseOkLabChannel(parsed.channelTokens[0], 1);
+  const a = parseOkLabChannel(parsed.channelTokens[1], 0.004);
+  const b = parseOkLabChannel(parsed.channelTokens[2], 0.004);
+  if (lightness === null || a === null || b === null) return null;
+  let alpha = 1;
+  if (parsed.alphaToken !== null) {
+    alpha = parseAlpha(parsed.alphaToken);
+    if (alpha === null) return null;
+  }
+  const l_ = lightness + 0.3963377774 * a + 0.2158037573 * b;
+  const m_ = lightness - 0.1055613458 * a - 0.0638541728 * b;
+  const s_ = lightness - 0.0894841775 * a - 1.291485548 * b;
+  const l = l_ * l_ * l_;
+  const m = m_ * m_ * m_;
+  const s = s_ * s_ * s_;
+  return {
+    r: linearToSrgbByte(4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s),
+    g: linearToSrgbByte(-1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s),
+    b: linearToSrgbByte(-0.0041960863 * l - 0.7034186147 * m + 1.707614701 * s),
+    a: alpha,
+  };
+}
+
+function parseOklchFunction(inner) {
+  const parsed = parseSpaceSeparatedColor(inner);
+  if (!parsed || parsed.channelTokens.length !== 3) return null;
+  const lightness = parseOkLabChannel(parsed.channelTokens[0], 1);
+  const chroma = parseOkLabChannel(parsed.channelTokens[1], 0.004);
+  const hue = parseHue(parsed.channelTokens[2]);
+  if (lightness === null || chroma === null || hue === null) return null;
+  let alpha = 1;
+  if (parsed.alphaToken !== null) {
+    alpha = parseAlpha(parsed.alphaToken);
+    if (alpha === null) return null;
+  }
+  const radians = (hue * Math.PI) / 180;
+  return parseOklabValues(lightness, chroma * Math.cos(radians), chroma * Math.sin(radians), alpha);
+}
+
+function parseOklabValues(lightness, a, b, alpha) {
+  const l_ = lightness + 0.3963377774 * a + 0.2158037573 * b;
+  const m_ = lightness - 0.1055613458 * a - 0.0638541728 * b;
+  const s_ = lightness - 0.0894841775 * a - 1.291485548 * b;
+  const l = l_ * l_ * l_;
+  const m = m_ * m_ * m_;
+  const s = s_ * s_ * s_;
+  return {
+    r: linearToSrgbByte(4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s),
+    g: linearToSrgbByte(-1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s),
+    b: linearToSrgbByte(-0.0041960863 * l - 0.7034186147 * m + 1.707614701 * s),
+    a: alpha,
+  };
+}
+
+// sRGB (linear) -> XYZ D50 and back, for CIE Lab/LCH. The forward matrix is
+// the CSS Color 4 Bradford-adapted sRGB->XYZ D50 matrix (7-digit rounding
+// is ample at 8-bit output precision); XYZ->Lab uses D50/2deg white.
+const SRGB_LINEAR_TO_XYZ_D50 = [
+  [0.4360657, 0.3851472, 0.1430664],
+  [0.2224886, 0.7168738, 0.0606079],
+  [0.0139160, 0.0970764, 0.7141855],
+];
+const XYZ_D50_TO_SRGB_LINEAR = [
+  [3.1341154, -1.6174016, -0.4905718],
+  [-0.9787875, 1.9162787, 0.0334507],
+  [0.0719740, -0.2289569, 1.4052085],
+];
+const D50_WHITE = [0.96422, 1, 0.82521];
+
+function labLToRgbBytes(lightness, a, b, alpha) {
+  const d = 6 / 29;
+  const fy = (lightness + 16) / 116;
+  const fx = fy + a / 500;
+  const fz = fy - b / 200;
+  const finv = (t) => (t > d ? t * t * t : 3 * d * d * (t - 4 / 29));
+  const xyz = [finv(fx) * D50_WHITE[0], finv(fy) * D50_WHITE[1], finv(fz) * D50_WHITE[2]];
+  const linear = XYZ_D50_TO_SRGB_LINEAR.map(
+    (row) => row[0] * xyz[0] + row[1] * xyz[1] + row[2] * xyz[2],
+  );
+  return {
+    r: linearToSrgbByte(linear[0]),
+    g: linearToSrgbByte(linear[1]),
+    b: linearToSrgbByte(linear[2]),
+    a: alpha,
+  };
+}
+
+function parseLabFunction(inner) {
+  const parsed = parseSpaceSeparatedColor(inner);
+  if (!parsed || parsed.channelTokens.length !== 3) return null;
+  const lightnessRaw = parsed.channelTokens[0].trim();
+  if (!lightnessRaw.endsWith('%')) return null;
+  const lightness = Number(lightnessRaw.slice(0, -1));
+  if (!Number.isFinite(lightness)) return null;
+  const a = parseOkLabChannel(parsed.channelTokens[1], 1.25);
+  const b = parseOkLabChannel(parsed.channelTokens[2], 1.25);
+  if (a === null || b === null) return null;
+  let alpha = 1;
+  if (parsed.alphaToken !== null) {
+    alpha = parseAlpha(parsed.alphaToken);
+    if (alpha === null) return null;
+  }
+  return labLToRgbBytes(Math.min(100, Math.max(0, lightness)), a, b, alpha);
+}
+
+function parseLchFunction(inner) {
+  const parsed = parseSpaceSeparatedColor(inner);
+  if (!parsed || parsed.channelTokens.length !== 3) return null;
+  const lightnessRaw = parsed.channelTokens[0].trim();
+  if (!lightnessRaw.endsWith('%')) return null;
+  const lightness = Number(lightnessRaw.slice(0, -1));
+  if (!Number.isFinite(lightness)) return null;
+  const chroma = parseOkLabChannel(parsed.channelTokens[1], 1.5);
+  const hue = parseHue(parsed.channelTokens[2]);
+  if (chroma === null || hue === null) return null;
+  let alpha = 1;
+  if (parsed.alphaToken !== null) {
+    alpha = parseAlpha(parsed.alphaToken);
+    if (alpha === null) return null;
+  }
+  const radians = (hue * Math.PI) / 180;
+  const clampedChroma = Math.max(0, chroma);
+  return labLToRgbBytes(
+    Math.min(100, Math.max(0, lightness)),
+    clampedChroma * Math.cos(radians),
+    clampedChroma * Math.sin(radians),
+    alpha,
+  );
+}
+
+function parseSrgbColorFunction(inner) {
+  const parsed = parseSpaceSeparatedColor(inner);
+  if (!parsed) return null;
+  const tokens = parsed.channelTokens;
+  // color(srgb r g b / a) and color(srgb-linear r g b / a)
+  const space = tokens[0];
+  if (space !== 'srgb' && space !== 'srgb-linear') return null;
+  const channels = tokens.slice(1);
+  if (channels.length !== 3) return null;
+  const nums = channels.map((token) => {
+    const t = token.trim();
+    if (t.endsWith('%')) {
+      const pct = Number(t.slice(0, -1));
+      return Number.isFinite(pct) ? pct / 100 : null;
+    }
+    const value = Number(t);
+    return Number.isFinite(value) ? value : null;
+  });
+  if (nums.some((value) => value === null)) return null;
+  let alpha = 1;
+  if (parsed.alphaToken !== null) {
+    alpha = parseAlpha(parsed.alphaToken);
+    if (alpha === null) return null;
+  }
+  if (space === 'srgb-linear') {
+    return {
+      r: linearToSrgbByte(nums[0]),
+      g: linearToSrgbByte(nums[1]),
+      b: linearToSrgbByte(nums[2]),
+      a: alpha,
+    };
+  }
+  return {
+    r: Math.round(clamp01(nums[0]) * 255),
+    g: Math.round(clamp01(nums[1]) * 255),
+    b: Math.round(clamp01(nums[2]) * 255),
+    a: alpha,
+  };
+}
+
 function parseColor(lowerValue) {
   if (lowerValue === 'transparent') return { r: 0, g: 0, b: 0, a: 0 };
   if (Object.prototype.hasOwnProperty.call(NAMED_COLORS, lowerValue)) {
@@ -996,6 +1720,16 @@ function parseColor(lowerValue) {
     const parsed = parseHslFunction(hslMatch[2]);
     if (parsed) return parsed;
   }
+  const oklabMatch = /^oklab\(([^()]*)\)$/.exec(lowerValue);
+  if (oklabMatch) return parseOklabFunction(oklabMatch[1]);
+  const oklchMatch = /^oklch\(([^()]*)\)$/.exec(lowerValue);
+  if (oklchMatch) return parseOklchFunction(oklchMatch[1]);
+  const labMatch = /^lab\(([^()]*)\)$/.exec(lowerValue);
+  if (labMatch) return parseLabFunction(labMatch[1]);
+  const lchMatch = /^lch\(([^()]*)\)$/.exec(lowerValue);
+  if (lchMatch) return parseLchFunction(lchMatch[1]);
+  const colorMatch = /^color\(([^()]*)\)$/.exec(lowerValue);
+  if (colorMatch) return parseSrgbColorFunction(colorMatch[1]);
   return null;
 }
 
@@ -1008,7 +1742,7 @@ function isLengthLikeProp(prop) {
  * 归一化声明值与属性。
  * 返回 { prop, raw, kind, normalized }：
  *   - color：normalized = { r, g, b, a }
- *   - length：normalized = { value, unit }（unit 含 px/em/rem/%/vw/vh，auto/none 时 value=null）
+ *   - length：normalized = { value, unit }（unit 含 px/em/rem/%/vw/vh/svw/svh/lvw/lvh/dvw/dvh/vmin/vmax/vi/vb/ch/ex/cap/ic/lh/rlh/in/cm/mm/q/pt/pc，auto/none 时 value=null。带这些单位的值在编译期保留原单位；消费侧 resolver.mjs 继承时按其 UNIT_SLOTS/MARGIN_LENGTH_UNITS 口径解释，当前仅 px/em/rem/%/vw/vh 有槽位映射，其余单位经 resolveLength 等路径回退为 px 等价或被丢弃 — 这是有意的保真保留，胜过编译期丢失。CSS Color 4 的 oklab()/oklch()/lab()/lch()/color(srgb|srgb-linear) 颜色与数字长度一致地归一化为 sRGB 字节（色域外钳制，alpha 四舍五入至万分位）。calc()/var()/min()/max()/clamp() 等函数值不在此归一化，仍回退 other（运行时 air-style evaluator 已支持 calc/var，故保留 raw 供其继承）。
  *   - unit：normalized = { value, unit: '' }（无单位数值，如 opacity/z-index/font-weight）
  *   - enum：normalized = 小写关键字串
  *   - string：normalized = 去引号后的字符串内容
