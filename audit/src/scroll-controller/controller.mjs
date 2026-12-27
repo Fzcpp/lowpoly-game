@@ -220,8 +220,10 @@ export class ScrollCoordinator {
     let deltaX = dx;
     let deltaY = dy;
     if (dx !== null && typeof dx === 'object') {
-      deltaX = dx.dx !== undefined ? dx.dx : dx.deltaX;
-      deltaY = dx.dy !== undefined ? dx.dy : dx.deltaY;
+      // Object form ({dx, dy} / {deltaX, deltaY}): a missing axis defaults to 0 rather than
+      // propagating `undefined` into the pure function's finite-number check.
+      deltaX = dx.dx !== undefined ? dx.dx : (dx.deltaX !== undefined ? dx.deltaX : 0);
+      deltaY = dx.dy !== undefined ? dx.dy : (dx.deltaY !== undefined ? dx.deltaY : 0);
       if (opts === undefined || opts === null) opts = {};
     }
     if (opts === undefined || opts === null) opts = {};

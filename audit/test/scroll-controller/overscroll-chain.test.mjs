@@ -238,6 +238,74 @@ test('M902 overscroll: whoChainsTo reflects per-axis mode and the registered par
   assert.equal(child.whoChainsTo('y'), null);
 });
 
+test('M902 fix: distributeScrollDelta is atomic — mid-chain validation failure moves nothing', () => {
+  // A malformed model later in the chain must not leave earlier containers already scrolled:
+  // the whole chain's state is read/validated before the first setScroll.
+  const inner = makeModel({ id: 'fix-inner', scrollTop: 750 });
+  const bad = {
+    containerId: 'bad', scrollLeft: 0, scrollTop: Number.NaN,
+    maxScrollLeft: 0, maxScrollTop: 800,
+    overscrollBehaviorX: 'auto', overscrollBehaviorY: 'auto', setScroll() {},
+  };
+  assert.throws(() => distributeScrollDelta([inner, bad], 0, 100), TypeError);
+  assert.equal(inner.scrollTop, 750, 'inner untouched: validation happens before any write');
+});
+
+test('M902 fix: a throwing setScroll mid-chain rolls back earlier writes', () => {
+  const inner = makeModel({ id: 'fix-inner2', scrollTop: 750 });
+  const outer = makeModel({ id: 'fix-outer2', scrollTop: 0 });
+  const orig = outer.setScroll.bind(outer);
+  let calls = 0;
+  outer.setScroll = () => { calls += 1; throw new Error('outer boom'); };
+  assert.throws(() => distributeScrollDelta([inner, outer], 0, 100), /outer boom/);
+  assert.equal(inner.scrollTop, 750, 'inner write rolled back to its pre-call offset');
+  // The throwing write is attempted, then the rollback retries it (a setScroll that moved
+  // before throwing is restored the same way), so the stub sees exactly two calls.
+  assert.equal(calls, 2, 'throwing write + its rollback retry');
+  outer.setScroll = orig;
+});
+
+test('M902 fix: computeAxisOverscroll never flips the remainder sign for a stale current offset', () => {
+  // current 900 > max 800 (content shrank, clampToBounds not yet run). delta -50 must apply
+  // -50 from the clamped base 800 with no remainder — never propagated +50.
+  const up = computeAxisOverscroll(900, 800, -50, 'auto');
+  assert.equal(up.applied, -50);
+  assert.equal(up.remaining, 0);
+  assert.equal(up.propagated, 0);
+  assert.equal(up.target, 750);
+  // delta +50 from the stale base: already past the max, nothing applies, +50 propagates.
+  const down = computeAxisOverscroll(900, 800, 50, 'auto');
+  assert.equal(down.applied, 0);
+  assert.equal(down.propagated, 50);
+  assert.equal(down.target, 800);
+});
+
+test('M902 fix: trail reports what setScroll actually applied (tighter clamp keeps the shortfall)', () => {
+  // Duck model whose setScroll clamps tighter than maxScrollTop advertises: the 5px shortfall
+  // must stay in the propagated remainder, not vanish from the trail.
+  const duck = {
+    containerId: 'duck', scrollLeft: 0, scrollTop: 90,
+    maxScrollLeft: 0, maxScrollTop: 100,
+    overscrollBehaviorX: 'auto', overscrollBehaviorY: 'auto',
+    setScroll(l, t) { this.scrollTop = Math.min(t, 95); },
+  };
+  const res = distributeScrollDelta([duck], 0, 50);
+  assert.equal(res.trail[0].deltaY, 5, 'actual applied, not the pre-clamp 10');
+  assert.equal(res.trail[0].remainingDeltaY, 45);
+  assert.equal(res.remainingDeltaY, 45);
+  assert.equal(res.exhausted, false);
+});
+
+test('M902 fix: coordinator object-form delta defaults a missing axis to 0', () => {
+  const inner = makeModel({ id: 'fix-coord', scrollTop: 0 });
+  const coord = createScrollCoordinator({ model: inner });
+  const res = coord.distributeScrollDelta({ dy: 40 });
+  assert.equal(inner.scrollTop, 40);
+  assert.equal(res.trail[0].deltaY, 40);
+  const res2 = coord.distributeScrollDelta({ dx: 0, dy: 0 });
+  assert.equal(res2.exhausted, true);
+});
+
 test('M902 overscroll: programmatic setScroll at the limit reports no propagation fields (dispatch stays local)', () => {
   // setScroll/scrollBy remain purely local clamps: chain distribution is the explicit
   // distributeScrollDelta entry point, so a direct write past the max just clamps.

@@ -118,6 +118,36 @@ test('M902 SIV axis: nearest with a target larger than the window follows CSSOM 
   assert.equal(below.target, 700);
 });
 
+test('M902 fix: nearest with effSize === clientSize partially out does not move (CSSOM strict sizes)', () => {
+  const base = { clientSize: 300, maxScroll: 1700 };
+  // Target [250,550] is exactly window-sized and partially below window [0,300]: the CSSOM
+  // rules compare sizes strictly (size < box / size > box), so no alignment fires.
+  const below = computeScrollIntoViewAxis({ ...base, currentScroll: 0, targetStart: 250, targetSize: 300, alignment: 'nearest' });
+  assert.equal(below.target, 0, 'equal-size below: no-op');
+  assert.equal(below.changed, false);
+  // Same target partially above window [500,800]: still no-op.
+  const above = computeScrollIntoViewAxis({ ...base, currentScroll: 500, targetStart: 250, targetSize: 300, alignment: 'nearest' });
+  assert.equal(above.target, 500, 'equal-size above: no-op');
+  assert.equal(above.changed, false);
+  // Flush equal-size still no-ops (pre-existing behaviour pinned).
+  const flush = computeScrollIntoViewAxis({ ...base, currentScroll: 200, targetStart: 200, targetSize: 300, alignment: 'nearest' });
+  assert.equal(flush.target, 200);
+});
+
+test('M902 fix: nearest moves a wholly-outside smaller/larger target to its nearer edge', () => {
+  const base = { clientSize: 300, maxScroll: 1700 };
+  // Wholly above: [0,50] vs window [500,800] -> align start 0.
+  const aboveSmall = computeScrollIntoViewAxis({ ...base, currentScroll: 500, targetStart: 0, targetSize: 50, alignment: 'nearest' });
+  assert.equal(aboveSmall.target, 0);
+  // Wholly below larger: [600,1000] vs [0,300] -> align end 700.
+  const belowLarge = computeScrollIntoViewAxis({ ...base, currentScroll: 0, targetStart: 600, targetSize: 400, alignment: 'nearest' });
+  assert.equal(belowLarge.target, 700);
+  // Larger with only its start edge outside above (end inside): [100,500] vs [300,600] -> align
+  // start 100 (CSSOM nested case A-out & size>box & B-inside).
+  const aOut = computeScrollIntoViewAxis({ ...base, currentScroll: 300, targetStart: 100, targetSize: 400, alignment: 'nearest' });
+  assert.equal(aOut.target, 100);
+});
+
 test('M902 SIV model: default options are block start, inline nearest', () => {
   const m = makeModel();
   m.registerChild('low', { localX: 600, localY: 900, width: 60, height: 50 });

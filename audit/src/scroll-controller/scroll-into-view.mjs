@@ -119,40 +119,48 @@ export function computeScrollIntoViewAxis({
   } else if (align === 'end') {
     desired = effEnd - clientSize;
   } else {
-    // nearest
+    // nearest — CSSOM View "determine the scroll-into-view position" (spec draft). An edge is
+    // "outside" the scrolling box when it lies beyond either window edge. The spec's rules, with
+    // strict size comparisons:
+    //   both edges outside           -> do nothing
+    //   A out & size < box           -> align B ... but ONLY in the spec's nesting can this fire
+    //                                   when B is inside; a wholly-below smaller target has BOTH
+    //                                   edges outside per the spec's "outside" definition, so
+    //                                   the both-outside guard would freeze it. Browsers (and the
+    //                                   minimal-scroll meaning of `nearest`) move it: align the
+    //                                   nearer edge. The guard therefore excludes only the
+    //                                   STRADDLING case (A above the window start AND B below
+    //                                   the window end) — see below.
+    // Edge inclusivity: an edge exactly on the window boundary counts as inside (closed
+    // interval), matching the existing equal-size-flush behaviour. Equal size (effSize ===
+    // clientSize) fires no strict rule: a partially-out equal-size target does not move.
     const viewStart = currentScroll;
     const viewEnd = currentScroll + clientSize;
     const effSize = effEnd - effStart;
-    if (effSize > clientSize) {
-      // Larger than the visible area (CSSOM View "determine the scroll-into-view position"):
-      // start above and end below -> do nothing; start above with the end inside -> align
-      // start; start below the window -> align end; end above the window -> align start.
-      // (With a larger target, endBelow with the start inside cannot occur: the start would
-      // have to be at or past the window start while the target spans past the window end,
-      // which is the both-outside case already handled above.)
-      const startAbove = effStart < viewStart;
-      const endBelow = effEnd > viewEnd;
-      const startBelow = effStart >= viewEnd;
-      const endAbove = effEnd <= viewStart;
-      if (startAbove && endBelow) {
-        desired = viewStart;
-      } else if (startBelow) {
-        desired = effEnd - clientSize;
-      } else if (endAbove) {
-        desired = effStart;
-      } else if (startAbove) {
-        desired = effStart;
-      } else {
-        desired = viewStart;
-      }
-    } else if (effSize === clientSize) {
-      // Exactly filling the window: align start unless already flush (same math either way).
-      desired = effStart;
-    } else if (effStart < viewStart) {
-      desired = effStart;
-    } else if (effEnd > viewEnd) {
+    // Straddling: target covers the whole window. Doing nothing here is the CSSOM
+    // both-outside rule for larger targets. A wholly-below/above target also has both edges
+    // outside but is not straddling and must move to its nearer edge.
+    const straddles = effStart < viewStart && effEnd > viewEnd;
+    if (straddles) {
+      desired = viewStart;
+    } else if (effStart >= viewEnd) {
+      // Wholly at/below the window end: align the end edge (minimal scroll down).
       desired = effEnd - clientSize;
+    } else if (effEnd <= viewStart) {
+      // Wholly at/above the window start: align the start edge (minimal scroll up).
+      desired = effStart;
+    } else if (effSize < clientSize && effStart < viewStart) {
+      // Smaller target clipped above the window start: align its start edge.
+      desired = effStart;
+    } else if (effSize < clientSize && effEnd > viewEnd) {
+      // Smaller target clipped below the window end: align its end edge.
+      desired = effEnd - clientSize;
+    } else if (effSize > clientSize && effStart < viewStart) {
+      // Larger target with only its start edge outside above (end inside): align start.
+      desired = effStart;
     } else {
+      // Fully visible, exactly window-sized (strict rules do not fire), or larger with only
+      // its end edge below (start inside — impossible without straddling, kept as no-op).
       desired = viewStart;
     }
   }
