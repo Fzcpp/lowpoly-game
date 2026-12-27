@@ -190,47 +190,58 @@ function makeDocumentCanvasFactory(doc) {
   };
 }
 
-function resolveFactoryFromEnv(env, opts = {}) {
-  if (!env || typeof env !== 'object') return null;
+function makeCtorFactory(Ctor) {
+  return (w, h) => new Ctor(w, h);
+}
 
-  if (typeof env.createHostCanvas === 'function') {
-    return (w, h, el) => env.createHostCanvas(w, h, el);
+function resolveFactoryFromEnv(env, opts = {}) {
+  const e = env && typeof env === 'object' ? env : null;
+  if (typeof opts.createHostCanvas === 'function') {
+    return opts.createHostCanvas;
   }
-  if (typeof opts.createRealCanvas === 'function') {
-    return (w, h, el) => opts.createRealCanvas(w, h, el);
+  if (e && typeof e.createHostCanvas === 'function') {
+    return (w, h, el) => e.createHostCanvas(w, h, el);
   }
-  if (typeof env.createRealCanvas === 'function') {
-    return (w, h, el) => env.createRealCanvas(w, h, el);
+
+  // Real-canvas factories (synchronous toDataURL): the options and env forms of
+  // the same factory kind share one priority tier (options first), followed by
+  // env.createCanvas and finally a document-like createElement (env first).
+  const realFactory =
+    (typeof opts.createRealCanvas === 'function' ? (w, h, el) => opts.createRealCanvas(w, h, el) : null)
+    || (e && typeof e.createRealCanvas === 'function' ? (w, h, el) => e.createRealCanvas(w, h, el) : null)
+    || (e && typeof e.createCanvas === 'function' ? (w, h, el) => e.createCanvas(w, h, el) : null);
+  const doc = (e ? (e.realDocument || e.document || e.documentRef) : null) || opts.documentRef;
+  const documentFactory = doc && typeof doc.createElement === 'function'
+    ? makeDocumentCanvasFactory(doc)
+    : null;
+
+  // Offscreen factories: options and env forms share one tier (options first).
+  const OffscreenCtor = (opts.offscreenCanvasCtor && typeof opts.offscreenCanvasCtor === 'function'
+      ? opts.offscreenCanvasCtor
+      : null)
+    || (e ? e.OffscreenCanvas : null)
+    || (e && e.globalThis && typeof e.globalThis.OffscreenCanvas === 'function' ? e.globalThis.OffscreenCanvas : null);
+  const offscreenFactory =
+    (typeof opts.offscreenCanvasCtor === 'function' ? makeCtorFactory(opts.offscreenCanvasCtor) : null)
+    || (e && typeof e.offscreenCanvasFactory === 'function' ? (w, h) => e.offscreenCanvasFactory(w, h) : null)
+    || (typeof OffscreenCtor === 'function' ? makeCtorFactory(OffscreenCtor) : null);
+
+  const host = e ? (e.host || e.platform || e.wx) : null;
+  const hostCanvasFactory = host && typeof host.createCanvas === 'function'
+    ? (w, h, el) => host.createCanvas(w, h, el)
+    : null;
+  const hostOffscreenFactory = host && typeof host === 'object' && host !== null
+    && typeof host.createOffscreenCanvas === 'function'
+    ? (w, h) => host.createOffscreenCanvas({ type: '2d', width: w, height: h })
+    : null;
+
+  if (opts.preferOffscreen === true) {
+    // Legacy ordering: Offscreen first when one exists, but preferring it must
+    // never disable the other factories — with only a real-canvas factory
+    // available, that factory is still used instead of FACTORY_MISSING.
+    return offscreenFactory || realFactory || documentFactory || hostCanvasFactory || hostOffscreenFactory;
   }
-  if (opts.preferOffscreen !== true && typeof env.createCanvas === 'function') {
-    return (w, h, el) => env.createCanvas(w, h, el);
-  }
-  const doc = env.realDocument || env.document || env.documentRef;
-  if (opts.preferOffscreen !== true && doc && typeof doc.createElement === 'function') {
-    return makeDocumentCanvasFactory(doc);
-  }
-  if (typeof env.offscreenCanvasFactory === 'function') {
-    return (w, h) => env.offscreenCanvasFactory(w, h);
-  }
-  const OffscreenCtor = env.OffscreenCanvas
-    || (env.globalThis && typeof env.globalThis.OffscreenCanvas === 'function' ? env.globalThis.OffscreenCanvas : null);
-  if (typeof OffscreenCtor === 'function') {
-    return (w, h) => new OffscreenCtor(w, h);
-  }
-  if (doc && typeof doc.createElement === 'function') {
-    return makeDocumentCanvasFactory(doc);
-  }
-  if (opts.preferOffscreen !== true && typeof env.createCanvas === 'function') {
-    return (w, h, el) => env.createCanvas(w, h, el);
-  }
-  const host = env.host || env.platform || env.wx;
-  if (host && typeof host.createCanvas === 'function') {
-    return (w, h, el) => host.createCanvas(w, h, el);
-  }
-  if (typeof host === 'object' && host !== null && typeof host.createOffscreenCanvas === 'function') {
-    return (w, h) => host.createOffscreenCanvas({ type: '2d', width: w, height: h });
-  }
-  return null;
+  return realFactory || documentFactory || offscreenFactory || hostCanvasFactory || hostOffscreenFactory;
 }
 
 // Resolve a factory that can mint a real canvas element (synchronous toDataURL) from
@@ -283,15 +294,7 @@ export function createCanvasBackend(options = {}) {
   }
 
   const env = opts.env && typeof opts.env === 'object' ? opts.env : null;
-  const injectedFactory = typeof opts.createHostCanvas === 'function'
-    ? opts.createHostCanvas
-    : resolveFactoryFromEnv(env, opts)
-      || (opts.offscreenCanvasCtor && typeof opts.offscreenCanvasCtor === 'function'
-        ? (w, h) => new opts.offscreenCanvasCtor(w, h)
-        : null)
-      || (opts.documentRef && typeof opts.documentRef.createElement === 'function'
-        ? makeDocumentCanvasFactory(opts.documentRef)
-        : null);
+  const injectedFactory = resolveFactoryFromEnv(env, opts);
   const realCanvasFactory = resolveRealCanvasFactory(opts, env);
 
   const getWebGL2 = resolveWebGL2Getter(opts);

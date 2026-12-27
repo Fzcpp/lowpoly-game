@@ -42,15 +42,23 @@ import { parseHtmlFragment } from './html-parser.mjs';
 import { serializeNode } from './serialize.mjs';
 import { SVG_NS, compareTreeOrder } from './helpers.mjs';
 
-/** 解码结果归一化（与 nodes.mjs 的图片加载共用形状）：{ image, width, height, src }。 */
+/**
+ * 解码结果归一化（与 nodes.mjs 的 normalizeDecodedImage 同口径）：{ image, width, height, src }。
+ * 解码结果没有 image 句柄时以结果对象本身为句柄（宿主预解码的原始句柄如 ImageBitmap
+ * 自带 width/height，归一化后 image 即该句柄本身，不会是 null）。
+ */
 function normalizedDecodedEntry(src, decoded) {
   if (!decoded || typeof decoded !== 'object') return null;
-  const width = Number(decoded.width);
-  const height = Number(decoded.height);
+  const width = Number(decoded.width !== undefined && decoded.width !== null
+    ? decoded.width
+    : (decoded.naturalWidth !== undefined && decoded.naturalWidth !== null ? decoded.naturalWidth : NaN));
+  const height = Number(decoded.height !== undefined && decoded.height !== null
+    ? decoded.height
+    : (decoded.naturalHeight !== undefined && decoded.naturalHeight !== null ? decoded.naturalHeight : NaN));
   if (!Number.isFinite(width) || width < 0 || !Number.isFinite(height) || height < 0) return null;
   const image = decoded.image !== undefined && decoded.image !== null
     ? decoded.image
-    : (decoded.source !== undefined && decoded.source !== null ? decoded.source : null);
+    : (decoded.source !== undefined && decoded.source !== null ? decoded.source : decoded);
   return { image, width: Math.trunc(width), height: Math.trunc(height), src };
 }
 
@@ -94,6 +102,7 @@ export class VirtualDocument extends VNode {
     this._canvasBackend = null;
     this._imageLoader = null;
     this._imageCache = new Map();
+    this._imageInflight = new Map();
     this._hidden = false;
     this._visibilityState = 'visible';
     this.fonts = createFontFaceSet();
@@ -460,8 +469,8 @@ export class VirtualDocument extends VNode {
   /** 已解码图片缓存只读视图（src -> 已解码结果）；assembly 可按 src 取图建 resourceMap。 */
   get imageCache() { return this._imageCache; }
   /**
-   * 按 src 查已解码图片：解码结果不带 image 句柄时返回 { image: null, width, height, src }
-   * 归一化对象；src 从未解码返回 null。结果对象同时是 img 的 `_decodedImage`。
+   * 按 src 查已解码图片：解码结果不带 image 句柄时 image 为解码结果本身，归一化为
+   * { image, width, height, src }；src 从未解码返回 null。结果对象同时是 img 的 `_decodedImage`。
    */
   getDecodedImage(src) {
     const key = src == null ? '' : String(src);

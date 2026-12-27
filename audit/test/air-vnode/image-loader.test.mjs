@@ -402,3 +402,263 @@ test('M559 img without ownerDocument loader path: new VElement-free img via docu
   assert.equal(img._naturalWidth, 64);
   assert.equal(img._naturalHeight, 64);
 });
+
+// ---- Round-1 review regressions (P2-1 / P2-2 / P2-3) ----
+
+test('M559-R1 P2-1 setDecodedImage pre-seed is honored with no loader installed', () => {
+  const d = createVirtualDocument();
+  // No loader at all: the pre-seeded cache alone must complete the img.
+  const entry = d.setDecodedImage('seeded-no-loader.png', { width: 64, height: 32 });
+  assert.ok(entry);
+  const img = d.createElement('img');
+  d.body.appendChild(img);
+  let loads = 0;
+  img.onload = () => { loads += 1; };
+  img.src = 'seeded-no-loader.png';
+  assert.equal(img.complete, true);
+  assert.equal(img.naturalWidth, 64);
+  assert.equal(img.naturalHeight, 32);
+  assert.equal(loads, 1);
+  assert.equal(d.getDecodedImage('seeded-no-loader.png'), entry);
+});
+
+test('M559-R1 P2-1 raw decoded handle passed to setDecodedImage is preserved as image (non-null)', () => {
+  const d = createVirtualDocument();
+  const bitmap = { width: 64, height: 32, close() {} };
+  const entry = d.setDecodedImage('raw-handle.png', bitmap);
+  assert.ok(entry);
+  assert.equal(entry.image, bitmap, 'raw handle becomes the image, not null');
+  assert.equal(entry.width, 64);
+  assert.equal(entry.height, 32);
+  assert.equal(entry.src, 'raw-handle.png');
+  assert.equal(d.getDecodedImage('raw-handle.png').image, bitmap);
+
+  const img = d.createElement('img');
+  d.body.appendChild(img);
+  img.src = 'raw-handle.png';
+  assert.equal(img.complete, true);
+  assert.equal(img.naturalWidth, 64);
+  assert.equal(img._decodedImage.image, bitmap);
+  assert.equal(img._decodedImage, entry);
+});
+
+test('M559-R1 P2-1 direct doc.imageCache prefill is honored like setDecodedImage', () => {
+  const d = createVirtualDocument();
+  const handle = { kind: 'bitmap' };
+  d.imageCache.set('direct.png', { image: handle, width: 10, height: 20, src: 'direct.png' });
+  const img = d.createElement('img');
+  d.body.appendChild(img);
+  img.src = 'direct.png';
+  assert.equal(img.complete, true);
+  assert.equal(img.naturalWidth, 10);
+  assert.equal(img.naturalHeight, 20);
+  assert.equal(img._decodedImage.image, handle);
+});
+
+test('M559-R1 P2-2 retrying a failed src after recovery actually reloads', async () => {
+  const d = createVirtualDocument();
+  let failing = true;
+  let calls = 0;
+  d.setImageLoader({
+    load() {
+      calls += 1;
+      return failing ? Promise.reject(new Error('network down')) : { width: 80, height: 40 };
+    },
+  });
+  const img = d.createElement('img');
+  d.body.appendChild(img);
+  let loads = 0;
+  let errors = 0;
+  img.onload = () => { loads += 1; };
+  img.onerror = () => { errors += 1; };
+
+  img.src = 'a.png';
+  await tick();
+  await tick();
+  assert.equal(img.complete, false);
+  assert.equal(errors, 1);
+
+  // Same-src change in between, then the same failed src again after recovery:
+  // the failure must not leave a stale loaded marker blocking the retry.
+  failing = false;
+  img.src = 'b.png';
+  assert.equal(img.complete, true);
+  assert.equal(loads, 1);
+  img.src = 'b.png';
+  assert.equal(calls, 2, 'still-loaded same src is a no-op');
+  assert.equal(loads, 1);
+
+  // Direct same-src retry sequence of the review probe: a ok -> b fails -> b again.
+  const d2 = createVirtualDocument();
+  let calls2 = 0;
+  let failB = true;
+  d2.setImageLoader({
+    load(src) {
+      calls2 += 1;
+      if (src === 'b.png' && failB) return Promise.reject(new Error('flaky'));
+      return { width: 12, height: 6 };
+    },
+  });
+  const img2 = d2.createElement('img');
+  d2.body.appendChild(img2);
+  img2.src = 'a.png';
+  assert.equal(img2.complete, true);
+  img2.src = 'b.png';
+  await tick();
+  await tick();
+  assert.equal(img2.complete, false);
+  const callsBeforeRetry = calls2;
+  failB = false;
+  img2.src = 'b.png';
+  assert.equal(calls2, callsBeforeRetry + 1, 'failed src re-set re-invokes the loader');
+  assert.equal(img2.complete, true);
+  assert.equal(img2.naturalWidth, 12);
+});
+
+test('M559-R1 P2-2 retrying the same loader-less src after a loader is installed actually loads', () => {
+  const d = createVirtualDocument();
+  let calls = 0;
+  d.setImageLoader({ load() { calls += 1; return { width: 30, height: 30 }; } });
+  const img = d.createElement('img');
+  d.body.appendChild(img);
+  img.src = 'a.png';
+  assert.equal(img.complete, true);
+
+  d.setImageLoader(null);
+  img.src = 'b.png';
+  assert.equal(img.complete, false, 'loader-less src stays incomplete');
+
+  d.setImageLoader({ load() { calls += 1; return { width: 44, height: 22 }; } });
+  img.src = 'b.png';
+  assert.equal(calls, 2, 'loader-less src re-set retries once a loader exists');
+  assert.equal(img.complete, true);
+  assert.equal(img.naturalWidth, 44);
+  assert.equal(img.naturalHeight, 22);
+});
+
+test('M559-R1 P2-2 removeAttribute then re-setting the same src reloads (no stale loaded marker)', () => {
+  const d = createVirtualDocument();
+  let calls = 0;
+  let loads = 0;
+  d.setImageLoader({ load() { calls += 1; return { width: 9, height: 9 }; } });
+  const img = d.createElement('img');
+  d.body.appendChild(img);
+  img.onload = () => { loads += 1; };
+  img.src = 'phoenix.png';
+  assert.equal(loads, 1);
+  img.removeAttribute('src');
+  assert.equal(img.complete, true);
+  assert.equal(img.naturalWidth, 0);
+  img.src = 'phoenix.png';
+  // Cache hit completes it again (load fires for this img); still complete.
+  assert.equal(img.complete, true);
+  assert.equal(img.naturalWidth, 9);
+  assert.equal(loads, 2);
+});
+
+test('M559-R1 P2-3 two imgs sharing one in-flight src resolve together from a single loader call', async () => {
+  const d = createVirtualDocument();
+  let calls = 0;
+  let resolveLoad = null;
+  d.setImageLoader({
+    load() {
+      calls += 1;
+      return new Promise((resolve) => { resolveLoad = resolve; });
+    },
+  });
+  const img1 = d.createElement('img');
+  d.body.appendChild(img1);
+  const img2 = d.createElement('img');
+  d.body.appendChild(img2);
+  let loads1 = 0;
+  let loads2 = 0;
+  img1.onload = () => { loads1 += 1; };
+  img2.onload = () => { loads2 += 1; };
+
+  img1.src = 'shared.png';
+  img2.src = 'shared.png';
+  assert.equal(calls, 1, 'second img joins the in-flight load instead of re-invoking');
+  assert.equal(img1.complete, false);
+  assert.equal(img2.complete, false);
+
+  resolveLoad({ width: 55, height: 33 });
+  await tick();
+  await tick();
+  assert.equal(img1.complete, true);
+  assert.equal(img2.complete, true, 'second img never hangs incomplete');
+  assert.equal(img2.naturalWidth, 55);
+  assert.equal(img2.naturalHeight, 33);
+  assert.equal(loads1, 1);
+  assert.equal(loads2, 1);
+  assert.deepEqual(d.getDecodedImageFor(img1), d.getDecodedImageFor(img2));
+  assert.equal(d.getDecodedImage('shared.png').width, 55);
+});
+
+test('M559-R1 P2-3 re-setting the same src while still loading does not start a second load', async () => {
+  const d = createVirtualDocument();
+  let calls = 0;
+  let resolveLoad = null;
+  d.setImageLoader({
+    load() {
+      calls += 1;
+      return new Promise((resolve) => { resolveLoad = resolve; });
+    },
+  });
+  const img = d.createElement('img');
+  d.body.appendChild(img);
+  let loads = 0;
+  img.onload = () => { loads += 1; };
+
+  img.src = 'pending.png';
+  img.src = 'pending.png';
+  img.setAttribute('src', 'pending.png');
+  assert.equal(calls, 1, 'same-src re-set while pending is a no-op');
+  assert.equal(img.complete, false);
+
+  resolveLoad({ width: 17, height: 18 });
+  await tick();
+  await tick();
+  assert.equal(img.complete, true);
+  assert.equal(img.naturalWidth, 17);
+  assert.equal(loads, 1);
+});
+
+test('M559-R1 P2-3 shared in-flight failure reaches both imgs and a later retry succeeds', async () => {
+  const d = createVirtualDocument();
+  let calls = 0;
+  let mode = 'pending';
+  let settle = null;
+  d.setImageLoader({
+    load() {
+      calls += 1;
+      if (mode === 'ok') return { width: 21, height: 11 };
+      return new Promise((resolve, reject) => { settle = { resolve, reject }; });
+    },
+  });
+  const img1 = d.createElement('img');
+  d.body.appendChild(img1);
+  const img2 = d.createElement('img');
+  d.body.appendChild(img2);
+  let errors1 = 0;
+  let errors2 = 0;
+  img1.onerror = () => { errors1 += 1; };
+  img2.onerror = () => { errors2 += 1; };
+
+  img1.src = 'flaky-shared.png';
+  img2.src = 'flaky-shared.png';
+  assert.equal(calls, 1);
+  settle.reject(new Error('down'));
+  await tick();
+  await tick();
+  assert.equal(errors1, 1);
+  assert.equal(errors2, 1, 'shared failure fires error on both imgs');
+  assert.equal(img1.complete, false);
+  assert.equal(img2.complete, false);
+  assert.equal(d.getDecodedImage('flaky-shared.png'), null);
+
+  mode = 'ok';
+  img2.src = 'flaky-shared.png';
+  assert.equal(calls, 2, 'in-flight entry was cleared on failure so retry re-invokes');
+  assert.equal(img2.complete, true);
+  assert.equal(img2.naturalWidth, 21);
+});
