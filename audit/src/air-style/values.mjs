@@ -2670,3 +2670,163 @@ export function parseObjectPosition(text) {
   if ((x.kind === 'keyword' && x.axis === 'v') || (y.kind === 'keyword' && y.axis === 'h')) return null;
   return `${x.text} ${y.text}`;
 }
+
+const CONTENT_UNSUPPORTED_FUNCTIONS = new Set(['attr', 'counter', 'counters', 'url']);
+const CONTENT_QUOTE_KEYWORDS = new Set(['open-quote', 'close-quote', 'no-open-quote', 'no-close-quote']);
+
+function isCssWhitespaceChar(ch) {
+  return ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f';
+}
+
+function isHexDigitChar(ch) {
+  return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F');
+}
+
+// Decode one CSS string literal (`"..."` / `'...'`) starting at `start` (the opening quote).
+// Returns `{ text, end }` where `end` is the index after the closing quote, or null when the
+// literal is unterminated or contains an unescaped newline (a CSS bad-string token).
+function decodeCssStringLiteral(source, start) {
+  const quote = source[start];
+  if (quote !== '"' && quote !== "'") return null;
+  let i = start + 1;
+  let out = '';
+  while (i < source.length) {
+    const ch = source[i];
+    if (ch === quote) return { text: out, end: i + 1 };
+    if (ch === '\\') {
+      if (i + 1 >= source.length) return null;
+      const next = source[i + 1];
+      if (next === '\n' || next === '\f') {
+        i += 2;
+        continue;
+      }
+      if (next === '\r') {
+        i += source[i + 2] === '\n' ? 3 : 2;
+        continue;
+      }
+      if (isHexDigitChar(next)) {
+        let j = i + 1;
+        let hex = '';
+        while (j < source.length && hex.length < 6 && isHexDigitChar(source[j])) {
+          hex += source[j];
+          j += 1;
+        }
+        if (j < source.length && isCssWhitespaceChar(source[j])) {
+          if (source[j] === '\r' && source[j + 1] === '\n') j += 2;
+          else j += 1;
+        }
+        const codePoint = parseInt(hex, 16);
+        out += codePoint === 0 || codePoint > 0x10ffff || (codePoint >= 0xd800 && codePoint <= 0xdfff)
+          ? '\ufffd'
+          : String.fromCodePoint(codePoint);
+        i = j;
+        continue;
+      }
+      out += next;
+      i += 2;
+      continue;
+    }
+    if (ch === '\n' || ch === '\r' || ch === '\f') return null;
+    out += ch;
+    i += 1;
+  }
+  return null;
+}
+
+/**
+ * Parse a CSS `content` declaration value into generated-text metadata.
+ *
+ * Supported grammar (after `var()` resolution and after CSS-wide keywords are
+ * handled by the cascade):
+ *   - `none` / `normal` keywords -> `kind: 'none' | 'normal'`, empty `text`;
+ *   - one or more adjacent CSS string literals (`"a" 'b'`), decoded with CSS
+ *     string escapes (hex escapes with optional trailing whitespace, escaped
+ *     quotes/backslashes, line continuations) -> `kind: 'string'`, decoded
+ *     concatenation in `text`;
+ *   - `attr(...)`, `counter(...)`, `counters(...)`, `url(...)` functions and the
+ *     quote keywords (`open-quote`, `close-quote`, `no-open-quote`,
+ *     `no-close-quote`) are recognized but unsupported -> `kind: 'unsupported'`,
+ *     empty `text`, and the encountered names in `unsupported` (the runtime
+ *     treats unsupported content as no text; mixed values such as
+ *     `"x" attr(data-y)` are unsupported as a whole).
+ *
+ * Malformed values (unterminated strings, unescaped newlines in strings,
+ * unknown identifiers/functions, stray tokens, unbalanced parentheses, or
+ * unsupported grammar such as alt-text `/` values) return null so the cascade
+ * can ignore the declaration. `raw` is the trimmed declaration value verbatim
+ * and `text` is the decoded plain string.
+ *
+ * @param {string} text
+ * @returns {{kind:'string'|'none'|'normal'|'unsupported', raw:string, text:string, unsupported:string[]}|null}
+ */
+export function parseCssContent(text) {
+  if (typeof text !== 'string') return null;
+  const trimmed = text.trim();
+  if (!trimmed) return null;
+  const lower = trimmed.toLowerCase();
+  if (lower === 'none') return { kind: 'none', raw: trimmed, text: '', unsupported: [] };
+  if (lower === 'normal') return { kind: 'normal', raw: trimmed, text: '', unsupported: [] };
+  const unsupported = [];
+  let decoded = '';
+  let sawComponent = false;
+  let i = 0;
+  while (i < trimmed.length) {
+    while (i < trimmed.length && isCssWhitespaceChar(trimmed[i])) i += 1;
+    if (i >= trimmed.length) break;
+    const ch = trimmed[i];
+    if (ch === '"' || ch === "'") {
+      const token = decodeCssStringLiteral(trimmed, i);
+      if (token === null) return null;
+      sawComponent = true;
+      decoded += token.text;
+      i = token.end;
+      continue;
+    }
+    if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch === '_' || ch === '-') {
+      let j = i + 1;
+      while (j < trimmed.length && /[A-Za-z0-9_-]/.test(trimmed[j])) j += 1;
+      const name = trimmed.slice(i, j).toLowerCase();
+      if (j < trimmed.length && trimmed[j] === '(') {
+        let depth = 0;
+        let k = j;
+        while (k < trimmed.length) {
+          const c = trimmed[k];
+          if (c === '"' || c === "'") {
+            const token = decodeCssStringLiteral(trimmed, k);
+            if (token === null) return null;
+            k = token.end;
+            continue;
+          }
+          if (c === '\\') {
+            k += 2;
+            continue;
+          }
+          if (c === '(') depth += 1;
+          else if (c === ')') {
+            depth -= 1;
+            if (depth === 0) {
+              k += 1;
+              break;
+            }
+          }
+          k += 1;
+        }
+        if (depth !== 0) return null;
+        if (!CONTENT_UNSUPPORTED_FUNCTIONS.has(name)) return null;
+        sawComponent = true;
+        if (!unsupported.includes(name)) unsupported.push(name);
+        i = k;
+        continue;
+      }
+      if (!CONTENT_QUOTE_KEYWORDS.has(name)) return null;
+      sawComponent = true;
+      if (!unsupported.includes(name)) unsupported.push(name);
+      i = j;
+      continue;
+    }
+    return null;
+  }
+  if (!sawComponent) return null;
+  if (unsupported.length > 0) return { kind: 'unsupported', raw: trimmed, text: '', unsupported };
+  return { kind: 'string', raw: trimmed, text: decoded, unsupported: [] };
+}
