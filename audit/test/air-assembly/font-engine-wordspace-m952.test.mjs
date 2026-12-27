@@ -1,7 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { createAssemblyFontEngine } from '../../src/air-assembly/font-engine.mjs';
+import {
+  createAssemblyFontEngine,
+  fontDescriptorFromStyle,
+  firstFontFamilyName,
+  normalizeFontFamily,
+  parseFamilyListInput,
+} from '../../src/air-assembly/font-engine.mjs';
 import { layoutText as rawLayoutText, applyTextTransform } from '../../src/air-font/text-layout.mjs';
 import { TEXT_TRANSFORM } from '../../src/air-contracts/style-contract.mjs';
 
@@ -287,6 +293,143 @@ test('M952 textTransform is applied exactly once inside air-font text-layout and
     const rawSharpS = engine.measureText('ß', { fontSize: 20, textTransform: 'uppercase', whiteSpace: 'nowrap' });
     const upperOnce = engine.measureText('SS', { fontSize: 20, textTransform: 'none', whiteSpace: 'nowrap' });
     assert.equal(rawSharpS.width, upperOnce.width, 'ß uppercase expands to SS for measurement, measured once');
+  } finally {
+    engine.dispose();
+  }
+});
+
+test('M952 review r1 P2-1: hostile fontFamilyList/familyList Proxy length/element/iterator traps never escape measureText/layoutText', () => {
+  const engine = createEngine();
+  const multiEngine = createAssemblyFontEngine({
+    shaper: createStubShaper(),
+    fontFamily: 'TestSans',
+    fontFaces: [
+      { family: 'TestSans', bytes: new Uint8Array([1, 2, 3, 4]) },
+      { family: 'FallbackSans', bytes: new Uint8Array([5, 6, 7, 8]) },
+    ],
+    fontFamilies: ['FallbackSans'],
+    defaultFontSizePx: 20,
+  });
+  try {
+    const throwingLengthProxy = new Proxy(['TestSans'], {
+      get(t, k) {
+        if (k === 'length') throw new Error('proxy length trap');
+        return Reflect.get(t, k, t);
+      },
+      getOwnPropertyDescriptor(t, k) {
+        if (k === 'length') throw new Error('proxy length descriptor trap');
+        return Reflect.getOwnPropertyDescriptor(t, k);
+      },
+    });
+    const throwingIteratorProxy = new Proxy(['TestSans'], {
+      get(t, k) {
+        if (k === Symbol.iterator) throw new Error('proxy iterator trap');
+        return Reflect.get(t, k, t);
+      },
+    });
+    const throwingElementProxy = new Proxy(['TestSans', 'FallbackSans'], {
+      get(t, k) {
+        if (k !== 'length') throw new Error(`proxy element trap ${String(k)}`);
+        return t.length;
+      },
+      getOwnPropertyDescriptor(t, k) {
+        if (k !== 'length') throw new Error(`proxy element descriptor trap ${String(k)}`);
+        return Reflect.getOwnPropertyDescriptor(t, k);
+      },
+    });
+
+    const defaultFamilyBaseline = engine.measureText('a b', { fontFamily: 'TestSans', fontSize: 20 });
+    const familyFallbackBaseline = engine.measureText('a b', { fontFamily: 'FallbackSans', fontSize: 20 });
+
+    for (const [label, arrProxy] of [
+      ['length get trap', throwingLengthProxy],
+      ['Symbol.iterator trap', throwingIteratorProxy],
+      ['element get trap', throwingElementProxy],
+    ]) {
+      for (const field of ['fontFamilyList', 'familyList']) {
+        const style = { [field]: arrProxy, fontFamily: 'FallbackSans', fontSize: 20, lineHeight: 24, whiteSpace: 'nowrap' };
+        let measured;
+        assert.doesNotThrow(() => { measured = engine.measureText('a b', style); }, `measureText ${field} ${label}`);
+        assert.doesNotThrow(() => engine.layoutText({ text: 'a b', font: style }), `layoutText font ${field} ${label}`);
+        assert.doesNotThrow(() => engine.layoutText({ text: 'a b', style }), `layoutText style ${field} ${label}`);
+        assert.doesNotThrow(() => multiEngine.measureText('a b', style), `multi-face measureText ${field} ${label}`);
+        assert.doesNotThrow(() => multiEngine.layoutText({ text: 'a b', font: style }), `multi-face layoutText ${field} ${label}`);
+        assert.doesNotThrow(() => fontDescriptorFromStyle(style, 'TestSans', 20), `fontDescriptorFromStyle ${field} ${label}`);
+        assert.doesNotThrow(() => parseFamilyListInput(arrProxy), `parseFamilyListInput ${label}`);
+        assert.doesNotThrow(() => firstFontFamilyName(arrProxy), `firstFontFamilyName ${label}`);
+        assert.doesNotThrow(() => normalizeFontFamily(arrProxy, 'TestSans'), `normalizeFontFamily ${label}`);
+
+        if (label === 'element get trap') {
+          assert.equal(measured.width, familyFallbackBaseline.width, `${field} ${label}: falls through to explicit fontFamily='FallbackSans'`);
+        } else {
+          assert.equal(measured.width, defaultFamilyBaseline.width, `${field} ${label}: throwing length/iterator does not override explicit fontFamily`);
+        }
+      }
+      const bothFields = {
+        fontFamilyList: arrProxy,
+        familyList: arrProxy,
+        fontFamily: 'FallbackSans',
+        fontSize: 20,
+        lineHeight: 24,
+        whiteSpace: 'nowrap',
+      };
+      assert.doesNotThrow(() => engine.measureText('a b', bothFields), `both list fields hostile (${label})`);
+      assert.doesNotThrow(() => engine.layoutText({ text: 'a b', font: bothFields }), `layoutText both list fields hostile (${label})`);
+    }
+
+    const validList = engine.measureText('a b', { fontFamilyList: ['TestSans', 'FallbackSans'], fontSize: 20 });
+    assert.ok(Number.isFinite(validList.width) && validList.width > 0, 'normal array fontFamilyList behavior unchanged');
+    assert.deepEqual(parseFamilyListInput(['TestSans', 'FallbackSans']), {
+      names: ['TestSans', 'FallbackSans'],
+      css: 'TestSans, FallbackSans',
+    });
+  } finally {
+    engine.dispose();
+    multiEngine.dispose();
+  }
+});
+
+test('M952 review r1 P2-2: own enumerable "__proto__" key is copied as an own data property and never pollutes the local copy prototype', () => {
+  const engine = createEngine();
+  try {
+    const baseline = engine.measureText('a b', { fontSize: 20, lineHeight: 24, whiteSpace: 'nowrap' });
+    assert.equal(baseline.width, 29, "20px font: 2*0.6*20 + 0.25*20 = 24 + 5 = 29px baseline");
+    const protoStyle = JSON.parse('{"__proto__":{"wordSpacing":50,"fontSize":40},"fontSize":20,"lineHeight":24,"whiteSpace":"nowrap"}');
+
+    const measured = engine.measureText('a b', protoStyle);
+    assert.equal(measured.width, baseline.width, 'prototype-injected wordSpacing=50 / fontSize=40 never leak into measurement');
+
+    const paint = engine.layoutText({ text: 'a b', font: { sizePx: 20 }, lineHeightPx: 24, whiteSpace: 'nowrap' });
+    assert.equal(paint.width, baseline.width);
+    assert.equal(engine.layoutText({ ...protoStyle, text: 'a b' }).width, baseline.width, 'layoutText ignores prototype-injected wordSpacing from copied options');
+
+    const protoOpts = JSON.parse('{"text":"a b","__proto__":{"wordSpacing":50,"sizePx":40},"font":{"sizePx":20},"lineHeightPx":24,"whiteSpace":"nowrap"}');
+    assert.equal(engine.layoutText(protoOpts).width, baseline.width, 'layoutText top-level __proto__ never injects wordSpacing');
+
+    const nestedPaint = engine.layoutText({ lineHeightPx: 24, text: 'a b', whiteSpace: 'nowrap', font: JSON.parse('{"__proto__":{"sizePx":40,"family":"EvilFont"},"sizePx":20}') });
+    assert.equal(nestedPaint.width, baseline.width, 'layoutText nested font __proto__ never injects sizePx');
+
+    assert.equal(Object.getPrototypeOf(Object.prototype), null, 'global Object.prototype unpolluted');
+    assert.equal({}.wordSpacing, undefined, 'global Object.prototype has no wordSpacing');
+
+    const protoProxy = new Proxy({}, {
+      ownKeys() {
+        return ['__proto__', 'wordSpacing', 'fontSize'];
+      },
+      getOwnPropertyDescriptor(_t, key) {
+        if (key === '__proto__' || key === 'wordSpacing' || key === 'fontSize') return { enumerable: true, configurable: true };
+        return undefined;
+      },
+      get(_t, key) {
+        if (key === '__proto__') return { wordSpacing: 99, fontSize: 99 };
+        if (key === 'wordSpacing') return 3;
+        if (key === 'fontSize') return 20;
+        throw new Error(`unexpected get ${String(key)}`);
+      },
+    });
+    assert.equal(engine.measureText('a b', protoProxy).width, 32, 'own wordSpacing=3 on Proxy is honored (29 + 3px on 1 space) while __proto__ object is inert');
+
+    assert.equal(fontDescriptorFromStyle(protoStyle).sizePx, 20, 'direct fontDescriptorFromStyle call with __proto__ key uses own fontSize');
   } finally {
     engine.dispose();
   }

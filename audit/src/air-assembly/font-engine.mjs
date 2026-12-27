@@ -72,7 +72,7 @@ function literalFamilyName(entry) {
 
 export function firstFontFamilyName(value) {
   if (Array.isArray(value)) {
-    for (const entry of value) {
+    for (const entry of safeArrayValues(value)) {
       const name = literalFamilyName(entry);
       if (name) return name;
     }
@@ -103,7 +103,7 @@ function quoteFamilyForCss(name) {
 export function parseFamilyListInput(value) {
   if (Array.isArray(value)) {
     const names = [];
-    for (const item of value) {
+    for (const item of safeArrayValues(value)) {
       const name = literalFamilyName(item);
       if (name) names.push(name);
     }
@@ -128,13 +128,42 @@ export function parseFamilyListInput(value) {
 }
 
 function positiveNumber(value, fallback) {
-  const n = Number(value);
+  const n = safeNumber(value, NaN);
   return Number.isFinite(n) && n > 0 ? n : fallback;
 }
 
 function nonNegInt(value, fallback) {
-  const n = Number(value);
+  const n = safeNumber(value, NaN);
   return Number.isInteger(n) && n >= 0 ? n : fallback;
+}
+
+function isNonEmptyArray(value) {
+  if (!Array.isArray(value)) return false;
+  try {
+    return value.length > 0;
+  } catch (_lengthError) {
+    return false;
+  }
+}
+
+function safeArrayValues(value) {
+  if (!Array.isArray(value)) return [];
+  const items = [];
+  let length = 0;
+  try {
+    length = value.length;
+  } catch (_lengthError) {
+    return items;
+  }
+  if (!Number.isSafeInteger(length) || length <= 0) return items;
+  for (let i = 0; i < length; i += 1) {
+    try {
+      items.push(value[i]);
+    } catch (_itemError) {
+      // Skip unreadable elements so readable family names still resolve.
+    }
+  }
+  return items;
 }
 
 function safeGet(target, key, fallback = undefined) {
@@ -195,7 +224,13 @@ function safePlainCopy(source, excludeKeys) {
   for (const key of keys) {
     if (excludeKeys && excludeKeys.has(key)) continue;
     try {
-      out[key] = source[key];
+      const value = source[key];
+      Object.defineProperty(out, key, {
+        value,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
     } catch (_readError) {
       // Omit unreadable property so downstream helpers use their defaults.
     }
@@ -212,24 +247,41 @@ function safePlainCopy(source, excludeKeys) {
 export function fontDescriptorFromStyle(style, defaultFamily = 'font', defaultSizePx = 16) {
   const s = style && typeof style === 'object' ? style : {};
   let rawFamily;
-  if (Array.isArray(s.fontFamilyList) && s.fontFamilyList.length > 0) rawFamily = s.fontFamilyList;
-  else if (Array.isArray(s.familyList) && s.familyList.length > 0) rawFamily = s.familyList;
-  else if (typeof s.fontFamilyCss === 'string' && s.fontFamilyCss.trim() !== '') rawFamily = s.fontFamilyCss;
-  else if (typeof s.familyCss === 'string' && s.familyCss.trim() !== '') rawFamily = s.familyCss;
-  else rawFamily = s.family !== undefined ? s.family : (s.fontFamily !== undefined ? s.fontFamily : s.fontFamilyName);
+  const fontFamilyList = safeGet(s, 'fontFamilyList', undefined);
+  const familyList = safeGet(s, 'familyList', undefined);
+  if (isNonEmptyArray(fontFamilyList)) rawFamily = fontFamilyList;
+  else if (isNonEmptyArray(familyList)) rawFamily = familyList;
+  else {
+    const fontFamilyCss = safeGet(s, 'fontFamilyCss', undefined);
+    const familyCss = safeGet(s, 'familyCss', undefined);
+    if (typeof fontFamilyCss === 'string' && fontFamilyCss.trim() !== '') rawFamily = fontFamilyCss;
+    else if (typeof familyCss === 'string' && familyCss.trim() !== '') rawFamily = familyCss;
+    else {
+      const family = safeGet(s, 'family', undefined);
+      const fontFamily = safeGet(s, 'fontFamily', undefined);
+      rawFamily = family !== undefined ? family : (fontFamily !== undefined ? fontFamily : safeGet(s, 'fontFamilyName', undefined));
+    }
+  }
   const parsedFamily = parseFamilyListInput(rawFamily);
   const family = parsedFamily ? parsedFamily.names[0] : defaultFamily;
+  const rawSizePx = safeGet(s, 'sizePx', undefined);
+  const rawFontSizePx = safeGet(s, 'fontSizePx', undefined);
+  const rawFontSize = safeGet(s, 'fontSize', undefined);
   const sizePx = positiveNumber(
-    s.sizePx !== undefined ? s.sizePx : (s.fontSizePx !== undefined ? s.fontSizePx : (s.fontSize !== undefined ? s.fontSize : defaultSizePx)),
+    rawSizePx !== undefined ? rawSizePx : (rawFontSizePx !== undefined ? rawFontSizePx : (rawFontSize !== undefined ? rawFontSize : defaultSizePx)),
     defaultSizePx,
   );
+  const rawWeight = safeGet(s, 'weight', undefined);
+  const rawFontWeight = safeGet(s, 'fontWeight', undefined);
   const weight = positiveNumber(
-    s.weight !== undefined ? s.weight : (s.fontWeight !== undefined ? s.fontWeight : 400),
+    rawWeight !== undefined ? rawWeight : (rawFontWeight !== undefined ? rawFontWeight : 400),
     400,
   );
-  const rawStyle = typeof s.style === 'string' && s.style
-    ? s.style
-    : (typeof s.fontStyle === 'string' && s.fontStyle ? s.fontStyle : 'normal');
+  const styleValue = safeGet(s, 'style', undefined);
+  const fontStyleValue = safeGet(s, 'fontStyle', undefined);
+  const rawStyle = typeof styleValue === 'string' && styleValue
+    ? styleValue
+    : (typeof fontStyleValue === 'string' && fontStyleValue ? fontStyleValue : 'normal');
   return {
     family,
     familyList: parsedFamily ? parsedFamily.names.slice() : null,
@@ -434,8 +486,10 @@ export function createAssemblyFontEngine(options = {}) {
 
   function rawFaceFamily(face) {
     if (!face || typeof face !== 'object') return undefined;
-    if (face.family !== undefined && face.family !== null) return face.family;
-    if (face.fontFamily !== undefined && face.fontFamily !== null) return face.fontFamily;
+    const family = safeGet(face, 'family', undefined);
+    if (family !== undefined && family !== null) return family;
+    const fontFamily = safeGet(face, 'fontFamily', undefined);
+    if (fontFamily !== undefined && fontFamily !== null) return fontFamily;
     return undefined;
   }
 
@@ -444,12 +498,16 @@ export function createAssemblyFontEngine(options = {}) {
   // list from explicit normalized fields / the interned declaration over a single family name.
   function familyListInputOf(fontLike) {
     if (!fontLike || typeof fontLike !== 'object') return undefined;
-    if (Array.isArray(fontLike.fontFamilyList) && fontLike.fontFamilyList.length > 0) return fontLike.fontFamilyList;
-    if (Array.isArray(fontLike.familyList) && fontLike.familyList.length > 0) return fontLike.familyList;
-    if (typeof fontLike.fontFamilyCss === 'string' && fontLike.fontFamilyCss.trim() !== '') return fontLike.fontFamilyCss.trim();
-    if (typeof fontLike.familyCss === 'string' && fontLike.familyCss.trim() !== '') return fontLike.familyCss.trim();
+    const fontFamilyList = safeGet(fontLike, 'fontFamilyList', undefined);
+    const familyList = safeGet(fontLike, 'familyList', undefined);
+    if (isNonEmptyArray(fontFamilyList)) return fontFamilyList;
+    if (isNonEmptyArray(familyList)) return familyList;
+    const fontFamilyCss = safeGet(fontLike, 'fontFamilyCss', undefined);
+    const familyCss = safeGet(fontLike, 'familyCss', undefined);
+    if (typeof fontFamilyCss === 'string' && fontFamilyCss.trim() !== '') return fontFamilyCss.trim();
+    if (typeof familyCss === 'string' && familyCss.trim() !== '') return familyCss.trim();
     if (resolveFontFamilyList) {
-      const ref = fontLike.fontFamilyStrId;
+      const ref = safeGet(fontLike, 'fontFamilyStrId', undefined);
       if (ref !== undefined && ref !== null && ref !== 0xffffffff) {
         try {
           const raw = resolveFontFamilyList(ref);
@@ -796,8 +854,9 @@ export function createAssemblyFontEngine(options = {}) {
       const metrics = metricsCandidate && typeof metricsCandidate === 'object'
         ? metricsCandidate
         : metricsProvider;
-      const rawWordSpacing = safeGet(rawOpts, 'wordSpacing', undefined) !== undefined
-        ? safeGet(rawOpts, 'wordSpacing', undefined)
+      const topWordSpacing = safeGet(rawOpts, 'wordSpacing', undefined);
+      const rawWordSpacing = topWordSpacing !== undefined
+        ? topWordSpacing
         : (style ? safeGet(style, 'wordSpacing', undefined) : undefined);
       const wordSpacing = wordSpacingPx(rawWordSpacing, font.sizePx);
       if (opts.text !== undefined && opts.text !== null && typeof opts.text !== 'string') {
