@@ -8,8 +8,10 @@
  * Capabilities:
  *   - parseFontFamilyList(cssValue): parse a CSS font-family value into ordered family names
  *     (quoted strings, CSS escapes, unquoted multi-word names, whitespace/comma errors).
+ *     In resolveChain, only quoted names are literal family names; unquoted names (escaped
+ *     or not) resolve generic keywords on the decoded string (CSS Fonts 4 §2.1/§2.1.1).
  *   - resolveGenericFamily(name): map CSS generic family keywords (serif, sans-serif, monospace,
- *     system-ui, ui-*, math, emoji, fangsong, ...) to concrete Windows family names.
+ *     system-ui, ui-*, math, emoji, fangsong) to concrete Windows family names.
  *   - matchFontFace(faces, { weight, style }): CSS Fonts 4 face selection rules
  *     (100..1000 weight fallback buckets, nearest weight, style preference order).
  *   - WINDOWS_FONT_CATALOG: frozen mapping from Windows family names to font files with
@@ -225,13 +227,11 @@ export function resolveGenericFamily(name) {
  * @param {string} cssValue
  * @returns {string[]}
  */
-export function parseFontFamilyList(cssValue) {
-  if (typeof cssValue !== 'string') {
-    throw fontStackError(FONT_STACK_ERROR.INVALID_CSS_VALUE, 'parseFontFamilyList: cssValue must be a string', { valueType: typeof cssValue });
-  }
+function parseFontFamilyListInternal(cssValue) {
   const source = cssValue;
   const length = source.length;
   let pos = 0;
+  const familyKinds = [];
 
   function fail(message, position = pos) {
     throw fontStackError(FONT_STACK_ERROR.INVALID_CSS_VALUE, `parseFontFamilyList: ${message}`, { value: source, position });
@@ -266,6 +266,7 @@ export function parseFontFamilyList(cssValue) {
   }
 
   function parseQuotedFamily(quote) {
+    familyKinds.push('quoted');
     const start = pos;
     pos += 1;
     let out = '';
@@ -356,6 +357,7 @@ export function parseFontFamilyList(cssValue) {
       parts.push(scanUnquotedToken());
     }
     if (parts.length === 0) fail('empty font family name', familyStart);
+    familyKinds.push('unquoted');
     return parts.join(' ');
   }
 
@@ -377,7 +379,14 @@ export function parseFontFamilyList(cssValue) {
     skipWhitespace();
     if (pos >= length) fail('trailing comma in font-family list', pos);
   }
-  return families;
+  return { families, familyKinds };
+}
+
+export function parseFontFamilyList(cssValue) {
+  if (typeof cssValue !== 'string') {
+    throw fontStackError(FONT_STACK_ERROR.INVALID_CSS_VALUE, 'parseFontFamilyList: cssValue must be a string', { valueType: typeof cssValue });
+  }
+  return parseFontFamilyListInternal(cssValue).families;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -1041,7 +1050,13 @@ export function createFontStack(options = {}) {
   }
 
   function resolveNames(cssFamilyList) {
-    if (typeof cssFamilyList === 'string') return parseFontFamilyList(cssFamilyList);
+    if (typeof cssFamilyList === 'string') {
+      const parsed = parseFontFamilyListInternal(cssFamilyList);
+      return parsed.families.map((name, index) => ({
+        name,
+        generic: parsed.familyKinds[index] !== 'quoted',
+      }));
+    }
     if (Array.isArray(cssFamilyList)) {
       return cssFamilyList.map((entry, index) => {
         if (typeof entry !== 'string' || entry.trim() === '') {
@@ -1051,7 +1066,7 @@ export function createFontStack(options = {}) {
             { index, value: entry },
           );
         }
-        return entry.trim();
+        return { name: entry.trim(), generic: true };
       });
     }
     throw fontStackError(
@@ -1071,8 +1086,8 @@ export function createFontStack(options = {}) {
     const names = resolveNames(cssFamilyList);
     const chain = [];
     const seen = new Set();
-    for (const rawName of names) {
-      const generic = resolveGenericFamily(rawName);
+    for (const { name: rawName, generic: mayResolveGeneric } of names) {
+      const generic = mayResolveGeneric ? resolveGenericFamily(rawName) : null;
       const lookup = generic === null ? rawName : generic;
       const familyFaces = facesByFamily.get(lookup.trim().toLowerCase());
       if (!familyFaces || familyFaces.length === 0) continue;
