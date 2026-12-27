@@ -99,6 +99,11 @@
  *     batcher (flag `GLYPH_STROKE`=64, `aExtra=[width, 1.5, 0, 0]`, stroke color in `aBorderColor`).
  *     `createAirRuntime` also forwards the style stroke into the atlas `emitGlyphQuads` options so
  *     quads expand. Absent stroke keeps plans and packed instances byte-identical.
+ *   - `transformOrigin` (M712): the resolver token object `{x, y, z}` (plus pixel/array forms) is validated by
+ *     `normalizeTransformOriginRecord` into a cloned token carried on every normalized style; element/pseudo
+ *     items expose it verbatim and `renderPlanItemToInstanceFields` resolves it against the item rect into
+ *     `aMatLoc2.zw` so the shader pivots the baked matrix about the origin (CSS default 50% 50% for `.title-slash`
+ *     skewX) instead of the top-left. Absent origins keep `aMatLoc2.zw = [0, 0]` byte-identically (legacy path).
  *   - Animation sampling (M639): when `buildRenderPlan` receives both a keyframes provider
  *     (`keyframesOf` / `getKeyframes`: function `(name) => frames | null`, Map, `{ name, frames }`
  *     array, or name-keyed object; frames are `[{ offset, declarations }]` as produced by
@@ -229,7 +234,7 @@
  *
  * Instance packing: `packRenderPlan(plan, { writeInstance? })` produces one 40-float instance per item, aligned to
  * `air-contracts/instance-layout.mjs` and the WebGL2 shader slot contract (ADR-026):
- *   aPosSize=[x,y,w,h] | aMatLoc1=[a,b,c,d] aMatLoc2=[tx,ty,0,0] | aRadius=[tl,tr,br,bl]
+ *   aPosSize=[x,y,w,h] | aMatLoc1=[a,b,c,d] aMatLoc2=[tx,ty,originX,originY] | aRadius=[tl,tr,br,bl]
  *   aColor=non-premultiplied RGBA 0..1 | aParams=[kind, texOrAtlasPage, auxHandle, flags]
  *   aExtra=[slot0, slot1, slot2, slot3]:
  *     BOX / border: [borderWidth, 0, 0, 0];
@@ -852,6 +857,9 @@ function defaultNormalizedStyle() {
     animation: null,
     transition: null,
     textStroke: null,
+    // M712: transform-origin token (resolver `{x, y, z}` or pixel/array form); null = absent, items
+    // then pack with the legacy zero origin slots.
+    transformOrigin: null,
     paddingWidths: [0, 0, 0, 0],
     whiteSpace: 'normal',
     textAlign: 'left',
@@ -883,6 +891,7 @@ function normalizeStyleRecord(record, sideTables, extras) {
     transition: null,
     backgroundLayers: null,
     textStroke: null,
+    transformOrigin: null,
   }, extras);
   return {
     bgColor: [clamp01(f(STYLE_U32.BG_COLOR_R)), clamp01(f(STYLE_U32.BG_COLOR_G)), clamp01(f(STYLE_U32.BG_COLOR_B)), clamp01(f(STYLE_U32.BG_COLOR_A))],
@@ -930,6 +939,7 @@ function normalizeStyleRecord(record, sideTables, extras) {
     animation: boxFields.animation,
     transition: boxFields.transition,
     textStroke: boxFields.textStroke,
+    transformOrigin: boxFields.transformOrigin,
     paddingWidths: [
       Math.max(0, finiteOr(f(STYLE_U32.PT), 0)),
       Math.max(0, finiteOr(f(STYLE_U32.PR), 0)),
@@ -1426,6 +1436,112 @@ export function normalizeTextStrokeRecord(raw) {
   if (!color) return null;
   if (color[3] <= 0) return null;
   return { width, color };
+}
+
+/**
+ * Pure: validate + clone one transform-origin token in any producer form it reaches the plan
+ * (`{x, y, z}` resolver tokens, resolved pixel `{x, y}`, or `[ox, oy]` arrays; axis values may be
+ * numbers or keyword/percentage/`px` strings). Returns null for absent/invalid/hostile input, so a
+ * bogus origin degrades to the legacy zero origin slots. Unknown extra axes are dropped; a present
+ * `z` is kept verbatim (2D paint ignores it).
+ */
+export function normalizeTransformOriginRecord(raw) {
+  if (typeof raw === 'string') {
+    // Bare CSS origin shorthand ('left top', 'center', 'top', '10px 20%', ...): split positional
+    // tokens; a lone top/bottom keyword names Y with X centered (air-input grammar), a lone other
+    // token names X with Y centered. Tokens are axis-validated at resolve time.
+    const tokens = raw.trim().split(/[\s,]+/).filter((t) => t !== '');
+    if (tokens.length === 0 || tokens.length > 3) return null;
+    const low = tokens.map((t) => t.toLowerCase());
+    const isYKeyword = (t) => t === 'top' || t === 'bottom';
+    if (tokens.length === 1) {
+      return isYKeyword(low[0])
+        ? { x: '50%', y: tokens[0] }
+        : { x: tokens[0], y: '50%' };
+    }
+    if (isYKeyword(low[0]) && !isYKeyword(low[1])) {
+      return { x: tokens[1], y: tokens[0] };
+    }
+    const isXKeyword = (t) => t === 'left' || t === 'right';
+    if (isXKeyword(low[1]) && !isXKeyword(low[0])) {
+      return { x: tokens[1], y: tokens[0] };
+    }
+    return { x: tokens[0], y: tokens[1] };
+  }
+  if (!raw || typeof raw !== 'object') return null;
+  let x;
+  let y;
+  let z;
+  try {
+    if (Array.isArray(raw) || ArrayBuffer.isView(raw)) {
+      if (raw.length === 0) return null;
+      x = raw[0];
+      y = raw.length > 1 ? raw[1] : undefined;
+      if (x === undefined && y === undefined) return null;
+      if (typeof x !== 'number' && typeof x !== 'string') return null;
+      if (y !== undefined && typeof y !== 'number' && typeof y !== 'string') return null;
+      return { x, y: y === undefined ? '50%' : y };
+    }
+    x = raw.x;
+    y = raw.y;
+    z = raw.z;
+  } catch (_e) {
+    return null;
+  }
+  if (x === undefined && y === undefined && z === undefined) return null;
+  if (x !== undefined && typeof x !== 'number' && typeof x !== 'string') return null;
+  if (y !== undefined && typeof y !== 'number' && typeof y !== 'string') return null;
+  if (z !== undefined && z !== null && typeof z !== 'string') return null;
+  const out = {
+    x: x === undefined ? '50%' : x,
+    y: y === undefined ? '50%' : y,
+  };
+  if (z !== undefined) out.z = z;
+  return out;
+}
+
+// M712: resolve one origin axis against the item rect size, mirroring
+// `air-render/batch.mjs` `originTokenPx` / `air-input` `parseOriginToken`
+// (keyword/percentage/`px` strings, numbers verbatim; invalid -> null).
+function resolveOriginAxisPx(tok, axis, width, height) {
+  if (typeof tok === 'number') return Number.isFinite(tok) ? tok : null;
+  if (typeof tok !== 'string') return null;
+  const t = tok.trim().toLowerCase();
+  if (t === '') return null;
+  const base = axis === 'x' ? width : height;
+  if (t === 'center') return base * 0.5;
+  if (axis === 'x') {
+    if (t === 'left') return 0;
+    if (t === 'right') return base;
+  } else {
+    if (t === 'top') return 0;
+    if (t === 'bottom') return base;
+  }
+  const m = /^([+-]?(?:\d+\.?\d*|\.\d+))(px|%)?$/.exec(t);
+  if (!m) return null;
+  const v = Number(m[1]);
+  if (!Number.isFinite(v)) return null;
+  return (!m[2] || m[2] === 'px') ? v : (v * base) / 100;
+}
+
+// M712: resolve a normalized transform-origin token against an item rect into the shader's local
+// origin slots `[originX, originY]` (CSS px relative to the rect top-left). A completely invalid
+// token resolves to [0, 0] (the legacy top-left pivot).
+export function resolveTransformOriginPx(origin, rect) {
+  const normalized = normalizeTransformOriginRecord(origin);
+  if (!normalized || !Array.isArray(rect) || rect.length < 4) return [0, 0];
+  const width = Math.max(0, finiteOr(Number(rect[2]), 0));
+  const height = Math.max(0, finiteOr(Number(rect[3]), 0));
+  const ox = resolveOriginAxisPx(normalized.x, 'x', width, height);
+  const oy = resolveOriginAxisPx(normalized.y, 'y', width, height);
+  return [
+    cleanZeroOr0(ox === null ? 0 : ox),
+    cleanZeroOr0(oy === null ? 0 : oy),
+  ];
+}
+
+function cleanZeroOr0(v) {
+  return v === 0 ? 0 : v;
 }
 
 // Resolves a keyframes provider input into a frames lookup. Accepted shapes: a function
@@ -2852,7 +2968,7 @@ export function createTransitionRegistry() {
 
 /**
  * Pure: normalize one `resolver.getBoxExtras(node)` side record into cloned, defaulted fields
- * (`{ objectFit, objectPosition, clipPath, filter, backdropFilter, fontVariantNumeric, animation, transition, textStroke }`).
+ * (`{ objectFit, objectPosition, clipPath, filter, backdropFilter, fontVariantNumeric, animation, transition, textStroke, transformOrigin }`).
  * Returns null for non-objects. Invalid object-fit values become null; non-array filter chains become [].
  */
 export function normalizeBoxExtras(raw) {
@@ -2861,6 +2977,7 @@ export function normalizeBoxExtras(raw) {
   const objectPositionRaw = raw.objectPosition !== undefined ? raw.objectPosition : raw.object_position;
   const fontVariantNumericRaw = raw.fontVariantNumeric !== undefined ? raw.fontVariantNumeric : raw.font_variant_numeric;
   const backgroundLayersRaw = raw.backgroundLayers !== undefined ? raw.backgroundLayers : raw.background_layers;
+  const transformOriginRaw = raw.transformOrigin !== undefined ? raw.transformOrigin : raw.transform_origin;
   return {
     objectFit: normalizeObjectFit(objectFitRaw),
     objectPosition: objectPositionRaw !== undefined && objectPositionRaw !== null ? cloneExtraValue(objectPositionRaw) : null,
@@ -2874,6 +2991,8 @@ export function normalizeBoxExtras(raw) {
     transition: typeof raw.transition === 'string' ? raw.transition : null,
     backgroundLayers: Array.isArray(backgroundLayersRaw) ? cloneExtraValue(backgroundLayersRaw) : null,
     textStroke: normalizeTextStrokeRecord(raw.textStroke !== undefined ? raw.textStroke : raw.text_stroke),
+    // M712: keep the structured origin token alive through normalization (it used to be dropped here).
+    transformOrigin: normalizeTransformOriginRecord(transformOriginRaw),
   };
 }
 
@@ -2933,6 +3052,9 @@ function mergeBoxExtrasFields(explicit, extras) {
   if (backgroundLayers === null && box && Array.isArray(box.backgroundLayers)) backgroundLayers = box.backgroundLayers;
   let textStroke = explicit.textStroke !== undefined ? explicit.textStroke : null;
   if (textStroke === null && box && box.textStroke) textStroke = box.textStroke;
+  // M712: explicit style origin wins over the extras token; absent both means null (legacy zero slots).
+  let transformOrigin = explicit.transformOrigin !== undefined ? explicit.transformOrigin : null;
+  if (transformOrigin === null && box) transformOrigin = box.transformOrigin;
   return {
     objectFit,
     objectPosition,
@@ -2945,6 +3067,7 @@ function mergeBoxExtrasFields(explicit, extras) {
     transition,
     backgroundLayers: Array.isArray(backgroundLayers) ? backgroundLayers : null,
     textStroke: textStroke ? { width: textStroke.width, color: textStroke.color.slice() } : null,
+    transformOrigin: transformOrigin ? { ...transformOrigin } : null,
   };
 }
 
@@ -2963,6 +3086,12 @@ function explicitBoxFieldsFromStyle(s) {
     transition: typeof s.transition === 'string' ? s.transition : null,
     backgroundLayers: Array.isArray(s.backgroundLayers) ? cloneExtraValue(s.backgroundLayers) : null,
     textStroke: normalizeTextStrokeRecord(s.textStroke !== undefined ? s.textStroke : s.text_stroke),
+    // M712: explicit style origin (all producer forms) wins over the box-extras token in the merge.
+    transformOrigin: normalizeTransformOriginRecord(
+      s.transformOrigin !== undefined ? s.transformOrigin
+        : (s['transform-origin'] !== undefined ? s['transform-origin']
+          : (s.transform_origin !== undefined ? s.transform_origin : undefined)),
+    ),
   };
 }
 
@@ -2981,6 +3110,8 @@ export function normalizeStyle(raw, sideTables, extras) {
       animation: null,
       transition: null,
       backgroundLayers: null,
+      textStroke: null,
+      transformOrigin: null,
     }, extras);
     return { ...base, ...fields };
   }
@@ -3104,6 +3235,7 @@ export function normalizeStyle(raw, sideTables, extras) {
     animation: boxFields.animation,
     transition: boxFields.transition,
     textStroke: boxFields.textStroke,
+    transformOrigin: boxFields.transformOrigin,
     paddingWidths: normalizeSides4(
       s.paddingWidths !== undefined ? s.paddingWidths
         : (s.padding !== undefined ? s.padding : [s.paddingTop, s.paddingRight, s.paddingBottom, s.paddingLeft]),
@@ -5253,6 +5385,13 @@ export function buildRenderPlan(input = {}) {
     if (fields.textStroke !== undefined && fields.textStroke !== null) {
       item.textStroke = { width: fields.textStroke.width, color: fields.textStroke.color.slice() };
     }
+    // M712: element transform-origin token (verbatim, cloned). GLYPH quads are sub-rects of the
+    // element box, so the element pivot cannot be expressed against their rect; they keep the
+    // legacy zero origin slots (identity glyph matrices make the origin a no-op in the shader).
+    if (fields.transformOrigin !== undefined && fields.transformOrigin !== null && fields.kind !== RENDER_KIND.GLYPH) {
+      const originToken = normalizeTransformOriginRecord(fields.transformOrigin);
+      if (originToken) item.transformOrigin = originToken;
+    }
     if (fields.textShadow !== undefined && fields.textShadow !== null) {
       const layers = normalizeTextShadowLayers(fields.textShadow);
       if (layers.length > 0) item.textShadow = layers;
@@ -5278,12 +5417,15 @@ export function buildRenderPlan(input = {}) {
     const filter = Array.isArray(style.filter) && style.filter.length > 0 ? style.filter : null;
     const backdropFilter = Array.isArray(style.backdropFilter) && style.backdropFilter.length > 0 ? style.backdropFilter : null;
     const fontVariantNumeric = meaningfulFontVariantNumeric(style.fontVariantNumeric);
-    if (clipPath === null && filter === null && backdropFilter === null && fontVariantNumeric === null) return null;
+    const transformOrigin = normalizeTransformOriginRecord(style.transformOrigin);
+    if (clipPath === null && filter === null && backdropFilter === null && fontVariantNumeric === null && transformOrigin === null) return null;
     const out = {};
     if (clipPath !== null) out.clipPath = clipPath;
     if (filter !== null) out.filter = filter;
     if (backdropFilter !== null) out.backdropFilter = backdropFilter;
     if (fontVariantNumeric !== null) out.fontVariantNumeric = fontVariantNumeric;
+    // M712: any declared origin pivots the element paint (even the CSS-default center token).
+    if (transformOrigin !== null) out.transformOrigin = transformOrigin;
     return out;
   }
 
@@ -6727,10 +6869,26 @@ export function renderPlanItemToInstanceFields(item) {
       packedBorderColor = stroke.color;
     }
   }
+  // M712: a carried transform-origin token resolves against the item rect into the shader's local
+  // origin slots (like `createInstanceFields` in air-render/batch.mjs), so a baked skew/rotate
+  // pivots about the origin (CSS default center) instead of the top-left. Absent/invalid origins
+  // keep the historical `[0, 0]` slots byte-identically, and explicit `[ox, oy]` / `originX` /
+  // `originY` fields on the item win over the token when present.
+  let originPx = [0, 0];
+  if (item.transformOrigin !== undefined && item.transformOrigin !== null) {
+    originPx = resolveTransformOriginPx(item.transformOrigin, values);
+  } else if (item.origin !== undefined && item.origin !== null) {
+    originPx = resolveTransformOriginPx(item.origin, values);
+  }
+  if (Array.isArray(item.originPx) && item.originPx.length >= 2) {
+    originPx = [finiteOr(Number(item.originPx[0]), 0), finiteOr(Number(item.originPx[1]), 0)];
+  } else if (item.originX !== undefined || item.originY !== undefined) {
+    originPx = [finiteOr(Number(item.originX), 0), finiteOr(Number(item.originY), 0)];
+  }
   return {
     aPosSize: values,
     aMatLoc1: [matrix[0], matrix[1], matrix[2], matrix[3]],
-    aMatLoc2: [matrix[4], matrix[5], 0, 0],
+    aMatLoc2: [matrix[4], matrix[5], originPx[0], originPx[1]],
     aRadius: radius,
     aColor: color,
     aParams: [kind, Math.max(0, texPage), aux, flags],
@@ -6849,6 +7007,8 @@ export const RENDER_PLAN_EXPORTS = Object.freeze({
   normalizeStyle,
   normalizeBoxExtras,
   normalizeTextStrokeRecord,
+  normalizeTransformOriginRecord,
+  resolveTransformOriginPx,
   sampleAnimatedStyle,
   backdropBlurFromFilterChain,
   normalizeRect,
