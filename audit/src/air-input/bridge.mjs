@@ -19,6 +19,16 @@
  * 与 `doc._layoutProvider` 读取；非零 zIndex 开启层叠上下文，按 [负 z → 常规流 → 正 z] + 前序树序决胜。
  * 无命中时事件目标回退为根元素；文本节点命中上溯到父元素。
  *
+ * ## 变换命中（transform）
+ * - 节点变换来自样式：`getStyleOf` 返回的普通样式对象 `transform`（矩阵/字符串）/`transformRef`，或
+ *   StyleRecord（`node.styleRecord`）的 `TRANSFORM_REF` 句柄经 `options.sideTables`（对象或返回对象的函数）
+ *   或 `options.getSideTables()` 解析（侧表键 `transform` / `transforms`：数组、TypedArray、Map、对象或函数）。
+ *   每次命中测试实时解析 `getSideTables()`，便于样式解析器逐帧更新侧表。
+ * - 指针坐标先按节点变换的逆映射回未变换文档空间再判定布局盒（旋转/缩放/平移/斜切/矩阵组合精确判定，
+ *   transform-origin 缺省 50% 50% 盒中心）；节点 `clipRect` 经变换后 AABB 与祖先裁剪求交；z-index 层叠、
+ *   pointer-events 穿透、visibility 与文本上溯规则不变；无变换/恒等矩阵沿用原路径（结果不变）。
+ * - 事件 `x`/`y` 与 `getState().lastHit.x/y` 始终是文档坐标（不因变换改写事件坐标）。
+ *
  * ## 鼠标 / 指针双通道策略（显式声明）
  * - 指针事件是主通道：`pointerdown/move/up/cancel` 先按 air-vnode 事件系统派发（capture → target → bubble）。
  * - 当指针 `pointerType` 为 `mouse`（缺省）或 `pen` 且 `options.compatMouse !== false` 时，在主指针事件之后
@@ -188,6 +198,8 @@ function isMouseCompatiblePointer(pointerType, compatEnabled) {
  *   getViewport?: () => object,
  *   getLayoutOf?: (node: object) => any,
  *   getStyleOf?: (node: object) => any,
+ *   sideTables?: object | (() => object),
+ *   getSideTables?: () => object,
  *   viewportToDocument?: (x: number, y: number, ctx: { viewport: object, event: any }) => any,
  *   clickThresholdPx?: number,
  *   clickIntervalMs?: number,
@@ -208,6 +220,8 @@ export function createAirInputBridge(options = {}) {
   const customLayoutOf = typeof opts.getLayoutOf === 'function' ? opts.getLayoutOf : null;
   const customStyleOf = typeof opts.getStyleOf === 'function' ? opts.getStyleOf : null;
   const viewportToDocument = typeof opts.viewportToDocument === 'function' ? opts.viewportToDocument : null;
+  const getSideTablesOption = typeof opts.getSideTables === 'function' ? opts.getSideTables : null;
+  const sideTablesOption = opts.sideTables !== undefined ? opts.sideTables : null;
 
   const stats = {
     received: 0, handled: 0, ignored: 0, invalid: 0, errors: 0,
@@ -272,6 +286,23 @@ export function createAirInputBridge(options = {}) {
       stats.errors += 1;
     }
     return normalizeViewport(null);
+  }
+
+  function resolveSideTables() {
+    try {
+      if (getSideTablesOption) {
+        const tables = getSideTablesOption();
+        return tables && typeof tables === 'object' ? tables : null;
+      }
+      if (typeof sideTablesOption === 'function') {
+        const tables = sideTablesOption();
+        return tables && typeof tables === 'object' ? tables : null;
+      }
+      if (sideTablesOption && typeof sideTablesOption === 'object') return sideTablesOption;
+    } catch {
+      stats.errors += 1;
+    }
+    return null;
   }
 
   function styleOf(node) {
@@ -354,7 +385,9 @@ export function createAirInputBridge(options = {}) {
   // ---- 命中测试 ----
   function performHitTest(x, y) {
     stats.hitTests += 1;
-    const res = hitTestDocument({ doc, x, y, getLayoutOf: layoutOf, styleOf });
+    const res = hitTestDocument({
+      doc, x, y, getLayoutOf: layoutOf, styleOf, sideTables: resolveSideTables(),
+    });
     if (res) {
       stats.hits += 1;
       state.lastHit = { target: res.target, path: res.path.slice(), x, y };

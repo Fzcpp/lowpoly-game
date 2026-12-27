@@ -9,6 +9,17 @@
  * - `clipRect`：节点及其后代的可用区域与祖先裁剪逐层求交，点落在裁剪外则整棵子树不参与命中；
  * - 文本节点命中后上溯到最近父元素作为事件目标（文本不是事件目标）。
  *
+ * 变换（transform，见 transform.mjs）：
+ * - 节点变换矩阵来自样式：普通样式对象的 `style.transform`（矩阵数组/对象/CSS 字符串）或 `style.transformRef`，
+ *   StyleRecord 的 `TRANSFORM_REF` 句柄经 `sideTables.transform` / `sideTables.transforms` 解析；
+ *   矩阵约定 `[a, b, c, d, tx, ty]`（CSS matrix(a,b,c,d,e,f)）。
+ * - transform-origin 取 `style.transformOrigin` / `style['transform-origin']`，缺省按 CSS 默认 50% 50%（盒中心）。
+ * - 命中：把指针逆变换回节点未变换的文档空间，再与布局盒矩形做原半开区间判定（旋转/缩放/平移/斜切/矩阵组合
+ *   都是精确四边形判定，而非 AABB）；奇异矩阵（如 scale(0)，行列式≈0）节点自身不可命中。
+ * - 裁剪：节点自身 `clipRect` 经其变换矩阵变换四角取 AABB 后再与祖先裁剪求交；文本节点沿用父元素变换。
+ * - 变换只作用于节点自身布局盒与自身 clipRect（与绘制侧每节点独立矩阵一致，不沿子树累乘）。
+ * - 无变换/恒等矩阵/非法变换保持原有未变换分支（结果与无变换时一致）。
+ *
  * 层叠（z-index）模型（有意的简化、确定性）：
  * - 节点 `zIndex` 为非零有限数时开启一个层叠上下文；`zIndex` 为 0 / auto 的节点留在当前上下文的常规流层。
  * - 同一层叠上下文内的绘制/命中优先级由扁平键 `[layer, zIndex, preorder]` 决定：
@@ -27,6 +38,10 @@ import {
 import {
   compareStackKeys, intersectRects, normalizeLayoutBox, rectContainsPoint,
 } from './geometry.mjs';
+import {
+  composeTransformMatrix, inverseTransform, isIdentityTransform, readStyleTransform,
+  resolveTransformOrigin, transformPoint, transformRectAabb,
+} from './transform.mjs';
 
 const EMPTY_STYLE_INFO = Object.freeze({
   displayNone: false,
@@ -188,7 +203,9 @@ function isElementNode(node) {
  *   y: number,
  *   getLayoutOf?: (node: object) => any,
  *   styleOf?: (node: object) => any,
- * }} input
+ *   sideTables?: object | (() => object),
+ *   getSideTables?: () => object,
+ * }} input `sideTables`/`getSideTables` 提供 transform 句柄侧表（`transform` / `transforms`）。
  * @returns {{ target: object, path: object[] }|null} `path` 为 `[documentElement..., target]` 元素链
  */
 export function hitTestDocument(input) {
@@ -204,6 +221,16 @@ export function hitTestDocument(input) {
     ? input.getLayoutOf
     : (node) => defaultGetLayoutOf(doc, node);
   const styleFn = typeof input.styleOf === 'function' ? input.styleOf : defaultStyleOfNode;
+
+  let sideTables = null;
+  try {
+    if (typeof input.getSideTables === 'function') sideTables = input.getSideTables();
+    else if (typeof input.sideTables === 'function') sideTables = input.sideTables();
+    else if (input.sideTables !== undefined) sideTables = input.sideTables;
+  } catch {
+    sideTables = null;
+  }
+  if (!sideTables || typeof sideTables !== 'object') sideTables = null;
 
   function safeStyle(node) {
     try {
@@ -222,6 +249,40 @@ export function hitTestDocument(input) {
     }
     if (!raw || typeof raw !== 'object') return null;
     return normalizeLayoutBox(raw);
+  }
+
+  // 解析节点变换：返回文档坐标矩阵 D（未变换文档坐标 → 变换后文档坐标）与其逆；
+  // 无变换/恒等矩阵/非法矩阵返回 null，调用方走原有未变换分支。
+  function safeTransform(rawStyle, box) {
+    if (!box) return null;
+    let info;
+    try {
+      info = readStyleTransform(rawStyle, sideTables, { boxWidth: box.width, boxHeight: box.height });
+    } catch {
+      return null;
+    }
+    if (!info) return null;
+    try {
+      if (isIdentityTransform(info.matrix)) return null;
+      const origin = resolveTransformOrigin(info.origin, box);
+      const matrix = composeTransformMatrix(info.matrix, origin, box);
+      if (!matrix) return null;
+      return { matrix, inverse: inverseTransform(matrix), origin };
+    } catch {
+      return null;
+    }
+  }
+
+  function pointInBox(box, transform) {
+    if (!transform) return rectContainsPoint(box, x, y);
+    if (!transform.inverse) return false;
+    const local = transformPoint(transform.inverse, x, y);
+    return !!local && rectContainsPoint(box, local.x, local.y);
+  }
+
+  function clipBoxOf(rect, transform) {
+    if (!transform) return rect;
+    return transformRectAabb(rect, transform.matrix);
   }
 
   const state = { best: null };
@@ -255,7 +316,8 @@ export function hitTestDocument(input) {
     }
     if (nt === 8) return;
     if (isElementNode(node)) {
-      const info = readStyleInfo(safeStyle(node));
+      const rawStyle = safeStyle(node);
+      const info = readStyleInfo(rawStyle);
       if (info.displayNone) return;
       orderRef.value += 1;
       const myOrder = orderRef.value;
@@ -270,12 +332,15 @@ export function hitTestDocument(input) {
         childBaseKey = ctx.baseKey;
       }
       const box = safeBox(node);
+      const transform = safeTransform(rawStyle, box);
       let clip = inheritedClip;
       if (box && box.clipRect) {
-        clip = clip ? intersectRects(clip, box.clipRect) : box.clipRect;
+        const ownClip = clipBoxOf(box.clipRect, transform);
+        if (!ownClip) return;
+        clip = clip ? intersectRects(clip, ownClip) : ownClip;
         if (!clip || !rectContainsPoint(clip, x, y)) return;
       }
-      if (box && !info.visibilityHidden && !info.pointerEventsNone && rectContainsPoint(box, x, y)) {
+      if (box && !info.visibilityHidden && !info.pointerEventsNone && pointInBox(box, transform)) {
         consider(node, key, myOrder);
       }
       const childCtx = {
@@ -284,6 +349,8 @@ export function hitTestDocument(input) {
         parentOrder: myOrder,
         info,
         parentElement: node,
+        parentRawStyle: rawStyle,
+        parentTransform: transform,
       };
       visitChildren(node, childCtx, clip);
       return;
@@ -294,11 +361,16 @@ export function hitTestDocument(input) {
       if (info.displayNone) return;
       const box = safeBox(node);
       if (!box) return;
+      // 解析器可能把祖先计算样式记录挂到文本节点；与父节点同一记录时变换按父盒解析（ctx.parentTransform）。
+      const ownTransform = ownStyle && ownStyle !== ctx.parentRawStyle ? safeTransform(ownStyle, box) : null;
+      const transform = ownTransform || ctx.parentTransform || null;
       if (box.clipRect) {
-        const clip = inheritedClip ? intersectRects(inheritedClip, box.clipRect) : box.clipRect;
+        const ownClip = clipBoxOf(box.clipRect, transform);
+        if (!ownClip) return;
+        const clip = inheritedClip ? intersectRects(inheritedClip, ownClip) : ownClip;
         if (!clip || !rectContainsPoint(clip, x, y)) return;
       }
-      if (!rectContainsPoint(box, x, y)) return;
+      if (!pointInBox(box, transform)) return;
       if (info.visibilityHidden || info.pointerEventsNone) return;
       if (ctx.info && ctx.info.pointerEventsNone) return;
       if (!ctx.parentElement) return;
@@ -312,6 +384,8 @@ export function hitTestDocument(input) {
     parentOrder: 0,
     info: EMPTY_STYLE_INFO,
     parentElement: null,
+    parentRawStyle: null,
+    parentTransform: null,
   };
   if (isElementNode(doc)) {
     visit(doc, rootCtx, null);
