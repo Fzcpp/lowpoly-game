@@ -63,6 +63,24 @@ function callIf(gl, method, ...args) {
   return undefined;
 }
 
+function drainGlError(gl) {
+  if (typeof gl.getError !== 'function') return 0;
+  let code = 0;
+  try {
+    code = gl.getError() || 0;
+  } catch {
+    return 0;
+  }
+  return code;
+}
+
+function assertNoGlError(gl, context) {
+  const code = drainGlError(gl);
+  if (code !== 0) {
+    throw new Error(`drawCompositeQuad: GL error 0x${code.toString(16)} during ${context}`);
+  }
+}
+
 function safeGetParameter(gl, pname) {
   if (typeof gl.getParameter !== 'function' || pname === undefined) return undefined;
   try {
@@ -789,6 +807,7 @@ export function createLayerCompositor(options = {}) {
       viewport: drawViewport.slice(),
       drawViewport,
       layerViewport: entry.layerViewport.slice(),
+      parentAttachmentSize: entry.parentAttachmentSize ? entry.parentAttachmentSize.slice() : null,
       filter: entry.filter || null,
       radii: entry.radii || [0, 0, 0, 0],
       clipPath: entry.clipPath || null,
@@ -847,21 +866,42 @@ export function createLayerCompositor(options = {}) {
         Math.floor(placement.x), Math.floor(placement.y),
         Math.max(1, Math.ceil(placement.width)), Math.max(1, Math.ceil(placement.height)),
       ];
-      // Intersect the placement with the parent frame (page coords [0, 0, frameW, frameH])
-      // before snapshotting: rotated/scaled/partially offscreen placements would otherwise
-      // hand copyTexSubImage2D/blitFramebuffer negative or overflowing source rects
-      // (INVALID_VALUE) and blend against an unwritten backdrop (fail-open). An empty
-      // intersection fails closed; otherwise the shader (u_backdropRect) samples only the
-      // valid region and texel-clamps the offscreen remainder, which is transparent
-      // backdrop colour with no visible pixels on the parent.
+      // Intersect the placement with the parent attachment before snapshotting:
+      // rotated/scaled/partially offscreen placements would otherwise hand
+      // copyTexSubImage2D/blitFramebuffer source rects outside the parent FBO
+      // (INVALID_VALUE) and blend against an unwritten backdrop (fail-open). An
+      // empty intersection fails closed; otherwise the shader (u_backdropRect)
+      // samples only the valid region and texel-clamps the offscreen remainder.
+      // The parent attachment is the root frame [0, 0, frameW, frameH] for a
+      // top-level group, but a nested group's snapshot source is the parent
+      // layer FBO: page coords map to attachment window coords through
+      // `parentViewport` (a root-sized negative-offset viewport over the
+      // parent layer's bucket-rounded attachment), i.e. winX = pv.x + pageX
+      // and winY = pv.y + pv.h - pageY must stay inside
+      // [0, 0, parentAttachW, parentAttachH]. Inverting gives the valid page
+      // region below. `beginGroup` records the parent attachment size on the
+      // entry (`parentAttachmentSize`); without a parent entry the clip falls
+      // back to the root frame.
       const frameW = entry.frameSize[0];
       const frameH = entry.frameSize[1];
-      const ix0 = Math.max(0, boundsRect[0]);
-      const iy0 = Math.max(0, boundsRect[1]);
-      const ix1 = Math.min(frameW, boundsRect[0] + boundsRect[2]);
-      const iy1 = Math.min(frameH, boundsRect[1] + boundsRect[3]);
+      let clipX0 = 0;
+      let clipY0 = 0;
+      let clipX1 = frameW;
+      let clipY1 = frameH;
+      const parentAttachmentSize = entry.parentAttachmentSize;
+      if (parentAttachmentSize) {
+        const pv = entry.parentViewport;
+        clipX0 = -pv[0];
+        clipX1 = parentAttachmentSize[0] - pv[0];
+        clipY1 = pv[1] + pv[3];
+        clipY0 = pv[1] + pv[3] - parentAttachmentSize[1];
+      }
+      const ix0 = Math.max(clipX0, boundsRect[0]);
+      const iy0 = Math.max(clipY0, boundsRect[1]);
+      const ix1 = Math.min(clipX1, boundsRect[0] + boundsRect[2]);
+      const iy1 = Math.min(clipY1, boundsRect[1] + boundsRect[3]);
       if (!(ix1 > ix0 && iy1 > iy0)) {
-        throw new Error(`drawCompositeQuad: CSS blend mode '${entry.cssBlendMode}' (group ${entry.groupId}) has no visible backdrop region; placement [${boundsRect.join(', ')}] does not intersect the parent frame ${frameW}x${frameH}`);
+        throw new Error(`drawCompositeQuad: CSS blend mode '${entry.cssBlendMode}' (group ${entry.groupId}) has no visible backdrop region; placement [${boundsRect.join(', ')}] does not intersect the parent attachment page region [${[clipX0, clipY0, clipX1, clipY1].join(', ')}]`);
       }
       const backdropRect = [ix0, iy0, ix1 - ix0, iy1 - iy0];
       const blitMask = enumOf(gl, 'COLOR_BUFFER_BIT');
@@ -872,6 +912,8 @@ export function createLayerCompositor(options = {}) {
       let backdropFrameHeight = backdropRect[3];
       params.backdropRect = backdropRect.slice();
       params.blendId = blendId;
+      drainGlError(gl);
+      let snapshotKind = null;
       try {
         if (entry.parentFramebuffer !== null && entry.parentFramebuffer !== undefined) {
           backdropHandle = fboPool.acquire({ width: backdropRect[2], height: backdropRect[3], needDepth: false });
@@ -898,6 +940,8 @@ export function createLayerCompositor(options = {}) {
               entry.parentViewport[0] + x0, srcWinY0,
               backdropRect[2], backdropRect[3],
             );
+            snapshotKind = 'copyTexSubImage2D';
+            assertNoGlError(gl, `CSS blend backdrop snapshot via copyTexSubImage2D (group ${entry.groupId})`);
             callIf(gl, 'bindTexture', textureTarget, null);
           } else {
             callIf(gl, 'bindFramebuffer', readTarget, entry.parentFramebuffer);
@@ -910,6 +954,8 @@ export function createLayerCompositor(options = {}) {
               backdropRect[2], backdropRect[3],
               blitMask, blitFilter,
             );
+            snapshotKind = 'blitFramebuffer';
+            assertNoGlError(gl, `CSS blend backdrop snapshot via blitFramebuffer (group ${entry.groupId})`);
           }
         } else {
           // Default framebuffer parent: blit the placement region into a fresh FBO.
@@ -939,6 +985,11 @@ export function createLayerCompositor(options = {}) {
             backdropRect[2], backdropRect[3],
             blitMask, blitFilter,
           );
+          snapshotKind = 'blitFramebuffer';
+          assertNoGlError(gl, `CSS blend backdrop snapshot via blitFramebuffer over the default framebuffer (group ${entry.groupId})`);
+        }
+        if (!snapshotKind) {
+          throw new Error(`drawCompositeQuad: CSS blend mode '${entry.cssBlendMode}' (group ${entry.groupId}) did not produce a backdrop snapshot`);
         }
         const program = resolveProgram();
         const drawTarget = enumOf(gl, 'DRAW_FRAMEBUFFER');
@@ -1197,6 +1248,7 @@ export function createLayerCompositor(options = {}) {
         slotId: fboHandle.slotId,
         parentFramebuffer,
         parentViewport,
+        parentAttachmentSize: parentEntry ? [parentEntry.fboHandle.width, parentEntry.fboHandle.height] : null,
         baseViewport,
         parentGroupId: parentEntry ? parentEntry.groupId : null,
         depth: stack.length + 1,

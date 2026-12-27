@@ -466,6 +466,65 @@ test('m853: nested CSS blend snapshots the parent layer FBO', () => {
   assert.deepEqual(env.errors, []);
 });
 
+test('m853-r2: nested blend group crossing the parent layer edge clips the snapshot to the parent attachment', () => {
+  const { env, pool, comp } = setup();
+  const host = makeTarget(env, 800, 600);
+  env.gl.bindFramebuffer(env.gl.DRAW_FRAMEBUFFER, host.fb);
+  env.gl.viewport(0, 0, 800, 600);
+
+  // Outer normal group [0, 0, 200, 200] rasterizes into a bucket-rounded
+  // 224x224 layer FBO addressed through a root-sized negative-offset viewport.
+  // The inner multiply group [190, 190, 40, 40] crosses the outer rect's
+  // right/bottom edges: the snapshot source must be clipped to the parent
+  // attachment viewport mapping instead of copying from outside it
+  // (INVALID_VALUE) and blending against an unwritten backdrop.
+  const outer = comp.beginGroup({ opacity: 1, bounds: [0, 0, 200, 200] });
+  assert.deepEqual([outer.width, outer.height], [224, 224], 'outer layer FBO bucket size');
+  const inner = comp.beginGroup({ opacity: 1, bounds: [190, 190, 40, 40], blendMode: 'multiply' });
+  assert.deepEqual(inner.parentViewport, [0, -400, 800, 600], 'root-sized offset viewport over the parent layer');
+  assert.deepEqual(inner.parentAttachmentSize, [224, 224], 'parent attachment size recorded on the entry');
+  env.state.copyHistory.length = 0;
+  const innerParams = comp.endGroup(inner);
+  assert.equal(innerParams.blendId, 1);
+  assert.deepEqual(innerParams.backdropRect, [190, 190, 34, 10], 'placement clipped to the parent attachment page region');
+  assert.deepEqual(innerParams.parentAttachmentSize, [224, 224]);
+  assert.equal(env.state.copyHistory.length, 1, 'in-attachment snapshot copy recorded');
+  assert.equal(env.state.copyHistory[0].readFramebuffer, outer.fboHandle.framebuffer, 'snapshot reads parent layer FBO');
+  assert.equal(env.state.copyHistory[0].srcX, 190, 'copy source x inside the parent attachment');
+  assert.equal(env.state.copyHistory[0].srcY, 0, 'copy source y inside the parent attachment');
+  assert.equal(env.state.copyHistory[0].width, 34);
+  assert.equal(env.state.copyHistory[0].height, 10);
+  assert.deepEqual(env.errors, [], 'no INVALID_VALUE from an out-of-attachment copy');
+
+  comp.endGroup(outer);
+  assert.equal(pool.getStats().inUse, 0, 'layer + backdrop handles released');
+  assert.equal(comp.getStackDepth(), 0);
+  assert.equal(env.state.framebuffers.draw, host.fb, 'host FBO restored');
+  assert.deepEqual(env.errors, []);
+});
+
+test('m853-r2: nested blend group fully outside the parent layer fails closed with state restored', () => {
+  const { env, pool, comp } = setup();
+  const host = makeTarget(env, 800, 600);
+  env.gl.bindFramebuffer(env.gl.DRAW_FRAMEBUFFER, host.fb);
+  env.gl.viewport(0, 0, 800, 600);
+
+  const outer = comp.beginGroup({ opacity: 1, bounds: [0, 0, 200, 200] });
+  const inner = comp.beginGroup({ opacity: 1, bounds: [300, 300, 40, 40], blendMode: 'multiply' });
+  env.state.copyHistory.length = 0;
+  assert.throws(() => comp.endGroup(inner), /no visible backdrop region/, 'empty intersection fails closed instead of blending against an unwritten backdrop');
+  assert.equal(env.state.copyHistory.length, 0, 'no out-of-attachment snapshot attempted');
+  assert.equal(comp.getStackDepth(), 1, 'outer group still open after the fail-closed throw');
+  assert.equal(pool.getStats().inUse, 1, 'inner layer FBO released; only the outer layer remains');
+
+  comp.endGroup(outer);
+  assert.equal(comp.getStackDepth(), 0);
+  assert.equal(pool.getStats().inUse, 0, 'outer layer released');
+  assert.equal(env.state.framebuffers.draw, host.fb, 'host FBO restored');
+  assert.deepEqual(env.state.viewport, [0, 0, 800, 600], 'host viewport restored');
+  assert.deepEqual(env.errors, [], 'no INVALID_VALUE recorded');
+});
+
 test('m853: CSS blend over the default framebuffer snapshots via blitFramebuffer', () => {
   const { env, pool, comp } = setup();
   env.gl.bindFramebuffer(env.gl.DRAW_FRAMEBUFFER, null);
