@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { el, text, layout, charMeasurer, makeStyle } from './helpers.mjs';
+import { el, text, layout, charMeasurer } from './helpers.mjs';
 import { STYLE_U32, TEXT_ALIGN, writeStyleU32 } from '../../src/air-contracts/style-contract.mjs';
 
 function rect(res, node) {
@@ -14,10 +14,27 @@ function setAlign(node, align) {
   writeStyleU32(node.record, STYLE_U32.TEXT_ALIGN, ALIGN_MAP[align]);
 }
 
+// Min-content probe via a 'min-content 1fr' grid track (M605 G2 pattern):
+// the second item's x equals the track width = widest unbreakable piece.
+function minContentOf(value) {
+  const m = charMeasurer(10, 20);
+  const t = text(value);
+  const b = el({ width: 5, height: 5 });
+  const grid = el({ display: 'grid', width: 400 }, [t, b]);
+  const root = el({ width: 400 }, [grid]);
+  const res = layout(root, {
+    measureTextRun: m,
+    getGridStyle: (n) => (n === grid ? { gridTemplateColumns: 'min-content 1fr', justifyContent: 'start' } : null),
+  });
+  return res.nodes.get(b).x;
+}
+
 // ---------------------------------------------------------------------------
-// M817-1: text-align center/right/end offsets each physical line (CSS Text 3
-// §5.1). Container declares the alignment; the engine must not leave the
-// line at x=0 (fruit-ninja eyebrow / title-en centering gap from M796).
+// M817-1/R2 (P1-1): text-align settles per PHYSICAL line. Wrapped lines of
+// unequal width must offset by their own line frame, not by one box-uniform
+// dx. Discriminating case: 'hello world foo' in 100px wraps to 50/90 lines —
+// a uniform shift (widest line at dx) leaves line 1 at 5, the correct
+// per-line centre puts it at 25.
 // ---------------------------------------------------------------------------
 
 test('text-align center: single text line is centered in the container', () => {
@@ -42,17 +59,48 @@ test('text-align right: single text line is right-aligned', () => {
   assert.equal(tb.x, 80);
 });
 
-test('text-align center: wrapped lines center per line (widest line at x=0)', () => {
-  // 'hello world' at 10px/char in a 100px box wraps to hello(50) / world(50).
-  const t = text('hello world');
+test('text-align center: unequal wrapped lines center PER LINE (P1-1)', () => {
+  // 'hello world foo' at 10px/char in 100px: line1 'hello' (50), line2
+  // 'world foo' (90). Per-line centre: [25,50] / [5,90]. A box-uniform dx
+  // (from the 90px widest extent) would give [[5,50],[5,90]].
+  const t = text('hello world foo');
   const root = el({ width: 100 }, [t]);
-  setAlign(t, 'center'); setAlign(root, 'center');
+  setAlign(root, 'center');
   const res = layout(root, { measureTextRun: charMeasurer(10, 20) });
   const tb = res.nodes.get(t);
   assert.ok(tb);
   assert.equal(tb.lines.length, 2);
-  // Each line is 50px wide -> dx = (100-50)/2 = 25.
-  assert.deepEqual(tb.lines.map((l) => [l.x, l.w]), [[25, 50], [25, 50]]);
+  assert.deepEqual(tb.lines.map((l) => [l.x, l.w]), [[25, 50], [5, 90]]);
+  // Box refit covers both shifted line frames.
+  assert.equal(tb.x, 5);
+  assert.equal(tb.w, 90);
+});
+
+test('text-align right: unequal wrapped lines right-align PER LINE (P1-1)', () => {
+  const t = text('hello world foo');
+  const root = el({ width: 100 }, [t]);
+  setAlign(root, 'right');
+  const res = layout(root, { measureTextRun: charMeasurer(10, 20) });
+  const tb = res.nodes.get(t);
+  assert.ok(tb);
+  // dx per line: line1 free 50 -> x=50; line2 free 10 -> x=10. Uniform dx
+  // from widest extent would give [[10,50],[10,90]].
+  assert.deepEqual(tb.lines.map((l) => [l.x, l.w]), [[50, 50], [10, 90]]);
+  assert.equal(tb.x, 10);
+});
+
+test('text-align justify: single-node wrapped lines stretch from line frames (P1-1)', () => {
+  // 'hello world foo' in 100px justify: non-last line1 stretches to the
+  // full 100px container width; last line2 stays 90. Pre-fix code did
+  // nothing here (no collapsedSpace items -> [[0,50],[0,90]]).
+  const t = text('hello world foo');
+  const root = el({ width: 100 }, [t]);
+  setAlign(root, 'justify');
+  const res = layout(root, { measureTextRun: charMeasurer(10, 20) });
+  const tb = res.nodes.get(t);
+  assert.ok(tb);
+  assert.deepEqual(tb.lines.map((l) => [l.x, l.w]), [[0, 100], [0, 90]]);
+  assert.equal(tb.w, 100);
 });
 
 test('text-align center: inline-block + text line centers the whole line', () => {
@@ -93,45 +141,51 @@ test('text-align center: host-aligned line box passes through (no double offset)
 });
 
 // ---------------------------------------------------------------------------
-// M817-2: kinsoku word-boundary attachment in the fallback wrapper.
-// A Latin word ending in a prohibit-start character must not split from the
-// following word at the space (fruit-ninja 'FRUIT NINJA · 一刀两断' broke
-// after '·' in AIR while Chrome kept one line).
+// M817-2/R2 (P1-2): kinsoku attachment, correct direction only.
+// - A word STARTING with a prohibit-start/end char merges LEFT (space
+//   included): 'AB · CD' piece 'AB ·'; 'bar (foo' piece 'bar (foo'.
+// - A word ENDING with a prohibit-start char does NOT absorb the next
+//   word: 'hello. world' breaks legally at the space (min-content 60 =
+//   'hello.', not the merged 120).
+// - U+00B7 (fruit-ninja separator) is in FALLBACK_PROHIBIT_START.
 // ---------------------------------------------------------------------------
 
-test('kinsoku: word ending in prohibit-start char does not split after the space', () => {
-  // 'AB·CD' : '·' is FALLBACK_PROHIBIT_START. Without attachment the fallback
-  // wrapper would break between 'AB·' and 'CD' at a narrow width.
+test('kinsoku P1-2: word ending in prohibit-start breaks legally at the space', () => {
+  // 'hello. world' at 60px: clean break -> [60,50]. The removed pass-1
+  // merge inflated this to a hard-split [60,60] and min-content 120.
+  const t = text('hello. world');
+  const root = el({ width: 60 }, [t]);
+  const res = layout(root, { measureTextRun: charMeasurer(10, 20) });
+  const tb = res.nodes.get(t);
+  assert.ok(tb);
+  assert.deepEqual(tb.lines.map((l) => l.w), [60, 50]);
+  assert.equal(minContentOf('hello. world'), 60);
+});
+
+test('kinsoku P1-2: middot-starting word merges left (U+00B7, fruit-ninja separator)', () => {
+  // '·' starts a word here, so it (with its preceding space) merges into
+  // 'AB' -> unbreakable piece 'AB ·' (40px). Min-content must be 40, not
+  // 20 ('AB' and '·' as separate pieces). Without the merge, min-content
+  // is 20 and the wrapper can strand '·' at a line start.
+  assert.equal(minContentOf('AB · CD'), 40);
+});
+
+test('kinsoku P1-2: middot-glued word keeps piece together when wrapping', () => {
+  // 'AB· CD': 'AB·' is one word (30px); it must not leave a dangling
+  // piece behind. At width 30 the piece fits exactly on line 1.
   const t = text('AB· CD');
   const root = el({ width: 30 }, [t]);
   const res = layout(root, { measureTextRun: charMeasurer(10, 20) });
   const tb = res.nodes.get(t);
   assert.ok(tb);
-  // 'AB· CD' = 6 chars * 10 = 60px. At width 30 the unbroken piece
-  // 'AB· CD' (60) exceeds the line, so hard-split fills 30/line. The
-  // kinsoku piece must keep 'AB· CD' together before hard-splitting, so
-  // line 1 is 'AB·' (30) not 'AB· ' with a trailing break after '·'.
-  assert.equal(tb.lines.length, 2);
-  assert.equal(tb.lines[0].w, 30);
+  assert.deepEqual(tb.lines.map((l) => l.w), [30, 20]);
 });
 
-test('kinsoku: word starting with prohibit-end char merges with previous word', () => {
-  // '(foo' starts with '(' (FALLBACK_PROHIBIT_END); min-content must treat
-  // 'bar (foo' pieces so that '(foo' is not a standalone break point.
-  // At width 40: 'bar' (30) fits line 1; '(foo' (40) would be line 2 alone
-  // only if split — with attachment the piece is 'bar (foo' (80) > 40 and
-  // hard-splits as 'bar ' / '(foo' is NOT produced; instead the wrapper
-  // packs 'bar' then hard-splits the merged piece from its start.
-  const t = text('bar (foo');
-  const root = el({ width: 40 }, [t]);
-  const res = layout(root, { measureTextRun: charMeasurer(10, 20) });
-  const tb = res.nodes.get(t);
-  assert.ok(tb);
-  // No line may be exactly '(foo' starting a fresh line as a standalone
-  // unbreakable piece pushed by a space break: line 1 must not end with a
-  // dangling space-break before '('.
-  assert.ok(tb.lines.length >= 2);
-  assert.ok(tb.lines[0].w <= 40);
+test('kinsoku P1-2: prohibit-end-starting word merges left', () => {
+  // '(foo' starts with '(' (FALLBACK_PROHIBIT_END): piece is 'bar (foo'
+  // (80px). Min-content must be 80, not 40 ('(foo' alone). Deleting the
+  // merge drops this to 40.
+  assert.equal(minContentOf('bar (foo baz'), 80);
 });
 
 test('kinsoku: plain words still break at spaces (attachment is narrow)', () => {
@@ -142,6 +196,7 @@ test('kinsoku: plain words still break at spaces (attachment is narrow)', () => 
   assert.ok(tb);
   assert.equal(tb.lines.length, 2);
   assert.deepEqual(tb.lines.map((l) => l.w), [50, 50]);
+  assert.equal(minContentOf('hello world'), 50);
 });
 
 // ---------------------------------------------------------------------------
