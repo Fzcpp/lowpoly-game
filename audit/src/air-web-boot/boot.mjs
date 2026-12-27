@@ -143,8 +143,8 @@
  *     of currently connected images) and SVG registry resources into `handle.resourceMap` after
  *     assembly creation/ready and on every media settle / frame. Boot tracks which keys it owns
  *     by kind: stale SVG keys dropped by the registry and document-image keys whose `<img src>`
- *     left the DOM are pruned from the runtime map (the same src returning later reuses the
- *     cached resource / texture page).
+ *     left the DOM are pruned from the runtime map (the cached resource object is reused if
+ *     the src returns, but its texture page was released on prune (M610) and re-uploads).
  *     When the assembly exposes its texture pipeline (`handle.textureManager.createImageTexture`),
  *     each synced resource is uploaded there as an RGBA8 image texture on an allocated page id
  *     above the descriptor range and its `textureRef` / `page` are stamped onto the resource
@@ -204,6 +204,8 @@
  * `frames.sharedGlFrames` (and `frames.sharedGlPresentedFrames` = presenter presents +
  * shared-context frames) and flushes the shared context once; the canvas2d presenter counters
  * (`uploadedFrames` / `presentedFrames`) intentionally stay zero in `webgl2-3d` (M609).
+ * `presentCalls` counts every present attempt (hook/drawFn/renderer/built-in, M626);
+ * `presentedFrames` counts successes only and throwing attempts count into `presentErrors`.
  *
  * Pure JS: zero Node imports, no ambient host globals (window/document/fetch/globalThis are
  * reached only through the injected env/options/deps), no eval / Function constructor.
@@ -1453,6 +1455,16 @@ export function createAirGameBoot(input = {}) {
     return resource;
   }
 
+  // A resource that was uploaded (prepareResourceForRuntime stamped it) but whose key
+  // insertion lost to a caller/assembly entry, a kind mismatch, or a set race keeps a live
+  // boot page with zero synced keys; no prune loop visits it. Release the page when it is
+  // not referenced by any synced key (M626).
+  function releaseUnsyncedBootResource(resource) {
+    if (!resource || (typeof resource !== 'object' && typeof resource !== 'function')) return;
+    if (bootResourceKeyRefs.has(resource)) return;
+    releaseBootTexturePage(resource);
+  }
+
   function insertOwnedResource(target, key, resource, kind) {
     if (!target || typeof key !== 'string' || key === '' || !resource) return false;
     const ownedKind = ownedResourceKinds.get(key);
@@ -1463,10 +1475,16 @@ export function createAirGameBoot(input = {}) {
       // 'doc-alias') share ownership: a <base href> change can move an <img src> into or out of
       // a descriptor's resolved URL, and the key must follow that transition (same or different
       // resource object) instead of keeping the stale binding.
-      if (!owned) return false;
+      if (!owned) {
+        releaseUnsyncedBootResource(resource);
+        return false;
+      }
       const ownedIsDoc = ownedKind === 'doc' || ownedKind === 'doc-alias';
       const nextIsDoc = kind === 'doc' || kind === 'doc-alias';
-      if (ownedKind !== kind && !(ownedIsDoc && nextIsDoc)) return false;
+      if (ownedKind !== kind && !(ownedIsDoc && nextIsDoc)) {
+        releaseUnsyncedBootResource(resource);
+        return false;
+      }
       if (syncedResources.get(key) === resource) {
         ownedResourceKinds.set(key, kind);
         return false;
@@ -1477,7 +1495,10 @@ export function createAirGameBoot(input = {}) {
       // last synced key goes away (M610 pool release on replacement).
       if (previousResource && previousResource !== resource) releaseBootResourceKey(previousResource);
     }
-    if (!resourceTargetSetIfAbsent(target, key, resource)) return false;
+    if (!resourceTargetSetIfAbsent(target, key, resource)) {
+      releaseUnsyncedBootResource(resource);
+      return false;
+    }
     const replaced = owned && syncedResources.get(key) !== resource;
     ownedResourceKinds.set(key, kind);
     syncedResources.set(key, resource);
@@ -1501,6 +1522,9 @@ export function createAirGameBoot(input = {}) {
   // by another owner before reuse; a re-bound page is retired, never handed out),
   // then fresh pages from the high-water counter with the original live-set +
   // pipeline probing. Total probing stays linear in pages ever minted.
+  // Returns { page, reused } where reused marks a verified-free pooled page;
+  // the caller counts the reuse only once the upload actually stamps the page
+  // (a failed createImageTexture returns the page to the stack uncounted, M626).
   function allocateBootTexturePage() {
     const pipeline = handle && handle.textureManager ? handle.textureManager : null;
     while (bootTexturePageFree.length > 0) {
@@ -1510,8 +1534,7 @@ export function createAirGameBoot(input = {}) {
         bootTexturePageRetired.add(page);
         continue;
       }
-      bootTexturePageReusesTotal += 1;
-      return page;
+      return { page, reused: true };
     }
     if (bootTexturePageNext === 0) bootTexturePageNext = IMAGE_PAGE_BASE + 0x10000;
     for (let guard = 0; guard < 0x10000; guard += 1) {
@@ -1519,9 +1542,9 @@ export function createAirGameBoot(input = {}) {
       bootTexturePageNext += 1;
       if (bootTexturePages.has(page) || bootTexturePageRetired.has(page)) continue;
       if (bootPipelineTextureBound(pipeline, page)) continue;
-      return page;
+      return { page, reused: false };
     }
-    return 0;
+    return { page: 0, reused: false };
   }
 
   // Track one synced runtime key referencing a resource (raw src + resolved alias
@@ -1624,7 +1647,8 @@ export function createAirGameBoot(input = {}) {
       lastTextureError = 'invalid image dimensions for texture upload';
       return false;
     }
-    const page = allocateBootTexturePage();
+    const allocated = allocateBootTexturePage();
+    const page = allocated.page;
     if (!page) {
       textureFailedResources.add(resource);
       textureFailuresTotal += 1;
@@ -1656,6 +1680,7 @@ export function createAirGameBoot(input = {}) {
     resource.page = page;
     bootTexturePages.add(page);
     bootTexturePageOwners.set(page, resource);
+    if (allocated.reused === true) bootTexturePageReusesTotal += 1;
     textureUploadsTotal += 1;
     return true;
   }
@@ -1905,10 +1930,12 @@ export function createAirGameBoot(input = {}) {
     return docPending + svgEnsurePromises.size;
   }
 
-  function buildMediaSnapshot() {
-    const loaderStats = docImageLoader && typeof docImageLoader.getStats === 'function'
-      ? docImageLoader.getStats()
-      : { loadCalls: 0, decoded: 0, failed: 0, pending: 0, fetchCalls: 0, decodeCalls: 0, dataUrlCalls: 0 };
+  function buildMediaSnapshot(loaderStatsOverride) {
+    const loaderStats = loaderStatsOverride && typeof loaderStatsOverride === 'object'
+      ? loaderStatsOverride
+      : (!mediaDisposed && docImageLoader && typeof docImageLoader.getStats === 'function'
+        ? docImageLoader.getStats()
+        : { loadCalls: 0, decoded: 0, failed: 0, pending: 0, fetchCalls: 0, decodeCalls: 0, dataUrlCalls: 0 });
     let svgEntries = 0;
     let svgReady = 0;
     let svgPending = 0;
@@ -2264,8 +2291,10 @@ export function createAirGameBoot(input = {}) {
       : (typeof deps.present === 'function' ? deps.present : null);
     const info = ctx.info;
     if (hook) {
-      const result = hook(ctx);
+      // M626: count the attempt before invoking so a throwing hook still
+      // registers a call; presentWithIsolation records the error.
       stats.presentCalls += 1;
+      const result = hook(ctx);
       stats.presentedFrames += 1;
       return { presented: true, via: 'hook', result };
     }
@@ -2274,6 +2303,7 @@ export function createAirGameBoot(input = {}) {
       ? options.drawGameTexture
       : (typeof deps.drawGameTexture === 'function' ? deps.drawGameTexture : null);
     if (drawFn && ready) {
+      stats.presentCalls += 1;
       const result = presenter.draw({
         drawFn,
         renderer: handle ? handle.renderer : null,
@@ -2281,18 +2311,17 @@ export function createAirGameBoot(input = {}) {
         uvRect: options.presentUvRect,
         timestamp,
       });
-      stats.presentCalls += 1;
       stats.presentedFrames += 1;
       return { presented: true, via: 'drawFn', result };
     }
     const renderer = handle ? handle.renderer : null;
     if (ready && renderer && (typeof renderer.drawTextureQuad === 'function' || typeof renderer.compositeLayer === 'function')) {
+      stats.presentCalls += 1;
       const result = presenter.draw({
         renderer,
         rect: options.presentRect,
         uvRect: options.presentUvRect,
       });
-      stats.presentCalls += 1;
       stats.presentedFrames += 1;
       return { presented: true, via: 'renderer', result };
     }
@@ -2302,8 +2331,8 @@ export function createAirGameBoot(input = {}) {
     // custom presenters without built-in draw and frames without presenter/GL keep the
     // presentSkipped accounting below.
     if (ready && ctx.gl && presenterHasBuiltInDraw()) {
-      const result = presenter.draw(ctx);
       stats.presentCalls += 1;
+      const result = presenter.draw(ctx);
       stats.presentedFrames += 1;
       return { presented: true, via: 'builtIn', result };
     }
@@ -2324,15 +2353,29 @@ export function createAirGameBoot(input = {}) {
       ? extra.drawFn
       : (typeof options.drawGameTexture === 'function' ? options.drawGameTexture : null);
     const renderer = handle ? handle.renderer : null;
+    // M626: count the attempt up front; a throwing draw counts as a call and
+    // an error (never a presented frame) and still propagates to the caller.
     if (drawFn) {
-      const result = presenter.draw({ drawFn, renderer, rect: extra.rect || options.presentRect, uvRect: extra.uvRect || options.presentUvRect, timestamp: extra.timestamp });
       stats.presentCalls += 1;
+      let result;
+      try {
+        result = presenter.draw({ drawFn, renderer, rect: extra.rect || options.presentRect, uvRect: extra.uvRect || options.presentUvRect, timestamp: extra.timestamp });
+      } catch (err) {
+        stats.presentErrors += 1;
+        throw err;
+      }
       stats.presentedFrames += 1;
       return { presented: true, via: 'drawFn', result };
     }
     if (renderer && (typeof renderer.drawTextureQuad === 'function' || typeof renderer.compositeLayer === 'function')) {
-      const result = presenter.draw({ renderer, rect: extra.rect || options.presentRect, uvRect: extra.uvRect || options.presentUvRect });
       stats.presentCalls += 1;
+      let result;
+      try {
+        result = presenter.draw({ renderer, rect: extra.rect || options.presentRect, uvRect: extra.uvRect || options.presentUvRect });
+      } catch (err) {
+        stats.presentErrors += 1;
+        throw err;
+      }
       stats.presentedFrames += 1;
       return { presented: true, via: 'renderer', result };
     }
@@ -2738,6 +2781,12 @@ export function createAirGameBoot(input = {}) {
       lastMediaSnapshot = buildMediaSnapshot();
       boot.imageResources = lastMediaSnapshot;
     }
+    // M626: capture loader stats before the media gate closes above would zero
+    // them; the pool teardown below rebuilds the snapshot so post-dispose
+    // diagnostics report the torn-down (zero) pool state, not the live one.
+    const preDisposeLoaderStats = docImageLoader && typeof docImageLoader.getStats === 'function'
+      ? docImageLoader.getStats()
+      : null;
     mediaDisposed = true;
     svgEnsurePromises = new Map();
     svgEnsureRejected.clear();
@@ -2747,6 +2796,7 @@ export function createAirGameBoot(input = {}) {
     liveDocImageSrcs = new Set();
     ownedResourceKinds.clear();
     syncedResources.clear();
+    docImageResourceCache.clear();
     invalidateMediaBaseUrlCache();
     releaseAllBootTexturePages();
     bootTexturePageNext = 0;
@@ -2755,6 +2805,13 @@ export function createAirGameBoot(input = {}) {
     bootTexturePageFree.length = 0;
     bootTexturePageRetired.clear();
     bootTexturePageReusesTotal = 0;
+    // M626: rebuild the final snapshot after pool teardown (with the loader
+    // stats captured above) so post-dispose diagnostics report zero pool
+    // state instead of the pre-dispose live counts.
+    if (preDisposeLoaderStats) {
+      lastMediaSnapshot = buildMediaSnapshot(preDisposeLoaderStats);
+      boot.imageResources = lastMediaSnapshot;
+    }
     if (docImageLoader) {
       const loader = docImageLoader;
       docImageLoader = null;
