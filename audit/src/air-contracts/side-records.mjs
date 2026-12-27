@@ -35,6 +35,19 @@
  *   （`oblique <angle>` 归一化为 'oblique'，默认 'normal'，可继承）。
  *   本契约按 FONT_STYLE_KEYWORDS 枚举校验（M620 补齐，此前漏声明导致真实
  *   resolver 输出在 strict 模式下被拒）。
+ * - whiteSpace / wordBreak / overflowWrap（BoxExtras 字段，M819）：resolver
+ *   getBoxExtras 恒发（非 null 记录内始终存在）的规范关键字（白空格形按
+ *   WHITE_SPACE_KEYWORDS，含 break-spaces；wordBreak 按 WORD_BREAK_KEYWORDS；
+ *   overflowWrap 按 OVERFLOW_WRAP_KEYWORDS，word-wrap 已在生产方折叠至此槽）。
+ *   本契约按三枚举逐字段校验（漏声明曾导致真实 resolver 输出在 strict 模式
+ *   下被拒）。normalizeBoxExtras 当前丢弃三者，缺席合法。
+ * - boxShadow / textShadow（BoxExtras 字段，M819）：resolver getBoxExtras
+ *   仅在非空 effective 时交付 parseShadowList 图层数组
+ *   （{ offsetX, offsetY, blur, spread, color:{r,g,b,a}, inset }）。本契约
+ *   声明为加性槽位并按图层形校验（四几何有限数、blur 非负、color 四通道
+ *   0..1、inset 布尔、strict 下闭合形状），与 textStroke/color 同型；生产方
+ *   图层恒发完整六字段，契约对缺失几何/颜色按 textStroke 缺省回退同型容忍。
+ *   normalizeBoxExtras 当前丢弃两者，缺席合法。
  * - animation / transition（结构化记录）：现行生产方不产出结构化记录；本契约
  *   用 validateAnimationRecord / validateTransitionRecord 固化两份结构化默认形
  *   （ANIMATION_DEFAULT / TRANSITION_DEFAULT）供后续加性槽位使用，不把结构化
@@ -125,12 +138,17 @@ export const TEXT_STROKE_COLOR_FIELDS = Object.freeze(['r', 'g', 'b', 'a']);
 export const ANIMATION_FIELDS = Object.freeze(['name', 'duration', 'delay', 'timingFunction', 'iterationCount', 'direction', 'fillMode', 'playState']);
 export const TRANSITION_FIELDS = Object.freeze(['property', 'duration', 'delay', 'timingFunction']);
 export const FONT_STYLE_KEYWORDS = Object.freeze(['normal', 'italic', 'oblique']);
+export const WHITE_SPACE_KEYWORDS = Object.freeze(['normal', 'nowrap', 'pre', 'pre-wrap', 'pre-line', 'break-spaces']);
+export const WORD_BREAK_KEYWORDS = Object.freeze(['normal', 'break-all', 'keep-all', 'break-word']);
+export const OVERFLOW_WRAP_KEYWORDS = Object.freeze(['normal', 'break-word', 'anywhere']);
+export const SHADOW_LAYER_FIELDS = Object.freeze(['offsetX', 'offsetY', 'blur', 'spread', 'color', 'inset']);
+export const SHADOW_LAYER_COLOR_FIELDS = Object.freeze(['r', 'g', 'b', 'a']);
 export const OBJECT_FIT_KEYWORDS = Object.freeze(['fill', 'contain', 'cover', 'none', 'scale-down']);
 export const FONT_VARIANT_NUMERIC_KEYWORDS = Object.freeze([
   'normal', 'lining-nums', 'oldstyle-nums', 'proportional-nums', 'tabular-nums',
   'diagonal-fractions', 'stacked-fractions', 'ordinal', 'slashed-zero',
 ]);
-export const BOX_EXTRAS_FIELDS = Object.freeze(['objectFit', 'objectPosition', 'clipPath', 'resolvedClipPath', 'clipBox', 'filter', 'backdropFilter', 'fontVariantNumeric', 'fontStyle', 'animation', 'transition', 'backgroundClip', 'textFillColor', 'textStroke', 'backgroundLayers']);
+export const BOX_EXTRAS_FIELDS = Object.freeze(['objectFit', 'objectPosition', 'clipPath', 'resolvedClipPath', 'clipBox', 'filter', 'backdropFilter', 'fontVariantNumeric', 'fontStyle', 'whiteSpace', 'wordBreak', 'overflowWrap', 'boxShadow', 'textShadow', 'animation', 'transition', 'backgroundClip', 'textFillColor', 'textStroke', 'backgroundLayers']);
 export const BACKGROUND_CLIP_KEYWORDS = Object.freeze(['border-box', 'padding-box', 'content-box', 'text']);
 export const TRANSFORM_ORIGIN_BOX_EXTRAS_FIELD = 'transformOrigin';
 export const TRANSFORM_ORIGIN_FIELDS = Object.freeze(['x', 'y']);
@@ -251,6 +269,7 @@ const FILTER_URL_FIELDS = Object.freeze(['type', 'url']);
 const FILTER_DROP_SHADOW_FIELDS = Object.freeze(['type', 'offsetX', 'offsetY', 'blur', 'color']);
 const MAX_FILTER_FUNCTIONS = 4096;
 const MAX_FONT_VARIANT_NUMERIC_TOKENS = 4096;
+const MAX_BOX_EXTRAS_SHADOW_LAYERS = 4096;
 const READ_FAILED = Symbol('read-failed');
 const OBJECT_PROTO = Object.prototype;
 
@@ -818,6 +837,82 @@ function boxExtrasOriginZError(zRes) {
     return `boxExtras.transformOrigin.z must be a length token string or null, got ${describeValue(zRes.value)}`;
   }
   return null;
+}
+
+function validateShadowLayerColorInner(color, label, errors, strict) {
+  if (!isPlainRecord(color)) {
+    errors.push(`${label} must be a plain { r, g, b, a } color, got ${describeValue(color)}`);
+    return;
+  }
+  checkUnknownFields(color, SHADOW_LAYER_COLOR_FIELDS, label, strict, errors);
+  for (const channel of SHADOW_LAYER_COLOR_FIELDS) {
+    const r = safeGet(color, channel);
+    if (!r.ok) {
+      errors.push(`${label}.${channel} could not be read`);
+    } else if (r.value !== undefined && (!isFiniteNumber(r.value) || r.value < 0 || r.value > 1)) {
+      errors.push(`${label}.${channel} must be a finite number in [0, 1], got ${describeValue(r.value)}`);
+    }
+  }
+}
+
+function validateShadowLayerInner(layer, label, errors, strict) {
+  if (!isPlainRecord(layer)) {
+    errors.push(`${label} must be a plain parseShadowList layer object, got ${describeValue(layer)}`);
+    return;
+  }
+  checkUnknownFields(layer, SHADOW_LAYER_FIELDS, label, strict, errors);
+  for (const field of ['offsetX', 'offsetY', 'spread']) {
+    const r = safeGet(layer, field);
+    if (!r.ok) {
+      errors.push(`${label}.${field} could not be read`);
+    } else if (r.value !== undefined && !isFiniteNumber(r.value)) {
+      errors.push(`${label}.${field} must be a finite number (px), got ${describeValue(r.value)}`);
+    }
+  }
+  const blur = safeGet(layer, 'blur');
+  if (!blur.ok) {
+    errors.push(`${label}.blur could not be read`);
+  } else if (blur.value !== undefined && !isNonNegativeFinite(blur.value)) {
+    errors.push(`${label}.blur must be a finite non-negative number (px), got ${describeValue(blur.value)}`);
+  }
+  const color = safeGet(layer, 'color');
+  if (!color.ok) {
+    errors.push(`${label}.color could not be read`);
+  } else if (color.value !== undefined && color.value !== null) {
+    validateShadowLayerColorInner(color.value, `${label}.color`, errors, strict);
+  }
+  const inset = safeGet(layer, 'inset');
+  if (!inset.ok) {
+    errors.push(`${label}.inset could not be read`);
+  } else if (inset.value !== undefined && typeof inset.value !== 'boolean') {
+    errors.push(`${label}.inset must be a boolean, got ${describeValue(inset.value)}`);
+  }
+}
+
+function validateShadowLayersFieldInner(value, label, errors, strict) {
+  if (value === null || value === undefined) return;
+  if (!safeIsArray(value)) {
+    errors.push(`${label} must be an array of parseShadowList layers or null, got ${describeValue(value)}`);
+    return;
+  }
+  const lengthRes = safeGet(value, 'length');
+  const length = lengthRes.ok && Number.isInteger(lengthRes.value) && lengthRes.value >= 0 ? lengthRes.value : -1;
+  if (length < 0) {
+    errors.push(`${label} length could not be read`);
+    return;
+  }
+  if (length > MAX_BOX_EXTRAS_SHADOW_LAYERS) {
+    errors.push(`${label} has ${length} entries, exceeding the supported limit ${MAX_BOX_EXTRAS_SHADOW_LAYERS}`);
+    return;
+  }
+  for (let i = 0; i < length; i += 1) {
+    const entry = safeGet(value, i);
+    if (!entry.ok) {
+      errors.push(`${label}[${i}] could not be read`);
+      continue;
+    }
+    validateShadowLayerInner(entry.value, `${label}[${i}]`, errors, strict);
+  }
 }
 
 /**
@@ -1957,6 +2052,32 @@ function validateBoxExtrasInner(record, strict) {
       errors.push(`boxExtras.fontStyle must be one of ${FONT_STYLE_KEYWORDS.join('|')} (resolver-normalized), got ${describeValue(fontStyle.value)}`);
     }
   }
+  // M819 typography trio: resolver always emits normalized keywords on
+  // non-null records; null/absent stays the undeclared form (normalizeBoxExtras
+  // drops the three), and validateSideRecordContracts' canonical checks pin
+  // the declaration so dropping a field from BOX_EXTRAS_FIELDS turns red.
+  for (const [field, keywords] of [
+    ['whiteSpace', WHITE_SPACE_KEYWORDS],
+    ['wordBreak', WORD_BREAK_KEYWORDS],
+    ['overflowWrap', OVERFLOW_WRAP_KEYWORDS],
+  ]) {
+    const keywordField = safeGet(record, field);
+    if (!keywordField.ok) {
+      errors.push(`boxExtras.${field} could not be read`);
+    } else if (keywordField.value !== undefined && keywordField.value !== null) {
+      if (typeof keywordField.value !== 'string' || !keywords.includes(keywordField.value)) {
+        errors.push(`boxExtras.${field} must be one of ${keywords.join('|')} (resolver-normalized), got ${describeValue(keywordField.value)}`);
+      }
+    }
+  }
+  for (const field of ['boxShadow', 'textShadow']) {
+    const shadowField = safeGet(record, field);
+    if (!shadowField.ok) {
+      errors.push(`boxExtras.${field} could not be read`);
+    } else {
+      validateShadowLayersFieldInner(shadowField.value, `boxExtras.${field}`, errors, strict);
+    }
+  }
   const backgroundClip = safeGet(record, 'backgroundClip');
   if (!backgroundClip.ok) {
     errors.push('boxExtras.backgroundClip could not be read');
@@ -2138,6 +2259,11 @@ function validateBackgroundLayersInner(layers) {
  * url 层须带非空 url；conic 元数据本身合法。fontStyle 按
  * FONT_STYLE_KEYWORDS 枚举校验（resolver 恒发的规范输出，null/缺席视为
  * 未声明；注意 normalizeBoxExtras 当前丢弃 fontStyle，缺席合法）。
+ * whiteSpace / wordBreak / overflowWrap 同按各自枚举逐字段校验
+ * （WHITE_SPACE_KEYWORDS / WORD_BREAK_KEYWORDS / OVERFLOW_WRAP_KEYWORDS，
+ * M819；normalizeBoxExtras 当前丢弃三者，缺席合法）。boxShadow /
+ * textShadow（M819）仅在非空 effective 时出现，按 parseShadowList 图层
+ * 数组校验（缺失几何/颜色按回退容忍，strict 下闭合形状）。
  * transformOrigin 是加性槽位名（不在 BOX_EXTRAS_FIELDS 内），出现时同时
  * 接受 resolver 的标记形 `{ x, y, z }` 与像素形 `{ x, y }`。
  * strict 模式下未知字段（含与 BOX_EXTRAS_FIELDS 分离的 transformOrigin 槽）
@@ -2640,5 +2766,47 @@ export function validateFontVariantNumericRecord(value, options) {
     return { ok: errors.length === 0, errors };
   } catch {
     return { ok: false, errors: ['fontVariantNumeric: hostile input could not be validated'] };
+  }
+}
+
+/**
+ * Validate one parseShadowList layer (M819): `{ offsetX, offsetY, blur,
+ * spread, color: {r,g,b,a}, inset }` with finite geometry, non-negative
+ * blur, 0..1 color channels and a boolean inset flag. Missing fields fall
+ * back the way the producer's currentColor/geometry defaults do; strict
+ * mode closes the layer and color shapes. null/undefined passes. Never throws.
+ *
+ * @param {*} record
+ * @param {{ strict?: boolean }} [options]
+ * @returns {{ ok: boolean, errors: string[] }}
+ */
+export function validateShadowLayerRecord(record, options) {
+  try {
+    const errors = [];
+    if (record !== null && record !== undefined) {
+      validateShadowLayerInner(record, 'shadowLayer', errors, readStrict(options));
+    }
+    return { ok: errors.length === 0, errors };
+  } catch {
+    return { ok: false, errors: ['shadowLayer: hostile input could not be validated'] };
+  }
+}
+
+/**
+ * Validate a parseShadowList layer array (M819): `boxShadow` / `textShadow`
+ * BoxExtras values, emitted only when non-empty effective.
+ * null/undefined means no shadows and passes. Never throws.
+ *
+ * @param {*} layers
+ * @param {{ strict?: boolean }} [options]
+ * @returns {{ ok: boolean, errors: string[] }}
+ */
+export function validateShadowLayersRecord(layers, options) {
+  try {
+    const errors = [];
+    validateShadowLayersFieldInner(layers, 'shadowLayers', errors, readStrict(options));
+    return { ok: errors.length === 0, errors };
+  } catch {
+    return { ok: false, errors: ['shadowLayers: hostile input could not be validated'] };
   }
 }
