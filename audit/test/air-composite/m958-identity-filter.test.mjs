@@ -366,7 +366,11 @@ test('m958: url()/unsupported mirror with blur:0 stays fail-closed skipped (neve
   assert.equal(env.state.copyHistory.length, 0);
   assert.equal(acquireSizes.length, 0, 'ZERO FBO acquired for fail-closed url items');
 
-  // Supported bare mirror with needsOffscreenPass:false and blur:0 IS identity.
+  // Supported bare mirror with needsOffscreenPass:false and blur:0 IS identity
+  // at the pass level (the degraded mirror path). As a pure plan it carries no
+  // colour/texture draw form, so the helper's item-form guard returns false —
+  // the pass gates mirrors by their declared support/alpha/blur fields instead
+  // (see the `source === null` bypass in resolveItemFilter).
   const okMirror = {
     nodeId: 22,
     itemIndex: 1,
@@ -379,7 +383,7 @@ test('m958: url()/unsupported mirror with blur:0 stays fail-closed skipped (neve
     supported: true,
     needsOffscreenPass: false,
   };
-  assert.equal(isIdentityFilterPlan(okMirror), true);
+  assert.equal(isIdentityFilterPlan(okMirror), false, 'colour-less bare mirror is not a provable direct-draw identity as a pure plan');
   const okRes = pass.composite({ viewport: VIEWPORT, plan: { filters: [okMirror] } });
   assert.equal(okRes.ok, true);
   assert.equal(okRes.identityCount, 1);
@@ -544,6 +548,238 @@ test('m958: group filter fast path preserves explicit isolation, blend mode and 
     assert.equal(pool.getStats().inUse, 0, 'unsupported group filter throws before any FBO acquire');
     assert.deepEqual(env.errors, []);
   }
+});
+
+test('m958-r2 (P1): string-form url() filter stays fail-closed skipped end-to-end (never identity pass-through)', () => {
+  const { env, pool, acquireSizes } = setup();
+  const pass = createElementFilterPass({ gl: env.gl, fboPool: pool });
+
+  // The exact reviewer probe: CSS-string `filter` form (no filterState seat).
+  for (const cssFilter of ['url(#f) blur(0) brightness(1)', 'url(#f)', 'frobnicate(2) blur(0)']) {
+    const item = {
+      kind: RENDER_KIND.LAYER_QUAD,
+      role: 'filter',
+      filter: cssFilter,
+      opacity: 1,
+      bounds: [100, 50, 80, 40],
+      rect: [100, 50, 80, 40],
+      radius: [0, 0, 0, 0],
+      matrix: [1, 0, 0, 1, 0, 0],
+      color: [1, 1, 1, 1],
+    };
+    assert.equal(isIdentityFilterPlan(item), false, `helper rejects string filter: ${cssFilter}`);
+    assert.equal(isIdentityFilterDescriptor(cssFilter), false, `descriptor rejects: ${cssFilter}`);
+    const geo = computeElementFilterRegion(item, { viewport: [0, 0, 320, 240] });
+    assert.equal(geo.identityFilter, false, `geo.identityFilter false for ${cssFilter}`);
+    assert.equal(geo.blocked, true, `geo.blocked true for ${cssFilter}`);
+    assert.equal(geo.skipped, true, `geo.skipped for ${cssFilter}`);
+    assert.equal(geo.reason, ELEMENT_FILTER_SKIP_REASONS.UNSUPPORTED_FILTER, `geo.reason for ${cssFilter}`);
+    assert.equal(geo.supported, false, `geo.supported false for ${cssFilter}`);
+    assert.ok(geo.unsupported.length > 0, `geo.unsupported seeded for ${cssFilter}`);
+  }
+
+  const item = {
+    kind: RENDER_KIND.LAYER_QUAD,
+    role: 'filter',
+    filter: 'url(#f) blur(0) brightness(1)',
+    opacity: 1,
+    bounds: [100, 50, 80, 40],
+    rect: [100, 50, 80, 40],
+    radius: [0, 0, 0, 0],
+    matrix: [1, 0, 0, 1, 0, 0],
+    color: [1, 1, 1, 1],
+  };
+  const res = pass.composite({ viewport: VIEWPORT, plan: { items: [item] } });
+  assert.equal(res.ok, true);
+  assert.equal(res.identityCount, 0, 'string url() never counted as identity');
+  assert.equal(res.appliedCount, 0, 'string url() never painted');
+  assert.equal(res.skippedCount, 1);
+  assert.equal(res.items[0].identity, false);
+  assert.equal(res.items[0].skipped, true);
+  assert.equal(res.items[0].reason, ELEMENT_FILTER_SKIP_REASONS.UNSUPPORTED_FILTER);
+  assert.equal(res.items[0].unsupportedFilter, true);
+  assert.equal(env.state.drawHistory.length, 0, 'ZERO draws for string url() item');
+  assert.equal(env.state.copyHistory.length, 0, 'ZERO snapshot copies');
+  assert.equal(env.state.blitHistory.length, 0, 'ZERO blits');
+  assert.equal(acquireSizes.length, 0, 'ZERO FBO acquires');
+
+  // The pre-draw snapshot gate also rejects it: a real snapshot is taken and
+  // present() still skips the item (never identityFastPath).
+  const snap = pass.snapshot({ viewport: VIEWPORT, filterItems: [item] });
+  assert.equal(snap.ok, true);
+  assert.equal(snap.identityFastPath, undefined, 'snapshot() is not the identity fast path for url() string items');
+  assert.notEqual(snap.identityFastPath, true);
+  assert.equal(snap.snapshotFlushed, true, 'snapshot gate took the real pre-draw snapshot');
+  const present = snap.present({ viewport: VIEWPORT, filterItems: [item] });
+  assert.equal(present.ok, true);
+  assert.equal(present.appliedCount, 0);
+  assert.equal(present.skippedCount, 1);
+  assert.equal(present.items[0].reason, ELEMENT_FILTER_SKIP_REASONS.UNSUPPORTED_FILTER);
+  assert.equal(env.state.drawHistory.length, 0, 'present() drew nothing for the url() string item');
+  assert.equal(pool.getStats().inUse, 0, 'snapshot FBO released after present');
+
+  // A supported string-form identity filter still takes the fast path.
+  const okItem = { ...item, filter: 'brightness(1) blur(0)' };
+  assert.equal(isIdentityFilterPlan(okItem), true, 'supported string identity still qualifies');
+  const okRes = pass.composite({ viewport: VIEWPORT, plan: { items: [okItem] } });
+  assert.equal(okRes.ok, true);
+  assert.equal(okRes.identityCount, 1);
+  assert.equal(okRes.items[0].identity, true);
+  assert.equal(env.state.drawHistory.length, 1, 'supported identity string item drew once');
+  assert.equal(acquireSizes.length, 1, 'only the snapshot() above allocated an FBO (identity composite allocated none)');
+  assert.equal(pool.getStats().inUse, 0);
+  assert.deepEqual(env.errors, []);
+});
+
+test('m958-r2 (P1): every declared filter seat must agree — structured seats cannot rescue a url() string', () => {
+  const { env, pool, acquireSizes } = setup();
+  const pass = createElementFilterPass({ gl: env.gl, fboPool: pool });
+  const identityState = buildFilterState('brightness(1)');
+
+  // Structured identity state beside a url() string: the string is a declared
+  // filter too, so the item is blocked and skipped — never identity.
+  const contradictory = {
+    kind: RENDER_KIND.LAYER_QUAD,
+    role: 'filter',
+    nodeId: 31,
+    bounds: [100, 50, 80, 40],
+    rect: [100, 50, 80, 40],
+    radius: [0, 0, 0, 0],
+    matrix: [1, 0, 0, 1, 0, 0],
+    opacity: 1,
+    color: [1, 1, 1, 1],
+    filterState: identityState,
+    filter: 'url(#f) brightness(1)',
+  };
+  assert.equal(isIdentityFilterPlan(contradictory), false, 'helper: url() string beside identity state stays false');
+  const geo = computeElementFilterRegion(contradictory, { viewport: [0, 0, 320, 240] });
+  assert.equal(geo.identityFilter, false);
+  assert.equal(geo.blocked, true);
+  assert.equal(geo.skipped, true);
+  assert.equal(geo.reason, ELEMENT_FILTER_SKIP_REASONS.UNSUPPORTED_FILTER);
+  const res = pass.composite({ viewport: VIEWPORT, plan: { items: [contradictory] } });
+  assert.equal(res.ok, true);
+  assert.equal(res.identityCount, 0);
+  assert.equal(res.appliedCount, 0);
+  assert.equal(res.skippedCount, 1);
+  assert.equal(env.state.drawHistory.length, 0, 'contradictory item never painted as identity');
+  assert.equal(acquireSizes.length, 0);
+
+  // Reverse: url() in the structured state beside an identity string.
+  const reverse = {
+    kind: RENDER_KIND.LAYER_QUAD,
+    role: 'filter',
+    nodeId: 32,
+    bounds: [100, 50, 80, 40],
+    rect: [100, 50, 80, 40],
+    radius: [0, 0, 0, 0],
+    matrix: [1, 0, 0, 1, 0, 0],
+    opacity: 1,
+    color: [1, 1, 1, 1],
+    filterState: buildFilterState('url(#f) brightness(1)'),
+    filter: 'brightness(1)',
+  };
+  assert.equal(isIdentityFilterPlan(reverse), false, 'helper: url() state beside identity string stays false');
+  const res2 = pass.composite({ viewport: VIEWPORT, plan: { items: [reverse] } });
+  assert.equal(res2.identityCount, 0);
+  assert.equal(res2.appliedCount, 0);
+  assert.equal(res2.skippedCount, 1);
+  assert.equal(env.state.drawHistory.length, 0);
+
+  // Identity string beside a NON-identity structured state: also not identity.
+  const disagree = {
+    kind: RENDER_KIND.LAYER_QUAD,
+    role: 'filter',
+    nodeId: 33,
+    bounds: [100, 50, 80, 40],
+    rect: [100, 50, 80, 40],
+    radius: [0, 0, 0, 0],
+    matrix: [1, 0, 0, 1, 0, 0],
+    opacity: 1,
+    color: [1, 1, 1, 1],
+    filterState: buildFilterState('brightness(1.5)'),
+    filter: 'brightness(1)',
+  };
+  assert.equal(isIdentityFilterPlan(disagree), false, 'helper: non-identity state beside identity string stays false');
+  assert.equal(pool.getStats().inUse, 0);
+  assert.deepEqual(env.errors, []);
+});
+
+test('m958-r2 (P2): identity fast path disqualifies texture/uv/matrix/radius/clip/colour diversity (snapshot fallback)', () => {
+  // Production form qualifies (render-plan emits textureRef:null, default uv,
+  // translation matrix, zero radius, no clip, 4-channel colour).
+  const prod = makeFilterItem('brightness(1)', { textureRef: null, uvRect: [0, 0, 1, 1] });
+  assert.equal(isIdentityFilterPlan(prod), true, 'production item form qualifies');
+
+  const disqualifiers = [
+    ['textureRef non-null', { textureRef: 99 }],
+    ['texture handle', { texture: { id: 1 } }],
+    ['subrect uvRect', { uvRect: [0.25, 0.25, 0.75, 0.75] }],
+    ['non-translation matrix (rotation)', { matrix: [0, 1, -1, 0, 210, 5] }],
+    ['non-translation matrix (scale)', { matrix: [2, 0, 0, 2, 0, 0] }],
+    ['non-zero radius', { radius: [4, 0, 0, 0] }],
+    ['clipRect present', { clipRect: [90, 40, 200, 200] }],
+    ['scalar clip alias', { clip: [90, 40, 200, 200] }],
+  ];
+  for (const [label, patch] of disqualifiers) {
+    const item = makeFilterItem('brightness(1)', patch);
+    assert.equal(isIdentityFilterPlan(item), false, `helper disqualifies: ${label}`);
+    const geo = computeElementFilterRegion(item, { viewport: [0, 0, 320, 240] });
+    assert.equal(geo.identityFilter, false, `geo.identityFilter false for ${label}`);
+    assert.equal(geo.skipped, false, `geo not skipped for ${label} (falls back to snapshot path)`);
+  }
+
+  // Colour-less / malformed-colour items also fall back (direct quad has no
+  // real pixels to paint).
+  const noColor = makeFilterItem('brightness(1)');
+  delete noColor.color;
+  assert.equal(isIdentityFilterPlan(noColor), false, 'colour-less item disqualified');
+  assert.equal(isIdentityFilterPlan(makeFilterItem('brightness(1)', { color: [1, 1, 1] })), false, '3-channel colour disqualified');
+  assert.equal(isIdentityFilterPlan(makeFilterItem('brightness(1)', { color: [1, 1, NaN, 1] })), false, 'non-finite colour disqualified');
+
+  // Translation-only matrices and default uv still qualify.
+  assert.equal(isIdentityFilterPlan(makeFilterItem('brightness(1)', { matrix: [1, 0, 0, 1, 10, 20] })), true, 'translation matrix qualifies');
+  assert.equal(isIdentityFilterPlan(makeFilterItem('brightness(1)', { uvRect: [0, 0, 1, 1] })), true, 'default uv qualifies');
+
+  // End-to-end: a texture-bearing identity-filter item runs the full snapshot
+  // path (FBO acquired, snapshot copied, offscreen composite) instead of the
+  // flat-colour direct draw.
+  const { env, pool, acquireSizes } = setup();
+  const pass = createElementFilterPass({ gl: env.gl, fboPool: pool });
+  const textured = makeFilterItem('brightness(1)', { textureRef: 99, uvRect: [0.25, 0.25, 0.75, 0.75], color: [1, 0, 0, 1] });
+  const res = pass.composite({ viewport: VIEWPORT, plan: { items: [textured] } });
+  assert.equal(res.ok, true);
+  assert.equal(res.identityCount, 0, 'textured item never identity direct-drawn');
+  assert.equal(res.items[0].identity, false);
+  assert.equal(res.appliedCount, 1, 'textured item still painted via snapshot path');
+  assert.ok(acquireSizes.length >= 1, 'snapshot FBO acquired for textured item');
+  assert.ok(env.state.copyHistory.length >= 1, 'snapshot copy issued for textured item');
+  assert.equal(res.items[0].snapshotFlushed, true);
+  assert.equal(pool.getStats().inUse, 0);
+  assert.deepEqual(env.errors, []);
+});
+
+test('m958-r2 (P2): field-less objects carry no identity evidence (empty-object vacuity closed)', () => {
+  assert.equal(isIdentityFilterDescriptor(undefined), true, 'undefined = no filter declared');
+  assert.equal(isIdentityFilterDescriptor(null), true, 'null = no filter declared');
+  assert.equal(isIdentityFilterDescriptor('none'), true, "'none' = no filter declared");
+  assert.equal(isIdentityFilterDescriptor(''), true, "'' = no filter declared");
+  assert.equal(isIdentityFilterDescriptor({}), false, 'field-less object has no evidence');
+  assert.equal(isIdentityFilterPlan({}), false, 'empty plan input has no evidence');
+  assert.equal(isIdentityFilterPlan({ bounds: [0, 0, 10, 10] }), false, 'bounds-only input has no evidence');
+  assert.equal(isIdentityFilterPlan({ identityFilter: true, bounds: [0, 0, 10, 10] }), false, 'identityFilter claim alone is not evidence');
+  assert.equal(isIdentityFilterDescriptor({ bounds: [0, 0, 10, 10] }), false, 'bounds-only descriptor has no evidence');
+
+  // Positive evidence still qualifies.
+  assert.equal(isIdentityFilterDescriptor({ supported: true, steps: [], alpha: 1, blurPx: 0 }), true, 'explicit supported mirror declaration is evidence');
+  assert.equal(isIdentityFilterDescriptor(buildFilterState('none')), true, 'buildFilterState none carries evidence');
+  assert.equal(isIdentityFilterDescriptor(buildFilterState('brightness(1)')), true);
+  assert.equal(isIdentityFilterPlan({ filter: 'brightness(1)' }), true, 'string filter field is evidence');
+
+  // Resolved geo from the production path still evaluates identity.
+  const geo = computeElementFilterRegion(makeFilterItem('brightness(1)'), { viewport: [0, 0, 320, 240] });
+  assert.equal(geo.identityFilter, true);
+  assert.equal(isIdentityFilterPlan(geo), true, 'resolved geo exempt from item-form guard');
 });
 
 test('m958: composite pipeline runs identity fast path and avoids offscreen snapshot churn', () => {

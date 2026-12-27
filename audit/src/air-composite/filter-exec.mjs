@@ -1074,6 +1074,15 @@ function finiteOrZero(value) {
   return Number.isFinite(n) ? n : 0;
 }
 
+function hasDeclaredFilterSeats(item) {
+  if (item.filterState && typeof item.filterState === 'object') return true;
+  if (item.filter && typeof item.filter === 'object') return true;
+  if (Array.isArray(item.filter)) return true;
+  if (typeof item.filter === 'string') return true;
+  if (Array.isArray(item.steps)) return true;
+  return false;
+}
+
 function resolveItemFilter(item, label) {
   let source = null;
   if (item.filterState && typeof item.filterState === 'object') {
@@ -1150,6 +1159,51 @@ function resolveItemFilter(item, label) {
       }
     }
   }
+  // M958-r2 (P1): every declared filter seat must agree on fail-closed
+  // classification. The normalizer below refuses unsupported/truncated chains
+  // by throwing; that refusal is only converted into the structured per-item
+  // skip when the classification seeded from the declared state supports it.
+  // Seeding `unsupported`/`supported` from ALL seats (item.filterState, the
+  // item.filter object alias, a bare mirror's self-declaration, and a CSS
+  // string `filter` parsed via buildFilterState) closes the hole where a
+  // string-form `url(...)` item had no seeded evidence, ran the full
+  // offscreen path pre-M958, and became an identity pass-through post-M958.
+  // `blocked` is then guaranteed to fire for any classification refusal, and
+  // `identity` (checked after `blocked`) can never approve it.
+  const declaredSeats = [];
+  if (item.filterState && typeof item.filterState === 'object') declaredSeats.push(item.filterState);
+  if (item.filter && typeof item.filter === 'object' && !Array.isArray(item.filter)) {
+    declaredSeats.push(item.filter.state && typeof item.filter.state === 'object' ? item.filter.state : item.filter);
+  }
+  if (typeof item.filter === 'string') {
+    try {
+      declaredSeats.push(buildFilterState(item.filter));
+    } catch {
+      // A throwing parse of a declared string filter will surface through the
+      // normalizer below as a hard INVALID_ITEM; keep the structured seats.
+    }
+  }
+  let refusalBlocked = false;
+  for (const seat of declaredSeats) {
+    if (!seat || typeof seat !== 'object') continue;
+    if (Array.isArray(seat.unsupported)) {
+      for (const entry of seat.unsupported) {
+        if (!unsupported.includes(entry)) unsupported.push(entry);
+      }
+    }
+    if (seat.supported !== undefined && seat.supported === false) supported = false;
+    if (seat.truncated === true && !unsupported.includes(`chain>${FILTER_MAX_OPS}`)) {
+      unsupported.push(`chain>${FILTER_MAX_OPS}`);
+    }
+  }
+  if (Array.isArray(item.unsupported)) {
+    for (const entry of item.unsupported) {
+      if (!unsupported.includes(entry)) unsupported.push(entry);
+    }
+  }
+  if (typeof item.supported === 'boolean' && item.supported === false) supported = false;
+  else if (item.supported !== undefined && item.supported === false) supported = false;
+
   let groupFilter = null;
   let normalizeError = null;
   try {
@@ -1161,13 +1215,15 @@ function resolveItemFilter(item, label) {
     // P2-A: when the group-layer normalizer refused an unsupported/truncated
     // chain, convert the refusal into the pass's structured per-item skip
     // instead of a hard INVALID_ITEM failure. The blocked classification
-    // below (seeded from state/mirror `supported`/`unsupported`) already
-    // distinguishes url/unknown vs chain-too-long and the drop-shadow-only
-    // exception, so only genuinely malformed/hostile descriptors throw.
+    // below (seeded from every declared seat above) distinguishes
+    // url/unknown vs chain-too-long and the drop-shadow-only exception, so
+    // only genuinely malformed/hostile descriptors throw — and a refusal
+    // with NO blocking classification is malformed, never a pass-through.
     const message = normalizeError && normalizeError.message ? normalizeError.message : String(normalizeError);
-    const isClassificationRefusal = /unsupported filter function/.test(message)
-      || /chain exceeds the 8-step/.test(message)
+    const isUnsupportedRefusal = /unsupported filter function/.test(message);
+    const isChainRefusal = /chain exceeds the 8-step/.test(message)
       || /exceed the group shader bound/.test(message);
+    const isClassificationRefusal = isUnsupportedRefusal || isChainRefusal;
     if (!isClassificationRefusal) {
       throw fail(
         ELEMENT_FILTER_ERROR_CODES.INVALID_ITEM,
@@ -1176,6 +1232,26 @@ function resolveItemFilter(item, label) {
         normalizeError,
         normalizeError && normalizeError.name === 'TypeError' ? TypeError : RangeError,
       );
+    }
+    const onlyDropShadowUnsupportedSeeded = unsupported.length > 0
+      && unsupported.every((entry) => entry === 'drop-shadow');
+    const hasBlockingSeeded = unsupported.some((entry) => entry !== 'drop-shadow')
+      || unsupported.includes(`chain>${FILTER_MAX_OPS}`)
+      || (supported === false && !onlyDropShadowUnsupportedSeeded);
+    if (isUnsupportedRefusal && !hasBlockingSeeded) {
+      // The normalizer refused a chain no declared seat classifies as
+      // blocking (e.g. a string filter beside structured seats that declare
+      // nothing): fail closed as a structured skip, never as pass-through.
+      // Seeded seats above already include the parsed string state, so this
+      // is the belt-and-suspenders branch; marking blocked here guarantees
+      // `geo.skipped` with 'unsupported-filter' before any identity check.
+      refusalBlocked = true;
+      if (supported !== false) supported = false;
+      if (!unsupported.includes('url')) unsupported.push('url');
+    }
+    if (isChainRefusal) {
+      refusalBlocked = true;
+      if (!unsupported.includes(`chain>${FILTER_MAX_OPS}`)) unsupported.push(`chain>${FILTER_MAX_OPS}`);
     }
   }
   const alpha = groupFilter ? groupFilter.alpha : clamp01(alphaRaw);
@@ -1199,7 +1275,8 @@ function resolveItemFilter(item, label) {
   const blocked = hasBlockingUnsupported
     || unsupportedFilter
     || (supported === false && !onlyDropShadowUnsupported)
-    || chainTooLong;
+    || chainTooLong
+    || refusalBlocked;
   // M958: exact identity filter predicate — fail-closed `blocked` is checked
   // FIRST so url()/unknown/chain>8 items never become identity pass-throughs.
   // Item-level offscreen flags (backdropBlur/backdropFilter/needsOffscreenPass
@@ -1217,7 +1294,15 @@ function resolveItemFilter(item, label) {
     && Number.isFinite(effectiveBlurPx)
     && alpha === 1
     && colorStepsIdentity
-    && isIdentityFilterPlan(item);
+    // M958-r2: `isIdentityFilterPlan` is the pure helper gate (string
+    // parsing, vacuity, item-form). For a bare mirror (no declared filter
+    // seats — `source === null`) the helper's item-form guard must not veto
+    // the pass's own degraded mirror path: mirrors carry no
+    // texture/uv/matrix/colour by contract, and the conjunction above plus
+    // the seeded `blocked` classification gate them. Any declared seat
+    // (filterState / filter object / filter string / steps array) is always
+    // gated by the helper.
+    && (source === null ? true : isIdentityFilterPlan(item));
   return {
     groupFilter,
     functions,
