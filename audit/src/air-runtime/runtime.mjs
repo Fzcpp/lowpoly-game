@@ -39,6 +39,14 @@
  *     `backdropFilter` chains, `fontVariantNumeric`, `animation`, `transition`). Results are cached per node
  *     per frame and handed to `buildRenderPlan` as `boxExtrasOf`, feeding `normalizeStyle` and M544
  *     object-fit / backdrop-blur emission; absent providers leave existing behavior unchanged.
+ *   - `deps.backgroundLayersOf(node)` / `deps.getBackgroundLayers(node)` or `deps.styleResolver.getBackgroundLayers(node)`
+ *     (optional): parsed `background-image` layer metadata consumed by `buildRenderPlan` as `backgroundLayersOf`
+ *     (M574 multi-layer gradients / repeating gradients / length stops). Pseudo-elements use
+ *     `deps.pseudoBackgroundLayersOf(node, pseudo)` / `deps.getPseudoBackgroundLayers` or the resolver's
+ *     `getBackgroundLayers(node, pseudo)`. Results are cached per node / origin+pseudo per frame. Explicit
+ *     `backgroundLayers` on the style extras or a pseudo descriptor still take precedence inside the plan.
+ *     `deps.rootFontSize` (rem base, default 16) and `deps.maxGradientRepeatTiles` (repeat-tile cap, default 512)
+ *     are forwarded to `buildRenderPlan`. Absent providers leave layer-free plans unchanged.
  *   - `deps.pseudoElements` (optional): pseudo-element paint input forwarded verbatim to `buildRenderPlan`
  *     as `pseudoElements` (descriptor array / Map / per-origin resolver function, for example the output of
  *     `preparePseudoElements`; see the render-plan pseudo-element contract). Absent leaves frame plans
@@ -331,7 +339,23 @@ export function createAirRuntime(deps) {
   if (!boxExtrasProvider && styleResolver && typeof styleResolver === 'object' && typeof styleResolver.getBoxExtras === 'function') {
     boxExtrasProvider = (node) => styleResolver.getBoxExtras(node);
   }
+  const directBackgroundLayersOf = typeof deps.backgroundLayersOf === 'function'
+    ? deps.backgroundLayersOf
+    : (typeof deps.getBackgroundLayers === 'function' ? deps.getBackgroundLayers : null);
+  let backgroundLayersProvider = directBackgroundLayersOf;
+  if (!backgroundLayersProvider && styleResolver && typeof styleResolver === 'object' && typeof styleResolver.getBackgroundLayers === 'function') {
+    backgroundLayersProvider = (node) => styleResolver.getBackgroundLayers(node);
+  }
+  const directPseudoBackgroundLayersOf = typeof deps.pseudoBackgroundLayersOf === 'function'
+    ? deps.pseudoBackgroundLayersOf
+    : (typeof deps.getPseudoBackgroundLayers === 'function' ? deps.getPseudoBackgroundLayers : null);
+  let pseudoBackgroundLayersProvider = directPseudoBackgroundLayersOf;
+  if (!pseudoBackgroundLayersProvider && styleResolver && typeof styleResolver === 'object' && typeof styleResolver.getBackgroundLayers === 'function') {
+    pseudoBackgroundLayersProvider = (node, pseudo) => styleResolver.getBackgroundLayers(node, pseudo);
+  }
   let frameBoxExtrasCache = null;
+  let frameBackgroundLayersCache = null;
+  let framePseudoBackgroundLayersCache = null;
   let frameSideTablesCache = null;
   let frameSideTablesComputed = false;
 
@@ -431,6 +455,47 @@ export function createAirRuntime(deps) {
       value = null;
     }
     if (frameBoxExtrasCache) frameBoxExtrasCache.set(node, value);
+    return value;
+  }
+
+  function readBackgroundLayers(node) {
+    if (!backgroundLayersProvider || !node || typeof node !== 'object') return null;
+    if (frameBackgroundLayersCache && frameBackgroundLayersCache.has(node)) return frameBackgroundLayersCache.get(node);
+    let value = null;
+    try {
+      const raw = backgroundLayersProvider(node);
+      value = Array.isArray(raw) ? raw : null;
+    } catch (_backgroundLayersError) {
+      value = null;
+    }
+    if (frameBackgroundLayersCache) frameBackgroundLayersCache.set(node, value);
+    return value;
+  }
+
+  function readPseudoBackgroundLayers(node, pseudo) {
+    if (!pseudoBackgroundLayersProvider || !node || typeof node !== 'object') return null;
+    if (!framePseudoBackgroundLayersCache) {
+      try {
+        const raw = pseudoBackgroundLayersProvider(node, pseudo);
+        return Array.isArray(raw) ? raw : null;
+      } catch (_pseudoBackgroundLayersError) {
+        return null;
+      }
+    }
+    let byPseudo = framePseudoBackgroundLayersCache.get(node);
+    if (!byPseudo) {
+      byPseudo = new Map();
+      framePseudoBackgroundLayersCache.set(node, byPseudo);
+    }
+    if (byPseudo.has(pseudo)) return byPseudo.get(pseudo);
+    let value = null;
+    try {
+      const raw = pseudoBackgroundLayersProvider(node, pseudo);
+      value = Array.isArray(raw) ? raw : null;
+    } catch (_pseudoBackgroundLayersError) {
+      value = null;
+    }
+    byPseudo.set(pseudo, value);
     return value;
   }
 
@@ -1281,6 +1346,8 @@ export function createAirRuntime(deps) {
     };
     diagnostics.beginFrame();
     frameBoxExtrasCache = new Map();
+    frameBackgroundLayersCache = new Map();
+    framePseudoBackgroundLayersCache = new Map();
     invalidateFrameSideTables();
     let phase = 'viewport';
     try {
@@ -1370,6 +1437,10 @@ export function createAirRuntime(deps) {
         resourceMap: deps.resourceMap,
         sideTables: currentSideTables(),
         boxExtrasOf: boxExtrasProvider ? readBoxExtras : undefined,
+        backgroundLayersOf: backgroundLayersProvider ? readBackgroundLayers : undefined,
+        pseudoBackgroundLayersOf: pseudoBackgroundLayersProvider ? readPseudoBackgroundLayers : undefined,
+        rootFontSize: deps.rootFontSize,
+        maxGradientRepeatTiles: deps.maxGradientRepeatTiles,
         pseudoElements: deps.pseudoElements,
         pseudoBoxExtrasOf: typeof deps.pseudoBoxExtrasOf === 'function' ? deps.pseudoBoxExtrasOf : undefined,
         viewport,

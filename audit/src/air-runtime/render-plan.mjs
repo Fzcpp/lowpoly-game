@@ -98,6 +98,62 @@
  * absent and its parsed first name otherwise derives from the preserved list, so normalizing an
  * already-normalized style keeps the complete chain.
  *
+ * Background image layers (M574): `buildRenderPlan` consumes the air-style `parseBackgroundImageLayers` metadata
+ * (`[{ type: 'gradient', gradient }, { type: 'url', url }]`, CSS first layer topmost) from one of:
+ *   - the normalized style `backgroundLayers` field (fed by `boxExtras.backgroundLayers` / `background_layers`,
+ *     a pseudo descriptor's `backgroundLayers`, or a plain style object `backgroundLayers`); or
+ *   - optional providers `backgroundLayersOf(node)` (alias `getBackgroundLayers`) for elements and
+ *     `pseudoBackgroundLayersOf(node, pseudo)` (alias `getPseudoBackgroundLayers`) for `::before`/`::after`,
+ *     for example `(node) => styleResolver.getBackgroundLayers(node)`. Element results are cached per node per
+ *     plan, pseudo results per origin + pseudo; provider exceptions are swallowed as null. Providers are not
+ *     called for a node whose normalized style already carries `backgroundLayers`. The air-style interned
+ *     `sideTables.backgroundLayers` array carries no per-node handle in the StyleRecord, so node-keyed
+ *     `getBackgroundLayers` (auto-wired by the runtime) is the supported bridge to that side table.
+ * The legacy `GRAD_REF` / `BG_IMAGE_RES_ID` paint path stays byte-identical whenever the resolved list is
+ * absent, empty, or has no valid gradient layer, so side-table-only plans keep exactly their historical items
+ * and `plan.backgroundLayers` stays `[]`. When the list carries at least one gradient layer the whole list is
+ * painted as background layers: the last CSS layer first (bottom) and the first CSS layer last (top); each
+ * gradient layer emits `LINEAR_GRAD` / `RADIAL_GRAD` items over the element/pseudo box using the legacy shader
+ * fields (`extra`, `uvRect`, `gradient.stopBase/stopCount`, opacity-scaled stops in `plan.gradTable`).
+ *   - `px` / `em` (element font-size) / `rem` (`rootFontSize` option, default 16) / `vw` / `vh` stop lengths
+ *     resolve to gradient-line fractions (`|w·sin θ|+|h·cos θ|` for linear; ending-shape horizontal radius `rx`
+ *     for radial). Prefixed `-webkit-` / `-moz-` / `-ms-` gradients and `to <side>` / `to <corner>` keyword
+ *     directions are consumed from the parsed metadata; a raw linear layer without a finite `angle` may also
+ *     carry a `direction` string (`to right` and legacy bare/`from` side keywords, e.g. `from bottom` = 0deg).
+ *     air-style `parseGradient` only emits a numeric angle for angle units and `to <side>` / `<corner>`
+ *     keyword forms; a bare legacy `-webkit-linear-gradient(top, ...)` value fails upstream parsing and stays
+ *     metadata-absent (legacy path unchanged). Unresolvable lengths distribute as omitted positions and record
+ *     `gradientFallback: 'length-stop-unresolved'`.
+ *   - A visible `background-color` paints as a `BOX` role `background` item below the layers, then the layer items
+ *     bottom-to-top, then the border `BOX` (layer-free plans keep the legacy single box behavior).
+ *   - Repeating gradients: the period is `last - first` stop offset per CSS Images 3 §3.3, anchored at the
+ *     first stop (§3.4.3 fixup keeps negative positions; repeats extend in both directions). A period
+ *     spanning the whole line stays one `GRADIENT_REPEAT` item when the stops already lie in `[0, 1]`
+ *     (legacy-compatible); a period ≥ 1 that overflows or starts past 0 clips the phase-shifted ramp
+ *     (including the preceding-cycle segment before the first stop) to `[0, 1]`
+ *     (`gradientRepeat: 'clipped'`). Radial gradients with 0 < period < 1 scale stops by `1/period`
+ *     (cycle-relative) and radii by `period` (`gradientRepeat: 'scaled'`); a nonzero first stop there
+ *     cannot be expressed by one `fract()` item and records `gradientFallback: 'cycle-phase'` with the
+ *     cycle-relative scaled stops/radii. Axis-aligned linear gradients with 0 < period < 1 and a zero
+ *     radius tile the box into repeated gradient quads in gradient-line start order (`tileIndex`,
+ *     `tileCount`, `gradientRepeat: 'tiles'`): tiles are phased by the first stop (a partial
+ *     preceding-cycle head tile when the first-stop phase inside its cycle is positive) with
+ *     cycle-relative stops on cycle-aligned tiles and CSS-span slices on the rest (negative or
+ *     beyond-line first stops), and the remainder tile slices stops to its visible cycle fraction.
+ *     Slice endpoints resolve on the authored stops at the CSS cycle phase so hard-stop pairs on a cut
+ *     keep their interior color. Angled repeating gradients, rounded boxes
+ *     (`radius` any > 0), and tile counts above `maxGradientRepeatTiles` (default 512, clamped to 4096)
+ *     fall back to one `GRADIENT_REPEAT` item documented with `gradientRepeat: 'fallback'`,
+ *     `gradientFallback` (`angled-repeating` / `rounded-corners` / `tile-budget` / `zero-period` /
+ *     `length-stop-unresolved`).
+ *   - `url()` layers in a gradient-bearing list paint as `TEXTURE_QUAD` role `background-image` items when
+ *     `resourceMap` resolves the URL, otherwise they stay metadata-only (`reason: 'resource-unresolved'`).
+ *   - Multi-layer items carry `layerIndex` (CSS layer index, 0 = topmost) and `layerCount`. `plan.backgroundLayers`
+ *     mirrors every node painted through the layer path as `{ nodeId, pseudo?, layerCount, layers: [{ index, type,
+ *     repeat?, paint, itemIndex?, itemCount?, tileCount?, gradientRepeat?, gradientFallback?, reason?, url? }] }`
+ *     in CSS layer order (`paint`: `single` / `tiles` / `scaled` / `fallback` / `image` / `metadata-only`);
+ *     `createDrawRenderPlan` remaps each mirror `itemIndex` when backdrop-blur items are excluded.
+ *
  * Renderer draw views: `RENDER_KIND.BACKDROP_BLUR` items are composite-pass inputs (`plan.items` /
  * `plan.backdropBlurs`), not textured draws. `createDrawRenderPlan(plan)` returns `plan` unchanged when no
  * backdrop-blur item exists and otherwise returns a draw view whose `items`, `boxes`, `textRuns`, `images`,
@@ -288,6 +344,10 @@ const GRADIENT_TABLE_TEXELS_PER_STOP = 2;
 const GRADIENT_TABLE_FLOATS_PER_STOP = 8;
 const GRADIENT_TABLE_MAX_STOPS = 64;
 const GRADIENT_TABLE_INITIAL_TEXELS = 16;
+const DEFAULT_GRADIENT_REPEAT_MAX_TILES = 512;
+const MAX_GRADIENT_REPEAT_MAX_TILES = 4096;
+const DEFAULT_ROOT_FONT_SIZE = 16;
+const GRADIENT_REPEAT_EPSILON = 1e-9;
 
 const OVERFLOW_BY_NAME = Object.freeze({
   visible: OVERFLOW.VISIBLE,
@@ -597,6 +657,7 @@ function defaultNormalizedStyle() {
     transformRef: null,
     shadowRef: null,
     gradRef: null,
+    backgroundLayers: null,
     bgImageResId: null,
     objectFit: null,
     objectPosition: null,
@@ -645,6 +706,7 @@ function normalizeStyleRecord(record, sideTables, extras) {
     fontVariantNumeric: null,
     animation: null,
     transition: null,
+    backgroundLayers: null,
   }, extras);
   return {
     bgColor: [clamp01(f(STYLE_U32.BG_COLOR_R)), clamp01(f(STYLE_U32.BG_COLOR_G)), clamp01(f(STYLE_U32.BG_COLOR_B)), clamp01(f(STYLE_U32.BG_COLOR_A))],
@@ -670,6 +732,7 @@ function normalizeStyleRecord(record, sideTables, extras) {
     transformRef: refValue(u(STYLE_U32.TRANSFORM_REF)),
     shadowRef: refValue(u(STYLE_U32.AUX_SHADOW_REF)),
     gradRef: refValue(u(STYLE_U32.GRAD_REF)),
+    backgroundLayers: boxFields.backgroundLayers,
     bgImageResId: refValue(u(STYLE_U32.BG_IMAGE_RES_ID)),
     objectFit: boxFields.objectFit,
     objectPosition: boxFields.objectPosition,
@@ -1163,6 +1226,7 @@ export function normalizeBoxExtras(raw) {
   const objectFitRaw = raw.objectFit !== undefined ? raw.objectFit : raw.object_fit;
   const objectPositionRaw = raw.objectPosition !== undefined ? raw.objectPosition : raw.object_position;
   const fontVariantNumericRaw = raw.fontVariantNumeric !== undefined ? raw.fontVariantNumeric : raw.font_variant_numeric;
+  const backgroundLayersRaw = raw.backgroundLayers !== undefined ? raw.backgroundLayers : raw.background_layers;
   return {
     objectFit: normalizeObjectFit(objectFitRaw),
     objectPosition: objectPositionRaw !== undefined && objectPositionRaw !== null ? cloneExtraValue(objectPositionRaw) : null,
@@ -1174,6 +1238,7 @@ export function normalizeBoxExtras(raw) {
       : null,
     animation: typeof raw.animation === 'string' ? raw.animation : null,
     transition: typeof raw.transition === 'string' ? raw.transition : null,
+    backgroundLayers: Array.isArray(backgroundLayersRaw) ? cloneExtraValue(backgroundLayersRaw) : null,
   };
 }
 
@@ -1229,6 +1294,8 @@ function mergeBoxExtrasFields(explicit, extras) {
   const transition = explicit.transition !== undefined && explicit.transition !== null
     ? explicit.transition
     : (box ? box.transition : null);
+  let backgroundLayers = explicit.backgroundLayers !== undefined ? explicit.backgroundLayers : null;
+  if (backgroundLayers === null && box && Array.isArray(box.backgroundLayers)) backgroundLayers = box.backgroundLayers;
   return {
     objectFit,
     objectPosition,
@@ -1239,6 +1306,7 @@ function mergeBoxExtrasFields(explicit, extras) {
     fontVariantNumeric: meaningfulFontVariantNumeric(fontVariantNumeric),
     animation,
     transition,
+    backgroundLayers: Array.isArray(backgroundLayers) ? backgroundLayers : null,
   };
 }
 
@@ -1255,6 +1323,7 @@ function explicitBoxFieldsFromStyle(s) {
     fontVariantNumeric: Array.isArray(fontVariantRaw) ? fontVariantRaw.filter((keyword) => typeof keyword === 'string') : null,
     animation: typeof s.animation === 'string' ? s.animation : null,
     transition: typeof s.transition === 'string' ? s.transition : null,
+    backgroundLayers: Array.isArray(s.backgroundLayers) ? cloneExtraValue(s.backgroundLayers) : null,
   };
 }
 
@@ -1272,6 +1341,7 @@ export function normalizeStyle(raw, sideTables, extras) {
       fontVariantNumeric: null,
       animation: null,
       transition: null,
+      backgroundLayers: null,
     }, extras);
     return { ...base, ...fields };
   }
@@ -1349,6 +1419,7 @@ export function normalizeStyle(raw, sideTables, extras) {
     transformRef,
     shadowRef,
     gradRef,
+    backgroundLayers: boxFields.backgroundLayers,
     bgImageResId,
     objectFit: boxFields.objectFit,
     objectPosition: boxFields.objectPosition,
@@ -1559,6 +1630,514 @@ function resolveGradientStopOffsets(entries) {
     prev = offset;
     return { offset, color: entry.color };
   });
+}
+
+function normalizeRootFontSize(value) {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : DEFAULT_ROOT_FONT_SIZE;
+}
+
+function normalizeRepeatTileLimit(value) {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 1) return DEFAULT_GRADIENT_REPEAT_MAX_TILES;
+  return Math.min(MAX_GRADIENT_REPEAT_MAX_TILES, Math.max(1, Math.floor(value)));
+}
+
+function resolveGradientLengthPx(length, ctx) {
+  if (!length || typeof length !== 'object') return null;
+  const value = Number(length.value);
+  if (!Number.isFinite(value)) return null;
+  const unit = typeof length.unit === 'string' ? length.unit.trim().toLowerCase() : 'px';
+  let px;
+  if (unit === 'px') px = value;
+  else if (unit === 'em') px = value * ctx.fontSize;
+  else if (unit === 'rem') px = value * ctx.rootFontSize;
+  else if (unit === 'vw') px = (value * ctx.viewport.width) / 100;
+  else if (unit === 'vh') px = (value * ctx.viewport.height) / 100;
+  else return null;
+  return Number.isFinite(px) ? px : null;
+}
+
+function axisAlignedSinCos(angleDeg) {
+  const normalized = normalizeGradientAngle(angleDeg);
+  if (normalized <= 1e-6) return [0, 1];
+  if (Math.abs(normalized - 90) <= 1e-6) return [1, 0];
+  if (Math.abs(normalized - 180) <= 1e-6) return [0, -1];
+  if (Math.abs(normalized - 270) <= 1e-6) return [-1, 0];
+  const rad = (normalized * Math.PI) / 180;
+  return [Math.sin(rad), Math.cos(rad)];
+}
+
+function linearGradientLineLength(angleDeg, w, h) {
+  const [sin, cos] = axisAlignedSinCos(angleDeg);
+  return Math.abs(w * sin) + Math.abs(h * cos);
+}
+
+function normalizeGradientAngle(angle) {
+  if (typeof angle !== 'number' || !Number.isFinite(angle)) return 180;
+  const mod = angle % 360;
+  return mod < 0 ? mod + 360 : mod;
+}
+
+// Legacy CSS gradient direction strings: modern `to <side>` / corner forms plus the old -webkit bare-side
+// (`top` = start at top, going down) and `from <side>` spellings. Returns CSS degrees or null.
+function parseGradientDirectionDegrees(text) {
+  if (typeof text !== 'string') return null;
+  const norm = text.trim().toLowerCase().replace(/\s+/g, ' ');
+  const modern = {
+    'to top': 0,
+    'to right': 90,
+    'to bottom': 180,
+    'to left': 270,
+    'to top right': 45,
+    'to right top': 45,
+    'to bottom right': 135,
+    'to right bottom': 135,
+    'to bottom left': 225,
+    'to left bottom': 225,
+    'to top left': 315,
+    'to left top': 315,
+  };
+  if (Object.prototype.hasOwnProperty.call(modern, norm)) return modern[norm];
+  // Legacy syntax names the starting side: gradient runs from that side toward the opposite side.
+  const legacy = {
+    top: 180,
+    'from top': 180,
+    bottom: 0,
+    'from bottom': 0,
+    left: 90,
+    'from left': 90,
+    right: 270,
+    'from right': 270,
+    'top left': 135,
+    'from top left': 135,
+    'left top': 135,
+    'from left top': 135,
+    'bottom left': 45,
+    'from bottom left': 45,
+    'left bottom': 45,
+    'from left bottom': 45,
+    'top right': 225,
+    'from top right': 225,
+    'right top': 225,
+    'from right top': 225,
+    'bottom right': 315,
+    'from bottom right': 315,
+    'right bottom': 315,
+    'from right bottom': 315,
+  };
+  return Object.prototype.hasOwnProperty.call(legacy, norm) ? legacy[norm] : null;
+}
+
+function gradientAxisAlignedKind(angle) {
+  const normalized = normalizeGradientAngle(angle);
+  if (normalized <= 1e-6) return 'y-reverse';
+  if (Math.abs(normalized - 90) <= 1e-6) return 'x';
+  if (Math.abs(normalized - 180) <= 1e-6) return 'y';
+  if (Math.abs(normalized - 270) <= 1e-6) return 'x-reverse';
+  return null;
+}
+
+// Premultiplied interpolation matching the shader's `mix(toPremul(c0), toPremul(ci), f)`, returned as
+// unpremultiplied storage color for a gradient table stop.
+function mixGradientStorageColors(c0, c1, f) {
+  const a0 = c0[3];
+  const a1 = c1[3];
+  const a = a0 + (a1 - a0) * f;
+  if (a <= 0) return [0, 0, 0, 0];
+  const r = (c0[0] * a0 + (c1[0] * a1 - c0[0] * a0) * f) / a;
+  const g = (c0[1] * a0 + (c1[1] * a1 - c0[1] * a0) * f) / a;
+  const b = (c0[2] * a0 + (c1[2] * a1 - c0[2] * a0) * f) / a;
+  return [clamp01(r), clamp01(g), clamp01(b), clamp01(a)];
+}
+
+function gradientColorAt(stops, pos) {
+  if (stops.length === 0) return [0, 0, 0, 0];
+  if (pos <= stops[0].offset) return stops[0].color.slice();
+  const last = stops[stops.length - 1];
+  if (pos >= last.offset) return last.color.slice();
+  for (let i = 1; i < stops.length; i++) {
+    const prev = stops[i - 1];
+    const next = stops[i];
+    if (pos <= next.offset) {
+      const span = next.offset - prev.offset;
+      const f = span > 0 ? (pos - prev.offset) / span : 0;
+      return mixGradientStorageColors(prev.color, next.color, f);
+    }
+  }
+  return last.color.slice();
+}
+
+// Re-maps the visible [0, fraction] portion of a normalized [0, 1] stop list onto [0, 1], adding an
+// interpolated endpoint stop and a leading stop at 0 when needed. Used for clipped/remainder gradient quads.
+// Two normalized offsets from independent float paths (stop fraction vs tile remainder) count as the
+// same position when they agree to a few ulps, so remainder slicing keeps hard-stop pairs on the cut.
+function gradientOffsetEpsilon(a, b) {
+  return Math.max(Math.abs(a), Math.abs(b), 1) * 1e-12;
+}
+
+// Spacing between adjacent float32 values at `v` (gradient-table positions are stored as float32, so a
+// double-space nudge below one float32 ulp would round back onto its neighbour).
+function float32Spacing(v) {
+  const a = Math.abs(v);
+  if (!(a > 0) || !Number.isFinite(a)) return 0;
+  return Math.pow(2, Math.floor(Math.log2(a)) - 23);
+}
+
+function sliceGradientStops(stops, fraction) {
+  const out = [];
+  for (let i = 0; i < stops.length; i++) {
+    const stop = stops[i];
+    if (stop.offset < fraction - gradientOffsetEpsilon(stop.offset, fraction)) {
+      out.push({ offset: stop.offset / fraction, color: stop.color.slice() });
+    } else {
+      break;
+    }
+  }
+  const endColor = gradientColorAt(stops, fraction);
+  const lastKept = out[out.length - 1];
+  if (lastKept && lastKept.offset >= 1 - gradientOffsetEpsilon(lastKept.offset, 1)) {
+    out[out.length - 1] = { offset: 1, color: endColor };
+  } else {
+    out.push({ offset: 1, color: endColor });
+  }
+  if (out[0].offset > 0) out.unshift({ offset: 0, color: out[0].color.slice() });
+  return out;
+}
+
+// Position of `pos` inside one repetition cycle, in [0, period): the CSS (§3.3) phase of a line position
+// whose cycle starts at `pFirst`. Cycle stops authored at the phase join (the last stop of one cycle and
+// the first stop of the next share a position) stay split there instead of leaking across the cut.
+function cyclePhasePosition(pos, pFirst, period) {
+  let phasePos = (pos - pFirst) % period;
+  if (phasePos < 0) phasePos += period;
+  return pFirst + phasePos;
+}
+
+// Repeating gradients allow stop positions outside [0, 1] (one period may exceed the gradient line and the
+// first stop may be negative), so this fills omitted positions with only the §3.4.3 non-decreasing fixup
+// and no [0, 1] clamp, unlike resolveGradientStopOffsets.
+function fillRepeatingStopPositions(positions) {
+  const n = positions.length;
+  const pos = new Array(n);
+  for (let i = 0; i < n; i++) {
+    const p = positions[i];
+    pos[i] = typeof p === 'number' && Number.isFinite(p) ? p : null;
+  }
+  if (n === 0) return pos;
+  if (n >= 2) {
+    if (pos[0] === null) pos[0] = 0;
+    if (pos[n - 1] === null) pos[n - 1] = 1;
+  } else if (pos[0] === null) {
+    pos[0] = 0;
+  }
+  let last = null;
+  for (let i = 0; i < n; i++) {
+    if (pos[i] === null) continue;
+    if (last !== null && pos[i] < last) pos[i] = last;
+    last = pos[i];
+  }
+  let i = 0;
+  while (i < n) {
+    if (pos[i] !== null) {
+      i += 1;
+      continue;
+    }
+    const start = i - 1;
+    let end = i;
+    while (end < n && pos[end] === null) end += 1;
+    if (end >= n || start < 0) {
+      const fallback = start >= 0 ? pos[start] : (end < n ? pos[end] : 0);
+      for (let k = i; k < n; k++) pos[k] = fallback;
+      break;
+    }
+    const p0 = pos[start];
+    const p1 = pos[end];
+    const span = end - start;
+    for (let k = i; k < end; k++) pos[k] = p0 + ((p1 - p0) * (k - start)) / span;
+    i = end;
+  }
+  let prev = null;
+  for (let k = 0; k < n; k++) {
+    let v = pos[k];
+    if (typeof v !== 'number' || !Number.isFinite(v)) v = prev === null ? 0 : prev;
+    if (prev !== null && v < prev) v = prev;
+    pos[k] = v;
+    prev = v;
+  }
+  return pos;
+}
+
+// Normalizes one air-style gradient layer into the legacy normalizeGradient descriptor shape plus resolved
+// stop fractions, radial geometry and unresolved-length flag. Mirrors normalizeGradient field-for-field so a
+// single layer without lengths is byte-compatible with the legacy GRAD_REF item.
+function normalizeLayerGradient(raw, ctx) {
+  if (!raw || typeof raw !== 'object') return null;
+  const kindRaw = raw.kind !== undefined ? raw.kind : (raw.type !== undefined ? raw.type : raw.gradientType);
+  const kind = kindRaw === 'radial' ? 'radial' : 'linear';
+  const stopsRaw = Array.isArray(raw.stops) ? raw.stops : [];
+  if (stopsRaw.length === 0) return null;
+  const entries = [];
+  let lengthUnresolved = false;
+  for (const stop of stopsRaw) {
+    let offset = null;
+    let length = null;
+    let colorRaw = null;
+    if (Array.isArray(stop) && stop.length >= 2) {
+      const rawOffset = stop[0] === null || stop[0] === undefined ? null : Number(stop[0]);
+      offset = Number.isFinite(rawOffset) ? rawOffset : null;
+      colorRaw = stop[1];
+    } else if (stop && typeof stop === 'object') {
+      offset = readStopOffset(stop);
+      colorRaw = stop.color;
+      if (stop.length && typeof stop.length === 'object') length = { value: stop.length.value, unit: stop.length.unit };
+    } else {
+      continue;
+    }
+    const color = normalizeColor4(colorRaw, [0, 0, 0, 1]);
+    if (length !== null) {
+      entries.push({ offset: null, lengthPx: resolveGradientLengthPx(length, ctx), hasLength: true, color });
+    } else {
+      entries.push({ offset, lengthPx: null, hasLength: false, color });
+    }
+  }
+  if (entries.length === 0) return null;
+  const rawAngle = raw.angle !== null ? raw.angle : raw.angleDeg;
+  let angle = finiteOr(rawAngle, finiteOr(raw.angleDeg, null));
+  if (angle === null) {
+    const direction = raw.direction !== undefined ? raw.direction : (raw.from !== undefined ? `from ${raw.from}` : null);
+    const parsedDirection = parseGradientDirectionDegrees(direction);
+    angle = parsedDirection !== null ? parsedDirection : 180;
+  }
+  const explicitRadius = typeof raw.radius === 'number' && Number.isFinite(raw.radius) && raw.radius > 0 ? raw.radius : null;
+  const descriptor = typeof raw.descriptor === 'string' ? raw.descriptor : null;
+  const repeating = raw.repeating === true;
+  const gradient = {
+    kind,
+    stops: [],
+    angle,
+    descriptor,
+    radius: explicitRadius,
+    rx: optionalNumber(raw.rx),
+    ry: optionalNumber(raw.ry),
+    centerX: optionalNumber(raw.centerX !== undefined ? raw.centerX : raw.cx),
+    centerY: optionalNumber(raw.centerY !== undefined ? raw.centerY : raw.cy),
+    repeating,
+  };
+  let geometry = null;
+  let pxScale = 0;
+  let hasUsableScale = false;
+  if (kind === 'radial') {
+    geometry = radialGeometryOf(gradient, ctx.rect);
+    if (geometry.rx > 0 && Number.isFinite(geometry.rx)) {
+      pxScale = 1 / geometry.rx;
+      hasUsableScale = true;
+    }
+  } else {
+    const lineLength = linearGradientLineLength(angle, ctx.rect.w, ctx.rect.h);
+    if (lineLength > 0 && Number.isFinite(lineLength)) {
+      pxScale = 1 / lineLength;
+      hasUsableScale = true;
+    }
+  }
+  const rawOffsets = [];
+  for (const entry of entries) {
+    if (entry.hasLength) {
+      if (entry.lengthPx === null || !hasUsableScale) {
+        lengthUnresolved = true;
+        rawOffsets.push(null);
+      } else {
+        rawOffsets.push(entry.lengthPx * pxScale);
+      }
+    } else {
+      rawOffsets.push(entry.offset);
+    }
+  }
+  if (repeating) {
+    const filled = fillRepeatingStopPositions(rawOffsets);
+    gradient.stops = filled.map((offset, i) => ({ offset, color: entries[i].color }));
+  } else {
+    gradient.stops = resolveGradientStopOffsets(rawOffsets.map((offset, i) => ({ offset, color: entries[i].color })));
+  }
+  return { gradient, geometry, lengthUnresolved };
+}
+
+// Slices the repeated stops to the span [lineStart, lineStart+lineFraction] of the gradient line and
+// remaps it onto [0, 1] for the tile quad. The ramp repeats every `period` starting at pFirst (CSS Images
+// 3 §3.3, in both directions), so a span crossing a cycle boundary keeps the boundary stops and the
+// preceding-cycle segment before pFirst. Endpoint colors are evaluated on the full repeated list (span
+// start resolves to the right-limit color, span end to the shader color at the cut). Interior cycle joins
+// keep authored order (preceding-cycle last stop, then next-cycle first stop), with the trailing authored
+// cluster nudged just below the join offset: coincident offsets alone would let the shader's <= walk paint
+// the left color at the join, and float sorting can flip a join pair whose endpoints differ by an ulp.
+function sliceCycleWindow(stops, pFirst, period, lineStart, lineFraction) {
+  const pLast = pFirst + period;
+  const endLine = lineStart + lineFraction;
+  // Generate the repeated cycles (in line units) that can touch the span, plus one cycle of margin on
+  // each side for endpoint interpolation. Callers keep lineFraction <= period (tiles) or period >= 1
+  // (clipped), so the generated list stays O(stops). Stops accumulate in authored cycle order (cycles in
+  // increasing order, stops in authored order), never float-sorted: a join pair computed via independent
+  // float paths (a px-length conversion vs a cycle shift) can differ by an ulp, and sorting would then
+  // emit the next cycle's first stop before the preceding cycle's last stop, poisoning both segments.
+  const kMin = Math.floor((lineStart - pLast) / period) - 1;
+  const kMax = Math.ceil((endLine - pFirst) / period) + 1;
+  const cycleStops = [];
+  for (let k = kMin; k <= kMax; k++) {
+    const shift = k * period;
+    for (let s = 0; s < stops.length; s++) {
+      cycleStops.push({ offset: stops[s].offset + shift, color: stops[s].color, cycle: k, stopIndex: s });
+    }
+  }
+  const start = lineStart;
+  const fraction = lineFraction;
+  const endOffset = endLine;
+  // Snap the span ends onto nearby stops within ulp tolerance so a hard-stop pair sitting on the cut is
+  // consumed once (as the endpoint) instead of leaking a next-cycle stop into the span.
+  const snapToStop = (pos) => {
+    for (const stop of cycleStops) {
+      if (Math.abs(stop.offset - pos) <= gradientOffsetEpsilon(stop.offset, pos)) return stop.offset;
+    }
+    return pos;
+  };
+  const snappedStart = snapToStop(start);
+  const snappedEnd = snapToStop(endOffset);
+  const inWindow = (stop) => stop.offset >= snappedStart - gradientOffsetEpsilon(stop.offset, snappedStart)
+    && stop.offset <= snappedEnd + gradientOffsetEpsilon(stop.offset, snappedEnd);
+  // Endpoint colors resolve on the authored base stops at the CSS cycle phase, never on the generated
+  // list: float sorting can flip a hard-stop pair whose two offsets differ by an ulp (one from a px-length
+  // conversion, one from a cycle shift), which as the span-end color would paint a fade to the next
+  // segment. The wrap join keeps the adjacent cycle in the phase, so a span starting on the join (its
+  // authored position wraps to one period earlier) resolves inside the preceding cycle's last segment.
+  const baseColorAtPhase = (pos, atStart) => {
+    const phasePos = cyclePhasePosition(pos, pFirst, period);
+    const baseStops = stops.map((stop) => ({ offset: stop.offset, color: stop.color }));
+    const inCluster = (stop) => Math.abs(stop.offset - phasePos) <= gradientOffsetEpsilon(stop.offset, phasePos);
+    const cluster = baseStops.filter(inCluster);
+    if (cluster.length > 0) {
+      // A cut landing on a cycle join sits between the preceding cycle's last stop and this cycle's
+      // first stop, which share the position but not the color: the span start takes the right limit
+      // (this cycle's first stop), the span end the left limit (preceding cycle's last stop). The join
+      // phase-wraps to either pFirst or pFirst + period depending on float rounding, so test both.
+      const atJoin = Math.abs(phasePos - pFirst) <= gradientOffsetEpsilon(phasePos, pFirst)
+        || Math.abs(phasePos - (pFirst + period)) <= gradientOffsetEpsilon(phasePos, pFirst + period);
+      if (atJoin) {
+        return atStart
+          ? [{ offset: phasePos, color: baseStops[0].color }]
+          : [{ offset: phasePos, color: baseStops[baseStops.length - 1].color }];
+      }
+      return cluster;
+    }
+    // No base stop within an ulp here: field a one-stop cluster at the CSS color clamped to this cycle.
+    // phasePos only leaves [pFirst, pFirst+period] at the join, where the clamp yields the base ends.
+    const clamped = Math.min(pFirst + period, Math.max(pFirst, phasePos));
+    return [{ offset: phasePos, color: gradientColorAt(baseStops, clamped) }];
+  };
+  const startCluster = baseColorAtPhase(start, true);
+  const endCluster = baseColorAtPhase(endOffset, false);
+  // Start color is the right limit (cluster's last authored stop; the join case is already a single
+  // this-cycle-first stop), end color the left limit (cluster's first authored stop).
+  const out = [{ offset: 0, color: startCluster[startCluster.length - 1].color.slice() }];
+  for (let i = 0; i < cycleStops.length; i++) {
+    const stop = cycleStops[i];
+    if (!inWindow(stop)) continue;
+    const local = (stop.offset - start) / fraction;
+    if (local <= gradientOffsetEpsilon(local, 0) || local >= 1 - gradientOffsetEpsilon(local, 1)) continue;
+    out.push({ offset: local, color: stop.color.slice() });
+    // Interior cycle join: this stop opens cycle k+1 at (within an ulp of) the preceding cycle's last
+    // authored cluster position. Collapse the pair onto this stop's offset for the following segment, but
+    // shift the trailing preceding-cycle cluster just below the join (by more than a float32 ulp, since
+    // gradient-table positions are stored as float32): at the join itself the shader's <= walk must land
+    // on this stop's color (the CSS right limit), and coincident or ulp-split offsets instead paint the
+    // preceding segment's end color across the whole following segment. Only a float32-ulp sliver on each
+    // side of the join shifts color.
+    const prev = cycleStops[i - 1];
+    const isJoinStart = stop.stopIndex === 0
+      && prev !== undefined
+      && prev.stopIndex === stops.length - 1
+      && prev.cycle === stop.cycle - 1
+      && Math.abs(stop.offset - prev.offset) <= gradientOffsetEpsilon(stop.offset, prev.offset);
+    if (isJoinStart) {
+      const stepLocal = Math.max(
+        float32Spacing(stop.offset) * 4,
+        gradientOffsetEpsilon(stop.offset, prev.offset) * 2,
+      ) / fraction;
+      for (let j = out.length - 2; j >= 1 && local - out[j].offset <= gradientOffsetEpsilon(local, out[j].offset); j--) {
+        out[j] = { offset: out[j].offset - stepLocal, color: out[j].color };
+      }
+    }
+  }
+  out.push({ offset: 1, color: endCluster[0].color.slice() });
+  return out;
+}
+
+// Splits the box into consecutive period-sized gradient quads along the gradient line start edge, phased by
+// `phasePx` (the first stop position): the first tile is the partial preceding-cycle head [0, phasePx) when
+// the phase is positive, and each later tile carries its cycle-relative slice. Returns null when the tile
+// count would exceed `maxTiles` (or geometry is degenerate) without allocating them.
+function planRepeatingGradientTiles(axis, rect, periodPx, phasePx, maxTiles) {
+  if (!(periodPx > 0) || !Number.isFinite(periodPx)) return null;
+  const alongY = axis === 'y' || axis === 'y-reverse';
+  const axisSize = alongY ? rect.h : rect.w;
+  if (!(axisSize > 0) || !Number.isFinite(axisSize)) return null;
+  const phase = Number.isFinite(phasePx) ? phasePx : 0;
+  const tol = Math.max(axisSize, periodPx) * 1e-12;
+  // Head is the first-stop phase inside its own cycle: a phase past one period (or past the whole axis)
+  // does not make the head a full period; the following tiles then slice their CSS span directly, so
+  // they stay painted correctly even when no tile starts cycle-aligned.
+  let head = 0;
+  if (phase > tol) {
+    const phaseInCycle = phase % periodPx;
+    if (phaseInCycle > tol && phaseInCycle < periodPx - tol) head = phaseInCycle;
+    else if (phaseInCycle >= periodPx - tol) head = Math.min(periodPx, axisSize);
+  }
+  const tiles = [];
+  if (head > 0) {
+    if (axisSize <= head + tol) {
+      tiles.push(makeRepeatingTileRect(axis, rect, 0, axisSize, -1));
+      return tiles.length > maxTiles ? null : tiles;
+    }
+    tiles.push(makeRepeatingTileRect(axis, rect, 0, head, -1));
+  }
+  const remaining = axisSize - head;
+  let full = Math.floor(remaining / periodPx + 1e-9);
+  let remainder = remaining - full * periodPx;
+  if (remainder <= tol || remainder <= periodPx * 1e-12) remainder = 0;
+  else if (remainder > periodPx) remainder = periodPx;
+  if (full < 0) full = 0;
+  const total = tiles.length + full + (remainder > 0 ? 1 : 0);
+  if (total < 1 || total > maxTiles) return null;
+  for (let i = 0; i < full; i++) {
+    tiles.push(makeRepeatingTileRect(axis, rect, head + i * periodPx, periodPx, 1));
+  }
+  if (remainder > 0) {
+    tiles.push(makeRepeatingTileRect(axis, rect, head + full * periodPx, remainder, remainder / periodPx));
+  }
+  return tiles;
+}
+
+// Distance of a tile's gradient-line-start edge from the box's start edge (0 for the first tile), used to
+// phase cycle-relative tile slices without recomputing tile positions.
+function tilePlanStartPx(axis, rect, tile) {
+  if (axis === 'y') return tile.rect.y - rect.y;
+  if (axis === 'y-reverse') return rect.y + rect.h - tile.rect.y - tile.rect.h;
+  if (axis === 'x') return tile.rect.x - rect.x;
+  return rect.x + rect.w - tile.rect.x - tile.rect.w;
+}
+
+function makeRepeatingTileRect(axis, rect, offset, extent, fraction) {
+  const x = rect.x;
+  const y = rect.y;
+  const w = rect.w;
+  const h = rect.h;
+  let tile;
+  if (axis === 'y') {
+    tile = { x, y: y + offset, w, h: extent };
+  } else if (axis === 'y-reverse') {
+    tile = { x, y: y + h - offset - extent, w, h: extent };
+  } else if (axis === 'x') {
+    tile = { x: x + offset, y, w: extent, h };
+  } else {
+    tile = { x: x + w - offset - extent, y, w: extent, h };
+  }
+  return { rect: tile, fraction };
 }
 
 function optionalNumber(value) {
@@ -2240,6 +2819,7 @@ const PSEUDO_NAME_BY_KEY = Object.freeze({ before: PSEUDO_BEFORE, after: PSEUDO_
 const PSEUDO_DESCRIPTOR_KEYS = new Set([
   'originNode', 'origin', 'pseudo', 'pseudoElement', 'style', 'rawStyle', 'layoutBox', 'box', 'rect',
   'content', 'text', 'order', 'runs', 'textRuns', 'contentRuns', 'glyphs', 'boxExtras', 'clipRect',
+  'backgroundLayers',
 ]);
 const PSEUDO_CONTENT_KEYWORDS = new Set([
   'none', 'normal', 'open-quote', 'close-quote', 'no-open-quote', 'no-close-quote',
@@ -2403,6 +2983,7 @@ function normalizePseudoDescriptor(raw, fallbackOrigin, forcedPseudo, sequence) 
     order,
     sequence,
     boxExtras: raw.boxExtras !== undefined ? raw.boxExtras : null,
+    backgroundLayers: Array.isArray(raw.backgroundLayers) ? cloneExtraValue(raw.backgroundLayers) : null,
     descriptor: raw,
     styleReady: false,
     normalizedStyle: null,
@@ -2507,7 +3088,7 @@ function defaultTextRunProvider() {
  * `RENDER_KIND.BACKDROP_BLUR` item as `{ nodeId, itemIndex, bounds, rect, radius, blur, opacity }`,
  * where `bounds` is the element screen rect `[x, y, w, h]` (the same value as the item's `rect`/`bounds`)
  * and `blur` is the blur radius in px (the same value as the item's `blur`/`backdropBlur`).
- * @returns {{ items: object[], boxes: object[], textRuns: object[], images: object[], backdropBlurs: object[], itemCount: number, texturePages: number[], viewport: object }}
+ * @returns {{ items: object[], boxes: object[], textRuns: object[], images: object[], backdropBlurs: object[], backgroundLayers: object[], itemCount: number, texturePages: number[], viewport: object }}
  */
 export function buildRenderPlan(input = {}) {
   const { root, styleOf } = input || {};
@@ -2520,12 +3101,20 @@ export function buildRenderPlan(input = {}) {
   const sideTables = input.sideTables || null;
   const resourceMap = input.resourceMap || null;
   const viewport = normalizeViewport(input.viewport);
+  const rootFontSize = normalizeRootFontSize(input.rootFontSize);
+  const maxGradientRepeatTiles = normalizeRepeatTileLimit(input.maxGradientRepeatTiles);
   const rawBoxExtrasOf = typeof input.boxExtrasOf === 'function'
     ? input.boxExtrasOf
     : (typeof input.getBoxExtras === 'function' ? input.getBoxExtras : null);
   const rawPseudoBoxExtrasOf = typeof input.pseudoBoxExtrasOf === 'function'
     ? input.pseudoBoxExtrasOf
     : (typeof input.getPseudoBoxExtras === 'function' ? input.getPseudoBoxExtras : null);
+  const rawBackgroundLayersOf = typeof input.backgroundLayersOf === 'function'
+    ? input.backgroundLayersOf
+    : (typeof input.getBackgroundLayers === 'function' ? input.getBackgroundLayers : null);
+  const rawPseudoBackgroundLayersOf = typeof input.pseudoBackgroundLayersOf === 'function'
+    ? input.pseudoBackgroundLayersOf
+    : (typeof input.getPseudoBackgroundLayers === 'function' ? input.getPseudoBackgroundLayers : null);
   const pseudoByNode = new Map();
   const pseudoByNodeId = new Map();
   let pseudoResolver = null;
@@ -2545,6 +3134,7 @@ export function buildRenderPlan(input = {}) {
   const textRuns = [];
   const images = [];
   const backdropBlurs = [];
+  const backgroundLayersMirror = [];
   const providedGradientBuilder = input.gradTableBuilder;
   const gradientTable = providedGradientBuilder
     && typeof providedGradientBuilder.begin === 'function'
@@ -2557,6 +3147,8 @@ export function buildRenderPlan(input = {}) {
   const rawStyleCache = new Map();
   const layoutCache = new Map();
   const boxExtrasCache = new Map();
+  const backgroundLayersCache = new Map();
+  const pseudoBackgroundLayersCache = new Map();
 
   function getBoxExtrasOptional(node) {
     if (!rawBoxExtrasOf || !node || typeof node !== 'object') return null;
@@ -2569,6 +3161,41 @@ export function buildRenderPlan(input = {}) {
       value = null;
     }
     boxExtrasCache.set(node, value);
+    return value;
+  }
+
+  // Optional background-image layer provider (element or pseudo). Cached per node / origin+pseudo per plan.
+  function getBackgroundLayersOptional(node, pseudo) {
+    if (!node || typeof node !== 'object') return null;
+    const pseudoKey = typeof pseudo === 'string' && pseudo.length > 0 ? pseudo : null;
+    if (pseudoKey === null) {
+      if (!rawBackgroundLayersOf) return null;
+      if (backgroundLayersCache.has(node)) return backgroundLayersCache.get(node);
+      let value = null;
+      try {
+        const raw = rawBackgroundLayersOf(node);
+        value = Array.isArray(raw) ? raw : null;
+      } catch (_backgroundLayersError) {
+        value = null;
+      }
+      backgroundLayersCache.set(node, value);
+      return value;
+    }
+    if (!rawPseudoBackgroundLayersOf) return null;
+    let byPseudo = pseudoBackgroundLayersCache.get(node);
+    if (!byPseudo) {
+      byPseudo = new Map();
+      pseudoBackgroundLayersCache.set(node, byPseudo);
+    }
+    if (byPseudo.has(pseudoKey)) return byPseudo.get(pseudoKey);
+    let value = null;
+    try {
+      const raw = rawPseudoBackgroundLayersOf(node, pseudoKey);
+      value = Array.isArray(raw) ? raw : null;
+    } catch (_pseudoBackgroundLayersError) {
+      value = null;
+    }
+    byPseudo.set(pseudoKey, value);
     return value;
   }
 
@@ -2661,6 +3288,12 @@ export function buildRenderPlan(input = {}) {
     if (fields.fontVariantNumeric !== undefined && Array.isArray(fields.fontVariantNumeric)) {
       item.fontVariantNumeric = fields.fontVariantNumeric.slice();
     }
+    if (fields.layerIndex !== undefined) item.layerIndex = fields.layerIndex;
+    if (fields.layerCount !== undefined) item.layerCount = fields.layerCount;
+    if (fields.tileIndex !== undefined) item.tileIndex = fields.tileIndex;
+    if (fields.tileCount !== undefined) item.tileCount = fields.tileCount;
+    if (fields.gradientRepeat !== undefined) item.gradientRepeat = fields.gradientRepeat;
+    if (fields.gradientFallback !== undefined) item.gradientFallback = fields.gradientFallback;
     if (fields.pseudo !== undefined) item.pseudo = fields.pseudo;
     if (fields.placeholder === true) item.placeholder = true;
     const index = items.length;
@@ -2683,6 +3316,216 @@ export function buildRenderPlan(input = {}) {
     if (backdropFilter !== null) out.backdropFilter = backdropFilter;
     if (fontVariantNumeric !== null) out.fontVariantNumeric = fontVariantNumeric;
     return out;
+  }
+
+  // Emits one gradient shader item for the layer path with the legacy field layout (opacity-scaled stops in
+  // the shared gradient table, `extra` / `uvRect` shader slots, stopBase/stopCount attached to `gradient`).
+  function emitGradientItem(gradient, opts) {
+    const kindCode = gradient.kind === 'radial' ? RENDER_KIND.RADIAL_GRAD : RENDER_KIND.LINEAR_GRAD;
+    const firstColor = gradient.stops.length > 0 ? gradient.stops[0].color.slice() : [0, 0, 0, 0];
+    firstColor[3] = clamp01(firstColor[3] * opts.opacity);
+    const tableStops = gradient.stops.map((stop) => ({
+      offset: stop.offset,
+      color: [stop.color[0], stop.color[1], stop.color[2], clamp01(stop.color[3] * opts.opacity)],
+    }));
+    const placed = gradientTable.addStops(tableStops);
+    gradient.stopBase = placed.stopBase;
+    gradient.stopCount = placed.stopCount;
+    let extra;
+    let uvRect = null;
+    if (kindCode === RENDER_KIND.RADIAL_GRAD) {
+      const geom = opts.geometry || radialGeometryOf(gradient, opts.localRect);
+      extra = [geom.rx, geom.ry, geom.cx, geom.cy];
+      uvRect = [placed.stopBase, placed.stopCount, 0, 0];
+    } else {
+      extra = [gradient.angle, placed.stopBase, placed.stopCount, 0];
+    }
+    return emitItem({
+      kind: kindCode,
+      role: 'gradient',
+      nodeId: opts.nodeId,
+      rect: opts.screenRect,
+      radius: opts.radius,
+      color: firstColor,
+      borderColor: TRANSPARENT,
+      borderWidth: 0,
+      matrix: opts.matrix,
+      clipRect: opts.clipScreen,
+      textureRef: null,
+      auxHandle: opts.auxHandle,
+      flags: opts.flags,
+      opacity: opts.opacity,
+      uvRect,
+      extra,
+      gradient,
+      ...(opts.meta || {}),
+    });
+  }
+
+  // Emits one prepared gradient layer (single item, radial-scaled repeat, axis-aligned tiled repeat, or the
+  // documented single-item fallback) and returns its plan.backgroundLayers mirror entry.
+  function emitPreparedGradientLayer(entry, opts) {
+    const { nodeId, style, rect, screen, clipScreen, localMatrix, opacity, baseMeta, singleAux, index } = opts;
+    const gradient = entry.norm.gradient;
+    const lengthUnresolved = entry.norm.lengthUnresolved;
+    const single = (g, flags, extraMeta, geometry) => emitGradientItem(g, {
+      nodeId,
+      screenRect: screen,
+      localRect: rect,
+      radius: style.radius,
+      matrix: localMatrix,
+      clipScreen,
+      opacity,
+      auxHandle: singleAux,
+      flags,
+      geometry: geometry || null,
+      meta: extraMeta ? { ...baseMeta, ...extraMeta } : baseMeta,
+    });
+    const mirrorBase = { index, type: 'gradient', repeat: gradient.repeating === true };
+    if (gradient.repeating !== true) {
+      const itemIndex = single(gradient, 0, lengthUnresolved ? { gradientFallback: 'length-stop-unresolved' } : null);
+      return {
+        itemIndex,
+        itemCount: 1,
+        mirror: {
+          ...mirrorBase,
+          paint: 'single',
+          itemIndex,
+          itemCount: 1,
+          ...(lengthUnresolved ? { gradientFallback: 'length-stop-unresolved' } : {}),
+        },
+      };
+    }
+    const stops = gradient.stops;
+    const pFirst = stops.length > 0 ? stops[0].offset : 0;
+    const pLast = stops.length > 0 ? stops[stops.length - 1].offset : 0;
+    const period = pLast - pFirst;
+    const fallback = (reason) => {
+      const itemIndex = single(gradient, INSTANCE_FLAGS.GRADIENT_REPEAT, {
+        gradientRepeat: 'fallback',
+        gradientFallback: reason,
+      });
+      return {
+        itemIndex,
+        itemCount: 1,
+        mirror: { ...mirrorBase, paint: 'fallback', gradientRepeat: 'fallback', gradientFallback: reason, itemIndex, itemCount: 1 },
+      };
+    };
+    if (lengthUnresolved) return fallback('length-stop-unresolved');
+    if (!(period > 0)) return fallback('zero-period');
+    // Stops already ordered within [0, 1] with the cycle spanning the whole line: one fract() item paints
+    // the CSS cycles exactly (legacy-compatible when the first stop sits at 0).
+    const inBoxOrdered = pFirst >= -GRADIENT_REPEAT_EPSILON
+      && pLast <= 1 + GRADIENT_REPEAT_EPSILON
+      && period >= 1 - GRADIENT_REPEAT_EPSILON;
+    if (inBoxOrdered) {
+      const exact = pLast === 1 && pFirst === 0
+        ? gradient
+        : {
+          ...gradient,
+          stops: stops.map((stop) => ({
+            offset: Math.min(1, Math.max(0, stop.offset)),
+            color: stop.color,
+          })),
+        };
+      const itemIndex = single(exact, INSTANCE_FLAGS.GRADIENT_REPEAT, null);
+      return { itemIndex, itemCount: 1, mirror: { ...mirrorBase, paint: 'single', itemIndex, itemCount: 1 } };
+    }
+    // One cycle covers/overflows the whole line (period >= 1): no fract wrap is visible, so paint the CSS
+    // ramp clipped to [0, 1] including any preceding-cycle segment before pFirst. The span slice keeps
+    // only the stops on [0, 1] with both endpoint colors interpolated on the current cycle.
+    if (period >= 1 - GRADIENT_REPEAT_EPSILON) {
+      const clippedStops = sliceCycleWindow(stops, pFirst, period, 0, 1);
+      const clipped = { ...gradient, stops: clippedStops };
+      const itemIndex = single(clipped, 0, { gradientRepeat: 'clipped' });
+      return { itemIndex, itemCount: 1, mirror: { ...mirrorBase, paint: 'single', gradientRepeat: 'clipped', itemIndex, itemCount: 1 } };
+    }
+    if (gradient.kind === 'radial') {
+      const scaledStops = stops.map((stop) => {
+        let offset = (stop.offset - pFirst) / period;
+        if (Math.abs(offset - 1) <= 1e-9) offset = 1;
+        if (Math.abs(offset) <= 1e-9) offset = 0;
+        return { offset: Math.min(1, Math.max(0, offset)), color: stop.color };
+      });
+      const scaledGradient = { ...gradient, stops: scaledStops };
+      const geom = entry.norm.geometry || radialGeometryOf(gradient, rect);
+      const scaledGeometry = {
+        rx: Math.max(geom.rx * period, 0.0001),
+        ry: Math.max(geom.ry * period, 0.0001),
+        cx: geom.cx,
+        cy: geom.cy,
+      };
+      // fract(t) wraps at scaled-radius multiples while the CSS cycle starts at pFirst of the unscaled
+      // radius; with a nonzero phase the inner disc [0, pFirst) would paint the first stop solid instead
+      // of the preceding-cycle ramp, which one fract() item cannot express. That is the documented
+      // fallback shape for the phased radial case.
+      const phased = Math.abs(pFirst) > GRADIENT_REPEAT_EPSILON;
+      const itemIndex = single(scaledGradient, INSTANCE_FLAGS.GRADIENT_REPEAT, phased
+        ? { gradientRepeat: 'fallback', gradientFallback: 'cycle-phase' }
+        : { gradientRepeat: 'scaled' }, scaledGeometry);
+      const paint = phased ? 'fallback' : 'scaled';
+      const repeatMeta = phased ? { gradientRepeat: 'fallback', gradientFallback: 'cycle-phase' } : { gradientRepeat: 'scaled' };
+      return { itemIndex, itemCount: 1, mirror: { ...mirrorBase, paint, ...repeatMeta, itemIndex, itemCount: 1 } };
+    }
+    const axis = gradientAxisAlignedKind(gradient.angle);
+    if (axis === null) return fallback('angled-repeating');
+    if (style.radius.some((value) => value > 0)) return fallback('rounded-corners');
+    const axisLength = axis === 'y' || axis === 'y-reverse' ? rect.h : rect.w;
+    const periodPx = period * axisLength;
+    const phasePx = pFirst * axisLength;
+    const tilePlan = planRepeatingGradientTiles(axis, rect, periodPx, phasePx, maxGradientRepeatTiles);
+    if (!tilePlan) return fallback('tile-budget');
+    const fullStops = stops.map((stop) => {
+      let offset = (stop.offset - pFirst) / period;
+      if (Math.abs(offset - 1) <= 1e-9) offset = 1;
+      if (Math.abs(offset) <= 1e-9) offset = 0;
+      return { offset: Math.min(1, Math.max(0, offset)), color: stop.color };
+    });
+    // A full-period tile paints cycle-relative stops exactly only when its line start is congruent to
+    // pFirst modulo the period (the head plan phases tiles that way, but a negative or beyond-line first
+    // stop leaves every tile offset by the phase); otherwise the tile must slice its CSS span. Aligned
+    // tiles reuse the shared cycle-relative stop list so the gradient table dedupes them to one group.
+    const cycleAligned = (lineStart) => {
+      const phasePos = cyclePhasePosition(lineStart, pFirst, period);
+      const distance = Math.min(
+        Math.abs(phasePos - pFirst),
+        Math.abs(phasePos - (pFirst + period)),
+      );
+      return distance <= Math.max(gradientOffsetEpsilon(phasePos, pFirst), period * 1e-9);
+    };
+    const tileCount = tilePlan.length;
+    let firstIndex = -1;
+    for (let tileIndex = 0; tileIndex < tileCount; tileIndex++) {
+      const tile = tilePlan[tileIndex];
+      const alongY = axis === 'y' || axis === 'y-reverse';
+      const tileStartPx = tilePlanStartPx(axis, rect, tile);
+      const tileLineStart = tileStartPx / axisLength;
+      const tileLineFraction = (alongY ? tile.rect.h : tile.rect.w) / axisLength;
+      const tileStops = tile.fraction < 0
+        ? sliceCycleWindow(stops, pFirst, period, tileLineStart, tileLineFraction)
+        : tile.fraction >= 1 - gradientOffsetEpsilon(tile.fraction, 1) && cycleAligned(tileLineStart)
+          ? fullStops.map((stop) => ({ offset: stop.offset, color: stop.color }))
+          : sliceCycleWindow(stops, pFirst, period, tileLineStart, tileLineFraction);
+      const itemIndex = emitGradientItem({ ...gradient, stops: tileStops }, {
+        nodeId,
+        screenRect: toScreenRect(tile.rect, viewport),
+        localRect: tile.rect,
+        radius: ZERO4,
+        matrix: localMatrix,
+        clipScreen,
+        opacity,
+        auxHandle: -1,
+        flags: 0,
+        geometry: null,
+        meta: { ...baseMeta, tileIndex, tileCount, gradientRepeat: 'tiles' },
+      });
+      if (firstIndex < 0) firstIndex = itemIndex;
+    }
+    return {
+      itemIndex: firstIndex,
+      itemCount: tileCount,
+      mirror: { ...mirrorBase, paint: 'tiles', gradientRepeat: 'tiles', tileCount, itemIndex: firstIndex, itemCount: tileCount },
+    };
   }
 
   // Recursively normalizes the accepted `pseudoElements` shapes (descriptor, array/Set, Map, pseudo-keyed
@@ -2765,6 +3608,9 @@ export function buildRenderPlan(input = {}) {
       }
     }
     entry.normalizedStyle = normalizeStyle(entry.rawStyle, sideTables, extras);
+    if (Array.isArray(entry.backgroundLayers)) {
+      entry.normalizedStyle = { ...entry.normalizedStyle, backgroundLayers: entry.backgroundLayers };
+    }
     entry.styleReady = true;
     return entry.normalizedStyle;
   }
@@ -3051,93 +3897,250 @@ export function buildRenderPlan(input = {}) {
     const bgColor = style.bgColor;
     const bgVisible = bgColor[3] > 0;
 
-    const gradientRaw = resolveSideRef(sideTables, 'gradient', style.gradRef);
-    const gradient = gradientRaw ? normalizeGradient(gradientRaw) : null;
-    const imageResource = resolveBackgroundImage(style.bgImageResId, resourceMap, sideTables);
+    const layerList = Array.isArray(style.backgroundLayers)
+      ? style.backgroundLayers
+      : getBackgroundLayersOptional(node, meta ? meta.pseudo : null);
+    let layerPrepared = null;
+    if (Array.isArray(layerList) && layerList.length > 0) {
+      const layerCtx = {
+        rect,
+        fontSize: finiteOr(style.fontSize, 16),
+        rootFontSize,
+        viewport: { width: viewport.width, height: viewport.height },
+      };
+      const prepared = new Array(layerList.length);
+      let gradientReady = false;
+      for (let i = 0; i < layerList.length; i++) {
+        const layer = layerList[i];
+        if (!layer || typeof layer !== 'object') {
+          prepared[i] = { index: i, type: 'invalid', paintable: false, reason: 'invalid-layer' };
+          continue;
+        }
+        if (layer.type === 'gradient' && layer.gradient && typeof layer.gradient === 'object') {
+          const norm = normalizeLayerGradient(layer.gradient, layerCtx);
+          if (norm) {
+            prepared[i] = { index: i, type: 'gradient', norm, paintable: true };
+            gradientReady = true;
+          } else {
+            prepared[i] = { index: i, type: 'gradient', paintable: false, reason: 'invalid-gradient' };
+          }
+          continue;
+        }
+        if (layer.type === 'url' && typeof layer.url === 'string') {
+          const resource = resolveResource(resourceMap, layer.url);
+          if (resource) prepared[i] = { index: i, type: 'url', url: layer.url, resource, paintable: true };
+          else prepared[i] = { index: i, type: 'url', url: layer.url, paintable: false, reason: 'resource-unresolved' };
+          continue;
+        }
+        prepared[i] = { index: i, type: typeof layer.type === 'string' ? layer.type : 'invalid', paintable: false, reason: 'unsupported-layer' };
+      }
+      if (gradientReady) layerPrepared = prepared;
+    }
 
     let backgroundEmitted = false;
-    if (gradient) {
-      const firstColor = gradient.stops.length > 0 ? gradient.stops[0].color.slice() : [0, 0, 0, 0];
-      firstColor[3] = clamp01(firstColor[3] * opacity);
-      const kind = gradient.kind === 'radial' ? RENDER_KIND.RADIAL_GRAD : RENDER_KIND.LINEAR_GRAD;
-      // M516 gradient shaders read color/alpha exclusively from uGradTable (aColor is ignored), so the
-      // element's accumulated opacity must scale every stop alpha before interning into the table.
-      const tableStops = gradient.stops.map((stop) => ({
-        offset: stop.offset,
-        color: [stop.color[0], stop.color[1], stop.color[2], clamp01(stop.color[3] * opacity)],
-      }));
-      const placed = gradientTable.addStops(tableStops);
-      let extra;
-      let uvRect = null;
-      if (kind === RENDER_KIND.RADIAL_GRAD) {
-        const geom = radialGeometryOf(gradient, rect);
-        extra = [geom.rx, geom.ry, geom.cx, geom.cy];
-        uvRect = [placed.stopBase, placed.stopCount, 0, 0];
-      } else {
-        extra = [gradient.angle, placed.stopBase, placed.stopCount, 0];
+    if (layerPrepared) {
+      // CSS background-color paints below every background image layer.
+      if (bgVisible) {
+        const fill = bgColor.slice();
+        fill[3] = clamp01(fill[3] * opacity);
+        const index = emitItem({
+          kind: RENDER_KIND.BOX,
+          role: 'background',
+          nodeId,
+          rect: screen,
+          radius: style.radius,
+          color: fill,
+          borderColor: TRANSPARENT,
+          borderWidth: 0,
+          matrix: localMatrix,
+          clipRect: clipScreen,
+          textureRef: null,
+          auxHandle: -1,
+          flags: 0,
+          opacity,
+          extra: ZERO4,
+          ...(pseudoFields || {}),
+          ...(styleExtras || {}),
+        });
+        boxes.push({
+          nodeId,
+          itemIndex: index,
+          role: 'background',
+          rect: screen.slice(),
+          radius: style.radius.slice(),
+          color: fill.slice(),
+          borderColor: TRANSPARENT.slice(),
+          borderWidth: 0,
+          ...(pseudoFields || {}),
+        });
       }
-      const gradientItem = gradient;
-      gradientItem.stopBase = placed.stopBase;
-      gradientItem.stopCount = placed.stopCount;
-      emitItem({
-        kind,
-        role: 'gradient',
+      const multiLayer = layerPrepared.length > 1;
+      const mirrorLayers = new Array(layerPrepared.length);
+      // CSS paints the last listed background layer first (bottom); the first listed layer is topmost.
+      for (let i = layerPrepared.length - 1; i >= 0; i--) {
+        const entry = layerPrepared[i];
+        const layerMeta = multiLayer ? { layerIndex: entry.index, layerCount: layerPrepared.length } : null;
+        const baseMeta = { ...(layerMeta || {}), ...(styleExtras || {}), ...(pseudoFields || {}) };
+        if (entry.type === 'gradient' && entry.paintable) {
+          const singleAux = multiLayer ? -1 : numericHandle(style.gradRef);
+          const result = emitPreparedGradientLayer(entry, {
+            nodeId,
+            style,
+            rect,
+            screen,
+            clipScreen,
+            localMatrix,
+            opacity,
+            baseMeta,
+            singleAux,
+            index: entry.index,
+          });
+          mirrorLayers[entry.index] = result.mirror;
+          continue;
+        }
+        if (entry.type === 'url' && entry.paintable) {
+          const resource = entry.resource;
+          const uv = resource.uvRect || DEFAULT_UV;
+          const resourceId = resource.resourceId !== undefined && resource.resourceId !== null ? resource.resourceId : entry.url;
+          const index = emitItem({
+            kind: RENDER_KIND.TEXTURE_QUAD,
+            role: 'background-image',
+            nodeId,
+            rect: screen,
+            radius: style.radius,
+            color: [1, 1, 1, opacity],
+            borderColor: TRANSPARENT,
+            borderWidth: 0,
+            matrix: localMatrix,
+            clipRect: clipScreen,
+            textureRef: resource.textureRef,
+            texOrAtlasPage: resource.page,
+            uvRect: uv,
+            auxHandle: -1,
+            flags: 0,
+            opacity,
+            extra: ZERO4,
+            resourceId,
+            src: resource.src,
+            ...baseMeta,
+          });
+          images.push({
+            nodeId,
+            itemIndex: index,
+            rect: screen.slice(),
+            resourceId,
+            textureRef: resource.textureRef,
+            src: resource.src,
+            uvRect: uv.slice(),
+            ...(pseudoFields || {}),
+          });
+          mirrorLayers[entry.index] = { index: entry.index, type: 'url', paint: 'image', itemIndex: index, itemCount: 1 };
+          continue;
+        }
+        mirrorLayers[entry.index] = {
+          index: entry.index,
+          type: entry.type,
+          paint: 'metadata-only',
+          ...(entry.reason ? { reason: entry.reason } : {}),
+          ...(entry.url ? { url: entry.url } : {}),
+        };
+      }
+      backgroundLayersMirror.push({
         nodeId,
-        rect: screen,
-        radius: style.radius,
-        color: firstColor,
-        borderColor: TRANSPARENT,
-        borderWidth: 0,
-        matrix: localMatrix,
-        clipRect: clipScreen,
-        textureRef: null,
-        auxHandle: numericHandle(style.gradRef),
-        flags: gradient.repeating ? INSTANCE_FLAGS.GRADIENT_REPEAT : 0,
-        opacity,
-        uvRect,
-        extra,
-        gradient,
         ...(pseudoFields || {}),
-        ...(styleExtras || {}),
+        layerCount: layerPrepared.length,
+        layers: mirrorLayers,
       });
       backgroundEmitted = true;
-    } else if (imageResource) {
-      const uv = imageResource.uvRect || DEFAULT_UV;
-      const bgResourceId = imageResource.resourceId !== undefined && imageResource.resourceId !== null ? imageResource.resourceId : style.bgImageResId;
-      const index = emitItem({
-        kind: RENDER_KIND.TEXTURE_QUAD,
-        role: 'background-image',
-        nodeId,
-        rect: screen,
-        radius: style.radius,
-        color: [1, 1, 1, opacity],
-        borderColor: TRANSPARENT,
-        borderWidth: 0,
-        matrix: localMatrix,
-        clipRect: clipScreen,
-        textureRef: imageResource.textureRef,
-        texOrAtlasPage: imageResource.page,
-        uvRect: uv,
-        auxHandle: -1,
-        flags: 0,
-        opacity,
-        extra: ZERO4,
-        resourceId: bgResourceId,
-        src: imageResource.src,
-        ...(pseudoFields || {}),
-        ...(styleExtras || {}),
-      });
-      backgroundEmitted = true;
-      images.push({
-        nodeId,
-        itemIndex: index,
-        rect: screen.slice(),
-        resourceId: bgResourceId,
-        textureRef: imageResource.textureRef,
-        src: imageResource.src,
-        uvRect: uv.slice(),
-        ...(pseudoFields || {}),
-      });
+    }
+
+    if (!backgroundEmitted) {
+      const gradientRaw = resolveSideRef(sideTables, 'gradient', style.gradRef);
+      const gradient = gradientRaw ? normalizeGradient(gradientRaw) : null;
+      const imageResource = resolveBackgroundImage(style.bgImageResId, resourceMap, sideTables);
+      if (gradient) {
+        const firstColor = gradient.stops.length > 0 ? gradient.stops[0].color.slice() : [0, 0, 0, 0];
+        firstColor[3] = clamp01(firstColor[3] * opacity);
+        const kind = gradient.kind === 'radial' ? RENDER_KIND.RADIAL_GRAD : RENDER_KIND.LINEAR_GRAD;
+        // M516 gradient shaders read color/alpha exclusively from uGradTable (aColor is ignored), so the
+        // element's accumulated opacity must scale every stop alpha before interning into the table.
+        const tableStops = gradient.stops.map((stop) => ({
+          offset: stop.offset,
+          color: [stop.color[0], stop.color[1], stop.color[2], clamp01(stop.color[3] * opacity)],
+        }));
+        const placed = gradientTable.addStops(tableStops);
+        let extra;
+        let uvRect = null;
+        if (kind === RENDER_KIND.RADIAL_GRAD) {
+          const geom = radialGeometryOf(gradient, rect);
+          extra = [geom.rx, geom.ry, geom.cx, geom.cy];
+          uvRect = [placed.stopBase, placed.stopCount, 0, 0];
+        } else {
+          extra = [gradient.angle, placed.stopBase, placed.stopCount, 0];
+        }
+        const gradientItem = gradient;
+        gradientItem.stopBase = placed.stopBase;
+        gradientItem.stopCount = placed.stopCount;
+        emitItem({
+          kind,
+          role: 'gradient',
+          nodeId,
+          rect: screen,
+          radius: style.radius,
+          color: firstColor,
+          borderColor: TRANSPARENT,
+          borderWidth: 0,
+          matrix: localMatrix,
+          clipRect: clipScreen,
+          textureRef: null,
+          auxHandle: numericHandle(style.gradRef),
+          flags: gradient.repeating ? INSTANCE_FLAGS.GRADIENT_REPEAT : 0,
+          opacity,
+          uvRect,
+          extra,
+          gradient,
+          ...(pseudoFields || {}),
+          ...(styleExtras || {}),
+        });
+        backgroundEmitted = true;
+      } else if (imageResource) {
+        const uv = imageResource.uvRect || DEFAULT_UV;
+        const bgResourceId = imageResource.resourceId !== undefined && imageResource.resourceId !== null ? imageResource.resourceId : style.bgImageResId;
+        const index = emitItem({
+          kind: RENDER_KIND.TEXTURE_QUAD,
+          role: 'background-image',
+          nodeId,
+          rect: screen,
+          radius: style.radius,
+          color: [1, 1, 1, opacity],
+          borderColor: TRANSPARENT,
+          borderWidth: 0,
+          matrix: localMatrix,
+          clipRect: clipScreen,
+          textureRef: imageResource.textureRef,
+          texOrAtlasPage: imageResource.page,
+          uvRect: uv,
+          auxHandle: -1,
+          flags: 0,
+          opacity,
+          extra: ZERO4,
+          resourceId: bgResourceId,
+          src: imageResource.src,
+          ...(pseudoFields || {}),
+          ...(styleExtras || {}),
+        });
+        backgroundEmitted = true;
+        images.push({
+          nodeId,
+          itemIndex: index,
+          rect: screen.slice(),
+          resourceId: bgResourceId,
+          textureRef: imageResource.textureRef,
+          src: imageResource.src,
+          uvRect: uv.slice(),
+          ...(pseudoFields || {}),
+        });
+      }
     }
 
     if (!backgroundEmitted && (bgVisible || borderVisible)) {
@@ -3638,6 +4641,7 @@ export function buildRenderPlan(input = {}) {
     textRuns,
     images,
     backdropBlurs,
+    backgroundLayers: backgroundLayersMirror,
     itemCount: items.length,
     texturePages,
     gradTable: gradientTable.build(),
@@ -3741,12 +4745,22 @@ export function createDrawRenderPlan(plan) {
   const images = Array.isArray(plan.images)
     ? plan.images.map((image) => (image && Number.isInteger(image.itemIndex) ? { ...image, itemIndex: remap(image.itemIndex) } : image))
     : plan.images;
+  const backgroundLayers = Array.isArray(plan.backgroundLayers)
+    ? plan.backgroundLayers.map((entry) => {
+      if (!entry || typeof entry !== 'object' || !Array.isArray(entry.layers)) return entry;
+      return {
+        ...entry,
+        layers: entry.layers.map((layer) => (layer && Number.isInteger(layer.itemIndex) ? { ...layer, itemIndex: remap(layer.itemIndex) } : layer)),
+      };
+    })
+    : plan.backgroundLayers;
   return {
     ...plan,
     items: drawItems,
     boxes,
     textRuns,
     images,
+    backgroundLayers,
     itemCount: drawItems.length,
     texturePages: [...pageSet].sort((a, b) => a - b),
   };
