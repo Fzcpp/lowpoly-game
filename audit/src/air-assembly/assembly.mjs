@@ -1005,6 +1005,10 @@ export function createAir1RuntimeAssembly(options = {}) {
           }
         } else if (callContext.sideTables && typeof callContext.sideTables === 'object') {
           callContext.sideTables = withResolverTransformTable(callContext.sideTables, styleResolver);
+        } else if (typeof callContext.getSideTables === 'function') {
+          // Per-call getSideTables without a `transforms` table still inherits it.
+          const callerGet = callContext.getSideTables;
+          callContext.getSideTables = (...args) => withResolverTransformTable(callerGet(...args), styleResolver);
         }
       } catch (_sideTableWiringError) {
         // Leave hostile caller hooks untouched; layout handles them fail-soft.

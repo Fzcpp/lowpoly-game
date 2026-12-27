@@ -92,6 +92,19 @@ test('m947 assembly explicit caller per-call getSideTables and user layoutOption
     const box = out.nodes.get(el);
     assert.ok(box.resolvedTransform, 'per-call custom side table produced resolvedTransform');
     near(box.resolvedTransform[4], -20);
+
+    // Per-call getSideTables WITHOUT a `transforms` key inherits the resolver
+    // table (partial tables must not hide TRANSFORM_REF); explicit caller
+    // transforms above still won because withResolverTransformTable only
+    // fills a missing table.
+    const inherited = handle.layoutEngine.layoutTree(handle.root, {
+      viewport: VP,
+      getStyleRecord: (n) => sr.resolveNode(n, { viewport: VP }),
+      getSideTables: () => ({ customKey: [1] }),
+    });
+    const ibox = inherited.nodes.get(el);
+    near(ibox.x, 400);
+    assert.deepEqual(ibox.resolvedTransform, [1, 0, 0, 1, -100, 0]);
   } finally {
     handle.dispose();
   }
