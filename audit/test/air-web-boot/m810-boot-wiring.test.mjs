@@ -17,6 +17,10 @@
 // at the split point -> suffix, with the per-tick double-drain guard
 // intact (a second drawPlan in the same tick never re-runs the game loop)
 // and an end-of-tick fallback drain for drawPlan-less renderers.
+// Round 2 (P2-1): a game callback that disposes the boot inside the split
+// drain must abort the tick — no suffix draw, no endFrame, no shared-GL
+// flush/count, `rendered:false`/`reason:'disposed'` (D3), exactly the
+// pre-split base semantics now that the callback runs inside drawPlan.
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -296,6 +300,109 @@ test('webgl2-3d split drain: a second drawPlan in the same tick never re-runs th
     assert.equal(boot.frameQueue.getStats().pending, 0);
   } finally {
     boot.dispose();
+  }
+});
+
+test('webgl2-3d split drain: dispose inside the split drain aborts the tick (no suffix, no shared-GL accounting)', async () => {
+  const events = [];
+  let bootRef = null;
+  let disposeCount = 0;
+  const evaluator = createRecordingEvaluator({
+    run(record) {
+      const win = record.win;
+      win.__gl = win.document.getElementById('gl') ? win.document.getElementById('gl').getContext('webgl2') : null;
+      win.requestAnimationFrame((ts) => {
+        events.push(`game@${ts}`);
+        bootRef.dispose();
+      });
+    },
+  });
+  // Stub assembly whose renderer dispose is observable, mirroring the stub
+  // in helpers.mjs, so the dispose ordering inside drawPlan is pinned.
+  const factory = async (assemblyOptions) => {
+    const doc = buildDocumentFromHtml(typeof assemblyOptions.html === 'string' ? assemblyOptions.html : '');
+    const renderer = {
+      beginFrame() { events.push('beginFrame'); return renderer; },
+      drawPlan(plan) {
+        events.push(`draw:${plan.items.map((it) => it.label).join(',')}`);
+        return { drawCalls: 1, instanceCount: plan.items.length };
+      },
+      endFrame() { events.push('endFrame'); },
+      dispose() { events.push('rendererDispose'); },
+    };
+    return {
+      doc,
+      renderer,
+      record: { options: assemblyOptions, renderFrameCalls: [] },
+      layoutEngine: {
+        layoutTree() {
+          return {
+            nodes: new Map([
+              [doc.documentElement, { x: 0, y: 0, w: 800, h: 600 }],
+              [doc.body, { x: 0, y: 0, w: 800, h: 600 }],
+            ]),
+            source: 'm810-dispose',
+            stats: {},
+          };
+        },
+      },
+      renderFrame(ts) {
+        events.push('renderFrame');
+        renderer.beginFrame({ timestamp: ts });
+        const p = makePlan(doc, [
+          { label: 'root0', root: true, rootIndex: 0 },
+          { label: 'root1', root: true, rootIndex: 1 },
+          { label: 'ui' },
+        ]);
+        renderer.drawPlan(p.plan, p.packed, { timestamp: ts, viewport: { ...VIEWPORT } });
+        renderer.endFrame({ timestamp: ts });
+        return { rendered: true, instanceCount: 1, drawCalls: 1 };
+      },
+      getStats() { return {}; },
+      diagnostics() { return {}; },
+      ready: Promise.resolve({ ok: true }),
+      dispose() { disposeCount += 1; events.push('assemblyDispose'); renderer.dispose(); },
+    };
+  };
+  const envBundle = createFakeEnv();
+  const boot = createAirGameBoot({
+    env: envBundle.env,
+    baseUrl: undefined,
+    options: {
+      html: GL_HTML,
+      mode: 'webgl2-3d',
+      notifyResizeOnInit: false,
+      evaluator: evaluator.evaluate,
+      deps: { createAssembly: factory },
+    },
+  });
+  bootRef = boot;
+  try {
+    await boot.init();
+    assert.equal(boot.mode, 'webgl2-3d');
+    events.length = 0;
+    const result = boot.render(16);
+    assert.equal(result.rendered, false, 'dispose during the split drain aborts the frame (D3), no rendered:true');
+    assert.equal(result.reason, 'disposed');
+    assert.equal(result.drainedCallbacks, 1, 'the disposing callback ran exactly once');
+    assert.deepEqual(
+      events,
+      ['renderFrame', 'beginFrame', 'draw:root0,root1', 'game@16', 'assemblyDispose', 'rendererDispose', 'endFrame'],
+      'prefix drawn, callback disposes synchronously; suffix draw skipped, assembly endFrame is the stub no-op after teardown',
+    );
+    assert.equal(disposeCount, 1, 'assembly disposed exactly once inside the callback');
+    const frames = boot.getDiagnostics().frames;
+    assert.equal(frames.sharedGlFrames, 0, 'no shared-GL frame counted on a disposed boot');
+    assert.equal(frames.renderedFrames, 0, 'the aborted tick is not counted as rendered');
+    // A second render on the disposed boot fails closed without re-draining.
+    assert.throws(
+      () => boot.render(32),
+      (err) => err && err.code === 'AIR_WEB_BOOT_DISPOSED',
+      'render() after dispose throws instead of draining again',
+    );
+    assert.equal(boot.frameQueue.getStats().pending, 0, 'no double drain after dispose');
+  } finally {
+    try { boot.dispose(); } catch { /* already disposed */ }
   }
 });
 

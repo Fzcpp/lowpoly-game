@@ -2820,7 +2820,7 @@ export function createAirGameBoot(input = {}) {
         presentError = err;
         stats.presentErrors += 1;
       } finally {
-        resetRendererFrameCaches(renderer);
+        if (!disposed) resetRendererFrameCaches(renderer);
       }
     }
 
@@ -2904,7 +2904,11 @@ export function createAirGameBoot(input = {}) {
         presentError = err;
         stats.presentErrors += 1;
       } finally {
-        resetRendererFrameCaches(renderer);
+        // M810 r2 (P2-1): a callback that disposed the boot already restored
+        // the renderer hooks and disposed the handle synchronously; touching
+        // the renderer's frame-cache reset here would run boot machinery on
+        // the torn-down renderer. Skip it once disposed.
+        if (!disposed) resetRendererFrameCaches(renderer);
       }
     }
 
@@ -2918,12 +2922,21 @@ export function createAirGameBoot(input = {}) {
         const prefixResult = originalDrawPlan.call(this, prefix.plan, prefix.packed, ctxArg);
         if (needsPresent) presentWithIsolation(timestamp);
         else drainGameAtSplitPoint(timestamp);
+        // M810 r2 (P2-1): the split drain runs arbitrary game rAF callbacks
+        // inside drawPlan — one may dispose the boot mid-frame. dispose()
+        // restores the renderer hooks and tears down the handle, so the
+        // captured originalDrawPlan would now draw the suffix onto the live,
+        // disposed renderer. Bail out with the prefix result instead;
+        // render() re-checks `disposed` after handle.renderFrame returns
+        // before any shared-GL accounting (D3), so the tick aborts cleanly.
+        if (disposed) return prefixResult;
         if (split.prefix >= split.total) return prefixResult;
         const suffix = sliceDrawPlanView(planArg, packedArg, split.prefix, split.total);
         return originalDrawPlan.call(this, suffix.plan, suffix.packed, ctxArg);
       }
       if (needsPresent) presentWithIsolation(timestamp);
       else drainGameAtSplitPoint(timestamp);
+      if (disposed) return undefined;
       return originalDrawPlan.call(this, planArg, packedArg, ctxArg);
     };
     renderer.drawPlan = wrappedDrawPlan;
@@ -3703,6 +3716,18 @@ export function createAirGameBoot(input = {}) {
         throw airWebBootError(CODES.FRAME_FAILED, `air-web-boot: assembly renderFrame threw: ${errorMessage(err)}`, { cause: err });
       }
       if (disposed) {
+        presentError = null;
+        const aborted = buildAbortedFrameResult(frameIndex, ts, drain.invoked, uploadResult, 'disposed');
+        boot.lastFrame = aborted;
+        return aborted;
+      }
+      // M810 r2 (P2-1): same disposed check, but placed before the
+      // end-of-tick fallback drain and the shared-GL accounting below. A
+      // game callback that disposed the boot inside the split drain was
+      // already covered by the check above when renderFrame returned; this
+      // second guard keeps any future code between the two checks (and the
+      // fallback drain itself) from flushing/counting on a disposed boot.
+      if (gameDrainConsumedInTick === null && resolvedMode === 'webgl2-3d' && disposed) {
         presentError = null;
         const aborted = buildAbortedFrameResult(frameIndex, ts, drain.invoked, uploadResult, 'disposed');
         boot.lastFrame = aborted;
