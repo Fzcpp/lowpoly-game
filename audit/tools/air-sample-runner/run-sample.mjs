@@ -46,8 +46,8 @@
  *   node tools/air-sample-runner/run-sample.mjs [--game <id>] [--game-dir <dir>]
  *     [--games-root <dir>] [--chrome <path>] [--out <report.json>] [--screenshot <shot.png>]
  *     [--timeout-ms <ms>] [--width W --height H] [--dpr N] [--min-frames N]
- *     [--pin-render-scale 0.5|0.75|1] [--pin-auto-quality off]
- *     [--script-errors throw|record] [--keep-profile] [--ignore-browser-locks]
+ *     [--pin-render-scale 0.5|0.75|1] [--pin-auto-quality off] [--hold-clock|--no-hold-clock]
+ *     [--audio|--no-audio] [--script-errors throw|record] [--keep-profile] [--ignore-browser-locks]
  *
  * Environment:
  *   CHROME   path to Chrome executable (fallback when --chrome omitted)
@@ -302,6 +302,15 @@ export function parseSampleArgs(argv = process.argv.slice(2)) {
         options.scriptErrors = value;
         break;
       }
+      // M812: --hold-clock forwards the M763 opt-in held clock; --no-hold-clock
+      // explicitly leaves it off (the boot default). Values are refused, never
+      // silently consumed as the next argument.
+      case '--hold-clock': options.holdClockWhileMediaGated = true; break;
+      case '--no-hold-clock': options.holdClockWhileMediaGated = false; break;
+      case '--audio': options.audio = true; break;
+      // M812 (M736-B3): the runner installs the WebAudio shim by default;
+      // --no-audio is the explicit opt-out.
+      case '--no-audio': options.audio = false; break;
       case '--keep-profile': options.keepProfile = true; break;
       case '--ignore-browser-locks': options.ignoreBrowserLocks = true; break;
       case '--system-fonts': options.systemFonts = true; break;
@@ -334,6 +343,10 @@ export function formatSampleHelp() {
     '  --min-frames <n>         Rendered frames required for ready (default: 3)',
     '  --pin-render-scale <n>   Pin the game render-scale setting to 0.5|0.75|1 before capture for deterministic captures (default: unpinned)',
     '  --pin-auto-quality <m>   Pin the adaptive quality ladder: off disables it, on leaves it enabled (default: unpinned)',
+    '  --hold-clock             Forward holdClockWhileMediaGated=true (M763 held clock while media-gated; default: off)',
+    '  --no-hold-clock          Explicitly leave the held clock off (boot default)',
+    '  --audio                  Install the WebAudio shim (default: installed; see --no-audio)',
+    '  --no-audio               Opt out of the default WebAudio shim install (M812)',
     '  --script-errors <mode>   throw (default, fail-closed) or record (still fails closed on script/boot diagnostics errors)',
     '  --keep-profile           Keep temporary Chrome user-data-dir',
     '  --ignore-browser-locks   Skip .team lock/slot guard (testing only)',
@@ -427,6 +440,21 @@ export function parseSamplePollValue(rawVal) {
         autoQuality: typeof parsed.qualityPin.autoQuality === 'boolean' ? parsed.qualityPin.autoQuality : null,
       }
       : { renderScale: null, autoQuality: null },
+    // M812: resolved audio request + forwarded boot flags from the in-page
+    // runner (null when the page never published them — pre-M812 boots).
+    audioRequested: typeof parsed.audioRequested === 'boolean' ? parsed.audioRequested : null,
+    bootOptions: isObjectLike(parsed.bootOptions)
+      ? {
+        holdClockWhileMediaGated: typeof parsed.bootOptions.holdClockWhileMediaGated === 'boolean'
+          ? parsed.bootOptions.holdClockWhileMediaGated
+          : null,
+        // M812 round-2 (review P2-2): bounded shaping — boolean-or-plain-object
+        // or null; junk (string/number/array) never flows into the report.
+        ...('audio' in parsed.bootOptions
+          ? { audio: shapedAudioValue(parsed.bootOptions.audio) }
+          : {}),
+      }
+      : null,
   };
 }
 
@@ -521,12 +549,35 @@ export function shapeZeroDomEvidence(probe, sampleZeroDom) {
  * `diagnostics.assembly.diagnostics.lastFrame` or `diagnostics.assembly.stats.lastFrame`) plus
  * `drawnBoxes` / `drawnTextRuns` / `drawnGlyphs`, so `instanceCount=0` on a pass is visible
  * instead of reading as healthy. `layout` / `documentSync` carry their stats counters
- * (`boxes` / `pairedNodes` / `syncedRecords` / `styleRecords`) for the same reason. All shaped
+ * (`boxes` / `pairedNodes` / `syncedRecords` / `styleRecords`) for the same reason. Audio
+ * evidence (M812, M736-B3 follow-up): `audio` carries the boot's WebAudio-shim counters
+ * (`enabled` / `installed` / `disposed` / `contextCount` / `nodeCount` / `bufferCount` /
+ * `edgeCount`), or `null` when the boot omits them. Held-clock evidence (M812, M763/M737):
+ * `clockHold` carries `{ holdClock, clockHeld, heldElapsedMs, heldMs, heldTicks,
+ * heldMsLast, heldMsTotal, holdOffsetMs }` — the gate flags/counters from
+ * `imageResources.gate` plus the boot clock's `holdOffsetMs`. M763 boots always publish
+ * the gate and the clock, so `clockHold` is only populated when hold was enabled or ever
+ * active (`holdClock === true`, `clockHeld === true`, any held/offset counter > 0);
+ * default-off M763 runs and pre-M763 boots both read `null` here, while the raw gate
+ * fields still ride inside `imageResources.gate`. All shaped
  * fields are recorded-only (never fail the report by themselves, M622/M713 precedent); missing
  * or junk values stay `null`, never fabricated.
  */
 function finiteOrNull(v) {
   return typeof v === 'number' && Number.isFinite(v) ? v : null;
+}
+
+// M812 round-2 (review P2-2): the boot audio surface is boolean-or-plain-object
+// (`options.audio` / `options.installAudio` in air-web-boot; anything else is
+// refused there). Report shaping mirrors that contract: only a boolean or a
+// non-array plain object survives verbatim, everything else becomes `null`.
+function isPlainAudioValue(v) {
+  return typeof v === 'boolean'
+    || (v !== null && typeof v === 'object' && !Array.isArray(v));
+}
+
+function shapedAudioValue(v) {
+  return isPlainAudioValue(v) ? v : null;
 }
 
 // M728: bounded counter shaping for the media/assembly/layout evidence blocks. Only finite
@@ -560,7 +611,7 @@ function shapeCountBlock(src, fields) {
 
 const IMAGE_RESOURCES_FIELDS = {
   // M766: `pendingSince` joins the gate counters (raw boot ms timestamp; null when idle).
-  // M808: M737 held-clock counters (`heldTicks`/`heldMsLast`/`heldMsTotal`) and the
+  // M808/M812: M737 held-clock counters (`heldTicks`/`heldMsLast`/`heldMsTotal`) and the
   // M763 opt-in held clock (`holdClock`/`clockHeld` booleans + `heldElapsedMs`/
   // `heldMs`) join them — previously dropped, so a media-gate hold absorbing the
   // game's frame delta (M715) was invisible in a standard sample report.
@@ -749,6 +800,60 @@ function shapeAssemblySummary(assembly) {
   };
 }
 
+// M812 (M736-B3): bounded shaping of the boot's WebAudio-shim counters
+// (`diagnostics.audio`). Only booleans and finite counters survive; a missing
+// or non-object block stays `null` (pre-shim boots / fake boots), never
+// fabricated zeros. Recorded-only.
+function shapeAudioSummary(audio) {
+  if (!isObjectLike(audio) || Array.isArray(audio)) return null;
+  const bool = (v) => (typeof v === 'boolean' ? v : null);
+  return {
+    enabled: bool(audio.enabled),
+    installed: bool(audio.installed),
+    disposed: bool(audio.disposed),
+    contextCount: finiteOrNull(audio.contextCount),
+    nodeCount: finiteOrNull(audio.nodeCount),
+    bufferCount: finiteOrNull(audio.bufferCount),
+    edgeCount: finiteOrNull(audio.edgeCount),
+  };
+}
+
+// M812 round-2 (review P2-1): bounded shaping of the held-clock episode. Gate
+// flags/counters come from `imageResources.gate` (already trimmed by
+// `shapeImageResourcesSummary`); `holdOffsetMs` comes from the boot clock's
+// stats (`diagnostics.clock.holdOffsetMs`). Real M763 boots always publish the
+// gate (held.* always defined) and the clock (`holdOffsetMs` initialised 0), so
+// "a source exists" cannot distinguish a default-off run from a pre-M763 boot:
+// a run that requested hold but never held would read as zeros either way. The
+// block is therefore populated only when there is evidence hold was enabled or
+// ever active (`holdClock === true`, `clockHeld === true`, or any held/offset
+// counter > 0); otherwise it stays `null` and the raw gate fields still ride
+// inside `imageResources.gate`. Recorded-only.
+function shapeClockHoldSummary(imageResources, clock) {
+  const gate = imageResources && isObjectLike(imageResources.gate) ? imageResources.gate : null;
+  const holdOffsetMs = clock && isObjectLike(clock) ? finiteOrNull(clock.holdOffsetMs) : null;
+  const bool = (v) => (typeof v === 'boolean' ? v : null);
+  const sum = {
+    holdClock: gate ? bool(gate.holdClock) : null,
+    clockHeld: gate ? bool(gate.clockHeld) : null,
+    heldElapsedMs: gate ? finiteOrNull(gate.heldElapsedMs) : null,
+    heldMs: gate ? finiteOrNull(gate.heldMs) : null,
+    heldTicks: gate ? finiteOrNull(gate.heldTicks) : null,
+    heldMsLast: gate ? finiteOrNull(gate.heldMsLast) : null,
+    heldMsTotal: gate ? finiteOrNull(gate.heldMsTotal) : null,
+    holdOffsetMs,
+  };
+  const everActive = sum.holdClock === true
+    || sum.clockHeld === true
+    || (sum.heldElapsedMs || 0) > 0
+    || (sum.heldMs || 0) > 0
+    || (sum.heldTicks || 0) > 0
+    || (sum.heldMsLast || 0) > 0
+    || (sum.heldMsTotal || 0) > 0
+    || (sum.holdOffsetMs || 0) > 0;
+  return everActive ? sum : null;
+}
+
 export function shapeDiagnosticsSummary(sample) {
   const s = isObjectLike(sample) ? sample : {};
   const diag = isObjectLike(s.diagnostics) ? s.diagnostics : null;
@@ -760,6 +865,9 @@ export function shapeDiagnosticsSummary(sample) {
   const frameCount = typeof s.frameCount === 'number' && Number.isFinite(s.frameCount)
     ? s.frameCount
     : (frames && typeof frames.renderedFrames === 'number' ? frames.renderedFrames : null);
+  // M812 round-2 (review nit): shape the media snapshot once — the clock-hold
+  // shaper reads the same trimmed gate instead of re-shaping a second copy.
+  const shapedImageResources = diag ? shapeImageResourcesSummary(diag.imageResources) : null;
   return {
     present: diag !== null,
     version: diag && typeof diag.version === 'string' ? diag.version : null,
@@ -810,11 +918,15 @@ export function shapeDiagnosticsSummary(sample) {
     viewport: diag && isObjectLike(diag.viewport) ? diag.viewport : null,
     // M728 evidence blocks (recorded-only, see shapeDiagnosticsSummary doc): media snapshot,
     // assembly lastFrame counters, layout/documentSync stats. Absent sources stay null.
-    imageResources: diag ? shapeImageResourcesSummary(diag.imageResources) : null,
+    imageResources: shapedImageResources,
     stage: shapeStageSummary(diag, s.zeroDom, s.stageBacking),
     assembly: diag ? shapeAssemblySummary(diag.assembly) : null,
     layout: diag ? shapeCountBlock(diag.layout, ['captures', 'boxes', 'providerCalls', 'hits', 'runtimeHits', 'runtimeQueries', 'fallbackHits', 'rootFallback', 'misses', 'pairedNodes']) : null,
     documentSync: diag ? shapeCountBlock(diag.documentSync, ['pairedNodes', 'syncedRecords', 'styleRecords']) : null,
+    // M812: WebAudio-shim counters + held-clock episode (recorded-only; see the
+    // shapers above). Absent sources stay null, never fabricated.
+    audio: diag ? shapeAudioSummary(diag.audio) : null,
+    clockHold: diag ? shapeClockHoldSummary(shapedImageResources, diag.clock) : null,
   };
 }
 
@@ -993,6 +1105,35 @@ export function buildSampleReport(captured = {}, options = {}) {
 
   const pass = reasons.length === 0 && failures.length === 0;
   const opts = isObjectLike(options) ? options : {};
+  // M812 round-2 (review P2-2/P2-3): `runnerConfig` is the *effective* config,
+  // not the bare CLI request. Page-reported values win when the sample carries
+  // them (the runner page / browser-boot resolve page-side opt-outs the CLI
+  // never saw); CLI `options` fill in only what the page did not publish. All
+  // audio values pass the boolean-or-plain-object gate, so junk never lands in
+  // the report verbatim.
+  //   - audio: sample.audioRequested (resolved boolean) when published, else a
+  //     validated `bootOptions.audio`, else a validated `opts.audio`, else the
+  //     runner default `true` (M736-B3 installs the shim).
+  //   - hold-clock: `bootOptions.holdClockWhileMediaGated` when a boolean,
+  //     else `opts.holdClockWhileMediaGated === true`, else `false` (boot default).
+  const sampleAudioRequested = sample && typeof sample.audioRequested === 'boolean'
+    ? sample.audioRequested
+    : null;
+  const sampleBootOptions = sample && isObjectLike(sample.bootOptions) ? sample.bootOptions : null;
+  const sampleBootAudio = sampleBootOptions && 'audio' in sampleBootOptions
+    ? shapedAudioValue(sampleBootOptions.audio)
+    : null;
+  const effectiveAudio = sampleAudioRequested !== null
+    ? sampleAudioRequested
+    : (sampleBootAudio !== null
+      ? sampleBootAudio
+      : (opts.audio === undefined || opts.audio === null ? true : shapedAudioValue(opts.audio)));
+  const sampleHoldClock = sampleBootOptions && typeof sampleBootOptions.holdClockWhileMediaGated === 'boolean'
+    ? sampleBootOptions.holdClockWhileMediaGated
+    : null;
+  const effectiveHoldClock = sampleHoldClock !== null
+    ? sampleHoldClock
+    : opts.holdClockWhileMediaGated === true;
   return {
     schema: SAMPLE_REPORT_SCHEMA,
     pass,
@@ -1012,6 +1153,12 @@ export function buildSampleReport(captured = {}, options = {}) {
         ? PINNABLE_RENDER_SCALES.find((s) => Math.abs(s - opts.pinRenderScale) < 1e-9) ?? null
         : null,
       pinAutoQuality: typeof opts.pinAutoQuality === 'boolean' ? opts.pinAutoQuality : null,
+      // M812 round-2: effective plumbing config (page-reported values win over
+      // the CLI request — see the derivation above). Hold-clock stays an always-
+      // boolean boot-default-mirroring flag; audio is boolean-or-plain-object
+      // or `null` when every source was junk (never verbatim junk).
+      holdClockWhileMediaGated: effectiveHoldClock,
+      audio: effectiveAudio,
     },
     qualityPin: sample && isObjectLike(sample.qualityPin)
       ? {
@@ -1021,6 +1168,20 @@ export function buildSampleReport(captured = {}, options = {}) {
         autoQuality: typeof sample.qualityPin.autoQuality === 'boolean' ? sample.qualityPin.autoQuality : null,
       }
       : { renderScale: null, autoQuality: null },
+    // M812: what the in-page runner actually requested (from the CDP poll).
+    // `audioRequested` is the resolved boolean (null when the page never
+    // reached boot construction); `bootOptions` is the forwarded-flag record
+    // (`{ holdClockWhileMediaGated }`, plus `audio` when explicitly set).
+    audioRequested: sampleAudioRequested,
+    bootOptions: sampleBootOptions
+      ? {
+        holdClockWhileMediaGated: typeof sampleBootOptions.holdClockWhileMediaGated === 'boolean'
+          ? sampleBootOptions.holdClockWhileMediaGated
+          : null,
+        // M812 round-2 (P2-2): same bounded validation as the poll parser.
+        ...('audio' in sampleBootOptions ? { audio: shapedAudioValue(sampleBootOptions.audio) } : {}),
+      }
+      : null,
     chromePath: typeof cap.chromePath === 'string' ? cap.chromePath : null,
     chromeVersion: typeof cap.chromeVersion === 'string' ? cap.chromeVersion : null,
     diagnostics,
@@ -1402,7 +1563,9 @@ export async function captureSampleInChrome(options, deps = {}) {
       '    runtimeErrors: errors,',
       '    runtimeErrorCount: typeof s.runtimeErrorCount === "number" ? s.runtimeErrorCount : null,',
       '    webhostErrorCount: typeof s.webhostErrorCount === "number" ? s.webhostErrorCount : null,',
-      '    qualityPin: s.qualityPin && typeof s.qualityPin === "object" ? s.qualityPin : { renderScale: null, autoQuality: null }',
+      '    qualityPin: s.qualityPin && typeof s.qualityPin === "object" ? s.qualityPin : { renderScale: null, autoQuality: null },',
+      '    audioRequested: typeof s.audioRequested === "boolean" ? s.audioRequested : null,',
+      '    bootOptions: s.bootOptions && typeof s.bootOptions === "object" ? s.bootOptions : null',
       '  };',
       '})())',
     ].join('\n');
@@ -1490,6 +1653,8 @@ export async function captureSampleInChrome(options, deps = {}) {
         if (typeof late.runtimeErrorCount === 'number') sample.runtimeErrorCount = Math.max(late.runtimeErrorCount, sample.runtimeErrorCount || 0);
         if (typeof late.webhostErrorCount === 'number') sample.webhostErrorCount = Math.max(late.webhostErrorCount, sample.webhostErrorCount || 0);
         if (isObjectLike(late.qualityPin)) sample.qualityPin = late.qualityPin;
+        if (typeof late.audioRequested === 'boolean') sample.audioRequested = late.audioRequested;
+        if (isObjectLike(late.bootOptions)) sample.bootOptions = late.bootOptions;
         partial.sample = sample;
       }
     } catch {
@@ -1587,6 +1752,15 @@ export function buildRunnerUrl(serverUrl, options) {
   }
   if (typeof options.pinAutoQuality === 'boolean') {
     params.set('pin-auto-quality', options.pinAutoQuality ? '1' : '0');
+  }
+  // M812: hold clock on request only (default off mirrors the boot default);
+  // audio opt-out only (`--no-audio` / `audio: false`) — the default install is
+  // left implicit so the runner page's resolved default applies.
+  if (options.holdClockWhileMediaGated === true) {
+    params.set('hold-clock', '1');
+  }
+  if (options.audio === false) {
+    params.set('audio', '0');
   }
   return `${serverUrl.replace(/\/+$/, '')}/runner?${params.toString()}`;
 }
