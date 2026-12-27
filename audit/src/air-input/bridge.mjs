@@ -93,28 +93,34 @@
  *   祖先（含自身），无则让当前焦点元素失焦；派发 `blur`/`focus`（不冒泡、不可取消）并同步 `:focus`。
  *   焦点切换时对前一焦点元素无条件调用 `doc.setPseudoState(prev, 'focus', false)`（即使其 `_pseudo`
  *   未含 `focus`，例如外部 `node.focus()` 只改了 `activeElement`），保证 `:focus` 依赖样式获得
- *   `DIRTY.PSEUDO_CLASS`。桥会跟踪自己设置过 `focus` 伪类的元素：只要仍有被跟踪元素，就在文档上挂捕获阶段
- *   的 `blur`/`focus` 监听，使外部 `node.blur()/focus()` 即时对账；每个被处理的输入与焦点切换也会对账。
+ *   `DIRTY.PSEUDO_CLASS`。桥在创建时（doc 支持 addEventListener）即挂文档捕获阶段的
+ *   `blur`/`focus` 监听并保持到 `dispose()`，使外部 `node.blur()/focus()` 与首次程序化聚焦即时对账；
+ *   每个被处理的输入与焦点切换也会对账。
  *   仅桥驱动的焦点切换（指针按压、Tab）在不冒泡的 `blur`/`focus` 之后附加冒泡的
  *   `focusout`/`focusin`（不可取消，`relatedTarget` 与对应事件一致；`focusout` 仅当焦点不归属
  *   原元素时派发，避免重入改焦后过期）。已知边界：桥外的程序化 `node.focus()/blur()` 只发不冒泡
  *   事件，桥不为其合成 `focusin`/`focusout`（文档捕获观察仅做 `:focus` 伪类对账；给外部调用补齐
  *   冒泡对偶需基于真实 `activeElement` 跳变跟踪的后续任务）。
  *   外部 `node.blur()/focus()` 或直接改 `doc.activeElement` 留下的过期 `focus` 伪类会被清除并入脏队列；
- *   跟踪集合清空或 `dispose()` 时移除该监听。
+ *   `dispose()` 时移除该监听。
  * - 焦点环语义（M662，M671 模态提升、M687 同元素对账）：桥驱动焦点（指针按压、Tab）同步
  *   `:focus-visible`（按模态判定：Tab 键盘模态为真，指针/触摸模态为假；表单文本控件或
  *   contenteditable 在指针模态下也为真——与浏览器 heuristic 一致）与 `:focus-within`
  *   （新焦点元素祖先链）；失焦时对称清除。`:focus-visible` 挂在桥自己的焦点伪类通道上
  *   （同 setPseudoState / 同一跟踪集合对账），不改 air-vnode 查询侧 fallback
  *   （`:focus`/` :focus-visible` 均回退 activeElement）。
- *   模态 latch（M698 收口 M687 G1）：文档级 latch 由任意桥输入通道更新
- *   （keydown/keyup=键盘、pointer/mouse/wheel=指针，触摸经指针映射；初始键盘，
- *   对齐浏览器初始模态）。外部程序化 `node.focus()` 的 `:focus-visible` 在
- *   reconcile 时按 latch 合成（键盘模态或文本类控件为真，指针模态为假），
- *   不再恒无；textarea/select/contenteditable 指针聚焦按文本类为真。
- *   M687 补齐：目标即当前焦点元素时按本次通道模态对账（含指针重按已键盘聚焦元素的降级），
- *   非修饰键/激活键 keydown 在焦点元素上提升键盘模态（含外部聚焦元素）。
+ *   模态 latch（M698 收口 M687 G1，对齐 Blink `MatchesFocusVisiblePseudoClass` / `HadKeyboardEvent`）：
+ *   初始为键盘模态（浏览器初始 `LastFocusType` 非 mouse，程序化 focus 显示焦点环）。仅两类
+ *   交互改写 latch：① 无 Ctrl/Alt/Meta 的 keydown（Shift 允许）置键盘模态，并在派发前即时提升
+ *   当前焦点元素的 `:focus-visible`（keyup 不改写模态）；② 指针/鼠标按压真正把焦点移到可聚焦
+ *   元素时（经 focusElement 的 pointer 通道，含同元素重压）置指针模态。单独的移动/悬停/抬起、
+ *   滚轮与点击非可聚焦空白背景均不改写模态（保留原 latch）。外部程序化 `node.focus()/blur()`
+ *   由常驻捕获监听即时 reconcile：按 latch 合成 `:focus-visible`（键盘模态或文本类控件为真，
+ *   指针模态为假）与 `:focus-within`，不再恒无或滞后到下一次输入；带 Ctrl/Alt/Meta 的组合键
+ *   不提升模态（Ctrl+A 保持指针模态，与 Blink KeyboardEventManager 一致）。文本类控件按
+ *   `MayTriggerVirtualKeyboard` 口径：text 系 input、textarea、select、contenteditable 为真；
+ *   checkbox/radio/range/color/file/button 系为假。
+ *   M687 补齐：目标即当前焦点元素时按本次通道模态对账（含指针重按已键盘聚焦元素的降级）。
  * - 伪类同步一律走 `doc.setPseudoState(node, name, active)`（入队 `DIRTY.PSEUDO_CLASS` 脏位），
  *   hover/active 仅在集合进出时调用；`:focus` 的清除通知例外（见上）。
  * - scroll-into-view（M662）：桥驱动焦点（Tab 与指针按压）落地后，把新焦点元素滚动到其
@@ -323,10 +329,11 @@ export function createAirInputBridge(options = {}) {
   // M662 焦点环：桥自己设置过 focus-visible/focus-within 的元素（与 focus 同集合对账）。
   const bridgeVisibleNodes = new Set();
   const bridgeWithinNodes = new Set();
-  // 文档级输入模态 latch（M698）：任何桥输入通道（键盘 down/up、指针/鼠标/触摸
-  // down/move、滚轮）更新它，决定外部程序化 focus() 的 :focus-visible 合成；
-  // 桥自有焦点切换继续用其通道（与 latch 同口径）。初始 'keyboard'（浏览器
-  // 初始为键盘模态，用户尚未用指针交互前程序化 focus 显示焦点环）。
+  // 文档级输入模态 latch（M698，对齐 Blink HadKeyboardEvent / LastFocusType）：
+  // 初始 'keyboard'；无 Ctrl/Alt/Meta 的 keydown（含 Shift）置 'keyboard'；仅当
+  // 指针/鼠标按压把焦点移到可聚焦元素（focusElement 的 pointer 通道）置 'pointer'。
+  // 悬停/移动/抬起/滚轮、背景按压与 keyup 不改写模态。决定外部程序化 focus() 的
+  // :focus-visible 合成与文本类控件的常显环。
   let lastFocusModality = 'keyboard';
   let labelActivationDepth = 0;
   let focusObserverAttached = false;
@@ -621,9 +628,10 @@ export function createAirInputBridge(options = {}) {
     syncFocusObserver();
   }
 
-  // M662 焦点环模态：Tab（键盘）→ focus-visible 为真；指针/触摸 → 默认假，
-  // 但文本类控件（text-ish input/textarea/contenteditable/select）在指针模态下为真
-  // （浏览器 heuristic：需要文本光标的控件始终显示焦点环）。select 按文本类从宽。
+  // M662 焦点环模态：Tab（键盘）→ focus-visible 为真；指针/触摸聚焦 → 默认假，
+  // 但文本类控件（text 系 input/textarea/contenteditable/select）在指针模态下为真
+  // （Chrome heuristic：MayTriggerVirtualKeyboard 的控件始终显示焦点环；
+  // checkbox/radio/range/color/file/button 系按非文本类处理，Chrome 159 实测一致）。
   function isTextLikeFocusable(el) {
     if (!el || typeof el !== 'object') return false;
     const tag = String(el.tagName || '').toUpperCase();
@@ -632,7 +640,8 @@ export function createAirInputBridge(options = {}) {
       let type = '';
       try { type = String(readAttrSafe(el, 'type') || el.type || 'text').trim().toLowerCase(); } catch { type = 'text'; }
       if (type === 'hidden' || type === 'button' || type === 'submit' || type === 'reset'
-        || type === 'image' || type === 'checkbox' || type === 'radio' || type === 'file') return false;
+        || type === 'image' || type === 'checkbox' || type === 'radio' || type === 'file'
+        || type === 'range' || type === 'color') return false;
       return true;
     }
     try {
@@ -714,7 +723,8 @@ export function createAirInputBridge(options = {}) {
     }
     // 外部程序化 focus() 的 :focus-visible 合成（M698，M687 G1 收口）：activeElement
     // 不在桥可见集合内时按当前文档模态 latch 判定（键盘模态/文本类控件为真）并置位；
-    // 模态在指针侧且非文本类则确保清除。仅对真实 activeElement 置位。
+    // 模态在指针侧且非文本类则确保清除。仅对真实 activeElement 置位；常驻 focus/blur
+    // 捕获监听让外部 focus()/blur() 与初始无桥输入时的首次程序化聚焦即时对账。
     if (active && active !== doc.body && !bridgeVisibleNodes.has(active)) {
       if (shouldShowFocusVisible(active, lastFocusModality)) {
         if (!hasRingPseudo(active, 'focus-visible')) setPseudo(active, 'focus-visible', true);
@@ -744,9 +754,9 @@ export function createAirInputBridge(options = {}) {
   }
 
   function syncFocusObserver() {
-    const shouldAttach = !state.disposed
-      && (bridgeFocusNodes.size > 0 || bridgeVisibleNodes.size > 0 || bridgeWithinNodes.size > 0)
-      && typeof doc.addEventListener === 'function';
+    // M698：监听常驻桥生命周期（直到 dispose），不再等跟踪集合非空——外部程序化
+    // node.focus()/blur() 在尚未发生任何桥输入时也须即时 reconcile 并合成焦点环/within。
+    const shouldAttach = !state.disposed && typeof doc.addEventListener === 'function';
     if (shouldAttach === focusObserverAttached) return;
     if (shouldAttach) {
       try {
@@ -1742,7 +1752,6 @@ export function createAirInputBridge(options = {}) {
 
   // ---- 指针通道 ----
   function handlePointerDown(norm) {
-    lastFocusModality = 'pointer';
     const { pointerId, pointerType } = pointerIdentity(norm, 'mouse');
     state.pointerTypes.set(pointerId, pointerType);
     const key = `p:${pointerId}`;
@@ -1829,7 +1838,6 @@ export function createAirInputBridge(options = {}) {
   }
 
   function handlePointerMove(norm) {
-    lastFocusModality = 'pointer';
     const { pointerId, pointerType } = pointerIdentity(norm, 'mouse');
     state.pointerTypes.set(pointerId, pointerType);
     const key = `p:${pointerId}`;
@@ -1894,7 +1902,6 @@ export function createAirInputBridge(options = {}) {
   }
 
   function handlePointerUp(norm) {
-    lastFocusModality = 'pointer';
     const { pointerId, pointerType } = pointerIdentity(norm, 'mouse');
     state.pointerTypes.set(pointerId, pointerType);
     const key = `p:${pointerId}`;
@@ -2041,7 +2048,6 @@ export function createAirInputBridge(options = {}) {
   }
 
   function handleMouseDown(norm) {
-    lastFocusModality = 'pointer';
     const button = norm.button;
     if (consumeDuplicateMouse('mousedown', norm, button)) return false;
     const key = mouseDownPressKey(button);
@@ -2100,7 +2106,6 @@ export function createAirInputBridge(options = {}) {
   }
 
   function handleMouseMove(norm) {
-    lastFocusModality = 'pointer';
     const button = norm.button;
     if (consumeDuplicateMouse('mousemove', norm, button)) return false;
     const resolved = resolveHit(norm);
@@ -2274,7 +2279,6 @@ export function createAirInputBridge(options = {}) {
 
   // ---- 滚轮 ----
   function handleWheel(norm) {
-    lastFocusModality = 'pointer';
     const resolved = resolveHit(norm);
     const hit = resolved.hit;
     const x = resolved.x;
@@ -2397,21 +2401,19 @@ export function createAirInputBridge(options = {}) {
     return dispatchClickWithDefaultAction(el, ev, norm, 'keyboard', 0, true);
   }
 
-  // 键盘通道模态提升（M671 FV-3）：桥驱动焦点的元素首次收到非修饰键 keydown 时
-  // 按 keyboard 模态补齐 :focus-visible（含文本类之外的普通按钮）。
+  // 键盘通道模态提升（M671 FV-3，M698 对齐 Blink UpdateHadKeyboardEvent）：无 Ctrl/Alt/Meta
+  // 的 keydown（含 Shift/激活键）在派发前按 keyboard 模态补齐当前焦点元素的 :focus-visible
+  // （含文本类之外的普通按钮与外部程序化聚焦元素）。
   function promoteKeyboardModality(el) {
     if (!el || typeof el !== 'object') return;
     if (!bridgeFocusNodes.has(el) && activeElementNode() !== el) return;
-    if (lastFocusModality === 'keyboard' && hasRingPseudo(el, 'focus-visible')) return;
     lastFocusModality = 'keyboard';
     // 外部聚焦元素（M698）：不经桥 :focus 跟踪集合，仅同步可见环；:focus-within
-    // 链由 reconcile 的 activeElement 链路维护。
+    // 链由 reconcile 的 activeElement 链路维护。已有环也补入跟踪集合，便于失焦清理。
     if (bridgeFocusNodes.has(el)) {
       syncFocusRingPseudos(el, 'keyboard');
-    } else if (!hasRingPseudo(el, 'focus-visible')) {
-      setPseudo(el, 'focus-visible', true);
-      bridgeVisibleNodes.add(el);
     } else {
+      if (!hasRingPseudo(el, 'focus-visible')) setPseudo(el, 'focus-visible', true);
       bridgeVisibleNodes.add(el);
     }
     syncFocusObserver();
@@ -2450,12 +2452,18 @@ export function createAirInputBridge(options = {}) {
   }
 
   function handleKey(norm, phase) {
-    if (phase === 'keydown') lastFocusModality = 'keyboard';
     const active = activeElementNode();
     const activeFocusable = !!(active
       && active !== doc.body
       && connectedToDoc(active)
       && isFocusableElement(active, { isExcluded: isStyleExcluded }));
+    // 模态切换（M698，对齐 Blink KeyboardEventManager::KeyEvent）：仅无 Ctrl/Alt/Meta 的
+    // keydown 置键盘模态（Shift 允许；repeat 同样），且在派发前即时提升当前焦点元素的
+    // :focus-visible；keyup 与带 Ctrl/Alt/Meta 的组合键不改写模态（Ctrl+A 保持指针模态）。
+    if (phase === 'keydown' && !norm.ctrlKey && !norm.altKey && !norm.metaKey) {
+      lastFocusModality = 'keyboard';
+      if (activeFocusable) promoteKeyboardModality(active);
+    }
     const target = activeFocusable ? active : keyboardFallback();
     const ev = buildEvent(phase, {
       bubbles: true,
@@ -2478,17 +2486,12 @@ export function createAirInputBridge(options = {}) {
         if (moveFocusByTab(norm.shiftKey ? -1 : 1)) stats.tabMoves += 1;
       } else if (isRadioArrowKey(norm.key) && activeFocusable
         && inputTypeLower(active) === 'radio' && !norm.ctrlKey && !norm.altKey && !norm.metaKey) {
-        if (!moveRadioSelectionByArrow(active, norm.key)) promoteKeyboardModality(active);
+        moveRadioSelectionByArrow(active, norm.key);
       } else if (isActivationKey(norm.key, norm.code) && !norm.repeat) {
-        // 激活键也提升键盘模态（M687）：指针聚焦普通按钮后按 Space 在浏览器中显示
-        // :focus-visible；原先该分支吞掉了提升（仅普通非激活键提升，M671 FV-3）。
-        if (activeFocusable) promoteKeyboardModality(active);
+        // 激活键（Space/Enter）同样经顶部 qualifying-keydown 路径提升键盘模态（M687/M698）。
         if (activeFocusable && isActivatableElement(active)) {
           dispatchKeyboardClick(active, norm);
         }
-      } else if (norm.key && norm.key !== 'Shift' && norm.key !== 'Control'
-        && norm.key !== 'Alt' && norm.key !== 'Meta' && activeFocusable) {
-        promoteKeyboardModality(active);
       }
     }
     stats[phase] += 1;
@@ -2649,6 +2652,9 @@ export function createAirInputBridge(options = {}) {
       stats: { ...stats },
     };
   }
+
+  // M698：常驻 focus/blur 捕获监听从创建起生效，直到 dispose。
+  syncFocusObserver();
 
   return {
     connect,
