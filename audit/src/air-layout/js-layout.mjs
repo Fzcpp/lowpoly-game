@@ -3363,9 +3363,17 @@ function parseFlexOrderValue(raw, depth) {
     // Guard against cyclic/hostile wrapper objects (P1-2): the self-reference
     // check alone missed a->b->a cycles. Bail out after a shallow cap so a
     // malformed order falls back to 0 instead of overflowing the stack.
+    // Throwing accessors on the wrapper (P2-1) are treated as absent too,
+    // mirroring readPseudoDescriptorFields: one malformed host object must
+    // not crash the whole layout pass.
     const d = depth || 0;
     if (d > 8) return null;
-    const inner = raw.order !== undefined ? raw.order : (raw.value !== undefined ? raw.value : raw.v);
+    let inner;
+    try {
+      inner = raw.order !== undefined ? raw.order : (raw.value !== undefined ? raw.value : raw.v);
+    } catch (_orderAccessorError) {
+      return null;
+    }
     return inner === raw ? null : parseFlexOrderValue(inner, d + 1);
   }
   return null;
@@ -3519,7 +3527,12 @@ function flexStyleOf(env, node, record) {
       if (v !== undefined && v !== null) { orderRaw = v; hasOrder = true; }
     } catch (_hookError) { /* ignore */ }
   }
-  const parsedOrder = hasOrder ? parseFlexOrderValue(orderRaw) : null;
+  let parsedOrder = null;
+  if (hasOrder) {
+    try {
+      parsedOrder = parseFlexOrderValue(orderRaw);
+    } catch (_orderParseError) { parsedOrder = null; }
+  }
   const out = {
     alignSelf: hasAlignSelf ? normalizeFlexAlignValue(alignSelfRaw) : null,
     alignContent: hasAlignContent ? normalizeFlexAlignContentValue(alignContentRaw) : null,

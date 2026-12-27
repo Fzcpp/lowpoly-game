@@ -385,6 +385,61 @@ test('M844 P1-2: shallow nested order wrapper still parses', () => {
   assert.equal(res.nodes.get(b).x, 50);
 });
 
+// P2-1 (review round 2): a hostile order wrapper with a throwing accessor
+// must fall back to order 0 instead of escaping layout. parseFlexOrderValue
+// and its flexStyleOf call site now guard the accessor reads, matching the
+// guarded-accessor contract used by readPseudoDescriptorFields.
+function throwingGetter(prop) {
+  const o = {};
+  Object.defineProperty(o, prop, {
+    enumerable: true,
+    get() { throw new Error(`boom:${prop}`); },
+  });
+  return o;
+}
+
+test('M844 P2-1: throwing inner getter via getFlexStyle {order: evil} falls back to order 0', () => {
+  const a = el({ width: 50, height: 10 });
+  const b = el({ width: 50, height: 10 });
+  const root = el({ display: 'flex', width: 200, alignItems: 'flex-start' }, [a, b]);
+  let res;
+  assert.doesNotThrow(() => {
+    res = layout(root, { getFlexStyle: (n) => (n === a ? { order: throwingGetter('order') } : null) });
+  });
+  assert.equal(res.nodes.get(a).x, 0);
+  assert.equal(res.nodes.get(b).x, 50);
+});
+
+test('M844 P2-1: throwing inner getter via getFlexOrder and nested wrapper falls back to order 0', () => {
+  const a = el({ width: 50, height: 10 });
+  const b = el({ width: 50, height: 10 });
+  const root = el({ display: 'flex', width: 200, alignItems: 'flex-start' }, [a, b]);
+  let res;
+  assert.doesNotThrow(() => {
+    res = layout(root, { getFlexOrder: (n) => (n === a ? throwingGetter('value') : undefined) });
+  });
+  assert.equal(res.nodes.get(a).x, 0);
+  assert.equal(res.nodes.get(b).x, 50);
+  assert.doesNotThrow(() => {
+    res = layout(root, { getFlexStyle: (n) => (n === a ? { order: { order: throwingGetter('order') } } : null) });
+  });
+  assert.equal(res.nodes.get(a).x, 0);
+  assert.equal(res.nodes.get(b).x, 50);
+});
+
+test('M844 P2-1: Proxy order with throwing get trap falls back to order 0', () => {
+  const a = el({ width: 50, height: 10 });
+  const b = el({ width: 50, height: 10 });
+  const root = el({ display: 'flex', width: 200, alignItems: 'flex-start' }, [a, b]);
+  const evilProxy = new Proxy({}, { get() { throw new Error('boom:proxy'); } });
+  let res;
+  assert.doesNotThrow(() => {
+    res = layout(root, { getFlexStyle: (n) => (n === a ? { order: evilProxy } : null) });
+  });
+  assert.equal(res.nodes.get(a).x, 0);
+  assert.equal(res.nodes.get(b).x, 50);
+});
+
 test('M844: LAYOUT_SPEC documents the flex channels and auto-repeat rule', () => {
   assert.match(LAYOUT_SPEC.flexStyleVia, /M844/);
   assert.match(LAYOUT_SPEC.flexStyleVia, /getFlexStyle/);
