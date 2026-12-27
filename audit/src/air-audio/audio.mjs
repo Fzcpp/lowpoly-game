@@ -49,6 +49,14 @@
 // durations, a malformed wrap sampleRate, or an oversized wrap length fail
 // closed as DECODE_FAILED instead of leaking a raw RangeError or silently
 // wrapping to a zero-length buffer.
+//
+// Localized gaps (M617): DynamicsCompressor params clamp to their spec
+// ranges; BufferSource loopStart/loopEnd clamp to [0, buffer.duration] and
+// reject non-finite or (while looping) inverted ranges; setValueCurveAtTime
+// rejects empty curves, zero durations and non-finite entries; channel
+// merger/splitter expose the public numberOfInputs/numberOfOutputs counts.
+// Natural end-of-buffer onended timing and suspended-state scheduling still
+// have no playback timeline (see the lifecycle note above, and the report).
 
 import { AIR_AUDIO_ERROR_CODES as CODES, createAirAudioError } from './errors.mjs';
 
@@ -340,15 +348,19 @@ export class AudioParamShim {
   setValueCurveAtTime(values, startTime, duration) {
     const t = this._requireTime('setValueCurveAtTime', startTime);
     const d = coerceFinite(duration);
-    if (!values || typeof values.length !== 'number' || d === null || d < 0) {
+    if (!values || typeof values.length !== 'number' || d === null || d <= 0) {
       throw createAirAudioError(TypeError, CODES.INVALID_ARGUMENT,
-        'setValueCurveAtTime requires curve values, startTime and duration', { param: this._name });
+        'setValueCurveAtTime requires curve values, startTime and a positive duration', { param: this._name });
     }
     const curve = Array.from(values);
-    if (curve.length > 0) {
-      const last = coerceFinite(curve[curve.length - 1]);
-      if (last !== null) this._value = this._clamp(last);
+    // An empty curve or a zero duration is a spec exception: fail closed
+    // instead of silently recording a no-op automation event.
+    if (curve.length === 0 || curve.some((entry) => coerceFinite(entry) === null)) {
+      throw createAirAudioError(TypeError, CODES.INVALID_ARGUMENT,
+        'setValueCurveAtTime requires a non-empty curve of finite numbers', { param: this._name });
     }
+    const last = coerceFinite(curve[curve.length - 1]);
+    if (last !== null) this._value = this._clamp(last);
     return this._record({ type: 'setValueCurveAtTime', values: curve, time: t, duration: d });
   }
 
@@ -607,8 +619,8 @@ export class BufferSourceNodeShim extends AudioNodeShim {
     super(context, 'buffer-source', hooks);
     this.buffer = null;
     this.loop = false;
-    this.loopStart = 0;
-    this.loopEnd = 0;
+    this._loopStart = 0;
+    this._loopEnd = 0;
     this.playbackRate = new AudioParamShim(this, 'playbackRate', 1, {
       minValue: 0, maxValue: Infinity, onEvent: hooks && hooks.onParam,
     });
@@ -621,6 +633,46 @@ export class BufferSourceNodeShim extends AudioNodeShim {
     this.onended = null;
     this._onStart = hooks && hooks.onBufferSourceStart;
     this._onStop = hooks && hooks.onBufferSourceStop;
+  }
+
+  // Loop points clamp to [0, buffer.duration] (buffer duration 0 until a
+  // buffer is assigned); non-finite assignments fail closed. While looping,
+  // a range whose end is not after its start throws and keeps the old value.
+  _loopDurationCap() {
+    const buffer = this.buffer;
+    return (buffer && typeof buffer.duration === 'number'
+      && Number.isFinite(buffer.duration) && buffer.duration > 0)
+      ? buffer.duration : 0;
+  }
+
+  get loopStart() { return this._loopStart; }
+  set loopStart(next) {
+    const n = coerceFinite(next);
+    if (n === null) {
+      throw createAirAudioError(TypeError, CODES.INVALID_ARGUMENT,
+        'buffer source loopStart must be a finite number', { kind: this.kind });
+    }
+    const value = Math.min(Math.max(n, 0), this._loopDurationCap());
+    if (this.loop && this._loopEnd > 0 && value >= this._loopEnd) {
+      throw createAirAudioError(TypeError, CODES.INVALID_ARGUMENT,
+        'buffer source loopStart must be before loopEnd while looping', { kind: this.kind });
+    }
+    this._loopStart = value;
+  }
+
+  get loopEnd() { return this._loopEnd; }
+  set loopEnd(next) {
+    const n = coerceFinite(next);
+    if (n === null) {
+      throw createAirAudioError(TypeError, CODES.INVALID_ARGUMENT,
+        'buffer source loopEnd must be a finite number', { kind: this.kind });
+    }
+    const value = Math.min(Math.max(n, 0), this._loopDurationCap());
+    if (this.loop && value > 0 && value <= this._loopStart) {
+      throw createAirAudioError(TypeError, CODES.INVALID_ARGUMENT,
+        'buffer source loopEnd must be after loopStart while looping', { kind: this.kind });
+    }
+    this._loopEnd = value;
   }
 
   start(when, offset, duration) {
@@ -738,11 +790,23 @@ export class DynamicsCompressorNodeShim extends AudioNodeShim {
   constructor(context, hooks) {
     super(context, 'dynamics-compressor', hooks);
     const onParam = hooks && hooks.onParam;
-    this.threshold = new AudioParamShim(this, 'threshold', -24, { onEvent: onParam });
-    this.knee = new AudioParamShim(this, 'knee', 30, { onEvent: onParam });
-    this.ratio = new AudioParamShim(this, 'ratio', 12, { onEvent: onParam });
-    this.attack = new AudioParamShim(this, 'attack', 0.003, { onEvent: onParam });
-    this.release = new AudioParamShim(this, 'release', 0.25, { onEvent: onParam });
+    // Spec ranges: threshold -100..0 dB, knee 0..40 dB, ratio 1..20,
+    // attack/release 0..1 s. Automation and direct sets clamp alike.
+    this.threshold = new AudioParamShim(this, 'threshold', -24, {
+      minValue: -100, maxValue: 0, onEvent: onParam,
+    });
+    this.knee = new AudioParamShim(this, 'knee', 30, {
+      minValue: 0, maxValue: 40, onEvent: onParam,
+    });
+    this.ratio = new AudioParamShim(this, 'ratio', 12, {
+      minValue: 1, maxValue: 20, onEvent: onParam,
+    });
+    this.attack = new AudioParamShim(this, 'attack', 0.003, {
+      minValue: 0, maxValue: 1, onEvent: onParam,
+    });
+    this.release = new AudioParamShim(this, 'release', 0.25, {
+      minValue: 0, maxValue: 1, onEvent: onParam,
+    });
     this._reduction = 0;
   }
 
@@ -1052,6 +1116,11 @@ export class AudioContextShim {
       }
       node._numberOfInputs = n;
     }
+    // Public readonly count (WebAudio surface); the private field above is
+    // kept for existing diagnostics/tests that read it.
+    Object.defineProperty(node, 'numberOfInputs', {
+      value: node._numberOfInputs, writable: false, enumerable: true, configurable: false,
+    });
     return this._track(node);
   }
 
@@ -1069,6 +1138,9 @@ export class AudioContextShim {
       }
       node._numberOfOutputs = n;
     }
+    Object.defineProperty(node, 'numberOfOutputs', {
+      value: node._numberOfOutputs, writable: false, enumerable: true, configurable: false,
+    });
     return this._track(node);
   }
 
