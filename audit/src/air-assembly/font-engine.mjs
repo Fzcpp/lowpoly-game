@@ -16,6 +16,11 @@
  *     registration (the assembly awaits each family before releasing frames);
  *   - face selection follows `matchFontFace` / `resolveChain` from air-font-stack; the configured
  *     fallback chain is appended after the requested CSS family list;
+ *   - symbol/icon code points no chain face covers (music U+266A/U+266B, gear, hearts, geometric
+ *     shapes, dingbats, emoji planes; the M979 heart rescue extended by M1049) fall back to a
+ *     registered symbol/emoji face proving cmap coverage, preferring Segoe UI Symbol / Segoe UI
+ *     Emoji style families (ASCII case-insensitive, closest weight/style) without ever overriding
+ *     Latin/CJK chain coverage;
  *   - `metricsProvider.getAdvance/getKern` pick the first chain face covering the code point
  *     (built-in cmap coverage; unknown coverage falls back to the chain head), and `getMetrics`
  *     reports the primary chain face; `resolveRasterFont(font, codePoint)` routes glyph
@@ -37,7 +42,7 @@ import { layoutText as layoutTextImpl } from '../air-font/text-layout.mjs';
 import { parseFontFamilyList, fontHasCodePoint } from '../air-font-stack/index.mjs';
 import { AIR_ASSEMBLY_ERROR, airAssemblyError, errorMessage } from './errors.mjs';
 import { trackAtlasMutations } from './atlas-tracker.mjs';
-import { createMultiFaceResolver, normalizeFontFaceOptions } from './font-faces.mjs';
+import { createMultiFaceResolver, normalizeFontFaceOptions, fontStyleFallbackOrder } from './font-faces.mjs';
 
 export function toBytes(value) {
   if (value instanceof Uint8Array) return value;
@@ -904,21 +909,30 @@ export function createAssemblyFontEngine(options = {}) {
     if (picked !== null && picked !== undefined) {
       return { face: picked, covered: multiResolver.coverageOf(picked, cp) !== false };
     }
-    const rescued = pickSymbolRescueFace(chain, cp);
+    const rescued = pickSymbolRescueFace(chain, cp, face);
     if (rescued) return { face: rescued, covered: true };
     return { face: chain[0] ?? null, covered: false };
   }
 
-  // Symbol rescue: code points no chain face covers (e.g. U+2661 WHITE HEART SUIT missing from a
-  // Latin primary and from the CJK fallback) may still be covered by another registered face
-  // outside the requested chain — typically a system symbol face such as 'Segoe UI Symbol'.
-  // Only faces proven to cover the code point (built-in cmap read) rescue; unknown coverage
-  // never overrides a chain face, and a face already in the chain is never re-picked here.
-  // The rescue is deliberately narrow: it only fires for symbol/heart-style code points
-  // (Dingbats U+2700..U+27BF, Miscellaneous Symbols U+2600..U+26FF, arrows block, geometric
-  // shapes, and the legacy symbol ranges) that real primary fonts commonly lack while a symbol
-  // face covers distinctly. CJK ideographs and other text code points keep the exact chain
-  // contract (an explicitly truncated CSS family list must not silently gain CJK metrics).
+  // Symbol rescue (M979 hearts, extended by M1049 to the full icon/emoji ranges): code points no
+  // chain face covers (e.g. U+2661 WHITE HEART SUIT or U+266A MUSIC NOTE missing from a Latin
+  // primary and from the CJK fallback) may still be covered by another registered face outside
+  // the requested chain — typically a system symbol face such as 'Segoe UI Symbol' / 'Segoe UI
+  // Emoji' (the M1042 manifest now loads both). Only faces proven to cover the code point
+  // (built-in cmap read) rescue; unknown coverage never overrides a chain face, and a face
+  // already in the chain is never re-picked here.
+  // The rescue is deliberately narrow: it only fires for symbol/icon-style code points
+  // (Dingbats U+2700..U+27BF, Miscellaneous Symbols U+2600..U+26FF — music notes, gears and
+  // hearts included — geometric shapes U+25A0..U+25FF, the emoji planes U+1F000..U+1FAFF, and
+  // the legacy symbol ranges) that real primary fonts commonly lack while a symbol face covers
+  // distinctly. CJK ideographs and other text code points keep the exact chain contract (an
+  // explicitly truncated CSS family list must not silently gain CJK metrics), so CJK priority is
+  // untouched: the rescue stage always runs after the chain pickCovering step.
+  // Preference order among proven covering faces: exact well-known symbol/emoji families first
+  // ('Segoe UI Symbol', then 'Segoe UI Emoji', matching the platform's Windows catalog names),
+  // then other symbol-named faces, then normal style over italic/oblique, closest weight, then
+  // declaration order. Family matching is ASCII case-insensitive so a manifest entry registered
+  // as 'segoe ui symbol' still wires up.
   const faceCoversByCmapCache = new WeakMap();
   function faceCoversByCmap(face, cp) {
     if (!face || typeof face !== 'object' || typeof face.bytes === 'undefined') return false;
@@ -958,23 +972,50 @@ export function createAssemblyFontEngine(options = {}) {
       || (cp >= 0x2700 && cp <= 0x27bf) // dingbats
       || (cp >= 0x2900 && cp <= 0x297f) // arrows-B
       || (cp >= 0x2b00 && cp <= 0x2bff) // misc symbols and arrows
+      || (cp >= 0x1f000 && cp <= 0x1faff) // emoji / pictographs / emoticons (M1049)
       || (cp >= 0xf000 && cp <= 0xf8ff) // private use (icon fonts)
     );
   }
 
   const SYMBOL_FACE_NAME_RE = /symbol|emoji|dingbat|icons?/i;
 
-  function isSymbolLikeFace(face) {
+  // Well-known platform symbol/emoji families in preference order (Windows catalog names from
+  // air-font-stack: 'Segoe UI Symbol' covers the misc-symbol/dingbat blocks incl. music notes,
+  // 'Segoe UI Emoji' covers the emoji planes). Cross-platform equivalents keep the ASCII
+  // case-insensitive match working for manifests loaded on other hosts.
+  const PREFERRED_SYMBOL_FAMILIES = Object.freeze([
+    'segoe ui symbol',
+    'segoe ui emoji',
+    'apple color emoji',
+    'noto color emoji',
+    'symbola',
+  ]);
+
+  function symbolFaceNameOf(face) {
     const family = safeGet(face, 'family', undefined);
     const fontFamily = safeGet(face, 'fontFamily', undefined);
-    const name = typeof family === 'string' && family ? family : (typeof fontFamily === 'string' ? fontFamily : '');
-    return SYMBOL_FACE_NAME_RE.test(name);
+    const raw = typeof family === 'string' && family ? family : (typeof fontFamily === 'string' ? fontFamily : '');
+    return raw.trim().replace(/^['"]|['"]$/g, '').trim().toLowerCase();
   }
 
-  function pickSymbolRescueFace(chain, cp) {
+  function isSymbolLikeFace(face) {
+    return SYMBOL_FACE_NAME_RE.test(symbolFaceNameOf(face));
+  }
+
+  function preferredSymbolRank(nameKey) {
+    const index = PREFERRED_SYMBOL_FAMILIES.indexOf(nameKey);
+    return index >= 0 ? index : PREFERRED_SYMBOL_FAMILIES.length;
+  }
+
+  function pickSymbolRescueFace(chain, cp, requestedFace) {
     if (!multiFace || !Array.isArray(multiFace.faces)) return null;
     if (!isSymbolRescueCodePoint(cp)) return null;
-    const requestedWeight = 400;
+    const requestedSpec = requestedFace && typeof requestedFace === 'object'
+      ? fontDescriptorFromStyle(requestedFace, defaultFamily, defaultSizePx)
+      : null;
+    const requestedWeight = requestedSpec ? requestedSpec.weight : 400;
+    const requestedStyle = requestedSpec ? requestedStyleBase(requestedSpec.style) : 'normal';
+    const styleOrder = fontStyleFallbackOrder(requestedStyle);
     let facesSnapshot;
     try {
       facesSnapshot = multiFace.faces.slice();
@@ -989,17 +1030,33 @@ export function createAssemblyFontEngine(options = {}) {
       if (Array.isArray(chain) && chain.includes(candidate)) continue;
       if (!faceCoversByCmap(candidate, cp)) continue;
       const weight = normalizeRequestedFontWeight(safeGet(candidate, 'weight', undefined), 400);
-      // Prefer symbol-named faces (Segoe UI Symbol / emoji / icon faces) over incidental
-      // coverage from some other registered face; then closest weight; then declaration order.
-      const score = [isSymbolLikeFace(candidate) ? 0 : 1, Math.abs(weight - requestedWeight), i];
-      if (bestScore === null
-        || score[0] < bestScore[0]
-        || (score[0] === bestScore[0] && (score[1] < bestScore[1] || (score[1] === bestScore[1] && score[2] < bestScore[2])))) {
+      const candidateStyle = requestedStyleBase(safeGet(candidate, 'style', undefined) ?? 'normal');
+      const styleIndex = styleOrder.indexOf(candidateStyle);
+      const nameKey = symbolFaceNameOf(candidate);
+      // Well-known symbol/emoji families first, then other symbol-named faces over incidental
+      // coverage; then the CSS style fallback order for the requested style (so a normal-style
+      // request never lands on an italic symbol face while a normal one covers); then closest
+      // weight; then declaration order.
+      const score = [
+        preferredSymbolRank(nameKey),
+        isSymbolLikeFace(candidate) ? 0 : 1,
+        styleIndex >= 0 ? styleIndex : styleOrder.length,
+        Math.abs(weight - requestedWeight),
+        i,
+      ];
+      if (bestScore === null || compareSymbolRescueScore(score, bestScore) < 0) {
         best = candidate;
         bestScore = score;
       }
     }
     return best;
+  }
+
+  function compareSymbolRescueScore(a, b) {
+    for (let k = 0; k < a.length; k += 1) {
+      if (a[k] !== b[k]) return a[k] - b[k];
+    }
+    return 0;
   }
 
   // Resolves the chain of registered faces for a font descriptor (requested family list first,
@@ -1093,7 +1150,7 @@ export function createAssemblyFontEngine(options = {}) {
       if (codePoint !== undefined && codePoint !== null) {
         const cpNow = normalizeFaceCodePoint(codePoint);
         if (cpNow !== null && chosen && multiResolver.coverageOf(chosen, cpNow) === false) {
-          const rescued = pickSymbolRescueFace(chain, cpNow);
+          const rescued = pickSymbolRescueFace(chain, cpNow, input);
           if (rescued) chosen = rescued;
         }
       }
@@ -1143,7 +1200,7 @@ export function createAssemblyFontEngine(options = {}) {
         const cp = normalizeFaceCodePoint(codePoint);
         let chosen = (cp !== null ? multiResolver.pickCovering(chain, cp) : null) || chain[0] || null;
         if (chosen && cp !== null && multiResolver.coverageOf(chosen, cp) === false) {
-          const rescued = pickSymbolRescueFace(chain, cp);
+          const rescued = pickSymbolRescueFace(chain, cp, face);
           if (rescued) chosen = rescued;
         }
         if (!chosen) return shaper.getAdvance(resolveFaceSpec(face), codePoint);
@@ -1207,12 +1264,12 @@ export function createAssemblyFontEngine(options = {}) {
         const rightCp = normalizeFaceCodePoint(rightCodePoint);
         let leftFace = (leftCp !== null ? multiResolver.pickCovering(chain, leftCp) : null) || chain[0];
         if (leftFace && leftCp !== null && multiResolver.coverageOf(leftFace, leftCp) === false) {
-          const rescued = pickSymbolRescueFace(chain, leftCp);
+          const rescued = pickSymbolRescueFace(chain, leftCp, face);
           if (rescued) leftFace = rescued;
         }
         if (rightCp !== null) {
           const rightFace = multiResolver.pickCovering([leftFace], rightCp)
-            || (multiResolver.coverageOf(leftFace, rightCp) === false ? pickSymbolRescueFace(chain, rightCp) : null);
+            || (multiResolver.coverageOf(leftFace, rightCp) === false ? pickSymbolRescueFace(chain, rightCp, face) : null);
           if (rightFace !== leftFace) return 0;
         }
         const k = shaper.getKern(multiResolver.descriptorOf(leftFace, spec.sizePx), leftCodePoint, rightCodePoint);
