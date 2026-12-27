@@ -127,6 +127,10 @@
  *     `canvasBackend` passthrough). The shared native context's texture-source upload methods
  *     (`texImage2D` / `texSubImage2D` / `texImage3D` / `texSubImage3D`) are wrapped so virtual
  *     canvas sources (`VElement`) are swapped for their canvas-backend host backing canvas;
+ *     M990: the shared context's `viewport()` is proxied so the game's default-framebuffer
+ *     viewport lands in the primary virtual canvas's layout rect (letterbox) inside the
+ *     full-viewport native buffer, and the owning canvas's `width`/`height` writes sync the
+ *     native backing size; AIR's own passes bypass the proxy;
  *     `start()`/`render()` drive the assembly overlay with `clear: false` injected into
  *     `renderer.beginFrame` (unless `options.clearOnWebGL2: true`), so the game's 3D frame is
  *     preserved under the DOM UI overlay. M810 (M792): the single per-tick game-frame drain
@@ -292,7 +296,15 @@
  *
  * Host canvas and WebGL2 context: `applyScreenCanvasSizing()` sizes the host screen canvas
  * backing store to `round(viewport.width * dpr)` x `round(viewport.height * dpr)` and pins
- * its CSS box to `viewport.width` x `viewport.height` px at init and on host resize. An owned
+ * its CSS box to `viewport.width` x `viewport.height` px at init and on host resize. In
+ * `webgl2-3d` shared mode (M990 letterbox sync) that full-viewport native canvas is the
+ * invariant: the native backing stays viewport-sized so AIR overlay coordinates and HUD in
+ * the letterbox bars share one coordinate space, while the game's virtual canvas (which may
+ * sit in a letterbox rect strictly inside the viewport) is mapped into a sub-rectangle of
+ * the buffer by a viewport proxy on the shared GL context, and its `width`/`height`
+ * attribute writes sync the native backing size exactly like Chrome resizes the element's
+ * own buffer (`screenCanvasSize.letterbox` records the live mapping; see
+ * applyScreenCanvasSizing). An owned
  * host is created with 3D-appropriate default WebGL2 context attributes (`depth: true`,
  * `antialias: true`) unless explicitly overridden; game `canvas.getContext('webgl2', attrs)`
  * requests are merged with `options.contextAttributes` and, before the shared context is
@@ -846,6 +858,12 @@ export function createAirGameBoot(input = {}) {
   let activeFrameDrain = null;
   let gameDrainConsumedInTick = null;
   let sharedGlState = { attempted: false, gl: null, error: null };
+  // M990 letterbox sync state (see applyScreenCanvasSizing): the virtual
+  // canvas that owns the shared screen canvas, its last known layout rect,
+  // and the viewport-proxy markers. Null until webgl2-3d mode + shared GL.
+  let letterboxOwner = null;
+  let letterboxRect = null;
+  let glViewportProxyState = null;
   let glSourceUnwrap = null;
   let initialLayoutInfo = null;
   let hostCreationOptions = null;
@@ -1821,6 +1839,15 @@ export function createAirGameBoot(input = {}) {
           pushError({ phase: 'gl-source-unwrap', message: errorMessage(err) });
         }
       }
+      // M990: viewport proxy for the letterbox sub-rect (webgl2-3d shared mode
+      // only; installed once, identity until an owner rect is known).
+      if (resolvedMode === 'webgl2-3d') {
+        try {
+          installGlViewportProxy(gl);
+        } catch (err) {
+          pushError({ phase: 'canvas-letterbox', message: errorMessage(err) });
+        }
+      }
       sharedGlState.gl = gl;
       return gl;
     } catch (err) {
@@ -1878,6 +1905,295 @@ export function createAirGameBoot(input = {}) {
     return Object.keys(out).length > 0 ? out : null;
   }
 
+  // ---------------------------------------------------------------------------
+  // M990 letterbox geometry (webgl2-3d shared mode only)
+  //
+  // Invariant: ONE native canvas displays both the game's 3D pass and the AIR
+  // UI overlay, while the game's virtual canvas may sit in a letterbox rect
+  // strictly inside the viewport (boxhead: virtual canvas 1000x750 at
+  // viewport (0,75) inside a 1000x900 viewport — M937 §3.2/§4.4). Chrome keeps
+  // two surfaces: the game canvas element at its CSS rect, HTML HUD above it.
+  // On the shared surface this reconciles with a full-viewport native canvas:
+  //   - Native CSS box stays full-viewport (fixed 0,0,vpW,vpH) and the native
+  //     backing store stays viewport*dpr, so AIR overlay coordinates (which
+  //     `renderer` maps 1:1 from viewport CSS px into pixelWidth/pixelHeight)
+  //     and HUD in the letterbox bars (y < 75) land on the same screen pixels
+  //     as Chrome — the native canvas is never CSS-offset or shrunk.
+  //   - The game's GL commands target a sub-rectangle of that buffer: a
+  //     viewport proxy on the shared context translates/scales the game's
+  //     default-framebuffer viewport() into the virtual canvas layout rect
+  //     scaled by the backing-store ratio (native px per virtual backing px),
+  //     with GL-origin (bottom-left) conversion. Non-default framebuffers
+  //     pass through untouched. AIR's own overlay passes are untouched too:
+  //     the proxy is disarmed for exactly the calls AIR issues itself (its
+  //     viewport() calls arrive through the same patched function — a bypass
+  //     flag distinguishes them), and `_restoreContextState` re-installs the
+  //     game's saved viewport verbatim through the bypass.
+  //   - `canvas.width/height` writes on the owning virtual canvas sync the
+  //     native backing size (via the doc-level `_canvasSizeHook` installed
+  //     below): the native canvas takes the virtual backing size exactly like
+  //     Chrome resizes the element's own buffer when Three.js calls
+  //     `renderer.setSize(w, h)` + `setPixelRatio(p)`. The last known layout
+  //     rect is kept so the next `applyScreenCanvasSizing()` restores the
+  //     full-viewport backing (a native resize clears the buffer; the game
+  //     redraws next frame).
+  // Full-viewport (non-letterbox) games — layout rect == viewport rect, or
+  // no layout yet — keep the pre-M990 behavior byte-for-byte: ratio 1, offset
+  // 0, and the proxy is never installed.
+  // ---------------------------------------------------------------------------
+
+  // Layout rect of a virtual node as {x,y,width,height} CSS px (logical),
+  // tolerant of every provider shape; null when unknown/invalid. The
+  // provider's `clipRect` (ancestor clipping) is deliberately ignored: the
+  // letterbox rect is the element's own box, matching Chrome's canvas CSS box.
+  function readVirtualLayoutRect(node) {
+    if (!node || typeof node !== 'object') return null;
+    let raw = null;
+    try {
+      if (layoutFeedback && typeof layoutFeedback.getRect === 'function') raw = layoutFeedback.getRect(node);
+    } catch {
+      raw = null;
+    }
+    if (!raw || typeof raw !== 'object') {
+      try {
+        raw = typeof node.getBoundingClientRect === 'function' ? node.getBoundingClientRect() : null;
+      } catch {
+        raw = null;
+      }
+    }
+    if (!raw || typeof raw !== 'object') return null;
+    const num = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+    let x = num(raw.x) !== null ? num(raw.x) : num(raw.left);
+    let y = num(raw.y) !== null ? num(raw.y) : num(raw.top);
+    let w = num(raw.width) !== null ? num(raw.width) : num(raw.w);
+    let h = num(raw.height) !== null ? num(raw.height) : num(raw.h);
+    if (w === null && num(raw.left) !== null && num(raw.right) !== null) w = num(raw.right) - num(raw.left);
+    if (h === null && num(raw.top) !== null && num(raw.bottom) !== null) h = num(raw.bottom) - num(raw.top);
+    if (x === null && num(raw.right) !== null && w !== null) x = num(raw.right) - w;
+    if (y === null && num(raw.bottom) !== null && h !== null) y = num(raw.bottom) - h;
+    if (x === null || y === null || w === null || h === null) return null;
+    if (!(w > 0) || !(h > 0)) return null;
+    return { x, y, width: w, height: h };
+  }
+
+  function sameLetterboxRect(a, b) {
+    if (!a || !b) return a === b;
+    return a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height;
+  }
+
+  // The shared-mode geometry mapping. `backing` is the virtual canvas's own
+  // backing size (attributes, px); `native` is the native canvas backing
+  // size (viewport*dpr). Returns ratios (native px per virtual backing px)
+  // and the GL viewport rect for a game viewport(x,y,w,h) call, or null when
+  // the mapping is the identity (full-viewport / unknown geometry).
+  function computeLetterboxMapping(rect, backingW, backingH, nativeW, nativeH) {
+    if (!rect) return null;
+    const bw = Number(backingW);
+    const bh = Number(backingH);
+    const nw = Number(nativeW);
+    const nh = Number(nativeH);
+    if (!(bw > 0) || !(bh > 0) || !(nw > 0) || !(nh > 0)) return null;
+    if (!Number.isFinite(bw) || !Number.isFinite(bh) || !Number.isFinite(nw) || !Number.isFinite(nh)) return null;
+    const vpW = Number(viewport.width);
+    const vpH = Number(viewport.height);
+    const isFullViewport = rect.x === 0 && rect.y === 0
+      && rect.width === vpW && rect.height === vpH
+      && nw === Math.max(1, Math.round(vpW * (Number(viewport.dpr) > 0 ? Number(viewport.dpr) : 1)))
+      && nh === Math.max(1, Math.round(vpH * (Number(viewport.dpr) > 0 ? Number(viewport.dpr) : 1)));
+    if (isFullViewport) return null;
+    // Ratios are native px per virtual *CSS* px (rect size), not per
+    // backing px: the game's viewport is denominated in its own backing
+    // px, but it must land on the screen rect the element occupies. The
+    // conversion game-px -> CSS-px is rect/backing (Three sizes the
+    // backing to the CSS size times pixelRatio), so one game px covers
+    // ratio = (native/vp) * (rect/backing) native px. At dpr=1 with
+    // backing == rect CSS size the ratio is exactly 1 and the letterbox
+    // maps 1:1: center (500,375 backing) -> CSS (500,450). The native
+    // buffer rows are then CSS y 75..825 (GL 75..825 bottom-up in a
+    // 900px buffer), leaving rows for the HUD bars untouched.
+    const rectScaleX = rect.width / bw;
+    const rectScaleY = rect.height / bh;
+    return {
+      offsetXPx: Math.round(rect.x * (nw / vpW)),
+      offsetYPx: Math.round(rect.y * (nh / vpH)),
+      rectHPx: Math.round(rect.height * (nh / vpH)),
+      ratioX: (nw / vpW) * rectScaleX,
+      ratioY: (nh / vpH) * rectScaleY,
+      rect: { x: rect.x, y: rect.y, width: rect.width, height: rect.height },
+    };
+  }
+
+  // Viewport proxy state on the shared GL context. `bypass` marks calls AIR
+  // issues itself; while bypassed, viewport() forwards verbatim. Otherwise a
+  // default-framebuffer viewport(x,y,w,h) (virtual backing px) is translated
+  // into the letterbox sub-rect of the native buffer (GL bottom-left origin):
+  //   nx = offsetX + x*ratioX, nw = w*ratioX
+  //   ny = nativeH - offsetY - rectHPx + y*ratioY, nh = h*ratioY
+  // so a point at virtual-backing (x,y) (GL bottom-up in the game's own
+  // buffer) maps to native GL (offsetX + x*ratioX,
+  // nativeH - offsetY - rectHPx + y*ratioY) — i.e. screen CSS
+  // (rect.x + x*rect.w/bw, rect.y + (bh-y)*rect.h/bh) —
+  // matches Chrome: game center lands at (rect.x + rect.w/2, rect.y + rect.h/2).
+  function installGlViewportProxy(gl) {
+    if (!gl || (typeof gl !== 'object' && typeof gl !== 'function')) return null;
+    if (glViewportProxyState && typeof gl.viewport === 'function' && gl.viewport.__airViewportProxyState === glViewportProxyState) {
+      return glViewportProxyState;
+    }
+    if (gl.__airViewportProxyState && typeof gl.viewport === 'function' && gl.viewport.__airViewportProxyState === gl.__airViewportProxyState) {
+      glViewportProxyState = gl.__airViewportProxyState;
+      return glViewportProxyState;
+    }
+    let original = null;
+    try {
+      original = gl.viewport;
+    } catch {
+      original = null;
+    }
+    if (typeof original !== 'function') return null;
+    const state = {
+      original,
+      bypass: false,
+      mapping: null,
+      nativeW: 0,
+      nativeH: 0,
+      result: null,
+    };
+    const wrapped = function airViewportProxy(x, y, w, h) {
+      if (state.bypass || typeof original !== 'function') return original.call(this, x, y, w, h);
+      if (!letterboxOwner) return original.call(this, x, y, w, h);
+      const m = refreshLetterboxMapping(state.nativeW, state.nativeH);
+      if (!m) return original.call(this, x, y, w, h);
+      // Non-default framebuffer: render targets are not letterboxed.
+      let boundFbo = undefined;
+      let fboBinding = undefined;
+      try {
+        fboBinding = gl.FRAMEBUFFER_BINDING;
+        boundFbo = typeof gl.getParameter === 'function' && fboBinding !== undefined ? gl.getParameter(fboBinding) : undefined;
+      } catch {
+        boundFbo = undefined;
+      }
+      if (boundFbo !== null && boundFbo !== undefined) return original.call(this, x, y, w, h);
+      const nx = Math.round(m.offsetXPx + Number(x) * m.ratioX);
+      const nw = Math.round(Number(w) * m.ratioX);
+      // GL bottom edge of the mapped viewport: the element rect's bottom
+      // sits at native row (nativeH - offsetYPx - rectHPx); the game's
+      // viewport bottom edge (backing GL y) is y backing px above the
+      // backing bottom (= rect bottom), i.e. y*ratioY native px higher.
+      // Full-backing viewports (y=0,h=bh) land exactly on [rectBottomGL,
+      // rectBottomGL+rectHPx); sub-rects convert with the same flip.
+      const ny = Math.round(m.nativeH - m.offsetYPx - m.rectHPx + Number(y) * m.ratioY);
+      const nh = Math.round(Number(h) * m.ratioY);
+      return original.call(this, nx, ny, nw, nh);
+    };
+    try {
+      Object.defineProperty(wrapped, '__airViewportProxyState', { value: state, configurable: true, enumerable: false });
+      gl.viewport = wrapped;
+    } catch {
+      return null;
+    }
+    try {
+      Object.defineProperty(gl, '__airViewportProxyState', { value: state, configurable: true, enumerable: false });
+    } catch {
+      try { gl.__airViewportProxyState = state; } catch { /* non-extensible context object */ }
+    }
+    state.result = { installed: true };
+    glViewportProxyState = state;
+    return state;
+  }
+
+  // Refresh the proxy mapping from the current owner rect + backing sizes.
+  // Called lazily on every game viewport() (via the mapping getter below)
+  // and eagerly from applyScreenCanvasSizing / the size hook, so layout or
+  // resize changes are picked up without a dedicated invalidation path.
+  function refreshLetterboxMapping(nativeW, nativeH) {
+    const state = glViewportProxyState;
+    if (!state || typeof nativeW !== 'number' || typeof nativeH !== 'number'
+      || !(nativeW > 0) || !(nativeH > 0) || !Number.isFinite(nativeW) || !Number.isFinite(nativeH)) {
+      if (state) state.mapping = null;
+      return null;
+    }
+    state.nativeW = nativeW;
+    state.nativeH = nativeH;
+    const owner = letterboxOwner;
+    if (!owner) {
+      state.mapping = null;
+      return null;
+    }
+    let rect = letterboxRect;
+    const live = readVirtualLayoutRect(owner);
+    if (live) {
+      rect = live;
+      letterboxRect = live;
+    }
+    let backingW = 0;
+    let backingH = 0;
+    try { backingW = Number(owner.width); } catch { backingW = 0; }
+    try { backingH = Number(owner.height); } catch { backingH = 0; }
+    const nw = Number(nativeW);
+    const nh = Number(nativeH);
+    const mapping = computeLetterboxMapping(rect, backingW, backingH, nw, nh);
+    if (mapping) {
+      mapping.backingW = backingW;
+      mapping.backingH = backingH;
+      mapping.nativeW = nw;
+      mapping.nativeH = nh;
+    }
+    state.mapping = mapping;
+    return mapping;
+  }
+
+  // Bypass helpers for callers wrapping AIR's own passes (drawPlan hooks): AIR's
+  // viewport() calls must forward verbatim while bypassed; the game drain calls
+  // run un-bypassed (the double-wrap keeps the drain cursor honest even when
+  // drawPlan re-enters from game code). No state = identity.
+  function withViewportProxyBypassed(fn) {
+    const state = glViewportProxyState;
+    if (!state) return fn();
+    const prev = state.bypass;
+    state.bypass = true;
+    try {
+      return fn();
+    } finally {
+      state.bypass = prev;
+    }
+  }
+
+  function withViewportProxyUnbypassed(fn) {
+    const state = glViewportProxyState;
+    if (!state) return fn();
+    const prev = state.bypass;
+    state.bypass = false;
+    try {
+      return fn();
+    } finally {
+      state.bypass = prev;
+    }
+  }
+
+  // Doc-level canvas width/height hook (nodes.mjs notifyCanvasBackingSize):
+  // when the written element owns the shared screen canvas, sync the native
+  // backing size to the virtual backing size (Chrome semantics), then let
+  // applyScreenCanvasSizing restore the full-viewport backing + refresh the
+  // mapping. Renderer is notified through the normal resize path only when
+  // the mapping itself changes — see applyScreenCanvasSizing.
+  function onVirtualCanvasSizeWrite(el) {
+    if (!el || el !== letterboxOwner) return;
+    const canvas = boot.screenCanvas;
+    if (!canvas || typeof canvas !== 'object') return;
+    let vw = 0;
+    let vh = 0;
+    try { vw = Number(el.width); } catch { vw = 0; }
+    try { vh = Number(el.height); } catch { vh = 0; }
+    if (!(vw > 0) || !(vh > 0) || !Number.isFinite(vw) || !Number.isFinite(vh)) return;
+    try {
+      if (canvas.width !== vw) canvas.width = vw;
+    } catch { /* fail soft: diagnostics path in applyScreenCanvasSizing reports */ }
+    try {
+      if (canvas.height !== vh) canvas.height = vh;
+    } catch { /* fail soft */ }
+    applyScreenCanvasSizing();
+  }
+
   function applyScreenCanvasSizing() {
     if (!host || typeof host.getScreenCanvas !== 'function') return null;
     let canvas;
@@ -1923,7 +2239,18 @@ export function createAirGameBoot(input = {}) {
     } catch (err) {
       pushError({ phase: 'canvas-size', message: errorMessage(err) });
     }
-    const info = { width, height, cssWidth, cssHeight, dpr, cssApplied };
+    // M990: in webgl2-3d shared mode the native canvas stays full-viewport
+    // (above); refresh the letterbox mapping (owner rect + backing sizes)
+    // and expose the geometry in diagnostics. No-op outside shared mode.
+    let letterbox = null;
+    if (resolvedMode === 'webgl2-3d' && letterboxOwner) {
+      try {
+        const live = readVirtualLayoutRect(letterboxOwner);
+        if (live) letterboxRect = live;
+      } catch { /* keep last known rect */ }
+      letterbox = refreshLetterboxMapping(width, height);
+    }
+    const info = { width, height, cssWidth, cssHeight, dpr, cssApplied, letterbox: letterbox ? { ...letterbox } : null };
     boot.screenCanvasSize = info;
     return info;
   }
@@ -3701,6 +4028,13 @@ export function createAirGameBoot(input = {}) {
     }
 
     const wrappedDrawPlan = function drawPlanWithBootPresent(planArg, packedArg, ctxArg) {
+      // M990: AIR's own passes must bypass the letterbox viewport proxy so
+      // `_applyRenderState`'s viewport(0,0,pixelWidth,pixelHeight) lands the
+      // overlay on viewport coordinates verbatim (HUD outside the letterbox
+      // rect included). The game drain between prefix/suffix runs un-bypassed.
+      return withViewportProxyBypassed(() => drawPlanWithBootPresentInner.call(this, planArg, packedArg, ctxArg));
+    };
+    const drawPlanWithBootPresentInner = function drawPlanWithBootPresentInner(planArg, packedArg, ctxArg) {
       if (presentSuspended !== 0) return originalDrawPlan.call(this, planArg, packedArg, ctxArg);
       const timestamp = drawPlanTimestamp(planArg, ctxArg);
       const rootIds = collectRootNodeIds(handle ? handle.doc : null);
@@ -3751,8 +4085,9 @@ export function createAirGameBoot(input = {}) {
       if (split) {
         const prefix = sliceDrawPlanView(planArg, packedArg, 0, split.prefix);
         const prefixResult = originalDrawPlan.call(this, prefix.plan, prefix.packed, ctxArg);
-        if (needsPresent) presentWithIsolation(timestamp);
-        else drainGameAtSplitPoint(timestamp);
+        // M990: the game drain runs with the letterbox proxy armed.
+        if (needsPresent) withViewportProxyUnbypassed(() => presentWithIsolation(timestamp));
+        else withViewportProxyUnbypassed(() => drainGameAtSplitPoint(timestamp));
         // M810 r2 (P2-1): the split drain runs arbitrary game rAF callbacks
         // inside drawPlan — one may dispose the boot mid-frame. dispose()
         // restores the renderer hooks and tears down the handle, so the
@@ -3765,8 +4100,9 @@ export function createAirGameBoot(input = {}) {
         const suffix = sliceDrawPlanView(planArg, packedArg, split.prefix, split.total);
         return originalDrawPlan.call(this, suffix.plan, suffix.packed, ctxArg);
       }
-      if (needsPresent) presentWithIsolation(timestamp);
-      else drainGameAtSplitPoint(timestamp);
+      // M990: the game drain runs with the letterbox proxy armed.
+      if (needsPresent) withViewportProxyUnbypassed(() => presentWithIsolation(timestamp));
+      else withViewportProxyUnbypassed(() => drainGameAtSplitPoint(timestamp));
       if (disposed) return undefined;
       // M971: a segment-0 draw that took the legacy fallback (split miss)
       // still emitted its whole buffered lead before the drain ran; the
@@ -3779,9 +4115,33 @@ export function createAirGameBoot(input = {}) {
   }
 
   function resolveMainCanvas() {
-    if (mainCanvas && isNodeConnected(mainCanvas, doc)) return mainCanvas;
+    if (mainCanvas && isNodeConnected(mainCanvas, doc)) {
+      maybeAdoptLetterboxOwner(mainCanvas);
+      return mainCanvas;
+    }
     mainCanvas = doc ? findMainCanvas(doc, options) : null;
+    maybeAdoptLetterboxOwner(mainCanvas);
     return mainCanvas;
+  }
+
+  // M990: adopt the primary virtual WebGL canvas as the shared-mode letterbox
+  // owner (webgl2-3d only). Adoption is sticky once a connected canvas is
+  // found; a disconnected owner is dropped on the next resolve.
+  function maybeAdoptLetterboxOwner(candidate) {
+    if (resolvedMode !== 'webgl2-3d') return;
+    if (candidate && typeof candidate === 'object' && isNodeConnected(candidate, doc)) {
+      if (letterboxOwner !== candidate) {
+        letterboxOwner = candidate;
+        letterboxRect = readVirtualLayoutRect(candidate);
+        if (boot.screenCanvas) applyScreenCanvasSizing();
+      }
+      return;
+    }
+    if (letterboxOwner && !isNodeConnected(letterboxOwner, doc)) {
+      letterboxOwner = null;
+      letterboxRect = null;
+      if (glViewportProxyState) glViewportProxyState.mapping = null;
+    }
   }
 
   function summarizeUpload(result) {
@@ -5014,6 +5374,13 @@ export function createAirGameBoot(input = {}) {
     }
     doc.setCanvasBackend(backend);
     boot.canvasBackend = backend;
+    // M990: canvas width/height attribute writes on virtual canvases notify
+    // the boot so the owning canvas's native backing store syncs (see
+    // onVirtualCanvasSizeWrite). Fail-soft: a document that cannot take the
+    // hook field simply never syncs.
+    try {
+      doc._canvasSizeHook = (el) => onVirtualCanvasSizeWrite(el);
+    } catch { /* read-only document host */ }
 
     // 5. Layout feedback provider
     layoutFeedback = createLayoutFeedback({
@@ -5848,6 +6215,15 @@ export function createAirGameBoot(input = {}) {
     if ((resolvedMode === 'canvas2d' || resolvedMode === 'webgl2-3d') && options.notifyResizeOnInit !== false) {
       const layoutRan = runInitialLayout();
       checkDisposed('initial-layout');
+      // M990: adopt the primary canvas + refresh the letterbox mapping now
+      // that the initial layout boxes exist (game resize listeners below may
+      // already write canvas.width/height — the size hook covers those).
+      if (resolvedMode === 'webgl2-3d') {
+        try {
+          maybeAdoptLetterboxOwner(resolveMainCanvas());
+          if (boot.screenCanvas) applyScreenCanvasSizing();
+        } catch { /* letterbox adoption is fail-soft */ }
+      }
       const resizeNotified = notifyInitialResize();
       initialLayoutInfo = {
         mode: resolvedMode,

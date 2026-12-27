@@ -2566,6 +2566,29 @@ function installScriptSurface(el) {
   });
 }
 
+/**
+ * M990: after a canvas width/height attribute write (property setter, setAttribute,
+ * _setAttrRaw, or removal back to the 300x150 default), notify the document-level
+ * backing-size hook if one is wired (`doc._canvasSizeHook(el, 'width'|'height', value)`
+ * with value = the unsigned attribute read-back). The hook is how boot syncs a
+ * shared (webgl2-3d) virtual canvas to the native host canvas backing store — in
+ * Chrome, `canvas.width = w` resizes the element's own drawing buffer, so Three.js
+ * `renderer.setSize(w, h)` + `setPixelRatio(p)` writing the virtual attributes must
+ * reach the native shared canvas. Canvas elements only; every failure fails soft
+ * (hook absence/throw never breaks the attribute write itself).
+ */
+function notifyCanvasBackingSize(el, key) {
+  if (!el || el._tagLower !== 'canvas') return;
+  const doc = el.ownerDocument;
+  const hook = doc ? doc._canvasSizeHook : null;
+  if (typeof hook !== 'function') return;
+  try {
+    hook(el, key, readUnsignedAttr(el, key, key === 'width' ? 300 : 150));
+  } catch {
+    // A broken backing hook must never break the attribute write (fail soft).
+  }
+}
+
 function installCanvasSurface(el) {
   Object.defineProperties(el, {
     width: {
@@ -3818,6 +3841,7 @@ export class VElement extends VNode {
     if (key === 'disabled') this._disabled = true;
     if (key === 'hidden') this._hidden = true;
     if (key === 'id') this._notifyIdChange(oldId, val || null);
+    if (key === 'width' || key === 'height') notifyCanvasBackingSize(this, key);
     this._enqueueDirty(DIRTY.ATTR);
   }
   _removeAttrRaw(name) {
@@ -3865,6 +3889,7 @@ export class VElement extends VNode {
       || this._tagLower === 'button' || this._tagLower === 'option')
       && !this._valueDirty) this._value = this._tagLower === 'textarea' ? this.textContent : undefined;
     if (key === 'id') this._notifyIdChange(oldId, null);
+    if (had && (key === 'width' || key === 'height')) notifyCanvasBackingSize(this, key);
     if (had) this._enqueueDirty(key === 'style' ? (DIRTY.ATTR | DIRTY.STYLE) : DIRTY.ATTR);
     return had;
   }
