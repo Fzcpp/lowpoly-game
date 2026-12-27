@@ -292,7 +292,9 @@ export function assertComparePathsAllowed(options = {}, outPaths = null) {
 
 /**
  * Parse compare CLI args. Supports `--flag value` and `--flag=value`;
- * `--mask` is repeatable. Unknown `--*` flags throw (exit-2 class).
+ * `--mask` is repeatable. The first positional is an alias for `--out-dir`
+ * (giving both, or more than one positional, throws). Unknown `--*` flags
+ * throw (exit-2 class).
  */
 export function parseCompareArgs(argv = process.argv.slice(2)) {
   const options = { maskRegions: [] };
@@ -357,7 +359,16 @@ export function parseCompareArgs(argv = process.argv.slice(2)) {
         break;
     }
   }
+  if (positional.length > 1) {
+    throw new Error(`expected at most one positional <out-dir>, got ${positional.length}`);
+  }
   if (positional.length > 0) options.positional = positional;
+  if (options.positional && options.positional.length > 0) {
+    if (options.outDir) {
+      throw new Error('positional outDir and --out-dir both given; pass only one');
+    }
+    options.outDir = options.positional[0];
+  }
   if (options.maskRegions.length === 0) delete options.maskRegions;
   return options;
 }
@@ -374,6 +385,7 @@ export function formatCompareHelp() {
     '  --air <png>              Existing AIR screenshot (offline mode; pair with --original)',
     '  --no-air                 Capture original only and diff against itself (capture smoke)',
     '  --out-dir <dir>          Output directory inside an out/ directory (default: out/air-visual-diff/<game>; reports/ and non-out paths refused)',
+    '  <out-dir>                Positional alias for --out-dir (refused when --out-dir is also given or multiple positionals given)',
     '  --report/--out <file>    Report JSON path (default: <out-dir>/report.json)',
     '  --html <file>            HTML report path (default: <out-dir>/report.html)',
     '  --markdown <file>        Markdown summary path (default: <out-dir>/report.md)',

@@ -24,22 +24,44 @@
  * i.e. pixel-identical screenshots are required — unlike the opt-in
  * visual-diff ladder, which stays `null` (pass unchanged) without
  * caller thresholds. The default literals in the two modules are pinned
- * equal by test; parity reports the resolved thresholds it applied.
+ * equal by test. Both legs of a cell share ONE resolved ladder
+ * (`resolveSampleGateThresholds` over `pixelThresholds`/`thresholds`/
+ * `tolerance`, per-cell winning over run/input `--thresholds` when set):
+ * the visual rebuild and `evaluateSampleGate` receive the same resolved
+ * thresholds/tileSize/topRegions so tolerance can never diverge between legs.
+ * A supplied `visualReport` is trusted only after cross-checking its schema
+ * (`air-visual-diff/1`), `ok`/`reasons` consistency, and the parity pixel
+ * ladder against the cell's screenshot bytes (or `visualDiff` stats when
+ * bytes are absent); it can never turn a failing ladder green. Masks are not
+ * supported by the sample gate: supplying non-empty `maskRegions` adds an
+ * explicit fail-closed reason instead of letting the two legs diverge silently.
  *
  * Inputs (`evaluateParityCell` / `buildParitySummary` cells):
  * `{ gameId, viewport, sampleReport, sampleExitCode, originalBytes,
- * airBytes, visualReport?, visualDiff?, thresholds? }` where
- * `visualReport` is an `air-visual-diff/1` report. When it is absent,
+ * airBytes, visualReport?, visualDiff?, thresholds?, pixelThresholds?, tolerance? }`
+ * where `visualReport` is an `air-visual-diff/1` report. When it is absent,
  * the report is rebuilt from the bytes + visualDiff (a rebuild that
  * cannot run yields `visualPass: false` with a recorded reason).
  * Missing sample evidence fails closed through `evaluateSampleGate`.
  *
- * CLI: `node tools/air-visual-diff/parity.mjs --input <json>
- *   [--out-dir <out/...>] [--thresholds <json>]`
- * The input JSON is `{ cells: [...], thresholds? }` with PNG bytes as
+ * `runParityReport` returns `{ summary, matrix, markdown, html, exitCode, outPaths }`:
+ * `summary` is the unified `air-visual-diff-parity/1` verdict (visual AND
+ * sample); `matrix` is the visual-only `air-visual-diff-matrix/1` rebuild
+ * from per-cell visual results (sample-only failures appear only in `summary`,
+ * matching matrix schema semantics). Each `summary.cells[i]` carries the
+ * applied `thresholds`, `visual` ladder stats (`diffPixels`, `diffRatio`,
+ * `inkMass`, `maxChannelDiff`, `hotspotTiles`, `tolerance`, `thresholdPass`),
+ * and sanitized `sample` check summaries (with `status`), and summaries render
+ * the resolved thresholds + hotspot/ratio/tolerance columns in Markdown/HTML.
+ *
+ * CLI: `node tools/air-visual-diff/parity.mjs --input <json|@file>
+ *   [--input-file <file>] [--out-dir <out/...>] [--thresholds <json>]`
+ * The input JSON is `{ cells: [...], thresholds?, tolerance? }` with PNG bytes as
  * base64 (`originalBytesB64` / `airBytesB64`). Outputs
  * `parity-report.json` (+ `.md` / `.html`) under the out dir; exits
- * 0 (all pass), 1 (fail-closed, reports still written), 2 (usage).
+ * 0 (all pass), 1 (fail-closed, reports still written), 2 (usage:
+ * bad flags, malformed JSON including `--thresholds`, unreadable input file,
+ * refused/colliding paths or input aliasing — nothing written).
  * No timestamps, no absolute host paths, no randomness: cells are sorted
  * by the matrix rules and keys by `stableStringify`, so identical inputs
  * stringify byte-identically.
@@ -52,14 +74,16 @@ import { fileURLToPath } from 'node:url';
 import {
   evaluateSampleGate,
   exitCodeForSampleGateReport,
+  resolveSampleGateThresholds,
   SAMPLE_GATE_CHECK_IDS,
   DEFAULT_SAMPLE_GATE_THRESHOLDS,
+  DEFAULT_SAMPLE_GATE_TILE_SIZE,
+  DEFAULT_SAMPLE_GATE_TOP_REGIONS,
 } from '../air-gate/sample-gate.mjs';
 import {
   buildVisualDiffReport,
   stableStringify,
-  DEFAULT_VISUAL_DIFF_THRESHOLDS,
-  resolveVisualDiffThresholds,
+  VISUAL_DIFF_SCHEMA,
   evaluateVisualDiffThresholds,
 } from './report.mjs';
 import { computeVisualDiff, normalizeImageInput } from './diff.mjs';
@@ -74,7 +98,7 @@ import {
   canonicalizePathForGuardNative,
 } from './capture.mjs';
 import { UsageConfigError } from './compare.mjs';
-import { AUDIT_ROOT } from '../air-sample-runner/serve-sample.mjs';
+import { validateGameId, AUDIT_ROOT } from '../air-sample-runner/serve-sample.mjs';
 
 export const MODULE_PATH = fileURLToPath(import.meta.url);
 export const PARITY_SCHEMA = 'air-visual-diff-parity/1';
@@ -82,6 +106,24 @@ export const PARITY_SCHEMA_VERSION = 1;
 
 function isObjectLike(v) {
   return v !== null && typeof v === 'object';
+}
+
+function sameExistingFile(a, b) {
+  try {
+    const sa = fs.statSync(a, { bigint: true });
+    const sb = fs.statSync(b, { bigint: true });
+    return sa.isFile() && sb.isFile() && sa.ino !== 0n && sa.dev === sb.dev && sa.ino === sb.ino;
+  } catch {
+    return false;
+  }
+}
+
+function positiveIntOr(value, fallback) {
+  return Number.isInteger(value) && value > 0 ? value : fallback;
+}
+
+function nonNegIntOr(value, fallback) {
+  return Number.isInteger(value) && value >= 0 ? value : fallback;
 }
 
 function toByteArray(input) {
@@ -113,105 +155,254 @@ function formatNum(value) {
 }
 
 /**
- * Sanitize one sample-gate report into the parity cell row: only the
- * verdict fields are kept (checks reduce to id/pass/reason-count), so the
- * parity report stays byte-stable regardless of upstream report size.
- * A malformed/junk gate report fails closed by construction here.
+ * Sanitize one sample-gate report into the parity cell row: checks reduce to
+ * `{ pass, reasonCount, status }`, `failedChecks` is derived from check
+ * outcomes in canonical `SAMPLE_GATE_CHECK_IDS` order (never trusts a forged
+ * upstream list to omit failing checks), and `pass` requires `g.pass`,
+ * `g.ok` and `exitCodeForSampleGateReport` to all agree. Malformed/junk gate
+ * reports fail closed by construction.
  */
 export function summarizeSampleGateReport(gate) {
   const g = isObjectLike(gate) ? gate : null;
   const checks = {};
+  const derivedFailed = [];
   for (const id of SAMPLE_GATE_CHECK_IDS) {
     const check = g && isObjectLike(g.checks) ? g.checks[id] : null;
+    const checkPass = Boolean(check && check.pass === true
+      && Array.isArray(check.reasons) && check.reasons.length === 0);
     checks[id] = {
-      pass: Boolean(check && check.pass === true),
+      pass: checkPass,
       reasonCount: check && Array.isArray(check.reasons) ? check.reasons.length : 0,
+      status: check && typeof check.status === 'string' ? check.status : (checkPass ? 'evaluated' : 'missing'),
     };
+    if (!checkPass) derivedFailed.push(id);
   }
-  const failedChecks = g && Array.isArray(g.failedChecks)
-    ? g.failedChecks.filter((id) => SAMPLE_GATE_CHECK_IDS.includes(id))
-    : [...SAMPLE_GATE_CHECK_IDS];
-  const pass = Boolean(g && g.pass === true && exitCodeForSampleGateReport(g) === 0);
+  const pass = Boolean(g && g.pass === true && g.ok === true
+    && derivedFailed.length === 0 && exitCodeForSampleGateReport(g) === 0);
   return {
     schema: g && typeof g.schema === 'string' ? g.schema : null,
     pass,
-    failedChecks,
+    failedChecks: pass ? [] : (derivedFailed.length > 0 ? derivedFailed : [...SAMPLE_GATE_CHECK_IDS]),
     checks,
     reasons: g && Array.isArray(g.reasons) ? g.reasons.filter((r) => typeof r === 'string') : [],
   };
 }
 
+function numOrNull(value) {
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
+function resolveCanonicalLabel(c, normalizedViewport) {
+  if (typeof c.label === 'string' && c.label.trim()) return c.label.trim();
+  if (normalizedViewport) return formatViewportLabel(normalizedViewport);
+  if (isObjectLike(c.viewport)
+    && typeof c.viewport.width === 'number' && typeof c.viewport.height === 'number'
+    && typeof c.viewport.dpr === 'number') {
+    try { return formatViewportLabel(c.viewport); } catch { return null; }
+  }
+  return null;
+}
+
 /**
- * Evaluate one parity cell. Pure and never throws: any unexpected error
- * is folded into a fail-closed row. The visual leg is the supplied
- * `visualReport` when present, else a `buildVisualDiffReport` rebuild
- * from the cell bytes/diff; the sample leg is `evaluateSampleGate`
- * over the same bytes, so its visual re-derivation cross-checks the
- * visual leg. `pass` is the AND of both legs.
+ * Cross-check a caller-supplied `air-visual-diff/1` visual report against the
+ * resolved parity ladder. Returns `{ pass, problems, ladderVerdict }`.
+ * Never invents stats: ladder evaluation uses the byte-derived diff when both
+ * PNGs are present, else `c.visualDiff` or a complete `visualReport.summary`.
+ */
+function crossCheckSuppliedVisualReport(visualReport, c, resolved, computedDiff) {
+  const problems = [];
+  if (visualReport.schema !== VISUAL_DIFF_SCHEMA) {
+    problems.push(`visual: report schema must be ${VISUAL_DIFF_SCHEMA}, got ${String(visualReport.schema)} (fail-closed)`);
+  }
+  if (visualReport.ok === false) {
+    problems.push('visual: report ok === false (fail-closed)');
+  }
+  const reportReasons = Array.isArray(visualReport.reasons) ? visualReport.reasons : null;
+  if (visualReport.pass === true && reportReasons && reportReasons.length > 0) {
+    problems.push('visual: report pass === true with non-empty reasons (fail-closed)');
+  }
+  let source = computedDiff;
+  if (!source && isObjectLike(c.visualDiff)) source = c.visualDiff;
+  if (!source && isObjectLike(visualReport.summary)) {
+    const s = visualReport.summary;
+    const stats = {
+      width: s.width, height: s.height, totalPixels: s.totalPixels,
+      countedPixels: s.countedPixels, diffPixels: s.diffPixels,
+      diffRatio: s.diffRatio, maxChannelDiff: s.maxChannelDiff,
+      inkMass: s.inkMass, meanAbsDiff: s.meanAbsDiff,
+      tolerance: s.tolerance,
+      tiles: Array.isArray(visualReport.tiles) ? visualReport.tiles : undefined,
+    };
+    if (typeof s.countedPixels === 'number' && typeof s.diffPixels === 'number'
+      && typeof s.diffRatio === 'number' && typeof s.maxChannelDiff === 'number'
+      && typeof s.inkMass === 'number' && typeof s.meanAbsDiff === 'number') {
+      source = stats;
+    }
+  }
+  let ladderVerdict = null;
+  if (source && typeof source.diffPixels === 'number' && typeof source.countedPixels === 'number'
+    && typeof source.diffRatio === 'number' && typeof source.maxChannelDiff === 'number'
+    && typeof source.inkMass === 'number' && typeof source.meanAbsDiff === 'number') {
+    ladderVerdict = evaluateVisualDiffThresholds(source, resolved.thresholds);
+    if (ladderVerdict && !ladderVerdict.pass) {
+      for (const r of ladderVerdict.reasons) problems.push(`visual ladder: ${r}`);
+    }
+  } else {
+    problems.push('visual: insufficient diff stats to verify parity threshold ladder (fail-closed)');
+  }
+  return { pass: problems.length === 0, problems, ladderVerdict };
+}
+
+/**
+ * Evaluate one parity cell. Never throws: any unexpected error is folded into
+ * a fail-closed row. Both legs share one resolved sample-gate ladder; `pass` is
+ * visualPass AND samplePass, and neither leg can be lifted by the other.
  */
 export function evaluateParityCell(cell = {}) {
+  try {
+    return evaluateParityCellInner(cell);
+  } catch (err) {
+    return {
+      gameId: isObjectLike(cell) && typeof cell.gameId === 'string' ? cell.gameId : null,
+      label: isObjectLike(cell) && typeof cell.label === 'string' ? cell.label : null,
+      viewport: isObjectLike(cell) ? cell.viewport ?? null : null,
+      pass: false,
+      ok: false,
+      visualPass: false,
+      visualRebuilt: false,
+      samplePass: false,
+      sample: summarizeSampleGateReport(null),
+      visual: { schema: null, identical: null, diffPixels: null, diffRatio: null, inkMass: null, maxChannelDiff: null, hotspotTiles: null, tolerance: null, thresholdPass: null },
+      thresholds: { ...DEFAULT_SAMPLE_GATE_THRESHOLDS },
+      reasons: [`parity cell evaluation failed closed: ${errorMessage(err)}`],
+    };
+  }
+}
+
+function evaluateParityCellInner(cell) {
   const c = isObjectLike(cell) ? cell : {};
-  const label = typeof c.label === 'string' && c.label
-    ? c.label
-    : (isObjectLike(c.viewport) ? formatViewportLabel(c.viewport) : null);
+  let viewport = c.viewport ?? null;
+  if (typeof viewport === 'string' || Array.isArray(viewport)) {
+    try { viewport = normalizeViewportSpec(viewport); } catch { viewport = c.viewport; }
+  }
+  const label = resolveCanonicalLabel({ ...c, viewport }, isObjectLike(viewport) ? viewport : null);
   const reasons = [];
+  const pushReason = (text) => { if (!reasons.includes(text)) reasons.push(text); };
+
+  const { thresholds: resolvedThresholds, problems: thresholdProblems } = resolveSampleGateThresholds(
+    { thresholds: c.thresholds, pixelThresholds: c.pixelThresholds, tolerance: c.tolerance },
+  );
+  const effectiveThresholds = { ...(resolvedThresholds || DEFAULT_SAMPLE_GATE_THRESHOLDS) };
+  const tileSize = positiveIntOr(c.tileSize, DEFAULT_SAMPLE_GATE_TILE_SIZE);
+  const topRegions = nonNegIntOr(c.topRegions, DEFAULT_SAMPLE_GATE_TOP_REGIONS);
+  const legConfigReasons = [];
+  for (const p of thresholdProblems) {
+    const text = `threshold config: ${p}`;
+    pushReason(text);
+    legConfigReasons.push(text);
+  }
+  if (!Number.isInteger(c.tileSize) && c.tileSize !== undefined) {
+    const text = `tileSize must be a positive integer, got ${String(c.tileSize)}`;
+    pushReason(text);
+    legConfigReasons.push(text);
+  }
+  if (!Number.isInteger(c.topRegions) && c.topRegions !== undefined) {
+    const text = `topRegions must be a non-negative integer, got ${String(c.topRegions)}`;
+    pushReason(text);
+    legConfigReasons.push(text);
+  }
+  const effectiveTileSize = Number.isInteger(c.tileSize) ? tileSize : undefined;
+  const effectiveTopRegions = Number.isInteger(c.topRegions) ? topRegions : undefined;
+
+  let maskReasonAdded = false;
+  if (Array.isArray(c.maskRegions) && c.maskRegions.length > 0) {
+    pushReason('maskRegions not supported by parity: sample gate evaluates unmasked pixels (fail-closed)');
+    maskReasonAdded = true;
+  }
+
+  const origBytes = toByteArray(c.originalBytes);
+  const airBytesArr = toByteArray(c.airBytes);
+  const hasBytes = Boolean(origBytes && origBytes.byteLength > 0 && airBytesArr && airBytesArr.byteLength > 0);
+  let computedDiff = null;
+  if (hasBytes && resolvedThresholds) {
+    try {
+      computedDiff = computeVisualDiff(
+        normalizeImageInput(origBytes, 'original'),
+        normalizeImageInput(airBytesArr, 'air'),
+        { tolerance: effectiveThresholds.tolerance, tileSize, topRegions },
+      );
+    } catch (err) {
+      pushReason(`visual diff computation failed: ${errorMessage(err)}`);
+    }
+  }
 
   let visualReport = isObjectLike(c.visualReport) ? c.visualReport : null;
+  let suppliedCheckPass = true;
   let visualRebuilt = false;
+  let thresholdPass = null;
   if (!visualReport) {
-    const origBytes = toByteArray(c.originalBytes);
-    const airBytesArr = toByteArray(c.airBytes);
-    const hasBytes = Boolean(origBytes && origBytes.byteLength > 0 && airBytesArr && airBytesArr.byteLength > 0);
-    const effectiveTolerance = typeof c.thresholds?.tolerance === 'number' && Number.isFinite(c.thresholds.tolerance)
-      ? c.thresholds.tolerance
-      : (typeof c.tolerance === 'number' && Number.isFinite(c.tolerance) ? c.tolerance : 0);
-    const effectiveThresholds = { ...(c.thresholds ?? DEFAULT_SAMPLE_GATE_THRESHOLDS), tolerance: effectiveTolerance };
-    let diff = isObjectLike(c.visualDiff) ? c.visualDiff : null;
     try {
-      if (!diff && hasBytes) {
-        diff = computeVisualDiff(
-          normalizeImageInput(origBytes, 'original'),
-          normalizeImageInput(airBytesArr, 'air'),
-          { tolerance: effectiveTolerance, tileSize: c.tileSize, topRegions: c.topRegions },
-        );
-      }
-      if (diff && hasBytes) {
+      if (computedDiff && hasBytes) {
         visualReport = buildVisualDiffReport({
-          originalBytes: c.originalBytes,
-          airBytes: c.airBytes,
-          diff,
+          originalBytes: origBytes,
+          airBytes: airBytesArr,
+          diff: computedDiff,
           thresholds: effectiveThresholds,
-          meta: { gameId: c.gameId ?? null, label, viewport: c.viewport ?? null },
+          meta: { gameId: c.gameId ?? null, label, viewport: viewport ?? null },
         });
-      } else if (diff && !hasBytes) {
-        const resolved = resolveVisualDiffThresholds(effectiveThresholds);
-        const verdict = evaluateVisualDiffThresholds(diff, resolved.thresholds);
-        const verdictReasons = [...resolved.problems, ...(verdict ? verdict.reasons : [])];
-        visualReport = {
-          schema: 'air-visual-diff/1',
-          pass: verdictReasons.length === 0 && verdict !== null && verdict.pass === true,
-          reasons: verdictReasons,
-          summary: {
-            identical: diff.diffPixels === 0 && (diff.maskedDiffPixels ?? 0) === 0,
-            diffPixels: typeof diff.diffPixels === 'number' ? diff.diffPixels : null,
-          },
-        };
+      } else {
+        const diff = computedDiff || (isObjectLike(c.visualDiff) ? c.visualDiff : null);
+        if (diff) {
+          const verdict = evaluateVisualDiffThresholds(diff, effectiveThresholds);
+          const verdictReasons = [...(verdict ? verdict.reasons : ['visualDiff ladder unavailable'])];
+          visualReport = {
+            schema: VISUAL_DIFF_SCHEMA,
+            ok: verdictReasons.length === 0,
+            pass: verdictReasons.length === 0,
+            reasons: verdictReasons,
+            summary: {
+              identical: diff.diffPixels === 0 && (diff.maskedDiffPixels ?? 0) === 0,
+              diffPixels: numOrNull(diff.diffPixels),
+              diffRatio: numOrNull(diff.diffRatio),
+              inkMass: numOrNull(diff.inkMass),
+              maxChannelDiff: numOrNull(diff.maxChannelDiff),
+              tolerance: numOrNull(diff.tolerance),
+            },
+            tiles: Array.isArray(diff.tiles) ? diff.tiles : [],
+            thresholdVerdict: verdict,
+          };
+        }
       }
       visualRebuilt = visualReport !== null;
+      if (visualReport && visualReport.thresholdVerdict && typeof visualReport.thresholdVerdict.pass === 'boolean') {
+        thresholdPass = visualReport.thresholdVerdict.pass;
+      } else if (computedDiff) {
+        const v = evaluateVisualDiffThresholds(computedDiff, effectiveThresholds);
+        thresholdPass = v ? v.pass : null;
+      }
     } catch (err) {
       visualReport = null;
-      reasons.push(`visual report rebuild failed: ${errorMessage(err)}`);
+      pushReason(`visual report rebuild failed: ${errorMessage(err)}`);
     }
+  } else {
+    const check = crossCheckSuppliedVisualReport(visualReport, c, { thresholds: effectiveThresholds }, computedDiff);
+    suppliedCheckPass = check.pass;
+    for (const p of check.problems) {
+      pushReason(p);
+      legConfigReasons.push(p);
+    }
+    if (check.ladderVerdict) thresholdPass = check.ladderVerdict.pass;
   }
-  const visualPass = Boolean(visualReport && visualReport.pass === true);
+
   if (visualReport && visualReport.pass !== true) {
+    let added = 0;
     for (const r of Array.isArray(visualReport.reasons) ? visualReport.reasons : []) {
-      if (typeof r === 'string' && r.length > 0) reasons.push(`visual: ${r}`);
+      if (typeof r === 'string' && r.length > 0) { pushReason(`visual: ${r}`); added += 1; }
     }
-    if (reasons.length === 0) reasons.push('visual: report pass !== true (fail-closed)');
+    if (added === 0 && visualReport.pass !== true) pushReason('visual: report pass !== true (fail-closed)');
   }
-  if (!visualReport && !reasons.some((r) => r.startsWith('visual report rebuild failed'))) {
-    reasons.push('visual: report missing (fail-closed)');
+  if (!visualReport) {
+    pushReason('visual: report missing (fail-closed)');
   }
 
   let gate = null;
@@ -224,74 +415,144 @@ export function evaluateParityCell(cell = {}) {
         originalBytes: c.originalBytes,
         airBytes: c.airBytes,
         visualDiff: c.visualDiff,
-        thresholds: c.thresholds,
+        thresholds: effectiveThresholds,
+        requireVisual: true,
+        extraReasons: legConfigReasons.length > 0 ? legConfigReasons : undefined,
       },
       {
-        thresholds: c.thresholds,
-        tolerance: typeof c.tolerance === 'number' ? c.tolerance : undefined,
-        tileSize: c.tileSize,
-        topRegions: c.topRegions,
-        requestedViewport: c.viewport ?? undefined,
+        thresholds: effectiveThresholds,
+        ...(effectiveTileSize !== undefined ? { tileSize: effectiveTileSize } : {}),
+        ...(effectiveTopRegions !== undefined ? { topRegions: effectiveTopRegions } : {}),
+        requestedViewport: isObjectLike(viewport) ? viewport : undefined,
+        requireVisual: true,
       },
     );
   } catch (err) {
-    reasons.push(`sample gate evaluation failed: ${errorMessage(err)}`);
+    pushReason(`sample gate evaluation failed: ${errorMessage(err)}`);
   }
   const sample = summarizeSampleGateReport(gate);
   for (const id of sample.failedChecks) {
     const check = gate && isObjectLike(gate.checks) ? gate.checks[id] : null;
     const list = check && Array.isArray(check.reasons) ? check.reasons : [];
+    let count = 0;
     for (const r of list) {
-      if (typeof r === 'string' && r.length > 0) reasons.push(`sample:${id}: ${r}`);
+      if (typeof r === 'string' && r.length > 0) { pushReason(`sample:${id}: ${r}`); count += 1; }
     }
-    if (list.length === 0) reasons.push(`sample:${id}: check failed (fail-closed)`);
+    if (count === 0) pushReason(`sample:${id}: check failed (fail-closed)`);
   }
   const samplePass = sample.pass;
+  const visualPass = Boolean(
+    visualReport
+    && suppliedCheckPass
+    && visualReport.pass === true
+    && visualReport.ok !== false
+    && !(Array.isArray(visualReport.reasons) && visualReport.reasons.length > 0)
+    && thresholdPass !== false
+    && legConfigReasons.length === 0
+    && !maskReasonAdded,
+  );
+  const vSummary = visualReport && isObjectLike(visualReport.summary) ? visualReport.summary : {};
+  const hotspotTiles = numOrNull(vSummary.hotspotTiles)
+    ?? (computedDiff ? numOrNull(computedDiff.hotspotTiles) ?? countHotspotTilesSafe(computedDiff) : null);
 
   return {
     gameId: typeof c.gameId === 'string' && c.gameId ? c.gameId : null,
     label,
-    viewport: c.viewport ?? null,
+    viewport: viewport ?? null,
     pass: visualPass && samplePass,
+    ok: visualPass && samplePass,
     visualPass,
     visualRebuilt,
     samplePass,
     sample,
     visual: {
       schema: visualReport && typeof visualReport.schema === 'string' ? visualReport.schema : null,
-      identical: visualReport && isObjectLike(visualReport.summary)
-        ? visualReport.summary.identical === true
-        : null,
-      diffPixels: visualReport && isObjectLike(visualReport.summary)
-        && typeof visualReport.summary.diffPixels === 'number'
-        ? visualReport.summary.diffPixels
-        : null,
+      identical: vSummary.identical === true ? true : (vSummary.identical === false ? false : null),
+      diffPixels: numOrNull(vSummary.diffPixels) ?? (computedDiff ? numOrNull(computedDiff.diffPixels) : null),
+      diffRatio: numOrNull(vSummary.diffRatio) ?? (computedDiff ? numOrNull(computedDiff.diffRatio) : null),
+      inkMass: numOrNull(vSummary.inkMass) ?? (computedDiff ? numOrNull(computedDiff.inkMass) : null),
+      maxChannelDiff: numOrNull(vSummary.maxChannelDiff) ?? (computedDiff ? numOrNull(computedDiff.maxChannelDiff) : null),
+      hotspotTiles,
+      tolerance: numOrNull(vSummary.tolerance) ?? (computedDiff ? numOrNull(computedDiff.tolerance) : effectiveThresholds.tolerance),
+      thresholdPass: typeof thresholdPass === 'boolean' ? thresholdPass : null,
     },
-    thresholds: gate && isObjectLike(gate.thresholds) ? { ...gate.thresholds } : { ...DEFAULT_SAMPLE_GATE_THRESHOLDS },
+    thresholds: gate && isObjectLike(gate.thresholds) ? { ...gate.thresholds } : { ...effectiveThresholds },
     reasons,
   };
 }
 
+function countHotspotTilesSafe(diff) {
+  if (!diff || !Array.isArray(diff.tiles)) return null;
+  let n = 0;
+  for (const t of diff.tiles) if (isObjectLike(t) && typeof t.diffPixels === 'number' && t.diffPixels > 0) n += 1;
+  return n;
+}
+
+function normalizePreEvaluatedRow(raw) {
+  const sample = isObjectLike(raw.sample) ? raw.sample : {};
+  const sampleChecks = isObjectLike(sample.checks) ? sample.checks : {};
+  const reportedFailed = Array.isArray(sample.failedChecks) ? sample.failedChecks : null;
+  const sampleFailed = SAMPLE_GATE_CHECK_IDS.filter((id) => {
+    if (reportedFailed && reportedFailed.includes(id)) return true;
+    const chk = isObjectLike(sampleChecks[id]) ? sampleChecks[id] : null;
+    if (!chk || chk.pass !== true) return true;
+    if (Array.isArray(chk.reasons) && chk.reasons.length > 0) return true;
+    return false;
+  });
+  const samplePass = raw.samplePass === true && sample.pass !== false
+    && (!reportedFailed || reportedFailed.length === 0) && sampleFailed.length === 0;
+  const visualPass = raw.visualPass === true;
+  const pass = raw.pass === true && visualPass && samplePass;
+  const rowReasons = Array.isArray(raw.reasons)
+    ? raw.reasons.filter((r) => typeof r === 'string' && r.length > 0)
+    : [];
+  if (pass && rowReasons.length === 0) {
+    // consistent green row
+  } else if (rowReasons.length === 0) {
+    rowReasons.push('parity row failed or internally inconsistent (fail-closed)');
+  }
+  return {
+    ...raw,
+    pass,
+    ok: pass && raw.ok !== false,
+    visualPass,
+    samplePass,
+    sample: {
+      ...sample,
+      pass: samplePass,
+      failedChecks: samplePass ? [] : sampleFailed,
+    },
+    visual: isObjectLike(raw.visual) ? raw.visual : { diffPixels: null },
+    thresholds: isObjectLike(raw.thresholds) ? { ...raw.thresholds } : { ...DEFAULT_SAMPLE_GATE_THRESHOLDS },
+    reasons: rowReasons,
+  };
+}
+
+function formatThresholdsInline(thresholds) {
+  if (!isObjectLike(thresholds)) return 'n/a';
+  return ['maxDiffPixels', 'maxDiffRatio', 'maxChannelDiff', 'maxInkMass', 'maxHotspotTiles', 'tolerance']
+    .map((k) => `${k}=${formatNum(thresholds[k])}`).join(', ');
+}
+
 /**
- * Fold parity cells into the deterministic parity summary. Cells are
- * evaluated once each (O(n)), then sorted by the matrix rules; the
- * embedded matrix summary is rebuilt from the per-cell visual reports
- * with the same ordering. `runParityReport` wraps this for evidence
- * inputs; this builder accepts already-evaluated rows via `cells` when
- * they carry a `parity` row (used by the matrix `--parity` fold).
+ * Fold parity cells into the deterministic parity summary (O(n log n) for
+ * sorting + O(n) aggregation/dedup). Accepts evidence inputs, pre-evaluated
+ * rows (cross-checked so `pass` can never exceed `visualPass && samplePass`),
+ * or matrix cell objects carrying `.parity`. `thresholds` in the result is the
+ * resolved ladder when uniform across cells (or the `options.thresholds` /
+ * default resolved ladder for an empty fold); `thresholdsUniform` flags when
+ * cells applied different ladders (see per-cell `row.thresholds`).
  */
 export function buildParitySummary(cells = [], options = {}) {
   const opts = isObjectLike(options) ? options : {};
   const list = Array.isArray(cells) ? cells : [];
   const rows = list.map((cell) => {
-    const preEvaluated = isObjectLike(cell) && typeof cell.pass === 'boolean'
-      && typeof cell.visualPass === 'boolean' && isObjectLike(cell.sample);
-    const evaluated = preEvaluated
-      ? cell
-      : (isObjectLike(cell) && isObjectLike(cell.parity) && typeof cell.parity.pass === 'boolean'
-        ? cell.parity
-        : evaluateParityCell(cell));
-    return { ...evaluated };
+    const candidate = isObjectLike(cell) && isObjectLike(cell.parity) && typeof cell.parity.pass === 'boolean'
+      ? cell.parity
+      : cell;
+    const preEvaluated = isObjectLike(candidate) && typeof candidate.pass === 'boolean'
+      && typeof candidate.visualPass === 'boolean' && isObjectLike(candidate.sample);
+    return normalizePreEvaluatedRow(preEvaluated ? candidate : evaluateParityCell(candidate));
   });
   const sorted = sortMatrixCells(rows);
   const passed = sorted.filter((r) => r.pass).length;
@@ -299,16 +560,24 @@ export function buildParitySummary(cells = [], options = {}) {
   const reasons = allPass
     ? []
     : [`parity failed: ${sorted.length - passed} of ${sorted.length} cell(s) failed`];
+  const seenReasons = new Set(reasons);
   for (const row of sorted) {
     if (!row.pass) {
       for (const r of row.reasons) {
-        if (!reasons.includes(r)) reasons.push(r);
+        if (!seenReasons.has(r)) { seenReasons.add(r); reasons.push(r); }
       }
     }
   }
-  const thresholds = isObjectLike(opts.thresholds)
-    ? { ...opts.thresholds }
-    : (sorted[0] && isObjectLike(sorted[0].thresholds) ? { ...sorted[0].thresholds } : { ...DEFAULT_SAMPLE_GATE_THRESHOLDS });
+  const firstThresholds = sorted.length > 0 && isObjectLike(sorted[0].thresholds)
+    ? sorted[0].thresholds
+    : resolveSampleGateThresholds(opts.thresholds !== undefined ? { thresholds: opts.thresholds } : {}).thresholds
+      || { ...DEFAULT_SAMPLE_GATE_THRESHOLDS };
+  const firstKey = stableStringify(firstThresholds);
+  let uniform = true;
+  for (const r of sorted) {
+    if (stableStringify(r.thresholds) !== firstKey) { uniform = false; break; }
+  }
+  const thresholds = { ...firstThresholds };
   return {
     schema: PARITY_SCHEMA,
     schemaVersion: PARITY_SCHEMA_VERSION,
@@ -317,10 +586,11 @@ export function buildParitySummary(cells = [], options = {}) {
     windowValid: false,
     perfClaim: false,
     thresholds,
+    thresholdsUniform: uniform,
     cellCount: sorted.length,
     passedCells: passed,
     failedCells: sorted.length - passed,
-    failedChecks: [...new Set(sorted.flatMap((r) => (r.sample ? r.sample.failedChecks : [])))].sort(),
+    failedChecks: [...new Set(sorted.flatMap((r) => (r.sample && Array.isArray(r.sample.failedChecks) ? r.sample.failedChecks : [])))].sort(),
     worstCell: (() => {
       if (sorted.length === 0) return null;
       const ranked = [...sorted].sort((a, b) => {
@@ -331,7 +601,10 @@ export function buildParitySummary(cells = [], options = {}) {
         if (diffB !== diffA) return diffB - diffA;
         const ka = `${a.gameId}|${a.label}`;
         const kb = `${b.gameId}|${b.label}`;
-        return ka < kb ? -1 : ka > kb ? 1 : 0;
+        if (ka !== kb) return ka < kb ? -1 : 1;
+        const sa = stableStringify(a);
+        const sb = stableStringify(b);
+        return sa < sb ? -1 : sa > sb ? 1 : 0;
       });
       return `${ranked[0].gameId}|${ranked[0].label}`;
     })(),
@@ -350,18 +623,20 @@ export function buildParityMarkdownReport(summary) {
   lines.push(`- schema: ${s.schema || PARITY_SCHEMA}`);
   lines.push(`- pass: ${s.pass === true} · windowValid=false · perfClaim=false`);
   lines.push(`- cells: ${formatNum(s.cellCount)} (${formatNum(s.passedCells)} passed, ${formatNum(s.failedCells)} failed) · worstCell ${escapeMarkdownCell(s.worstCell || 'n/a')}`);
+  lines.push(`- thresholds (resolved ladder): ${escapeMarkdownCell(formatThresholdsInline(s.thresholds))}${s.thresholdsUniform === false ? ' (per-cell ladders differ; see cells)' : ''}`);
   if (Array.isArray(s.failedChecks) && s.failedChecks.length > 0) {
     lines.push(`- failed sample checks: ${s.failedChecks.map(escapeMarkdownCell).join(', ')}`);
   }
   lines.push('');
-  lines.push('| game | viewport | pass | visual | sample | failed checks | diffPixels |');
-  lines.push('| --- | --- | --- | --- | --- | --- | --- |');
-  if (cells.length === 0) lines.push('| no cells | | | | | | |');
+  lines.push('| game | viewport | pass | visual | sample | failed checks | diffPixels | diffRatio | inkMass | maxChannelDiff | hotspotTiles | tolerance | ladder |');
+  lines.push('| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |');
+  if (cells.length === 0) lines.push('| no cells | | | | | | | | | | | | |');
   for (const c of cells) {
     const failed = c.sample && Array.isArray(c.sample.failedChecks) && c.sample.failedChecks.length > 0
       ? c.sample.failedChecks.join(',')
       : '';
-    lines.push(`| ${escapeMarkdownCell(c.gameId ?? 'n/a')} | ${escapeMarkdownCell(c.label ?? 'n/a')} | ${c.pass ? 'yes' : 'no'} | ${c.visualPass ? 'yes' : 'no'} | ${c.samplePass ? 'yes' : 'no'} | ${escapeMarkdownCell(failed)} | ${formatNum(c.visual ? c.visual.diffPixels : null)} |`);
+    const v = isObjectLike(c.visual) ? c.visual : {};
+    lines.push(`| ${escapeMarkdownCell(c.gameId ?? 'n/a')} | ${escapeMarkdownCell(c.label ?? 'n/a')} | ${c.pass ? 'yes' : 'no'} | ${c.visualPass ? 'yes' : 'no'} | ${c.samplePass ? 'yes' : 'no'} | ${escapeMarkdownCell(failed)} | ${formatNum(v.diffPixels)} | ${formatNum(v.diffRatio)} | ${formatNum(v.inkMass)} | ${formatNum(v.maxChannelDiff)} | ${formatNum(v.hotspotTiles)} | ${formatNum(v.tolerance)} | ${v.thresholdPass === null || v.thresholdPass === undefined ? 'n/a' : (v.thresholdPass ? 'pass' : 'fail')} |`);
   }
   const reasons = Array.isArray(s.reasons) ? s.reasons : [];
   if (reasons.length > 0) {
@@ -377,19 +652,30 @@ export function buildParityMarkdownReport(summary) {
 /** Deterministic self-contained HTML summary for a parity summary object. */
 export function buildParityHtmlReport(summary) {
   const s = isObjectLike(summary) ? summary : buildParitySummary([]);
-  const rows = (Array.isArray(s.cells) ? s.cells : []).map((c) => [
-    c.gameId ?? 'n/a',
-    c.label ?? 'n/a',
-    c.pass ? 'yes' : 'no',
-    c.visualPass ? 'yes' : 'no',
-    c.samplePass ? 'yes' : 'no',
-    c.sample && Array.isArray(c.sample.failedChecks) ? c.sample.failedChecks.join(',') : '',
-    c.visual && typeof c.visual.diffPixels === 'number' ? String(c.visual.diffPixels) : 'n/a',
-  ]);
+  const sortedCells = sortMatrixCells(Array.isArray(s.cells) ? s.cells : []);
+  const rows = sortedCells.map((c) => {
+    const v = isObjectLike(c.visual) ? c.visual : {};
+    return [
+      c.gameId ?? 'n/a',
+      c.label ?? 'n/a',
+      c.pass ? 'yes' : 'no',
+      c.visualPass ? 'yes' : 'no',
+      c.samplePass ? 'yes' : 'no',
+      c.sample && Array.isArray(c.sample.failedChecks) ? c.sample.failedChecks.join(',') : '',
+      formatNum(v.diffPixels),
+      formatNum(v.diffRatio),
+      formatNum(v.inkMass),
+      formatNum(v.maxChannelDiff),
+      formatNum(v.hotspotTiles),
+      formatNum(v.tolerance),
+      v.thresholdPass === null || v.thresholdPass === undefined ? 'n/a' : (v.thresholdPass ? 'pass' : 'fail'),
+    ];
+  });
   const bodyRows = rows.length > 0
     ? rows.map((r) => `<tr>${r.map((v) => `<td>${escapeHtml(v)}</td>`).join('')}</tr>`).join('')
-    : '<tr><td colspan="7">no cells</td></tr>';
+    : '<tr><td colspan="13">no cells</td></tr>';
   const reasons = (Array.isArray(s.reasons) ? s.reasons : []).map((r) => `<li>${escapeHtml(r)}</li>`).join('');
+  const thresholdsLine = `${formatThresholdsInline(s.thresholds)}${s.thresholdsUniform === false ? ' (per-cell ladders differ; see cells)' : ''}`;
   return [
     '<!doctype html>',
     '<html lang="en">',
@@ -404,7 +690,8 @@ export function buildParityHtmlReport(summary) {
     '<body>',
     '<h1>AIR parity report</h1>',
     `<p>schema ${escapeHtml(s.schema)} · pass ${escapeHtml(String(s.pass))} · cells ${escapeHtml(String(s.cellCount))} (${escapeHtml(String(s.passedCells))} passed, ${escapeHtml(String(s.failedCells))} failed) · worstCell ${escapeHtml(s.worstCell || 'n/a')} · windowValid=false · perfClaim=false</p>`,
-    `<table><tr><th>game</th><th>viewport</th><th>pass</th><th>visual</th><th>sample</th><th>failed checks</th><th>diffPixels</th></tr>${bodyRows}</table>`,
+    `<p>thresholds (resolved ladder): ${escapeHtml(thresholdsLine)}</p>`,
+    `<table><tr><th>game</th><th>viewport</th><th>pass</th><th>visual</th><th>sample</th><th>failed checks</th><th>diffPixels</th><th>diffRatio</th><th>inkMass</th><th>maxChannelDiff</th><th>hotspotTiles</th><th>tolerance</th><th>ladder</th></tr>${bodyRows}</table>`,
     reasons ? `<h2>Reasons</h2><ul>${reasons}</ul>` : '',
     '</body>',
     '</html>',
@@ -412,16 +699,23 @@ export function buildParityHtmlReport(summary) {
   ].join('\n');
 }
 
-/** Exit code for a parity summary: 0 only when the summary cross-checks green. */
+/**
+ * Exit code for a parity summary: 0 only when the summary cross-checks green
+ * (schema, pass/ok, non-empty cells, exact counts, empty failedChecks, and
+ * every cell internally consistent across pass/visualPass/samplePass/sample).
+ */
 export function exitCodeForParityReport(summary) {
   if (!isObjectLike(summary)) return 1;
   if (summary.schema !== PARITY_SCHEMA) return 1;
   if (summary.pass !== true || summary.ok !== true) return 1;
+  if (summary.windowValid !== false || summary.perfClaim !== false) return 1;
   if (!Array.isArray(summary.cells) || summary.cells.length === 0) return 1;
-  if (summary.passedCells !== summary.cells.length || summary.failedCells !== 0) return 1;
+  if (summary.cellCount !== summary.cells.length || summary.passedCells !== summary.cells.length || summary.failedCells !== 0) return 1;
+  if (Array.isArray(summary.failedChecks) && summary.failedChecks.length > 0) return 1;
   for (const cell of summary.cells) {
     if (!isObjectLike(cell) || cell.pass !== true || cell.visualPass !== true || cell.samplePass !== true) return 1;
-    if (cell.sample && Array.isArray(cell.sample.failedChecks) && cell.sample.failedChecks.length > 0) return 1;
+    if (!isObjectLike(cell.sample) || cell.sample.pass !== true) return 1;
+    if (!Array.isArray(cell.sample.failedChecks) || cell.sample.failedChecks.length > 0) return 1;
   }
   return 0;
 }
@@ -438,15 +732,26 @@ function decodeBase64Field(value, label) {
   return new Uint8Array(bytes);
 }
 
+function decodeByteOrBase64(value, label) {
+  if (value === undefined || value === null) return null;
+  if (value instanceof Uint8Array) return value.byteLength > 0 ? value : null;
+  return decodeBase64Field(value, label);
+}
+
 /**
- * Normalize one CLI/input cell: base64 PNG fields decode to bytes,
- * viewport labels normalize, and every cell must carry a gameId.
+ * Normalize one CLI/input cell: base64 PNG fields decode to bytes, viewport
+ * normalizes via `normalizeViewportSpec` and canonical `label` defaults to
+ * `WxH@dpr` when a viewport is given, and `gameId` passes `validateGameId`.
  * Throws `UsageConfigError` on malformed evidence (exit-2 class).
  */
 export function normalizeParityCellInput(raw, index = 0) {
   const c = isObjectLike(raw) ? raw : {};
   if (typeof c.gameId !== 'string' || !c.gameId.trim()) {
     throw new UsageConfigError(`parity cell ${index}: gameId is required`);
+  }
+  let gameId;
+  try { gameId = validateGameId(c.gameId.trim()); } catch (err) {
+    throw new UsageConfigError(`parity cell ${index}: ${errorMessage(err)}`);
   }
   let viewport = null;
   if (c.viewport !== undefined && c.viewport !== null) {
@@ -456,25 +761,36 @@ export function normalizeParityCellInput(raw, index = 0) {
       throw err instanceof UsageConfigError ? err : new UsageConfigError(errorMessage(err));
     }
   }
+  const label = typeof c.label === 'string' && c.label.trim()
+    ? c.label.trim()
+    : (viewport ? formatViewportLabel(viewport) : null);
   return {
-    gameId: c.gameId.trim(),
-    label: typeof c.label === 'string' && c.label ? c.label : null,
+    gameId,
+    label,
     viewport,
     sampleReport: c.sampleReport ?? null,
     sampleExitCode: c.sampleExitCode,
-    originalBytes: decodeBase64Field(c.originalBytesB64 ?? c.originalBytes, `parity cell ${index} originalBytesB64`),
-    airBytes: decodeBase64Field(c.airBytesB64 ?? c.airBytes, `parity cell ${index} airBytesB64`),
+    originalBytes: decodeByteOrBase64(c.originalBytesB64 !== undefined ? c.originalBytesB64 : c.originalBytes, `parity cell ${index} originalBytesB64`),
+    airBytes: decodeByteOrBase64(c.airBytesB64 !== undefined ? c.airBytesB64 : c.airBytes, `parity cell ${index} airBytesB64`),
     visualReport: isObjectLike(c.visualReport) ? c.visualReport : undefined,
     visualDiff: isObjectLike(c.visualDiff) ? c.visualDiff : undefined,
     thresholds: c.thresholds,
+    pixelThresholds: c.pixelThresholds,
+    requireVisual: c.requireVisual,
     tolerance: c.tolerance,
     tileSize: c.tileSize,
     topRegions: c.topRegions,
+    maskRegions: c.maskRegions,
   };
 }
 
 export function parseParityInput(raw) {
-  const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
+  let parsed = raw;
+  if (typeof raw === 'string') {
+    try { parsed = JSON.parse(raw); } catch (err) {
+      throw new UsageConfigError(`parity input JSON parse failed: ${errorMessage(err)}`);
+    }
+  }
   if (!isObjectLike(parsed) || Array.isArray(parsed)) {
     throw new UsageConfigError('parity input must be a JSON object with a "cells" array');
   }
@@ -488,49 +804,99 @@ export function parseParityInput(raw) {
     if (seen.has(key)) throw new UsageConfigError(`duplicate parity cell: ${key}`);
     seen.add(key);
   }
-  return { cells, thresholds: parsed.thresholds };
+  return {
+    cells,
+    thresholds: parsed.thresholds,
+    pixelThresholds: parsed.pixelThresholds,
+    tolerance: parsed.tolerance,
+    tileSize: parsed.tileSize,
+    topRegions: parsed.topRegions,
+  };
 }
 
 /**
  * Full parity run over evidence cells. Returns
- * `{ summary, matrix, markdown, html, exitCode, outPaths }` where
- * `matrix` is the rebuilt `air-visual-diff-matrix/1` summary.
- * When `options.outDir`/`options.reportPath` are given, reports are
- * written under the shared visual-diff path guard; usage refusals
- * (guard, malformed input, duplicates) throw before anything is written.
+ * `{ summary, matrix, markdown, html, exitCode, outPaths }`:
+ * - `summary` is the unified `air-visual-diff-parity/1` verdict (visual AND sample);
+ * - `matrix` is the visual-only `air-visual-diff-matrix/1` rebuild from the
+ *   per-cell visual results (a sample-only failure fails `summary` and appears
+ *   in `summary.cells`, while `matrix` stays the visual leg's summary).
+ * When `options.outDir`/`options.reportPath` (or markdown/html path) are given,
+ * reports are written under the shared visual-diff path guard; usage refusals
+ * (guard, collisions, hardlinks, input overwrite, malformed input, duplicates)
+ * throw `UsageConfigError` before anything is written. Pass
+ * `options.inputFilePath` when input came from a file so outputs are also
+ * checked for overwriting/aliasing that file.
  */
 export function runParityReport(input = {}, options = {}) {
   const opts = isObjectLike(options) ? options : {};
   let parsed;
   try {
     parsed = parseParityInput(input);
+    for (const candidate of [opts.thresholds, parsed.thresholds, parsed.pixelThresholds]) {
+      if (candidate !== undefined && candidate !== null
+        && (typeof candidate !== 'object' || Array.isArray(candidate))) {
+        throw new UsageConfigError('thresholds must be a plain object');
+      }
+    }
   } catch (err) {
     if (err instanceof UsageConfigError) throw err;
     throw new UsageConfigError(errorMessage(err));
   }
-  const thresholds = opts.thresholds !== undefined ? opts.thresholds : parsed.thresholds;
-  const cells = parsed.cells.map((cell) => ({
-    ...cell,
-    ...(cell.thresholds === undefined && thresholds !== undefined ? { thresholds } : {}),
-  }));
-  const summary = buildParitySummary(cells, { thresholds });
-  const matrix = buildMatrixSummary(cells.map((cell) => {
-    const row = summary.cells.find((r) => r.gameId === cell.gameId && (r.label || '') === (cell.label || ''));
+  const inputThresholds = opts.thresholds !== undefined
+    ? opts.thresholds
+    : (parsed.thresholds !== undefined ? parsed.thresholds : parsed.pixelThresholds);
+  const cells = parsed.cells.map((cell) => {
+    const hasCellLadder = cell.thresholds !== undefined || cell.pixelThresholds !== undefined;
+    return {
+      ...cell,
+      thresholds: hasCellLadder ? cell.thresholds : inputThresholds,
+      pixelThresholds: hasCellLadder ? cell.pixelThresholds : undefined,
+      tolerance: cell.tolerance !== undefined
+        ? cell.tolerance
+        : (!hasCellLadder && opts.tolerance !== undefined ? opts.tolerance : (cell.tolerance ?? (!hasCellLadder ? parsed.tolerance : undefined))),
+      tileSize: cell.tileSize !== undefined ? cell.tileSize : parsed.tileSize,
+      topRegions: cell.topRegions !== undefined ? cell.topRegions : parsed.topRegions,
+    };
+  });
+  const summary = buildParitySummary(cells, { thresholds: inputThresholds });
+  const rowByCanonical = new Map(summary.cells.map((r) => [`${r.gameId}|${r.label || ''}`, r]));
+  const matrix = buildMatrixSummary(parsed.cells.map((cell) => {
+    const label = cell.label || (cell.viewport ? formatViewportLabel(cell.viewport) : null);
+    const row = rowByCanonical.get(`${cell.gameId}|${label || ''}`);
+    const baseReport = cell.visualReport && isObjectLike(cell.visualReport) ? cell.visualReport : null;
+    const v = row && isObjectLike(row.visual) ? row.visual : {};
+    const visualOk = Boolean(row && row.visualPass === true);
+    const report = baseReport
+      ? {
+        ...baseReport,
+        pass: visualOk,
+        ok: visualOk,
+        summary: baseReport.summary || { identical: v.identical ?? null, diffPixels: v.diffPixels ?? null },
+        reasons: visualOk
+          ? []
+          : [...(Array.isArray(baseReport.reasons) ? baseReport.reasons : []), ...(row ? row.reasons.filter((r) => r.startsWith('visual')) : [])],
+      }
+      : (row ? {
+        pass: visualOk,
+        ok: visualOk,
+        summary: {
+          identical: v.identical ?? null,
+          diffPixels: v.diffPixels ?? null,
+          diffRatio: v.diffRatio ?? null,
+          inkMass: v.inkMass ?? null,
+          maxChannelDiff: v.maxChannelDiff ?? null,
+          hotspotTiles: v.hotspotTiles ?? null,
+        },
+        reasons: row.reasons.filter((r) => r.startsWith('visual')),
+        tiles: [], topRegions: [],
+      } : null);
     return {
       gameId: cell.gameId,
-      label: cell.label || (cell.viewport ? formatViewportLabel(cell.viewport) : null),
+      label,
       viewport: cell.viewport,
-      status: row && row.visualPass ? 'pass' : 'fail',
-      report: cell.visualReport ?? (row ? {
-        pass: row.visualPass,
-        summary: {
-          identical: row.visual ? row.visual.identical : null,
-          diffPixels: row.visual ? row.visual.diffPixels : null,
-          diffRatio: null, inkMass: null, maxChannelDiff: null, hotspotTiles: null,
-        },
-        reasons: row.reasons.filter((r) => r.startsWith('visual:')),
-        tiles: [], topRegions: [],
-      } : null),
+      status: visualOk ? 'pass' : 'fail',
+      report,
     };
   }));
   const markdown = buildParityMarkdownReport(summary);
@@ -553,12 +919,31 @@ export function runParityReport(input = {}, options = {}) {
     assertVisualDiffPathAllowed(outPaths.markdownPath, guardOpts);
     assertVisualDiffPathAllowed(outPaths.htmlPath, guardOpts);
     const seen = new Map();
-    for (const [name, target] of [['parity-report', outPaths.reportPath], ['parity-markdown', outPaths.markdownPath], ['parity-html', outPaths.htmlPath]]) {
+    const targets = [
+      ['parity-report', outPaths.reportPath],
+      ['parity-markdown', outPaths.markdownPath],
+      ['parity-html', outPaths.htmlPath],
+    ];
+    for (const [name, target] of targets) {
       const key = canonicalizePathForGuardNative(target).toLowerCase();
       if (seen.has(key)) {
         throw new UsageConfigError(`refusing to write colliding parity output paths: ${name} (${target}) collides with ${seen.get(key).name} (${seen.get(key).target})`);
       }
+      for (const prior of seen.values()) {
+        if (sameExistingFile(target, prior.target)) {
+          throw new UsageConfigError(`refusing to write colliding parity output paths: ${name} (${target}) is the same file as ${prior.name} (${prior.target})`);
+        }
+      }
       seen.set(key, { name, target });
+    }
+    if (typeof opts.inputFilePath === 'string' && opts.inputFilePath.trim() !== '') {
+      const inputPath = path.resolve(opts.inputFilePath);
+      const inputKey = canonicalizePathForGuardNative(inputPath).toLowerCase();
+      for (const [name, target] of targets) {
+        if (canonicalizePathForGuardNative(target).toLowerCase() === inputKey || sameExistingFile(target, inputPath)) {
+          throw new UsageConfigError(`refusing to overwrite input-protected path: ${target} (${name} matches parity input file ${inputPath})`);
+        }
+      }
     }
     fs.mkdirSync(outDir, { recursive: true });
     fs.writeFileSync(outPaths.reportPath, stableStringify(summary) + '\n');
@@ -583,10 +968,11 @@ export function buildParityFromMatrixResult(matrixResult = {}, options = {}) {
   const cells = rawCells.map((entry) => {
     const e = isObjectLike(entry) ? entry : {};
     const result = isObjectLike(e.result) ? e.result : null;
+    const label = e.label ?? (result && result.report ? result.report.label : null) ?? null;
     return {
       gameId: e.gameId ?? (result && result.report ? result.report.gameId : null),
-      label: e.label ?? null,
-      viewport: e.viewport ?? null,
+      label,
+      viewport: e.viewport ?? (result && result.report ? result.report.requestedViewport || result.report.viewport : null),
       sampleReport: result ? result.sampleReport ?? null : null,
       sampleExitCode: result ? result.sampleExitCode : undefined,
       originalBytes: result ? result.originalBytes : null,
@@ -596,6 +982,7 @@ export function buildParityFromMatrixResult(matrixResult = {}, options = {}) {
       tolerance: opts.tolerance,
       tileSize: opts.tileSize,
       topRegions: opts.topRegions,
+      maskRegions: opts.maskRegions,
     };
   });
   return buildParitySummary(cells, { thresholds: opts.thresholds });
@@ -634,6 +1021,12 @@ export function parseParityArgs(argv = process.argv.slice(2)) {
         break;
     }
   }
+  if (options.input !== undefined && options.inputFile !== undefined) {
+    throw new Error('--input and --input-file are mutually exclusive; pass only one');
+  }
+  if (positional.length > 1) {
+    throw new Error(`expected at most one positional <out-dir>, got ${positional.length}`);
+  }
   if (positional.length > 0) options.positional = positional;
   if (options.positional && options.positional.length > 0) {
     if (options.outDir) throw new Error('positional outDir and --out-dir both given; pass only one');
@@ -645,16 +1038,53 @@ export function parseParityArgs(argv = process.argv.slice(2)) {
 export function formatParityHelp() {
   return [
     'Usage: node tools/air-visual-diff/parity.mjs --input <json|@file> [options]',
-    '  --input <json>          Parity input JSON: {"cells":[{"gameId":"brick-breaker","viewport":{"width":1000,"height":900,"dpr":1},"sampleReport":{...},"sampleExitCode":0,"originalBytesB64":"...","airBytesB64":"..."}]}',
-    '  --input-file <file>     Read the parity input JSON from a file instead of --input',
-    '  --out-dir <dir>         Parity output directory inside an out/ directory (default: out/air-parity; reports/ refused)',
+    '  --input <json|@file>    Parity input JSON string, or @<file> to read JSON from a file:',
+    '                          {"cells":[{"gameId":"brick-breaker","viewport":{"width":1000,"height":900,"dpr":1},"sampleReport":{...},"sampleExitCode":0,"originalBytesB64":"...","airBytesB64":"..."}]}',
+    '                          (viewport may also be "WxH@dpr"; label defaults to WxH@dpr; originalBytes/airBytes accept base64 too)',
+    '  --input-file <file>     Read the parity input JSON from a file instead of --input (mutually exclusive with --input)',
+    '  --out-dir <dir>         Parity output directory inside an out/ directory (default: out/air-parity; reports/ and non-out paths refused)',
     '  --report <file>         Parity report JSON path (default: <out-dir>/parity-report.json)',
     '  --markdown <file>       Parity Markdown summary path (default: <out-dir>/parity-report.md)',
     '  --html <file>           Parity HTML summary path (default: <out-dir>/parity-report.html)',
-    '  --thresholds <json>     Threshold ladder JSON (default: strict-zero sample-gate defaults)',
-    '  <out-dir>               Positional alias for --out-dir (refused when --out-dir is also given)',
-    'Exit codes: 0 = every cell passed visual AND sample gate, 1 = FAIL (fail-closed, reports still written), 2 = usage/config refusal (nothing written).',
+    '  --thresholds <json>     Threshold ladder JSON object (keys: maxDiffPixels, maxDiffRatio, maxChannelDiff, maxInkMass, maxHotspotTiles, tolerance;',
+    '                          overrides input.thresholds for cells without cell.thresholds; default: strict-zero sample-gate defaults, pixel-identical required).',
+    '                          There is no scalar --tolerance flag in this CLI: put {"tolerance":N} inside --thresholds or cell.thresholds.',
+    '  --game-dir <dir>        Explicit game site directory (path-guard protection scope)',
+    '  --games-root <dir>      Games root directory (path-guard protection scope)',
+    '  <out-dir>               Positional alias for --out-dir (refused when --out-dir is also given or multiple positionals given)',
+    'Notes:',
+    '  - Parity verdict is visual AND sample gate per cell. A supplied visualReport must be schema air-visual-diff/1 and pass the resolved parity ladder on its diff stats.',
+    '  - Matrix --parity (node tools/air-visual-diff/matrix.mjs --parity) folds live compare results directly without base64; it requires AIR sample-runner capture (fails closed with --no-air or offline --pairs).',
+    '  - Sample gate evaluates unmasked pixels; maskRegions on parity cells fails closed with an explicit reason.',
+    '  - result.matrix from runParityReport is the visual-only matrix rebuild; the unified verdict is summary (parity-report.json).',
+    '  - Reports contain no timestamps; windowValid=false and perfClaim=false always (functional pixel gate, never a performance window).',
+    'Exit codes: 0 = every cell passed visual AND sample gate, 1 = FAIL (fail-closed, reports still written), 2 = usage/config refusal (bad args, malformed JSON including --thresholds, unreadable input file, refused/colliding/aliased output paths; nothing written).',
   ].join('\n');
+}
+
+function readParityInputSource(options) {
+  const readText = (filePath, label) => {
+    if (typeof filePath !== 'string' || filePath.trim() === '') {
+      throw new UsageConfigError(`${label} must be a non-empty file path`);
+    }
+    try {
+      return fs.readFileSync(filePath, 'utf8');
+    } catch (err) {
+      throw new UsageConfigError(`${label} unreadable (${filePath}): ${errorMessage(err)}`);
+    }
+  };
+  if (options.inputFile !== undefined) {
+    return { text: readText(options.inputFile, '--input-file'), inputFilePath: path.resolve(options.inputFile) };
+  }
+  if (options.input !== undefined) {
+    const raw = String(options.input);
+    if (raw.startsWith('@')) {
+      const filePath = raw.slice(1);
+      return { text: readText(filePath, '--input @file'), inputFilePath: path.resolve(filePath) };
+    }
+    return { text: raw, inputFilePath: null };
+  }
+  throw new UsageConfigError('parity input required: pass --input <json|@file> or --input-file <file>');
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === MODULE_PATH) {
@@ -674,19 +1104,23 @@ if (process.argv[1] && path.resolve(process.argv[1]) === MODULE_PATH) {
       return;
     }
     try {
-      let inputRaw;
-      if (options.inputFile) {
-        inputRaw = fs.readFileSync(options.inputFile, 'utf8');
-      } else if (options.input !== undefined) {
-        inputRaw = options.input;
-      } else {
-        throw new UsageConfigError('parity input required: pass --input <json> or --input-file <file>');
-      }
+      const source = readParityInputSource(options);
       let parsedInput;
       try {
-        parsedInput = typeof inputRaw === 'string' ? JSON.parse(inputRaw) : inputRaw;
+        parsedInput = JSON.parse(source.text);
       } catch (err) {
         throw new UsageConfigError(`parity input JSON parse failed: ${errorMessage(err)}`);
+      }
+      let thresholds;
+      if (options.thresholdsJson !== undefined) {
+        try {
+          thresholds = JSON.parse(options.thresholdsJson);
+        } catch (err) {
+          throw new UsageConfigError(`--thresholds JSON parse failed: ${errorMessage(err)}`);
+        }
+        if (!thresholds || typeof thresholds !== 'object' || Array.isArray(thresholds)) {
+          throw new UsageConfigError('--thresholds must be a JSON object of threshold overrides');
+        }
       }
       const outDir = options.outDir
         || (options.reportPath || options.markdownPath || options.htmlPath
@@ -699,7 +1133,8 @@ if (process.argv[1] && path.resolve(process.argv[1]) === MODULE_PATH) {
         htmlPath: options.htmlPath,
         gameDir: options.gameDir,
         gamesRoot: options.gamesRoot,
-        thresholds: options.thresholdsJson !== undefined ? JSON.parse(options.thresholdsJson) : undefined,
+        inputFilePath: source.inputFilePath,
+        thresholds,
       });
       console.log(stableStringify({
         pass: result.summary.pass,
@@ -712,6 +1147,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === MODULE_PATH) {
         passedCells: result.summary.passedCells,
         failedCells: result.summary.failedCells,
         failedChecks: result.summary.failedChecks,
+        thresholds: result.summary.thresholds,
         worstCell: result.summary.worstCell,
         reasons: result.summary.reasons.slice(0, 10),
         reportPath: result.outPaths ? result.outPaths.reportPath : null,
