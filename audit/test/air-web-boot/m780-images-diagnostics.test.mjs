@@ -367,3 +367,123 @@ test('m780 svg decoder: timeout option does not leak timers after a normal load'
   assert.equal(decoder.getStats().imageElement, 1);
   assert.equal(decoder.getStats().lastError, null);
 });
+
+// ---------------------------------------------------------------------------
+// M780 gap (4): malformed data: URLs fail closed, never reach fetch
+// ---------------------------------------------------------------------------
+
+test('m780 doc loader: invalid-base64 data URL fails closed with zero fetch calls', async () => {
+  let fetchCalls = 0;
+  const { FakeImage, instances } = makeFakeImageClass({ naturalWidth: 4, naturalHeight: 4 });
+  const loader = createDocumentImageLoader({
+    env: {
+      Image: FakeImage,
+      Blob: FakeBlob,
+      fetch(url) {
+        fetchCalls += 1;
+        return Promise.reject(new Error(`unexpected fetch for ${url}`));
+      },
+      async createImageBitmap(input) {
+        if (input instanceof FakeImage) return { width: input.naturalWidth, height: input.naturalHeight };
+        throw new Error('should not reach a decoder leg');
+      },
+    },
+    platform: {
+      decodeImage() { throw new Error('should not reach a decoder leg'); },
+    },
+    baseUrl: BASE,
+  });
+  await assert.rejects(loader.load('data:image/png;base64,!bad!!', {}), (err) => {
+    assert.match(err.message, /malformed data URL \(invalid base64 payload\)/);
+    return true;
+  });
+  assert.equal(fetchCalls, 0, 'malformed data: URL must never be fetched as a remote URL');
+  assert.equal(instances.length, 0, 'malformed data: URL must not reach the <img> leg');
+  const stats = loader.getStats();
+  assert.equal(stats.fetchCalls, 0);
+  assert.equal(stats.dataUrlCalls, 0);
+  assert.equal(stats.decodeCalls, 0);
+  assert.equal(stats.failed, 1);
+  assert.match(stats.lastError, /malformed data URL \(invalid base64 payload\)/);
+  assert.equal(stats.lastFailure.src, 'data:image/png;base64,!bad!!');
+  assert.equal(stats.imageElement, 0);
+  assert.equal(loader.getPending(), 0);
+});
+
+test('m780 doc loader: missing-comma data URL fails closed with zero fetch calls', async () => {
+  let fetchCalls = 0;
+  const loader = createDocumentImageLoader({
+    env: {
+      fetch(url) {
+        fetchCalls += 1;
+        return Promise.reject(new Error(`unexpected fetch for ${url}`));
+      },
+    },
+    baseUrl: BASE,
+  });
+  await assert.rejects(loader.load('data:image/png;base64', {}), (err) => {
+    assert.match(err.message, /malformed data URL \(missing comma\)/);
+    return true;
+  });
+  assert.equal(fetchCalls, 0);
+  assert.equal(loader.getStats().fetchCalls, 0);
+  assert.match(loader.getStats().lastError, /malformed data URL \(missing comma\)/);
+  assert.equal(loader.getStats().failed, 1);
+});
+
+test('m780 doc loader: valid data URL and ordinary relative path still bypass/follow fetch normally', async () => {
+  // Control: a valid data: URL decodes inline (fetch untouched) and a
+  // relative path still fetches - the malformed guard must not over-block.
+  const fetched = [];
+  const loader = createDocumentImageLoader({
+    env: {
+      Blob: FakeBlob,
+      fetch(url) {
+        fetched.push(url);
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          arrayBuffer: () => Promise.resolve(new Uint8Array([1, 2]).buffer),
+        });
+      },
+    },
+    platform: {
+      decodeImage: (input) => Promise.resolve({ image: { input }, width: 5, height: 5 }),
+    },
+    baseUrl: BASE,
+  });
+  const inline = await loader.load('data:image/png;base64,AAAA', {});
+  assert.equal(inline.width, 5);
+  assert.equal(fetched.length, 0);
+  const remote = await loader.load('hero.png', {});
+  assert.equal(remote.width, 5);
+  assert.deepEqual(fetched, ['https://games.test/game/hero.png']);
+  assert.equal(loader.getStats().failed, 0);
+});
+
+test('m780 svg decoder: invalid-base64 data URL fails closed before decoder legs and <img> leg', async () => {
+  let decoderCalls = 0;
+  const { FakeImage, instances } = makeFakeImageClass({ naturalWidth: 24, naturalHeight: 24 });
+  const decoder = createSvgImageDecoder({
+    env: {
+      Image: FakeImage,
+      Blob: FakeBlob,
+      async createImageBitmap() { decoderCalls += 1; throw new Error('should not run'); },
+    },
+    platform: { decodeImage: () => { decoderCalls += 1; throw new Error('should not run'); } },
+  });
+  await assert.rejects(
+    decoder('data:image/png;base64,!bad!!', { width: 24, height: 24, dpr: 1 }),
+    (err) => {
+      assert.match(err.message, /svg image decode failed: malformed data URL \(invalid base64 payload\)/);
+      return true;
+    },
+  );
+  assert.equal(decoderCalls, 0, 'malformed data: input must fail closed before any decoder leg');
+  assert.equal(instances.length, 0, 'malformed data: input must not reach the <img> leg');
+  const stats = decoder.getStats();
+  assert.equal(stats.failed, 1);
+  assert.equal(stats.calls, 1);
+  assert.match(stats.lastError, /malformed data URL \(invalid base64 payload\)/);
+  assert.equal(stats.imageElement, 0);
+});

@@ -6,7 +6,9 @@
  *   - `load(src, img)` resolves relative `src` values against the live document base URL,
  *     reads `data:` URLs inline (pure JS base64 / percent decoding, no host globals), otherwise
  *     fetches the resolved URL as bytes through the injected `env.fetch` (falling back to an
- *     injected `fetchBytes`) and decodes through `platform.decodeImage` (BrowserHost), then
+ *     injected `fetchBytes`) and decodes through `platform.decodeImage` (BrowserHost), then.
+ *     A malformed `data:` URL (invalid base64 / missing comma) fails closed before the fetch
+ *     leg - the raw `data:` string is never fetched as a remote URL (M780 gap 4),
  *     `env.decodeImage`, then `env.createImageBitmap`. When no fetch source exists the resolved
  *     URL itself is handed to the decoder (a host decoder may fetch it).
  *   - Results normalize to `{ image, width, height }` (positive finite raster dimensions) and
@@ -199,6 +201,8 @@ function decodePercentBytes(text) {
 /**
  * Parse a `data:` URL into `{ mime, bytes, base64 }`. Returns null for non-data or malformed
  * input (bad base64 characters or missing comma). Pure JS; no host decoding globals.
+ * Callers that must distinguish "not a data URL" from "malformed data URL" use the
+ * fail-closed guard below (M780 gap 4) instead of treating a null result as a fetchable URL.
  */
 export function decodeDataUrl(dataUrl) {
   if (typeof dataUrl !== 'string') return null;
@@ -218,6 +222,30 @@ export function decodeDataUrl(dataUrl) {
   const bytes = base64 ? decodeBase64Bytes(payload) : decodePercentBytes(payload);
   if (bytes === null) return null;
   return { mime, bytes, base64 };
+}
+
+// True when a trimmed source is syntactically a `data:` URL but malformed
+// (missing comma or invalid base64). Such input must fail closed: handing the
+// raw `data:...` string to `fetch` as if it were a remote URL is a category
+// error (M780 gap 4) that wastes a request and muddies diagnostics. Non-data
+// sources (relative paths, other schemes) return false and keep fetching.
+function malformedDataUrlError(dataUrl) {
+  if (typeof dataUrl !== 'string') return null;
+  const trimmed = dataUrl.trim();
+  if (trimmed.length < 6 || trimmed.slice(0, 5).toLowerCase() !== 'data:') return null;
+  const comma = trimmed.indexOf(',');
+  if (comma < 0) return new Error('malformed data URL (missing comma)');
+  const meta = trimmed.slice(5, comma);
+  const payload = trimmed.slice(comma + 1);
+  const parts = meta.split(';');
+  let base64 = false;
+  for (let i = 1; i < parts.length; i += 1) {
+    if (parts[i].trim().toLowerCase() === 'base64') base64 = true;
+  }
+  if (base64 && decodeBase64Bytes(payload) === null) {
+    return new Error('malformed data URL (invalid base64 payload)');
+  }
+  return null;
 }
 
 function bytesOf(value) {
@@ -425,6 +453,10 @@ export function createDocumentImageLoader(options = {}) {
         stats.dataUrlCalls += 1;
         return decodeAsync(data.bytes, { src: rawSrc, url: resolvedUrl, mime: data.mime, kind: 'data-url' });
       }
+      // M780 gap (4): a malformed data: URL (invalid base64 / missing comma)
+      // fails closed - never fetch the raw data: string as a remote URL.
+      const malformed = malformedDataUrlError(trimmed);
+      if (malformed) throw malformed;
       const fetchFn = env && typeof env.fetch === 'function'
         ? (url) => env.fetch(url)
         : fetchBytesFn;
@@ -634,6 +666,20 @@ export function createSvgImageDecoder(options = {}) {
 
   async function decodeSvgImage(dataUrl, request) {
     stats.calls += 1;
+    // M780 gap (4): a malformed data: string (invalid base64 / missing comma)
+    // fails closed with a clear cause instead of reaching decoders or the
+    // <img> leg as if it were a loadable URL.
+    if (typeof dataUrl === 'string') {
+      const malformed = malformedDataUrlError(dataUrl);
+      if (malformed) {
+        stats.failed += 1;
+        const failure = new Error(`svg image decode failed: ${malformed.message}`);
+        const message = boundedErrorText(failure);
+        stats.lastError = message;
+        stats.lastFailure = { message };
+        throw failure;
+      }
+    }
     const data = typeof dataUrl === 'string' ? decodeDataUrl(dataUrl) : null;
     const meta = isObjectLike(request) ? request : {};
     // M780: byte input (Uint8Array / ArrayBuffer view) carries no parsed mime;
