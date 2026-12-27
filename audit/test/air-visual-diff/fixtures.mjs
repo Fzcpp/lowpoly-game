@@ -131,6 +131,9 @@ export function createFakeCdpClient(options = {}) {
   const calls = [];
   const defaultScreenshot = options.screenshotBytes || encodePng(makeOriginalTiny());
   const screenshotB64 = options.screenshotB64 || Buffer.from(defaultScreenshot).toString('base64');
+  const sessionIdValue = options.sessionId || 'fake-session-1';
+  const mainFrameId = options.mainFrameId || 'fake-main-frame';
+  const initialLoaderId = options.initialLoaderId || 'fake-initial-loader';
 
   const client = {
     calls,
@@ -147,7 +150,8 @@ export function createFakeCdpClient(options = {}) {
     },
     emit(event, params, sessionId) {
       const set = listeners.get(event);
-      if (set) for (const fn of set) fn(params || {}, sessionId);
+      const sid = sessionId === undefined ? sessionIdValue : sessionId;
+      if (set) for (const fn of set) fn(params || {}, sid);
     },
     close() {
       client.closed = true;
@@ -157,20 +161,35 @@ export function createFakeCdpClient(options = {}) {
       if (typeof options.onSend === 'function') options.onSend(client, method, params, sessionId);
       switch (method) {
         case 'Target.getTargets':
-          return { targetInfos: [{ targetId: 'fake-page-1', type: 'page' }] };
+          return {
+            targetInfos: options.targetInfos || [
+              { targetId: 'fake-worker-1', type: 'service_worker', url: 'chrome-extension://fake/sw.js' },
+              { targetId: 'fake-page-1', type: 'page', url: 'about:blank' },
+            ],
+          };
         case 'Target.attachToTarget':
-          return { sessionId: 'fake-session-1' };
+          return { sessionId: sessionIdValue };
         case 'Page.enable':
         case 'Page.setLifecycleEventsEnabled':
         case 'Runtime.enable':
         case 'Log.enable':
+        case 'Inspector.enable':
+        case 'Page.bringToFront':
         case 'Emulation.setDeviceMetricsOverride':
           return {};
+        case 'Page.getFrameTree':
+          return {
+            frameTree: {
+              frame: { id: mainFrameId, loaderId: initialLoaderId, url: 'about:blank' },
+            },
+          };
         case 'Page.navigate': {
-          const result = options.navigateResult ? { ...options.navigateResult } : {};
+          const result = options.navigateResult
+            ? { ...options.navigateResult }
+            : { frameId: mainFrameId, loaderId: 'fake-nav-loader' };
           if (Array.isArray(options.navigateEvents) && options.navigateEvents.length > 0) {
-            // Real Chrome resolves Page.navigate first, then emits frameNavigated
-            // and loadEventFired on the attached page session.
+            // Real Chrome resolves Page.navigate before the new document's
+            // frameNavigated/loadEventFired arrive on the attached session.
             setTimeout(() => {
               for (const ev of options.navigateEvents) {
                 client.emit(ev.event, ev.params || {}, ev.sessionId === undefined ? sessionId : ev.sessionId);
@@ -184,11 +203,13 @@ export function createFakeCdpClient(options = {}) {
           if (expr.includes('requestAnimationFrame')) {
             return { result: { value: true } };
           }
+          if (typeof options.evaluateResult === 'function') return options.evaluateResult(expr, params);
+          if (options.evaluateResult !== undefined) return { result: { value: options.evaluateResult } };
           return { result: { value: null } };
         }
         case 'Page.captureScreenshot': {
           if (options.emitLoadOnScreenshot === true) {
-            client.emit('Page.loadEventFired', { timestamp: 1 }, 'fake-session-1');
+            client.emit('Page.loadEventFired', { timestamp: 1 }, sessionIdValue);
           }
           return { data: screenshotB64 };
         }
@@ -218,11 +239,44 @@ export function createFakeCdpFactory(options = {}) {
  * Page.frameNavigated for the main frame, then Page.loadEventFired whose only
  * parameter is `timestamp` (CDP carries no frameId on loadEventFired).
  */
-export function makeSpecLoadEvents(frameId = 'frame-main', loaderId = 'L1') {
+export function makeSpecLoadEvents(frameId = 'frame-main', loaderId = 'L1', timestamp = 12345.678) {
   return [
-    { event: 'Page.frameNavigated', params: { frame: { id: frameId, loaderId, url: 'http://127.0.0.1:0/' } } },
-    { event: 'Page.loadEventFired', params: { timestamp: 12345.678 } },
+    { event: 'Page.frameNavigated', params: { frame: { id: frameId, loaderId, url: 'http://127.0.0.1:0/' }, type: 'Navigation' } },
+    { event: 'Page.loadEventFired', params: { timestamp } },
+    { event: 'Page.lifecycleEvent', params: { frameId, loaderId, name: 'load', timestamp } },
   ];
+}
+
+/**
+ * Event sequence recorded from real headless Chrome 159 on Windows (M577):
+ * Page.setLifecycleEventsEnabled replays the about:blank load lifecycle with
+ * its old loaderId AFTER Page.navigate has been sent; Page.navigate then
+ * resolves { frameId, loaderId, isDownload: false }; Page.frameNavigated
+ * carries { frame: { id, loaderId, url, ... }, type: 'Navigation' };
+ * DOMContentLoaded and Page.loadEventFired ({ timestamp } only) and
+ * Page.lifecycleEvent (load, { frameId, loaderId, timestamp }) follow.
+ */
+export function makeRealChrome159NavigateSequence(options = {}) {
+  const frameId = options.frameId || 'MAINFRAME1';
+  const oldLoaderId = options.oldLoaderId || 'OLD-BLANK-LOADER';
+  const newLoaderId = options.newLoaderId || 'NEW-DOC-LOADER';
+  const baseTs = 781752.8;
+  return {
+    frameId,
+    oldLoaderId,
+    newLoaderId,
+    preNavigateReplay: [
+      { event: 'Page.lifecycleEvent', params: { frameId, loaderId: oldLoaderId, name: 'DOMContentLoaded', timestamp: baseTs - 0.001 } },
+      { event: 'Page.lifecycleEvent', params: { frameId, loaderId: oldLoaderId, name: 'load', timestamp: baseTs } },
+    ],
+    navigateResult: { frameId, loaderId: newLoaderId, isDownload: false },
+    afterNavigateEvents: [
+      { event: 'Page.frameNavigated', params: { frame: { id: frameId, loaderId: newLoaderId, url: options.url || 'http://127.0.0.1:49319/' }, type: 'Navigation' } },
+      { event: 'Page.lifecycleEvent', params: { frameId, loaderId: newLoaderId, name: 'DOMContentLoaded', timestamp: baseTs + 0.06 } },
+      { event: 'Page.loadEventFired', params: { timestamp: baseTs + 0.061 } },
+      { event: 'Page.lifecycleEvent', params: { frameId, loaderId: newLoaderId, name: 'load', timestamp: baseTs + 0.061 } },
+    ],
+  };
 }
 
 export function createFakeSlot(options = {}) {

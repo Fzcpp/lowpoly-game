@@ -3,7 +3,8 @@
  *
  * JSON schema `air-visual-diff/1` (`buildVisualDiffReport`): pure function of
  * its inputs — no timestamps, no random values, no absolute host paths beyond
- * the caller-supplied labels. Identical inputs always stringify identically
+ * the caller-supplied labels. `windowValid` and `perfClaim` are always `false`
+ * (functional pixel comparison only, never a performance window). Identical inputs always stringify identically
  * via `stableStringify` (sorted keys), which the tests pin byte-for-byte.
  *
  * The HTML report (`buildVisualDiffHtmlReport`) is fully self-contained:
@@ -168,6 +169,8 @@ export function buildVisualDiffReport(input = {}) {
     schemaVersion: REPORT_SCHEMA_VERSION,
     pass: reasons.length === 0,
     ok: reasons.length === 0,
+    windowValid: false,
+    perfClaim: false,
     gameId: typeof meta.gameId === 'string' && meta.gameId ? meta.gameId : null,
     label: typeof meta.label === 'string' && meta.label ? meta.label : null,
     viewport,
@@ -299,6 +302,11 @@ export function buildVisualDiffHtmlReport(input = {}) {
     : '';
 
   const sizeLine = summary ? `${formatNumber(summary.width)}x${formatNumber(summary.height)}` : 'unknown size';
+  const identityLine = summary
+    ? (summary.identical
+      ? 'pixel-identical (diffPixels=0)'
+      : `pixels differ: diffPixels=${formatNumber(summary.diffPixels)} (${formatRatio(summary.diffRatio)})`)
+    : 'pixel comparison unavailable';
   return [
     '<!doctype html>',
     '<html lang="en">',
@@ -319,7 +327,7 @@ export function buildVisualDiffHtmlReport(input = {}) {
     '</head>',
     '<body>',
     `<h1>${escapeHtml(title)}</h1>`,
-    `<p>schema ${escapeHtml(report.schema)} · pass ${escapeHtml(String(report.pass))} · ${escapeHtml(sizeLine)}</p>`,
+    `<p>schema ${escapeHtml(report.schema)} · comparison pass ${escapeHtml(String(report.pass))} · ${escapeHtml(identityLine)} · ${escapeHtml(sizeLine)} · windowValid=false · perfClaim=false</p>`,
     `<section><h2>Summary</h2><table>${summaryHtml}</table></section>`,
     '<div class="panels">',
     panel('Original', originalUri, `sha256 ${report.images.original.sha256 || 'n/a'} · ${formatNumber(report.images.original.byteLength)} B`),

@@ -28,7 +28,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import { spawn, execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
   resolveChromePath,
@@ -71,9 +71,19 @@ export function filterDisallowedConsoleErrors(consoleMessages, allowlist = DEFAU
     const text = entry && typeof entry === 'object'
       ? String(entry.text !== undefined ? entry.text : (entry.message !== undefined ? entry.message : JSON.stringify(entry)))
       : String(entry);
-    return !patterns.some((pattern) => (
-      pattern instanceof RegExp ? pattern.test(text) : (typeof pattern === 'string' && pattern.length > 0 && text.includes(pattern))
-    ));
+    const url = entry && typeof entry === 'object' && typeof entry.url === 'string' ? entry.url : '';
+    const regexTest = (re, s) => {
+      if (re.global || re.sticky) re.lastIndex = 0;
+      const ok = re.test(s);
+      if (re.global || re.sticky) re.lastIndex = 0;
+      return ok;
+    };
+    const matches = (pattern) => (
+      pattern instanceof RegExp
+        ? (regexTest(pattern, text) || (url !== '' && regexTest(pattern, url)))
+        : (typeof pattern === 'string' && pattern.length > 0 && (text.includes(pattern) || (url !== '' && url.includes(pattern))))
+    );
+    return !patterns.some(matches);
   });
 }
 
@@ -89,6 +99,112 @@ function positiveInt(raw, fallback) {
 function positiveNumber(raw, fallback) {
   const n = Number(raw);
   return Number.isFinite(n) && n > 0 ? n : fallback;
+}
+
+function isDirectoryNonEmpty(dirPath) {
+  try {
+    return fs.statSync(dirPath).isDirectory() && fs.readdirSync(dirPath).length > 0;
+  } catch {
+    return false;
+  }
+}
+
+function hasGameSite(gameDir) {
+  if (!isDirectoryNonEmpty(gameDir)) return false;
+  try {
+    return fs.existsSync(resolveOriginalEntryFile(gameDir));
+  } catch {
+    return false;
+  }
+}
+
+const MAIN_ROOT_CACHE = new Map();
+
+function findMainRootViaGitCommonDir(cwd) {
+  const startDir = path.resolve(cwd || process.cwd());
+  if (MAIN_ROOT_CACHE.has(startDir)) return MAIN_ROOT_CACHE.get(startDir);
+  let result = null;
+  try {
+    const commonDir = execFileSync(
+      'git',
+      ['rev-parse', '--path-format=absolute', '--git-common-dir'],
+      { cwd: startDir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 5000 },
+    ).trim();
+    if (commonDir) {
+      const commonAbs = path.resolve(startDir, commonDir);
+      // Worktrees point to `<mainRoot>/.git/worktrees/<name>`; main checkout points to `<mainRoot>/.git`.
+      if (path.basename(path.dirname(commonAbs)) === 'worktrees') result = path.dirname(path.dirname(commonAbs));
+      else result = path.dirname(commonAbs);
+    }
+  } catch {
+    result = null;
+  }
+  if (MAIN_ROOT_CACHE.size >= 32) MAIN_ROOT_CACHE.clear();
+  MAIN_ROOT_CACHE.set(startDir, result);
+  return result;
+}
+
+/**
+ * Resolve the games root directory for `--game <id>` without requiring every
+ * game submodule to be populated. Priority:
+ *   1. explicit `options.gamesRoot` (or `AUDIT_GAMES_ROOT` when `gamesRoot` omitted);
+ *   2. `<AUDIT_ROOT>/../games` when `<gamesRoot>/<gameId>/site` exists;
+ *   3. `<mainRepoRoot>/games` located via `git rev-parse --git-common-dir` when
+ *      running inside a Tower worktree whose `../games` submodule dirs are empty;
+ *   4. the default `<AUDIT_ROOT>/../games` (callers fail closed on missing site).
+ */
+export function resolveGamesRootForVisualDiff(options = {}, gameId = 'brick-breaker') {
+  const opts = isObjectLike(options) ? options : {};
+  const safeGameId = validateGameId(gameId === undefined || gameId === null ? 'brick-breaker' : String(gameId));
+  const cwd = opts.cwd || process.cwd();
+  const env = opts.env || process.env;
+  const explicit = opts.gamesRoot !== undefined && opts.gamesRoot !== null && String(opts.gamesRoot).trim() !== ''
+    ? opts.gamesRoot
+    : (env && typeof env.AUDIT_GAMES_ROOT === 'string' && env.AUDIT_GAMES_ROOT.trim() !== '' ? env.AUDIT_GAMES_ROOT.trim() : null);
+  if (explicit) return path.resolve(cwd, String(explicit));
+
+  const siblingGames = path.resolve(AUDIT_ROOT, '..', 'games');
+  if (hasGameSite(path.join(siblingGames, safeGameId, 'site'))) return siblingGames;
+
+  const mainRoot = findMainRootViaGitCommonDir(cwd);
+  if (mainRoot) {
+    const mainGames = path.join(mainRoot, 'games');
+    if (hasGameSite(path.join(mainGames, safeGameId, 'site'))) return mainGames;
+  }
+  return siblingGames;
+}
+
+/**
+ * Resolve the original game site directory consistently for original capture
+ * and the AIR sample runner: explicit `options.gameDir` (resolved against cwd)
+ * wins; otherwise `<resolved gamesRoot>/<gameId>/site`. When falling back from
+ * an empty worktree-local site to the main checkout's site, returns the main
+ * checkout's `games` root as `gamesRoot` too so both arms serve the same site.
+ */
+export function resolveGameDirForVisualDiff(options = {}, gameId = 'brick-breaker') {
+  const opts = isObjectLike(options) ? options : {};
+  const safeGameId = validateGameId(gameId === undefined || gameId === null ? 'brick-breaker' : String(gameId));
+  const cwd = opts.cwd || process.cwd();
+  if (opts.gameDir !== undefined && opts.gameDir !== null && String(opts.gameDir).trim() !== '') {
+    const gameDir = path.resolve(cwd, String(opts.gameDir));
+    return { gameDir, gamesRoot: opts.gamesRoot ? path.resolve(cwd, String(opts.gamesRoot)) : null, explicitGameDir: true };
+  }
+  const gamesRoot = resolveGamesRootForVisualDiff(opts, safeGameId);
+  const gameDir = path.resolve(gamesRoot, safeGameId, 'site');
+  return { gameDir, gamesRoot, explicitGameDir: false };
+}
+
+function resolveProtectedGameDir(options = {}, gameId = 'brick-breaker') {
+  const opts = isObjectLike(options) ? options : {};
+  const safeGameId = validateGameId(gameId === undefined || gameId === null ? 'brick-breaker' : String(gameId));
+  if (opts.gameDir) return path.resolve(String(opts.gameDir));
+  const env = opts.env || process.env;
+  if (opts.gamesRoot || (env && env.AUDIT_GAMES_ROOT)) {
+    const gr = opts.gamesRoot ? path.resolve(String(opts.gamesRoot)) : path.resolve(env.AUDIT_GAMES_ROOT);
+    return path.resolve(gr, safeGameId, 'site');
+  }
+  const resolved = resolveGameDirForVisualDiff(opts, safeGameId);
+  return resolved.gameDir || resolveGameSiteDir(safeGameId, opts);
 }
 
 /**
@@ -138,22 +254,23 @@ export function assertVisualDiffPathAllowed(targetPath, options = {}) {
 
 /**
  * Directories the visual-diff tool must never write into: the resolved game
- * site (default `<gamesRoot>/<id>/site` or explicit `gameDir`), the games
- * root only when it would be the sample-runner's `--out` input? No — the
- * reported/protected set mirrors `protectedSampleInputDirs` (game site +
- * audit `src`/`crates`/`tools`/`test`/`reports`/`docs`), keyed by the
- * tool's own module so `tools/` here (air-visual-diff) is protected too.
+ * site (explicit `gameDir`, explicit `gamesRoot`/`AUDIT_GAMES_ROOT`, or
+ * resolved worktree/main-checkout game site), the resolved games root (plus
+ * `<AUDIT_ROOT>/../games`), and audit `src`/`crates`/`tools`/`test`/`reports`/`docs`
+ * (canonicalized via native realpath).
  */
 export function protectedVisualDiffInputDirs(options = {}, gameId = options.gameId || 'brick-breaker') {
   const dirs = [];
-  const resolvedGameDir = options.gameDir
-    ? path.resolve(String(options.gameDir))
-    : resolveGameSiteDir(gameId, options);
-  dirs.push(resolvedGameDir);
-  const gamesRoot = options.gamesRoot
-    ? path.resolve(String(options.gamesRoot))
-    : path.resolve(AUDIT_ROOT, '..', 'games');
-  dirs.push(gamesRoot);
+  const opts = isObjectLike(options) ? options : {};
+  const safeGameId = validateGameId(gameId === undefined || gameId === null ? 'brick-breaker' : String(gameId));
+  dirs.push(resolveProtectedGameDir(opts, safeGameId));
+  const env = opts.env || process.env;
+  const envGamesRoot = env && typeof env.AUDIT_GAMES_ROOT === 'string' && env.AUDIT_GAMES_ROOT.trim() !== '' ? env.AUDIT_GAMES_ROOT : null;
+  if (opts.gamesRoot || envGamesRoot) {
+    dirs.push(opts.gamesRoot ? path.resolve(String(opts.gamesRoot)) : path.resolve(envGamesRoot));
+  }
+  dirs.push(path.resolve(AUDIT_ROOT, '..', 'games'));
+  dirs.push(resolveGamesRootForVisualDiff(opts, safeGameId));
   for (const sub of ['src', 'crates', 'tools', 'test', 'reports', 'docs']) {
     dirs.push(path.resolve(AUDIT_ROOT, sub));
   }
@@ -191,6 +308,14 @@ export function resolveOriginalEntryFile(gameDir) {
     }
   }
   return path.join(dir, 'index.html');
+}
+
+function resolveOriginalEntryFileSafe(gameDir) {
+  try {
+    return resolveOriginalEntryFile(gameDir);
+  } catch {
+    return null;
+  }
 }
 
 const MIME_TYPES = Object.freeze({
@@ -370,6 +495,7 @@ async function fetchJson(fetchFn, url, timeoutMs = 5000) {
 /**
  * Replace any `--force-device-scale-factor=` in the default Chrome args with
  * the requested DPR (mirrors the sample runner's `applyDprToChromeArgs`).
+ * Also de-duplicates `extraChromeArgs` that repeat the flag.
  */
 export function applyCaptureDprToChromeArgs(args, dpr) {
   const factor = positiveNumber(dpr, 1);
@@ -398,6 +524,14 @@ function normalizeConsoleMessage(params) {
   return { type: typeof p.type === 'string' ? p.type : 'log', text };
 }
 
+function normalizeLogEntryMessage(params) {
+  const p = isObjectLike(params) ? params : {};
+  const entry = isObjectLike(p.entry) ? p.entry : {};
+  const url = typeof entry.url === 'string' && entry.url.length > 0 ? entry.url : null;
+  const text = entry.text !== undefined ? String(entry.text) : 'log error';
+  return { type: 'error', text: url ? `${text} (${url})` : text, ...(url ? { url } : {}) };
+}
+
 function normalizePageError(params) {
   const p = isObjectLike(params) ? params : {};
   const details = isObjectLike(p.exceptionDetails) ? p.exceptionDetails : {};
@@ -413,15 +547,108 @@ function normalizePageError(params) {
 }
 
 /**
- * Capture one page screenshot in headless Chrome via CDP. Navigates, waits
- * for the main-frame load signal (`Page.loadEventFired`, which carries no
- * frameId, or a main-frame `Page.lifecycleEvent` name=load; or a short settle
- * budget when the load signal was missed), waits an extra settle window plus
- * two rAFs so composited frames
- * are presented, then `Page.captureScreenshot`. Console errors and page
- * errors are collected live. Failures throw with `err.partial` attached
- * (same contract as the sample runner). `deps` supports injected `spawn`,
- * `fetch`, `cdpFactory`, `WebSocket`, `sleep` for hermetic tests.
+ * True when `url` is the initial blank document Chrome opens (`about:blank`)
+ * rather than a navigated document.
+ */
+function isBlankDocumentUrl(url) {
+  return typeof url === 'string' && (url === 'about:blank' || url === '');
+}
+
+/**
+ * CDP messages on a flattened session are dispatched by Chrome with the
+ * sessionId that owns the target. Strictly match the attached `sessionId`:
+ * browser-level events (no sessionId) and other targets/sessions (including
+ * other pages/workers) must never satisfy this page's load or pollute its
+ * console/page-error evidence. `expectedSessionId === undefined` (fakes or
+ * non-flattened attach fallback) disables the session filter.
+ */
+function isAttachedPageSession(eventSessionId, expectedSessionId) {
+  if (expectedSessionId === undefined || expectedSessionId === null || expectedSessionId === '') return true;
+  return eventSessionId === expectedSessionId;
+}
+
+function findPageTarget(targetsResult) {
+  const list = targetsResult && Array.isArray(targetsResult.targetInfos) ? targetsResult.targetInfos : [];
+  const pages = list.filter((t) => t && t.type === 'page');
+  return pages.find((t) => isBlankDocumentUrl(t.url)) || pages[0] || null;
+}
+
+function unwrapEvaluateValue(evalRes) {
+  if (!evalRes || typeof evalRes !== 'object') return undefined;
+  if (evalRes.exceptionDetails) return undefined;
+  const result = isObjectLike(evalRes.result) ? evalRes.result : {};
+  return result.value;
+}
+
+/**
+ * Race a promise against a real wall-clock timer (never the injectable `sleep`,
+ * which tests clamp to a few ms). Always clears and unrefs the timer so a
+ * resolved load never leaves a pending timer behind.
+ */
+function withWallClockTimeout(promise, ms, onTimeout) {
+  let timer = null;
+  const timeoutPromise = new Promise((resolve) => {
+    timer = setTimeout(() => {
+      timer = null;
+      resolve(typeof onTimeout === 'function' ? onTimeout() : 'timeout');
+    }, ms);
+    if (timer && typeof timer.unref === 'function') timer.unref();
+  });
+  return Promise.race([promise, timeoutPromise]).finally(() => {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  });
+}
+
+async function evaluateJson(cdp, expression, sessionId) {
+  const res = await cdp.send('Runtime.evaluate', {
+    expression,
+    returnByValue: true,
+  }, sessionId);
+  const value = unwrapEvaluateValue(res);
+  if (typeof value !== 'string' || value.length === 0) return null;
+  try {
+    return JSON.parse(value);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Capture one page screenshot in headless Chrome via CDP.
+ *
+ * Sequence:
+ *   1. Attach to the blank `page` target (`Target.getTargets` +
+ *      `Target.attachToTarget` flatten) and require an attached `sessionId`.
+ *   2. Enable Page/Runtime/Log, set viewport (`Emulation.setDeviceMetricsOverride`),
+ *      and read the pre-navigation main frame (`Page.getFrameTree`) to learn the
+ *      initial `about:blank` loaderId so stale pre-navigation `load` lifecycle
+ *      events are never mistaken for the new document's load.
+ *   3. `Page.navigate`, verify no `errorText`, adopt its `frameId`/`loaderId`
+ *      (and `Page.frameNavigated` main-frame updates).
+ *   4. Wait for the new document's load signal: untagged `Page.loadEventFired`
+ *      on the attached page session (CDP sends `{ timestamp }` only), or
+ *      `Page.lifecycleEvent` `name === 'load'` matching the main `frameId` and
+ *      current `loaderId` (when known). A document that already completed load
+ *      before we started listening (`document.readyState === 'complete'` on
+ *      the matching URL) is accepted instead of waiting the full budget.
+ *      Missing load within `min(timeoutMs, 10000)` is recorded as `timedOut: true`
+ *      (fail-closed upstream), never silently diffed.
+ *   5. Optional `waitForExpression` (bounded by the remaining `timeoutMs`
+ *      budget) so callers can wait for app readiness before screenshotting.
+ *   6. Settle `settleMs`, bring the target to front, wait two rAFs (bounded
+ *      with a `timeout` parameter and an outer wall-clock race so a hidden
+ *      page cannot hang the capture), then `Page.captureScreenshot` with
+ *      `captureBeyondViewport: false` at `Emulation.setDeviceMetricsOverride`
+ *      dimensions.
+ *
+ * Console errors and page errors are collected live from this attached session
+ * only (`Log.entryAdded` preserves the failing `entry.url` so the favicon
+ * allowlist works on real Chrome network-404 entries). Failures throw with
+ * `err.partial` attached. `deps` supports injected `spawn`, `fetch`,
+ * `cdpFactory`, `WebSocket`, `sleep` for hermetic tests.
  */
 export async function capturePageInChrome(options, deps = {}) {
   const spawnFn = deps.spawn || spawn;
@@ -530,44 +757,53 @@ export async function capturePageInChrome(options, deps = {}) {
     }
 
     const WebSocketCtor = resolveCdpWebSocketCtor(deps);
-    cdp = cdpFactory(wsUrl, { callTimeoutMs: 10000, WebSocket: WebSocketCtor });
+    cdp = cdpFactory(wsUrl, {
+      callTimeoutMs: Math.max(10000, Math.min(timeoutMs, 60000)),
+      WebSocket: WebSocketCtor,
+    });
     await cdp.connect();
 
     const targets = await cdp.send('Target.getTargets');
-    const pageTarget = (targets.targetInfos || []).find((t) => t.type === 'page');
+    const pageTarget = findPageTarget(targets);
     if (!pageTarget) throw new Error('No page target found in Chrome');
-    const { sessionId } = await cdp.send('Target.attachToTarget', { targetId: pageTarget.targetId, flatten: true });
+    const attachResult = await cdp.send('Target.attachToTarget', { targetId: pageTarget.targetId, flatten: true });
+    const sessionId = attachResult && typeof attachResult.sessionId === 'string' && attachResult.sessionId.length > 0
+      ? attachResult.sessionId
+      : undefined;
+    if (sessionId === undefined) throw new Error('Target.attachToTarget returned no sessionId');
 
     const consoleMessages = partial.consoleMessages;
     const pageErrors = partial.pageErrors;
-    // Flattened CDP events carry the target sessionId; browser-target events
-    // (no sessionId) and events from other sessions must not leak into this page.
-    const isPageSession = (eventSessionId) => !(
-      typeof eventSessionId === 'string' && eventSessionId.length > 0 && eventSessionId !== sessionId
-    );
+    const isPageSession = (eventSessionId) => isAttachedPageSession(eventSessionId, sessionId);
     let loadFired = false;
     let navigationStarted = false;
     let mainFrameId = null;
-    const pendingLoadIds = [];
+    let preNavigationLoaderId = null;
+    let navLoaderId = null;
+    const pendingLifecycleLoads = [];
+    let untaggedLoadPending = false;
     let resolveLoad;
     const loadPromise = new Promise((resolve) => { resolveLoad = resolve; });
-    const tryResolveLoad = () => {
+    const markLoaded = () => {
       if (loadFired) return;
-      // `Page.loadEventFired` is main-target scoped and carries no frameId
-      // (its only field is `timestamp`), so an untagged load event on the
-      // attached page session after navigation started is the main-frame load.
-      if (pendingLoadIds.some((id) => !id)) {
-        loadFired = true;
-        resolveLoad();
+      loadFired = true;
+      resolveLoad('loaded');
+    };
+    const tryResolveLoad = () => {
+      if (loadFired || !navigationStarted) return;
+      if (untaggedLoadPending) {
+        markLoaded();
         return;
       }
-      // Frame-tagged signals (`Page.lifecycleEvent` name=load) resolve only for
-      // the main frame once its id is known; sub-frame loads are ignored.
-      if (mainFrameId !== null && pendingLoadIds.some((id) => id === mainFrameId)) {
-        loadFired = true;
-        resolveLoad();
-      }
+      const match = pendingLifecycleLoads.some((item) => {
+        if (mainFrameId !== null && item.frameId !== mainFrameId) return false;
+        if (preNavigationLoaderId !== null && item.loaderId !== null && item.loaderId === preNavigationLoaderId) return false;
+        if (navLoaderId !== null && item.loaderId !== null && item.loaderId !== navLoaderId) return false;
+        return true;
+      });
+      if (match) markLoaded();
     };
+
     cdp.on('Runtime.consoleAPICalled', (p, eventSessionId) => {
       if (!isPageSession(eventSessionId)) return;
       const msg = normalizeConsoleMessage(p);
@@ -580,25 +816,35 @@ export async function capturePageInChrome(options, deps = {}) {
     cdp.on('Log.entryAdded', (p, eventSessionId) => {
       if (!isPageSession(eventSessionId)) return;
       const entry = (p && p.entry) || {};
-      if (entry.level === 'error') {
-        consoleMessages.push({ type: 'error', text: entry.text || 'log error' });
-      }
+      if (entry.level === 'error') consoleMessages.push(normalizeLogEntryMessage(p));
+    });
+    cdp.on('Inspector.targetCrashed', (_p, eventSessionId) => {
+      if (!isPageSession(eventSessionId)) return;
+      pageErrors.push({ text: 'Inspector.targetCrashed: renderer process crashed', url: null, lineNumber: null, columnNumber: null });
+      markLoaded();
     });
     cdp.on('Page.frameNavigated', (p, eventSessionId) => {
       if (!isPageSession(eventSessionId)) return;
       const frame = p && p.frame;
       if (frame && typeof frame.id === 'string' && !frame.parentId) {
         mainFrameId = frame.id;
+        const loaderId = typeof frame.loaderId === 'string' && frame.loaderId.length > 0 ? frame.loaderId : null;
+        if (navigationStarted && loaderId && loaderId !== preNavigationLoaderId && navLoaderId === null) {
+          navLoaderId = loaderId;
+        }
         tryResolveLoad();
       }
     });
     cdp.on('Page.loadEventFired', (p, eventSessionId) => {
       if (!navigationStarted) return;
       if (!isPageSession(eventSessionId)) return;
-      // CDP's Page.loadEventFired payload is `{ timestamp }` only; any
-      // non-spec `frameId` is treated as a frame tag and must match the main frame.
+      // CDP's Page.loadEventFired payload is `{ timestamp }` only and is emitted
+      // for the main frame of the attached target session (subframe loads do
+      // not emit Page.loadEventFired). Any non-spec `frameId` must still match
+      // the main frame if known.
       const eventFrameId = p && typeof p.frameId === 'string' && p.frameId.length > 0 ? p.frameId : null;
-      pendingLoadIds.push(eventFrameId);
+      if (eventFrameId !== null && mainFrameId !== null && eventFrameId !== mainFrameId) return;
+      untaggedLoadPending = true;
       tryResolveLoad();
     });
     cdp.on('Page.lifecycleEvent', (p, eventSessionId) => {
@@ -606,8 +852,15 @@ export async function capturePageInChrome(options, deps = {}) {
       if (!isPageSession(eventSessionId)) return;
       if (!p || p.name !== 'load') return;
       const frameId = typeof p.frameId === 'string' && p.frameId.length > 0 ? p.frameId : null;
+      const loaderId = typeof p.loaderId === 'string' && p.loaderId.length > 0 ? p.loaderId : null;
       if (!frameId) return;
-      pendingLoadIds.push(frameId);
+      if (preNavigationLoaderId !== null && loaderId !== null && loaderId === preNavigationLoaderId) return;
+      // Retain only loads for non-initial loaderIds on a bounded ring; matching
+      // against (mainFrameId, navLoaderId) happens in tryResolveLoad so events
+      // arriving before Page.navigate's result are still attributed.
+      if (pendingLifecycleLoads.length >= 32) pendingLifecycleLoads.shift();
+      pendingLifecycleLoads.push({ frameId, loaderId });
+      if (navLoaderId === null && loaderId !== null) navLoaderId = loaderId;
       tryResolveLoad();
     });
 
@@ -615,11 +868,26 @@ export async function capturePageInChrome(options, deps = {}) {
     await cdp.send('Page.setLifecycleEventsEnabled', { enabled: true }, sessionId);
     await cdp.send('Runtime.enable', {}, sessionId);
     await cdp.send('Log.enable', {}, sessionId);
+    await cdp.send('Inspector.enable', {}, sessionId);
     await cdp.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: dpr, mobile: false }, sessionId);
+
+    try {
+      const tree = await cdp.send('Page.getFrameTree', {}, sessionId);
+      const rootFrame = tree && tree.frameTree && tree.frameTree.frame;
+      if (rootFrame && typeof rootFrame.id === 'string' && rootFrame.id.length > 0) {
+        mainFrameId = rootFrame.id;
+        if (typeof rootFrame.loaderId === 'string' && rootFrame.loaderId.length > 0) preNavigationLoaderId = rootFrame.loaderId;
+      }
+    } catch {
+      // Page.getFrameTree unavailable: fall back to navigateResult.frameId.
+    }
 
     navigationStarted = true;
     const navResult = await cdp.send('Page.navigate', { url: targetUrl }, sessionId);
     if (navResult && typeof navResult.frameId === 'string' && navResult.frameId) mainFrameId = navResult.frameId;
+    if (navResult && typeof navResult.loaderId === 'string' && navResult.loaderId.length > 0) {
+      navLoaderId = navResult.loaderId;
+    }
     if (navResult && typeof navResult.errorText === 'string' && navResult.errorText.length > 0) {
       const navErr = new Error(`navigation failed: ${navResult.errorText} (${targetUrl})`);
       navErr.code = 'NAVIGATION_ERROR';
@@ -632,29 +900,75 @@ export async function capturePageInChrome(options, deps = {}) {
       throw navErr;
     }
     tryResolveLoad();
+    if (!loadFired && (!navResult || typeof navResult.loaderId !== 'string' || !navResult.loaderId)) {
+      // Same-document navigation (e.g. hash-only change) emits no loaderId and
+      // no loadEventFired; accept when the document is already complete.
+      const state = await evaluateJson(cdp, 'JSON.stringify({ readyState: document.readyState })', sessionId);
+      if (state && state.readyState === 'complete') markLoaded();
+    }
 
-    // Wait for the main-frame load event (best-effort: some pages stream
-    // forever), then settle.
+    // Wait for the new document's load signal (bounded by a real wall-clock
+    // timer so tests' clamped `sleep` never shortens the budget).
     const loadWaitMs = Math.min(timeoutMs, 10000);
     let timedOut = false;
     if (!loadFired) {
-      const winner = await Promise.race([
-        loadPromise.then(() => 'loaded'),
-        sleep(loadWaitMs).then(() => 'timeout'),
-      ]);
-      if (winner === 'timeout') timedOut = true;
+      const winner = await withWallClockTimeout(loadPromise, loadWaitMs, () => 'timeout');
+      if (winner !== 'loaded' && !loadFired) timedOut = true;
     }
     partial.timedOut = timedOut;
+
+    if (!timedOut && typeof options.waitForExpression === 'string' && options.waitForExpression.trim() !== '') {
+      const expr = options.waitForExpression;
+      const waitDeadline = Date.now() + Math.min(timeoutMs, 20000);
+      let matched = false;
+      while (Date.now() < waitDeadline) {
+        try {
+          const evalRes = await cdp.send('Runtime.evaluate', {
+            expression: `Boolean(${expr})`,
+            returnByValue: true,
+          }, sessionId);
+          if (unwrapEvaluateValue(evalRes) === true) {
+            matched = true;
+            break;
+          }
+        } catch {
+          // Execution context may still be transitioning; retry until deadline.
+        }
+        if (pageErrors.length > 0) break;
+        await sleep(100);
+      }
+      if (!matched) {
+        const waitErr = new Error(`waitForExpression timed out: ${expr.slice(0, 200)}`);
+        waitErr.code = 'WAIT_FOR_EXPRESSION_TIMEOUT';
+        waitErr.partial = {
+          ...partial,
+          timedOut: true,
+          consoleMessages: [...consoleMessages],
+          pageErrors: [...pageErrors],
+          stderrTail: stderrText.slice(-400),
+        };
+        partial.timedOut = true;
+        throw waitErr;
+      }
+    }
+
     if (settleMs > 0) await sleep(settleMs);
+    try { await cdp.send('Page.bringToFront', {}, sessionId); } catch { /* non-fatal */ }
 
     let screenshotBytes = null;
     try {
+      const rafExpression = 'new Promise((r) => { let done = false; const finish = (v) => { if (!done) { done = true; r(v); } }; setTimeout(() => finish("timeout"), 2000); requestAnimationFrame(() => requestAnimationFrame(() => finish("raf"))); })';
       await cdp.send('Runtime.evaluate', {
-        expression: 'new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))',
+        expression: rafExpression,
         awaitPromise: true,
         returnByValue: true,
+        timeout: 4000,
       }, sessionId);
-      const shotRes = await cdp.send('Page.captureScreenshot', { format: 'png', fromSurface: true }, sessionId);
+      const shotRes = await cdp.send('Page.captureScreenshot', {
+        format: 'png',
+        fromSurface: true,
+        captureBeyondViewport: false,
+      }, sessionId);
       screenshotBytes = shotRes && shotRes.data ? new Uint8Array(Buffer.from(shotRes.data, 'base64')) : null;
     } catch (err) {
       // Screenshot failure surfaces through the partial snapshot.
@@ -664,6 +978,13 @@ export async function capturePageInChrome(options, deps = {}) {
     }
     partial.screenshotBytes = screenshotBytes;
 
+    let pageState = null;
+    try {
+      pageState = await evaluateJson(cdp, 'JSON.stringify({ readyState: document.readyState, url: location.href, title: document.title, width: window.innerWidth, height: window.innerHeight, devicePixelRatio: window.devicePixelRatio })', sessionId);
+    } catch {
+      pageState = null;
+    }
+
     return {
       ok: true,
       chromePath: options.chromePath,
@@ -671,7 +992,9 @@ export async function capturePageInChrome(options, deps = {}) {
       chromeArgs,
       url: targetUrl,
       mainFrameId,
+      loaderId: navLoaderId,
       screenshotBytes,
+      pageState,
       consoleMessages,
       pageErrors,
       timedOut,
@@ -726,12 +1049,14 @@ export async function captureOriginalScreenshot(options = {}, deps = {}) {
 
   let server = null;
   let slot = null;
+  let resolvedGameDir = null;
   const fail = (error, partial = {}) => ({
     ok: false,
     // Fail-closed: a failed capture never hands back screenshot bytes for diffing.
     screenshotBytes: null,
     url: partial.url || null,
-    entryFile: partial.entryFile || null,
+    entryFile: partial.entryFile || (resolvedGameDir ? resolveOriginalEntryFileSafe(resolvedGameDir) : null),
+    gameDir: resolvedGameDir,
     chromeVersion: partial.chromeVersion || null,
     consoleMessages: Array.isArray(partial.consoleMessages) ? partial.consoleMessages : [],
     pageErrors: Array.isArray(partial.pageErrors) ? partial.pageErrors : [],
@@ -740,6 +1065,20 @@ export async function captureOriginalScreenshot(options = {}, deps = {}) {
   });
 
   try {
+    if (!opts.url) {
+      const resolvedPaths = resolveGameDirForVisualDiff(opts, gameId);
+      resolvedGameDir = resolvedPaths.gameDir;
+      if (resolvedPaths.gamesRoot && !opts.gameDir) opts.gamesRoot = resolvedPaths.gamesRoot;
+      const hasSite = (opts.existsSync || fs.existsSync)(resolvedGameDir);
+      const entryCandidate = resolveOriginalEntryFileSafe(resolvedGameDir);
+      const hasEntry = entryCandidate ? Boolean((opts.existsSync || fs.existsSync)(entryCandidate)) : false;
+      if (!hasSite || !hasEntry) {
+        return fail(new Error(
+          `original game site not found: ${resolvedGameDir} (pass --game-dir or --games-root; in a Tower worktree pass the main checkout's games/brick-breaker/site)`,
+        ));
+      }
+    }
+
     const env = opts.env || process.env;
     const chromeResolution = resolveChromePath({
       chromePath: opts.chromePath,
@@ -759,7 +1098,7 @@ export async function captureOriginalScreenshot(options = {}, deps = {}) {
       ignoreBrowserLocks: opts.ignoreBrowserLocks === true,
       maxSlots: opts.maxSlots ?? 2,
       slotWaitMs: opts.slotWaitMs ?? 0,
-      owner: 'air-visual-diff-m562',
+      owner: 'air-visual-diff-m577',
     });
     if (!slot.ok) {
       return fail(new Error(`browser-slot-guard-refused: ${slot.reason}`));
@@ -768,9 +1107,7 @@ export async function captureOriginalScreenshot(options = {}, deps = {}) {
     let entryFile = null;
     let url = opts.url || null;
     if (!url) {
-      const gameDir = opts.gameDir
-        ? path.resolve(String(opts.gameDir))
-        : resolveGameSiteDir(gameId, opts);
+      const gameDir = resolvedGameDir;
       entryFile = resolveOriginalEntryFile(gameDir);
       const startServerFn = deps.startOriginalSiteServer || startOriginalSiteServer;
       server = await startServerFn({ gameDir, entryFile });
@@ -780,6 +1117,7 @@ export async function captureOriginalScreenshot(options = {}, deps = {}) {
     const captureFn = deps.captureFn || capturePageInChrome;
     const captured = await captureFn({
       ...opts,
+      gameDir: resolvedGameDir || opts.gameDir,
       chromePath,
       url,
       width,
@@ -801,7 +1139,7 @@ export async function captureOriginalScreenshot(options = {}, deps = {}) {
       failClosedReasons.push('capture returned no result');
     } else {
       if (captured.ok !== true) failClosedReasons.push(`capture not ok: ${captured.error || 'ok !== true'}`);
-      if (partialEvidence.timedOut) failClosedReasons.push('page load timed out');
+      if (partialEvidence.timedOut && captured.ok !== false) failClosedReasons.push('page load timed out');
       if (partialEvidence.pageErrors.length > 0) {
         const first = partialEvidence.pageErrors[0];
         const text = first && typeof first === 'object'
@@ -819,12 +1157,16 @@ export async function captureOriginalScreenshot(options = {}, deps = {}) {
         failClosedReasons.push(`console errors (${disallowedConsoleErrors.length}): ${text.slice(0, 240)}`);
       }
     }
-    const screenshotBytes = captured && captured.ok !== false
+    const hasScreenshotBytes = Boolean(
+      isObjectLike(captured)
       && captured.screenshotBytes instanceof Uint8Array
-      && captured.screenshotBytes.byteLength > 0
+      && captured.screenshotBytes.byteLength > 0,
+    );
+    if (!hasScreenshotBytes) failClosedReasons.push('screenshot missing or empty (fail-closed)');
+    const screenshotBytes = isObjectLike(captured) && captured.ok === true && failClosedReasons.length === 0
+      && hasScreenshotBytes
       ? captured.screenshotBytes
       : null;
-    if (!screenshotBytes) failClosedReasons.push('screenshot missing or empty (fail-closed)');
     if (failClosedReasons.length > 0) {
       return fail(new Error(failClosedReasons.join('; ')), partialEvidence);
     }
@@ -834,7 +1176,9 @@ export async function captureOriginalScreenshot(options = {}, deps = {}) {
       screenshotBytes,
       url,
       entryFile,
+      gameDir: resolvedGameDir,
       chromeVersion: captured.chromeVersion || null,
+      pageState: captured.pageState || null,
       consoleMessages: partialEvidence.consoleMessages,
       pageErrors: partialEvidence.pageErrors,
       timedOut: false,
@@ -892,13 +1236,34 @@ export async function captureAirSampleScreenshot(options = {}, deps = {}) {
       try { fs.rmSync(requestedScreenshotPath, { force: true }); } catch { /* best-effort stale cleanup */ }
     }
   }
-  const result = await runSampleFn({
+  const resolvedPaths = resolveGameDirForVisualDiff(opts, gameId);
+  const runnerOpts = {
     ...opts,
     gameId,
+    ...(resolvedPaths.explicitGameDir || fs.existsSync(resolvedPaths.gameDir)
+      ? { gameDir: resolvedPaths.gameDir }
+      : {}),
+    ...(resolvedPaths.gamesRoot ? { gamesRoot: resolvedPaths.gamesRoot } : {}),
     width: positiveInt(opts.width, DEFAULT_VIEWPORT.width),
     height: positiveInt(opts.height, DEFAULT_VIEWPORT.height),
     dpr: positiveNumber(opts.dpr, DEFAULT_VIEWPORT.dpr),
-  }, deps);
+    systemFonts: opts.systemFonts === true,
+  };
+  let result;
+  try {
+    result = await runSampleFn(runnerOpts, deps);
+  } catch (err) {
+    const code = err && err.exitCode === 2 ? 2 : 1;
+    return {
+      ok: false,
+      exitCode: code,
+      screenshotBytes: null,
+      screenshotPath: requestedScreenshotPath,
+      reportPath: null,
+      report: null,
+      error: `air sample runner threw: ${err && err.message ? err.message : String(err)}`,
+    };
+  }
   const exitCode = result && typeof result.exitCode === 'number' ? result.exitCode : 1;
   const report = result && isObjectLike(result.report) ? result.report : null;
   const reportPass = report ? report.pass === true : false;
@@ -961,8 +1326,12 @@ export function parseCaptureArgs(argv = process.argv.slice(2)) {
   const options = {};
   const positional = [];
   for (let i = 0; i < argv.length; i += 1) {
-    const arg = argv[i];
+    const rawArg = String(argv[i]);
+    const eqIndex = rawArg.indexOf('=');
+    const arg = eqIndex === -1 ? rawArg : rawArg.slice(0, eqIndex);
+    const inline = eqIndex === -1 ? undefined : rawArg.slice(eqIndex + 1);
     const next = () => {
+      if (inline !== undefined && inline !== '') return inline;
       const v = argv[++i];
       if (v === undefined) throw new Error(`missing value for ${arg}`);
       return v;
@@ -979,13 +1348,14 @@ export function parseCaptureArgs(argv = process.argv.slice(2)) {
       case '--dpr': options.dpr = Number(next()); break;
       case '--timeout-ms': options.timeoutMs = Number(next()); break;
       case '--settle-ms': options.settleMs = Number(next()); break;
+      case '--wait-for': options.waitForExpression = next(); break;
       case '--keep-profile': options.keepProfile = true; break;
       case '--ignore-browser-locks': options.ignoreBrowserLocks = true; break;
       case '--help':
       case '-h': options.help = true; break;
       default:
         if (typeof arg === 'string' && arg.startsWith('--')) throw new Error(`unknown argument: ${arg}`);
-        positional.push(arg);
+        positional.push(rawArg);
         break;
     }
   }
@@ -998,15 +1368,16 @@ export function formatCaptureHelp() {
     'Usage: node tools/air-visual-diff/capture.mjs [options]',
     '  --game <id>              Original game id served from games/<id>/site (default: brick-breaker)',
     '  --game-dir <dir>         Explicit original game site directory',
-    '  --games-root <dir>       Games root for --game resolution (default: <audit>/../games)',
+    '  --games-root <dir>       Games root for --game resolution (default: AUDIT_GAMES_ROOT, <audit>/../games, or main checkout games)',
     '  --url <url>              Explicit page URL to capture (overrides --game serving)',
     '  --chrome <path>          Chrome executable (default: $CHROME or platform default)',
     '  --out <file.png>         Screenshot PNG path inside an out/ directory (default: out/air-visual-diff/<game>/original.png; reports/ and non-out paths refused)',
     '  --width <px>             Viewport width (default: 1000)',
     '  --height <px>            Viewport height (default: 900)',
-    '  --dpr <n>              Device pixel ratio (default: 1)',
+    '  --dpr <n>                Device pixel ratio (default: 1)',
     '  --timeout-ms <ms>        Overall capture budget (default: 30000)',
     '  --settle-ms <ms>         Post-load settle wait (default: 1500)',
+    '  --wait-for <js-expr>     Optional JS boolean expression polled after load before screenshot',
     '  --keep-profile           Keep temporary Chrome user-data-dir',
     '  --ignore-browser-locks   Skip .team lock/slot guard (testing only)',
     'Exit codes: 0 = captured, 1 = FAIL (fail-closed), 2 = usage/config refusal.',

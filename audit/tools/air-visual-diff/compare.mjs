@@ -9,6 +9,7 @@
  *     [--top-regions N] [--mask x,y,w,h]... [--no-air]
  *     [--original <png>] [--air <png>] [--out-dir <out/...>]
  *     [--timeout-ms N] [--chrome <path>] [--ignore-browser-locks]
+ *     [--system-fonts] [--fonts-dir <dir>] [--game-dir <dir>] [--games-root <dir>]
  *
  * Modes:
  *   - `--original/--air <png>` (both): offline diff of existing screenshots.
@@ -16,7 +17,20 @@
  *     diff against itself (identical baseline) — useful as a capture smoke.
  *   - default: capture the original page screenshot, run the AIR sample
  *     runner (`tools/air-sample-runner/run-sample.mjs`) for the AIR
- *     screenshot, then diff.
+ *     screenshot, then diff. `--game-dir` (and `--games-root`) resolve one
+ *     shared site directory for both arms; in a Tower worktree whose own
+ *     `../games/<id>/site` is an empty submodule placeholder, the resolver
+ *     locates the main checkout's `games/<id>/site` via git common-dir.
+ *
+ * Fonts: `--system-fonts` (opt-in, forwarded to the sample runner) serves
+ * local system fonts (`Segoe UI`, `Microsoft YaHei`, `Consolas`, etc.) so the
+ * AIR sample gets correct Latin/CJK advances. Without it, default AIR sample
+ * boot has no font manifest and CJK text advances can collapse/overlap.
+ *
+ * `report.pass` means the capture/diff pipeline completed cleanly (exit 0);
+ * `report.summary.identical` (and `summary.diffPixels` / `diffRatio` /
+ * `inkMass`) tells whether pixels actually matched. Reports always set
+ * `windowValid: false` and `perfClaim: false`.
  *
  * Fail-closed capture policy: a comparison passes (`pass: true`, exit 0) only
  * when the original capture returned `ok: true` without timeout, uncaught page
@@ -58,9 +72,9 @@ import {
   captureOriginalScreenshot,
   captureAirSampleScreenshot,
   assertVisualDiffPathAllowed,
-  protectedVisualDiffInputDirs,
   filterDisallowedConsoleErrors,
   canonicalizePathForGuardNative,
+  resolveGameDirForVisualDiff,
   DEFAULT_VIEWPORT,
 } from './capture.mjs';
 import {
@@ -279,22 +293,14 @@ export function assertComparePathsAllowed(options = {}, outPaths = null) {
 export function parseCompareArgs(argv = process.argv.slice(2)) {
   const options = { maskRegions: [] };
   const positional = [];
-  const takeValue = (arg, inline) => {
-    if (inline !== undefined && inline !== '') return inline;
-    const value = argv[parseCompareArgs._i + 1];
-    if (value === undefined) throw new Error(`missing value for ${arg}`);
-    return value;
-  };
   for (let i = 0; i < argv.length; i += 1) {
-    parseCompareArgs._i = i;
     const rawArg = String(argv[i]);
     const eqIndex = rawArg.indexOf('=');
     const arg = eqIndex === -1 ? rawArg : rawArg.slice(0, eqIndex);
     const inline = eqIndex === -1 ? undefined : rawArg.slice(eqIndex + 1);
     const consume = () => {
-      if (inline !== undefined && inline !== '') return inline;
+      if (inline !== undefined) return inline;
       i += 1;
-      parseCompareArgs._i = i;
       const v = argv[i];
       if (v === undefined) throw new Error(`missing value for ${arg}`);
       return v;
@@ -324,6 +330,9 @@ export function parseCompareArgs(argv = process.argv.slice(2)) {
       case '--timeout-ms': options.timeoutMs = consumeNumber(); break;
       case '--settle-ms': options.settleMs = consumeNumber(); break;
       case '--min-frames': options.minFrames = consumeNumber(); break;
+      case '--wait-for': options.waitForExpression = consume(); break;
+      case '--label': options.label = consume(); break;
+      case '--notes': options.notes = consume(); break;
       case '--mask': options.maskRegions.push(consume()); break;
       case '--no-air': options.noAir = true; break;
       case '--keep-profile': options.keepProfile = true; break;
@@ -338,7 +347,6 @@ export function parseCompareArgs(argv = process.argv.slice(2)) {
         break;
     }
   }
-  delete parseCompareArgs._i;
   if (positional.length > 0) options.positional = positional;
   if (options.maskRegions.length === 0) delete options.maskRegions;
   return options;
@@ -348,9 +356,9 @@ export function formatCompareHelp() {
   return [
     'Usage: node tools/air-visual-diff/compare.mjs [options]',
     '  --game <id>              Game id (default: brick-breaker)',
-    '  --game-dir <dir>         Explicit original game site directory',
-    '  --games-root <dir>       Games root for --game resolution (default: <audit>/../games)',
-    '  --url <url>              Explicit original page URL (overrides --game serving)',
+    '  --game-dir <dir>         Explicit game site directory (used by BOTH original capture and AIR sample runner)',
+    '  --games-root <dir>       Games root for --game resolution (default: AUDIT_GAMES_ROOT, <audit>/../games when populated, else main checkout games)',
+    '  --url <url>              Explicit original page URL (overrides --game serving; AIR still uses --game/--game-dir)',
     '  --chrome <path>          Chrome executable (default: $CHROME or platform default)',
     '  --original <png>         Existing original screenshot (offline mode; pair with --air)',
     '  --air <png>              Existing AIR screenshot (offline mode; pair with --original)',
@@ -368,12 +376,16 @@ export function formatCompareHelp() {
     '  --tile-size <px>         Hotspot tile size (default: 128)',
     '  --top-regions <n>        Number of top diff regions kept (default: 8)',
     '  --mask <x,y,w,h>         Masked region (repeatable; masked pixels excluded from diff counts)',
+    '  Note: visual diff is a functional/pixel comparison only (report windowValid=false, perfClaim=false).',
     '  --timeout-ms <ms>        Capture budget (default: 30000)',
     '  --settle-ms <ms>         Post-load settle wait for the original capture (default: 1500)',
     '  --min-frames <n>         AIR sample minimum frames (default: 3)',
+    '  --wait-for <js-expr>     Optional JS boolean expression polled after original load before screenshot',
+    '  --label <text>           Label recorded in report.label',
+    '  --notes <text>           Free-form notes recorded in report.notes',
     '  --keep-profile           Keep temporary Chrome user-data-dir',
     '  --ignore-browser-locks   Skip .team/lock/slot guard (testing only)',
-    '  --system-fonts           Serve local system fonts for the AIR sample (font-metric parity)',
+    '  --system-fonts           Serve local system fonts for the AIR sample (font-metric parity; default off, recommended on for CJK/UI text)',
     '  --fonts-dir <dir>        System fonts directory for --system-fonts',
     'Exit codes: 0 = comparison completed, 1 = FAIL (fail-closed), 2 = usage/config refusal (nothing written).',
   ].join('\n');
@@ -418,27 +430,37 @@ export function evaluateOriginalCapture(captured, consoleErrorAllowlist) {
   if (!isObj) {
     problems.push('capture returned no result');
   } else {
-    if (captured.ok !== true) problems.push(`capture not ok: ${captured.error || 'ok !== true'}`);
-    if (timedOut) problems.push('page load timed out waiting for load event');
-    if (pageErrors.length > 0) {
+    if (captured.ok !== true) {
+      const msg = typeof captured.error === 'string' && captured.error.length > 0 ? captured.error : `ok !== true (${String(captured.ok)})`;
+      problems.push(msg);
+    }
+    if (timedOut && !problems.some((p) => /timed out/i.test(p))) {
+      problems.push('page load timed out waiting for load event');
+    }
+    if (pageErrors.length > 0 && !problems.some((p) => p.includes('page errors'))) {
       problems.push(`page errors (${pageErrors.length}): ${firstItemText(pageErrors[0]).slice(0, 200)}`);
     }
     const disallowed = filterDisallowedConsoleErrors(consoleMessages, consoleErrorAllowlist);
-    if (disallowed.length > 0) {
+    if (disallowed.length > 0 && !problems.some((p) => p.includes('console errors'))) {
       problems.push(`console errors (${disallowed.length}): ${firstItemText(disallowed[0]).slice(0, 200)}`);
+    }
+    const hasBytes = captured.screenshotBytes instanceof Uint8Array && captured.screenshotBytes.byteLength > 0;
+    if (captured.ok === true && !hasBytes) {
+      problems.push('screenshot missing or empty (fail-closed)');
     }
   }
   const bytes = isObj
     && captured.ok === true
+    && problems.length === 0
     && captured.screenshotBytes instanceof Uint8Array
     && captured.screenshotBytes.byteLength > 0
     ? captured.screenshotBytes
     : null;
-  if (!bytes) problems.push('screenshot missing or empty (fail-closed)');
   const meta = {
     ok: isObj && captured.ok === true && problems.length === 0,
     url: isObj ? (captured.url ?? null) : null,
     entryFile: isObj ? (captured.entryFile ?? null) : null,
+    gameDir: isObj ? (captured.gameDir ?? null) : null,
     chromeVersion: isObj ? (captured.chromeVersion ?? null) : null,
     pageErrors,
     consoleMessages,
@@ -464,17 +486,32 @@ export function evaluateAirCapture(airCaptured) {
   if (!isObj) {
     problems.push('capture returned no result');
   } else {
-    if (airCaptured.ok !== true) problems.push(`capture not ok: ${airCaptured.error || 'ok !== true'}`);
+    if (airCaptured.error && typeof airCaptured.error === 'string') {
+      problems.push(airCaptured.error);
+    } else if (airCaptured.ok !== true) {
+      problems.push(`capture not ok: ${airCaptured.ok}`);
+    }
     if (exitCode !== 0) problems.push(`runner exit code ${exitCode}`);
-    if (samplePass !== true) problems.push('sample report pass !== true or report missing');
+    if (samplePass !== true) {
+      problems.push('sample report pass !== true or report missing');
+      const sampleReasons = report && Array.isArray(report.reasons)
+        ? report.reasons.filter((r) => typeof r === 'string' && r.length > 0)
+        : [];
+      if (sampleReasons.length > 0) {
+        problems.push(`sample reasons: ${sampleReasons.slice(0, 3).map((r) => r.slice(0, 200)).join(' | ')}`);
+      }
+    }
   }
   const bytes = isObj
     && airCaptured.ok === true
+    && problems.length === 0
     && airCaptured.screenshotBytes instanceof Uint8Array
     && airCaptured.screenshotBytes.byteLength > 0
     ? airCaptured.screenshotBytes
     : null;
-  if (!bytes) problems.push('screenshot missing or empty (fail-closed)');
+  if (isObj && airCaptured.ok === true && exitCode === 0 && samplePass === true && !bytes) {
+    problems.push('screenshot missing or empty (fail-closed)');
+  }
   const meta = {
     ok: isObj && airCaptured.ok === true && problems.length === 0,
     exitCode,
@@ -565,39 +602,23 @@ export async function runVisualDiffCompare(options = {}, deps = {}) {
     }
   }
 
-  if (!offline && opts.noAir === true) {
-    const captureOriginalFn = deps.captureOriginalFn || captureOriginalScreenshot;
-    const captured = await captureOriginalFn({
-      gameId,
-      gameDir: opts.gameDir,
-      gamesRoot: opts.gamesRoot,
-      url: opts.url,
-      chromePath: opts.chromePath,
-      width,
-      height,
-      dpr,
-      timeoutMs,
-      settleMs,
-      ignoreBrowserLocks: opts.ignoreBrowserLocks === true,
-      env: opts.env,
-      existsSync: opts.existsSync,
-      statSync: opts.statSync,
-      consoleErrorAllowlist,
-    }, deps);
-    const evaluated = evaluateOriginalCapture(captured, consoleErrorAllowlist);
-    captureMeta = { mode: 'capture-original-only', ...evaluated.meta };
-    if (evaluated.problems.length > 0) {
-      reasons.push(`original capture failed: ${evaluated.problems.join('; ')}`);
-    } else {
-      originalBytes = evaluated.bytes;
-      airBytes = evaluated.bytes;
+  if (!offline) {
+    let sharedGameDir = opts.gameDir ? path.resolve(opts.gameDir) : null;
+    let sharedGamesRoot = opts.gamesRoot ? path.resolve(opts.gamesRoot) : null;
+    try {
+      const resolvedPaths = resolveGameDirForVisualDiff(opts, gameId);
+      sharedGameDir = resolvedPaths.gameDir;
+      if (resolvedPaths.gamesRoot) sharedGamesRoot = resolvedPaths.gamesRoot;
+    } catch {
+      // Leave explicit values; capture stages fail closed on invalid paths.
     }
-  } else if (!offline) {
+    const airSystemFonts = opts.systemFonts === true;
+
     const captureOriginalFn = deps.captureOriginalFn || captureOriginalScreenshot;
     const captured = await captureOriginalFn({
       gameId,
-      gameDir: opts.gameDir,
-      gamesRoot: opts.gamesRoot,
+      gameDir: sharedGameDir,
+      gamesRoot: sharedGamesRoot,
       url: opts.url,
       chromePath: opts.chromePath,
       width,
@@ -605,6 +626,7 @@ export async function runVisualDiffCompare(options = {}, deps = {}) {
       dpr,
       timeoutMs,
       settleMs,
+      waitForExpression: opts.waitForExpression,
       ignoreBrowserLocks: opts.ignoreBrowserLocks === true,
       env: opts.env,
       existsSync: opts.existsSync,
@@ -612,40 +634,49 @@ export async function runVisualDiffCompare(options = {}, deps = {}) {
       consoleErrorAllowlist,
     }, deps);
     const evaluated = evaluateOriginalCapture(captured, consoleErrorAllowlist);
-    captureMeta = { mode: 'capture', ...evaluated.meta };
+    const originalMode = opts.noAir === true ? 'capture-original-only' : 'capture';
+    captureMeta = { mode: originalMode, ...evaluated.meta };
     if (evaluated.problems.length > 0) {
       reasons.push(`original capture failed: ${evaluated.problems.join('; ')}`);
     } else {
       originalBytes = evaluated.bytes;
+      if (opts.noAir === true) airBytes = evaluated.bytes;
     }
 
-    const captureAirFn = deps.captureAirFn || captureAirSampleScreenshot;
-    const airCaptured = await captureAirFn({
-      gameId,
-      gameDir: opts.gameDir,
-      gamesRoot: opts.gamesRoot,
-      chromePath: opts.chromePath,
-      width,
-      height,
-      dpr,
-      timeoutMs,
-      minFrames,
-      scriptErrors: opts.scriptErrors,
-      systemFonts: opts.systemFonts === true,
-      fontsDir: opts.fontsDir,
-      ignoreBrowserLocks: opts.ignoreBrowserLocks === true,
-      env: opts.env,
-      existsSync: opts.existsSync,
-      statSync: opts.statSync,
-      reportPath: outPaths.airRunnerReportPath || undefined,
-      screenshotPath: outPaths.airOutPath,
-    }, deps);
-    const evaluatedAir = evaluateAirCapture(airCaptured);
-    airMeta = { mode: 'air-sample-runner', ...evaluatedAir.meta };
-    if (evaluatedAir.problems.length > 0) {
-      reasons.push(`air sample failed: ${evaluatedAir.problems.join('; ')}`);
-    } else {
-      airBytes = evaluatedAir.bytes;
+    if (opts.noAir !== true) {
+      const captureAirFn = deps.captureAirFn || captureAirSampleScreenshot;
+      const airCaptured = await captureAirFn({
+        gameId,
+        gameDir: sharedGameDir,
+        gamesRoot: sharedGamesRoot,
+        chromePath: opts.chromePath,
+        width,
+        height,
+        dpr,
+        timeoutMs,
+        minFrames,
+        scriptErrors: opts.scriptErrors,
+        systemFonts: airSystemFonts,
+        fontsDir: opts.fontsDir,
+        ignoreBrowserLocks: opts.ignoreBrowserLocks === true,
+        env: opts.env,
+        existsSync: opts.existsSync,
+        statSync: opts.statSync,
+        reportPath: outPaths.airRunnerReportPath || undefined,
+        screenshotPath: outPaths.airOutPath,
+      }, deps);
+      const evaluatedAir = evaluateAirCapture(airCaptured);
+      airMeta = {
+        mode: 'air-sample-runner',
+        systemFonts: airSystemFonts,
+        ...(opts.fontsDir ? { fontsDir: String(opts.fontsDir) } : {}),
+        ...evaluatedAir.meta,
+      };
+      if (evaluatedAir.problems.length > 0) {
+        reasons.push(`air sample failed: ${evaluatedAir.problems.join('; ')}`);
+      } else {
+        airBytes = evaluatedAir.bytes;
+      }
     }
   }
 
@@ -742,6 +773,9 @@ if (process.argv[1] && path.resolve(process.argv[1]) === MODULE_PATH) {
       console.log(stableStringify({
         pass: result.report.pass,
         ok: result.report.ok,
+        identical: result.report.summary ? result.report.summary.identical : null,
+        windowValid: result.report.windowValid,
+        perfClaim: result.report.perfClaim,
         exitCode: result.exitCode,
         schema: result.report.schema,
         gameId: result.report.gameId,
