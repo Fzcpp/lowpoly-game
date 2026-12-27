@@ -35,7 +35,13 @@
  *     maxFrames?}` advances the game virtual clock by exactly `frameMs`
  *     per simulated frame and drains the game's rAF queue, independent of
  *     SwiftShader wall render speed; records `framesRun`/`simNowMs`/
- *     `untilMet`) / `preset` (storage seeded
+ *     `untilMet` plus the r2 degradation evidence `scrubbed` (live boots
+ *     cannot scrub the clock — `simNowMs` is then a wall reading),
+ *     `drainedFrames`, `loopPaused`/`loopRestarted`/`driverResynced`;
+ *     pauses the boot host loop during the pump with batched macrotask
+ *     yields so host ticks cannot interleave extra frames; the M938
+ *     frozen-driver lattice resync needs a browser-boot hook and is a
+ *     documented limitation, see step-clock.mjs) / `preset` (storage seeded
  *     before navigation + before game scripts). Step failures never throw the run: they
  *     are recorded per-step and surfaced as the additive `report.steps` /
  *     `report.checkpoints` / `report.stepsPass` fields (`null` when no steps were
@@ -97,6 +103,7 @@ import {
   resolveAdvancePlan,
   STEP_ADVANCE_EXPRESSION,
   STEP_ADVANCE_MAX_FRAMES_CAP,
+  STEP_ADVANCE_YIELD_BATCH,
 } from './step-clock.mjs';
 import {
   resolveChromePath,
@@ -330,6 +337,7 @@ export {
   STEP_ADVANCE_DEFAULT_MAX_FRAMES,
   STEP_ADVANCE_MAX_FRAMES_CAP,
   STEP_ADVANCE_MAX_MS_CAP,
+  STEP_ADVANCE_YIELD_BATCH,
 } from './step-clock.mjs';
 
 function safeStepField(obj, key) {
@@ -731,6 +739,19 @@ export function shapeStepResult(entry = {}) {
     out.simNowMs = Math.round(e.simNowMs);
   }
   if (typeof e.untilMet === 'boolean') out.untilMet = e.untilMet;
+  // M998 r2 additive: degradation/process evidence from the pump. `scrubbed`
+  // distinguishes a virtual-clock scrub from a live (non-virtual) boot where
+  // `simNowMs` is a wall-clock reading and can disagree with the last drain
+  // timestamp; `loopPaused`/`loopRestarted`/`driverResynced` show whether
+  // the host loop was paused around the pump and whether the frozen-driver
+  // resync hook (browser-boot follow-up, see step-clock.mjs) was present.
+  if (typeof e.scrubbed === 'boolean') out.scrubbed = e.scrubbed;
+  if (typeof e.drainedFrames === 'number' && Number.isFinite(e.drainedFrames) && e.drainedFrames >= 0) {
+    out.drainedFrames = Math.trunc(e.drainedFrames);
+  }
+  if (typeof e.loopPaused === 'boolean') out.loopPaused = e.loopPaused;
+  if (typeof e.loopRestarted === 'boolean') out.loopRestarted = e.loopRestarted;
+  if (typeof e.driverResynced === 'boolean') out.driverResynced = e.driverResynced;
   return out;
 }
 
@@ -2353,12 +2374,21 @@ function stepButtonsFor(actionType, button, explicitButtons) {
  * summaries, page throws as `ok:false` records).
  *
  * M998: `advance` steps run `STEP_ADVANCE_EXPRESSION` (plan staged on
- * `window.__airSampleStepAdvance` / `...Until`): the page pump scrubs the
- * boot virtual clock by exactly `frameMs` per frame and drains the game
- * rAF queue, flushing microtasks between frames; the optional `until`
- * predicate sees the same game virtual document/window binding as `eval`
- * and stops the step early (bounded by `maxFrames`, default 600).
- * Results record `framesRun` / `simNowMs` / `untilMet`.
+ * `window.__airSampleStepAdvance` / `...Until`): the page pump pauses the
+ * boot host loop (`boot.stop()`/`boot.start()`), scrubs the boot virtual
+ * clock by exactly `frameMs` per frame and drains the game rAF queue,
+ * flushing microtasks between frames and yielding a bounded 0ms macrotask
+ * only once per `STEP_ADVANCE_YIELD_BATCH` frames (M938 batch precedent),
+ * so host ticks cannot interleave extra drains; the optional `until`
+ * predicate sees the same game virtual document/window binding as `eval`,
+ * must return a synchronous verdict (thenables are reported as
+ * `untilError`, never awaited), and stops the step early (bounded by
+ * `maxFrames`, default 600; `frames: 0` with `until` runs to `maxFrames`).
+ * Results record `framesRun` / `simNowMs` / `untilMet` plus `scrubbed` /
+ * `drainedFrames` / `loopPaused` / `loopRestarted` / `driverResynced`.
+ * Frozen-driver lattice resync after an advance needs a browser-boot
+ * hook (`boot.resyncFrozenDriver`, absent today) — documented limitation
+ * in step-clock.mjs, tracked as a follow-up finding.
  */
 export async function executeRunnerSteps(ctx = {}, sanitizedSteps = [], startedAt) {
   const c = isObjectLike(ctx) ? ctx : {};
@@ -2635,9 +2665,15 @@ export async function executeRunnerSteps(ctx = {}, sanitizedSteps = [], startedA
       } else if (step.type === 'advance') {
         // M998: deterministic virtual-clock frame pump. The plan resolves
         // frames/frameMs/ms/maxFrames/until (see step-clock.mjs); the page
-        // expression scrubs `boot.setVirtualTime(start + (i+1)*frameMs)` and
-        // drains `boot.frameQueue` per frame, so game `update(dt)` sees
-        // exactly `frameMs` regardless of SwiftShader wall speed.
+        // expression pauses the boot host loop, scrubs
+        // `boot.setVirtualTime(start + (i+1)*frameMs)` and drains
+        // `boot.frameQueue` per frame, so game `update(dt)` sees exactly
+        // `frameMs` regardless of SwiftShader wall speed. Surfaced results
+        // also carry the r2 pump evidence (`scrubbed`/`drainedFrames`/
+        // `loopPaused`/`loopRestarted`/`driverResynced`) so a live boot
+        // (clock not scrubbed, `simNowMs` a wall reading) is visible to
+        // consumers instead of silent. `frames: 0` + `until` (no nominal
+        // duration) runs to `maxFrames` — pinned by the m998 wiring tests.
         const plan = resolveAdvancePlan(step);
         const budget = plan.until !== null
           ? Math.min(Math.max(plan.frames, 0) > 0 ? plan.frames : plan.maxFrames, plan.maxFrames)
@@ -2647,7 +2683,7 @@ export async function executeRunnerSteps(ctx = {}, sanitizedSteps = [], startedA
         let advError = null;
         try {
           await cdp.send('Runtime.evaluate', {
-            expression: `window.__airSampleStepAdvance = ${JSON.stringify({ frames: plan.frames, frameMs: plan.frameMs, ms: plan.ms, maxFrames: plan.maxFrames, budget: cappedBudget })};`,
+            expression: `window.__airSampleStepAdvance = ${JSON.stringify({ frames: plan.frames, frameMs: plan.frameMs, ms: plan.ms, maxFrames: plan.maxFrames, budget: cappedBudget, yieldBatch: STEP_ADVANCE_YIELD_BATCH })};`,
             returnByValue: true,
           }, sessionId);
           await cdp.send('Runtime.evaluate', {
@@ -2685,16 +2721,24 @@ export async function executeRunnerSteps(ctx = {}, sanitizedSteps = [], startedA
         const untilMet = advValue.untilMet === true;
         const untilError = typeof advValue.untilError === 'string' && advValue.untilError.length > 0
           ? advValue.untilError : null;
+        const scrubbed = advValue.scrubbed === true;
+        const drainedFrames = typeof advValue.drainedFrames === 'number' && Number.isFinite(advValue.drainedFrames) && advValue.drainedFrames >= 0
+          ? Math.trunc(advValue.drainedFrames) : 0;
+        const loopPaused = advValue.loopPaused === true;
+        const loopRestarted = advValue.loopRestarted === true;
+        const driverResynced = advValue.driverResynced === true;
+        const evidence = { scrubbed, drainedFrames, loopPaused, loopRestarted, driverResynced };
         const detail = `advanced ${framesRun} frame(s) x ${plan.frameMs}ms`
-          + (untilMet ? ' (until met)' : '');
+          + (untilMet ? ' (until met)' : '')
+          + (scrubbed ? '' : ' (clock not scrubbed)');
         if (advValue.ok === true) {
           finishStep(index, 'advance', true, {
-            detail, framesRun, simNowMs, untilMet, elapsedMs: elapsed(),
+            detail, framesRun, simNowMs, untilMet, ...evidence, elapsedMs: elapsed(),
           });
         } else {
           finishStep(index, 'advance', false, {
             error: untilError || (typeof advValue.error === 'string' ? advValue.error : 'advance pump failed'),
-            detail, framesRun, simNowMs, untilMet, elapsedMs: elapsed(),
+            detail, framesRun, simNowMs, untilMet, ...evidence, elapsedMs: elapsed(),
           });
         }
       } else {

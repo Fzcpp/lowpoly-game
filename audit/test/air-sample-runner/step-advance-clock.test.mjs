@@ -64,6 +64,15 @@ function createMockPage({ seed = 0, clampDtMs = 50 } = {}) {
       now = ts;
       return { timestamp: now };
     },
+    // M998 r2: the pump pauses/restarts the host loop around the run and
+    // must never present (render) itself — a presenting render would drain
+    // the pending registration again and break the exact frame count.
+    stopCalls: 0,
+    startCalls: 0,
+    renderCalls: 0,
+    stop() { boot.stopCalls += 1; return true; },
+    start() { boot.startCalls += 1; return boot; },
+    render() { boot.renderCalls += 1; },
     frameQueue,
     window: null,
     webhost: null,
@@ -198,6 +207,16 @@ test('m998 pump: exact frame count, monotonic virtual time, exact frameMs dt per
   assert.equal(result.framesRun, 60);
   assert.equal(result.untilMet, false);
   assert.equal(result.scrubbed, true);
+  // r2: the host loop is paused for the pump and restarted exactly once;
+  // the pump itself never presents (renderCalls stays 0).
+  assert.equal(result.loopPaused, true);
+  assert.equal(result.loopRestarted, true);
+  assert.equal(result.driverResynced, false, 'mock boot exposes no frozen-driver resync hook');
+  assert.equal(result.yields, 4, 'one batched 0ms yield per 12 frames (12/24/36/48 of 60)');
+  const { boot: mockBoot } = { boot: win.__airSampleBoot };
+  assert.equal(mockBoot.stopCalls, 1);
+  assert.equal(mockBoot.startCalls, 1);
+  assert.equal(mockBoot.renderCalls, 0, 'pump never calls boot.render (that would drain an extra frame)');
   assert.equal(result.drainedFrames, 60, 'one game rAF tick per simulated frame');
   assert.equal(game.updates.length, 60);
   // Virtual time advanced by exactly frames * frameMs from the seed.
@@ -282,6 +301,9 @@ test('m998 pump: zero budget is a no-op success; game rAF re-registration surviv
   const { win, game, frameQueue } = createMockPage({ seed: 42 });
   const zero = await runPumpExpression(win, { frameMs: 16, budget: 0 }, null);
   assert.equal(zero.ok, true);
+  assert.equal(zero.loopPaused, true, 'loop is paused even for a zero pump');
+  assert.equal(zero.loopRestarted, true, 'and restarted exactly once');
+  assert.equal(zero.yields, 0);
   assert.equal(zero.framesRun, 0);
   assert.equal(game.updates.length, 0);
   assert.equal(frameQueue.size(), 1, 'pending game registration untouched by a zero pump');
@@ -289,6 +311,93 @@ test('m998 pump: zero budget is a no-op success; game rAF re-registration surviv
   assert.equal(after.framesRun, 3);
   assert.equal(frameQueue.size(), 1, 'game loop re-registered each drained frame');
   assert.deepEqual(game.updates.map((u) => u.ts), [58, 74, 90]);
+});
+
+test('m998 pump r2: host loop ticks interleaved at yields cannot add frames (paused loop + batched yields)', async () => {
+  // Faithful reproduction of the r1 P1-1 hazard: a host loop that, whenever
+  // the pump yields a macrotask, fires a tick that renders by draining the
+  // same frame queue at the boot clock clamp floor. With the loop paused
+  // (boot.stop) and yields batched every 12 frames, a 30-frame budget must
+  // produce exactly 30 game updates with strictly increasing timestamps —
+  // the r1 pump produced 45 with duplicated dt=0 timestamps here.
+  const { win, boot, game } = createMockPage({ seed: 0 });
+  win.setTimeout = (cb, ms) => new Promise((resolve) => {
+    setTimeout(() => {
+      // Host tick opportunity at every pump yield: if the loop were live it
+      // would synchronously drain the queue here at the clamped instant.
+      if (boot.loopLive === true) hostTick();
+      cb();
+      resolve();
+    }, 0);
+  });
+  let loopLive = true;
+  let extraTicks = 0;
+  boot.loopLive = true;
+  boot.stop = () => { boot.loopLive = false; loopLive = false; return true; };
+  boot.start = () => { boot.loopLive = true; loopLive = true; return boot; };
+  boot.render = () => { extraTicks += 1; boot.frameQueue.drain(boot.now()); };
+  function hostTick() { boot.render(); }
+  void loopLive;
+
+  const result = await runPumpExpression(win, { frameMs: 16, budget: 30, yieldBatch: 12 }, null);
+  assert.equal(result.ok, true);
+  assert.equal(result.loopPaused, true);
+  assert.equal(result.loopRestarted, true);
+  assert.equal(result.yields, 2, 'macrotask yields only at frames 12 and 24');
+  assert.equal(result.framesRun, 30);
+  assert.equal(game.updates.length, 30, 'exactly the budget — no interleaved host drains');
+  assert.equal(extraTicks, 0, 'paused host loop never rendered during the pump');
+  assert.equal(boot.loopLive, true, 'host loop live again after the pump');
+  for (let i = 1; i < game.updates.length; i += 1) {
+    assert.equal(game.updates[i].ts - game.updates[i - 1].ts, 16, `exact 16ms step at ${i} — no duplicated dt=0 ticks`);
+  }
+});
+
+test('m998 pump r2: batched yields — macrotask count grows with batches, not frames', async () => {
+  const { win } = createMockPage({ seed: 0 });
+  let macrotasks = 0;
+  win.setTimeout = (cb) => new Promise((resolve) => {
+    macrotasks += 1;
+    setTimeout(() => { cb(); resolve(); }, 0);
+  });
+  const result = await runPumpExpression(win, { frameMs: 16, budget: 100, yieldBatch: 12 }, null);
+  assert.equal(result.framesRun, 100);
+  assert.equal(result.yields, 8, 'floor((100-1)/12) batched yields');
+  assert.ok(macrotasks <= 8, `macrotasks=${macrotasks} — not one 0ms timer per frame`);
+});
+
+test('m998 pump r2: async until verdict stops at frame 1 as untilError (never awaited)', async () => {
+  const page = createMockPage({ seed: 0 });
+  const result = await runPumpExpression(
+    page.win,
+    { frameMs: 16, budget: 10 },
+    '(async () => true)()',
+  );
+  assert.equal(result.ok, false);
+  assert.match(result.untilError, /synchronous/);
+  assert.equal(result.framesRun, 1, 'thenable verdict aborts immediately instead of hanging to budget/CDP timeout');
+  assert.equal(result.untilMet, false);
+  assert.equal(result.loopRestarted, true, 'loop still restarted on the error path');
+});
+
+test('m998 pump r2: boot without stop/start degrades to batched-yield defence only', async () => {
+  const { win, boot, game } = createMockPage({ seed: 0 });
+  delete boot.stop;
+  delete boot.start;
+  const result = await runPumpExpression(win, { frameMs: 16, budget: 5, yieldBatch: 12 }, null);
+  assert.equal(result.loopPaused, false);
+  assert.equal(result.loopRestarted, false);
+  assert.equal(result.framesRun, 5);
+  assert.equal(game.updates.length, 5, 'exact count still holds via microtask-only stretches');
+});
+
+test('m998 pump r2: frozen-driver resync hook is called with the final instant when exposed', async () => {
+  const { win, boot } = createMockPage({ seed: 100 });
+  const resyncCalls = [];
+  boot.resyncFrozenDriver = (nowMs) => { resyncCalls.push(nowMs); };
+  const result = await runPumpExpression(win, { frameMs: 16, budget: 5 }, null);
+  assert.equal(result.driverResynced, true);
+  assert.deepEqual(resyncCalls, [180], 'hook receives the pump-end instant (100 + 5*16)');
 });
 
 // ---------------------------------------------------------------------------
@@ -373,6 +482,12 @@ test('m998 wiring: executeRunnerSteps pumps exact frames and records framesRun/s
   assert.equal(out.steps[0].type, 'advance');
   assert.equal(out.steps[0].framesRun, 60);
   assert.equal(out.steps[0].untilMet, false);
+  // r2 evidence surfaced additively by the runner.
+  assert.equal(out.steps[0].scrubbed, true);
+  assert.equal(out.steps[0].drainedFrames, 60);
+  assert.equal(out.steps[0].loopPaused, true);
+  assert.equal(out.steps[0].loopRestarted, true);
+  assert.equal(out.steps[0].driverResynced, false);
   assert.ok(Math.abs(out.steps[0].simNowMs - 60 * 16.6666667) < 1, String(out.steps[0].simNowMs));
   // Second step: from ~1000ms, budget 10 frames (160ms) but until fires when
   // hop reaches 4 — already true at frame 1 (clock ~1016ms, hop 10)... the
@@ -423,17 +538,64 @@ test('m998 wiring: throwing until and CDP failures record ok:false with evidence
   assert.equal(out.stepsPass, false);
 });
 
+test('m998 wiring r2: frames:0 + until runs to maxFrames (pinned semantics)', async () => {
+  // No nominal duration + predicate => the predicate (or the maxFrames cap,
+  // default 600) bounds the run. A never-true predicate with frames:0 must
+  // run exactly maxFrames; an explicit maxFrames caps it lower.
+  const page = createMockPage({ seed: 0 });
+  const cdp = createAdvanceFakeCdp(page);
+  const out = await executeRunnerSteps({
+    cdp, sessionId: 's1', width: 1000, height: 900, outDir: '/tmp/out',
+    sleep: () => Promise.resolve(),
+  }, sanitizeSteps([
+    { type: 'advance', frames: 0, frameMs: 16, maxFrames: 25, until: 'false' },
+  ]));
+  assert.equal(out.steps[0].ok, true, JSON.stringify(out.steps));
+  assert.equal(out.steps[0].framesRun, 25, 'frames:0 + until is bounded by maxFrames, not by frames');
+  assert.equal(out.steps[0].untilMet, false);
+
+  const plan = resolveAdvancePlan({ frames: 0, until: 'false' });
+  assert.equal(plan.frames, 0);
+  assert.equal(plan.maxFrames, STEP_ADVANCE_DEFAULT_MAX_FRAMES, 'default cap 600 applies when maxFrames omitted');
+});
+
+test('m998 wiring r2: live boot evidence — scrubbed:false surfaces and detail says clock not scrubbed', async () => {
+  const page = createMockPage({ seed: 0 });
+  delete page.boot.setVirtualTime;
+  const cdp = createAdvanceFakeCdp(page);
+  const out = await executeRunnerSteps({
+    cdp, sessionId: 's1', width: 1000, height: 900, outDir: '/tmp/out',
+    sleep: () => Promise.resolve(),
+  }, sanitizeSteps([{ type: 'advance', frames: 5, frameMs: 16 }]));
+  assert.equal(out.steps[0].ok, true, JSON.stringify(out.steps));
+  assert.equal(out.steps[0].scrubbed, false, 'consumers can tell the clock was not scrubbed (simNowMs is a wall reading)');
+  assert.match(out.steps[0].detail, /clock not scrubbed/);
+  assert.equal(out.steps[0].framesRun, 5);
+});
+
 test('m998 wiring: shapeStepResult carries advance evidence additively and junk-safe', () => {
   const shaped = shapeStepResult({
     index: 2, type: 'advance', ok: true, framesRun: 60.9, simNowMs: 1000.4, untilMet: true, elapsedMs: 12,
+    scrubbed: false, drainedFrames: 60.9, loopPaused: true, loopRestarted: true, driverResynced: true,
   });
   assert.equal(shaped.framesRun, 60);
   assert.equal(shaped.simNowMs, 1000);
   assert.equal(shaped.untilMet, true);
+  assert.equal(shaped.scrubbed, false);
+  assert.equal(shaped.drainedFrames, 60);
+  assert.equal(shaped.loopPaused, true);
+  assert.equal(shaped.loopRestarted, true);
+  assert.equal(shaped.driverResynced, true);
   const junk = shapeStepResult({
     index: 0, type: 'wait', ok: true, framesRun: Number.NaN, simNowMs: 'soon', untilMet: 'yes',
+    scrubbed: 'yes', drainedFrames: -1, loopPaused: 1, loopRestarted: null, driverResynced: 'true',
   });
   assert.equal('framesRun' in junk, false);
   assert.equal('simNowMs' in junk, false);
   assert.equal('untilMet' in junk, false);
+  assert.equal('scrubbed' in junk, false);
+  assert.equal('drainedFrames' in junk, false);
+  assert.equal('loopPaused' in junk, false);
+  assert.equal('loopRestarted' in junk, false);
+  assert.equal('driverResynced' in junk, false);
 });
