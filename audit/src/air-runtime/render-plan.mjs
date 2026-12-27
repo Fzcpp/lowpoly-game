@@ -132,10 +132,17 @@
  *     pseudo-keyed record, keys that are not `::before` / `::after` (e.g. `::placeholder`, `::marker`
  *     entries of a broader pseudo dictionary) are skipped individually; recognized entries still paint;
  *   - one descriptor record;
- *   - a per-origin resolver function `(originNode)` returning any of the above (it is called once for each
- *     visited element; returned descriptors default their origin to that element, while an explicit
- *     `originNode` — node object or integer nodeId — is honored and painted at its own origin, so a
- *     resolver may return a batch for other elements at any visited node).
+ *   - a resolver function `(originNode)` returning any of the above. Resolver output is collected in a
+ *     pre-pass over the visited elements (text nodes, `display: none` subtrees and depth beyond the plan
+ *     limit are skipped; each visited element is queried once, in paint order) before the paint walk, so
+ *     returned descriptors default their origin to that element when no explicit `originNode` is present,
+ *     while an explicit `originNode` — node object or integer nodeId — is honored and painted at its own
+ *     origin in its natural paint position. Descriptors may therefore target descendants, ancestors or
+ *     earlier siblings regardless of which visited element returned them. Resolver output is
+ *     deduplicated per resolved origin + pseudo (object and matching integer nodeId forms count as the
+ *     same origin); the first descriptor returned for an origin's `::before` or `::after` wins and later
+ *     returns of the same pseudo are ignored, so returning one shared/precomputed
+ *     `preparePseudoElements` batch from every call paints each descriptor exactly once.
  * Descriptors for one origin may mix node-object and integer-nodeId `originNode` forms; both forms are
  * merged per origin and sorted by `(order, input position)`.
  * Descriptor record contract:
@@ -2529,7 +2536,7 @@ export function buildRenderPlan(input = {}) {
     appendPseudoValue(pseudoInput, null, null, initialPseudoEntries);
     registerPseudoEntries(initialPseudoEntries);
   }
-  let pseudoInputActive = pseudoResolver !== null || pseudoByNode.size > 0 || pseudoByNodeId.size > 0;
+  const pseudoInputActive = pseudoResolver !== null || pseudoByNode.size > 0 || pseudoByNodeId.size > 0;
 
   const items = [];
   const boxes = [];
@@ -2786,31 +2793,67 @@ export function buildRenderPlan(input = {}) {
     return { beforeList, afterList, id };
   }
 
-  function pseudoBucketsFor(node) {
-    const merged = mergedPseudoBuckets(node);
-    const beforeList = merged.beforeList;
-    const afterList = merged.afterList;
-    if (pseudoResolver) {
+  // Resolver output is collected once per visited element before the paint walk, so descriptors may
+  // target descendants as well as already-visited origins (ancestors / earlier siblings) and still
+  // paint at their own origin in its natural paint position. Deduplicated per resolved origin + pseudo:
+  // shared/precomputed batches returned on multiple visits register each descriptor once, and the first
+  // descriptor returned for an origin's ::before / ::after wins over later duplicates (object originNode
+  // and its matching integer nodeId count as the same origin).
+  function collectResolverPseudoEntries(rootNode) {
+    const seenByOrigin = new Map();
+    const stack = [{ node: rootNode, depth: 0 }];
+    while (stack.length > 0) {
+      const frame = stack.pop();
+      const node = frame.node;
+      if (!node || typeof node !== 'object') continue;
+      if (frame.depth > MAX_DEPTH) continue;
+      if (isTextNode(node)) continue;
+      getRawStyle(node);
+      const style = getStyle(node);
+      if (style.display === DISPLAY.NONE) continue;
       const produced = pseudoResolver(node);
       if (produced !== null && produced !== undefined) {
         const fresh = [];
         appendPseudoValue(produced, node, null, fresh);
-        // Resolver-produced entries register globally by their resolved origin: descriptors without an
-        // explicit originNode default to the queried node, while an explicit originNode (node object or
-        // integer nodeId) is honored and visited under its own origin instead of being filtered out.
+        const queriedId = nodeIdOf(node);
         for (const entry of fresh) {
-          const isHere = entry.originNode === node
-            || (typeof entry.originNode === 'number' && entry.originNode === merged.id);
-          if (isHere) {
+          let origin = entry.originNode;
+          if (origin === node || (typeof origin === 'number' && queriedId >= 0 && origin === queriedId)) {
             entry.originNode = node;
-            (entry.pseudo === PSEUDO_BEFORE ? beforeList : afterList).push(entry);
-          } else {
-            registerPseudoEntries([entry]);
+            origin = node;
           }
+          let originKey;
+          if (origin && typeof origin === 'object') {
+            const originId = nodeIdOf(origin);
+            originKey = originId >= 0 ? `id:${originId}` : origin;
+          } else if (typeof origin === 'number' && Number.isInteger(origin) && origin >= 0) {
+            originKey = `id:${origin}`;
+          } else {
+            continue;
+          }
+          let seen = seenByOrigin.get(originKey);
+          if (!seen) {
+            seen = new Set();
+            seenByOrigin.set(originKey, seen);
+          }
+          if (seen.has(entry.pseudo)) continue;
+          seen.add(entry.pseudo);
+          registerPseudoEntries([entry]);
         }
-        pseudoInputActive = true;
+      }
+      const children = childrenOf(node);
+      if (children.length === 0) continue;
+      const ordered = classifyChildren(children, getStyle);
+      for (let i = ordered.length - 1; i >= 0; i--) {
+        stack.push({ node: ordered[i], depth: frame.depth + 1 });
       }
     }
+  }
+
+  function pseudoBucketsFor(node) {
+    const merged = mergedPseudoBuckets(node);
+    const beforeList = merged.beforeList;
+    const afterList = merged.afterList;
     if ((beforeList.length === 0) && (afterList.length === 0)) return null;
     const resolvedBefore = beforeList.map((entry) => (typeof entry.originNode === 'number'
       ? { ...entry, originNode: node, styleReady: false, normalizedStyle: null }
@@ -3469,6 +3512,8 @@ export function buildRenderPlan(input = {}) {
       else visit(entry.child, childCtx);
     }
   }
+
+  if (pseudoResolver) collectResolverPseudoEntries(root);
 
   visit(root, {
     clip: null,

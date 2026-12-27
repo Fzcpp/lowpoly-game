@@ -1602,3 +1602,148 @@ test('runtime forwards deps.pseudoElements to the render plan and leaves absent 
   assert.deepEqual(keyed.drawn[0].items[1].rect, [2, 3, 8, 8]);
   assert.equal(keyed.drawn[0].items[2].text, 'P');
 });
+
+test('P2-1: a shared resolver batch paints each descriptor once per origin and pseudo', () => {
+  const c1 = el('div', { nodeId: 12 });
+  const c2 = el('div', { nodeId: 13 });
+  const card = el('div', { nodeId: 11, children: [c1, c2] });
+  const root = el('div', { nodeId: 10, children: [card] });
+  const nodes = [root, card, c1, c2];
+  const rects = new Map(nodes.map((node, i) => [node, { x: i * 10, y: 0, w: 20, h: 20 }]));
+  const styles = new Map(nodes.map((node) => [node, { bgColor: [0.2, 0.2, 0.2, 1] }]));
+  const base = {
+    root,
+    styleOf: (node) => styles.get(node) || null,
+    layoutOf: (node) => rects.get(node) || null,
+    viewport: { width: 120, height: 60 },
+  };
+  const prepared = preparePseudoElements(root, {
+    getPseudoStyle: (node, pseudo) => ({
+      bgColor: pseudo === '::before' ? [1, 0, 0, 1] : [0, 0, 1, 1],
+    }),
+  });
+  assert.equal(prepared.length, 8);
+  const staticPlan = buildRenderPlan({ ...base, pseudoElements: prepared });
+  let calls = 0;
+  const resolverPlan = buildRenderPlan({
+    ...base,
+    pseudoElements: () => {
+      calls += 1;
+      return prepared;
+    },
+  });
+  assert.equal(calls, 4, 'resolver is queried once per visited element');
+  assert.equal(JSON.stringify(resolverPlan), JSON.stringify(staticPlan), 'shared batch returned on every visit equals the static batch');
+  const pseudoItems = resolverPlan.items.filter((item) => item.pseudo);
+  assert.equal(pseudoItems.length, 8, 'each of the eight descriptors paints once');
+  const perKey = new Map();
+  for (const item of pseudoItems) {
+    const key = `${item.nodeId}:${item.pseudo}`;
+    perKey.set(key, (perKey.get(key) || 0) + 1);
+  }
+  assert.equal(perKey.size, 8);
+  for (const count of perKey.values()) assert.equal(count, 1);
+
+  const clonedPlan = buildRenderPlan({
+    ...base,
+    pseudoElements: () => prepared.map((descriptor) => ({ ...descriptor })),
+  });
+  assert.equal(JSON.stringify(clonedPlan), JSON.stringify(staticPlan), 'fresh copies of the same batch on every visit also paint once per origin + pseudo');
+
+  const preparedBefore = preparePseudoElements(root, {
+    getPseudoStyle: (node, pseudo) => (pseudo === '::before' ? { bgColor: [1, 0, 0, 1] } : null),
+  });
+  const mixedPlan = buildRenderPlan({
+    ...base,
+    pseudoElements: (node) => (node === c1
+      ? [...preparedBefore, { originNode: node, pseudo: '::after', style: { bgColor: [0, 1, 0, 1] }, layoutBox: tinyBox(3, 3, 4, 4) }]
+      : preparedBefore),
+  });
+  const mixedItems = mixedPlan.items.filter((item) => item.pseudo);
+  assert.equal(mixedItems.length, 5, 'shared batch plus a per-node extra paints once each');
+  const c1After = mixedItems.filter((item) => item.nodeId === c1.nodeId && item.pseudo === '::after');
+  assert.equal(c1After.length, 1);
+  assert.deepEqual(c1After[0].color, [0, 1, 0, 1]);
+});
+
+test('P2-1: shared batch returned across a 200-element tree stays linear (one item per descriptor)', () => {
+  const nodes = [];
+  for (let i = 0; i < 200; i++) nodes.push(el('div', { nodeId: 1000 + i }));
+  for (let i = 1; i < nodes.length; i++) append(nodes[i - 1], nodes[i]);
+  const root = nodes[0];
+  const rects = new Map(nodes.map((node, i) => [node, { x: i, y: 0, w: 8, h: 8 }]));
+  const styles = new Map(nodes.map((node) => [node, { bgColor: [0.2, 0.2, 0.2, 1] }]));
+  const prepared = preparePseudoElements(root, {
+    getPseudoStyle: (node, pseudo) => (pseudo === '::before' ? { bgColor: [1, 0, 0, 1] } : null),
+  });
+  assert.equal(prepared.length, 200);
+  let calls = 0;
+  const plan = buildRenderPlan({
+    root,
+    styleOf: (node) => styles.get(node) || null,
+    layoutOf: (node) => rects.get(node) || null,
+    viewport: { width: 300, height: 40 },
+    pseudoElements: () => {
+      calls += 1;
+      return prepared;
+    },
+  });
+  assert.equal(calls, 200);
+  const pseudoItems = plan.items.filter((item) => item.pseudo);
+  assert.equal(pseudoItems.length, 200, 'no quadratic duplicate registration across the tree');
+  assert.equal(new Set(pseudoItems.map((item) => item.nodeId)).size, 200);
+  assert.equal(new Set(pseudoItems.map((item) => item.pseudo)).size, 1);
+});
+
+test('P2-2: resolver descriptors for already-visited origins paint once at that origin in paint order', () => {
+  const { card, c1, c2, styleOf, layoutOf } = orderScene();
+  const base = { root: card, styleOf, layoutOf, viewport: DEFAULT_VP };
+  const ancestorPlan = buildRenderPlan({
+    ...base,
+    pseudoElements: (node) => (node === c1
+      ? [{ originNode: card, pseudo: '::before', style: { bgColor: [1, 0, 0, 1] }, layoutBox: tinyBox(2, 3, 4, 5) }]
+      : null),
+  });
+  const ancestorItems = ancestorPlan.items.filter((item) => item.pseudo);
+  assert.equal(ancestorItems.length, 1, 'descriptor returned by a child for its ancestor paints once');
+  assert.equal(ancestorItems[0].nodeId, card.nodeId);
+  assert.equal(ancestorItems[0].pseudo, '::before');
+  assert.deepEqual(ancestorItems[0].rect, [2, 3, 4, 5]);
+  assert.deepEqual(ancestorItems[0].color, [1, 0, 0, 1]);
+  const cardBoxIndex = ancestorPlan.items.findIndex((item) => item.nodeId === card.nodeId && item.role === 'background');
+  const pseudoIndex = ancestorPlan.items.indexOf(ancestorItems[0]);
+  const c1BoxIndex = ancestorPlan.items.findIndex((item) => item.nodeId === c1.nodeId && item.role === 'background');
+  assert.ok(cardBoxIndex >= 0 && pseudoIndex > cardBoxIndex, 'ancestor ::before paints after the origin box');
+  assert.ok(c1BoxIndex > pseudoIndex, 'ancestor ::before paints before the origin children');
+
+  const siblingPlan = buildRenderPlan({
+    ...base,
+    pseudoElements: (node) => (node === c2
+      ? [{ originNode: c1, pseudo: '::after', style: { bgColor: [0, 1, 0, 1] }, layoutBox: tinyBox(6, 6, 3, 3) }]
+      : null),
+  });
+  const siblingItems = siblingPlan.items.filter((item) => item.pseudo);
+  assert.equal(siblingItems.length, 1, 'descriptor returned by a later sibling paints once on the earlier sibling');
+  assert.equal(siblingItems[0].nodeId, c1.nodeId);
+  assert.equal(siblingItems[0].pseudo, '::after');
+
+  const dedupeBuild = () => buildRenderPlan({
+    ...base,
+    pseudoElements: (node) => {
+      if (node === card) {
+        return [{ originNode: c1.nodeId, pseudo: '::before', style: { bgColor: [1, 0, 0, 1] }, layoutBox: tinyBox(0, 0, 4, 4) }];
+      }
+      if (node === c1) {
+        return [{ pseudo: '::before', style: { bgColor: [0, 0, 1, 1] }, layoutBox: tinyBox(1, 1, 4, 4) }];
+      }
+      return null;
+    },
+  });
+  const deduped = dedupeBuild();
+  const dedupedItems = deduped.items.filter((item) => item.pseudo);
+  assert.equal(dedupedItems.length, 1, 'own call returning the same origin + pseudo does not duplicate');
+  assert.equal(dedupedItems[0].nodeId, c1.nodeId);
+  assert.equal(dedupedItems[0].pseudo, '::before');
+  assert.deepEqual(dedupedItems[0].color, [1, 0, 0, 1], 'first registration (ancestor batch) wins deterministically');
+  assert.equal(JSON.stringify(dedupeBuild()), JSON.stringify(deduped), 'repeated builds reproduce identical output');
+});
