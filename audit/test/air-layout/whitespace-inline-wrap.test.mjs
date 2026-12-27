@@ -436,6 +436,88 @@ test('inline wrap after inline sibling: host multi-line lines 2..N anchor at con
   assert.equal(res.nodes.get(root).h, 50);
 });
 
+function rectsOverlap(a, b) {
+  return a[0] < b[0] + b[2] && b[0] < a[0] + a[2] && a[1] < b[1] + b[3] && b[1] < a[1] + a[3];
+}
+
+test('tall inline-block: wrapped lines 2..N start below the item (fallback, 30x40)', () => {
+  const ib = el({ display: 'inline-block', width: 30, height: 40 });
+  const t = text('aa bbbbbbbbbbbbbbbbb');
+  const root = el({ width: 100 }, [ib, t]);
+  const res = layout(root, { measureTextRun: charMeasurer(10, 20) });
+  assert.deepEqual(rect(res, ib), [0, 0, 30, 40]);
+  const tb = res.nodes.get(t);
+  assert.deepEqual([tb.x, tb.y, tb.w, tb.h], [30, 0, 100, 80]);
+  assert.deepEqual(tb.lines, [
+    { x: 30, y: 0, w: 20, h: 20 },
+    { x: 0, y: 40, w: 100, h: 20 },
+    { x: 0, y: 60, w: 70, h: 20 },
+  ]);
+  const ibR = rect(res, ib);
+  for (const line of tb.lines) {
+    assert.ok(!rectsOverlap([line.x, line.y, line.w, line.h], ibR), `line ${JSON.stringify(line)} must not overlap the inline-block`);
+    assert.ok(line.x >= 0 && line.x + line.w <= 100, `line ${JSON.stringify(line)} must fit in 100px container`);
+  }
+  assert.ok(tb.lines[1].y >= 40, 'wrapped line 2 must start at or below the inline-block bottom');
+  assert.equal(res.nodes.get(root).h, 80);
+});
+
+test('slightly tall icon: 20x20 icon beside 18px line-height label pushes wrapped lines below the icon', () => {
+  const icon = el({ display: 'inline-block', width: 20, height: 20 });
+  const label = text('aa bbbbbbbbbbbbbbbbb', { fontSize: 14, lineHeight: 18 });
+  const root = el({ width: 120 }, [icon, label]);
+  const res = layout(root, { measureTextRun: charMeasurer(10, 18) });
+  assert.deepEqual(rect(res, icon), [0, 0, 20, 20]);
+  const tb = res.nodes.get(label);
+  assert.deepEqual([tb.x, tb.y, tb.w, tb.h], [20, 0, 120, 56]);
+  assert.deepEqual(tb.lines, [
+    { x: 20, y: 0, w: 20, h: 18 },
+    { x: 0, y: 20, w: 120, h: 18 },
+    { x: 0, y: 38, w: 50, h: 18 },
+  ]);
+  const iconR = rect(res, icon);
+  for (const line of tb.lines) {
+    assert.ok(!rectsOverlap([line.x, line.y, line.w, line.h], iconR), `line ${JSON.stringify(line)} must not overlap the icon`);
+    assert.ok(line.x >= 0 && line.x + line.w <= 120, `line ${JSON.stringify(line)} must fit in 120px container`);
+  }
+  assert.equal(res.nodes.get(root).h, 56);
+});
+
+test('tall inline-block: host multi-line wrapped lines start below the item and tail continues after', () => {
+  const measureTextRun = (input) => {
+    if (input.text === 'wrapped label') {
+      return {
+        width: 95,
+        height: 40,
+        lines: [
+          { x: 0, y: 0, w: 50, h: 20 },
+          { x: 0, y: 20, w: 95, h: 20 },
+        ],
+      };
+    }
+    return { width: input.text.length * 10, height: 20 };
+  };
+  const ib = el({ display: 'inline-block', width: 30, height: 40 });
+  const t = text('wrapped label');
+  const tail = el({ display: 'inline-block', width: 20, height: 10 });
+  const root = el({ width: 100 }, [ib, t, tail]);
+  const res = layout(root, { measureTextRun });
+  assert.deepEqual(rect(res, ib), [0, 0, 30, 40]);
+  const tb = res.nodes.get(t);
+  assert.deepEqual([tb.x, tb.y, tb.w, tb.h], [30, 0, 95, 60]);
+  assert.deepEqual(tb.lines, [
+    { x: 30, y: 0, w: 50, h: 20 },
+    { x: 0, y: 40, w: 95, h: 20 },
+  ]);
+  const ibR = rect(res, ib);
+  for (const line of tb.lines) {
+    assert.ok(!rectsOverlap([line.x, line.y, line.w, line.h], ibR), `line ${JSON.stringify(line)} must not overlap the inline-block`);
+    assert.ok(line.x >= 0 && line.x + line.w <= 100, `line ${JSON.stringify(line)} must fit in 100px container`);
+  }
+  assert.deepEqual(rect(res, tail), [0, 60, 20, 10]);
+  assert.equal(res.nodes.get(root).h, 70);
+});
+
 test('fallback wrap: no measureTextRun uses the deterministic estimate and wraps', () => {
   const t = text('abcdefgh', { fontSize: 16, lineHeight: 20 });
   const root = el({ width: 40 }, [t]);

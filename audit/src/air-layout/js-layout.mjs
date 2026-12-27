@@ -48,7 +48,9 @@
  *   引擎按节点位置平移后写入该文本节点 `LayoutBox.lines`（绝对坐标）。行内格式化时 `maxWidth` 与
  *   `availableWidth` 均传入包含块 content 宽度（`ctx.width`）；回调返回多行 `lines` 时直接采用该
  *   分行结果定位文本盒：第一行相对节点第一行起始位置放置，其后各行相对包含块行内起点（`ctx.left`）
- *   放置，后续行内项从最后一行末尾继续排布。若回调未折行（仅 1 行）且宽度超出
+ *   放置，后续行内项从最后一行末尾继续排布；若行 2..N 的垂直区间侵入同行已放行内项
+ *   （如高大的 inline-block 图标）的底部，则仅将行 2..N 下推到 `lineBottom`（文本盒高度
+ *   随之扩展，第一行位置不变），避免重叠。若回调未折行（仅 1 行）且宽度超出
  *   `maxWidth`，且 `white-space` 允许软折行（normal / pre-wrap / pre-line），引擎按换行机会
  *   （空白、CJK 字符边界与必要时的硬切分）回退拆行并回填 `lines`；nowrap / pre 不软折行。
  *   未注入回调时使用确定性回退估算（width = text.length * fontSize * 0.5，
@@ -968,26 +970,27 @@ function measureTextItem(env, item, maxWidth) {
   return measureText(env, item.node, maxWidth, item.S || undefined);
 }
 
-function createTextBox(env, node, x, y, measured, clipOwner, lineAnchorX) {
+function createTextBox(env, node, x, y, measured, clipOwner, lineAnchorX, wrappedLineShiftY = 0) {
   const lines = measured.lines.map((l, i) => ({
     x: (i === 0 || lineAnchorX == null) ? x + l.x : lineAnchorX + l.x,
-    y: y + l.y,
+    y: y + l.y + (i > 0 ? wrappedLineShiftY : 0),
     w: l.w,
     h: l.h,
   }));
+  const boxH = measured.height + (measured.lines.length > 1 ? wrappedLineShiftY : 0);
   const box = {
     node,
     x, y,
     w: measured.width,
-    h: measured.height,
+    h: boxH,
     contentX: x,
     contentY: y,
     contentW: measured.width,
-    contentH: measured.height,
+    contentH: boxH,
     lines,
     clipOwner: clipOwner || null,
     clipsSelf: false,
-    paddingBox: [x, y, measured.width, measured.height],
+    paddingBox: [x, y, measured.width, boxH],
     scrollRight: x + measured.width,
     innerScrollRight: x + measured.width,
     scrollWidth: undefined,
@@ -1279,15 +1282,32 @@ function layoutInlineRun(env, items, ctx) {
     const x = ctx.left + startCursorX + ml;
     const y = itemBaseY + mt;
     if (item.kind === 'text') {
-      const box = createTextBox(env, item.node, x, y, measured, ctx.clipOwner, ctx.left);
+      let wrappedShiftY = 0;
+      if (measured.lines.length > 1 && inLine) {
+        // 行 2..N 重新锚定到 ctx.left:若当前行上已有比某条后续行更高的
+        // 行内项,其底部仍侵入该行的垂直区间,则仅把行 2..N 下推到
+        // lineBottom(第一行与高行内项同行排布不变),避免重叠;行盒
+        // 高度随下推量扩展,后续行内项从下推后的最后一行继续。
+        const line1Bottom = lineBottom - itemBaseY;
+        for (let li = 1; li < measured.lines.length; li++) {
+          const lineTop = measured.lines[li].y;
+          const lineBot = lineTop + measured.lines[li].h;
+          if (lineTop < line1Bottom - LAYOUT_EPS && lineBot < line1Bottom + measured.lines[li].h - LAYOUT_EPS) {
+            wrappedShiftY = Math.max(0, line1Bottom - lineTop);
+            break;
+          }
+        }
+      }
+      const box = createTextBox(env, item.node, x, y, measured, ctx.clipOwner, ctx.left, wrappedShiftY);
       const lastLine = measured.lines.length ? measured.lines[measured.lines.length - 1] : null;
-      const textBottom = y + Math.max(box.h, lastLine ? lastLine.y + lastLine.h : 0);
+      const placedLast = box.lines.length ? box.lines[box.lines.length - 1] : null;
+      const textBottom = y + Math.max(box.h, placedLast ? placedLast.y - y + placedLast.h : 0);
       if (textBottom > lineBottom) lineBottom = textBottom;
       if (lastLine) {
         cursorX = box.lines.length && measured.lines.length > 1
           ? (box.lines[box.lines.length - 1].x - ctx.left) + lastLine.w
           : startCursorX + lastLine.x + lastLine.w;
-        itemBaseY = y + lastLine.y;
+        itemBaseY = placedLast ? placedLast.y : y + lastLine.y;
       } else {
         cursorX = startCursorX + measured.width;
         itemBaseY = y;
