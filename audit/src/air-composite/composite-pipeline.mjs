@@ -433,6 +433,9 @@ export function createCompositePipeline(options = {}) {
     ? Boolean(options.throwOnError)
     : options.errorMode !== 'return';
   const factoryViewport = options.viewport;
+  const factoryEarlyRelease = options.earlyRelease !== undefined && options.earlyRelease !== null
+    ? Boolean(options.earlyRelease)
+    : undefined;
 
   const layers = normalizeLayers(options.layers);
   const layersByPhase = new Map(LAYER_PHASES.map((phase) => [phase, []]));
@@ -667,6 +670,9 @@ export function createCompositePipeline(options = {}) {
     const forward = { throwOnError: false, errorMode: 'return' };
     for (const key of BACKDROP_FORWARD_KEYS) {
       if (callOpts[key] !== undefined) forward[key] = callOpts[key];
+    }
+    if (forward.earlyRelease === undefined && factoryEarlyRelease !== undefined) {
+      forward.earlyRelease = factoryEarlyRelease;
     }
     stats.backdropRuns += 1;
     const backdropResult = backdropPass.composite(backdropCtx, forward);
