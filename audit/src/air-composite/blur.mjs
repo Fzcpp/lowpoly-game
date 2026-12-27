@@ -1157,6 +1157,7 @@ uniform vec4 u_radius;
 uniform vec2 u_layerSizePx;
 uniform mat3 u_matrix;
 uniform vec4 u_backdropRect;
+uniform vec2 u_backdropFrameSize;
 uniform int u_blendId;
 uniform int u_premult;
 uniform int u_backdropPremult;
@@ -1275,7 +1276,8 @@ void main() {
   vec3 srgb = clamp(src.rgb, 0.0, 1.0);
   vec3 cs = u_premult == 1 ? (a > 0.0 ? srgb / a : vec3(0.0)) : srgb;
   vec2 page = (u_matrix * vec3(localPos, 1.0)).xy;
-  vec2 buv = vec2((page.x - u_backdropRect.x) / u_backdropRect.z, 1.0 - (page.y - u_backdropRect.y) / u_backdropRect.w);
+  vec2 backdropFrame = u_backdropFrameSize.x > 0.0 && u_backdropFrameSize.y > 0.0 ? u_backdropFrameSize : u_backdropRect.zw;
+  vec2 buv = vec2((page.x - u_backdropRect.x) / backdropFrame.x, 1.0 - (page.y - u_backdropRect.y) / backdropFrame.y);
   vec4 bg = texture(u_backdrop, buv);
   float ba = clamp(bg.a, 0.0, 1.0);
   vec3 brgb = clamp(bg.rgb, 0.0, 1.0);

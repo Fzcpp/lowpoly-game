@@ -130,6 +130,200 @@ test('m853: shader source declares the backdrop sampler, blend uniforms and all 
   }
   assert.ok(frag.includes('softLightD'), 'soft-light curve present');
   assert.ok(frag.includes('setLum') && frag.includes('setSat'), 'non-separable helpers present');
+  assert.ok(frag.includes('u_backdropFrameSize'), 'fragment declares u_backdropFrameSize (frame dims, not placement dims)');
+  assert.ok(frag.includes('/ backdropFrame.'), 'backdrop UV divides by the frame dims (bucket padding aware)');
+});
+
+test('m853-r1: shader-blend draw uploads u_layerSize (vertex quad size) and u_backdropFrameSize (frame dims)', () => {
+  const { env, pool, comp } = setup();
+  const host = makeTarget(env, 800, 600);
+  env.gl.bindFramebuffer(env.gl.DRAW_FRAMEBUFFER, host.fb);
+  env.gl.viewport(0, 0, 800, 600);
+
+  // Non-multiple-of-32 placement: the pool bucket rounds 40x40 -> 64x64.
+  const h = comp.beginGroup({ opacity: 1, bounds: [10, 20, 40, 40], blendMode: 'multiply' });
+  env.state.drawHistory.length = 0;
+  env.state.copyHistory.length = 0;
+  const params = comp.endGroup(h);
+
+  const draw = env.state.drawHistory[env.state.drawHistory.length - 1];
+  assert.deepEqual(draw.uniforms.u_layerSize, [40, 40], 'u_layerSize uploaded on the blend path (vertex shader quad size)');
+  assert.deepEqual(draw.uniforms.u_layerSizePx, [40, 40], 'fragment layer size still uploaded');
+  assert.equal(params.backdropFrameWidth, 64, 'backdrop frame width is the bucket size');
+  assert.equal(params.backdropFrameHeight, 64, 'backdrop frame height is the bucket size');
+  assert.deepEqual(draw.uniforms.u_backdropFrameSize, [64, 64], 'shader samples the backdrop with frame dims, not placement dims');
+  assert.deepEqual(draw.uniforms.u_backdropRect, [10, 20, 40, 40], 'u_backdropRect stays the placement rect');
+  assert.equal(pool.getStats().inUse, 0);
+  assert.deepEqual(env.errors, []);
+});
+
+test('m853-r1: stale u_layerSize is not reused across a normal group then a blend group', () => {
+  const { env, pool, comp } = setup();
+  const host = makeTarget(env, 800, 600);
+  env.gl.bindFramebuffer(env.gl.DRAW_FRAMEBUFFER, host.fb);
+  env.gl.viewport(0, 0, 800, 600);
+
+  const normal = comp.beginGroup({ opacity: 1, bounds: [0, 0, 40, 40] });
+  env.state.drawHistory.length = 0;
+  comp.endGroup(normal);
+  const normalDraw = env.state.drawHistory[env.state.drawHistory.length - 1];
+  assert.deepEqual(normalDraw.uniforms.u_layerSize, [40, 40], 'normal draw uploads its layer size');
+
+  const blend = comp.beginGroup({ opacity: 1, bounds: [5, 5, 30, 30], blendMode: 'overlay' });
+  env.state.drawHistory.length = 0;
+  comp.endGroup(blend);
+  const blendDraw = env.state.drawHistory[env.state.drawHistory.length - 1];
+  assert.deepEqual(blendDraw.uniforms.u_layerSize, [30, 30], 'blend draw uploads its own layer size, not a stale [40, 40]');
+  assert.equal(pool.getStats().inUse, 0);
+  assert.deepEqual(env.errors, []);
+});
+
+test('m853-r1: prototype-chain blend mode names classify unsupported and fail closed at beginGroup', () => {
+  for (const name of ['constructor', '__proto__', 'toString', 'hasOwnProperty']) {
+    const info = classifyLayerBlendMode(name);
+    assert.equal(info.supported, false, `${name} unsupported`);
+    assert.equal(info.mode, 'unsupported', `${name} mode is 'unsupported', not a prototype value`);
+  }
+  assert.equal(normalizeLayerBlendMode('constructor'), 'unsupported');
+  assert.equal(LINEAR_BLEND_ID_BY_MODE.constructor, undefined, 'no prototype lookup on the id map');
+  assert.equal(LINEAR_BLEND_ID_BY_MODE.__proto__, undefined, 'no __proto__ lookup on the id map');
+
+  const { env, pool, comp } = setup();
+  const host = makeTarget(env, 800, 600);
+  env.gl.bindFramebuffer(env.gl.DRAW_FRAMEBUFFER, host.fb);
+  env.gl.viewport(0, 0, 800, 600);
+  for (const name of ['constructor', '__proto__']) {
+    assert.throws(
+      () => comp.beginGroup({ opacity: 1, bounds: [0, 0, 40, 40], blendMode: name }),
+      (err) => err.code === 'ERR_UNSUPPORTED_BLEND_MODE' && err.unsupported === true,
+      `${name} throws ERR_UNSUPPORTED_BLEND_MODE`,
+    );
+    assert.equal(comp.getStackDepth(), 0, 'stack stays balanced');
+    assert.equal(pool.getStats().inUse, 0, 'no FBO acquired');
+  }
+  assert.deepEqual(env.errors, []);
+});
+
+test('m853-r1: offscreen placements are intersected with the parent frame before the snapshot; fully offscreen fails closed', () => {
+  const { env, pool, comp } = setup();
+  const host = makeTarget(env, 800, 600);
+  env.gl.bindFramebuffer(env.gl.DRAW_FRAMEBUFFER, host.fb);
+  env.gl.viewport(0, 0, 800, 600);
+
+  // Partially offscreen (negative page origin): the snapshot source rect must stay inside
+  // the parent attachment (800x600). Mock records INVALID_VALUE for out-of-bounds copies.
+  const off = comp.beginGroup({ opacity: 1, bounds: [-20, -10, 60, 60], blendMode: 'multiply' });
+  env.state.drawHistory.length = 0;
+  env.state.copyHistory.length = 0;
+  const offParams = comp.endGroup(off);
+  assert.deepEqual(offParams.backdropRect, [0, 0, 40, 50], 'placement intersected with [0, 0, 800, 600]');
+  assert.equal(env.state.copyHistory.length, 1);
+  assert.equal(env.state.copyHistory[0].srcX, 0, 'copy source x inside the attachment');
+  assert.equal(env.state.copyHistory[0].srcY, 600 - 50, 'copy source y inside the attachment');
+  assert.equal(env.state.copyHistory[0].width, 40);
+  assert.equal(env.state.copyHistory[0].height, 50);
+  assert.deepEqual(env.errors, [], 'no INVALID_VALUE from an out-of-bounds copy');
+
+  // Fully offscreen: no visible backdrop region -> fail closed in endGroup, stack released.
+  const out = comp.beginGroup({ opacity: 1, bounds: [900, 700, 40, 40], blendMode: 'multiply' });
+  assert.throws(() => comp.endGroup(out), /no visible backdrop region/);
+  assert.equal(comp.getStackDepth(), 0);
+  assert.equal(pool.getStats().inUse, 0, 'layer FBO released after fail-closed throw');
+  assert.equal(env.state.framebuffers.draw, host.fb, 'host FBO restored');
+  assert.deepEqual(env.errors, []);
+});
+
+test('m853-r1: rotated placement intersects the parent frame before snapshotting', () => {
+  const { env, pool, comp } = setup();
+  const host = makeTarget(env, 800, 600);
+  env.gl.bindFramebuffer(env.gl.DRAW_FRAMEBUFFER, host.fb);
+  env.gl.viewport(0, 0, 800, 600);
+
+  // 90-degree rotation about the origin: the 40x40 layer at (10, 20) lands at
+  // x in [-60, -20], y in [10, 50] — fully offscreen in x -> fail closed, no copy.
+  const rot = comp.beginGroup({
+    opacity: 1,
+    bounds: [10, 20, 40, 40],
+    blendMode: 'screen',
+    matrix: [0, 1, -1, 0, 0, 0],
+  });
+  env.state.copyHistory.length = 0;
+  assert.throws(() => comp.endGroup(rot), /no visible backdrop region/);
+  assert.equal(env.state.copyHistory.length, 0, 'no out-of-bounds snapshot attempted');
+  assert.equal(comp.getStackDepth(), 0);
+  assert.equal(pool.getStats().inUse, 0);
+  assert.deepEqual(env.errors, []);
+});
+
+test('m853-r1: partial 2x-scale overflow is clipped to the frame instead of failing open', () => {
+  const { env, pool, comp } = setup();
+  const host = makeTarget(env, 800, 600);
+  env.gl.bindFramebuffer(env.gl.DRAW_FRAMEBUFFER, host.fb);
+  env.gl.viewport(0, 0, 800, 600);
+
+  // 2x scale at the right edge: placement [700, 500, 200, 200] overflows the 800x600
+  // frame; the snapshot covers only [700, 500, 100, 100].
+  const h = comp.beginGroup({
+    opacity: 1,
+    bounds: [0, 0, 100, 100],
+    blendMode: 'multiply',
+    matrix: [2, 0, 0, 2, 700, 500],
+  });
+  env.state.copyHistory.length = 0;
+  const params = comp.endGroup(h);
+  assert.deepEqual(params.backdropRect, [700, 500, 100, 100], 'scaled placement clipped to the frame');
+  assert.equal(env.state.copyHistory.length, 1);
+  assert.equal(env.state.copyHistory[0].width, 100);
+  assert.equal(env.state.copyHistory[0].height, 100);
+  assert.equal(pool.getStats().inUse, 0);
+  assert.deepEqual(env.errors, [], 'no INVALID_VALUE from an out-of-bounds copy');
+});
+
+test('m853-r1: JS reference helpers reject garbage channels instead of emitting NaN/partial colours', () => {
+  assert.throws(() => computeCssBlendColor(null, [0.5, 0.5, 0.5], 'multiply'), TypeError);
+  assert.throws(() => computeCssBlendColor([0.5, 0.5, 0.5], undefined, 'multiply'), TypeError);
+  assert.throws(() => computeCssBlendColor([0.5, 0.5], [0.5, 0.5, 0.5], 'multiply'), RangeError);
+  assert.throws(() => computeCssBlendColor([0.5, NaN, 0.5], [0.5, 0.5, 0.5], 'multiply'), RangeError);
+  assert.throws(() => computeCssBlendColor([0.5, 0.5, 0.5], ['', 0.5, 0.5], 'multiply'), RangeError);
+  assert.deepEqual(
+    computeCssBlendColor([1, 0.5, 0.25], [0.5, 0.5, 0.5], 'multiply'),
+    [0.5, 0.25, 0.125],
+    'valid triple still computes',
+  );
+
+  assert.throws(
+    () => composeCssBlendPremult({
+      backdropPremult: [0.1, 0.2, 0.3], backdropAlpha: NaN,
+      sourcePremult: [0.1, 0.2, 0.3], sourceAlpha: 1, mode: 'multiply',
+    }),
+    RangeError,
+  );
+  assert.throws(
+    () => composeCssBlendPremult({
+      backdropPremult: [0.1, 0.2, 0.3], backdropAlpha: 1,
+      sourcePremult: [0.1, 0.2, 0.3], sourceAlpha: '0.5', mode: 'multiply',
+    }),
+    RangeError,
+  );
+  const ok = composeCssBlendPremult({
+    backdropPremult: [0.1, 0.2, 0.3], backdropAlpha: 1,
+    sourcePremult: [0.1, 0.2, 0.3], sourceAlpha: 1, mode: 'multiply',
+  });
+  assert.ok(ok.rgb.every(Number.isFinite), 'valid premult inputs stay finite');
+});
+
+test('m853-r1: empty-string blendMode falls back to a valid mixBlendMode alias', () => {
+  const { env, pool, comp } = setup();
+  const host = makeTarget(env, 800, 600);
+  env.gl.bindFramebuffer(env.gl.DRAW_FRAMEBUFFER, host.fb);
+  env.gl.viewport(0, 0, 800, 600);
+
+  const h = comp.beginGroup({ opacity: 1, bounds: [0, 0, 30, 30], blendMode: '', mixBlendMode: 'screen' });
+  assert.equal(h.cssBlendMode, 'screen', 'alias honored when blendMode is empty');
+  assert.equal(h.blendId, 2);
+  comp.endGroup(h);
+  assert.equal(pool.getStats().inUse, 0);
+  assert.deepEqual(env.errors, []);
 });
 
 test('m853: endGroup snapshots the backdrop and draws multiply/overlay with BLEND off and ONE/ZERO factors', () => {

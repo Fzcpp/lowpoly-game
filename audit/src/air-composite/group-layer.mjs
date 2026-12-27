@@ -122,7 +122,7 @@ export function multiplyAffine2D(m, n) {
   ];
 }
 
-const SUPPORTED_BLEND_ALIASES = Object.freeze({
+const SUPPORTED_BLEND_ALIASES = Object.freeze(Object.assign(Object.create(null), {
   'premult-over': 'premult-over',
   premultiplied: 'premult-over',
   premult: 'premult-over',
@@ -138,9 +138,9 @@ const SUPPORTED_BLEND_ALIASES = Object.freeze({
   none: 'none',
   disabled: 'none',
   off: 'none',
-});
+}));
 
-export const LINEAR_BLEND_ID_BY_MODE = Object.freeze({
+export const LINEAR_BLEND_ID_BY_MODE = Object.freeze(Object.assign(Object.create(null), {
   normal: 0,
   multiply: 1,
   screen: 2,
@@ -157,16 +157,42 @@ export const LINEAR_BLEND_ID_BY_MODE = Object.freeze({
   saturation: 13,
   color: 14,
   luminosity: 15,
-});
+}));
 
 export const LINEAR_BLEND_MODES = Object.freeze(Object.keys(LINEAR_BLEND_ID_BY_MODE).slice(1));
 
 const CSS_BLEND_MODES = new Set(Object.keys(LINEAR_BLEND_ID_BY_MODE));
 
+function finiteChannelStrict(value, label) {
+  const n = typeof value === 'number' ? value : NaN;
+  if (!Number.isFinite(n)) throw new RangeError(`${label} must be finite, got ${String(value)}`);
+  return n;
+}
+
+function readBlendChannelTriple(value, label) {
+  if (value === undefined || value === null) {
+    throw new TypeError(`computeCssBlendColor: ${label} is required and must have 3 finite channels`);
+  }
+  if (typeof value === 'number' || typeof value === 'string') {
+    throw new TypeError(`computeCssBlendColor: ${label} must be an array of 3 finite channels`);
+  }
+  const c0 = value[0];
+  const c1 = value[1];
+  const c2 = value[2];
+  if (c0 === undefined || c1 === undefined || c2 === undefined) {
+    throw new RangeError(`computeCssBlendColor: ${label} must have 3 channels`);
+  }
+  return [
+    finiteChannelStrict(c0, `computeCssBlendColor: ${label}[0]`),
+    finiteChannelStrict(c1, `computeCssBlendColor: ${label}[1]`),
+    finiteChannelStrict(c2, `computeCssBlendColor: ${label}[2]`),
+  ];
+}
+
 export function computeCssBlendColor(backdrop, source, mode) {
   const key = String(mode === undefined || mode === null ? 'normal' : mode).trim().toLowerCase();
-  const cb = backdrop;
-  const cs2 = source;
+  const cb = readBlendChannelTriple(backdrop, 'backdrop');
+  const cs2 = readBlendChannelTriple(source, 'source');
   switch (key) {
     case 'multiply': return [cb[0] * cs2[0], cb[1] * cs2[1], cb[2] * cs2[2]];
     case 'screen': return [1 - (1 - cb[0]) * (1 - cs2[0]), 1 - (1 - cb[1]) * (1 - cs2[1]), 1 - (1 - cb[2]) * (1 - cs2[2])];
@@ -217,8 +243,10 @@ export function computeCssBlendColor(backdrop, source, mode) {
 
 export function composeCssBlendPremult({ backdropPremult, backdropAlpha = 1, sourcePremult, sourceAlpha = 1, mode }) {
   const key = String(mode === undefined || mode === null ? 'normal' : mode).trim().toLowerCase();
-  const ba = Math.min(1, Math.max(0, Number(backdropAlpha) || 0));
-  const sa = Math.min(1, Math.max(0, Number(sourceAlpha) || 0));
+  const baRaw = backdropAlpha === undefined || backdropAlpha === null ? 1 : backdropAlpha;
+  const saRaw = sourceAlpha === undefined || sourceAlpha === null ? 1 : sourceAlpha;
+  const ba = Math.min(1, Math.max(0, finiteChannelStrict(baRaw, 'composeCssBlendPremult: backdropAlpha')));
+  const sa = Math.min(1, Math.max(0, finiteChannelStrict(saRaw, 'composeCssBlendPremult: sourceAlpha')));
   const unpre = (c, a) => (a > 0 ? [c[0] / a, c[1] / a, c[2] / a] : [0, 0, 0]);
   const cb = unpre(backdropPremult, ba);
   const cs2 = unpre(sourcePremult, sa);
@@ -815,10 +843,27 @@ export function createLayerCompositor(options = {}) {
         throw new Error(`drawCompositeQuad: CSS blend mode '${entry.cssBlendMode}' (group ${entry.groupId}) requires copyTexSubImage2D or blitFramebuffer for the backdrop snapshot`);
       }
       const placement = transformRectBounds(entry.rect, entry.localMatrix);
-      const backdropRect = [
+      const boundsRect = [
         Math.floor(placement.x), Math.floor(placement.y),
         Math.max(1, Math.ceil(placement.width)), Math.max(1, Math.ceil(placement.height)),
       ];
+      // Intersect the placement with the parent frame (page coords [0, 0, frameW, frameH])
+      // before snapshotting: rotated/scaled/partially offscreen placements would otherwise
+      // hand copyTexSubImage2D/blitFramebuffer negative or overflowing source rects
+      // (INVALID_VALUE) and blend against an unwritten backdrop (fail-open). An empty
+      // intersection fails closed; otherwise the shader (u_backdropRect) samples only the
+      // valid region and texel-clamps the offscreen remainder, which is transparent
+      // backdrop colour with no visible pixels on the parent.
+      const frameW = entry.frameSize[0];
+      const frameH = entry.frameSize[1];
+      const ix0 = Math.max(0, boundsRect[0]);
+      const iy0 = Math.max(0, boundsRect[1]);
+      const ix1 = Math.min(frameW, boundsRect[0] + boundsRect[2]);
+      const iy1 = Math.min(frameH, boundsRect[1] + boundsRect[3]);
+      if (!(ix1 > ix0 && iy1 > iy0)) {
+        throw new Error(`drawCompositeQuad: CSS blend mode '${entry.cssBlendMode}' (group ${entry.groupId}) has no visible backdrop region; placement [${boundsRect.join(', ')}] does not intersect the parent frame ${frameW}x${frameH}`);
+      }
+      const backdropRect = [ix0, iy0, ix1 - ix0, iy1 - iy0];
       const blitMask = enumOf(gl, 'COLOR_BUFFER_BIT');
       const blitFilter = gl.NEAREST !== undefined ? gl.NEAREST : 0x2600;
       let backdropHandle = null;
@@ -934,6 +979,10 @@ export function createLayerCompositor(options = {}) {
         if (sizeLoc !== null && sizeLoc !== undefined && typeof gl.uniform2f === 'function') {
           gl.uniform2f(sizeLoc, layerSize[0], layerSize[1]);
         }
+        const layerSizeLoc = uniformLocation(program, 'u_layerSize');
+        if (layerSizeLoc !== null && layerSizeLoc !== undefined && typeof gl.uniform2f === 'function') {
+          gl.uniform2f(layerSizeLoc, layerSize[0], layerSize[1]);
+        }
         const vpLoc = uniformLocation(program, 'u_viewport');
         if (vpLoc !== null && vpLoc !== undefined && typeof gl.uniform4f === 'function') {
           gl.uniform4f(vpLoc, drawViewport[0], drawViewport[1], drawViewport[2], drawViewport[3]);
@@ -946,6 +995,10 @@ export function createLayerCompositor(options = {}) {
         const bdRectLoc = uniformLocation(program, 'u_backdropRect');
         if (bdRectLoc !== null && bdRectLoc !== undefined && typeof gl.uniform4f === 'function') {
           gl.uniform4f(bdRectLoc, backdropRect[0], backdropRect[1], backdropRect[2], backdropRect[3]);
+        }
+        const bdFrameLoc = uniformLocation(program, 'u_backdropFrameSize');
+        if (bdFrameLoc !== null && bdFrameLoc !== undefined && typeof gl.uniform2f === 'function') {
+          gl.uniform2f(bdFrameLoc, backdropFrameWidth, backdropFrameHeight);
         }
         ((uniformLocation(program, 'u_blendId') !== null && uniformLocation(program, 'u_blendId') !== undefined && typeof gl.uniform1i === 'function') && gl.uniform1i(uniformLocation(program, 'u_blendId'), blendId));
         ((uniformLocation(program, 'u_premult') !== null && uniformLocation(program, 'u_premult') !== undefined && typeof gl.uniform1i === 'function') && gl.uniform1i(uniformLocation(program, 'u_premult'), entry.premultiplied ? 1 : 0));
@@ -1045,7 +1098,7 @@ export function createLayerCompositor(options = {}) {
     }
     opacity = opacity < 0 ? 0 : opacity > 1 ? 1 : opacity;
 
-    const rawBlendMode = opts.blendMode !== undefined && opts.blendMode !== null ? opts.blendMode : opts.mixBlendMode;
+    const rawBlendMode = opts.blendMode !== undefined && opts.blendMode !== null && !(typeof opts.blendMode === 'string' && opts.blendMode.trim() === '') ? opts.blendMode : opts.mixBlendMode;
     const blendHook = normalizeBlendHook(gl, opts.blend);
     const hasRendererHook = Boolean(renderer && (typeof renderer.compositeLayer === 'function' || typeof renderer.compositeGroup === 'function'));
     const hasShaderPath = !options.program && !hasRendererHook;
