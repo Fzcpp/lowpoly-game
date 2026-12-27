@@ -40,6 +40,14 @@
 // contexts start `running` and start() is accepted while `suspended` — games
 // that gate playback on a user gesture call resume() themselves, and the shim
 // records the scheduling either way (see report).
+//
+// Localized follow-ups (M602): re-connecting an already-recorded edge is a
+// no-op for the sink (one edge, one onConnect), diagnostics count param edges
+// alongside node edges, a throwing injected clock / decoder clock can no
+// longer break currentTime, suspend(), resume() or close() (falling back to
+// the last known time), and decoder results with non-finite or negative
+// durations fail closed as DECODE_FAILED instead of leaking a raw RangeError
+// or silently wrapping to a zero-length buffer.
 
 import { AIR_AUDIO_ERROR_CODES as CODES, createAirAudioError } from './errors.mjs';
 
@@ -403,9 +411,13 @@ export class AudioNodeShim {
       if (destCtx) assertContextOpen(destCtx, 'connect', this._kind);
       assertSameContext(this, destCtx
         ? { _context: destCtx, _kind: this._kind } : null, 'connect');
-      this._paramConnections.add(destination);
-      if (this._onConnect) {
-        try { this._onConnect(this, destination); } catch { /* graph recording stays fail-safe */ }
+      // One recorded edge, one sink notification: re-connecting the same
+      // param is a graph no-op and must not double-notify the host sink.
+      if (!this._paramConnections.has(destination)) {
+        this._paramConnections.add(destination);
+        if (this._onConnect) {
+          try { this._onConnect(this, destination); } catch { /* graph recording stays fail-safe */ }
+        }
       }
       return destination;
     }
@@ -416,10 +428,12 @@ export class AudioNodeShim {
     assertContextOpen(this._context, 'connect', this._kind);
     assertContextOpen(destination._context, 'connect', this._kind);
     assertSameContext(this, destination, 'connect');
-    this._connections.add(destination);
-    if (!destination._inputs.includes(this)) destination._inputs.push(this);
-    if (this._onConnect) {
-      try { this._onConnect(this, destination); } catch { /* graph recording stays fail-safe */ }
+    if (!this._connections.has(destination)) {
+      this._connections.add(destination);
+      if (!destination._inputs.includes(this)) destination._inputs.push(this);
+      if (this._onConnect) {
+        try { this._onConnect(this, destination); } catch { /* graph recording stays fail-safe */ }
+      }
     }
     return destination;
   }
@@ -580,7 +594,7 @@ export class OscillatorNodeShim extends AudioNodeShim {
 
 function isBufferLike(value) {
   return Boolean(value) && typeof value === 'object'
-    && typeof value.duration === 'number' && Number.isFinite(value.duration)
+    && typeof value.duration === 'number' && Number.isFinite(value.duration) && value.duration >= 0
     && typeof value.getChannelData === 'function';
 }
 
@@ -831,26 +845,44 @@ export class AudioContextShim {
   }
 
   _rawNow() {
-    const nowFn = this._deps.now;
-    if (typeof nowFn === 'function') {
-      // Injected now() returns seconds (the AudioContext time base).
-      const v = coerceFinite(nowFn());
-      if (v !== null) return v;
+    // Fail-safe clock reads: a throwing injected now()/clock/env hook must
+    // not break currentTime or the state transitions that read it
+    // (suspend/resume/close). Fall back through the remaining sources,
+    // finally to the last successfully read time.
+    const fallback = typeof this._lastNow === 'number' && Number.isFinite(this._lastNow)
+      ? this._lastNow : 0;
+    const sources = [];
+    try {
+      const deps = this._deps || {};
+      if (typeof deps.now === 'function') {
+        // Injected now() returns seconds (the AudioContext time base).
+        sources.push(() => coerceFinite(deps.now()));
+      }
+      if (deps.clock && typeof deps.clock.now === 'function') {
+        sources.push(() => coerceFinite(deps.clock.now()));
+      }
+      const env = deps.env && typeof deps.env === 'object' ? deps.env : null;
+      if (env && env.performance && typeof env.performance.now === 'function') {
+        sources.push(() => {
+          const v = coerceFinite(env.performance.now());
+          return v === null ? null : v / 1000;
+        });
+      }
+      if (env && typeof env.now === 'function') {
+        sources.push(() => coerceFinite(env.now()));
+      }
+    } catch {
+      return fallback;
     }
-    if (this._deps.clock && typeof this._deps.clock.now === 'function') {
-      const v = coerceFinite(this._deps.clock.now());
-      if (v !== null) return v;
+    for (const read of sources) {
+      let v = null;
+      try { v = read(); } catch { v = null; }
+      if (v !== null) {
+        this._lastNow = v;
+        return v;
+      }
     }
-    const env = this._deps.env && typeof this._deps.env === 'object' ? this._deps.env : null;
-    if (env && env.performance && typeof env.performance.now === 'function') {
-      const v = coerceFinite(env.performance.now());
-      if (v !== null) return v / 1000;
-    }
-    if (env && typeof env.now === 'function') {
-      const v = coerceFinite(env.now());
-      if (v !== null) return v;
-    }
-    return 0;
+    return fallback;
   }
 
   _track(node) {
@@ -1124,15 +1156,23 @@ export class AudioContextShim {
         }
         throw err;
       }
-      if (!buffer || typeof buffer.duration !== 'number' || typeof buffer.getChannelData !== 'function') {
+      // A decoder result must carry a finite, non-negative duration. An
+      // infinite/negative/NaN duration fails closed as DECODE_FAILED below
+      // instead of leaking a raw RangeError from the wrap allocation or
+      // silently wrapping to a zero-length buffer.
+      const durationValid = Boolean(buffer) && typeof buffer === 'object'
+        && typeof buffer.duration === 'number' && Number.isFinite(buffer.duration)
+        && buffer.duration >= 0;
+      if (!durationValid || typeof buffer.getChannelData !== 'function') {
         // Tolerate plain { duration, sampleRate, ... } shapes by wrapping.
-        if (buffer && typeof buffer === 'object' && typeof buffer.duration === 'number') {
-          const len = Math.max(0, Math.floor((buffer.duration || 0) * (buffer.sampleRate || this._sampleRate)));
+        if (durationValid) {
+          const rate = buffer.sampleRate || this._sampleRate;
+          const len = Math.floor(buffer.duration * rate);
           const channels = Number.isInteger(buffer.numberOfChannels) && buffer.numberOfChannels > 0
             ? buffer.numberOfChannels : 1;
           buffer = new AudioBufferShim({
             numberOfChannels: channels,
-            sampleRate: buffer.sampleRate || this._sampleRate,
+            sampleRate: rate,
             channelData: Array.from({ length: channels }, () => new Float32Array(len)),
           });
         } else {
