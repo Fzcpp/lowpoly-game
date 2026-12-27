@@ -46,12 +46,16 @@
 // alongside node edges, a throwing injected clock / decoder clock can no
 // longer break currentTime, suspend(), resume() or close() (falling back to
 // the last known time), and decoder results with non-finite or negative
-// durations fail closed as DECODE_FAILED instead of leaking a raw RangeError
-// or silently wrapping to a zero-length buffer.
+// durations, a malformed wrap sampleRate, or an oversized wrap length fail
+// closed as DECODE_FAILED instead of leaking a raw RangeError or silently
+// wrapping to a zero-length buffer.
 
 import { AIR_AUDIO_ERROR_CODES as CODES, createAirAudioError } from './errors.mjs';
 
 const DEFAULT_SAMPLE_RATE = 48000;
+// Largest frame count the plain decoder-result wrap will allocate
+// (about 12.4 hours at 48 kHz); larger results fail closed as DECODE_FAILED.
+const MAX_DECODE_WRAP_FRAMES = 2 ** 31 - 1;
 const NODE_KINDS = new Set([
   'destination', 'gain', 'oscillator', 'buffer-source', 'biquad-filter',
   'dynamics-compressor', 'stereo-panner',
@@ -1159,30 +1163,45 @@ export class AudioContextShim {
       // A decoder result must carry a finite, non-negative duration. An
       // infinite/negative/NaN duration fails closed as DECODE_FAILED below
       // instead of leaking a raw RangeError from the wrap allocation or
-      // silently wrapping to a zero-length buffer.
+      // silently wrapping to a zero-length buffer. The wrap rate and the
+      // derived frame count are validated before allocating: a present but
+      // non-positive/non-finite sampleRate, or a duration*rate beyond the
+      // maximum wrap length, takes the same DECODE_FAILED branch (an absent
+      // sampleRate still falls back to the context rate, as before).
       const durationValid = Boolean(buffer) && typeof buffer === 'object'
         && typeof buffer.duration === 'number' && Number.isFinite(buffer.duration)
         && buffer.duration >= 0;
-      if (!durationValid || typeof buffer.getChannelData !== 'function') {
+      let wrapFailed = !durationValid;
+      if (durationValid && typeof buffer.getChannelData !== 'function') {
         // Tolerate plain { duration, sampleRate, ... } shapes by wrapping.
-        if (durationValid) {
-          const rate = buffer.sampleRate || this._sampleRate;
-          const len = Math.floor(buffer.duration * rate);
+        const rawRate = buffer.sampleRate;
+        const rate = rawRate === undefined || rawRate === null ? this._sampleRate : rawRate;
+        const rateValid = typeof rate === 'number' && Number.isFinite(rate) && rate > 0;
+        const len = rateValid ? Math.floor(buffer.duration * rate) : -1;
+        const lenValid = Number.isInteger(len) && len >= 0 && len <= MAX_DECODE_WRAP_FRAMES;
+        if (rateValid && lenValid) {
           const channels = Number.isInteger(buffer.numberOfChannels) && buffer.numberOfChannels > 0
             ? buffer.numberOfChannels : 1;
-          buffer = new AudioBufferShim({
-            numberOfChannels: channels,
-            sampleRate: rate,
-            channelData: Array.from({ length: channels }, () => new Float32Array(len)),
-          });
-        } else {
-          const err = createAirAudioError(Error, CODES.DECODE_FAILED,
-            'injected decodeAudioData returned an invalid buffer');
-          if (typeof errorCallback === 'function') {
-            try { errorCallback(err); } catch { /* isolated */ }
+          try {
+            buffer = new AudioBufferShim({
+              numberOfChannels: channels,
+              sampleRate: rate,
+              channelData: Array.from({ length: channels }, () => new Float32Array(len)),
+            });
+          } catch {
+            wrapFailed = true;
           }
-          throw err;
+        } else {
+          wrapFailed = true;
         }
+      }
+      if (wrapFailed) {
+        const err = createAirAudioError(Error, CODES.DECODE_FAILED,
+          'injected decodeAudioData returned an invalid buffer');
+        if (typeof errorCallback === 'function') {
+          try { errorCallback(err); } catch { /* isolated */ }
+        }
+        throw err;
       }
     } else {
       // No decoder injected: estimate a silent buffer. Duration derives from

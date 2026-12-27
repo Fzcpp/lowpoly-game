@@ -133,6 +133,44 @@ test('M602-F4 decoder results with bad durations reject as DECODE_FAILED', async
   shim3.dispose();
 });
 
+// M602-F4c: plain decoder results whose wrap inputs are malformed — a
+// non-positive/non-finite sampleRate, a string rate, or a finite duration
+// whose frame count exceeds the wrap maximum — fail closed as DECODE_FAILED
+// (promise + errorCallback) instead of leaking a raw RangeError from the
+// Float32Array allocation. An absent sampleRate keeps the context-rate
+// fallback and still wraps.
+test('M602-F4c decoder results with bad wrap rates or huge durations reject as DECODE_FAILED', async () => {
+  const badResults = [
+    { duration: 1, sampleRate: -48000, numberOfChannels: 1 },
+    { duration: 1, sampleRate: Number.POSITIVE_INFINITY, numberOfChannels: 1 },
+    { duration: 1, sampleRate: Number.NaN, numberOfChannels: 1 },
+    { duration: 1, sampleRate: 0, numberOfChannels: 1 },
+    { duration: 1, sampleRate: '48000', numberOfChannels: 1 },
+    { duration: 1e9, sampleRate: 48000, numberOfChannels: 1 },
+  ];
+  for (const result of badResults) {
+    const { shim } = makeShim({ decodeAudioData: async () => result });
+    const ctx = new shim.AudioContext();
+    let callbackError = null;
+    await assert.rejects(
+      ctx.decodeAudioData(new ArrayBuffer(8), null, (err) => { callbackError = err; }),
+      hasCode(CODES.DECODE_FAILED),
+    );
+    assert.equal(callbackError.code, CODES.DECODE_FAILED);
+    assert.equal(ctx.getDecodes().length, 0);
+    shim.dispose();
+  }
+  const { shim: shim2 } = makeShim({
+    decodeAudioData: async () => ({ duration: 1, numberOfChannels: 1 }),
+  });
+  const ctx2 = new shim2.AudioContext();
+  const ok = await ctx2.decodeAudioData(new ArrayBuffer(8));
+  assert.equal(ok.sampleRate, 48000);
+  assert.equal(ok.length, 48000);
+  assert.equal(ok.duration, 1);
+  shim2.dispose();
+});
+
 // M602-F4b: a buffer with negative duration is not buffer-like for
 // BufferSource.start (mirrors the decode-side duration invariant).
 test('M602-F4b buffer source rejects a negative-duration buffer shape', () => {
