@@ -1,0 +1,282 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+import {
+  buildRenderPlan,
+  sampleAnimatedStyle,
+} from '../../src/air-runtime/render-plan.mjs';
+import { createAirRuntime } from '../../src/air-runtime/runtime.mjs';
+import { StyleResolver } from '../../src/air-style/resolver.mjs';
+import { parseKeyframes } from '../../src/air-style/values.mjs';
+
+function close(actual, expected, eps = 1e-6, msg) {
+  assert.ok(
+    typeof actual === 'number' && Math.abs(actual - expected) <= eps,
+    msg || `expected ${actual} ~= ${expected}`,
+  );
+}
+
+const SLIDE_IN = [
+  { offset: 0, declarations: { opacity: '0', transform: 'translateX(-14px)' } },
+  { offset: 1, declarations: { opacity: '1', transform: 'translateX(0px)' } },
+];
+const OVERLAY_IN = [
+  { offset: 0, declarations: { opacity: '0' } },
+  { offset: 1, declarations: { opacity: '1' } },
+];
+const KEYFRAMES = { slideIn: SLIDE_IN, 'overlay-in': OVERLAY_IN };
+
+function rect(x, y, w, h) {
+  return { x, y, width: w, height: h };
+}
+
+// Minimal runtime harness: root(1) -> child(2) driven by a mutable style object.
+function makeRuntimeHarness(initialStyle) {
+  const style = { bgColor: [0, 0, 1, 1], opacity: 1, ...initialStyle };
+  const child = { nodeId: 2, tagName: 'DIV', childNodes: [] };
+  const root = { nodeId: 1, tagName: 'DIV', childNodes: [child] };
+  const boxes = new Map([[root, rect(0, 0, 100, 80)], [child, rect(10, 10, 40, 20)]]);
+  let drawn = null;
+  const runtime = createAirRuntime({
+    styleResolver: { styleOf: (n) => (n.nodeId === 2 ? style : { bgColor: [1, 0, 0, 1] }) },
+    layoutEngine: { layoutTree: () => ({ layoutOf: (n) => boxes.get(n) || null }) },
+    keyframesOf: KEYFRAMES,
+    renderer: {
+      drawPlan(plan) {
+        drawn = plan;
+        return { drawCalls: 1, textureUploads: 0 };
+      },
+    },
+  });
+  const item = () => drawn.items.find((i) => i.nodeId === 2 && i.role === 'background');
+  return { runtime, root, child, style, drawn: () => drawn, item, opacity: () => item().opacity };
+}
+
+// ---------------------------------------------------------------------------
+// M731 P1: staggered nth-child delays + fill forwards (clash-royale menu)
+// `.menu-btn { opacity: 0; animation: slideIn .45s ... forwards }`
+// `.menu-btn:nth-child(n) { animation-delay: .05s * n }`
+// Static opacity is 0, so before each delay elapses the sampler yields null
+// (fill forwards has no backwards fill) and the static 0 paints; after the
+// delay the entry plays, and fill forwards holds the end state forever.
+// ---------------------------------------------------------------------------
+
+test('M747 M731 stagger: nth-child delays gate each entry, forwards fill holds the end (pure sampler)', () => {
+  const delays = [0.05, 0.1, 0.15];
+  const at = (t, d) => sampleAnimatedStyle({
+    style: { opacity: 0, animation: `slideIn 0.45s linear forwards ${d}s` },
+    keyframesOf: KEYFRAMES,
+    timeMs: t,
+  });
+
+  // t=30ms: nobody's delay elapsed -> null -> static opacity 0 (invisible).
+  for (const d of delays) assert.equal(at(30, d), null, `delay ${d}s at 30ms must not apply (no backwards fill)`);
+
+  // t=60ms: only the 50ms-delayed button has started (10/450 along).
+  close(at(60, 0.05).opacity, 10 / 450, 1e-6);
+  assert.equal(at(60, 0.1), null);
+  assert.equal(at(60, 0.15), null);
+
+  // t=200ms: all three staggered along their own clocks.
+  close(at(200, 0.05).opacity, 150 / 450, 1e-6);
+  close(at(200, 0.1).opacity, 100 / 450, 1e-6);
+  close(at(200, 0.15).opacity, 50 / 450, 1e-6);
+
+  // t=500ms: first finished and held by forwards; later ones still entering.
+  close(at(500, 0.05).opacity, 1, 1e-6, 'forwards holds the end state after finishing');
+  close(at(500, 0.1).opacity, 400 / 450, 1e-6);
+  close(at(500, 0.15).opacity, 350 / 450, 1e-6);
+
+  // t=600ms: all finished; forwards keeps opacity 1 + final transform forever.
+  for (const d of delays) {
+    const done = at(600, d);
+    close(done.opacity, 1, 1e-6);
+    close(done.transform[4], 0, 1e-6);
+  }
+  const held = at(100000, 0.15);
+  close(held.opacity, 1, 1e-6, 'forwards fill persists long after the last delay window');
+});
+
+test('M747 M731 stagger end to end: StyleResolver nth-child delays reach the plan with forwards fill', () => {
+  const resolver = new StyleResolver();
+  resolver.setRules([
+    { selector: '.menu-btn', declarations: { opacity: '0', animation: 'slideIn .45s linear forwards', backgroundColor: 'rgb(0, 0, 255)' } },
+    { selector: '.menu-btn:nth-child(1)', declarations: { 'animation-delay': '.05s' } },
+    { selector: '.menu-btn:nth-child(2)', declarations: { 'animation-delay': '.1s' } },
+    { selector: '.menu-btn:nth-child(3)', declarations: { 'animation-delay': '.15s' } },
+  ]);
+  resolver.setKeyframes(parseKeyframes(
+    '@keyframes slideIn { from { opacity: 0; transform: translateX(-14px); } to { opacity: 1; transform: translateX(0); } }',
+  ));
+  const parent = { nodeType: 1, tagName: 'NAV', childNodes: [] };
+  const buttons = [11, 12, 13].map((nodeId) => ({
+    nodeType: 1, nodeId, tagName: 'BUTTON', className: 'menu-btn', childNodes: [], parentNode: parent,
+  }));
+  parent.childNodes = buttons;
+  resolver.resolveTree(parent, { viewport: { width: 800, height: 600 } });
+
+  // The resolver must carry each nth-child delay into the animation record.
+  const delays = buttons.map((b) => resolver.getAnimationStyle(b).animations.delay);
+  assert.deepEqual(delays, [0.05, 0.1, 0.15]);
+
+  const boxes = new Map([[parent, rect(0, 0, 300, 200)], ...buttons.map((b, i) => [b, rect(0, i * 60, 200, 50)])]);
+  const build = (t) => buildRenderPlan({
+    root: parent,
+    styleOf: (n) => resolver.resolveNode(n),
+    layoutOf: (n) => boxes.get(n) || null,
+    boxExtrasOf: (n) => resolver.getBoxExtras(n),
+    keyframesOf: (name) => resolver.getKeyframes(name),
+    animationStyleOf: (n) => resolver.getAnimationStyle(n),
+    animationTimeMs: t,
+  });
+  const opacities = (plan) => buttons.map((b) => plan.items.find((i) => i.nodeId === b.nodeId && i.role === 'background').opacity);
+
+  // Before every delay: static opacity 0 (fill forwards has no backwards fill).
+  assert.deepEqual(opacities(build(30)), [0, 0, 0]);
+  // Staggered mid-entry at 200ms.
+  const mid = opacities(build(200));
+  close(mid[0], 150 / 450, 1e-6);
+  close(mid[1], 100 / 450, 1e-6);
+  close(mid[2], 50 / 450, 1e-6);
+  // All settled and held by forwards.
+  assert.deepEqual(opacities(build(600)).map((v) => Math.round(v * 1e6) / 1e6), [1, 1, 1]);
+  assert.deepEqual(opacities(build(5000)).map((v) => Math.round(v * 1e6) / 1e6), [1, 1, 1]);
+});
+
+// ---------------------------------------------------------------------------
+// M735 B3: overlay-in fade origin. Boot-time elements keep the boot clock;
+// elements first shown later (pause/over/toast) must start at their own t=0.
+// ---------------------------------------------------------------------------
+
+test('M747 M735 B3 boot overlay: boot-time element fades from the boot origin (unchanged semantics)', () => {
+  const h = makeRuntimeHarness({ animation: 'overlay-in .28s linear both' });
+  h.runtime.init({ root: h.root });
+  h.runtime.renderFrame(0);
+  close(h.opacity(), 0, 1e-6, 'fade starts at boot t=0');
+  h.runtime.renderFrame(140);
+  close(h.opacity(), 0.5, 1e-6);
+  h.runtime.renderFrame(280);
+  close(h.opacity(), 1, 1e-6);
+  h.runtime.renderFrame(5000);
+  close(h.opacity(), 1, 1e-6, 'fill both holds the end state');
+  h.runtime.stop();
+});
+
+test('M747 M735 B3 late overlay: element shown at t=5000 starts its fade at its own t=0, not boot t=0', () => {
+  const h = makeRuntimeHarness({}); // no animation at boot (hidden overlay)
+  h.runtime.init({ root: h.root });
+  h.runtime.renderFrame(0);
+  close(h.opacity(), 1, 1e-6, 'static before being shown');
+  h.runtime.renderFrame(5000);
+  close(h.opacity(), 1, 1e-6);
+
+  // Shown at t=5000: with a boot origin the 280ms fade would already be finished
+  // (opacity 1); per-element origin restarts it here.
+  h.style.animation = 'overlay-in .28s linear both';
+  h.runtime.handleDirty(h.root);
+  h.runtime.renderFrame(5000);
+  close(h.opacity(), 0, 1e-6, 'late overlay starts at its own t=0');
+  h.runtime.renderFrame(5140);
+  close(h.opacity(), 0.5, 1e-6, 'half-way 140ms after being shown');
+  h.runtime.renderFrame(5280);
+  close(h.opacity(), 1, 1e-6, 'fade completes 280ms after being shown');
+  h.runtime.stop();
+});
+
+test('M747 origin: explicit animationCreatedAtMs timestamp wins over first sighting', () => {
+  const h = makeRuntimeHarness({
+    animation: 'overlay-in .28s linear both',
+    animationCreatedAtMs: 5000,
+  });
+  h.runtime.init({ root: h.root });
+  h.runtime.renderFrame(0);
+  // Created at absolute 5000 while the clock reads 0: elapsed is negative, so
+  // fill both yields the first keyframe (opacity 0) — creation is in the future.
+  close(h.opacity(), 0, 1e-6);
+  h.runtime.renderFrame(5140);
+  close(h.opacity(), 0.5, 1e-6, '140ms after the declared creation instant');
+  h.runtime.renderFrame(5280);
+  close(h.opacity(), 1, 1e-6);
+  h.runtime.stop();
+});
+
+test('M747 origin: signature change restarts the element clock; pure playState flips do not', () => {
+  const h = makeRuntimeHarness({ animation: 'fade-long 2s linear infinite' });
+  // Local keyframes map is KEYFRAMES; fall back to overlay-in via rename below.
+  h.runtime.stop();
+  const h2 = makeRuntimeHarness({ animation: 'overlay-in 2s linear infinite' });
+  h2.runtime.init({ root: h2.root });
+  h2.runtime.renderFrame(0);
+  h2.runtime.renderFrame(1000);
+  close(h2.opacity(), 0.5, 1e-6, 'half-way through the 2s loop at t=1000');
+
+  // Duration change = new animation: CSS restarts it at the change instant.
+  h2.style.animation = 'overlay-in 1s linear infinite';
+  h2.runtime.handleDirty(h2.root);
+  h2.runtime.renderFrame(1000);
+  close(h2.opacity(), 0, 1e-6, 'duration change restarts at the change instant');
+  h2.runtime.renderFrame(1500);
+  close(h2.opacity(), 0.5, 1e-6, 'half-way through the restarted 1s loop');
+
+  // playState running -> paused is a freeze, not a restart: value holds.
+  h2.style.animation = 'overlay-in 1s linear infinite paused';
+  h2.runtime.handleDirty(h2.root);
+  h2.runtime.renderFrame(1750);
+  close(h2.opacity(), 0.75, 1e-6, 'pause freezes at the pause instant (750ms into restarted loop)');
+  h2.runtime.renderFrame(3000);
+  close(h2.opacity(), 0.75, 1e-6, 'frozen value does not advance while paused');
+
+  // Resume continues from the frozen position (250ms more -> loop end).
+  h2.style.animation = 'overlay-in 1s linear infinite running';
+  h2.runtime.handleDirty(h2.root);
+  h2.runtime.renderFrame(3000);
+  close(h2.opacity(), 0.75, 1e-6, 'resume continues without jumping');
+  h2.runtime.renderFrame(3250);
+  close(h2.opacity(), 0, 1e-6, '250ms after resume wraps the 1s loop to 0');
+  h2.runtime.stop();
+});
+
+test('M747 origin: removing the animation clears the origin; re-adding starts fresh', () => {
+  const h = makeRuntimeHarness({ animation: 'overlay-in .28s linear both' });
+  h.runtime.init({ root: h.root });
+  h.runtime.renderFrame(0);
+  h.runtime.renderFrame(280);
+  close(h.opacity(), 1, 1e-6);
+
+  delete h.style.animation;
+  h.runtime.handleDirty(h.root);
+  h.runtime.renderFrame(10000);
+  close(h.opacity(), 1, 1e-6, 'static after removal');
+
+  h.style.animation = 'overlay-in .28s linear both';
+  h.runtime.handleDirty(h.root);
+  h.runtime.renderFrame(10000);
+  close(h.opacity(), 0, 1e-6, 're-added animation starts at its own t=0');
+  h.runtime.renderFrame(10140);
+  close(h.opacity(), 0.5, 1e-6);
+  h.runtime.stop();
+});
+
+test('M747 delay+fill on a late element: backwards fill holds first keyframe during its own delay', () => {
+  const h = makeRuntimeHarness({});
+  h.runtime.init({ root: h.root });
+  h.runtime.renderFrame(0);
+  h.runtime.renderFrame(4000);
+
+  h.style.animation = 'slideIn .45s linear .1s both';
+  h.style.opacity = 0.9; // static differs from keyframe endpoints: fill must win during delay
+  h.runtime.handleDirty(h.root);
+  h.runtime.renderFrame(4000);
+  close(h.opacity(), 0, 1e-6, 'backwards fill applies the first keyframe at creation+0 despite static 0.9');
+  h.runtime.renderFrame(4050);
+  close(h.opacity(), 0, 1e-6, 'still in the 100ms delay window after creation');
+  h.runtime.renderFrame(4100);
+  close(h.opacity(), 0, 1e-6, 'delay boundary: local progress 0');
+  h.runtime.renderFrame(4325);
+  close(h.opacity(), 0.5, 1e-6, '225ms into the 450ms active phase');
+  h.runtime.renderFrame(4550);
+  close(h.opacity(), 1, 1e-6, 'active phase ends 450ms after the delay');
+  h.runtime.renderFrame(9000);
+  close(h.opacity(), 1, 1e-6, 'forwards fill (both) holds afterwards');
+  h.runtime.stop();
+});

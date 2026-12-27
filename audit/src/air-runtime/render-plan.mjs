@@ -3286,6 +3286,17 @@ export function normalizeStyle(raw, sideTables, extras) {
     ...((s.transitions !== undefined || (s.transitionStyle && s.transitionStyle.transitions !== undefined))
       ? { transitions: s.transitions !== undefined ? s.transitions : s.transitionStyle.transitions }
       : {}),
+    // M747: carry a plain-style creation instant through normalization so the
+    // runtime pause tracker can read it off the normalized (effective) style.
+    ...((typeof s.animationCreatedAtMs === 'number' || typeof s.animationCreatedAtMs === 'string')
+      ? { animationCreatedAtMs: s.animationCreatedAtMs }
+      : {}),
+    ...((typeof s.createdAtMs === 'number' || typeof s.createdAtMs === 'string')
+      ? { createdAtMs: s.createdAtMs }
+      : {}),
+    ...((typeof s.animationStartAtMs === 'number' || typeof s.animationStartAtMs === 'string')
+      ? { animationStartAtMs: s.animationStartAtMs }
+      : {}),
   };
 }
 
@@ -5250,6 +5261,16 @@ export function buildRenderPlan(input = {}) {
         }
       }
       const hasShorthand = typeof style.animation === 'string' && style.animation.trim().length > 0;
+      // M747: the pause entry is also the removal signal — a tracked origin whose
+      // records vanished must clear its runtime origin state even when this visit
+      // has neither shorthand nor structured records to sample.
+      if (typeof input.animationPauseEntryOf === 'function' && !hasShorthand && !structured) {
+        try {
+          input.animationPauseEntryOf(originNode, pseudo, style);
+        } catch (_pauseError) {
+          // Removal notification is best-effort; sampling proceeds statically.
+        }
+      }
       if (hasShorthand || structured) {
         let effectiveStyle = style;
         if (structured) {
