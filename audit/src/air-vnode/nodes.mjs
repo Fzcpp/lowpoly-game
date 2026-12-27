@@ -584,7 +584,9 @@ export class VNode {
     for (let k = i - 1; k >= 0; k--) if (sibs[k].nodeType === 1) return sibs[k];
     return null;
   }
-  get children() { return this.childNodes.filter((c) => c.nodeType === 1); }
+  get children() {
+    return makeNodeList(this.childNodes.filter((c) => c.nodeType === 1));
+  }
   get childElementCount() { return this.childNodes.reduce((n, c) => n + (c.nodeType === 1 ? 1 : 0), 0); }
   get firstElementChild() {
     for (const c of this.childNodes) if (c.nodeType === 1) return c;
@@ -924,6 +926,35 @@ export class VFragment extends VNode {
     if (deep) for (const k of this.childNodes) linkChild(c, k.cloneNode(true));
     return c;
   }
+  // Fragment-scoped queries (M633): same walk as elements, root-exclusive.
+  querySelector(selector) { return queryOne(this, selector, false); }
+  querySelectorAll(selector) { return queryAll(this, selector, false); }
+  getElementsByTagName(tag) {
+    const t = String(tag).toUpperCase();
+    return makeNodeList(collectElements(this, false).filter((e) => t === '*' || String(e.tagName).toUpperCase() === t));
+  }
+  getElementsByTagNameNS(ns, localName) {
+    return getElementsByTagNameNSImpl(this, false, ns, localName);
+  }
+  getElementsByClassName(cls) {
+    const tokens = String(cls).split(/[\t\n\f\r ]+/).filter(Boolean);
+    if (!tokens.length) return makeNodeList([]);
+    return makeNodeList(collectElements(this, false).filter((e) => tokens.every((t) => e.classList.contains(t))));
+  }
+}
+
+/** Shared getElementsByTagNameNS walk (element/document/fragment scopes, M633). */
+export function getElementsByTagNameNSImpl(root, includeRoot, ns, localName) {
+  const n = ns == null ? '' : String(ns);
+  const ln = localName == null ? '' : String(localName);
+  const wantLocal = ln === '*' ? '*' : ln.toLowerCase();
+  return makeNodeList(collectElements(root, includeRoot).filter((e) => {
+    const elNs = e.namespaceURI ?? '';
+    if (n !== '' && elNs !== n) return false;
+    if (wantLocal === '*') return true;
+    const local = String(e.localName ?? e._tagLower ?? '').toLowerCase();
+    return local === wantLocal;
+  }));
 }
 
 /** dataset 代理：驼峰键 <-> data-kebab 属性双向映射。 */
@@ -1046,9 +1077,15 @@ export class VElement extends VNode {
     this.style = this._styleDecl;
     this.dataset = createDataset(this);
     const self = this;
-    this.classList = {
+    // Proxy-backed DOMTokenList: numeric indexing + iterators read live
+    // `_cls` (M633); method surface below stays the single implementation.
+    this.classList = new Proxy({
       get length() { return self._cls.length; },
-      item(i) { return self._cls[Number(i)] ?? null; },
+      item(i) {
+        const n = Number(i);
+        if (!Number.isInteger(n) || n < 0 || n >= self._cls.length) return null;
+        return self._cls[n];
+      },
       contains(t) { return self._cls.includes(String(t)); },
       add(...tokens) {
         let changed = false;
@@ -1093,6 +1130,9 @@ export class VElement extends VNode {
         const api = this;
         self._cls.slice().forEach((token, index) => cb.call(thisArg, token, index, api));
       },
+      entries() { return self._cls.entries(); },
+      keys() { return self._cls.keys(); },
+      values() { return self._cls.values(); },
       get value() { return self._cls.join(' '); },
       set value(v) {
         self._cls = parseClassList(v == null ? '' : String(v));
@@ -1100,7 +1140,15 @@ export class VElement extends VNode {
       },
       [Symbol.iterator]() { return self._cls[Symbol.iterator](); },
       toString() { return self._cls.join(' '); },
-    };
+    }, {
+      get(target, prop) {
+        if (typeof prop === 'string' && /^\d+$/.test(prop)) {
+          const v = self._cls[Number(prop)];
+          return v === undefined ? undefined : v;
+        }
+        return Reflect.get(target, prop, target);
+      },
+    });
     if (lower === 'img') installImageSurface(this);
     else if (lower === 'canvas') installCanvasSurface(this);
   }
@@ -1269,8 +1317,11 @@ export class VElement extends VNode {
         const t = String(tag).toUpperCase();
         return makeNodeList(collectElements(this, false).filter((e) => t === '*' || String(e.tagName).toUpperCase() === t));
       };
+      frag.getElementsByTagNameNS = function (ns, localName) {
+        return getElementsByTagNameNSImpl(this, false, ns, localName);
+      };
       frag.getElementsByClassName = function (cls) {
-        const tokens = String(cls).trim().split(/\s+/).filter(Boolean);
+        const tokens = String(cls).split(/[\t\n\f\r ]+/).filter(Boolean);
         if (!tokens.length) return makeNodeList([]);
         return makeNodeList(collectElements(this, false).filter((e) => tokens.every((x) => e.classList.contains(x))));
       };
@@ -1521,8 +1572,11 @@ export class VElement extends VNode {
     const t = String(tag).toUpperCase();
     return makeNodeList(collectElements(this, false).filter((e) => t === '*' || String(e.tagName).toUpperCase() === t));
   }
+  getElementsByTagNameNS(ns, localName) {
+    return getElementsByTagNameNSImpl(this, false, ns, localName);
+  }
   getElementsByClassName(cls) {
-    const tokens = String(cls).trim().split(/\s+/).filter(Boolean);
+    const tokens = String(cls).split(/[\t\n\f\r ]+/).filter(Boolean);
     if (!tokens.length) return makeNodeList([]);
     return makeNodeList(collectElements(this, false).filter((e) => tokens.every((t) => e.classList.contains(t))));
   }
@@ -1551,8 +1605,11 @@ export class VElement extends VNode {
         const t = String(tag).toUpperCase();
         return makeNodeList(collectElements(this, false).filter((e) => t === '*' || String(e.tagName).toUpperCase() === t));
       };
+      tfrag.getElementsByTagNameNS = function (ns, localName) {
+        return getElementsByTagNameNSImpl(this, false, ns, localName);
+      };
       tfrag.getElementsByClassName = function (cls) {
-        const tokens = String(cls).trim().split(/\s+/).filter(Boolean);
+        const tokens = String(cls).split(/[\t\n\f\r ]+/).filter(Boolean);
         if (!tokens.length) return makeNodeList([]);
         return makeNodeList(collectElements(this, false).filter((e) => tokens.every((x) => e.classList.contains(x))));
       };

@@ -555,7 +555,7 @@ function matchesAttr(el, a) {
   if (a.caseInsensitive) { val = val.toLowerCase(); expected = expected.toLowerCase(); }
   switch (a.op) {
     case '=': return val === expected;
-    case '~=': return expected !== '' && !/\s/.test(expected) && val.split(/\s+/).includes(expected);
+    case '~=': return expected !== '' && !/[\t\n\f\r ]/.test(expected) && val.split(/[\t\n\f\r ]+/).includes(expected);
     case '|=': return val === expected || val.startsWith(`${expected}-`);
     case '^=': return expected !== '' && val.startsWith(expected);
     case '$=': return expected !== '' && val.endsWith(expected);
@@ -636,7 +636,7 @@ export function collectElements(root, includeRoot) {
   walk(root, includeRoot);
   return out;
 }
-/** 给结果数组挂上非枚举的 item(index) 方法（NodeList 兼容）。 */
+/** 给结果数组挂上非枚举的 item(index) 方法与 namedItem(name)（HTMLCollection 兼容）。 */
 export function makeNodeList(items) {
   const list = Array.isArray(items) ? items.slice() : Array.from(items);
   Object.defineProperty(list, 'item', {
@@ -644,6 +644,19 @@ export function makeNodeList(items) {
       const i = Number(index);
       if (!Number.isInteger(i) || i < 0 || i >= this.length) return null;
       return this[i];
+    },
+    enumerable: false,
+    configurable: true,
+    writable: true,
+  });
+  Object.defineProperty(list, 'namedItem', {
+    value: function namedItem(name) {
+      const n = String(name);
+      for (const el of this) {
+        if (el && el.nodeType === 1
+          && (readAttr(el, 'id') === n || (readAttr(el, 'name') ?? null) === n)) return el;
+      }
+      return null;
     },
     enumerable: false,
     configurable: true,

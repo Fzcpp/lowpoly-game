@@ -114,7 +114,7 @@ function parseStartTag(s, start, parentSvg) {
       }
     }
     // 重复属性首者胜（HTML 规范：后续同名属性丢弃），避免 id/class 等后写覆盖先行值。
-    if (attrName && !attrs.some(([n]) => n === attrName)) attrs.push([attrName, decodeEntities(value)]);
+    if (attrName && !attrs.some(([n]) => n === attrName)) attrs.push([attrName, decodeEntities(value, { inAttribute: true })]);
   }
   return { tag, tagLower, attrs, selfClosing, end: i, inSvg };
 }

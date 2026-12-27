@@ -302,7 +302,7 @@ export class VirtualDocument extends VNode {
       .filter((e) => t === '*' || String(e.tagName).toUpperCase() === t));
   }
   getElementsByClassName(cls) {
-    const tokens = String(cls).trim().split(/\s+/).filter(Boolean);
+    const tokens = String(cls).split(/[\t\n\f\r ]+/).filter(Boolean);
     if (!tokens.length) return makeNodeList([]);
     return makeNodeList(collectElements(this.documentElement || this, true)
       .filter((e) => tokens.every((t) => e.classList.contains(t))));
@@ -311,6 +311,16 @@ export class VirtualDocument extends VNode {
     const v = String(name);
     return makeNodeList(collectElements(this.documentElement || this, true)
       .filter((e) => e.getAttribute('name') === v));
+  }
+  getElementsByTagNameNS(ns, localName) {
+    const n = ns == null ? '' : String(ns);
+    const ln = localName == null ? '' : String(localName);
+    const wantLocal = ln === '*' ? '*' : ln.toLowerCase();
+    return makeNodeList(collectElements(this.documentElement || this, true).filter((e) => {
+      if (n !== '' && (e.namespaceURI ?? '') !== n) return false;
+      if (wantLocal === '*') return true;
+      return String(e.localName ?? e._tagLower ?? '').toLowerCase() === wantLocal;
+    }));
   }
   // ---- 脏队列 ----
   /** 双签名：节点调用 `doc._enqueueDirty(node, mask)`；document 自身调用 `doc._enqueueDirty(mask)`。 */
