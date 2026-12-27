@@ -77,6 +77,7 @@ const GL_FALLBACK = Object.freeze({
   CURRENT_PROGRAM: 0x8b8d,
   VERTEX_ARRAY_BINDING: 0x85b5,
   ACTIVE_TEXTURE: 0x84e0,
+  COLOR_CLEAR_VALUE: 0x0c22,
   BLEND: 0x0be2,
   SCISSOR_TEST: 0x0c11,
   SCISSOR_BOX: 0x0c10,
@@ -198,6 +199,10 @@ function snapshotGLState(gl) {
   }
   callIf(gl, 'activeTexture', activeTex);
 
+  const clearRaw = safeGetParameter(gl, enumOf(gl, 'COLOR_CLEAR_VALUE'));
+  const clearColor = clearRaw && clearRaw.length >= 4
+    ? [Number(clearRaw[0]), Number(clearRaw[1]), Number(clearRaw[2]), Number(clearRaw[3])]
+    : null;
   const caps = {};
   if (typeof gl.isEnabled === 'function') {
     for (const key of ['BLEND', 'SCISSOR_TEST', 'STENCIL_TEST', 'DEPTH_TEST']) {
@@ -223,6 +228,7 @@ function snapshotGLState(gl) {
     activeBinding: activeBinding === undefined ? null : activeBinding,
     prog: safeGetParameter(gl, enumOf(gl, 'CURRENT_PROGRAM')) || null,
     vao: safeGetParameter(gl, enumOf(gl, 'VERTEX_ARRAY_BINDING')),
+    clearColor,
     caps,
     blend,
   };
@@ -245,6 +251,9 @@ function restoreGLState(gl, saved) {
   callIf(gl, 'useProgram', saved.prog || null);
   if (saved.vao !== undefined && typeof gl.bindVertexArray === 'function') {
     callIf(gl, 'bindVertexArray', saved.vao || null);
+  }
+  if (saved.clearColor && typeof gl.clearColor === 'function') {
+    gl.clearColor(saved.clearColor[0], saved.clearColor[1], saved.clearColor[2], saved.clearColor[3]);
   }
   for (const key of ['BLEND', 'SCISSOR_TEST', 'STENCIL_TEST', 'DEPTH_TEST']) {
     if (saved.caps[key] === undefined) continue;
