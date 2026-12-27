@@ -19,6 +19,19 @@
 // TO_DATA_URL_UNSUPPORTED error. options.preferOffscreen === true restores the legacy
 // OffscreenCanvas-first ordering; options.createRealCanvas(width, height, element)
 // supplies the real-canvas factory directly.
+//
+// Sizing contract (M582):
+// - Backing size always follows the element width/height attributes (or reflected
+//   properties), never CSS layout size. Explicit 0 clamps to a 1px backing; each such
+//   clamp is counted in the zeroClampedSyncs stat so 1x1 degeneration is observable.
+// - getDirtyVersion(element) syncs the tracked size before answering, so an
+//   attribute-only resize bumps the version exactly once even without an intervening
+//   getContext/toDataURL/syncElement call; repeated reads are idempotent.
+// - options.adoptHostCanvasElement === true lets a real host canvas passed as the
+//   element be adopted as its own backing (no factory mint, no FACTORY_MISSING).
+//   Default off: virtual elements keep the factory-minted backing.
+// - options.wrapContexts === false returns the raw 2D context: mutations through it
+//   do not advance getDirtyVersion, so version-based presenters must keep wrapping.
 
 import { CANVAS_HOST_ERROR_CODES as CODES, createCanvasHostError } from './errors.mjs';
 
@@ -298,6 +311,7 @@ export function createCanvasBackend(options = {}) {
   const realCanvasFactory = resolveRealCanvasFactory(opts, env);
 
   const getWebGL2 = resolveWebGL2Getter(opts);
+  const adoptHostCanvasElement = opts.adoptHostCanvasElement === true;
   const wrapContexts = opts.wrapContexts !== false;
   const defaultContextAttributes = isObjectLike(opts.contextAttributes) ? { ...opts.contextAttributes } : {};
   const strictErrors = opts.strictErrors === true;
@@ -311,6 +325,7 @@ export function createCanvasBackend(options = {}) {
   let hostCanvasesCreated = 0;
   let sizeSyncs = 0;
   let resizeClears = 0;
+  let zeroClampedSyncs = 0;
   let webgl2Requests = 0;
   let webgl2Passthroughs = 0;
   let toDataURLCalls = 0;
@@ -359,6 +374,18 @@ export function createCanvasBackend(options = {}) {
 
   function ensureHostCanvas(rec, width, height, operation) {
     if (rec.hostCanvas) {
+      syncHostCanvasSize(rec, width, height, operation);
+      return rec.hostCanvas;
+    }
+    if (adoptHostCanvasElement && isHostCanvasLike(rec.element) && !isVirtualElementLike(rec.element)) {
+      rec.hostCanvas = rec.element;
+      rec.directHostCanvas = true;
+      hostCanvasesCreated += 1;
+      try {
+        Object.defineProperty(rec.hostCanvas, '__airHostCanvas', { value: true, configurable: true, enumerable: false });
+      } catch {
+        rec.hostCanvas.__airHostCanvas = true;
+      }
       syncHostCanvasSize(rec, width, height, operation);
       return rec.hostCanvas;
     }
@@ -415,6 +442,9 @@ export function createCanvasBackend(options = {}) {
     const hostCanvas = rec.hostCanvas;
     const targetW = Math.max(1, Math.round(width));
     const targetH = Math.max(1, Math.round(height));
+    if ((targetW !== width || targetH !== height) && (width <= 0 || height <= 0)) {
+      zeroClampedSyncs += 1;
+    }
     const curW = readBackingDimension(hostCanvas, 'width');
     const curH = readBackingDimension(hostCanvas, 'height');
     const sizeChanged = curW !== targetW || curH !== targetH || !rec.sizeInitialized;
@@ -774,7 +804,12 @@ export function createCanvasBackend(options = {}) {
     assertUsable('getDirtyVersion');
     if (!isObjectLike(canvasElOrInput)) return null;
     const rec = records.get(canvasElOrInput);
-    if (rec) return rec.dirtyVersion;
+    if (rec) {
+      if (rec.hostCanvas) {
+        syncHostCanvasSize(rec, readDimension(rec.element, 'width'), readDimension(rec.element, 'height'), 'getDirtyVersion');
+      }
+      return rec.dirtyVersion;
+    }
     if (typeof canvasElOrInput.__drawVersion === 'function') {
       try {
         return canvasElOrInput.__drawVersion();
@@ -839,6 +874,7 @@ export function createCanvasBackend(options = {}) {
       trackedElements: allRecords.size,
       sizeSyncs,
       resizeClears,
+      zeroClampedSyncs,
       webgl2Requests,
       webgl2Passthroughs,
       unsupportedKindRequests,
