@@ -5103,11 +5103,58 @@ export function createAirGameBoot(input = {}) {
 
     // 11. Input bridge
     const ibExtra = isObjectLike(options.inputBridge) && !Array.isArray(options.inputBridge) ? options.inputBridge : {};
+    // M969: layout feedback returns boxes with M922's pure-translation
+    // %-shift already baked in (runtime boxes keep `resolvedTransform`).
+    // The bridge resolves the full transform matrix from the forwarded
+    // side tables and inverse-maps the pointer into the box's own space,
+    // so it must be given the PRE-transform box — otherwise a centered
+    // element shifts twice. Un-shift by the runtime box's resolved
+    // pure-translation part only (non-translation matrices never moved
+    // layout boxes); every failure path returns the rect unchanged.
+    const bootInputLayoutOf = (node) => {
+      const rect = layoutFeedback.getRect(node);
+      if (!rect || typeof rect !== 'object') return rect;
+      try {
+        const runtimeHandle = handle && typeof handle === 'object'
+          && handle.runtime && typeof handle.runtime === 'object'
+          ? handle.runtime
+          : null;
+        if (!runtimeHandle || typeof runtimeHandle.getLayoutBox !== 'function') return rect;
+        let assemblyNode = null;
+        try {
+          assemblyNode = docSync && typeof docSync.resolveAssemblyNode === 'function'
+            ? docSync.resolveAssemblyNode(node)
+            : null;
+        } catch {
+          assemblyNode = null;
+        }
+        const box = runtimeHandle.getLayoutBox(assemblyNode || node);
+        const rt = box ? box.resolvedTransform : null;
+        if (!Array.isArray(rt) || rt.length !== 6) return rect;
+        if (!(rt[0] === 1 && rt[1] === 0 && rt[2] === 0 && rt[3] === 1)) return rect;
+        const tx = Number(rt[4]);
+        const ty = Number(rt[5]);
+        if (!Number.isFinite(tx) || !Number.isFinite(ty) || (tx === 0 && ty === 0)) return rect;
+        const x = rect.x - tx;
+        const y = rect.y - ty;
+        return {
+          ...rect,
+          x,
+          y,
+          left: x,
+          top: y,
+          right: x + rect.width,
+          bottom: y + rect.height,
+        };
+      } catch {
+        return rect;
+      }
+    };
     const inputBridgeOptions = {
       doc,
       platform: bootPlatform,
       getViewport: () => readLiveViewport(),
-      getLayoutOf: (node) => layoutFeedback.getRect(node),
+      getLayoutOf: bootInputLayoutOf,
       now: () => nowMs(),
     };
     for (const key of ['clickThresholdPx', 'clickIntervalMs', 'compatMouse', 'viewportToDocument']) {
@@ -5120,6 +5167,78 @@ export function createAirGameBoot(input = {}) {
         ? deps.getStyleOf
         : (typeof ibExtra.getStyleOf === 'function' ? ibExtra.getStyleOf : null));
     inputBridgeOptions.getStyleOf = inputStyleOf || bootStyleOf;
+    // M969: forward live transform side tables to the input bridge. The
+    // bridge hit-tests the live doc, while M947 attaches
+    // `_transformSideTables` to the assembly doc only — without this
+    // forwarding, a %-translated element's StyleRecord TRANSFORM_REF
+    // resolves to its abs-only matrix and hit-testing targets the
+    // untransformed box. The getter reads the CURRENT handle on every
+    // hit-test (the bridge is created before the assembly exists), the
+    // assembly doc's attached getter wins where present (runtime/assembly
+    // merged view), then resolver live tables, then an explicit caller
+    // hook. Every source is fail-soft: absence or a throw yields null
+    // (ordinary untransformed hit-testing), never an init failure.
+    const callerSideTables = typeof options.getSideTables === 'function'
+      ? options.getSideTables
+      : (typeof deps.getSideTables === 'function'
+        ? deps.getSideTables
+        : (typeof ibExtra.getSideTables === 'function'
+          ? ibExtra.getSideTables
+          : (options.sideTables !== undefined
+            ? options.sideTables
+            : (deps.sideTables !== undefined ? deps.sideTables : ibExtra.sideTables))));
+    const bootInputSideTables = () => {
+      try {
+        const current = handle && typeof handle === 'object' ? handle : null;
+        if (current) {
+          if (typeof current.getSideTables === 'function') {
+            const tables = current.getSideTables();
+            if (tables && typeof tables === 'object') return tables;
+          }
+          const assemblyDoc = current.doc && typeof current.doc === 'object' ? current.doc : null;
+          const attached = assemblyDoc ? assemblyDoc._transformSideTables : null;
+          if (typeof attached === 'function') {
+            const tables = attached();
+            if (tables && typeof tables === 'object') return tables;
+          } else if (attached && typeof attached === 'object') {
+            return attached;
+          }
+          const resolver = current.styleResolver && typeof current.styleResolver === 'object'
+            ? current.styleResolver
+            : null;
+          const resolverTables = resolver ? resolver._tables : null;
+          if (resolverTables && typeof resolverTables === 'object') {
+            return {
+              shadows: resolverTables.shadows,
+              transforms: resolverTables.transforms,
+              gradients: resolverTables.gradients,
+              images: resolverTables.images,
+              fontFamilies: resolverTables.fontFamilies,
+              backgroundLayers: resolverTables.backgroundLayers,
+            };
+          }
+          const runtimeHandle = current.runtime && typeof current.runtime === 'object'
+            ? current.runtime
+            : null;
+          if (runtimeHandle && typeof runtimeHandle.getSideTables === 'function') {
+            const tables = runtimeHandle.getSideTables();
+            if (tables && typeof tables === 'object') return tables;
+          }
+        }
+      } catch {
+        // Fall through to the explicit caller hook / null below.
+      }
+      try {
+        const tables = typeof callerSideTables === 'function' ? callerSideTables() : callerSideTables;
+        return tables && typeof tables === 'object' ? tables : null;
+      } catch {
+        return null;
+      }
+    };
+    // Always forwarded: the getter returns null (never throws) when no
+    // source supplies tables, and a null result falls through to the
+    // bridge/hit-test live-doc `_transformSideTables` fallback.
+    inputBridgeOptions.getSideTables = bootInputSideTables;
     const createBridgeFn = typeof deps.createInputBridge === 'function' ? deps.createInputBridge : createAirInputBridge;
     try {
       inputBridge = createBridgeFn(inputBridgeOptions);
