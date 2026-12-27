@@ -596,8 +596,13 @@ class EnvState {
     let insetMask = 0;
     if (patch.safeAreaInsets !== undefined || patch.safeArea !== undefined || patch['safe-area'] !== undefined) {
       const prevInsets = this.safeAreaInsets;
+      // A `safeArea`-keyed patch carries a wx safe RECT by contract, so wrap
+      // it as `{ safeArea: rect }` — passing the bare rect would be read as
+      // inset distances. Derive against the patched window size.
       const nextInsets = normalizeSafeAreaInsetsInput(
-        patch.safeAreaInsets !== undefined ? patch.safeAreaInsets : (patch.safeArea ?? patch['safe-area']),
+        patch.safeAreaInsets !== undefined
+          ? patch.safeAreaInsets
+          : { safeArea: patch.safeArea ?? patch['safe-area'] },
         { width: nextWidth, height: nextHeight },
       );
       for (const edge of SAFE_AREA_EDGES) {

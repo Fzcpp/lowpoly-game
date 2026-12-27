@@ -466,23 +466,28 @@ export class EnvDependencyRegistry {
     for (const key of ['width', 'height', 'dpr', 'devicePixelRatio', 'rootPx', 'orientation', 'safeArea', 'safeAreaInsets', 'safe-area']) {
       if (partial[key] !== undefined) vpPatch[key] = partial[key];
     }
-    let insetApplied = false;
-    if (partial.safeAreaInsets !== undefined) {
-      env.setSafeAreaInsets(partial.safeAreaInsets);
-      insetApplied = true;
-    } else if (partial.safeArea !== undefined || partial['safe-area'] !== undefined) {
-      env.setSafeAreaInsets(partial.safeArea ?? partial['safe-area']);
-      insetApplied = true;
+    // Fold the inset patch into the same setViewport call as the geometry:
+    // a `safeArea`-keyed rect must derive against the PATCHED window size,
+    // and bare rect edges must never reach the normalizer unwrapped (a bare
+    // {top,right,bottom,left} map is read as inset distances). Precedence:
+    // top-level keys win over viewport-nested keys, safeAreaInsets wins over
+    // the safeArea rect form.
+    if (partial.viewport && typeof partial.viewport === 'object') {
+      if (partial.viewport.safeArea !== undefined || partial.viewport['safe-area'] !== undefined) {
+        vpPatch.safeArea = partial.viewport.safeArea ?? partial.viewport['safe-area'];
+      }
+      if (partial.viewport.safeAreaInsets !== undefined) {
+        delete vpPatch.safeArea;
+        vpPatch.safeAreaInsets = partial.viewport.safeAreaInsets;
+      }
     }
-    delete vpPatch.safeAreaInsets;
-    delete vpPatch.safeArea;
-    delete vpPatch['safe-area'];
-    if (!insetApplied && partial.viewport && typeof partial.viewport === 'object'
-      && (partial.viewport.safeArea !== undefined || partial.viewport.safeAreaInsets !== undefined)) {
-      env.setSafeAreaInsets(partial.viewport.safeAreaInsets ?? partial.viewport.safeArea);
-      insetApplied = true;
-      delete vpPatch.safeArea;
+    if (partial.safeArea !== undefined || partial['safe-area'] !== undefined) {
       delete vpPatch.safeAreaInsets;
+      vpPatch.safeArea = partial.safeArea ?? partial['safe-area'];
+    }
+    if (partial.safeAreaInsets !== undefined) {
+      delete vpPatch.safeArea;
+      vpPatch.safeAreaInsets = partial.safeAreaInsets;
     }
     if (Object.keys(vpPatch).length > 0) env.setViewport(vpPatch);
 

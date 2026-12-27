@@ -229,3 +229,61 @@ test('M744 integration gap (documented): air-style evaluator still rejects env()
   assert.equal(evaluateCalc('max(16px, env(safe-area-inset-top))', { viewport: { width: 390, height: 844 } }), null);
   assert.equal(resolveSafeAreaLengthPx('max(16px, env(safe-area-inset-top))', env), 47);
 });
+
+test('M744 regression (r1 P2-1): wx safeArea rect derives through setViewport/applyEnvChange safeArea keys', () => {
+  const RECT = { left: 0, right: 390, top: 44, bottom: 834, width: 390, height: 790 };
+  const DERIVED = { top: 44, right: 0, bottom: 10, left: 0 };
+
+  // EnvState.setViewport({ safeArea | safe-area }): the value is a wx RECT
+  // (window-relative edges), so insets are left/top/windowWidth-right/
+  // windowHeight-bottom — never the rect edges verbatim (round-1 bug stored
+  // bottom inset 834 / right inset 390 silently).
+  const viaVp = createEnvState({ width: 390, height: 844 });
+  const vpMask = viaVp.setViewport({ safeArea: RECT });
+  assert.deepEqual(getSafeAreaInsets(viaVp), DERIVED);
+  assert.equal(vpMask & ENV_SAFE_AREA_INSET_TOP, ENV_SAFE_AREA_INSET_TOP);
+  assert.equal(vpMask & ENV_SAFE_AREA_INSET_BOTTOM, ENV_SAFE_AREA_INSET_BOTTOM);
+  assert.equal(vpMask & ENV_SAFE_AREA_INSET_RIGHT, 0, 'derived right inset is 0, not the rect edge 390');
+  const viaVpKebab = createEnvState({ width: 390, height: 844 });
+  viaVpKebab.setViewport({ 'safe-area': RECT });
+  assert.deepEqual(getSafeAreaInsets(viaVpKebab), DERIVED);
+  // Bare safeAreaInsets maps stay inset distances by contract.
+  const bare = createEnvState({ width: 390, height: 844 });
+  bare.setViewport({ safeAreaInsets: RECT });
+  assert.deepEqual(getSafeAreaInsets(bare), { top: 44, right: 390, bottom: 834, left: 0 });
+  // Geometry + rect in one call derives against the PATCHED window size.
+  const resized = createEnvState({ width: 800, height: 600 });
+  resized.setViewport({ width: 390, height: 844, safeArea: RECT });
+  assert.deepEqual(getSafeAreaInsets(resized), DERIVED);
+
+  // Registry applyEnvChange forms (top-level, kebab, viewport-nested).
+  for (const partial of [
+    { safeArea: RECT },
+    { 'safe-area': RECT },
+    { viewport: { safeArea: RECT } },
+    { viewport: { 'safe-area': RECT } },
+    { safeAreaInsets: { safeArea: RECT } },
+    { viewport: { safeAreaInsets: { safeArea: RECT } } },
+  ]) {
+    const registry = new EnvDependencyRegistry({ envState: { width: 390, height: 844 } });
+    const result = registry.applyEnvChange(partial);
+    assert.deepEqual(getSafeAreaInsets(registry.envState), DERIVED, JSON.stringify(Object.keys(partial)));
+    assert.equal(result.changedEnvBits, ENV_SAFE_AREA_INSET_TOP | ENV_SAFE_AREA_INSET_BOTTOM);
+    assert.equal(resolveSafeAreaLengthPx('env(safe-area-inset-bottom)', registry.envState), 10);
+  }
+  const viaRegistrySetViewport = new EnvDependencyRegistry({ envState: { width: 390, height: 844 } });
+  viaRegistrySetViewport.setViewport({ safeArea: RECT });
+  assert.deepEqual(getSafeAreaInsets(viaRegistrySetViewport.envState), DERIVED);
+
+  // Geometry + rect in one registry call derives against the patched size.
+  const mixed = new EnvDependencyRegistry({ envState: { width: 800, height: 600 } });
+  mixed.applyEnvChange({ width: 390, height: 844, safeArea: RECT });
+  assert.deepEqual(getSafeAreaInsets(mixed.envState), DERIVED);
+  assert.deepEqual([mixed.envState.width, mixed.envState.height], [390, 844]);
+
+  // Rejected inset patch rolls back geometry too (registry capture/restore).
+  const guarded = new EnvDependencyRegistry({ envState: { width: 390, height: 844 } });
+  assert.throws(() => guarded.applyEnvChange({ width: 999, safeAreaInsets: { top: -1 } }), /safeAreaInsets\.top/);
+  assert.equal(guarded.envState.width, 390);
+  assert.deepEqual(getSafeAreaInsets(guarded.envState), { top: 0, right: 0, bottom: 0, left: 0 });
+});
