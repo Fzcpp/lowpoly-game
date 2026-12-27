@@ -52,13 +52,19 @@ function pageBytes(page) {
   return null;
 }
 
+// Strides are in PIXELS; the byte offset of pixel column x is x * bpp
+// (M1036: previously the stride was used raw as a byte stride while x was
+// scaled by bpp, so rgba8 (>= 2px wide) rects compared/copied the wrong
+// rows — a dirty rgba glyph could be deduped against, or copied from, bytes
+// belonging to a different glyph, desyncing the shadow from the page).
 function sameBytesInRect(a, strideA, b, strideB, rect, bpp = 1) {
   if (!a || !b) return false;
+  const rowBytes = rect.w * bpp;
   for (let row = 0; row < rect.h; row += 1) {
-    const ra = (rect.y + row) * strideA + rect.x * bpp;
-    const rb = (rect.y + row) * strideB + rect.x * bpp;
-    const rowLen = rect.w * bpp;
-    for (let col = 0; col < rowLen; col += 1) {
+    const ra = ((rect.y + row) * strideA + rect.x) * bpp;
+    const rb = ((rect.y + row) * strideB + rect.x) * bpp;
+    if (ra + rowBytes > a.length || rb + rowBytes > b.length) return false;
+    for (let col = 0; col < rowBytes; col += 1) {
       if (a[ra + col] !== b[rb + col]) return false;
     }
   }
@@ -68,8 +74,8 @@ function sameBytesInRect(a, strideA, b, strideB, rect, bpp = 1) {
 function copyRectInto(dst, dstStride, src, srcStride, rect, bpp = 1) {
   const rowBytes = rect.w * bpp;
   for (let row = 0; row < rect.h; row += 1) {
-    const s = (rect.y + row) * srcStride + rect.x * bpp;
-    const d = (rect.y + row) * dstStride + rect.x * bpp;
+    const s = ((rect.y + row) * srcStride + rect.x) * bpp;
+    const d = ((rect.y + row) * dstStride + rect.x) * bpp;
     if (s + rowBytes > src.length || d + rowBytes > dst.length) return;
     dst.set(src.subarray(s, s + rowBytes), d);
   }
