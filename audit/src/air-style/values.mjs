@@ -3755,9 +3755,10 @@ function sampleAtLocal(localMs, durationMs, totalMs, iterations, direction, fill
   }
   let iteration = Math.floor(localMs / durationMs);
   let localProgress = (localMs - iteration * durationMs) / durationMs;
-  if (localProgress > 1 - 1e-9 && localProgress <= 1 && Number.isFinite(totalMs)) {
+  if (localProgress > 1 - 1e-9 && localProgress <= 1 && Number.isFinite(totalMs) && iteration === Math.ceil(iterations) - 1) {
     // Within float dust of the end of the final iteration: report `after`
     // so exact-boundary samples do not linger one ulp short of done.
+    // Intermediate iteration boundaries fall through to the rollover below.
     if (fillMode === 'forwards' || fillMode === 'both') {
       const lastIteration = Math.ceil(iterations) - 1;
       const frac = iterations - Math.floor(iterations);

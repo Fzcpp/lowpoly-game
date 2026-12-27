@@ -68,6 +68,54 @@ test('m641 sampler mid-animation progress is untouched by snapping', () => {
   assert.ok(Math.abs(nearEnd.progress - 299.999 / 300) < 1e-12);
 });
 
+test('m641 sampler finite intermediate boundary rolls over, not after (P1-1)', () => {
+  // 2.007 * 1000 overshoots in float, so the first iteration boundary has
+  // localProgress within 1e-9 of 1. Only the final iteration may report
+  // `after`; intermediate boundaries roll to the next iteration start.
+  assert.deepEqual(
+    sampleAnimationProgress({ duration: 2.007, iterationCount: 2, fillMode: 'forwards' }, 2007),
+    { phase: 'active', progress: 0, iteration: 1 },
+  );
+  assert.deepEqual(
+    sampleAnimationProgress({ duration: 2.007, iterationCount: 2, fillMode: 'none' }, 2007),
+    { phase: 'active', progress: 0, iteration: 1 },
+  );
+  assert.deepEqual(
+    sampleAnimationProgress({ duration: 2.007, iterationCount: 2, fillMode: 'backwards' }, 2007),
+    { phase: 'active', progress: 0, iteration: 1 },
+  );
+  assert.deepEqual(
+    sampleAnimationProgress({ duration: 2.007, iterationCount: 2, direction: 'alternate', fillMode: 'forwards' }, 2007),
+    { phase: 'active', progress: 1, iteration: 1 },
+  );
+  assert.deepEqual(
+    sampleAnimationProgress({ duration: 2.007, iterationCount: 2, direction: 'alternate', fillMode: 'none' }, 2007),
+    { phase: 'active', progress: 1, iteration: 1 },
+  );
+  // Final boundary still expires correctly for the same spec.
+  assert.deepEqual(
+    sampleAnimationProgress({ duration: 2.007, iterationCount: 2, fillMode: 'forwards' }, 4014),
+    { phase: 'after', progress: 1, iteration: 1 },
+  );
+  assert.equal(sampleAnimationProgress({ duration: 2.007, iterationCount: 2, fillMode: 'none' }, 4014), null);
+});
+
+test('m641 sampler intermediate-boundary sweep spot (integer ms durations)', () => {
+  // Regression sweep for P1-1: every millisecond duration 1..20000ms/1000
+  // sampled at its first iteration boundary must roll over to iteration 1.
+  let badIntermediate = 0;
+  let badFinal = 0;
+  for (let ms = 1; ms <= 20000; ms++) {
+    const duration = ms / 1000;
+    const mid = sampleAnimationProgress({ duration, iterationCount: 2, fillMode: 'forwards' }, ms);
+    if (!mid || mid.phase !== 'active' || mid.progress !== 0 || mid.iteration !== 1) badIntermediate++;
+    const fin = sampleAnimationProgress({ duration, iterationCount: 1, fillMode: 'forwards' }, ms);
+    if (!fin || fin.phase !== 'after' || fin.progress !== 1 || fin.iteration !== 0) badFinal++;
+  }
+  assert.equal(badIntermediate, 0);
+  assert.equal(badFinal, 0);
+});
+
 test('m641 sampler zero-duration and no-fill expiry with dust', () => {
   assert.deepEqual(
     sampleAnimationProgress({ duration: 0, fillMode: 'forwards' }, 0),
