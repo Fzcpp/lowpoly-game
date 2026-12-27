@@ -115,8 +115,11 @@
 //   matrix), setLineDash/getLineDash/lineDashOffset through a tracked copy
 //   (getLineDash returns a fresh array; host setLineDash is called before
 //   the tracked copy commits, so a throwing/missing host never desyncs
-//   tracked vs host state), drawImage 9-arg negative-dw/dh by swapping
-//   source/dest rects before forwarding, and the numeric/string state
+//   tracked vs host state), drawImage normalized before forwarding
+//   (M1016: negative sw/sh/dw/dh rects flipped positive, source rects
+//   overhanging the image clipped with the destination rect clipped in
+//   the same proportion, fully-outside/zero-area sources dropped without
+//   a host call), and the numeric/string state
 //   props globalAlpha, lineWidth, shadowBlur, shadowOffsetX/Y with spec
 //   ignore rules plus globalCompositeOperation restricted to the spec 26
 //   values (invalid writes ignored). Hostile getters/valueOf/toString on
@@ -617,6 +620,9 @@ function registerWrappedOwner(context, owner) {
     // forced to 1) so save/restore and write-back keep host and tracked
     // state in sync; the spec default is transparent black.
     shadowColor: 'rgba(0, 0, 0, 0)',
+    // M1016: imageSmoothingEnabled tracked boolean (spec default true),
+    // saved/restored with the stack like the other state props.
+    smoothing: true,
     composite: 'source-over',
     // M943: transform matrix tracked purely from method arguments so dirty
     // tracking never calls host getTransform()/measureText() (which would
@@ -833,6 +839,7 @@ function registerWrappedOwner(context, owner) {
           shadowOffsetX: state.shadowOffsetX,
           shadowOffsetY: state.shadowOffsetY,
           shadowColor: state.shadowColor,
+          smoothing: state.smoothing,
           composite: state.composite,
         });
         return callEnhanced(name, args);
@@ -842,6 +849,8 @@ function registerWrappedOwner(context, owner) {
       return (...args) => {
         const result = callEnhanced(name, args);
         const snap = state.stack.pop();
+        // round-1 P2: seed guard — a snap pushed before seedEnhancedStateFromHost
+        // ran (upgrade race) may predate the smoothing seed; never restore undefined.
         if (snap) {
           state.matrix = snap.matrix;
           state.dash = snap.dash;
@@ -852,11 +861,15 @@ function registerWrappedOwner(context, owner) {
           state.shadowOffsetX = snap.shadowOffsetX;
           state.shadowOffsetY = snap.shadowOffsetY;
           state.shadowColor = snap.shadowColor;
+          state.smoothing = snap.smoothing === undefined ? state.smoothing : snap.smoothing;
           state.composite = snap.composite;
           // M980 write-back: hosts without a save stack (or shared-wrapper
           // co-owners) would keep the post-save shadow state otherwise;
           // guarded so a throwing host setter never breaks restore.
           writeShadowStateToHost(context, state);
+          // M1016: same write-back for imageSmoothingEnabled so the host
+          // readback (which wins over tracked) also rolls back.
+          try { context.imageSmoothingEnabled = state.smoothing; } catch { /* tracked value still answers */ }
         }
         return result;
       };
@@ -935,8 +948,9 @@ function registerWrappedOwner(context, owner) {
     }
     if (name === 'drawImage') {
       return (...args) => {
-        const swapped = swapNegativeDrawImage(args);
-        return callEnhanced(name, swapped || args);
+        const normalized = normalizeDrawImageArgs(args, (src) => ownersResolveSource(owners, src));
+        if (normalized === null) return undefined;
+        return callEnhanced(name, normalized);
       };
     }
     return null;
@@ -969,6 +983,14 @@ function registerWrappedOwner(context, owner) {
         const cur = readStateProp(target, prop);
         return typeof cur === 'string' ? cur : state.shadowColor;
       }
+      // M1016: imageSmoothingEnabled is a boolean state prop (spec default
+      // true). The host value wins whenever it reads back as a boolean
+      // (hosts that normalize the write keep their form); otherwise the
+      // tracked value answers. Writes are tracked + forwarded below.
+      if (state.enhance && prop === 'imageSmoothingEnabled') {
+        const cur = readStateProp(target, prop);
+        return typeof cur === 'boolean' ? cur : state.smoothing;
+      }
       const value = readStateProp(target, prop);
       if (typeof value !== 'function') return value;
       if (state.enhance) {
@@ -995,19 +1017,35 @@ function registerWrappedOwner(context, owner) {
             }
             args[0] = resolved;
           }
-          const result = Reflect.apply(target[prop], target, args);
+          // M1016: the plain path shares the enhanced path's drawImage
+          // normalization (sign flips + proportional source clipping) so
+          // plain and enhanced wrappers agree arg-for-arg; a broken or
+          // fully-outside source rect is dropped here without a host call.
+          // round-1 P1-2: the source was resolved ONCE above (length>0
+          // guard) and args[0] already holds that exact value — measure
+          // and forward IT, never re-resolve. A second resolveDrawSourceForBackend
+          // pass could mint a host canvas and measure a different object
+          // than the one forwarded. 0-arg drawImage skips resolution
+          // entirely (a real host throws; the fake host records it).
+          let callArgs = args;
+          if (name === 'drawImage' && args.length === 9) {
+            const normalized = normalizeDrawImageArgs(args, (src) => src);
+            if (normalized === null) return undefined;
+            callArgs = normalized;
+          }
+          const result = Reflect.apply(target[prop], target, callArgs);
           // Bump dirty only after the host call succeeds: a throwing paint or a
           // throwing source resolver must not advance the version (M694).
           if (paint) {
             let fault;
             try {
-              fault = noteCallForDirty(name, args);
+              fault = noteCallForDirty(name, callArgs);
             } catch {
               fault = FULL_DIRTY;
             }
             for (const owner of owners) owner.onMutate(fault === undefined ? FULL_DIRTY : fault);
           } else {
-            try { noteCallForDirty(name, args); } catch { /* tracing must never throw */ }
+            try { noteCallForDirty(name, callArgs); } catch { /* tracing must never throw */ }
           }
           return result;
         });
@@ -1057,6 +1095,14 @@ function registerWrappedOwner(context, owner) {
         if (typeof value !== 'string' || value === '') return true;
         state.shadowColor = value;
         try { target[prop] = value; } catch { /* tracked value still answers */ }
+        return true;
+      }
+      // M1016: imageSmoothingEnabled writes are Boolean-coerced per
+      // WebIDL boolean conversion (undefined → false), tracked, and
+      // forwarded to the host verbatim so capable hosts keep the value.
+      if (state.enhance && prop === 'imageSmoothingEnabled') {
+        state.smoothing = Boolean(value);
+        try { target[prop] = state.smoothing; } catch { /* tracked value still answers */ }
         return true;
       }
       target[prop] = value;
@@ -1132,6 +1178,11 @@ function seedEnhancedStateFromHost(state, context) {
   // read; a non-string host value keeps the transparent default).
   const hostShadowColor = readStateProp(context, 'shadowColor');
   state.shadowColor = typeof hostShadowColor === 'string' ? hostShadowColor : 'rgba(0, 0, 0, 0)';
+  // round-1 P2: seed the tracked smoothing like shadowColor, so an enhanced
+  // wrap over a host preset to false snapshots false on save(); otherwise
+  // restore() would write the default true back over the host's false.
+  const hostSmoothing = readStateProp(context, 'imageSmoothingEnabled');
+  if (typeof hostSmoothing === 'boolean') state.smoothing = hostSmoothing;
   state.dashOffset = num('lineDashOffset', 0);
   const comp = readStateProp(context, 'globalCompositeOperation');
   state.composite = typeof comp === 'string' && VALID_COMPOSITE_OPS.has(comp) ? comp : 'source-over';
@@ -1395,11 +1446,99 @@ function dashListValid(list) {
   return true;
 }
 
-// 9-arg drawImage negative-size swap. Returns null when no swap applies
-// (non-9-arg form, non-numeric rect, or the spec zero-size no-op case
-// dw === 0 || dh === 0, which stays forwarded verbatim).
-function swapNegativeDrawImage(args) {
-  if (args.length !== 9) return null;
+// ---- M1016 drawImage normalization (shared by plain + enhanced) ----
+// The HTML Canvas drawImage algorithm: the source rectangle is the
+// quadrilateral through (sx,sy)/(sx+sw,sy+sh) (negative sw/sh flip it),
+// the destination likewise (negative dw/dh flip it), the source rect is
+// clipped to the image bounds with the destination clipped in the same
+// proportion, image data is processed in the original direction, and a
+// zero sw/sh draws nothing. Mock hosts (and wx-style hosts) only record
+// arguments, so this backend forwards already-normalized POSITIVE rects:
+// a 9-arg call becomes [src, cSx, cSy, cSw, cSh, cDx, cDy, cDw, cDh] with
+// every size >= 0, and a source rect fully outside the image (or a broken
+// source whose size cannot be read) returns null — the caller must NOT
+// call the host, mirroring "nothing is drawn" for the host never seeing
+// the bad rect. resolveSource maps the caller's source value to the exact
+// value that will be forwarded (owner resolution, once); clipping is
+// measured on that value's INTRINSIC size — naturalWidth/naturalHeight for
+// images, videoWidth/videoHeight for videos, width/height for canvases /
+// ImageBitmaps / OffscreenCanvases — so an <img width=300> sprite sheet
+// with naturalWidth=100 clips against 100, not 300 (round-1 P1-1).
+// (0 is the internal "drop" code in normalizeDrawImageArgs' contract.)
+function ownersResolveSource(owners, src) {
+  let resolved = src;
+  for (const owner of owners) {
+    if (typeof owner.resolveDrawSource !== 'function') continue;
+    const next = owner.resolveDrawSource(resolved);
+    if (next !== resolved) {
+      resolved = next;
+      break;
+    }
+  }
+  return resolved;
+}
+
+function readSourceSize(source, resolveSource) {
+  const measured = typeof resolveSource === 'function' ? resolveSource(source) : source;
+  // Per the HTML Standard the source bounds are the image's INTRINSIC size:
+  // naturalWidth/naturalHeight for images, videoWidth/videoHeight for videos
+  // (canvas / ImageBitmap / OffscreenCanvas expose width/height as their
+  // intrinsic size). A loaded <img width=300> with naturalWidth=100 must clip
+  // against 100. Precedence per axis (round-1 P1-1): natural*, then video*,
+  // then width/height. A finite intrinsic read >= 0 WINS outright — including
+  // 0, which means unloaded/broken ("no frame yet" for video) and drops via
+  // the imgW/imgH <= 0 guard rather than falling back to the layout width;
+  // only a NaN (unreadable/absent) intrinsic read falls through. Mixed pairs
+  // resolve per axis so a source exposing only naturalWidth still measures.
+  const pick = (naturalKey, videoKey, plainKey) => {
+    const nv = safePropNum(measured, naturalKey);
+    if (Number.isFinite(nv) && nv >= 0) return nv;
+    const vv = safePropNum(measured, videoKey);
+    if (Number.isFinite(vv) && vv >= 0) return vv;
+    return safePropNum(measured, plainKey);
+  };
+  return {
+    imgW: pick('naturalWidth', 'videoWidth', 'width'),
+    imgH: pick('naturalHeight', 'videoHeight', 'height'),
+  };
+}
+
+function clipAxis(s, span, d, dSpan, imgSize) {
+  // s/span describe the (possibly flipped) source interval in image px;
+  // d/dSpan the destination interval. The clipped source interval is
+  // intersected with [0, imgSize]; the destination interval is clipped in
+  // the same proportion. `inside` is true when no clipping happened.
+  const s0 = Math.min(s, s + span);
+  const s1 = Math.max(s, s + span);
+  const cs0 = Math.max(s0, 0);
+  const cs1 = Math.min(s1, imgSize);
+  const destLeftMin = dSpan >= 0 ? d : d + dSpan;
+  const destSpanAbs = Math.abs(dSpan);
+  const srcSpanAbs = Math.abs(span);
+  const f0 = (cs0 - s0) / srcSpanAbs;
+  const fw = (cs1 - cs0) / srcSpanAbs;
+  // When source and destination flip in opposite directions, the clipped
+  // left part of the source corresponds to the clipped right part of the
+  // destination, so the retained fraction anchors from the far edge.
+  const disagree = (span < 0) !== (dSpan < 0);
+  const startFrac = disagree ? 1 - f0 - fw : f0;
+  return {
+    cs0,
+    cSpanAbs: cs1 - cs0,
+    cd: destLeftMin + startFrac * destSpanAbs,
+    cdSpanAbs: fw * destSpanAbs,
+    inside: cs0 === s0 && cs1 === s1,
+  };
+}
+
+// Normalizes a drawImage call. Returns the arg array to forward (the
+// original args when nothing applies — 3/5-arg forms, non-finite numbers,
+// or a 9-arg rect already inside the image), a normalized 9-arg array with
+// positive sizes, or null when the spec draws nothing: zero sw/sh,
+// source fully outside the image, or a 9-arg source whose size is unreadable
+// (broken image: draw nothing without throwing, never call the host).
+function normalizeDrawImageArgs(args, resolveSource) {
+  if (args.length !== 9) return args;
   const sx = safeNum(args[1]);
   const sy = safeNum(args[2]);
   const sw = safeNum(args[3]);
@@ -1408,19 +1547,21 @@ function swapNegativeDrawImage(args) {
   const dy = safeNum(args[6]);
   const dw = safeNum(args[7]);
   const dh = safeNum(args[8]);
-  if (!Number.isFinite(sx) || !Number.isFinite(sy) || !Number.isFinite(sw) || !Number.isFinite(sh)
-    || !Number.isFinite(dx) || !Number.isFinite(dy) || !Number.isFinite(dw) || !Number.isFinite(dh)) return null;
-  if (dw === 0 || dh === 0 || sw === 0 || sh === 0) return null;
-  if (dw >= 0 && dh >= 0 && sw >= 0 && sh >= 0) return null;
-  const ndw = Math.abs(dw);
-  const ndh = Math.abs(dh);
-  const nsw = Math.abs(sw);
-  const nsh = Math.abs(sh);
-  const ndx = dw < 0 ? dx + dw : dx;
-  const ndy = dh < 0 ? dy + dh : dy;
-  const nsx = sw < 0 ? sx + sw : sx;
-  const nsy = sh < 0 ? sy + sh : sy;
-  return [args[0], nsx, nsy, nsw, nsh, ndx, ndy, ndw, ndh];
+  if (![sx, sy, sw, sh, dx, dy, dw, dh].every((n) => Number.isFinite(n))) return args;
+  if (sw === 0 || sh === 0) return null;
+  const { imgW, imgH } = readSourceSize(args[0], resolveSource);
+  if (!Number.isFinite(imgW) || !Number.isFinite(imgH) || imgW <= 0 || imgH <= 0) return null;
+  const ax = clipAxis(sx, sw, dx, dw, imgW);
+  const ay = clipAxis(sy, sh, dy, dh, imgH);
+  if (ax.cSpanAbs <= 0 || ay.cSpanAbs <= 0) return null;
+  const unchanged = ax.inside && ay.inside && sw >= 0 && sh >= 0 && dw >= 0 && dh >= 0;
+  if (unchanged) return args;
+  const clean = (v) => (v === 0 ? 0 : v);
+  return [
+    args[0],
+    clean(ax.cs0), clean(ay.cs0), clean(ax.cSpanAbs), clean(ay.cSpanAbs),
+    clean(ax.cd), clean(ay.cd), clean(ax.cdSpanAbs), clean(ay.cdSpanAbs),
+  ];
 }
 
 function readAttrRaw(element, name) {
