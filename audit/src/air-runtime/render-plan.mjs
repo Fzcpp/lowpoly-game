@@ -126,15 +126,23 @@
  *     `gradientFallback: 'length-stop-unresolved'`.
  *   - A visible `background-color` paints as a `BOX` role `background` item below the layers, then the layer items
  *     bottom-to-top, then the border `BOX` (layer-free plans keep the legacy single box behavior).
- *   - Repeating gradients: last stop offset ≥ 1 stays one `GRADIENT_REPEAT` item (legacy-compatible); radial
- *     gradients with 0 < period < 1 scale stops by `1/period` and radii by `period` (`gradientRepeat: 'scaled'`);
- *     axis-aligned linear gradients with 0 < period < 1 and a zero radius tile the box into repeated gradient
- *     quads in gradient-line start order (`tileIndex`, `tileCount`, `gradientRepeat: 'tiles'`; the remainder tile
- *     slices stops to its visible cycle fraction). Stops beyond 100% are clipped to the visible line
- *     (`gradientRepeat: 'clipped'`). Angled repeating gradients, rounded boxes (`radius` any > 0), and tile counts
- *     above `maxGradientRepeatTiles` (default 512, clamped to 4096) fall back to one `GRADIENT_REPEAT` item
- *     documented with `gradientRepeat: 'fallback'`, `gradientFallback` (`angled-repeating` / `rounded-corners` /
- *     `tile-budget` / `zero-period` / `length-stop-unresolved`).
+ *   - Repeating gradients: the period is `last - first` stop offset per CSS Images 3 §3.3, anchored at the
+ *     first stop (§3.4.3 fixup keeps negative positions; repeats extend in both directions). A period
+ *     spanning the whole line stays one `GRADIENT_REPEAT` item when the stops already lie in `[0, 1]`
+ *     (legacy-compatible); a period ≥ 1 that overflows or starts past 0 clips the phase-shifted ramp
+ *     (including the preceding-cycle segment before the first stop) to `[0, 1]`
+ *     (`gradientRepeat: 'clipped'`). Radial gradients with 0 < period < 1 scale stops by `1/period`
+ *     (cycle-relative) and radii by `period` (`gradientRepeat: 'scaled'`); a nonzero first stop there
+ *     cannot be expressed by one `fract()` item and records `gradientFallback: 'cycle-phase'` with the
+ *     cycle-relative scaled stops/radii. Axis-aligned linear gradients with 0 < period < 1 and a zero
+ *     radius tile the box into repeated gradient quads in gradient-line start order (`tileIndex`,
+ *     `tileCount`, `gradientRepeat: 'tiles'`): tiles are phased by the first stop (a partial
+ *     preceding-cycle head tile `[0, pFirst)` when it is positive) with cycle-relative stops, and the
+ *     remainder tile slices stops to its visible cycle fraction. Angled repeating gradients, rounded boxes
+ *     (`radius` any > 0), and tile counts above `maxGradientRepeatTiles` (default 512, clamped to 4096)
+ *     fall back to one `GRADIENT_REPEAT` item documented with `gradientRepeat: 'fallback'`,
+ *     `gradientFallback` (`angled-repeating` / `rounded-corners` / `tile-budget` / `zero-period` /
+ *     `length-stop-unresolved`).
  *   - `url()` layers in a gradient-bearing list paint as `TEXTURE_QUAD` role `background-image` items when
  *     `resourceMap` resolves the URL, otherwise they stay metadata-only (`reason: 'resource-unresolved'`).
  *   - Multi-layer items carry `layerIndex` (CSS layer index, 0 = topmost) and `layerCount`. `plan.backgroundLayers`
@@ -1645,9 +1653,19 @@ function resolveGradientLengthPx(length, ctx) {
   return Number.isFinite(px) ? px : null;
 }
 
+function axisAlignedSinCos(angleDeg) {
+  const normalized = normalizeGradientAngle(angleDeg);
+  if (normalized <= 1e-6) return [0, 1];
+  if (Math.abs(normalized - 90) <= 1e-6) return [1, 0];
+  if (Math.abs(normalized - 180) <= 1e-6) return [0, -1];
+  if (Math.abs(normalized - 270) <= 1e-6) return [-1, 0];
+  const rad = (normalized * Math.PI) / 180;
+  return [Math.sin(rad), Math.cos(rad)];
+}
+
 function linearGradientLineLength(angleDeg, w, h) {
-  const rad = (angleDeg * Math.PI) / 180;
-  return Math.abs(w * Math.sin(rad)) + Math.abs(h * Math.cos(rad));
+  const [sin, cos] = axisAlignedSinCos(angleDeg);
+  return Math.abs(w * sin) + Math.abs(h * cos);
 }
 
 function normalizeGradientAngle(angle) {
@@ -1745,20 +1763,37 @@ function gradientColorAt(stops, pos) {
   return last.color.slice();
 }
 
+// Right-limit color at a slice start: the last stop of any duplicate-offset cluster at `pos` (the color
+// just inside the visible span), matching the shader's resolution of a position after the cluster.
+function gradientColorAfter(stops, pos) {
+  let color = null;
+  for (const stop of stops) {
+    if (stop.offset === pos) color = stop.color;
+  }
+  return color ? color.slice() : gradientColorAt(stops, pos);
+}
+
 // Re-maps the visible [0, fraction] portion of a normalized [0, 1] stop list onto [0, 1], adding an
 // interpolated endpoint stop and a leading stop at 0 when needed. Used for clipped/remainder gradient quads.
+// Two normalized offsets from independent float paths (stop fraction vs tile remainder) count as the
+// same position when they agree to a few ulps, so remainder slicing keeps hard-stop pairs on the cut.
+function gradientOffsetEpsilon(a, b) {
+  return Math.max(Math.abs(a), Math.abs(b), 1) * 1e-12;
+}
+
 function sliceGradientStops(stops, fraction) {
   const out = [];
   for (let i = 0; i < stops.length; i++) {
     const stop = stops[i];
-    if (stop.offset < fraction - 1e-12) {
+    if (stop.offset < fraction - gradientOffsetEpsilon(stop.offset, fraction)) {
       out.push({ offset: stop.offset / fraction, color: stop.color.slice() });
     } else {
       break;
     }
   }
   const endColor = gradientColorAt(stops, fraction);
-  if (out.length > 0 && out[out.length - 1].offset >= 1 - 1e-12) {
+  const lastKept = out[out.length - 1];
+  if (lastKept && lastKept.offset >= 1 - gradientOffsetEpsilon(lastKept.offset, 1)) {
     out[out.length - 1] = { offset: 1, color: endColor };
   } else {
     out.push({ offset: 1, color: endColor });
@@ -1767,8 +1802,9 @@ function sliceGradientStops(stops, fraction) {
   return out;
 }
 
-// Repeating gradients allow stop positions beyond 100% (one period may exceed the gradient line), so this
-// fills omitted positions and clamps non-decreasing without the [0, 1] clamp of resolveGradientStopOffsets.
+// Repeating gradients allow stop positions outside [0, 1] (one period may exceed the gradient line and the
+// first stop may be negative), so this fills omitted positions with only the §3.4.3 non-decreasing fixup
+// and no [0, 1] clamp, unlike resolveGradientStopOffsets.
 function fillRepeatingStopPositions(positions) {
   const n = positions.length;
   const pos = new Array(n);
@@ -1783,13 +1819,11 @@ function fillRepeatingStopPositions(positions) {
   } else if (pos[0] === null) {
     pos[0] = 0;
   }
-  let last = 0;
+  let last = null;
   for (let i = 0; i < n; i++) {
     if (pos[i] === null) continue;
-    let v = pos[i] < 0 ? 0 : pos[i];
-    if (v < last) v = last;
-    pos[i] = v;
-    last = v;
+    if (last !== null && pos[i] < last) pos[i] = last;
+    last = pos[i];
   }
   let i = 0;
   while (i < n) {
@@ -1811,11 +1845,11 @@ function fillRepeatingStopPositions(positions) {
     for (let k = i; k < end; k++) pos[k] = p0 + ((p1 - p0) * (k - start)) / span;
     i = end;
   }
-  let prev = 0;
+  let prev = null;
   for (let k = 0; k < n; k++) {
     let v = pos[k];
-    if (typeof v !== 'number' || !Number.isFinite(v) || v < 0) v = prev;
-    if (v < prev) v = prev;
+    if (typeof v !== 'number' || !Number.isFinite(v)) v = prev === null ? 0 : prev;
+    if (prev !== null && v < prev) v = prev;
     pos[k] = v;
     prev = v;
   }
@@ -1916,28 +1950,99 @@ function normalizeLayerGradient(raw, ctx) {
   return { gradient, geometry, lengthUnresolved };
 }
 
-// Splits the box into consecutive period-sized gradient quads along the gradient line start edge. Returns
-// null when the tile count would exceed `maxTiles` (or geometry is degenerate) without allocating them.
-function planRepeatingGradientTiles(axis, rect, periodPx, maxTiles) {
+// Slices the repeated stops to the span [lineStart, lineStart+lineFraction] of the gradient line and
+// remaps it onto [0, 1] for the tile quad. The ramp repeats every `period` starting at pFirst (CSS Images
+// 3 §3.3, in both directions), so a span crossing a cycle boundary keeps the boundary stops and the
+// preceding-cycle segment before pFirst. Endpoint colors are evaluated on the full repeated list (span
+// start resolves to the right-limit color, span end to the shader color at the cut).
+function sliceCycleWindow(stops, pFirst, period, lineStart, lineFraction) {
+  const pLast = pFirst + period;
+  const endLine = lineStart + lineFraction;
+  // Generate the repeated cycles (in line units) that can touch the span, plus one cycle of margin on
+  // each side for endpoint interpolation. Callers keep lineFraction <= period (tiles) or period >= 1
+  // (clipped), so the generated list stays O(stops).
+  const kMin = Math.floor((lineStart - pLast) / period) - 1;
+  const kMax = Math.ceil((endLine - pFirst) / period) + 1;
+  const cycleStops = [];
+  for (let k = kMin; k <= kMax; k++) {
+    const shift = k * period;
+    for (const stop of stops) {
+      cycleStops.push({ offset: stop.offset + shift, color: stop.color });
+    }
+  }
+  cycleStops.sort((a, b) => a.offset - b.offset);
+  const start = lineStart;
+  const fraction = lineFraction;
+  const endOffset = endLine;
+  // Snap the span ends onto nearby stops within ulp tolerance so a hard-stop pair sitting on the cut is
+  // consumed once (as the endpoint) instead of leaking a next-cycle stop into the span.
+  const snapToStop = (pos) => {
+    for (const stop of cycleStops) {
+      if (Math.abs(stop.offset - pos) <= gradientOffsetEpsilon(stop.offset, pos)) return stop.offset;
+    }
+    return pos;
+  };
+  const snappedStart = snapToStop(start);
+  const snappedEnd = snapToStop(endOffset);
+  const inWindow = (stop) => stop.offset >= snappedStart - gradientOffsetEpsilon(stop.offset, snappedStart)
+    && stop.offset <= snappedEnd + gradientOffsetEpsilon(stop.offset, snappedEnd);
+  const out = [{ offset: 0, color: gradientColorAfter(cycleStops, snappedStart) }];
+  for (const stop of cycleStops) {
+    if (!inWindow(stop)) continue;
+    const local = (stop.offset - start) / fraction;
+    if (local <= gradientOffsetEpsilon(local, 0) || local >= 1 - gradientOffsetEpsilon(local, 1)) continue;
+    out.push({ offset: local, color: stop.color.slice() });
+  }
+  out.push({ offset: 1, color: gradientColorAt(cycleStops, snappedEnd) });
+  return out;
+}
+
+// Splits the box into consecutive period-sized gradient quads along the gradient line start edge, phased by
+// `phasePx` (the first stop position): the first tile is the partial preceding-cycle head [0, phasePx) when
+// the phase is positive, and each later tile carries its cycle-relative slice. Returns null when the tile
+// count would exceed `maxTiles` (or geometry is degenerate) without allocating them.
+function planRepeatingGradientTiles(axis, rect, periodPx, phasePx, maxTiles) {
   if (!(periodPx > 0) || !Number.isFinite(periodPx)) return null;
   const alongY = axis === 'y' || axis === 'y-reverse';
   const axisSize = alongY ? rect.h : rect.w;
   if (!(axisSize > 0) || !Number.isFinite(axisSize)) return null;
-  let full = Math.floor(axisSize / periodPx + 1e-9);
-  let remainder = axisSize - full * periodPx;
-  if (remainder <= periodPx * 1e-9) remainder = 0;
+  const phase = Number.isFinite(phasePx) ? phasePx : 0;
+  const tol = Math.max(axisSize, periodPx) * 1e-12;
+  let head = 0;
+  if (phase > tol && phase < periodPx - tol) head = phase;
+  else if (phase >= periodPx - tol) head = Math.min(periodPx, axisSize);
+  const tiles = [];
+  if (head > 0) {
+    if (axisSize <= head + tol) {
+      tiles.push(makeRepeatingTileRect(axis, rect, 0, axisSize, -1));
+      return tiles.length > maxTiles ? null : tiles;
+    }
+    tiles.push(makeRepeatingTileRect(axis, rect, 0, head, -1));
+  }
+  const remaining = axisSize - head;
+  let full = Math.floor(remaining / periodPx + 1e-9);
+  let remainder = remaining - full * periodPx;
+  if (remainder <= tol || remainder <= periodPx * 1e-12) remainder = 0;
   else if (remainder > periodPx) remainder = periodPx;
   if (full < 0) full = 0;
-  const total = full + (remainder > 0 ? 1 : 0);
+  const total = tiles.length + full + (remainder > 0 ? 1 : 0);
   if (total < 1 || total > maxTiles) return null;
-  const tiles = [];
   for (let i = 0; i < full; i++) {
-    tiles.push(makeRepeatingTileRect(axis, rect, i * periodPx, periodPx, 1));
+    tiles.push(makeRepeatingTileRect(axis, rect, head + i * periodPx, periodPx, 1));
   }
   if (remainder > 0) {
-    tiles.push(makeRepeatingTileRect(axis, rect, full * periodPx, remainder, remainder / periodPx));
+    tiles.push(makeRepeatingTileRect(axis, rect, head + full * periodPx, remainder, remainder / periodPx));
   }
   return tiles;
+}
+
+// Distance of a tile's gradient-line-start edge from the box's start edge (0 for the first tile), used to
+// phase cycle-relative tile slices without recomputing tile positions.
+function tilePlanStartPx(axis, rect, tile) {
+  if (axis === 'y') return tile.rect.y - rect.y;
+  if (axis === 'y-reverse') return rect.y + rect.h - tile.rect.y - tile.rect.h;
+  if (axis === 'x') return tile.rect.x - rect.x;
+  return rect.x + rect.w - tile.rect.x - tile.rect.w;
 }
 
 function makeRepeatingTileRect(axis, rect, offset, extent, fraction) {
@@ -3215,7 +3320,9 @@ export function buildRenderPlan(input = {}) {
       };
     }
     const stops = gradient.stops;
+    const pFirst = stops.length > 0 ? stops[0].offset : 0;
     const pLast = stops.length > 0 ? stops[stops.length - 1].offset : 0;
+    const period = pLast - pFirst;
     const fallback = (reason) => {
       const itemIndex = single(gradient, INSTANCE_FLAGS.GRADIENT_REPEAT, {
         gradientRepeat: 'fallback',
@@ -3228,54 +3335,88 @@ export function buildRenderPlan(input = {}) {
       };
     };
     if (lengthUnresolved) return fallback('length-stop-unresolved');
-    if (!(pLast > 0)) return fallback('zero-period');
-    if (pLast > 1 + GRADIENT_REPEAT_EPSILON) {
-      const clipped = { ...gradient, stops: sliceGradientStops(stops, 1) };
-      const itemIndex = single(clipped, 0, { gradientRepeat: 'clipped' });
-      return { itemIndex, itemCount: 1, mirror: { ...mirrorBase, paint: 'single', gradientRepeat: 'clipped', itemIndex, itemCount: 1 } };
-    }
-    if (pLast >= 1 - GRADIENT_REPEAT_EPSILON) {
-      const exact = pLast === 1
+    if (!(period > 0)) return fallback('zero-period');
+    // Stops already ordered within [0, 1] with the cycle spanning the whole line: one fract() item paints
+    // the CSS cycles exactly (legacy-compatible when the first stop sits at 0).
+    const inBoxOrdered = pFirst >= -GRADIENT_REPEAT_EPSILON
+      && pLast <= 1 + GRADIENT_REPEAT_EPSILON
+      && period >= 1 - GRADIENT_REPEAT_EPSILON;
+    if (inBoxOrdered) {
+      const exact = pLast === 1 && pFirst === 0
         ? gradient
-        : { ...gradient, stops: stops.map((stop) => ({ offset: stop.offset > 1 ? 1 : stop.offset, color: stop.color })) };
+        : {
+          ...gradient,
+          stops: stops.map((stop) => ({
+            offset: Math.min(1, Math.max(0, stop.offset)),
+            color: stop.color,
+          })),
+        };
       const itemIndex = single(exact, INSTANCE_FLAGS.GRADIENT_REPEAT, null);
       return { itemIndex, itemCount: 1, mirror: { ...mirrorBase, paint: 'single', itemIndex, itemCount: 1 } };
     }
+    // One cycle covers/overflows the whole line (period >= 1): no fract wrap is visible, so paint the CSS
+    // ramp clipped to [0, 1] including any preceding-cycle segment before pFirst. The span slice keeps
+    // only the stops on [0, 1] with both endpoint colors interpolated on the current cycle.
+    if (period >= 1 - GRADIENT_REPEAT_EPSILON) {
+      const clippedStops = sliceCycleWindow(stops, pFirst, period, 0, 1);
+      const clipped = { ...gradient, stops: clippedStops };
+      const itemIndex = single(clipped, 0, { gradientRepeat: 'clipped' });
+      return { itemIndex, itemCount: 1, mirror: { ...mirrorBase, paint: 'single', gradientRepeat: 'clipped', itemIndex, itemCount: 1 } };
+    }
     if (gradient.kind === 'radial') {
       const scaledStops = stops.map((stop) => {
-        let offset = stop.offset / pLast;
+        let offset = (stop.offset - pFirst) / period;
         if (Math.abs(offset - 1) <= 1e-9) offset = 1;
+        if (Math.abs(offset) <= 1e-9) offset = 0;
         return { offset: Math.min(1, Math.max(0, offset)), color: stop.color };
       });
       const scaledGradient = { ...gradient, stops: scaledStops };
       const geom = entry.norm.geometry || radialGeometryOf(gradient, rect);
       const scaledGeometry = {
-        rx: Math.max(geom.rx * pLast, 0.0001),
-        ry: Math.max(geom.ry * pLast, 0.0001),
+        rx: Math.max(geom.rx * period, 0.0001),
+        ry: Math.max(geom.ry * period, 0.0001),
         cx: geom.cx,
         cy: geom.cy,
       };
-      const itemIndex = single(scaledGradient, INSTANCE_FLAGS.GRADIENT_REPEAT, { gradientRepeat: 'scaled' }, scaledGeometry);
-      return { itemIndex, itemCount: 1, mirror: { ...mirrorBase, paint: 'scaled', gradientRepeat: 'scaled', itemIndex, itemCount: 1 } };
+      // fract(t) wraps at scaled-radius multiples while the CSS cycle starts at pFirst of the unscaled
+      // radius; with a nonzero phase the inner disc [0, pFirst) would paint the first stop solid instead
+      // of the preceding-cycle ramp, which one fract() item cannot express. That is the documented
+      // fallback shape for the phased radial case.
+      const phased = Math.abs(pFirst) > GRADIENT_REPEAT_EPSILON;
+      const itemIndex = single(scaledGradient, INSTANCE_FLAGS.GRADIENT_REPEAT, phased
+        ? { gradientRepeat: 'fallback', gradientFallback: 'cycle-phase' }
+        : { gradientRepeat: 'scaled' }, scaledGeometry);
+      const paint = phased ? 'fallback' : 'scaled';
+      const repeatMeta = phased ? { gradientRepeat: 'fallback', gradientFallback: 'cycle-phase' } : { gradientRepeat: 'scaled' };
+      return { itemIndex, itemCount: 1, mirror: { ...mirrorBase, paint, ...repeatMeta, itemIndex, itemCount: 1 } };
     }
     const axis = gradientAxisAlignedKind(gradient.angle);
     if (axis === null) return fallback('angled-repeating');
     if (style.radius.some((value) => value > 0)) return fallback('rounded-corners');
     const axisLength = axis === 'y' || axis === 'y-reverse' ? rect.h : rect.w;
-    const tilePlan = planRepeatingGradientTiles(axis, rect, pLast * axisLength, maxGradientRepeatTiles);
+    const periodPx = period * axisLength;
+    const phasePx = pFirst * axisLength;
+    const tilePlan = planRepeatingGradientTiles(axis, rect, periodPx, phasePx, maxGradientRepeatTiles);
     if (!tilePlan) return fallback('tile-budget');
     const fullStops = stops.map((stop) => {
-      let offset = stop.offset / pLast;
+      let offset = (stop.offset - pFirst) / period;
       if (Math.abs(offset - 1) <= 1e-9) offset = 1;
+      if (Math.abs(offset) <= 1e-9) offset = 0;
       return { offset: Math.min(1, Math.max(0, offset)), color: stop.color };
     });
     const tileCount = tilePlan.length;
     let firstIndex = -1;
     for (let tileIndex = 0; tileIndex < tileCount; tileIndex++) {
       const tile = tilePlan[tileIndex];
-      const tileStops = tile.fraction >= 1 - 1e-12
-        ? fullStops.map((stop) => ({ offset: stop.offset, color: stop.color }))
-        : sliceGradientStops(fullStops, tile.fraction);
+      const alongY = axis === 'y' || axis === 'y-reverse';
+      const tileStartPx = tilePlanStartPx(axis, rect, tile);
+      const tileLineStart = tileStartPx / axisLength;
+      const tileLineFraction = (alongY ? tile.rect.h : tile.rect.w) / axisLength;
+      const tileStops = tile.fraction < 0
+        ? sliceCycleWindow(stops, pFirst, period, tileLineStart, tileLineFraction)
+        : tile.fraction >= 1 - gradientOffsetEpsilon(tile.fraction, 1)
+          ? fullStops.map((stop) => ({ offset: stop.offset, color: stop.color }))
+          : sliceCycleWindow(stops, pFirst, period, tileLineStart, tileLineFraction);
       const itemIndex = emitGradientItem({ ...gradient, stops: tileStops }, {
         nodeId,
         screenRect: toScreenRect(tile.rect, viewport),
