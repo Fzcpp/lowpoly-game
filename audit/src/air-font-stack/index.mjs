@@ -8,8 +8,12 @@
  * Capabilities:
  *   - parseFontFamilyList(cssValue): parse a CSS font-family value into ordered family names
  *     (quoted strings, CSS escapes, unquoted multi-word names, whitespace/comma errors).
+ *     The returned array carries per-name kind metadata internally: resolveChain treats only
+ *     plain unquoted generic keywords as generic (CSS Fonts 4 §5.2); quoted or escaped names
+ *     are literal family names even when they spell a generic keyword.
  *   - resolveGenericFamily(name): map CSS generic family keywords (serif, sans-serif, monospace,
- *     system-ui, ui-*, math, emoji, fangsong, ...) to concrete Windows family names.
+ *     system-ui, ui-*, math, emoji, fangsong, -apple-system, BlinkMacSystemFont, ...) to concrete
+ *     Windows family names. The vendor system-ui aliases resolve to Segoe UI on this catalog.
  *   - matchFontFace(faces, { weight, style }): CSS Fonts 4 face selection rules
  *     (100..1000 weight fallback buckets, nearest weight, style preference order).
  *   - WINDOWS_FONT_CATALOG: frozen mapping from Windows family names to font files with
@@ -198,12 +202,18 @@ export const GENERIC_FONT_FAMILIES = Object.freeze({
  * @param {string} name
  * @returns {string|null}
  */
+const SYSTEM_UI_ALIASES = Object.freeze({
+  '-apple-system': 'Segoe UI',
+  blinkmacsystemfont: 'Segoe UI',
+});
+
 export function resolveGenericFamily(name) {
   if (typeof name !== 'string') {
     throw fontStackError(FONT_STACK_ERROR.INVALID_CSS_VALUE, 'resolveGenericFamily: name must be a string', { valueType: typeof name });
   }
   const key = name.trim().toLowerCase();
   if (!key) return null;
+  if (Object.prototype.hasOwnProperty.call(SYSTEM_UI_ALIASES, key)) return SYSTEM_UI_ALIASES[key];
   if (Object.prototype.hasOwnProperty.call(GENERIC_FONT_FAMILIES, key)) return GENERIC_FONT_FAMILIES[key];
   return null;
 }
@@ -211,6 +221,8 @@ export function resolveGenericFamily(name) {
 /* -------------------------------------------------------------------------- */
 /* CSS font-family list parser                                                */
 /* -------------------------------------------------------------------------- */
+
+const parsedFamilyKinds = new WeakMap();
 
 /**
  * Parse a CSS font-family declaration value into an ordered array of family names.
@@ -232,6 +244,8 @@ export function parseFontFamilyList(cssValue) {
   const source = cssValue;
   const length = source.length;
   let pos = 0;
+  const familyKinds = [];
+  let tokenEscaped = false;
 
   function fail(message, position = pos) {
     throw fontStackError(FONT_STACK_ERROR.INVALID_CSS_VALUE, `parseFontFamilyList: ${message}`, { value: source, position });
@@ -266,6 +280,7 @@ export function parseFontFamilyList(cssValue) {
   }
 
   function parseQuotedFamily(quote) {
+    familyKinds.push('quoted');
     const start = pos;
     pos += 1;
     let out = '';
@@ -310,6 +325,7 @@ export function parseFontFamilyList(cssValue) {
         out += escape.value;
         pos = escape.next;
         state = 'body';
+        tokenEscaped = true;
         continue;
       }
       if (ch === '"' || ch === "'") fail('unexpected quote in unquoted font family name', pos);
@@ -348,6 +364,7 @@ export function parseFontFamilyList(cssValue) {
   }
 
   function parseUnquotedFamily() {
+    tokenEscaped = false;
     const familyStart = pos;
     const parts = [];
     while (pos < length && source[pos] !== ',') {
@@ -356,6 +373,7 @@ export function parseFontFamilyList(cssValue) {
       parts.push(scanUnquotedToken());
     }
     if (parts.length === 0) fail('empty font family name', familyStart);
+    familyKinds.push(tokenEscaped ? 'escaped' : 'plain');
     return parts.join(' ');
   }
 
@@ -377,6 +395,7 @@ export function parseFontFamilyList(cssValue) {
     skipWhitespace();
     if (pos >= length) fail('trailing comma in font-family list', pos);
   }
+  parsedFamilyKinds.set(families, familyKinds);
   return families;
 }
 
@@ -1041,8 +1060,15 @@ export function createFontStack(options = {}) {
   }
 
   function resolveNames(cssFamilyList) {
-    if (typeof cssFamilyList === 'string') return parseFontFamilyList(cssFamilyList);
+    if (typeof cssFamilyList === 'string') {
+      const parsed = parseFontFamilyList(cssFamilyList);
+      return parsed.map((name, index) => ({
+        name,
+        generic: parsedFamilyKinds.get(parsed)[index] === 'plain',
+      }));
+    }
     if (Array.isArray(cssFamilyList)) {
+      const kinds = parsedFamilyKinds.get(cssFamilyList) || null;
       return cssFamilyList.map((entry, index) => {
         if (typeof entry !== 'string' || entry.trim() === '') {
           throw fontStackError(
@@ -1051,7 +1077,8 @@ export function createFontStack(options = {}) {
             { index, value: entry },
           );
         }
-        return entry.trim();
+        const kind = kinds ? kinds[index] : undefined;
+        return { name: entry.trim(), generic: kind === undefined ? true : kind === 'plain' };
       });
     }
     throw fontStackError(
@@ -1071,8 +1098,8 @@ export function createFontStack(options = {}) {
     const names = resolveNames(cssFamilyList);
     const chain = [];
     const seen = new Set();
-    for (const rawName of names) {
-      const generic = resolveGenericFamily(rawName);
+    for (const { name: rawName, generic: mayResolveGeneric } of names) {
+      const generic = mayResolveGeneric ? resolveGenericFamily(rawName) : null;
       const lookup = generic === null ? rawName : generic;
       const familyFaces = facesByFamily.get(lookup.trim().toLowerCase());
       if (!familyFaces || familyFaces.length === 0) continue;
