@@ -3340,14 +3340,43 @@ function perSideSpecCtx(spec) {
   return { inner, pick, kind };
 }
 
+// M996: index of the border-width slot inside a kind's `extra`/`aExtra`
+// quad (see the slot layout at the top of this file): BOX keeps it at 0,
+// LINEAR_GRAD / CONIC_GRAD at 3. RADIAL_GRAD has no border slot at all
+// (its shader branch never draws a ring), so it returns -1 and its
+// geometry slots are left untouched.
+function perSideBorderSlotIndex(kind) {
+  if (kind === RENDER_KIND.LINEAR_GRAD || kind === CONIC_GRAD_KIND) return 3;
+  if (kind === RENDER_KIND.BOX || kind === 0) return 0;
+  return -1;
+}
+
 // M996: clone a spec with the per-side border declaration removed
 // (outer and fields-nested) and the uniform collapse cleared, so a
 // derived copy packs as a plain fill / pure strip and never re-expands.
-// Identity specs (non-objects / arrays / typed views) pass through.
-// Never throws.
+// Only the kind's own border slot is zeroed: a LINEAR_GRAD/CONIC_GRAD
+// carrier keeps its angle/stopBase/stopCount (LINEAR) or fromAngle/
+// center (CONIC) slots — including explicit `aExtra` carriers, which
+// createInstanceFields otherwise copies verbatim — and a RADIAL_GRAD
+// carrier keeps rx/ry/center entirely (the shader guard
+// `borderW > 0 && bCol.a > 0` plus the zeroed scalar keep any ring off,
+// and radial has no ring branch to begin with). Identity specs
+// (non-objects / arrays / typed views) pass through. Never throws.
 function stripPerSideBorders(spec) {
   if (!spec || typeof spec !== 'object' || Array.isArray(spec) || ArrayBuffer.isView(spec)) return spec;
   try {
+    let borderSlot = 0;
+    try {
+      borderSlot = perSideBorderSlotIndex(perSideSpecCtx(spec).kind);
+    } catch (_e) {
+      borderSlot = 0;
+    }
+    const clearBorderSlot = (raw) => {
+      if (borderSlot < 0 || !raw || typeof raw.length !== 'number' || raw.length < 1) return raw;
+      const out = [0, 1, 2, 3].map((i) => finiteOr(raw[i], 0));
+      out[borderSlot] = 0;
+      return out;
+    };
     const copy = { ...spec };
     delete copy.borderWidths;
     delete copy.borderWidthTop;
@@ -3363,14 +3392,14 @@ function stripPerSideBorders(spec) {
       delete fieldsCopy.borderWidthLeft;
       if (fieldsCopy.borderWidth !== undefined) fieldsCopy.borderWidth = 0;
       if (fieldsCopy.border !== undefined) delete fieldsCopy.border;
-      if (fieldsCopy.extra !== undefined) fieldsCopy.extra = [0, 0, 0, 0];
-      if (fieldsCopy.aExtra !== undefined) fieldsCopy.aExtra = [0, 0, 0, 0];
+      if (fieldsCopy.extra !== undefined) fieldsCopy.extra = clearBorderSlot(fieldsCopy.extra);
+      if (fieldsCopy.aExtra !== undefined) fieldsCopy.aExtra = clearBorderSlot(fieldsCopy.aExtra);
       copy.fields = fieldsCopy;
     }
     if (copy.borderWidth !== undefined) copy.borderWidth = 0;
     if (copy.border !== undefined) delete copy.border;
-    if (copy.extra !== undefined) copy.extra = [0, 0, 0, 0];
-    if (copy.aExtra !== undefined) copy.aExtra = [0, 0, 0, 0];
+    if (copy.extra !== undefined) copy.extra = clearBorderSlot(copy.extra);
+    if (copy.aExtra !== undefined) copy.aExtra = clearBorderSlot(copy.aExtra);
     return copy;
   } catch (_e) {
     return spec;
@@ -3462,14 +3491,30 @@ export function expandPerSideBorderSpecs(spec) {
         finiteOr(pick('h') !== undefined ? pick('h') : pick('height'), 0),
       ];
     }
-    radii = normalizeRadii(pick('radius') !== undefined ? pick('radius') : pick('radii'));
+    const radiiRaw = pick('aRadius') !== undefined ? pick('aRadius')
+      : (pick('radius') !== undefined ? pick('radius') : pick('radii'));
+    radii = normalizeRadii(radiiRaw);
   } catch (_e) {
     return [spec];
   }
   if (!rect || !(rect[2] > 0) || !(rect[3] > 0)) return [spec];
   const [topW, rightW, bottomW, leftW] = widths;
   const [bx, by, bw, bh] = rect;
-  const sideH = Math.max(0, bh - topW - bottomW);
+  // Oversized widths (legal CSS: a border wider than its box) are
+  // clamped to the box so the strips stay pairwise disjoint and a
+  // fragment is never covered twice: the top strip takes
+  // min(topW, bh), the bottom strip takes whatever of the box remains
+  // below it, and the side strips live in the gap between the two
+  // (their heights already self-limit via the max(0, ...) sideH, which
+  // now reads the clamped bands). Left/right share the box width the
+  // same way: the left strip takes min(leftW, bw) and the right strip
+  // takes whatever of the box remains to its right, so two oversized
+  // side borders abut instead of overlapping.
+  const topBand = Math.min(topW, bh);
+  const bottomBand = Math.max(0, Math.min(bottomW, bh - topBand));
+  const sideH = Math.max(0, bh - topBand - bottomBand);
+  const leftBand = Math.min(leftW, bw);
+  const rightBand = Math.min(rightW, Math.max(0, bw - leftBand));
   let fill = null;
   try {
     fill = stripPerSideBorders(spec);
@@ -3478,10 +3523,10 @@ export function expandPerSideBorderSpecs(spec) {
   }
   if (!fill || typeof fill !== 'object') return [spec];
   const strips = [
-    topW > 0 ? { rect: [bx, by, bw, topW], radius: [radii[0], radii[1], 0, 0], width: topW } : null,
-    bottomW > 0 ? { rect: [bx, by + bh - bottomW, bw, bottomW], radius: [0, 0, radii[2], radii[3]], width: bottomW } : null,
-    leftW > 0 ? { rect: [bx, by + topW, leftW, sideH], radius: [0, 0, 0, 0], width: leftW } : null,
-    rightW > 0 ? { rect: [bx + bw - rightW, by + topW, rightW, sideH], radius: [0, 0, 0, 0], width: rightW } : null,
+    topW > 0 && topBand > 0 ? { rect: [bx, by, bw, topBand], radius: [radii[0], radii[1], 0, 0], width: topW } : null,
+    bottomW > 0 && bottomBand > 0 ? { rect: [bx, by + bh - bottomBand, bw, bottomBand], radius: [0, 0, radii[2], radii[3]], width: bottomW } : null,
+    leftW > 0 && leftBand > 0 && sideH > 0 ? { rect: [bx, by + topBand, leftBand, sideH], radius: [0, 0, 0, 0], width: leftW } : null,
+    rightW > 0 && rightBand > 0 && sideH > 0 ? { rect: [bx + bw - rightBand, by + topBand, rightBand, sideH], radius: [0, 0, 0, 0], width: rightW } : null,
   ].filter((s) => s && s.rect[2] > 0 && s.rect[3] > 0);
   if (strips.length === 0) return [spec];
   const borderColorRaw = pick('aBorderColor') !== undefined ? pick('aBorderColor') : pick('borderColor');
@@ -3505,15 +3550,20 @@ export function expandPerSideBorderSpecs(spec) {
     copy.rect = strip.rect.slice();
     if (copy.aPosSize !== undefined) copy.aPosSize = strip.rect.slice();
     if (copy.radius !== undefined) copy.radius = strip.radius.slice();
+    if (copy.aRadius !== undefined) copy.aRadius = strip.radius.slice();
     if (copy.fields && typeof copy.fields === 'object' && !Array.isArray(copy.fields) && !ArrayBuffer.isView(copy.fields)) {
       const fieldsCopy = { ...copy.fields };
       fieldsCopy.rect = strip.rect.slice();
+      fieldsCopy.aPosSize = strip.rect.slice();
       fieldsCopy.radius = strip.radius.slice();
+      if (fieldsCopy.aRadius !== undefined) fieldsCopy.aRadius = strip.radius.slice();
       fieldsCopy.color = [0, 0, 0, 0];
+      if (fieldsCopy.aColor !== undefined) fieldsCopy.aColor = [0, 0, 0, 0];
       fieldsCopy.extra = [strip.width, 0, 0, 0];
       fieldsCopy.aExtra = [strip.width, 0, 0, 0];
       if (fieldsCopy.borderWidth !== undefined) fieldsCopy.borderWidth = strip.width;
       if (borderColor) fieldsCopy.borderColor = borderColor.slice();
+      if (borderColor && fieldsCopy.aBorderColor !== undefined) fieldsCopy.aBorderColor = borderColor.slice();
       copy.fields = fieldsCopy;
     }
     copy.color = [0, 0, 0, 0];
@@ -3521,6 +3571,7 @@ export function expandPerSideBorderSpecs(spec) {
     copy.extra = [strip.width, 0, 0, 0];
     copy.aExtra = [strip.width, 0, 0, 0];
     copy.borderWidth = strip.width;
+    if (borderColor && copy.aBorderColor !== undefined) copy.aBorderColor = borderColor.slice();
     if (borderColor) copy.borderColor = borderColor.slice();
     out.push(copy);
   }

@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 
 import {
   RenderBatcher,
+  GradientTableBuilder,
+  createInstanceFields,
   expandPerSideBorderSpecs,
   expandShadowSpecs,
   groupInstances,
@@ -246,6 +248,137 @@ test('M996 shader contract: strip paint reuses the existing border ring, no new 
   assert.ok(MAIN_VERTEX_SHADER.includes('vExtra'));
   // M996 documentation rides the BOX slot comment in both layers.
   assert.ok(MAIN_FRAGMENT_SHADER.length > 0);
+});
+
+function assertDisjoint(strips, label) {
+  const rects = strips.map((s) => s.rect);
+  for (let i = 0; i < rects.length; i += 1) {
+    for (let j = i + 1; j < rects.length; j += 1) {
+      const a = rects[i];
+      const b = rects[j];
+      const overlapW = Math.min(a[0] + a[2], b[0] + b[2]) - Math.max(a[0], b[0]);
+      const overlapH = Math.min(a[1] + a[3], b[1] + b[3]) - Math.max(a[1], b[1]);
+      assert.ok(!(overlapW > 0 && overlapH > 0), `${label}: strips ${i}/${j} overlap`);
+    }
+  }
+}
+
+test('M996 fields-nested aPosSize carrier: strip rewrites aPosSize/aRadius (no whole-box ring)', () => {
+  // createInstanceFields mirrors: aPosSize wins over rect, aRadius wins
+  // over radius — a strip that only rewrote rect/radius would paint the
+  // full box. The expansion must rewrite every geometry carrier.
+  const spec = {
+    kind: RENDER_KIND.BOX,
+    fields: {
+      aPosSize: [10, 20, 100, 40],
+      aRadius: [4, 4, 4, 4],
+      aColor: [1, 0, 0, 1],
+      aBorderColor: [0, 0, 1, 1],
+      aExtra: [3, 0, 0, 0],
+      borderWidths: [1, 0, 0, 0],
+      borderWidth: 3,
+    },
+  };
+  const out = expandPerSideBorderSpecs(spec);
+  assert.equal(out.length, 2);
+  const [fill, strip] = out;
+  closeArray(strip.fields.aPosSize, [10, 20, 100, 1], 0, 'strip fields.aPosSize');
+  closeArray(strip.fields.aRadius, [4, 4, 0, 0], 0, 'strip fields.aRadius');
+  const packedStrip = createInstanceFields(strip);
+  closeArray(packedStrip.aPosSize, [10, 20, 100, 1], 0, 'packed strip pos (top band only)');
+  closeArray(packedStrip.aRadius, [4, 4, 0, 0], 0, 'packed strip radius');
+  assert.deepEqual(packedStrip.aExtra, [1, 0, 0, 0]);
+  assert.deepEqual(packedStrip.aBorderColor, [0, 0, 1, 1]);
+  const packedFill = createInstanceFields(fill);
+  closeArray(packedFill.aPosSize, [10, 20, 100, 40], 0, 'packed fill pos (full box)');
+  assert.deepEqual(packedFill.aExtra, [0, 0, 0, 0]);
+  // Outer aPosSize/aRadius carriers rewrite too.
+  const outer = {
+    kind: RENDER_KIND.BOX,
+    aPosSize: [10, 20, 100, 40],
+    aRadius: [4, 4, 4, 4],
+    aColor: [1, 0, 0, 1],
+    aBorderColor: [0, 0, 1, 1],
+    aExtra: [3, 0, 0, 0],
+    borderWidths: [0, 0, 0, 3],
+    borderWidth: 3,
+  };
+  const outerOut = expandPerSideBorderSpecs(outer);
+  assert.equal(outerOut.length, 2);
+  closeArray(outerOut[1].aPosSize, [10, 20, 3, 40], 0, 'outer strip aPosSize (left band)');
+  const packedOuter = createInstanceFields(outerOut[1]);
+  closeArray(packedOuter.aPosSize, [10, 20, 3, 40], 0, 'packed outer strip pos');
+  assert.equal(packedOuter.aExtra[EXTRA_SLOTS.borderWidth], 3);
+});
+
+test('M996 gradient kinds keep their slots: fill zeroes only its border slot (LINEAR/RADIAL/CONIC)', () => {
+  const stops = [{ offset: 0, color: [1, 0, 0, 1] }, { offset: 1, color: [0, 0, 1, 1] }];
+  // LINEAR gradient-spec carrier: angle/stopBase/stopCount survive, border slot 3 -> 0.
+  const lin = {
+    kind: RENDER_KIND.LINEAR_GRAD, rect: [10, 20, 100, 40], radius: [4, 4, 4, 4],
+    color: [1, 1, 1, 1], borderColor: [0, 0, 1, 1], borderWidth: 3, borderWidths: [1, 0, 0, 0],
+    gradient: { kind: 'linear', angle: 45, stops },
+  };
+  assert.deepEqual(createInstanceFields(lin, new GradientTableBuilder()).aExtra, [45, 0, 2, 3]);
+  const linOut = expandPerSideBorderSpecs(lin);
+  assert.equal(linOut.length, 2);
+  assert.equal(linOut[0].kind, RENDER_KIND.LINEAR_GRAD, 'fill keeps the gradient kind');
+  assert.deepEqual(createInstanceFields(linOut[0], new GradientTableBuilder()).aExtra, [45, 0, 2, 0]);
+  assert.deepEqual(createInstanceFields(linOut[1], new GradientTableBuilder()).aExtra, [1, 0, 0, 0],
+    'strip is a BOX ring instance, not a gradient');
+  assert.equal(Math.round(createInstanceFields(linOut[1], new GradientTableBuilder()).aParams[0]), RENDER_KIND.BOX);
+  // LINEAR explicit-aExtra carrier: the verbatim-copy path keeps the slots too.
+  const linX = { ...lin, gradient: undefined, aExtra: [45, 0, 2, 3] };
+  delete linX.gradient;
+  const linXOut = expandPerSideBorderSpecs(linX);
+  assert.deepEqual(linXOut[0].aExtra, [45, 0, 2, 0]);
+  assert.deepEqual(createInstanceFields(linXOut[0], new GradientTableBuilder()).aExtra, [45, 0, 2, 0]);
+  // RADIAL: no border slot exists — rx/ry/center pass through untouched.
+  const rad = {
+    kind: RENDER_KIND.RADIAL_GRAD, rect: [10, 20, 100, 40], radius: [4, 4, 4, 4],
+    color: [1, 1, 1, 1], borderColor: [0, 0, 1, 1], borderWidth: 3, borderWidths: [1, 0, 0, 0],
+    aExtra: [50, 20, 0, 0], aUVRect: [0, 2, 0, 0],
+  };
+  assert.deepEqual(createInstanceFields(rad, new GradientTableBuilder()).aExtra, [50, 20, 0, 0]);
+  const radOut = expandPerSideBorderSpecs(rad);
+  assert.equal(radOut.length, 2);
+  assert.deepEqual(radOut[0].aExtra, [50, 20, 0, 0], 'radial fill keeps rx/ry/center');
+  assert.deepEqual(createInstanceFields(radOut[0], new GradientTableBuilder()).aExtra, [50, 20, 0, 0]);
+  // CONIC: border slot 3 -> 0, fromAngle/center survive.
+  const conic = {
+    kind: 10, rect: [10, 20, 100, 40], radius: [4, 4, 4, 4],
+    color: [1, 1, 1, 1], borderColor: [0, 0, 1, 1], borderWidth: 3, borderWidths: [1, 0, 0, 0],
+    aExtra: [0, 50, 20, 3], aUVRect: [0, 2, 0, 0],
+  };
+  assert.deepEqual(createInstanceFields(conic, new GradientTableBuilder()).aExtra, [0, 50, 20, 3]);
+  const conicOut = expandPerSideBorderSpecs(conic);
+  assert.equal(conicOut.length, 2);
+  assert.deepEqual(conicOut[0].aExtra, [0, 50, 20, 0]);
+  assert.deepEqual(createInstanceFields(conicOut[0], new GradientTableBuilder()).aExtra, [0, 50, 20, 0]);
+});
+
+test('M996 oversized widths clamp to the box: strips stay pairwise disjoint (no double-blend band)', () => {
+  // Top+bottom wider than the box height: legal CSS, and the strips
+  // previously overlapped by 20px on a 100x40 box ([30,2,30,2]).
+  const vertical = planSpec({ borderWidths: [30, 2, 30, 2], borderWidth: 30, extra: [30, 0, 0, 0] });
+  const vOut = expandPerSideBorderSpecs(vertical);
+  const vStrips = vOut.slice(1);
+  closeArray(vStrips[0].rect, [10, 20, 100, 30], 0, 'top takes min(topW, bh)');
+  closeArray(vStrips[1].rect, [10, 50, 100, 10], 0, 'bottom takes the remainder below top');
+  assert.equal(vStrips.length, 2, 'no vertical room left for side strips');
+  assertDisjoint(vStrips, 'oversized vertical');
+  // Left+right wider than the box width: same abutment across the width.
+  const horizontal = planSpec({ borderWidths: [1, 120, 1, 120], borderWidth: 120, extra: [120, 0, 0, 0] });
+  const hOut = expandPerSideBorderSpecs(horizontal);
+  const hStrips = hOut.slice(1);
+  closeArray(hStrips[2].rect, [10, 21, 100, 38], 0, 'left takes min(leftW, bw)');
+  assert.equal(hStrips.length, 3, 'right strip has no width left');
+  assertDisjoint(hStrips, 'oversized horizontal');
+  // A single oversized side still reaches its own edge.
+  const rightOnly = planSpec({ borderWidths: [0, 150, 0, 0], borderWidth: 150, extra: [150, 0, 0, 0] });
+  const rOut = expandPerSideBorderSpecs(rightOnly);
+  assert.equal(rOut.length, 2);
+  closeArray(rOut[1].rect, [10, 20, 100, 40], 0, 'right-only oversized covers the box');
 });
 
 test('M996 non-vacuous: without the expansion the collapsed scalar paints all four sides', () => {
