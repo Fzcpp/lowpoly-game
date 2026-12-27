@@ -684,4 +684,159 @@ mod tests {
         assert_eq!(fnv1a_32(&[]), 0x811c_9dc5);
         assert_eq!(fnv1a_32(b"a"), 0xe40c_292c);
     }
+
+    /// M944: malformed host-controlled input (counts, byte buffers, code
+    /// points) must never panic. The crate builds with `panic = "abort"`,
+    /// so a panic in the wasm build traps the whole engine instantiation;
+    /// every entry point below is exercised with boundary/hostile values.
+    /// `catch_unwind` here is only a guard rail: the assertions on return
+    /// values (0 / .notdef advance / Ok) are the actual contract, and they
+    /// must hold *after* the call returns normally.
+    #[test]
+    fn hostile_inputs_never_panic() {
+        use std::panic::AssertUnwindSafe;
+
+        let ttf = fixture::build_minimal_ttf();
+        let mut engine = Engine::new();
+
+        // Engine with no face parsed: every query is a safe no-op.
+        assert_eq!(engine.fill_advances(3), 0);
+        assert_eq!(engine.check_shaping(3), ShapingCode::Ok.code());
+        assert_eq!(engine.glyph_bbox(0x41), GlyphBBoxCode::NoFace.code());
+        assert_eq!(engine.metrics().map(|m| m.advance_of(0x41)), None);
+        let _ = engine.input_ptr();
+        let _ = engine.output_ptr();
+
+        // ensure_input_capacity(0) then querying empty buffers.
+        engine.ensure_input_capacity(0);
+        assert_eq!(engine.input_len(), 0);
+        assert!(engine.read_code_points(0).unwrap().is_empty());
+        assert_eq!(engine.fill_advances(0), 0);
+        assert_ne!(
+            engine.parse_face(0, 16.0),
+            0,
+            "empty buffer must be rejected (UnknownMagic/MalformedFont), never a panic"
+        );
+
+        // Boundary counts: Max u32 must not overflow `count * 4`.
+        for count in [u32::MAX, u32::MAX / 4, u32::MAX / 4 + 1, 1_000_000] {
+            let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                engine.read_code_points(count)
+            }));
+            assert!(result.is_ok(), "read_code_points({count}) panicked");
+            assert_eq!(
+                result.unwrap(),
+                None,
+                "count {count} exceeds the empty input buffer"
+            );
+        }
+
+        // Valid face, then hostile code points / corruptions.
+        let ptr = engine.ensure_input_capacity(ttf.len() as u32);
+        unsafe {
+            std::ptr::copy_nonoverlapping(ttf.as_ptr(), ptr, ttf.len());
+        }
+        assert_eq!(engine.parse_face(0, 16.0), 0);
+        let m = engine.metrics().unwrap();
+
+        // Unpaired surrogates and out-of-range scalars meter as .notdef
+        // (glyph 0 advance 500 units -> 8.0px at 16px / 1000 upem),
+        // never panic; kern with them is 0.
+        for cp in [0xD800u32, 0xDFFF, 0x10_0000, 0x11_0000, u32::MAX, 0x110000] {
+            assert!(
+                (m.advance_of(cp) - 8.0).abs() < 1e-4,
+                "U+{cp:04X} must fall back to .notdef advance"
+            );
+            assert_eq!(m.kern_of(cp, 65), 0.0, "kern(U+{cp:04X}, A)");
+            assert_eq!(m.kern_of(65, cp), 0.0, "kern(A, U+{cp:04X})");
+            assert_eq!(
+                m.glyph_bbox(cp),
+                Err(GlyphBBoxCode::NoGlyph),
+                "bbox U+{cp:04X}"
+            );
+        }
+
+        // check_supported_shaping over hostile sequences: raw u32 buffer
+        // values (surrogates included) must not panic.
+        let seqs: [&[u32]; 4] = [
+            &[0xD800u32, 0xDFFF],
+            &[u32::MAX, 0x110000],
+            &[65, 0xD800, 86],
+            &[0x10_0000, 65],
+        ];
+        for seq in seqs {
+            let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                m.check_supported_shaping(&seq)
+            }));
+            assert!(result.is_ok(), "check_supported_shaping({seq:?}) panicked");
+            assert_eq!(result.unwrap(), ShapingCode::Ok);
+        }
+
+        // fill_advances count larger than the input buffer: fail-safe 0.
+        assert_eq!(engine.fill_advances(u32::MAX), 0);
+        assert_eq!(engine.check_shaping(u32::MAX), ShapingCode::Ok.code());
+    }
+
+    /// M944: every truncation length and single-byte corruption of the
+    /// fixture must be handled without panic: `FaceMetrics::parse`
+    /// either rejects (non-zero code) or parses; a parsed face answers
+    /// advance/kern/bbox queries with finite values for mapped and
+    /// unmapped code points.
+    #[test]
+    fn truncated_and_corrupted_fonts_never_panic() {
+        use std::panic::AssertUnwindSafe;
+
+        let ttf = fixture::build_minimal_ttf();
+
+        // Truncation at every byte length (0..=len). parse must never panic.
+        for len in 0..=ttf.len() {
+            let trunc = &ttf[..len];
+            let res = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                FaceMetrics::parse(trunc, 0, 16.0)
+            }));
+            assert!(res.is_ok(), "parse panicked on truncation at {len} bytes");
+            if let Ok(m) = res.unwrap() {
+                for cp in [65u32, 86, 0x4E00, 0xD800, 0x11_0000] {
+                    assert!(
+                        m.advance_of(cp).is_finite(),
+                        "trunc {len} advance U+{cp:04X} not finite"
+                    );
+                    assert!(m.kern_of(cp, 65).is_finite());
+                }
+                assert!(m.line_height_px().is_finite());
+                assert!(m.ascender_px().is_finite());
+                assert!(m.descender_px().is_finite());
+            }
+        }
+
+        // Single-byte corruption at every offset: flip every bit pattern
+        // sampled (0xFF and 0x01). Parse must never panic; when it
+        // succeeds, queries stay finite and within plausible bounds.
+        for i in 0..ttf.len() {
+            for flip in [0xFFu8, 0x01] {
+                let mut bad = ttf.clone();
+                bad[i] ^= flip;
+                let res = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                    FaceMetrics::parse(&bad, 0, 16.0)
+                }));
+                assert!(
+                    res.is_ok(),
+                    "parse panicked on corruption at byte {i} flip {flip:#04X}"
+                );
+                if let Ok(m) = res.unwrap() {
+                    // font_size is validated finite at parse, so every
+                    // derived metric must be finite.
+                    assert!(m.ascender_px().is_finite(), "corrupt {i} ascender");
+                    assert!(m.descender_px().is_finite(), "corrupt {i} descender");
+                    assert!(m.line_height_px().is_finite(), "corrupt {i} line height");
+                    for cp in [65u32, 0x4E00, 0x1F600] {
+                        let adv = m.advance_of(cp);
+                        assert!(adv.is_finite(), "corrupt {i} x{flip:02X} advance U+{cp:04X}");
+                        assert!(adv >= 0.0, "advance must never be negative");
+                    }
+                    assert!(m.kern_of(65, 86).is_finite(), "corrupt {i} kern");
+                }
+            }
+        }
+    }
 }

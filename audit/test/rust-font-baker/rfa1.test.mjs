@@ -1206,6 +1206,94 @@ test('M179 R1 P2-3/P2-4: output names must be bare file names; "..foo.rfa1" is l
   });
 });
 
+// M944: the prebuilt wasm shaper must absorb hostile host input (truncated
+// buffers, unpaired surrogates, out-of-range scalars, face-index overflow)
+// with controlled outcomes — coded FontShaperError/RangeError rejections
+// at the JS wrapper or .notdef advances — never a wasm trap
+// (WebAssembly.RuntimeError 'unreachable'). The Rust-native half of this
+// contract (no panic under panic=abort, .notdef fallback inside
+// advance_in_face) is covered by cargo tests in the crate.
+test('M944 hostile shaper input never traps: truncated buffers, surrogates, face index', async () => {
+  const ttf = buildMinimalTtf();
+  const shaper = await loadFontShaper(WASM_BYTES);
+  const isTrap = (err) => err instanceof WebAssembly.RuntimeError;
+
+  // Truncated / empty buffers: openFont rejects with a coded error and
+  // tryOpenFont reports { ok: false } — either way no trap.
+  for (const len of [0, 1, 4, 12, 30, 100]) {
+    const buf = ttf.subarray(0, len);
+    const tried = shaper.tryOpenFont(buf, { faceIndex: 0, fontSizePx: 16 });
+    assert.equal(tried.ok, false, `truncated len ${len} must be rejected, not trap`);
+    assert.ok(Number.isInteger(tried.errorCode), `truncated len ${len} carries a coded error`);
+    assert.throws(
+      () => shaper.openFont(buf, { faceIndex: 0, fontSizePx: 16 }),
+      (err) => !isTrap(err),
+      `truncated len ${len}: coded error, never a wasm trap`,
+    );
+  }
+  // Face index out of bounds / non-finite: coded rejection, no trap.
+  for (const faceIndex of [1, 2, 0xffffffff, -1, Number.NaN, 1.5]) {
+    assert.throws(
+      () => shaper.openFont(ttf, { faceIndex, fontSizePx: 16 }),
+      (err) => !isTrap(err),
+      `faceIndex ${faceIndex}: coded rejection, never a trap`,
+    );
+  }
+  // Reopen the valid face after the hostile sequence above.
+  const meta = shaper.openFont(ttf, { faceIndex: 0, fontSizePx: 16 });
+  assert.ok(Number.isFinite(meta.ascenderPx) && Number.isFinite(meta.lineHeightPx));
+
+  // Valid face: hostile code points. Unpaired surrogates pass the JS
+  // wrapper's integer check (0 <= cp <= 0x10FFFF includes 0xD800..0xDFFF)
+  // and reach Rust, where char::from_u32 rejects them -> .notdef advance,
+  // zero kern, NoGlyph bbox: controlled values, never a trap. The
+  // M179 R3 refusal applies to the baker/encoder entry points (tools),
+  // which is a different layer. Unmapped-but-valid scalars also meter
+  // as .notdef (glyph 0 advance).
+  const notdefAdvance = shaper.getAdvance(0x1f600); // unmapped -> glyph 0 (500u -> 8px)
+  assert.ok(Number.isFinite(notdefAdvance));
+  for (const cp of [0xd800, 0xdfff]) {
+    let adv;
+    assert.doesNotThrow(() => { adv = shaper.getAdvance(cp); }, `surrogate U+${cp.toString(16)} must not trap`);
+    assert.equal(adv, notdefAdvance, `surrogate U+${cp.toString(16)} must use .notdef advance`);
+    let kern;
+    assert.doesNotThrow(() => { kern = shaper.getKerning(65, cp); });
+    assert.equal(kern, 0, `kern with surrogate U+${cp.toString(16)} must be 0`);
+  }
+  // Scalars above U+10FFFF are refused by the wrapper's normalizeCodePoint
+  // with RangeError — controlled rejection, never a trap. (The Rust layer
+  // behind it also maps them to .notdef; see cargo hostile_inputs test.)
+  for (const cp of [0x110000, 0xffffffff]) {
+    assert.throws(
+      () => shaper.getAdvance(cp),
+      (err) => err instanceof RangeError && !isTrap(err),
+      `U+${cp.toString(16)} above max scalar: RangeError, never a trap`,
+    );
+    assert.throws(
+      () => shaper.getKerning(65, cp),
+      (err) => err instanceof RangeError && !isTrap(err),
+      `kern with U+${cp.toString(16)}: RangeError, never a trap`,
+    );
+  }
+
+  // Bulk paths with hostile-but-normalized sequences must not trap.
+  assert.doesNotThrow(() => {
+    const out = shaper.getAdvances([65, 0xd800, 0x4e2d], new Float32Array(3));
+    assert.equal(out.length, 3);
+    assert.ok(Number.isFinite(out[0]) && out[1] > 0 && Number.isFinite(out[2]));
+    assert.equal(out[1], notdefAdvance, 'surrogate in bulk path uses .notdef advance');
+  });
+  assert.doesNotThrow(() => {
+    const res = shaper.checkShaping([65, 0xd800]);
+    assert.ok(Number.isInteger(res.code), 'checkShaping returns an integer code');
+  });
+  // Surrogates in the bulk path likewise meter as .notdef, never a trap.
+  assert.doesNotThrow(() => {
+    const out = shaper.getAdvances([0xd800], new Float32Array(1));
+    assert.equal(out[0], notdefAdvance);
+  });
+});
+
 test('M179 R1 P2-5: boxed/BigInt advances are rejected with the offending typeof in the message', () => {
   const check = (value, expectedTypeof) => {
     assert.throws(

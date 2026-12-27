@@ -885,6 +885,11 @@ fn advance_in_face(face: &Face<'_>, units_per_em: u32, font_size_px: f32, code_p
     if is_combining_mark_or_variation_selector(code_point) {
         return 0.0;
     }
+    // Unpaired surrogates (0xD800..=0xDFFF) and out-of-range scalars
+    // (> 0x10FFFF) are not `char`s: `char::from_u32` returns `None` and
+    // they meter as `.notdef` (glyph 0), never a panic. `glyph_index`
+    // returning `None` also falls back to glyph 0, so unmapped code
+    // points get the .notdef advance (documented behaviour since M72).
     let units = match char::from_u32(code_point) {
         Some(ch) => {
             let glyph = face.glyph_index(ch).unwrap_or(GlyphId(0));
