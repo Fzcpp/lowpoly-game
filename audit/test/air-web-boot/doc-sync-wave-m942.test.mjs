@@ -616,3 +616,190 @@ test('M942 doc-sync: incremental syncBatch only recomputes affected subtree with
   assert.equal(asmB1Mirror.parentNode, null, 'removed mirror detached from parentNode');
   assert.equal(b1.parentNode, null);
 });
+
+test('M942 doc-sync P1-1: detached subtree mutated across a frame heals text, display and children on reinsert', async () => {
+  const css = 'body { margin: 0; } #txt { font-family: TestSans; font-size: 20px; color: #ffffff; }';
+  const { boot } = await createRealBoot(css, '<div id="wrap"><div id="panel" style="display:block"><span id="txt">Hello</span></div></div>', { font: true });
+  try {
+    assert.equal(boot.render(16).rendered, true);
+    const wrap = boot.doc.getElementById('wrap');
+    const panel = boot.doc.getElementById('panel');
+    const txt = boot.doc.getElementById('txt');
+    const asmPanel = boot.documentSync.resolveAssemblyNode(panel);
+    const asmTxt = boot.documentSync.resolveAssemblyNode(txt);
+
+    wrap.removeChild(panel);
+    txt.textContent = 'Score: 10';
+    panel.style.display = 'none';
+    const extra = boot.doc.createElement('span');
+    extra.id = 'extra';
+    extra.textContent = 'NEWCHILD';
+    panel.appendChild(extra);
+    assert.equal(boot.render(32).rendered, true);
+    assert.equal(boot.documentSync.resolveAssemblyNode(wrap).childNodes.length, 0, 'detached panel mirror is parked off-tree while detached');
+
+    wrap.appendChild(panel);
+    assert.equal(boot.render(48).rendered, true);
+    assert.equal(boot.documentSync.resolveAssemblyNode(panel), asmPanel, 'reinsert reuses the retained assembly mirror');
+    assert.equal(boot.documentSync.resolveAssemblyNode(txt), asmTxt, 'descendant mirror identity preserved across detach/reinsert');
+    assert.equal(asmTxt.textContent, 'Score: 10', 'textContent changed while detached is mirrored on reinsert');
+    assert.equal(asmPanel.childNodes.length, 2, 'child appended while detached appears on reinsert; no stale or duplicated children');
+    assert.equal(boot.documentSync.resolveAssemblyNode(extra).textContent, 'NEWCHILD');
+    assert.equal(asmPanel.getAttribute('style'), 'display: none', 'inline style changed while detached is mirrored on reinsert');
+    assert.equal(layoutBoxOf(boot, panel), null, 'display:none set while detached removes the layout box after reinsert');
+    assert.ok(!textRunsOf(boot).includes('Hello'), 'stale pre-detach text is not rendered');
+    panel.style.display = 'block';
+    assert.equal(boot.render(64).rendered, true);
+    assert.ok(textRunsOf(boot).includes('Score: 10'), 'detached text edit is rendered once the panel is shown again');
+    assert.ok(textRunsOf(boot).includes('NEWCHILD'), 'detached appended child text is rendered once the panel is shown again');
+    assert.equal(asmTxt.textContent, 'Score: 10');
+    assert.equal(asmPanel.childNodes.length, 2);
+  } finally {
+    boot.dispose();
+  }
+});
+
+test('M942 doc-sync P1-1: replaceChildren while detached across a frame clears stale assembly text on reinsert', async () => {
+  const { boot } = await createRealBoot('body { margin: 0; }', '<div id="wrap"><div id="b">INITIAL</div></div>');
+  try {
+    assert.equal(boot.render(16).rendered, true);
+    const wrap = boot.doc.getElementById('wrap');
+    const b = boot.doc.getElementById('b');
+    wrap.removeChild(b);
+    b.replaceChildren();
+    assert.equal(boot.render(32).rendered, true);
+    wrap.appendChild(b);
+    assert.equal(boot.render(48).rendered, true);
+    assert.equal(b.textContent, '');
+    assert.equal(boot.documentSync.resolveAssemblyNode(b).textContent, '', 'empty replaceChildren while detached does not resurrect INITIAL text');
+    assert.equal(boot.documentSync.resolveAssemblyNode(b).childNodes.length, 0);
+    assert.ok(!textRunsOf(boot).includes('INITIAL'));
+  } finally {
+    boot.dispose();
+  }
+});
+
+test('M942 doc-sync P1-1: class and attribute changes while detached update resolved style and layout on reinsert', async () => {
+  const css = [
+    '.box { color: #ff0000; width: 80px; height: 20px; }',
+    '.box.on { color: #00ff00; width: 140px; }',
+    '.box.on .inner { color: #0000ff; } .inner { color: #ff0000; }',
+    '.pad { width: 40px; height: 20px; }',
+    '[data-dir="left"] { width: 222px; height: 33px; }',
+  ].join('\n');
+  const { boot } = await createRealBoot(css, '<div id="wrap"><div id="b" class="box"><span id="inner" class="inner">x</span></div><div id="pad" class="pad">p</div></div>');
+  try {
+    assert.equal(boot.render(16).rendered, true);
+    const wrap = boot.doc.getElementById('wrap');
+    const b = boot.doc.getElementById('b');
+    const inner = boot.doc.getElementById('inner');
+    const pad = boot.doc.getElementById('pad');
+    assert.deepEqual(liveColor(boot, inner), RED);
+
+    wrap.removeChild(b);
+    wrap.removeChild(pad);
+    b.classList.add('on');
+    pad.setAttribute('data-dir', 'left');
+    assert.equal(boot.render(32).rendered, true);
+
+    wrap.appendChild(b);
+    wrap.appendChild(pad);
+    assert.equal(boot.render(48).rendered, true);
+    assert.equal(boot.documentSync.resolveAssemblyNode(b).className, 'box on', 'class added while detached is mirrored');
+    assert.deepEqual(liveColor(boot, inner), BLUE, 'descendant selector reflects class added while detached');
+    assert.equal(Math.round(layoutBoxOf(boot, b).w), 140, 'layout width reflects .on rule after reinsert');
+    assert.equal(boot.documentSync.resolveAssemblyNode(pad).getAttribute('data-dir'), 'left', 'attribute set while detached is mirrored');
+    assert.equal(Math.round(layoutBoxOf(boot, pad).w), 222, 'layout width reflects [data-dir=left] after reinsert');
+    assert.equal(Math.round(layoutBoxOf(boot, pad).h), 33);
+    assert.equal(Math.round(pad.clientWidth), 222);
+  } finally {
+    boot.dispose();
+  }
+});
+
+test('M942 doc-sync P1-1: cross-parent move with detached text edit and glyph update renders in the new parent', async () => {
+  const css = 'body { margin: 0; } #b { font-family: TestSans; font-size: 20px; }';
+  const { boot } = await createRealBoot(css, '<div id="a"><div id="b">abc</div></div><div id="c"></div>', { font: true });
+  try {
+    const r1 = boot.render(16);
+    assert.equal(r1.assembly.drawnGlyphs, 3);
+    const a = boot.doc.getElementById('a');
+    const c = boot.doc.getElementById('c');
+    const b = boot.doc.getElementById('b');
+    a.removeChild(b);
+    b.textContent = 'abcdefghij';
+    assert.equal(boot.render(32).rendered, true);
+    c.appendChild(b);
+    const r3 = boot.render(48);
+    assert.equal(r3.rendered, true);
+    assert.equal(boot.documentSync.resolveAssemblyNode(a).childNodes.length, 0, 'old assembly parent releases the moved subtree');
+    assert.equal(boot.documentSync.resolveAssemblyNode(c).childNodes.length, 1, 'new assembly parent contains the moved subtree once');
+    assert.equal(boot.documentSync.resolveAssemblyNode(b).textContent, 'abcdefghij', 'detached text edit follows the node to its new parent');
+    assert.equal(r3.assembly.drawnGlyphs, 10, 'glyph count reflects detached text edit after cross-parent reinsert');
+    assert.ok(textRunsOf(boot).includes('abcdefghij'));
+    assert.ok(!textRunsOf(boot).includes('abc'));
+  } finally {
+    boot.dispose();
+  }
+});
+
+test('M942 doc-sync P1-1: text node data changed while detached heals on reinsert and permanent removal never resurrects', async () => {
+  const { boot } = await createRealBoot('body { margin: 0; }', '<div id="wrap"><div id="panel"><span id="txt">Hello</span></div><div id="gone">GONE</div></div>');
+  try {
+    assert.equal(boot.render(16).rendered, true);
+    const wrap = boot.doc.getElementById('wrap');
+    const panel = boot.doc.getElementById('panel');
+    const txt = boot.doc.getElementById('txt');
+    const gone = boot.doc.getElementById('gone');
+    const textNode = txt.firstChild;
+
+    wrap.removeChild(panel);
+    wrap.removeChild(gone);
+    textNode.data = 'DataChanged';
+    gone.textContent = 'STAYS-GONE';
+    assert.equal(boot.render(32).rendered, true);
+    assert.equal(boot.documentSync.resolveAssemblyNode(wrap).childNodes.length, 0, 'both detached mirrors are parked');
+    assert.equal(boot.runtimeHandle.doc.getElementById('gone'), null, 'permanently removed node is absent from the assembly document');
+
+    wrap.appendChild(panel);
+    assert.equal(boot.render(48).rendered, true);
+    assert.equal(boot.documentSync.resolveAssemblyNode(txt).textContent, 'DataChanged', 'text node .data changed while detached is mirrored on reinsert');
+    assert.equal(boot.documentSync.resolveAssemblyNode(wrap).childNodes.length, 1, 'only the reinserted subtree returns; permanent removal stays removed');
+    assert.equal(boot.runtimeHandle.doc.getElementById('gone'), null);
+    assert.ok(!textRunsOf(boot).includes('STAYS-GONE'));
+  } finally {
+    boot.dispose();
+  }
+});
+
+test('M942 doc-sync P1-1: direct sync heals detached class across flushes and preserves unrelated cache hits', () => {
+  const css = '.leaf { color: #ff0000; } .leaf.on { color: #00ff00; }';
+  const { live, resolver, sync } = createDirectSync(css, '<div id="wrap"><span id="x" class="leaf">x</span></div><div id="other"><span id="y" class="leaf">y</span></div>');
+  const wrap = live.getElementById('wrap');
+  const x = live.getElementById('x');
+  const asmY = sync.resolveAssemblyNode(live.getElementById('y'));
+
+  wrap.removeChild(x);
+  x.classList.add('on');
+  const f1 = sync.flushLiveDirty();
+  const r1 = resolver.resolveDirty(f1.records, { viewport: VP });
+  sync.markStylesResolved();
+  assert.equal(sync.resolveAssemblyNode(wrap).childNodes.includes(sync.resolveAssemblyNode(x)), false, 'detached mirror parked after first flush');
+
+  x.style.width = '199px';
+  const f2 = sync.flushLiveDirty();
+  resolver.resolveDirty(f2.records, { viewport: VP });
+  sync.markStylesResolved();
+
+  wrap.appendChild(x);
+  const f3 = sync.flushLiveDirty();
+  assert.ok(f3.records.length > 0, 'reinsert in a fresh batch forwards dirty records for the healed subtree');
+  const r3 = resolver.resolveDirty(f3.records, { viewport: VP });
+  sync.markStylesResolved();
+  const asmX = sync.resolveAssemblyNode(x);
+  assert.equal(asmX.className, 'leaf on', 'class from the first detached frame is not lost by the second');
+  assert.deepEqual(rgba255(resolver.resolveNode(asmX, { viewport: VP })), GREEN, 'resolved color reflects detached class edit');
+  assert.ok(!new Set(r3.recomputedNodes).has(asmY), 'unrelated sibling branch stays a cache hit during healed reinsert');
+  assert.ok(r1.recomputedNodes.length >= 0);
+  sync.dispose();
+});

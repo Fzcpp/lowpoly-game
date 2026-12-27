@@ -469,6 +469,11 @@ export function createDocumentSync(options = {}) {
   const pendingAffected = new Set();
   const bufferedDirty = new Map();
   const inlineFallbackCache = new WeakMap();
+  // Live nodes whose assembly mirror may lag behind because dirty records were
+  // consumed while the node was detached from the live document. Reattach
+  // reconciliation in mirrorChildren clears these via syncSubtree.
+  const staleLiveNodes = new Set();
+  const healingLiveSubtrees = new Set();
   const stats = {
     pairedNodes: 0,
     syncedRecords: 0,
@@ -780,7 +785,51 @@ export function createDocumentSync(options = {}) {
     return changes;
   }
 
-  function mirrorChildren(liveParent, asmParent, affectedParents) {
+  function subtreeHasStaleLive(liveRoot) {
+    if (!liveRoot || typeof liveRoot !== 'object') return false;
+    if (staleLiveNodes.has(liveRoot)) return true;
+    const seen = new Set();
+    const stack = [liveRoot];
+    while (stack.length > 0) {
+      const cur = stack.pop();
+      if (!cur || typeof cur !== 'object' || seen.has(cur)) continue;
+      seen.add(cur);
+      if (staleLiveNodes.has(cur)) return true;
+      const kids = childrenOf(cur);
+      for (let i = 0; i < kids.length; i += 1) stack.push(kids[i]);
+    }
+    return false;
+  }
+
+  function clearStaleSubtree(liveRoot) {
+    if (!liveRoot || typeof liveRoot !== 'object') return;
+    const seen = new Set();
+    const stack = [liveRoot];
+    while (stack.length > 0) {
+      const cur = stack.pop();
+      if (!cur || typeof cur !== 'object' || seen.has(cur)) continue;
+      seen.add(cur);
+      staleLiveNodes.delete(cur);
+      const kids = childrenOf(cur);
+      for (let i = 0; i < kids.length; i += 1) stack.push(kids[i]);
+    }
+  }
+
+  function markStaleSubtree(liveRoot) {
+    if (!liveRoot || typeof liveRoot !== 'object') return;
+    const seen = new Set();
+    const stack = [liveRoot];
+    while (stack.length > 0) {
+      const cur = stack.pop();
+      if (!cur || typeof cur !== 'object' || seen.has(cur)) continue;
+      seen.add(cur);
+      staleLiveNodes.add(cur);
+      const kids = childrenOf(cur);
+      for (let i = 0; i < kids.length; i += 1) stack.push(kids[i]);
+    }
+  }
+
+  function mirrorChildren(liveParent, asmParent, affectedParents, dirtyMap) {
     const liveKids = collectMirrorChildren(liveParent);
     const desired = [];
     let changed = false;
@@ -791,6 +840,23 @@ export function createDocumentSync(options = {}) {
         asmChild = createMirrorSubtree(liveChild);
         if (!asmChild) continue;
         changed = true;
+      } else {
+        // Reattaching an already-paired child whose live subtree mutated while
+        // detached (or whose mirror was parked off-tree) must reconcile now:
+        // the receiving parent's CHILD_LIST record carries no SUBTREE bit.
+        const prevParent = safeGet(asmChild, 'parentNode');
+        const needsHeal = prevParent !== asmParent || subtreeHasStaleLive(liveChild);
+        if (needsHeal && dirtyMap && !healingLiveSubtrees.has(liveChild)) {
+          healingLiveSubtrees.add(liveChild);
+          try {
+            syncSubtree(liveChild, asmChild, undefined, dirtyMap);
+          } catch {
+            // Hostile subtree: keep the reused mirror as-is.
+          } finally {
+            healingLiveSubtrees.delete(liveChild);
+          }
+          clearStaleSubtree(liveChild);
+        }
       }
       desired.push(asmChild);
     }
@@ -865,13 +931,14 @@ export function createDocumentSync(options = {}) {
     visited.add(liveNode);
     const ownChanges = syncNodeState(liveNode, asmNode);
     let changes = ownChanges;
+    staleLiveNodes.delete(liveNode);
     const liveType = safeGet(liveNode, 'nodeType');
     if (liveType !== 1 && liveType !== 9 && liveType !== 11) {
       if (ownChanges && dirtyMap) recordMirrorDirty(dirtyMap, asmNode, ownChanges, liveType);
       return ownChanges;
     }
     const affectedParents = dirtyMap ? new Set() : null;
-    const kidsChanged = mirrorChildren(liveNode, asmNode, affectedParents);
+    const kidsChanged = mirrorChildren(liveNode, asmNode, affectedParents, dirtyMap);
     if (kidsChanged) changes |= DIRTY.CHILD_LIST;
     if (kidsChanged) {
       markDirty(dirtyMap, asmNode, DIRTY.CHILD_LIST);
@@ -909,6 +976,11 @@ export function createDocumentSync(options = {}) {
     pairAll();
     const changes = syncSubtree(liveDoc, assemblyDoc, undefined, dirtyMap);
     for (const [node, mask] of dirtyMap.entries()) mergeDirtyEntry(bufferedDirty, node, mask);
+    // A whole-tree pass reconciles every connected stale subtree; detached
+    // subtrees keep their stale flags so a later reattach still heals.
+    for (const liveNode of Array.from(staleLiveNodes)) {
+      if (liveNode === liveDoc || isConnectedTo(liveNode, liveDoc)) staleLiveNodes.delete(liveNode);
+    }
     stats.pairedNodes = paired;
     return changes !== 0;
   }
@@ -1091,7 +1163,24 @@ export function createDocumentSync(options = {}) {
       if (typeof liveType !== 'number' || !Number.isFinite(liveType)) continue;
       let asmNode = liveToAsm.get(liveNode) || null;
       if (asmNode && liveNode !== liveDoc && liveType !== 11 && !isConnectedTo(liveNode, liveDoc)) {
+        // The live subtree is currently off-document. Park its assembly mirror
+        // (detaching only this node; descendants keep their internal pairing so
+        // reattach can reconcile incrementally), sync its own state into the
+        // retained mirror, and remember the whole live subtree as stale: the
+        // CHILD_LIST record on the receiving parent later carries no SUBTREE
+        // bit, so mirrorChildren must heal it then instead of reusing stale
+        // styles/text/children. Never consume these records silently.
+        markStaleSubtree(liveNode);
         detachAssemblyNode(asmNode, dirty);
+        try {
+          const detachedChanges = syncNodeState(liveNode, asmNode);
+          if (detachedChanges !== 0) {
+            markStyleDirty(asmNode);
+            notePendingAffected(asmNode);
+          }
+        } catch {
+          // Hostile detached node: stale flag still guarantees reattach heal.
+        }
         synced += 1;
         continue;
       }
@@ -1114,7 +1203,7 @@ export function createDocumentSync(options = {}) {
         const affectedParents = new Set();
         if (childrenMayChange) {
           try {
-            if (mirrorChildren(liveNode, asmNode, affectedParents)) changes |= DIRTY.CHILD_LIST;
+            if (mirrorChildren(liveNode, asmNode, affectedParents, dirty)) changes |= DIRTY.CHILD_LIST;
           } catch {
             // Hostile child list: skip mirroring for this record.
           }
@@ -1130,6 +1219,7 @@ export function createDocumentSync(options = {}) {
           try {
             const subChanges = syncSubtree(liveNode, asmNode, undefined, dirty);
             if (subChanges !== 0) changes |= DIRTY.SUBTREE;
+            clearStaleSubtree(liveNode);
           } catch {
             // Hostile subtree: keep own/parent mirroring.
           }
@@ -1197,7 +1287,18 @@ export function createDocumentSync(options = {}) {
     }
     const hasBuffered = bufferedDirty.size > 0;
     if ((!Array.isArray(batch) || batch.length === 0) && !hasBuffered) {
-      return { records: [], count: 0, synced: 0, created: 0 };
+      // No live records pending, but a subtree mutated while detached and has
+      // since been reinserted without an intervening flush (records already
+      // consumed). Heal it now so the frame forwards fresh style/layout dirty.
+      let healBatch = null;
+      for (const liveNode of staleLiveNodes) {
+        if (liveNode && liveNode !== liveDoc && isConnectedTo(liveNode, liveDoc)) {
+          healBatch = [{ node: liveNode, mask: DIRTY.SUBTREE }];
+          break;
+        }
+      }
+      if (!healBatch) return { records: [], count: 0, synced: 0, created: 0 };
+      return syncBatch(healBatch);
     }
     const result = syncBatch(Array.isArray(batch) ? batch : []);
     if (hasBuffered) {
@@ -1517,6 +1618,8 @@ export function createDocumentSync(options = {}) {
     dirtyStyleGen.clear();
     pendingAffected.clear();
     bufferedDirty.clear();
+    staleLiveNodes.clear();
+    healingLiveSubtrees.clear();
     styleEpoch = 0;
     stats.pairedNodes = 0;
   }
