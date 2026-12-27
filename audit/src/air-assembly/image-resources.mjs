@@ -907,10 +907,14 @@ export function createImageElementLike(options) {
       loadError = enc;
       const toSettle = pend && !pend.settled ? pend : null;
       if (toSettle) toSettle.settled = true;
-      fire('error', enc);
+      // Settle this generation's decode() waiter BEFORE dispatching: a
+      // handler that reassigns `src` (list recycling) supersedes only the
+      // NEXT generation — it must not retroactively reject this load's
+      // outcome as superseded (M1050).
       if (toSettle) {
         try { toSettle.reject(enc); } catch (_rejectError) { /* advisory */ }
       }
+      fire('error', enc);
     } catch (_ignored) {
       // Never-throws discipline: load settlement must not leak into callers.
     }
@@ -947,10 +951,13 @@ export function createImageElementLike(options) {
       decodedImage = { image, width, height, src: currentSrc };
       const toSettle = pend && !pend.settled ? pend : null;
       if (toSettle) toSettle.settled = true;
-      fire('load');
+      // Settle before dispatch (see finishError): a load handler swapping
+      // `src` must not turn this successful load's decode() into a
+      // superseded rejection (M1050).
       if (toSettle) {
         try { toSettle.resolve(undefined); } catch (_resolveError) { /* advisory */ }
       }
+      fire('load');
     } catch (err) {
       try { finishError(gen, pend, err); } catch (_ignored) { /* never-throws */ }
     }
