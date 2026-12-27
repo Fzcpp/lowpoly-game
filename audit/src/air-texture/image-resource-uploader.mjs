@@ -82,34 +82,41 @@
 // propagating unrecorded.
 //
 // Orientation + premultiply convention (M1054):
-// The texture the uploader publishes is sampled by the AIR batch shader
-// (air-render/shaders.mjs): TEXTURE_QUAD applies `texel * vColor` then
-// `toPremul(combined) = (rgb * a, a)`, and the framebuffer blends with
-// (ONE, ONE_MINUS_SRC_ALPHA). The shader therefore multiplies alpha ONCE at
-// draw time, so uploaded texels MUST be unpremultiplied: the create path
-// forwards `premultiplyAlpha: false, flipY: false` (the texture manager
-// pins UNPACK_PREMULTIPLY_ALPHA_WEBGL / UNPACK_FLIP_Y_WEBGL off and has no
-// support for either flag, so asking for true would be a lie). A
-// decoded-entry hint asking for either transform (`premultiply` /
+// By default AIR batch draws these textures with air-render/shaders.mjs
+// TEXTURE_QUAD, which samples `texel`, multiplies by `vColor`, then runs
+// `toPremul(combined) = (rgb * a, a)` before blending (ONE,
+// ONE_MINUS_SRC_ALPHA), and air-render/batch.mjs never sets UV_FLIP_Y.
+// Default uploads are therefore UNPREMULTIPLIED and UNFLIPPED (the texture
+// manager pins UNPACK_PREMULTIPLY_ALPHA_WEBGL / UNPACK_FLIP_Y_WEBGL off and
+// has no support for either flag).
+//
+// Explicit `premultiplyAlpha: true` / `flipY: true` hints (`premultiply` /
 // `premultiplyAlpha` / `premultipliedAlpha`, `flipY` / `flipYWebGL`, using
-// the air-assembly texture-pipeline boolean vocabulary) is recorded on the
-// fingerprint + published resource, and a hint flip re-creates the texture
-// (never an in-place pixel update, which cannot observe the flag). UVs are
-// NOT adjusted here: batch packing (air-render/batch.mjs) never sets
-// UV_FLIP_Y today, so sampling stays flags=0 over this unflipped texture —
-// an entry that asked for flipY uploads identically to a plain entry apart
-// from its recorded hint, and a future batch-side UV_FLIP_Y must arrive
-// together with an upload that actually flips. The plain-typed-array data
-// path honours the hints in-process instead (see transformPixelData):
-// premultiply multiplies rgb by alpha once here because a raw byte buffer
-// bypasses the manager's UNPACK pin, and flipY reverses row order. A
-// native image SOURCE ignores both hints at upload (they are still
-// recorded) because the manager pins the GL flags off. The published
-// `premultiplyAlpha`/`flipY` booleans are the APPLIED state (false unless
-// a pixel-data entry asked for the transform); `requestedPremultiplyAlpha`
-// / `requestedFlipY` echo the hint verbatim. Options `premultiplyAlpha` /
-// `flipY` set the uploader-wide hint default: absent = false, true asks for
-// the transform on every entry (applied only to pixel-data entries).
+// the air-assembly texture-pipeline boolean vocabulary) are an OPT-OUT of
+// that AIR batch convention for pixel-data (`data`) entries only: the raw
+// RGBA bytes are transformed ONCE in-process (transformPixelData:
+// premultiply rgb by alpha, reverse row order) and createTexture is still
+// called with `premultiplyAlpha: false, flipY: false` (matching
+// air-assembly/texture-pipeline.mjs buildCreateOptions, so GL flags stay
+// off and never premultiply or flip a second time). Drawing such a texture
+// through unmodified AIR TEXTURE_QUAD would double-premultiply or sample
+// upside-down — the caller opting in is responsible for pairing matching
+// blend/UV state. Native image SOURCES never transform at upload (the
+// manager pins both UNPACK flags off), so their applied state is always
+// false/false. A hint flip busts the fingerprint and forces a re-create
+// (never an in-place update). Applied `premultiplyAlpha`/`flipY` and
+// `requestedPremultiplyAlpha`/`requestedFlipY` are exposed on getEntry()
+// and as NON-ENUMERABLE frozen properties on resourceMap snapshots (the
+// enumerable render-plan shape stays the pinned 12 keys). Options
+// `premultiplyAlpha` / `flipY` set the uploader-wide hint default (false).
+//
+// GL context state preservation (M1054): texture-manager's upload paths pin
+// all 5 UNPACK_* states and bind on unit 0. Every createTexture /
+// updateSubTexture call below runs inside withUploadStatePreserved, which
+// saves UNPACK_* + ACTIVE_TEXTURE + TEXTURE_BINDING_2D (both unit 0 and the
+// host's pre-upload active unit) beforehand and restores them in `finally`
+// (reconciling the manager's unit-0 bind cache), so game Three.js uploads or
+// draws running right after never inherit AIR's flags or bindings.
 //
 // Entry lifecycle is explicit: the uploader never evicts on its own. Callers
 // release with release(src) / releaseAll() / dispose(), or prune entries
@@ -322,6 +329,263 @@ function transformPixelData(data, width, height, premultiply, flipY) {
   return out;
 }
 
+const UPLOAD_GL_ENUM_DEFAULTS = Object.freeze({
+  TEXTURE_2D: 0x0de1,
+  TEXTURE_BINDING_2D: 0x8069,
+  ACTIVE_TEXTURE: 0x84e0,
+  TEXTURE0: 0x84c0,
+  UNPACK_ALIGNMENT: 0x0cf5,
+  UNPACK_SKIP_PIXELS: 0x0cf4,
+  UNPACK_SKIP_ROWS: 0x0cf6,
+  UNPACK_FLIP_Y_WEBGL: 0x9240,
+  UNPACK_PREMULTIPLY_ALPHA_WEBGL: 0x9241,
+});
+
+function readPropSafe(obj, name) {
+  try {
+    return obj ? obj[name] : undefined;
+  } catch (_err) {
+    return undefined;
+  }
+}
+
+function glEnumOf(gl, name) {
+  const value = readPropSafe(gl, name);
+  return typeof value === 'number' ? value : UPLOAD_GL_ENUM_DEFAULTS[name];
+}
+
+function readBoundTexture2DSafe(gl, getParameter, bindingEnum) {
+  // Mirror texture-manager savePrimaryBinding (M908): minimal mocks that omit
+  // the TEXTURE_BINDING_2D constant may return null from getParameter for
+  // unknown pnames even while a texture is bound — never unbind unit 0 based
+  // on that fake null.
+  const constVal = readPropSafe(gl, 'TEXTURE_BINDING_2D');
+  if (constVal === undefined || constVal === null) return { known: false, handle: null };
+  if (typeof getParameter !== 'function') return { known: false, handle: null };
+  try {
+    const handle = getParameter.call(gl, bindingEnum);
+    if (handle === null || typeof handle === 'object' || typeof handle === 'function') {
+      return { known: true, handle };
+    }
+    return { known: false, handle: null };
+  } catch (_err) {
+    return { known: false, handle: null };
+  }
+}
+
+function captureUploadGLState(manager, fallbackGl) {
+  const managerGl = readPropSafe(manager, 'gl');
+  const isContext = (v) => v !== null && (typeof v === 'object' || typeof v === 'function');
+  const gl = isContext(managerGl) ? managerGl : (isContext(fallbackGl) ? fallbackGl : null);
+  if (!gl) {
+    const saveForDraw = readPropSafe(manager, 'saveUploadContextForDraw');
+    if (typeof saveForDraw === 'function') {
+      try {
+        return { mode: 'manager', manager, saved: saveForDraw.call(manager) };
+      } catch (_err) {
+        // Fall through to a no-op token when even the manager snapshot fails.
+      }
+    }
+    return { mode: 'none' };
+  }
+
+  const getParameter = readPropSafe(gl, 'getParameter');
+  const activeTexture = readPropSafe(gl, 'activeTexture');
+  const pixelStorei = readPropSafe(gl, 'pixelStorei');
+  const bindTexture = readPropSafe(gl, 'bindTexture');
+  const canQuery = typeof getParameter === 'function';
+  const canSwitch = typeof activeTexture === 'function';
+  const texture0 = glEnumOf(gl, 'TEXTURE0');
+  const activeTexEnum = glEnumOf(gl, 'ACTIVE_TEXTURE');
+  const binding2dEnum = glEnumOf(gl, 'TEXTURE_BINDING_2D');
+  const texture2dEnum = glEnumOf(gl, 'TEXTURE_2D');
+
+  const unpack = [];
+  if (canQuery) {
+    for (const name of ['UNPACK_SKIP_PIXELS', 'UNPACK_SKIP_ROWS', 'UNPACK_FLIP_Y_WEBGL', 'UNPACK_PREMULTIPLY_ALPHA_WEBGL', 'UNPACK_ALIGNMENT']) {
+      const pname = glEnumOf(gl, name);
+      try {
+        const value = getParameter.call(gl, pname);
+        if (typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value))) {
+          unpack.push([pname, value]);
+        }
+      } catch (_err) {
+        // Skip unreadable unpack state rather than guessing a host value.
+      }
+    }
+  }
+
+  let savedActiveUnit = null;
+  if (canQuery) {
+    try {
+      const v = getParameter.call(gl, activeTexEnum);
+      if (typeof v === 'number' && Number.isFinite(v)) savedActiveUnit = v;
+    } catch (_err) {
+      // Unknown active unit: never guess a switch target.
+    }
+  }
+
+  const activeBinding = readBoundTexture2DSafe(gl, getParameter, binding2dEnum);
+  let unit0Binding = { known: false, handle: null };
+  if (savedActiveUnit !== null && canSwitch) {
+    let switched = false;
+    try {
+      if (savedActiveUnit !== texture0) {
+        activeTexture.call(gl, texture0);
+        switched = true;
+      }
+      unit0Binding = readBoundTexture2DSafe(gl, getParameter, binding2dEnum);
+    } catch (_err) {
+      unit0Binding = { known: false, handle: null };
+    } finally {
+      if (switched) {
+        try {
+          activeTexture.call(gl, savedActiveUnit);
+        } catch (_restoreErr) {
+          savedActiveUnit = null;
+        }
+      }
+    }
+  }
+
+  let managerFallback = null;
+  const saveForDraw = readPropSafe(manager, 'saveUploadContextForDraw');
+  if (typeof saveForDraw === 'function') {
+    try { managerFallback = saveForDraw.call(manager); } catch (_err) { managerFallback = null; }
+  }
+
+  return {
+    mode: 'gl',
+    manager,
+    managerFallback,
+    gl,
+    unpack,
+    texture2dEnum,
+    texture0,
+    activeTexEnum,
+    savedActiveUnit,
+    activeBinding,
+    unit0Binding,
+    pixelStorei,
+    bindTexture,
+    activeTexture: canSwitch ? activeTexture : null,
+    getParameter: canQuery ? getParameter : null,
+  };
+}
+
+function restoreUploadGLState(state) {
+  if (!state || state.mode === 'none') return;
+  if (state.mode === 'manager') {
+    const restoreForDraw = readPropSafe(state.manager, 'restoreUploadContextForDraw');
+    if (typeof restoreForDraw === 'function') {
+      try { restoreForDraw.call(state.manager, state.saved); } catch (_err) { /* best-effort */ }
+    }
+    return;
+  }
+
+  const { gl, manager } = state;
+  const { pixelStorei, bindTexture, activeTexture, getParameter, texture2dEnum, texture0, savedActiveUnit } = state;
+  if (typeof pixelStorei === 'function') {
+    for (const [pname, value] of state.unpack) {
+      try { pixelStorei.call(gl, pname, value); } catch (_err) { /* best-effort */ }
+    }
+  }
+
+  if (!state.unit0Binding.known && state.managerFallback) {
+    const restoreForDraw = readPropSafe(manager, 'restoreUploadContextForDraw');
+    if (typeof restoreForDraw === 'function') {
+      try {
+        restoreForDraw.call(manager, state.managerFallback);
+      } catch (_err) {
+        const invalidateU0 = readPropSafe(manager, 'invalidateUnitZeroBindingCache');
+        if (typeof invalidateU0 === 'function') {
+          try { invalidateU0.call(manager); } catch (_e) { /* best-effort */ }
+        }
+      }
+    }
+    // Re-apply raw-saved unpack values after any manager-context restore so
+    // every host unpack flag wins over manager defaults.
+    if (typeof pixelStorei === 'function') {
+      for (const [pname, value] of state.unpack) {
+        try { pixelStorei.call(gl, pname, value); } catch (_err) { /* best-effort */ }
+      }
+    }
+  }
+
+  let unit0HandledByManager = false;
+  if (state.unit0Binding.known) {
+    const restorePrimary = readPropSafe(manager, 'restorePrimaryBinding');
+    if (typeof restorePrimary === 'function') {
+      try {
+        restorePrimary.call(manager, state.unit0Binding.handle);
+        unit0HandledByManager = true;
+      } catch (_err) {
+        unit0HandledByManager = false;
+      }
+    }
+  }
+
+  if (!unit0HandledByManager && state.unit0Binding.known && typeof bindTexture === 'function') {
+    if (activeTexture) {
+      try {
+        activeTexture.call(gl, texture0);
+        bindTexture.call(gl, texture2dEnum, state.unit0Binding.handle);
+      } catch (_err) {
+        // Fall through to active-unit restoration below.
+      }
+    } else if (savedActiveUnit === null || savedActiveUnit === texture0) {
+      try {
+        bindTexture.call(gl, texture2dEnum, state.unit0Binding.handle);
+      } catch (_err) { /* best-effort */ }
+    }
+  }
+
+  const targetActiveUnit = savedActiveUnit !== null
+    ? savedActiveUnit
+    : (() => {
+      if (!getParameter) return null;
+      try {
+        const v = getParameter.call(gl, state.activeTexEnum);
+        return typeof v === 'number' && Number.isFinite(v) ? v : null;
+      } catch (_err) {
+        return null;
+      }
+    })();
+
+  if (typeof bindTexture === 'function' && state.activeBinding.known) {
+    try {
+      if (activeTexture && targetActiveUnit !== null) {
+        activeTexture.call(gl, targetActiveUnit);
+      }
+      if (!activeTexture || targetActiveUnit === null || targetActiveUnit !== texture0 || !unit0HandledByManager) {
+        bindTexture.call(gl, texture2dEnum, state.activeBinding.handle);
+      }
+    } catch (_err) {
+      // best-effort
+    }
+  }
+
+  if (activeTexture && targetActiveUnit !== null) {
+    try { activeTexture.call(gl, targetActiveUnit); } catch (_err) { /* best-effort */ }
+  }
+
+  if (!unit0HandledByManager) {
+    const invalidateUnit0 = readPropSafe(manager, 'invalidateUnitZeroBindingCache');
+    if (typeof invalidateUnit0 === 'function') {
+      try { invalidateUnit0.call(manager); } catch (_err) { /* best-effort */ }
+    }
+  }
+}
+
+function withUploadStatePreserved(manager, fallbackGl, fn) {
+  const state = captureUploadGLState(manager, fallbackGl);
+  try {
+    return fn();
+  } finally {
+    restoreUploadGLState(state);
+  }
+}
+
 function normalizeDecoded(src, decoded) {
   if (!isObjectLike(decoded)) return null;
   const width = positiveIntOrNull(
@@ -380,10 +644,13 @@ function normalizeDecoded(src, decoded) {
  * @param {string} [options.filter] texture filter 'linear' (default) or 'nearest'.
  * @param {string} [options.wrap] texture wrap 'clamp' (default) or 'repeat'.
  * @param {boolean} [options.premultiplyAlpha] uploader-wide M1054 premultiply
- *   hint default (false). Applied in-process to pixel-data entries only;
- *   native sources always upload unpremultiplied (manager pins the flag off).
+ *   hint default (false). Applied in-process ONCE to pixel-data entries only
+ *   (opt-out of AIR batch's unpremultiplied convention — caller must pair
+ *   blend/UV state); GL create flags are still forwarded false, and native
+ *   sources always upload unpremultiplied (manager pins the flag off).
  * @param {boolean} [options.flipY] uploader-wide M1054 flipY hint default
- *   (false). Applied in-process to pixel-data entries only.
+ *   (false). Applied in-process ONCE to pixel-data entries only (opt-out of
+ *   AIR batch's unflipped UV convention); GL create flags stay false.
  * @returns {object} uploader facade
  */
 export function createImageResourceUploader(options = {}) {
@@ -635,13 +902,16 @@ export function createImageResourceUploader(options = {}) {
     // source always lands unpremultiplied + unflipped (applied false) even
     // when the entry asked for true; pixel-data entries apply the request
     // in-process (uploadEntry stores the applied pair on the entry).
+    // These four fields are non-enumerable so the render-plan enumerable
+    // shape (Object.keys) stays the pinned 12 keys; getEntry() also returns
+    // them for callers that want a plain descriptor.
     const requestedPremultiplyAlpha = entry.premultiplyHint === null || entry.premultiplyHint === undefined
       ? premultiplyDefault
       : entry.premultiplyHint;
     const requestedFlipY = entry.flipYHint === null || entry.flipYHint === undefined
       ? flipYDefault
       : entry.flipYHint;
-    entry.resource = Object.freeze({
+    const resource = {
       image: entry.image,
       width: entry.width,
       height: entry.height,
@@ -656,11 +926,14 @@ export function createImageResourceUploader(options = {}) {
       imageRendering: entry.fingerprint && entry.fingerprint.imageRendering
         ? entry.fingerprint.imageRendering
         : 'auto',
-      premultiplyAlpha: entry.appliedPremultiply === true,
-      flipY: entry.appliedFlipY === true,
-      requestedPremultiplyAlpha,
-      requestedFlipY,
+    };
+    Object.defineProperties(resource, {
+      premultiplyAlpha: { value: entry.appliedPremultiply === true, enumerable: false },
+      flipY: { value: entry.appliedFlipY === true, enumerable: false },
+      requestedPremultiplyAlpha: { value: requestedPremultiplyAlpha, enumerable: false },
+      requestedFlipY: { value: requestedFlipY, enumerable: false },
     });
+    entry.resource = Object.freeze(resource);
     resourceMap.set(entry.src, entry.resource);
   }
 
@@ -774,13 +1047,13 @@ export function createImageResourceUploader(options = {}) {
       && typeof safeManagerRead(manager, 'updateSubTexture') === 'function';
     if (canUpdateInPlace) {
       try {
-        manager.updateSubTexture(existing.texId, {
+        withUploadStatePreserved(manager, gl, () => manager.updateSubTexture(existing.texId, {
           x: 0,
           y: 0,
           width: normalized.width,
           height: normalized.height,
           data: uploadData,
-        });
+        }));
       } catch (err) {
         // Fail closed: a failed in-place update must not leave the stale
         // texture published under a recorded error (P2-1).
@@ -828,32 +1101,36 @@ export function createImageResourceUploader(options = {}) {
         createOptions.imageRendering = normalized.imageRendering;
       }
     }
-    // M1054: the uploaded texels are unpremultiplied + unflipped unless a
-    // pixel-data entry asked for a transform (applied in-process above).
-    // Forward the applied state explicitly so fake/foreign managers (and
-    // future manager support) see the same contract the real manager's
-    // UNPACK pin produces; a native source never requests GL transforms.
-    createOptions.premultiplyAlpha = appliedPremultiply;
-    createOptions.flipY = appliedFlipY;
+    // M1054: pixel-data transforms were already applied ONCE in-process
+    // above, and native sources must not be transformed by GL (the real
+    // manager pins UNPACK flags off and has no flipY/premultiply support).
+    // Always pass false/false to createTexture so a manager that honours
+    // createOptions.premultiplyAlpha/flipY via GL flags never transforms a
+    // second time (matches texture-pipeline.mjs buildCreateOptions). The
+    // APPLIED transform state lives on entry / resource / getEntry instead.
+    createOptions.premultiplyAlpha = false;
+    createOptions.flipY = false;
     if (isPixelData) createOptions.data = uploadData;
     else createOptions.source = normalized.image;
 
     let texId;
     try {
-      // Read the method guarded (M829): a manager whose createTexture getter
-      // throws after construction must record/fail-closed with the getter's
-      // own error (M750 contract), not propagate unrecorded or be masked
-      // behind a generic missing-method error.
-      const createTextureFn = safeManagerRead(manager, 'createTexture');
-      if (createTextureFn === undefined) {
-        // Guarded read failed (throwing getter): re-read unguarded inside
-        // this try so the getter's own error is what records.
-        texId = manager.createTexture(createOptions);
-      } else if (typeof createTextureFn !== 'function') {
-        throw new TypeError('createImageResourceUploader: textureManager must provide createTexture');
-      } else {
-        texId = createTextureFn.call(manager, createOptions);
-      }
+      texId = withUploadStatePreserved(manager, gl, () => {
+        // Read the method guarded (M829): a manager whose createTexture getter
+        // throws after construction must record/fail-closed with the getter's
+        // own error (M750 contract), not propagate unrecorded or be masked
+        // behind a generic missing-method error.
+        const createTextureFn = safeManagerRead(manager, 'createTexture');
+        if (createTextureFn === undefined) {
+          // Guarded read failed (throwing getter): re-read unguarded inside
+          // this try so the getter's own error is what records.
+          return manager.createTexture(createOptions);
+        }
+        if (typeof createTextureFn !== 'function') {
+          throw new TypeError('createImageResourceUploader: textureManager must provide createTexture');
+        }
+        return createTextureFn.call(manager, createOptions);
+      });
     } catch (err) {
       // Fail closed: a failed re-allocation unpublishes any previously
       // published entry for the src so no stale quad can draw (P2-1).
@@ -1408,9 +1685,16 @@ export function createImageResourceUploader(options = {}) {
         height: entry.height,
         byteLength: entry.width * entry.height * 4,
         // M1054: applied transform state actually uploaded (pixel data
-        // only; native sources are always false/false under the pin).
+        // only; native sources are always false/false under the pin) plus
+        // the resolved request hints.
         premultiplyAlpha: entry.appliedPremultiply === true,
         flipY: entry.appliedFlipY === true,
+        requestedPremultiplyAlpha: entry.premultiplyHint === null || entry.premultiplyHint === undefined
+          ? premultiplyDefault
+          : entry.premultiplyHint,
+        requestedFlipY: entry.flipYHint === null || entry.flipYHint === undefined
+          ? flipYDefault
+          : entry.flipYHint,
         generation: entry.generation,
       };
     },
