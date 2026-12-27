@@ -187,8 +187,9 @@ test('M819: whiteSpace/wordBreak/overflowWrap computed fields cascade, inherit a
   // the string field preserves the keyword for layout consumers.
   assert.equal(readStyleU32(styles.get(b), STYLE_U32.WHITE_SPACE), WHITE_SPACE.NORMAL);
 
-  // overflow-wrap wins over the legacy word-wrap alias in the same rule set.
-  assert.equal(r.getBoxExtras(c).overflowWrap, 'normal');
+  // Same rule: the later declaration wins across the alias (.c declares
+  // overflowWrap normal first, then wordWrap break-word — one cascade).
+  assert.equal(r.getBoxExtras(c).overflowWrap, 'break-word');
   // word-wrap alone still feeds overflowWrap (legacy alias).
   assert.equal(r.getBoxExtras(wr).overflowWrap, 'break-word');
   assert.equal(r.getBoxExtras(wr2).overflowWrap, 'anywhere');
@@ -234,6 +235,85 @@ test('M819: UA pre white-space and inline styles surface in the computed fields'
 
   const ie = r.getBoxExtras(inline);
   assert.deepEqual([ie.whiteSpace, ie.wordBreak, ie.overflowWrap], ['pre-line', 'keep-all', 'break-word']);
+});
+
+test('M819 r2 (P1-2): emitted shadow layers are copies — consumer mutation cannot corrupt the interned table', () => {
+  const r = new StyleResolver();
+  r.setRules([
+    { selector: '.s', declarations: { boxShadow: '2px 3px 4px red', textShadow: '1px 1px 2px blue' } },
+    { selector: '.t', declarations: { boxShadow: '2px 3px 4px red', textShadow: '1px 1px 2px blue' } },
+  ]);
+  const a = el('div', { className: 's' });
+  const b = el('div', { className: 't' });
+  const { styles, sideTables } = r.resolveTree(doc([a, b]), { viewport: VP });
+
+  const ref = readStyleU32(styles.get(a), STYLE_U32.AUX_SHADOW_REF);
+  assert.notEqual(ref, AUX_NONE);
+  // Both nodes share one interned shadow group.
+  assert.equal(readStyleU32(styles.get(b), STYLE_U32.AUX_SHADOW_REF), ref);
+  assert.equal(sideTables.shadows[ref].boxShadow[0].offsetX, 2);
+
+  // Mutate every object a consumer can reach through the public accessors.
+  const extras = r.getBoxExtras(a);
+  extras.boxShadow[0].offsetX = 999;
+  extras.boxShadow[0].color.r = 0.123;
+  extras.textShadow[0].blur = 888;
+  const shadows = r.getStyleShadows(a);
+  shadows.boxShadow[0].offsetY = 777;
+  shadows.textShadow[0].color.b = 0.456;
+  shadows.boxShadow.push({ offsetX: 1 });
+
+  // The interned side table and every other node's reads are untouched.
+  assert.equal(sideTables.shadows[ref].boxShadow[0].offsetX, 2);
+  assert.equal(sideTables.shadows[ref].boxShadow[0].color.r, 1);
+  assert.equal(sideTables.shadows[ref].boxShadow.length, 1);
+  assert.equal(sideTables.shadows[ref].textShadow[0].blur, 2);
+  assert.equal(r.getBoxExtras(a).boxShadow[0].offsetX, 2);
+  assert.equal(r.getBoxExtras(a).boxShadow[0].color.r, 1);
+  assert.equal(r.getStyleShadows(a).boxShadow[0].offsetY, 3);
+  assert.equal(r.getStyleShadows(a).textShadow[0].color.b, 1);
+  assert.equal(r.getBoxExtras(b).boxShadow[0].offsetX, 2);
+  assert.equal(r.getBoxExtras(b).textShadow[0].blur, 2);
+  assert.notEqual(r.getBoxExtras(a).boxShadow, sideTables.shadows[ref].boxShadow);
+  assert.notEqual(r.getBoxExtras(a).boxShadow[0], sideTables.shadows[ref].boxShadow[0]);
+});
+
+test('M819 r2 (P2): word-wrap is a true alias of overflow-wrap — cascade priority decides across both names', () => {
+  const r = new StyleResolver();
+  r.setRules([
+    { selector: '.ow', declarations: { overflowWrap: 'anywhere' } },
+    { selector: '.ww-imp', declarations: { wordWrap: 'break-word !important' } },
+    { selector: '#byid', declarations: { wordWrap: 'break-word' } },
+    { selector: '.same-rule', declarations: { overflowWrap: 'anywhere', wordWrap: 'break-word' } },
+    { selector: '.same-rule-rev', declarations: { wordWrap: 'break-word', overflowWrap: 'anywhere' } },
+    { selector: '.ww-only', declarations: { wordWrap: 'break-word' } },
+    { selector: '.ow-imp', declarations: { overflowWrap: 'break-word !important' } },
+    { selector: '.ww-inh', declarations: { wordWrap: 'inherit' } },
+    { selector: '.ww-init', declarations: { wordWrap: 'initial' } },
+  ]);
+  const imp = el('div', { className: 'ow ww-imp' });
+  const byId = el('div', { id: 'byid', className: 'ow' });
+  const sameRule = el('div', { className: 'same-rule' });
+  const sameRuleRev = el('div', { className: 'same-rule-rev' });
+  const wwChild = el('span', { className: 'ww-inh' });
+  const wwInit = el('span', { className: 'ww-init' });
+  const wwOnly = el('div', { className: 'ww-only', children: [wwChild, wwInit] });
+  const owImp = el('div', { className: 'ow-imp', style: { wordWrap: 'anywhere' } });
+  const { } = r.resolveTree(doc([imp, byId, sameRule, sameRuleRev, wwOnly, owImp]), { viewport: VP });
+
+  // !important on the alias beats a normal overflow-wrap declaration.
+  assert.equal(r.getBoxExtras(imp).overflowWrap, 'break-word');
+  // Higher specificity on the alias beats lower-specificity overflow-wrap.
+  assert.equal(r.getBoxExtras(byId).overflowWrap, 'break-word');
+  // Same rule: the later declaration wins, whichever name it uses.
+  assert.equal(r.getBoxExtras(sameRule).overflowWrap, 'break-word');
+  assert.equal(r.getBoxExtras(sameRuleRev).overflowWrap, 'anywhere');
+  // Alias-only declarations still feed overflowWrap and inherit through it.
+  assert.equal(r.getBoxExtras(wwOnly).overflowWrap, 'break-word');
+  assert.equal(r.getBoxExtras(wwChild).overflowWrap, 'break-word');
+  assert.equal(r.getBoxExtras(wwInit).overflowWrap, 'normal');
+  // !important overflow-wrap beats a normal inline word-wrap.
+  assert.equal(r.getBoxExtras(owImp).overflowWrap, 'break-word');
 });
 
 test('M819: backward-compatible defaults — every record carries the typography trio, shadows stay opt-in', () => {

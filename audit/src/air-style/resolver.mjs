@@ -329,7 +329,6 @@ const INHERITED_PROPS = Object.freeze([
   'text-fill-color',
   'word-break',
   'overflow-wrap',
-  'word-wrap',
 ]);
 const INHERITED_SET = new Set(INHERITED_PROPS);
 
@@ -513,11 +512,14 @@ function normalizeOverflowWrapKeyword(raw, fallback) {
   return OVERFLOW_WRAP_KEYWORDS.has(low) ? low : fallback;
 }
 
-function shadowLayersOf(group) {
-  if (!group || typeof group !== 'object') return null;
-  if (group.boxShadow && group.boxShadow.length > 0) return group.boxShadow;
-  if (group.textShadow && group.textShadow.length > 0) return group.textShadow;
-  return null;
+function cloneShadowLayers(layers) {
+  if (!layers || layers.length === 0) return layers;
+  return layers.map((layer) => {
+    if (!layer || typeof layer !== 'object') return layer;
+    const cloned = { ...layer };
+    if (layer.color && typeof layer.color === 'object') cloned.color = { ...layer.color };
+    return cloned;
+  });
 }
 
 const BORDER_STYLE_MAP = Object.freeze({
@@ -797,6 +799,8 @@ function objectId(obj) {
   return id;
 }
 
+const PROPERTY_ALIASES = Object.freeze({ 'word-wrap': 'overflow-wrap' });
+
 function normalizePropertyName(prop) {
   let p = String(prop).trim();
   if (!p) return '';
@@ -806,7 +810,7 @@ function normalizePropertyName(prop) {
   // Lowercase afterwards: CSS property names are ASCII case-insensitive.
   p = p.replace(/([a-z0-9])([A-Z])/g, '$1-$2').replace(/([A-Z]+)([A-Z][a-z])/g, '$1-$2').toLowerCase();
   p = p.replace(/^-(webkit|moz|ms|o)-/, '').replace(/^(webkit|moz|ms|o)-/, '');
-  return p;
+  return PROPERTY_ALIASES[p] || p;
 }
 
 function splitImportant(rawValue, important) {
@@ -1583,7 +1587,24 @@ function internTransform(table, matrix) {
 
 function internShadow(table, group) {
   const key = JSON.stringify(group);
-  return internIn(table, 'shadows', key, group);
+  const handle = table.keys.shadows.get(key);
+  if (handle !== undefined) return handle;
+  // Deep-copy on intern so the cached side-table record never aliases layer
+  // objects held by a resolve entry (which the box-extras/accessor emit path
+  // copies from); consumer mutation of any emitted record stays isolated.
+  const stored = {
+    boxShadow: (group.boxShadow || []).map((layer) => (
+      layer && typeof layer === 'object'
+        ? { ...layer, color: layer.color && typeof layer.color === 'object' ? { ...layer.color } : layer.color }
+        : layer
+    )),
+    textShadow: (group.textShadow || []).map((layer) => (
+      layer && typeof layer === 'object'
+        ? { ...layer, color: layer.color && typeof layer.color === 'object' ? { ...layer.color } : layer.color }
+        : layer
+    )),
+  };
+  return internIn(table, 'shadows', key, stored);
 }
 
 function internGradient(table, gradient) {
@@ -1641,7 +1662,6 @@ const BOX_EXTRAS_PROPS = Object.freeze([
   'white-space',
   'word-break',
   'overflow-wrap',
-  'word-wrap',
   'box-shadow',
   'text-shadow',
   'animation',
@@ -1785,7 +1805,7 @@ function isValidSideTableValue(prop, value, filterOpts) {
   if (prop === 'font-style') return parseFontStyle(text) !== null;
   if (prop === 'white-space') return WHITE_SPACE_KEYWORDS.has(low);
   if (prop === 'word-break') return WORD_BREAK_KEYWORDS.has(low);
-  if (prop === 'overflow-wrap' || prop === 'word-wrap') return OVERFLOW_WRAP_KEYWORDS.has(low);
+  if (prop === 'overflow-wrap') return OVERFLOW_WRAP_KEYWORDS.has(low);
   if (prop === 'box-shadow' || prop === 'text-shadow') {
     if (low === 'none') return true;
     const ctx = filterOpts && filterOpts.lengthCtx ? filterOpts.lengthCtx : undefined;
@@ -2131,8 +2151,8 @@ function buildBoxExtras(effective, declared, fontSize, rootFontSize, viewport, c
     backgroundClip,
     textFillColor,
   };
-  if (layoutExtras && layoutExtras.boxShadow && layoutExtras.boxShadow.length > 0) extras.boxShadow = layoutExtras.boxShadow;
-  if (layoutExtras && layoutExtras.textShadow && layoutExtras.textShadow.length > 0) extras.textShadow = layoutExtras.textShadow;
+  if (layoutExtras && layoutExtras.boxShadow && layoutExtras.boxShadow.length > 0) extras.boxShadow = cloneShadowLayers(layoutExtras.boxShadow);
+  if (layoutExtras && layoutExtras.textShadow && layoutExtras.textShadow.length > 0) extras.textShadow = cloneShadowLayers(layoutExtras.textShadow);
   if (originRaw !== undefined) {
     const parsedOrigin = parseTransformOrigin(originRaw);
     if (parsedOrigin !== null) extras.transformOrigin = parsedOrigin;
@@ -2530,18 +2550,16 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
   }
   // M819 computed typography strings. white-space mirrors the u32 slot written
   // above from enumComputed, except unmapped keywords (break-spaces) survive
-  // verbatim; word-break / overflow-wrap (incl. the legacy `word-wrap` alias,
-  // which wins only when no overflow-wrap is effective) resolve through the
-  // effective inherited string, default 'normal'.
+  // verbatim; word-break / overflow-wrap resolve through the effective
+  // inherited string, default 'normal'. The legacy `word-wrap` spelling is
+  // folded onto `overflow-wrap` in normalizePropertyName, so both names
+  // compete in one cascade (priority decides across the alias).
   const whiteSpace = normalizeWhiteSpaceKeyword(
     effective.get('white-space'),
     WHITE_SPACE_BY_ENUM[enumComputed['white-space']] || 'normal',
   );
   const wordBreak = normalizeWordBreakKeyword(effective.get('word-break'), 'normal');
-  const overflowWrap = normalizeOverflowWrapKeyword(
-    effective.get('overflow-wrap') !== undefined ? effective.get('overflow-wrap') : effective.get('word-wrap'),
-    'normal',
-  );
+  const overflowWrap = normalizeOverflowWrapKeyword(effective.get('overflow-wrap'), 'normal');
 
   const transformRaw = effective.get('transform');
   if (transformRaw !== undefined) {
@@ -3204,7 +3222,18 @@ export class StyleResolver {
    */
   getBoxExtras(node, pseudoElement) {
     const entry = this._lookupSideEntry(node, pseudoElement);
-    return entry ? entry.boxExtras : null;
+    if (!entry || !entry.boxExtras) return null;
+    // Copy-on-read for the shadow layer arrays (M819 r2): the cached record
+    // is the single object every caller shares, and its layers must never
+    // alias the interned side table or the entry's own arrays — a consumer
+    // normalizing layers in place would otherwise corrupt shared state
+    // across nodes. All other fields keep their cached-record identity.
+    const extras = entry.boxExtras;
+    if (!extras.boxShadow && !extras.textShadow) return extras;
+    const copy = { ...extras };
+    if (extras.boxShadow) copy.boxShadow = cloneShadowLayers(extras.boxShadow);
+    if (extras.textShadow) copy.textShadow = cloneShadowLayers(extras.textShadow);
+    return copy;
   }
 
   /**
@@ -3245,16 +3274,16 @@ export class StyleResolver {
       const entry = this._resolveNodeEntry(node, ctx);
       if (!entry) return null;
       return {
-        boxShadow: entry.boxShadow || EMPTY_SHADOWS,
-        textShadow: entry.textShadow || EMPTY_SHADOWS,
+        boxShadow: cloneShadowLayers(entry.boxShadow || EMPTY_SHADOWS),
+        textShadow: cloneShadowLayers(entry.textShadow || EMPTY_SHADOWS),
         shadowRef: entry.shadowRef === null || entry.shadowRef === undefined ? 0xffffffff : entry.shadowRef,
       };
     }
     const entry = this._lookupSideEntry(node, pseudoElementOrOptions);
     if (!entry) return null;
     return {
-      boxShadow: entry.boxShadow || EMPTY_SHADOWS,
-      textShadow: entry.textShadow || EMPTY_SHADOWS,
+      boxShadow: cloneShadowLayers(entry.boxShadow || EMPTY_SHADOWS),
+      textShadow: cloneShadowLayers(entry.textShadow || EMPTY_SHADOWS),
       shadowRef: entry.shadowRef === null || entry.shadowRef === undefined ? 0xffffffff : entry.shadowRef,
     };
   }
