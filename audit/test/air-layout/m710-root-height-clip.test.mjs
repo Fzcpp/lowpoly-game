@@ -71,10 +71,10 @@ test('M710: inline whitespace between inline spans keeps one collapsed space (br
   const ws1 = text('\n          ', FS), ws2 = text('\n          ', FS), ws3 = text('\n        ', FS);
   const h1 = el({ width: 800, ...FS }, [ws1, s1, ws2, slash, ws3, s2]);
   const res = layout(h1, { measureTextRun: meas, viewport: { width: 1000, height: 900 } });
-  // M940: trailing letter-spacing is alignment-only trim, never subtracted
-  // from inline box widths. With ls=-6 the untrimmed sums are 228 for two
-  // chars ((120-6)*2) and 114 for one char — Chrome keeps the folded extent
-  // in the inline box and trims only at line-end alignment (CSS Text 3 §7.2).
+  // M940: trailing letter-spacing is never subtracted from inline box
+  // widths. With ls=-6 the folded advance sums are 228 for two chars
+  // ((120-6)*2) and 114 for one char — Chrome keeps the folded extent in
+  // the inline box rect (and in line alignment extents).
   assert.equal(res.nodes.get(s1).w, 228);
   assert.equal(res.nodes.get(s2).w, 114);
   // Collapsed spaces occupy real width between inline siblings (ws2/ws3 are
@@ -97,10 +97,11 @@ test('M710: trailing letter-spacing trim applies only when the host folds it', (
   assert.equal(res.nodes.get(t).w, 20, 'host ignoring letterSpacing must not be trimmed');
 });
 
-test('M940: trailing letter-spacing records trim without shrinking the box (M710 contract split)', () => {
-  // Folding host: advance 12/char, ls folded into the last advance only in
-  // the recorded trim. Old M710 subtracted ls from width (48-12=36); M940
-  // keeps the box extent 48 and records trailingTrim=12 for alignment.
+test('M940: trailing letter-spacing records informational trim without shrinking the box', () => {
+  // Folding host: advance 12/char, ls folded into the last advance. Old M710
+  // subtracted ls from width (36-12=24); M940 keeps the folded box extent 36
+  // and records trailingTrim=12 informationally (never consumed by widths
+  // or alignment offsets).
   const FS = { fontSize: 20, lineHeight: 24, letterSpacing: 12 };
   const meas = ({ text: t, style }) => {
     const ls = (style && style.letterSpacing) || 0;
@@ -112,5 +113,6 @@ test('M940: trailing letter-spacing records trim without shrinking the box (M710
   const root = el({ width: 200 }, [t]);
   const res = layout(root, { measureTextRun: meas });
   assert.equal(res.nodes.get(t).w, 36, 'untrimmed extent is (12+12)+12=36; trim must not be subtracted');
-  assert.equal(res.nodes.get(t).trailingTrim, 12, 'trim recorded for line-end alignment only');
+  assert.equal(res.nodes.get(t).trailingTrim, 12, 'folded trailing letter-spacing recorded informationally');
+  assert.equal(res.nodes.get(t).x, 0, 'left-aligned position unaffected by recorded trim');
 });

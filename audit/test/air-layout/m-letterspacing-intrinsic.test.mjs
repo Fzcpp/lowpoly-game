@@ -5,12 +5,14 @@ import { layoutText } from '../../src/air-font/text-layout.mjs';
 import { STYLE_U32, TEXT_ALIGN, writeStyleU32 } from '../../src/air-contracts/style-contract.mjs';
 
 // ---------------------------------------------------------------------------
-// M940 (M927 option a): trailing letter-spacing is an alignment-only trim.
-// `measured.width` (intrinsic sizes, flex bases, wrap limits) must stay
-// untrimmed — the M710 subtraction (64.80 -> 63.60 for `开始斩击`) fed back
-// as the span's own wrap limit and forced a CJK soft wrap. Chrome keeps the
-// folded extent in the inline box (span rect 64.8125) and trims trailing ls
-// only at line end when aligning (CSS Text 3 §7.2).
+// M940 (M927 option a): trailing letter-spacing never shrinks `measured.width`.
+// The M710 subtraction (64.80 -> 63.60 for `开始斩击`) fed back as the span's
+// own flex base / wrap limit and forced a CJK soft wrap. Chrome keeps the
+// folded extent (advance + ls on the last glyph) in the inline box AND in the
+// line-alignment extent: for `开始斩击` @15px ls1.2 (folded extent 64.81) in a
+// 200px container Chrome puts the span rect and first glyph pen at x=135.19
+// (right) and x=67.59 (center) — i.e. 200 - 64.81 and (200 - 64.81)/2, with
+// NO ls or ls/2 shift. `trailingTrim` is recorded informationally only.
 // ---------------------------------------------------------------------------
 
 function setAlign(node, align) {
@@ -19,28 +21,42 @@ function setAlign(node, align) {
 }
 
 // Host measurer over the real text-layout engine: CJK/full-width advance =
-// fontSize (face form: advance = face.sizePx), ls folded into every cluster
-// advance (incl. the last), so `开始斩击` @15px ls1.2 = 4 * 16.2 = 64.80.
-const MP = {
-  getAdvance: (face) => (face && typeof face === 'object' ? face.sizePx : 16),
-  getMetrics: () => ({ ascentPx: 90, descentPx: 20, lineGapPx: 0 }),
-  getKern: () => 0,
-};
+// fontSize (face.sizePx), ls folded into every cluster advance (incl. the
+// last), so `开始斩击` @15px ls1.2 = 4 * 16.2 = 64.80. Arity-2 getAdvance so
+// layoutText passes (face, codePoint).
+function makeMP(sizePx) {
+  return {
+    getAdvance: (face, cp) => face.sizePx,
+    getMetrics: () => ({ ascentPx: 90, descentPx: 20, lineGapPx: 0 }),
+    getKern: () => 0,
+  };
+}
 function realMeasurer(input) {
   const { text: t, style, maxWidth } = input;
+  const sizePx = style?.fontSize || 16;
   const r = layoutText({
     text: t,
-    font: { sizePx: style?.fontSize || 16 },
+    font: { sizePx },
     letterSpacing: style?.letterSpacing || 0,
     lineHeightPx: style?.lineHeight || 20,
     whiteSpace: typeof style?.whiteSpace === 'string' ? style.whiteSpace : 'normal',
     ...(Number.isFinite(maxWidth) ? { maxWidth } : {}),
-    metricsProvider: MP,
+    metricsProvider: makeMP(sizePx),
   });
   return {
     width: r.rect.width,
     height: r.rect.height,
     lines: r.lines.map((l) => ({ x: l.x, y: l.y, w: l.width, h: l.height })),
+  };
+}
+
+// Synthetic folding measurer: every char advances 15, plus one trailing ls
+// (so 'AB' @ ls 2 measures 2*15 + 2 = 32, matching Chrome's Range/span width).
+function foldingMeasurer(advance = 15, lineH = 20) {
+  return ({ text: t, style }) => {
+    const ls = style?.letterSpacing || 0;
+    const w = t.length ? t.length * advance + ls : 0;
+    return { width: w, height: lineH, lines: [{ x: 0, y: 0, w, h: lineH }] };
   };
 }
 
@@ -67,92 +83,84 @@ test('M940: fruit-ninja button shape — CJK span keeps one line at its flex bas
   assert.ok(spanBox && labelBox, 'span and label boxes exist');
   assert.equal(labelBox.lines.length, 1, 'label must stay on one line (M927 wrap regression)');
   assert.ok(approx(labelBox.h, 18), `label height one line, got ${labelBox.h}`);
-  assert.ok(labelBox.w >= 64.8 - 1e-9, `label width keeps trailing ls (64.8), got ${labelBox.w}`);
+  assert.ok(approx(labelBox.w, 64.8), `label width keeps untrimmed trailing ls (64.8), got ${labelBox.w}`);
   assert.ok(approx(spanBox.w, labelBox.w), `span box follows the untrimmed width ${spanBox.w} vs ${labelBox.w}`);
   assert.ok(approx(labelBox.trailingTrim || 0, 1.2), `trailingTrim recorded, got ${labelBox.trailingTrim}`);
   const kbdBox = res.nodes.get(kbd);
   assert.ok(kbdBox && approx(kbdBox.y, spanBox.y), 'kbd stays on the same flex line');
 });
 
-test('M940: center-aligned single line — glyphs centered on the trimmed extent, box untrimmed', () => {
-  // 'AB' @advance 15, ls 2 -> untrimmed 32, alignment extent 30.
-  // Container 100: glyphs center at (100 - 30) / 2 = 35, i.e. 1px (ls/2)
-  // right of the untrimmed centre (34) — Chrome shifts by ls/2 at centre.
+test('M940: center-aligned single line — Chrome centres untrimmed extent, box untrimmed', () => {
+  // 'AB' @advance 15, ls 2 -> folded extent 32. In a 100px container Chrome
+  // puts first glyph pen at (100 - 32)/2 = 34 (review-verified headless
+  // Chrome Range rects), NOT (100 - 30)/2 = 35.
   const FS = { fontSize: 10, lineHeight: 20, letterSpacing: 2 };
-  const lineMeas = ({ text: t, style }) => {
-    const ls = style?.letterSpacing || 0;
-    const w = t.length ? t.length * 15 + ls : 0;
-    return { width: w, height: 20, lines: [{ x: 0, y: 0, w, h: 20 }] };
-  };
   const t = text('AB', FS);
   const root = el({ width: 100, ...FS }, [t]);
   setAlign(root, 'center');
-  const res = layout(root, { measureTextRun: lineMeas });
+  const res = layout(root, { measureTextRun: foldingMeasurer(15, 20) });
   const tb = res.nodes.get(t);
   assert.ok(tb);
   assert.equal(tb.w, 32, 'box keeps the folded trailing ls');
-  assert.equal(tb.x, 35, 'centre aligns the trimmed extent (30), not the box');
-  assert.equal(tb.lines[0].x, 35);
+  assert.equal(tb.x, 34, 'centre aligns the untrimmed extent (32), matching Chrome');
+  assert.equal(tb.lines[0].x, 34);
 });
 
-test('M940: right-aligned single line — glyphs flush on the trimmed extent', () => {
+test('M940: right-aligned single line — Chrome aligns untrimmed extent right edge', () => {
   const FS = { fontSize: 10, lineHeight: 20, letterSpacing: 2 };
-  const lineMeas = ({ text: t, style }) => {
-    const ls = style?.letterSpacing || 0;
-    const w = t.length ? t.length * 15 + ls : 0;
-    return { width: w, height: 20, lines: [{ x: 0, y: 0, w, h: 20 }] };
-  };
   const t = text('AB', FS);
   const root = el({ width: 100, ...FS }, [t]);
   setAlign(root, 'right');
-  const res = layout(root, { measureTextRun: lineMeas });
+  const res = layout(root, { measureTextRun: foldingMeasurer(15, 20) });
   const tb = res.nodes.get(t);
   assert.ok(tb);
-  // Extent 30 flush right: glyphs end at 100, box starts at 100 - 32 + 2 = 70.
+  // Untrimmed extent 32 flush right: first glyph pen at 100 - 32 = 68 (Chrome).
   assert.equal(tb.w, 32, 'box keeps the folded trailing ls');
-  assert.equal(tb.x, 70, 'right edge aligns the trimmed extent');
-  assert.equal(tb.lines[0].x + tb.lines[0].w - 2, 100, 'trimmed glyph end is flush with the container');
+  assert.equal(tb.x, 68, 'right edge aligns the untrimmed extent, matching Chrome');
+  assert.equal(tb.lines[0].x + tb.lines[0].w, 100, 'box right edge flush with container');
 });
 
-test('M940: multi-run centered line trims the trailing ls of the rightmost run', () => {
-  // Runs: 'AB' (ls 2 -> 32 box) + 'CD' (ls 2 -> 32 box, trailingTrim 2).
-  // Line alignment extent = 32 + (32 - 2) = 62; in 104 -> lead 21.
-  // The left run keeps its full box extent in the line (its trailing ls is
-  // mid-line spacing, not line-end trim).
+test('M940: multi-run centered line uses untrimmed extents uniformly (bare text + inline span)', () => {
+  // Bare text 'AB' (32 box) + inline <span>CD</span> (32 box): total row
+  // extent 64, so in 104px Chrome puts the lead at (104 - 64)/2 = 20.
+  // Both DOM shapes (li.kind 'text' and 'element') align identically.
   const FS = { fontSize: 10, lineHeight: 20, letterSpacing: 2 };
-  const lineMeas = ({ text: t, style }) => {
-    const ls = style?.letterSpacing || 0;
-    const w = t.length ? t.length * 15 + ls : 0;
-    return { width: w, height: 20, lines: [{ x: 0, y: 0, w, h: 20 }] };
-  };
   const t1 = text('AB', FS);
   const t2 = text('CD', FS);
-  const root = el({ width: 104, ...FS }, [t1, t2]);
+  const span2 = el({ display: 'inline', ...FS }, [t2]);
+  const root = el({ width: 104, ...FS }, [t1, span2]);
   setAlign(root, 'center');
-  const res = layout(root, { measureTextRun: lineMeas });
+  const res = layout(root, { measureTextRun: foldingMeasurer(15, 20) });
   const b1 = res.nodes.get(t1);
   const b2 = res.nodes.get(t2);
-  assert.ok(b1 && b2);
+  const s2 = res.nodes.get(span2);
+  assert.ok(b1 && b2 && s2);
   assert.equal(b1.w, 32);
   assert.equal(b2.w, 32);
-  assert.equal(b1.x, 21, 'lead = (104 - 62) / 2');
-  assert.equal(b2.x, 21 + 32);
-  assert.equal(b2.x + b2.w - 2, 83, 'right trimmed glyph edge = lead 21 + extent 62');
+  assert.equal(s2.w, 32);
+  assert.equal(b1.x, 20, 'lead = (104 - 64) / 2 on untrimmed row extent');
+  assert.equal(s2.x, 20 + 32);
+  assert.equal(b2.x, s2.x, 'text inside rightmost inline span shifts with its span');
+  assert.equal(b2.x + b2.w, 84, 'rightmost span right edge = lead 20 + untrimmed extent 64');
+
+  // Two bare text runs behave identically to text + inline span.
+  const u1 = text('AB', FS);
+  const u2 = text('CD', FS);
+  const root2 = el({ width: 104, ...FS }, [u1, u2]);
+  setAlign(root2, 'center');
+  const res2 = layout(root2, { measureTextRun: foldingMeasurer(15, 20) });
+  assert.equal(res2.nodes.get(u1).x, 20);
+  assert.equal(res2.nodes.get(u2).x, 52);
 });
 
 test('M940: nowrap text never soft-wraps on a trimmed width (exact fit)', () => {
   // 'AB' ls 5 -> untrimmed 35. A flex base of 35 must hold one nowrap line;
   // the old trimmed base (30) forced either a wrap or ellipsis clipping.
   const FS = { fontSize: 10, lineHeight: 20, letterSpacing: 5, whiteSpace: 'nowrap' };
-  const nowrapMeas = ({ text: t, style }) => {
-    const ls = style?.letterSpacing || 0;
-    const w = t.length ? t.length * 15 + ls : 0;
-    return { width: w, height: 20, lines: [{ x: 0, y: 0, w, h: 20 }] };
-  };
   const label = text('AB', FS);
   const child = el({}, [label]);
   const root = el({ display: 'flex', flexDirection: 'row', width: 35, height: 40, ...FS }, [child]);
-  const res = layout(root, { measureTextRun: nowrapMeas });
+  const res = layout(root, { measureTextRun: foldingMeasurer(15, 20) });
   const lb = res.nodes.get(label);
   assert.ok(lb);
   assert.equal(lb.lines.length, 1, 'nowrap stays one line at exact fit');
@@ -175,46 +183,45 @@ test('M940: exact-fit flex base never wraps centered CJK text (host-aligning mea
   assert.ok(lb.w >= 64.8 - 1e-9, `width >= 64.8, got ${lb.w}`);
 });
 
-test('M940: resize wider keeps alignment trim (centered glyphs track the container)', () => {
-  // Same centered line in two containers: glyphs recenter on the trimmed
-  // extent; the box width is unchanged in both.
+test('M940: resize wider recentres on the untrimmed extent (centered glyphs track Chrome)', () => {
   const FS = { fontSize: 10, lineHeight: 20, letterSpacing: 2 };
-  const lineMeas = ({ text: t, style }) => {
-    const ls = style?.letterSpacing || 0;
-    const w = t.length ? t.length * 15 + ls : 0;
-    return { width: w, height: 20, lines: [{ x: 0, y: 0, w, h: 20 }] };
-  };
-  const build = (width) => {
+  const build = (width, align) => {
     const t = text('AB', FS);
     const root = el({ width, ...FS }, [t]);
-    setAlign(root, 'center');
-    return { t, res: layout(root, { measureTextRun: lineMeas }) };
+    setAlign(root, align);
+    return { t, res: layout(root, { measureTextRun: foldingMeasurer(15, 20) }) };
   };
-  const a = build(100);
-  const b = build(200);
-  assert.equal(a.res.nodes.get(a.t).x, 35, '100px: (100-30)/2 = 35');
-  assert.equal(b.res.nodes.get(b.t).x, 85, '200px: (200-30)/2 = 85');
+  const a = build(100, 'center');
+  const b = build(200, 'center');
+  assert.equal(a.res.nodes.get(a.t).x, 34, '100px center: (100-32)/2 = 34');
+  assert.equal(b.res.nodes.get(b.t).x, 84, '200px center: (200-32)/2 = 84');
   assert.equal(a.res.nodes.get(a.t).w, 32);
   assert.equal(b.res.nodes.get(b.t).w, 32, 'box width independent of container');
+
+  // Right-aligned CJK @15px ls1.2 (folded 64.8) in 200px: Chrome pen 135.19.
+  const FS_CJK = { fontSize: 15, lineHeight: 18, letterSpacing: 1.2 };
+  const cjk = text('开始斩击', FS_CJK);
+  const rightBox = el({ width: 200, ...FS_CJK }, [cjk]);
+  setAlign(rightBox, 'right');
+  const resR = layout(rightBox, { measureTextRun: realMeasurer });
+  const cjkBox = resR.nodes.get(cjk);
+  assert.ok(cjkBox.lines.every((l) => Math.abs(l.x - 135.2) < 1e-6) || Math.abs(cjkBox.x - 135.2) < 1e-6,
+    `right-aligned CJK starts at 200 - 64.8 = 135.2 (Chrome 135.19), got box.x=${cjkBox.x} line0.x=${cjkBox.lines[0]?.x}`);
 });
 
-test('M940: negative letter-spacing keeps box width; alignment extent widens by |ls|', () => {
+test('M940: negative letter-spacing keeps box width and untrimmed alignment extent', () => {
   // ls=-6, advance 120/char (brick-title shape): 'AB' folds to 234.
-  // The old M710 trim widened boxes to 240. M940 keeps 234 in the box and
-  // only the alignment extent subtracts the signed trim (-6): 234-(-6)=240,
-  // so centered glyphs sit (1000-240)/2 = 380 in a 1000px container.
+  // Chrome keeps 234 in the inline box AND aligns on the 234 advance sum:
+  // in a 1000px centered container the first glyph origin is (1000-234)/2 = 383
+  // (review-verified in headless Chrome), not 380.
   const FS = { fontSize: 120, lineHeight: 101, letterSpacing: -6 };
-  const meas = ({ text: t, style }) => {
-    const ls = style?.letterSpacing || 0;
-    const w = t.length ? t.length * 120 + ls : 0;
-    return { width: w, height: 101, lines: [{ x: 0, y: 0, w, h: 101 }] };
-  };
   const t = text('AB', FS);
   const root = el({ width: 1000, ...FS }, [t]);
   setAlign(root, 'center');
-  const res = layout(root, { measureTextRun: meas });
+  const res = layout(root, { measureTextRun: foldingMeasurer(120, 101) });
   const tb = res.nodes.get(t);
   assert.ok(tb);
   assert.equal(tb.w, 234, 'box width stays the folded extent');
-  assert.equal(tb.x, 380, 'alignment extent is 234-(-6)=240 -> lead 380');
+  assert.equal(tb.x, 383, 'alignment extent is untrimmed 234 -> lead (1000-234)/2 = 383');
+  assert.ok(approx(tb.trailingTrim || 0, -6), 'negative trailingTrim still recorded informationally');
 });

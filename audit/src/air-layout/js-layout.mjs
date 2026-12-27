@@ -83,7 +83,7 @@
  *   未注入回调时使用确定性回退估算（width = text.length * fontSize * 0.5，
  *   height = lineHeight 或 fontSize * 1.2，单行；仅在行内超宽时按同一规则回退拆行）。
  *   `LayoutBox` 仍以单个文本节点盒输出，`lines` 携带每行行框。
- * - `text-align`（M817/R2，CSS Text 3 §5.1；M940 trailing letter-spacing：行末对齐 extent 减去折叠进末字 advance 的 trailingTrim，盒宽/内在宽不减）：块流行内运行（`layoutInlineRun`）按物理行结算
+ * - `text-align`（M817/R2，CSS Text 3 §5.1；M940：行末对齐 extent、盒宽与内在宽均保持未裁减的折叠宽度，与 Chrome 一致）：块流行内运行（`layoutInlineRun`）按物理行结算
  *   横向偏移——多行文本按行框逐行平移（非整盒统一偏移），尾行同行兄弟按行分组、`justify`
  *   拉伸非末行（含单节点多行文本的行框加宽；有折叠空格时空格吸收）；`left`/`start` 与未声明（默认 0）保持既存顶齐行为。文本项本身
  *   已由宿主在 `measureTextRun` 内按对齐盒定位行框（行框 x 非零）时引擎只透传不二次偏移；
@@ -321,7 +321,7 @@ export const LAYOUT_SPEC = Object.freeze({
   pseudoBoxesKeying: 'Map<originNode, Map<"::before"|"::after", LayoutBox>>',
   emptyInlineDeclaredSize: 'M740: empty non-replaced inline with definite width/height keeps declared size in inline runs and intrinsic sizing; non-empty inline keeps M579 ignore rule',
   textOverflowVia: 'options.getTextOverflow|options.textOverflow|node.style textOverflow/text-overflow string fields (clip default; ellipsis truncates single nowrap line to longest prefix + U+2026 when the text-style chain declares it and the box clips overflow)',
-  textAlignVia: 'block | ctx.textAlign | first inline item style TEXT_ALIGN (M817/R2; center/right/end offset per physical line frame minus trailing letter-spacing trim, justify stretches non-last lines incl. single-node line frames; host-aligned line boxes pass through)',
+  textAlignVia: 'block | ctx.textAlign | first inline item style TEXT_ALIGN (M817/R2; center/right/end offset per physical line frame on untrimmed extents, justify stretches non-last lines incl. single-node line frames; host-aligned line boxes pass through)',
   styleRecordVia: 'options.getStyleRecord|options.styleOf (getStyleRecord wins; M794) | default node fields styleRecord>record>style (real StyleRecord shape only)',
   aspectRatioVia: 'options.getAspectRatio|style-record/node.style aspectRatio|aspect-ratio string fields (M813; bare ratio or auto && ratio; applies when width or height is auto, on the content box, then min/max clamps; declared aspect-ratio wins over replaced intrinsic ratio)',
   replacedIntrinsicVia: 'node naturalWidth/naturalHeight|options.getIntrinsicSize (M813; CSS2 10.3.2/10.6.2 single-axis scaling; M841 inline <svg> viewBox/authored-attr intrinsic size and ratio)',
@@ -1642,17 +1642,18 @@ function widthCacheKey(maxWidth) {
 
 // M710/M940 trailing letter-spacing: the font engine folds letter-spacing
 // into the last glyph advance, so a measured run width carries one extra
-// spacing past the last glyph. CSS Text 3 §7.2 trims that trailing spacing
-// ONLY at line end for alignment; the inline/block box extent (Chrome span
-// rect 64.8125 for `开始斩击` @15px ls1.2) keeps it. So the trim is recorded,
-// never applied to `measured.width` / last line `w`: intrinsic sizing, flex
-// bases and wrap limits all use the untrimmed width (M927 proved trimming
-// there hands a span a 63.6 wrap limit for a 64.8 run, forcing a CJK soft
-// wrap). Where Chrome trims — center/right/end line alignment — only the
-// alignment extent subtracts `trailingTrim` (finishLine row extents below).
+// spacing past the last glyph's ink, and Chrome keeps that folded extent in
+// the inline box AND in the line-alignment extent (Chrome span rect 64.8125
+// for `开始斩击` @15px ls1.2; centered/right glyph pen origins use untrimmed
+// 64.81). The spacing is therefore recorded as informational `trailingTrim`
+// and never subtracted from `measured.width`, last line `w`, or line
+// alignment extents: intrinsic sizing, flex bases, wrap limits and
+// center/right/end positions all use the untrimmed width (M927 proved
+// trimming intrinsic width hands a span a 63.6 wrap limit for a 64.8 run,
+// forcing a CJK soft wrap).
 // Detection: probe whether the host folds ls (single-char delta == ls);
-// hosts that ignore letter-spacing or already trim report folded=false and
-// keep trailingTrim 0.
+// hosts that ignore letter-spacing report folded=false and keep
+// trailingTrim unset (0).
 function letterSpacingOf(style) {
   const ls = style && Number.isFinite(style.letterSpacing) ? style.letterSpacing : 0;
   return ls !== 0 ? ls : 0;
@@ -1698,10 +1699,10 @@ function measureRunRaw(env, text, style, record, maxWidth) {
     }
     const measured = normalizeMeasured(env.measureTextRun(input));
     // M710/M940: record the trailing letter-spacing folded into the last
-    // advance as `trailingTrim` (alignment only); `measured.width` and the
-    // last line frame stay untrimmed so intrinsic/flex/wrap budgets are
-    // never short by one spacing. A host that already trims (or ignores
-    // letterSpacing) probes as not folded and keeps trailingTrim 0.
+    // advance as informational `trailingTrim`; `measured.width`, line frames
+    // and alignment extents all stay untrimmed so intrinsic/flex/wrap
+    // budgets and line positions match Chrome. A host that ignores
+    // letterSpacing probes as not folded and keeps trailingTrim unset.
     const ls = letterSpacingOf(style);
     const isCollapsedSpaceProbe = maxWidth == null && text === ' ';
     if (!isCollapsedSpaceProbe && ls !== 0 && typeof text === 'string' && text.length > 0) {
@@ -2289,12 +2290,6 @@ function createTextBox(env, node, x, y, measured, clipOwner, lineAnchorX, wrappe
     h: l.h,
   }));
   const boxH = measured.height + (measured.lines.length > 1 ? wrappedLineShiftY : 0);
-  // M940: a host-aligned measurement already centres inside its maxWidth
-  // alignment box (box.w == container) — its line frames carry the offset,
-  // so no engine-side trim applies. Only left-aligned frames (x=0, box
-  // follows the run) consume trailingTrim at finishLine alignment.
-  const hostAlignedFrames = measured.lines.length > 0
-    && measured.lines.some((l) => Math.abs(finiteOr(l.x, 0)) > LAYOUT_EPS);
   const box = {
     node,
     x, y,
@@ -2314,8 +2309,9 @@ function createTextBox(env, node, x, y, measured, clipOwner, lineAnchorX, wrappe
     selfClip: null,
   };
   if (ellipsisApplied) box.ellipsis = true;
-  // M940: alignment-only trailing letter-spacing trim (never shrinks box w).
-  if (!hostAlignedFrames && typeof measured.trailingTrim === 'number' && Number.isFinite(measured.trailingTrim) && measured.trailingTrim !== 0) {
+  // M940: informational folded trailing letter-spacing (never consumed by
+  // widths or alignment extents, so host-aligned and unaligned boxes agree).
+  if (typeof measured.trailingTrim === 'number' && Number.isFinite(measured.trailingTrim) && measured.trailingTrim !== 0) {
     box.trailingTrim = measured.trailingTrim;
   }
   env.records.push(box);
@@ -2968,26 +2964,13 @@ function layoutInlineRun(env, items, ctx) {
         const rec = env.records[li.startIdx];
         if (!rec) continue;
         const rk = rowOf(li);
-        // M940: CSS Text 3 §7.2 trailing letter-spacing trims at line end for
-        // alignment only (signed: negative ls widens the alignment extent
-        // past the folded advances). The rightmost item of a center/right/
-        // end row contributes extent minus its trailingTrim; box widths
-        // stay whole.
-        const isRightmost = i === lineItems.length - 1;
-        const tr = (alignMode === 'center' || alignMode === 'right') && isRightmost
-          && li.kind === 'text' && !li.collapsedSpace
-          && typeof rec.trailingTrim === 'number' && Number.isFinite(rec.trailingTrim)
-          ? rec.trailingTrim
-          : 0;
         if (li.kind === 'text' && li.multiLine && rec.lines && rec.lines.length) {
           for (let j = 0; j < rec.lines.length; j++) {
             const l = rec.lines[j];
-            const isLastLine = j === rec.lines.length - 1;
-            const extentW = isLastLine ? Math.max(0, l.w - tr) : Math.max(0, l.w);
-            growRow(lineRowOf(li, j), l.x, l.x + extentW);
+            growRow(lineRowOf(li, j), l.x, l.x + l.w);
           }
         } else {
-          growRow(rk, rec.x, rec.x + Math.max(0, rec.w - tr));
+          growRow(rk, rec.x, rec.x + rec.w);
         }
       }
       const rowFree = rowKeys.map((_, rk) => {
