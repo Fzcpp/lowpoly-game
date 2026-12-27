@@ -18,14 +18,22 @@
  * scrub deterministically: `boot.setVirtualTime(ts)` is the only
  * backwards-moving API (in live mode it fails closed instead of
  * half-scrubbing pass-through reads) and `boot.now()` / `boot.getVirtualTime()`
- * read the pinned instant. In virtual dom-ui mode any changed tick instant
+ * read the pinned instant (unseeded `virtualTime: true` pins on its first
+ * read and virtual `options.virtualTime` also pins webhost `performance.now`
+ * even when `options.clock` is set). In virtual dom-ui mode any changed tick instant
  * (forward advance or deliberate rewind scrub) marks the root STYLE dirty
  * before the assembly frame so time-based styling re-resolves at the new
  * instant instead of hitting the runtime clean shortcut; identical-instant
  * idle frames and live mode are unchanged. Diagnostics expose `clock`
  * stats; `dispose()` disposes the clock and the frame queue (post-dispose
  * registrations fail closed, `boot.now()` keeps reporting the instant
- * frozen at dispose in both modes).
+ * frozen at dispose in both modes). A failed `init()` on a non-disposed boot
+ * releases its clock and queue so `boot.now()` never stays frozen (M680 C3).
+ * Reentrant `render()` during an active frame fails closed with
+ * `{ rendered: false, reason: 'render-in-progress' }` (or throws when
+ * `throwOnFrameError` is true), and `dispose()` during a frame's rAF or present
+ * hook stops that frame cleanly (`reason: 'disposed'`) without touching torn
+ * down handles (M680 D3).
  *
  * Boot sequence (`init()`):
  *   1. Resolve the host platform (`options.host` or air-platform BrowserHost over `env`).
@@ -622,6 +630,8 @@ export function createAirGameBoot(input = {}) {
   let bootPlatform = null;
   let bootClock = null;
   let lastVirtualStyleTick = null;
+  let rendering = false;
+  let lastRenderTimestamp = null;
   let gameFrameQueue = null;
   let loop = null;
   let resizeUnsubscribe = null;
@@ -1571,6 +1581,22 @@ export function createAirGameBoot(input = {}) {
     releaseBootTexturePage(resource);
   }
 
+  function releasePrunedOwnedKey(target, key) {
+    // Only drop the key's refcount/bookkeeping once the key is actually gone from
+    // the runtime target (or now points at a foreign entry, which prune leaves in
+    // place); a non-configurable target key that refuses deletion stays tracked so
+    // its page is never released while still bound (M680 G1).
+    const prunedResource = syncedResources.get(key);
+    if (resourceTargetHas(target, key) && resourceTargetGet(target, key) === prunedResource) {
+      resourceTargetDelete(target, key);
+      if (resourceTargetGet(target, key) === prunedResource && resourceTargetHas(target, key)) return false;
+    }
+    ownedResourceKinds.delete(key);
+    syncedResources.delete(key);
+    if (prunedResource) releaseBootResourceKey(prunedResource);
+    return true;
+  }
+
   function insertOwnedResource(target, key, resource, kind) {
     if (!target || typeof key !== 'string' || key === '' || !resource) return false;
     const ownedKind = ownedResourceKinds.get(key);
@@ -1595,13 +1621,28 @@ export function createAirGameBoot(input = {}) {
         ownedResourceKinds.set(key, kind);
         return false;
       }
-      const previousResource = syncedResources.get(key);
-      resourceTargetDelete(target, key);
-      // The old resource loses this key binding; its page is released when its
-      // last synced key goes away (M610 pool release on replacement).
-      if (previousResource && previousResource !== resource) releaseBootResourceKey(previousResource);
+      // Replacement on a live target key: mutate the target FIRST and commit
+      // refcount/bookkeeping changes only after the insert succeeds (M680 G1).
+      // Deleting a non-configurable target property fails closed with nothing changed.
+      if (!resourceTargetDelete(target, key) && resourceTargetHas(target, key)) {
+        releaseUnsyncedBootResource(resource);
+        return false;
+      }
+    } else if (owned && syncedResources.get(key) === resource) {
+      // Key is already tracked by boot (refcount already held) but disappeared from the
+      // shared target (external delete): restore the entry WITHOUT retaining a second ref.
+      if (resourceTargetSetIfAbsent(target, key, resource)) {
+        ownedResourceKinds.set(key, kind);
+      }
+      return false;
     }
+    const previousResource = owned ? syncedResources.get(key) : undefined;
     if (!resourceTargetSetIfAbsent(target, key, resource)) {
+      // Restore the previous target value on a failed replace so target and boot bookkeeping
+      // stay consistent; neither refcount is touched on failure.
+      if (previousResource !== undefined && !resourceTargetHas(target, key)) {
+        resourceTargetSetIfAbsent(target, key, previousResource);
+      }
       releaseUnsyncedBootResource(resource);
       return false;
     }
@@ -1609,6 +1650,9 @@ export function createAirGameBoot(input = {}) {
     ownedResourceKinds.set(key, kind);
     syncedResources.set(key, resource);
     retainBootResourceKey(resource);
+    // The old resource loses this key binding; its page is released when its
+    // last synced key goes away (M610 pool release on replacement).
+    if (previousResource && previousResource !== resource) releaseBootResourceKey(previousResource);
     if (replaced) resourceStats.replaced += 1;
     return true;
   }
@@ -1931,11 +1975,8 @@ export function createAirGameBoot(input = {}) {
       for (const key of [...ownedResourceKinds.keys()]) {
         if (ownedResourceKinds.get(key) !== 'svg') continue;
         if (svgRegistry.resourceMap.has(key)) continue;
-        const prunedResource = syncedResources.get(key);
-        if (resourceTargetDelete(target, key)) resourceStats.removed += 1;
-        ownedResourceKinds.delete(key);
-        syncedResources.delete(key);
-        if (prunedResource) releaseBootResourceKey(prunedResource);
+        const hadKey = resourceTargetHas(target, key);
+        if (releasePrunedOwnedKey(target, key) && hadKey) resourceStats.removed += 1;
       }
     }
     const cache = doc && doc.imageCache instanceof Map
@@ -1962,11 +2003,8 @@ export function createAirGameBoot(input = {}) {
       const kind = ownedResourceKinds.get(key);
       if (kind !== 'doc' && kind !== 'doc-alias') continue;
       if (predictedKeepDoc.has(key)) continue;
-      const prunedResource = syncedResources.get(key);
-      if (resourceTargetDelete(target, key)) resourceStats.removed += 1;
-      ownedResourceKinds.delete(key);
-      syncedResources.delete(key);
-      if (prunedResource) releaseBootResourceKey(prunedResource);
+      const hadKey = resourceTargetHas(target, key);
+      if (releasePrunedOwnedKey(target, key) && hadKey) resourceStats.removed += 1;
     }
     for (const src of srcs) {
       const resolved = base ? resolveDocumentImageUrl(src, base) : '';
@@ -2021,11 +2059,8 @@ export function createAirGameBoot(input = {}) {
       const kind = ownedResourceKinds.get(key);
       if (kind !== 'doc' && kind !== 'doc-alias') continue;
       if (keepDoc.has(key)) continue;
-      const prunedResource = syncedResources.get(key);
-      if (resourceTargetDelete(target, key)) resourceStats.removed += 1;
-      ownedResourceKinds.delete(key);
-      syncedResources.delete(key);
-      if (prunedResource) releaseBootResourceKey(prunedResource);
+      const hadKey = resourceTargetHas(target, key);
+      if (releasePrunedOwnedKey(target, key) && hadKey) resourceStats.removed += 1;
     }
   }
 
@@ -2036,12 +2071,21 @@ export function createAirGameBoot(input = {}) {
     return docPending + svgEnsurePromises.size;
   }
 
+  function readLoaderStatsSafe() {
+    if (mediaDisposed || !docImageLoader || typeof docImageLoader.getStats !== 'function') return null;
+    try {
+      const stats = docImageLoader.getStats();
+      return stats && typeof stats === 'object' ? stats : null;
+    } catch {
+      return null;
+    }
+  }
+
   function buildMediaSnapshot(loaderStatsOverride) {
+    const fallbackLoaderStats = { loadCalls: 0, decoded: 0, failed: 0, pending: 0, fetchCalls: 0, decodeCalls: 0, dataUrlCalls: 0 };
     const loaderStats = loaderStatsOverride && typeof loaderStatsOverride === 'object'
       ? loaderStatsOverride
-      : (!mediaDisposed && docImageLoader && typeof docImageLoader.getStats === 'function'
-        ? docImageLoader.getStats()
-        : { loadCalls: 0, decoded: 0, failed: 0, pending: 0, fetchCalls: 0, decodeCalls: 0, dataUrlCalls: 0 });
+      : (readLoaderStatsSafe() || fallbackLoaderStats);
     let svgEntries = 0;
     let svgReady = 0;
     let svgPending = 0;
@@ -2282,7 +2326,12 @@ export function createAirGameBoot(input = {}) {
         if (noClear) merged.clear = false;
         if (clearColor) merged.color = clearColor;
         const out = original.call(this, merged);
-        if (presentSuspended === 0) presentWithIsolation(frameInput.timestamp);
+        if (presentSuspended === 0) {
+          const ts = typeof frameInput.timestamp === 'number' && Number.isFinite(frameInput.timestamp)
+            ? frameInput.timestamp
+            : (typeof lastRenderTimestamp === 'number' && Number.isFinite(lastRenderTimestamp) ? lastRenderTimestamp : nowMs());
+          presentWithIsolation(ts);
+        }
         return out;
       };
       renderer.beginFrame = fallbackWrapped;
@@ -2295,14 +2344,24 @@ export function createAirGameBoot(input = {}) {
     // beneath the UI overlay (matching the original <canvas> child paint order). A root-only
     // plan (`prefix === total`) still draws its root prefix before present and skips the empty
     // suffix; only a plan without a root prefix presents before the whole plan.
+    const drawPlanTimestamp = (planArg, ctxArg) => {
+      if (ctxArg && typeof ctxArg === 'object' && typeof ctxArg.timestamp === 'number' && Number.isFinite(ctxArg.timestamp)) {
+        return ctxArg.timestamp;
+      }
+      if (planArg && typeof planArg === 'object' && typeof planArg.timestamp === 'number' && Number.isFinite(planArg.timestamp)) {
+        return planArg.timestamp;
+      }
+      // Present hooks and presenter draws share the active render tick (or the pinned
+      // boot clock) instead of receiving `null` when drawPlan carries no timestamp (M680 P1).
+      if (typeof lastRenderTimestamp === 'number' && Number.isFinite(lastRenderTimestamp)) {
+        return lastRenderTimestamp;
+      }
+      return nowMs();
+    };
+
     const wrappedDrawPlan = function drawPlanWithBootPresent(planArg, packedArg, ctxArg) {
       if (presentSuspended !== 0) return originalDrawPlan.call(this, planArg, packedArg, ctxArg);
-      let timestamp;
-      if (ctxArg && typeof ctxArg === 'object' && typeof ctxArg.timestamp === 'number' && Number.isFinite(ctxArg.timestamp)) {
-        timestamp = ctxArg.timestamp;
-      } else if (planArg && typeof planArg === 'object' && typeof planArg.timestamp === 'number' && Number.isFinite(planArg.timestamp)) {
-        timestamp = planArg.timestamp;
-      }
+      const timestamp = drawPlanTimestamp(planArg, ctxArg);
       const rootIds = collectRootNodeIds(handle ? handle.doc : null);
       const split = rootIds.size > 0 ? planPresentSplit(planArg, rootIds) : null;
       if (split) {
@@ -2427,6 +2486,7 @@ export function createAirGameBoot(input = {}) {
         renderer,
         rect: options.presentRect,
         uvRect: options.presentUvRect,
+        timestamp: ctx.timestamp,
       });
       stats.presentedFrames += 1;
       return { presented: true, via: 'renderer', result };
@@ -2693,6 +2753,20 @@ export function createAirGameBoot(input = {}) {
     return true;
   }
 
+  function buildAbortedFrameResult(frameIndex, ts, drainInvoked, uploadResult, reason) {
+    return {
+      rendered: false,
+      frameIndex,
+      timestamp: ts,
+      mode: resolvedMode,
+      reason,
+      drainedCallbacks: drainInvoked,
+      uploaded: !!(uploadResult && uploadResult.uploaded === true),
+      upload: summarizeUpload(uploadResult),
+      assembly: null,
+    };
+  }
+
   function render(timestamp) {
     if (disposed) {
       throw airWebBootError(CODES.DISPOSED, 'air-web-boot: render() called after dispose');
@@ -2700,12 +2774,38 @@ export function createAirGameBoot(input = {}) {
     if (state !== 'ready') {
       throw airWebBootError(CODES.NOT_INITIALIZED, `air-web-boot: render() requires a successful init() first (state=${state})`);
     }
+    if (rendering) {
+      // Reentrant render() from a rAF/present hook would nest a second drawPlan inside the
+      // current frame and reset renderer frame state; fail closed without running it (M680 D3).
+      const busyError = airWebBootError(CODES.FRAME_FAILED, 'air-web-boot: render() called reentrantly while a frame is in progress');
+      if (options.throwOnFrameError === true) throw busyError;
+      return {
+        rendered: false,
+        reason: 'render-in-progress',
+        frameIndex: renderCalls,
+        timestamp: nowMs(),
+        mode: resolvedMode,
+        drainedCallbacks: 0,
+        uploaded: false,
+        upload: null,
+        error: busyError.message,
+        code: busyError.code,
+      };
+    }
+    rendering = true;
     const ts = tickClock(timestamp);
+    lastRenderTimestamp = ts;
     renderCalls += 1;
     const frameIndex = renderCalls;
     let drain = { invoked: 0, errors: 0 };
     let uploadResult = null;
     try {
+      drain = gameFrameQueue ? gameFrameQueue.drain(ts) : { invoked: 0, errors: 0 };
+      if (disposed) {
+        const aborted = buildAbortedFrameResult(frameIndex, ts, drain.invoked, uploadResult, 'disposed');
+        boot.lastFrame = aborted;
+        return aborted;
+      }
       syncLiveDocument();
       refreshMediaResources();
       if (currentMediaPending() > 0) {
@@ -2747,6 +2847,11 @@ export function createAirGameBoot(input = {}) {
       if (cfg.mode === 'auto') syncAutoMode();
       syncLiveDocument();
       if (resolvedMode === 'canvas2d') uploadResult = uploadMainCanvas();
+      if (disposed || !handle) {
+        const aborted = buildAbortedFrameResult(frameIndex, ts, drain.invoked, uploadResult, 'disposed');
+        boot.lastFrame = aborted;
+        return aborted;
+      }
       const uploaded = !!(uploadResult && uploadResult.uploaded === true);
       const gameRan = drain.invoked > 0;
       if (resolvedMode === 'dom-ui' && bootClock && bootClock.isVirtual()
@@ -2781,7 +2886,18 @@ export function createAirGameBoot(input = {}) {
       try {
         assemblyResult = handle.renderFrame(ts);
       } catch (err) {
+        if (disposed) {
+          const aborted = buildAbortedFrameResult(frameIndex, ts, drain.invoked, uploadResult, 'disposed');
+          boot.lastFrame = aborted;
+          return aborted;
+        }
         throw airWebBootError(CODES.FRAME_FAILED, `air-web-boot: assembly renderFrame threw: ${errorMessage(err)}`, { cause: err });
+      }
+      if (disposed) {
+        presentError = null;
+        const aborted = buildAbortedFrameResult(frameIndex, ts, drain.invoked, uploadResult, 'disposed');
+        boot.lastFrame = aborted;
+        return aborted;
       }
       if (presentError) {
         const err = presentError;
@@ -2826,6 +2942,12 @@ export function createAirGameBoot(input = {}) {
       const wrapped = isAirWebBootError(err)
         ? err
         : airWebBootError(CODES.FRAME_FAILED, `air-web-boot: frame failed: ${errorMessage(err)}`, { cause: err });
+      if (disposed) {
+        presentError = null;
+        const aborted = buildAbortedFrameResult(frameIndex, ts, drain.invoked, uploadResult, 'disposed');
+        boot.lastFrame = aborted;
+        return aborted;
+      }
       pushError({ phase: 'frame', message: wrapped.message, code: wrapped.code, timestamp: ts });
       const failure = {
         rendered: false,
@@ -2841,6 +2963,8 @@ export function createAirGameBoot(input = {}) {
       boot.lastFrame = failure;
       if (options.throwOnFrameError === true) throw wrapped;
       return failure;
+    } finally {
+      rendering = false;
     }
   }
 
@@ -2915,16 +3039,16 @@ export function createAirGameBoot(input = {}) {
       docSync = null;
       attempt('documentSync', () => { if (typeof ds.dispose === 'function') ds.dispose(); });
     }
-    if (docImageLoader) {
-      lastMediaSnapshot = buildMediaSnapshot();
-      boot.imageResources = lastMediaSnapshot;
-    }
-    // M626: capture loader stats before the media gate closes above would zero
+    // M626: capture loader stats before the media gate closes below would zero
     // them; the pool teardown below rebuilds the snapshot so post-dispose
     // diagnostics report the torn-down (zero) pool state, not the live one.
-    const preDisposeLoaderStats = docImageLoader && typeof docImageLoader.getStats === 'function'
-      ? docImageLoader.getStats()
-      : null;
+    // Every loader read is guarded so a throwing getStats() never aborts dispose
+    // halfway through (M680 D1).
+    const preDisposeLoaderStats = readLoaderStatsSafe();
+    if (preDisposeLoaderStats) {
+      lastMediaSnapshot = buildMediaSnapshot(preDisposeLoaderStats);
+      boot.imageResources = lastMediaSnapshot;
+    }
     mediaDisposed = true;
     svgEnsurePromises = new Map();
     svgEnsureRejected.clear();
@@ -2946,10 +3070,8 @@ export function createAirGameBoot(input = {}) {
     // M626: rebuild the final snapshot after pool teardown (with the loader
     // stats captured above) so post-dispose diagnostics report zero pool
     // state instead of the pre-dispose live counts.
-    if (preDisposeLoaderStats) {
-      lastMediaSnapshot = buildMediaSnapshot(preDisposeLoaderStats);
-      boot.imageResources = lastMediaSnapshot;
-    }
+    lastMediaSnapshot = buildMediaSnapshot(preDisposeLoaderStats || undefined);
+    boot.imageResources = lastMediaSnapshot;
     if (docImageLoader) {
       const loader = docImageLoader;
       docImageLoader = null;
@@ -2988,16 +3110,23 @@ export function createAirGameBoot(input = {}) {
         if (typeof q.dispose === 'function') q.dispose();
         else if (typeof q.clear === 'function') q.clear();
       });
+      // Clear the closure reference on failed-init teardown too so a later
+      // start() re-mints a fresh live queue instead of reusing a disposed one (M680 C3).
+      gameFrameQueue = null;
     }
-    if (bootClock || disposed) {
+    if (disposed) {
       // Keep the disposed clock reachable: `boot.now()` and diagnostics must
       // keep reporting the final instant instead of minting a fresh clock.
       // Mint-and-dispose when the boot is disposed before the clock was ever
       // used (no init, no prior now/tick) so post-dispose reads stay frozen
-      // instead of resurrecting an undisposed live clock (M640 r2). Gated on
-      // `disposed` so init-failure cleanup on a live boot does not freeze it.
+      // instead of resurrecting an undisposed live clock (M640 r2). Only a
+      // terminal dispose() freezes the clock: failed-init cleanup drops the
+      // clock reference so a non-disposed boot keeps live `now()` reads (M680 C3).
       const clock = ensureBootClock();
       attempt('bootClock', () => { if (typeof clock.dispose === 'function') clock.dispose(); });
+    } else {
+      bootClock = null;
+      lastVirtualStyleTick = null;
     }
     if (ownsHost && host && !hostDisposed) {
       hostDisposed = true;
@@ -3134,8 +3263,10 @@ export function createAirGameBoot(input = {}) {
     };
     // M640: pin the webhost clock to the boot clock so game timers,
     // `performance.now()` and the frame tick share one instant. A caller
-    // `options.clock` function/object is honoured by the webhost directly.
-    if (options.clock !== undefined && options.clock !== null) {
+    // `options.clock` function/object is honoured by the webhost directly in
+    // live mode; in virtual mode the pinned boot clock always wins so
+    // `performance.now()` cannot drift from the frame tick (M680 C2).
+    if (!bootClock.isVirtual() && options.clock !== undefined && options.clock !== null) {
       webhostOptions.clock = options.clock;
     } else {
       webhostOptions.clock = { now: () => bootClock.now() };
@@ -3594,7 +3725,10 @@ export function createAirGameBoot(input = {}) {
     await init();
     if (disposed) throw airWebBootError(CODES.DISPOSED, 'air-web-boot: start() aborted after dispose()');
     if (started) return boot;
-    if (!gameFrameQueue) gameFrameQueue = boot.frameQueue || createFrameQueue();
+    if (!gameFrameQueue || (typeof gameFrameQueue.isDisposed === 'function' && gameFrameQueue.isDisposed())) {
+      gameFrameQueue = createFrameQueue();
+      boot.frameQueue = gameFrameQueue;
+    }
     loop = createFrameLoop(host, deps, (timestamp) => {
       if (disposed) return;
       stats.loopTicks += 1;
@@ -3668,7 +3802,7 @@ export function createAirGameBoot(input = {}) {
     boot.teardownErrors = teardownErrors.slice();
     state = 'disposed';
     boot.state = state;
-    return { disposed: true, alreadyDisposed: false, errors: [], teardownErrors: teardownErrors.slice() };
+    return { disposed: true, alreadyDisposed: false, errors: teardownErrors.slice(), teardownErrors: teardownErrors.slice() };
   }
 
   function safeCall(fn, fallback) {
@@ -3793,7 +3927,7 @@ export function createAirGameBoot(input = {}) {
         methods: Array.isArray(glSourceUnwrap.methods) ? glSourceUnwrap.methods.slice() : [],
         stats: glSourceUnwrap.stats ? { ...glSourceUnwrap.stats } : null,
       } : null,
-      imageResources: mediaDisposed && lastMediaSnapshot ? lastMediaSnapshot : buildMediaSnapshot(),
+      imageResources: mediaDisposed && lastMediaSnapshot ? lastMediaSnapshot : safeCall(() => buildMediaSnapshot(), lastMediaSnapshot),
       lastFrame: boot.lastFrame ? { ...boot.lastFrame } : null,
     };
   }
