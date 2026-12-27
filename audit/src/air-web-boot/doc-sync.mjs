@@ -837,6 +837,29 @@ export function createDocumentSync(options = {}) {
       const liveChild = liveKids[i];
       let asmChild = liveToAsm.get(liveChild);
       if (!asmChild || !nodesCompatible(liveChild, asmChild)) {
+        // M995: element textContent/innerHTML/replaceChildren swaps in a brand-new
+        // live text node while the previous live text node's asm mirror has just
+        // been orphaned by this same mirrorChildren pass (its live counterpart is
+        // no longer among liveKids). Reuse that orphaned asm text node for the new
+        // text child (syncing its data via syncNodeState below) so asm node
+        // identity stays stable across per-frame HUD textContent writes: runtime
+        // layout / render-plan caches are keyed by asm node identity, and churning
+        // a fresh asm text node every frame left captured layout lookups
+        // (getLayoutBox on the previously captured node) returning null and the
+        // text run falling back to the parent rect origin. Only reuse mirrors
+        // whose live counterpart is detached, currently unpaired from this parent,
+        // and not claimed by another live child in this pass.
+        if ((asmChild && !nodesCompatible(liveChild, asmChild)) || !asmChild) {
+          const reused = reuseOrphanedTextMirror(liveChild, asmParent, desired);
+          if (reused) {
+            asmChild = reused;
+            const reusedChanges = syncNodeState(liveChild, asmChild);
+            if (reusedChanges !== 0 && dirtyMap) recordMirrorDirty(dirtyMap, asmChild, reusedChanges, safeGet(liveChild, 'nodeType'));
+            changed = true;
+            desired.push(asmChild);
+            continue;
+          }
+        }
         asmChild = createMirrorSubtree(liveChild);
         if (!asmChild) continue;
         changed = true;
@@ -985,9 +1008,59 @@ export function createDocumentSync(options = {}) {
     return changes !== 0;
   }
 
+  // M995: find an orphaned asm text mirror under `asmParent` whose live
+  // counterpart is detached from the live tree (or already claimed by another
+  // live child) and re-pair it with `liveChild`. Returns the reused asm node
+  // (already re-paired) or null. The caller syncs text data + dirty marks.
+  function reuseOrphanedTextMirror(liveChild, asmParent, alreadyDesired) {
+    if (!liveChild || safeGet(liveChild, 'nodeType') !== 3) return null;
+    if (!asmParent || typeof asmParent !== 'object') return null;
+    const claimed = alreadyDesired ? new Set(alreadyDesired) : new Set();
+    const current = childrenOf(asmParent);
+    for (let i = 0; i < current.length; i += 1) {
+      const candidate = current[i];
+      if (!candidate || typeof candidate !== 'object' || claimed.has(candidate)) continue;
+      if (safeGet(candidate, 'nodeType') !== 3) continue;
+      const candidateLive = asmToLive.get(candidate);
+      if (!candidateLive || candidateLive === liveChild) continue;
+      if (safeGet(candidateLive, 'parentNode') && isConnectedTo(candidateLive, liveDoc)) continue;
+      // The orphan's live counterpart must no longer be a live child of the
+      // paired live parent; otherwise it is a live sibling still to be placed.
+      const liveParent = safeGet(liveChild, 'parentNode');
+      const candidateParent = safeGet(candidateLive, 'parentNode');
+      if (liveParent && candidateParent === liveParent) continue;
+      pairNodes(liveChild, candidate);
+      staleLiveNodes.delete(liveChild);
+      if (candidateLive && typeof candidateLive === 'object') staleLiveNodes.delete(candidateLive);
+      return candidate;
+    }
+    return null;
+  }
+
   function resolveAssemblyNode(liveNode) {
     if (!liveNode || typeof liveNode !== 'object') return null;
-    return liveToAsm.get(liveNode) || null;
+    const direct = liveToAsm.get(liveNode) || null;
+    if (direct) return direct;
+    // M995: between-frame mapping reads (layout feedback getRect / input
+    // hit-testing) query live nodes that were created after the last flush —
+    // e.g. a HUD pill built by replaceChildren in the game loop. Returning
+    // null here makes the layout provider fall through to stale captured
+    // boxes / root fallback and hit-testing miss the node entirely, even
+    // though the node is connected. Pair the connected subtree on demand
+    // (mirroring children is idempotent and allocation-bounded by the
+    // unflushed delta) so the mapping is never null for a connected node.
+    // Dirty records are NOT consumed here: mirrorChildren without a dirtyMap
+    // only creates/reattaches asm mirrors; the pending live dirty batch still
+    // flushes on the next frame and forwards style/layout dirty.
+    if (liveNode === liveDoc || isConnectedTo(liveNode, liveDoc)) {
+      try {
+        const paired = ensurePaired(liveNode);
+        if (paired) return paired;
+      } catch {
+        // Hostile subtree: fall through to the null mapping.
+      }
+    }
+    return null;
   }
 
   function resolveLiveNode(asmNode) {
@@ -1220,6 +1293,49 @@ export function createDocumentSync(options = {}) {
             const subChanges = syncSubtree(liveNode, asmNode, undefined, dirty);
             if (subChanges !== 0) changes |= DIRTY.SUBTREE;
             clearStaleSubtree(liveNode);
+            // M995: syncSubtree's mirrorChildren heals + reattaches parked
+            // asm mirrors (needsHeal) but only rewrites the asm child list
+            // when order/content differs; the desired list built there is
+            // what must land. If the parked mirrors were healed yet the asm
+            // parent's childNodes still omit them (desired == current was
+            // computed against a stale snapshot in nested healing), force
+            // the parent child list to the live mirror order now.
+            const liveKidsNow = collectMirrorChildren(liveNode);
+            const desiredNow = [];
+            let desiredOk = liveKidsNow.length > 0;
+            for (let i = 0; i < liveKidsNow.length; i += 1) {
+              const mapped = liveToAsm.get(liveKidsNow[i]);
+              if (!mapped || !nodesCompatible(liveKidsNow[i], mapped)) { desiredOk = false; break; }
+              desiredNow.push(mapped);
+            }
+            if (desiredOk) {
+              const currentNow = childrenOf(asmNode);
+              let sameNow = currentNow.length === desiredNow.length;
+              if (sameNow) {
+                for (let i = 0; i < desiredNow.length; i += 1) {
+                  if (currentNow[i] !== desiredNow[i]) { sameNow = false; break; }
+                }
+              }
+              if (!sameNow) {
+                for (let i = 0; i < desiredNow.length; i += 1) {
+                  const mapped = desiredNow[i];
+                  const prevParent = safeGet(mapped, 'parentNode');
+                  if (prevParent && prevParent !== asmNode) {
+                    const prevKids = safeGet(prevParent, 'childNodes');
+                    if (Array.isArray(prevKids)) {
+                      const idx = prevKids.indexOf(mapped);
+                      if (idx >= 0) prevKids.splice(idx, 1);
+                    }
+                  }
+                  safeSet(mapped, 'parentNode', asmNode);
+                }
+                safeSet(asmNode, 'childNodes', desiredNow);
+                changes |= DIRTY.CHILD_LIST;
+                markDirty(dirty, asmNode, DIRTY.CHILD_LIST);
+                markStyleDirty(asmNode);
+                notePendingAffected(asmNode);
+              }
+            }
           } catch {
             // Hostile subtree: keep own/parent mirroring.
           }
@@ -1287,17 +1403,50 @@ export function createDocumentSync(options = {}) {
     }
     const hasBuffered = bufferedDirty.size > 0;
     if ((!Array.isArray(batch) || batch.length === 0) && !hasBuffered) {
-      // No live records pending, but a subtree mutated while detached and has
+      // No live records pending, but subtrees mutated while detached and have
       // since been reinserted without an intervening flush (records already
-      // consumed). Heal it now so the frame forwards fresh style/layout dirty.
-      let healBatch = null;
-      for (const liveNode of staleLiveNodes) {
-        if (liveNode && liveNode !== liveDoc && isConnectedTo(liveNode, liveDoc)) {
-          healBatch = [{ node: liveNode, mask: DIRTY.SUBTREE }];
-          break;
+      // consumed). Heal ALL of them now so the frame forwards fresh
+      // style/layout dirty for every reattached subtree in this one flush;
+      // healing only the first left later subtrees stale (parked asm mirrors,
+      // pre-detach text) for an extra frame. syncBatch re-syncs each heal
+      // root's whole subtree and clears its stale flags, and mirrorChildren
+      // reattaches the parked mirrors, so one SUBTREE pass per connected
+      // stale root is sufficient and idempotent.
+      const healBatch = [];
+      const healParents = new Set();
+      for (const liveNode of Array.from(staleLiveNodes)) {
+        if (!liveNode || typeof liveNode !== 'object' || liveNode === liveDoc) continue;
+        if (!isConnectedTo(liveNode, liveDoc)) continue;
+        // Queue the receiving parent of the highest parked ancestor: a
+        // subtree detached then mutated parks its asm mirror off-tree
+        // (parentNode null) at the detach point, while the stale flags sit
+        // on the mutated descendants (e.g. spans inside the parked root).
+        // Syncing a stale descendant or the parked root alone never
+        // reattaches the mirror; only the parked root's live parent's
+        // mirrorChildren does. Walk up to the highest ancestor whose asm
+        // mirror is parked and queue its parent (deduped per parent); that
+        // parent's SUBTREE pass reattaches + heals the whole subtree. The
+        // reinsert CHILD_LIST record that normally triggers this was
+        // already drained externally, which is exactly this heal path.
+        let parkedRoot = null;
+        let cursor = liveNode;
+        const cursorSeen = new Set();
+        while (cursor && typeof cursor === 'object' && cursor !== liveDoc && !cursorSeen.has(cursor)) {
+          cursorSeen.add(cursor);
+          const cursorAsm = liveToAsm.get(cursor);
+          if (cursorAsm && safeGet(cursorAsm, 'parentNode') === null) parkedRoot = cursor;
+          cursor = safeGet(cursor, 'parentNode');
         }
+        const parent = parkedRoot
+          ? safeGet(parkedRoot, 'parentNode')
+          : safeGet(liveNode, 'parentNode');
+        const healTarget = parent && typeof parent === 'object' ? parent : liveNode;
+        const healKey = healTarget === liveNode ? liveNode : healTarget;
+        if (healParents.has(healKey)) continue;
+        healParents.add(healKey);
+        healBatch.push({ node: healTarget, mask: DIRTY.SUBTREE | DIRTY.CHILD_LIST });
       }
-      if (!healBatch) return { records: [], count: 0, synced: 0, created: 0 };
+      if (healBatch.length === 0) return { records: [], count: 0, synced: 0, created: 0 };
       return syncBatch(healBatch);
     }
     const result = syncBatch(Array.isArray(batch) ? batch : []);
