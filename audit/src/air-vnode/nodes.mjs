@@ -76,6 +76,13 @@
  *   `node.focus()/blur()` 不由桥合成对偶（bridge.mjs 焦点节 + M581 测试锁定），
  *   若 vnode 层再发对偶将与桥路径双发、破坏该契约；外部调用的冒泡对偶留待
  *   桥/vnode 协同任务（见 audit/out/undefined/report.md E3）。
+ *   M842 例外：本体事件之外，`focus()`/`blur()` 在派发前同步本节点的
+ *   `_pseudo` 焦点三态（`focus`/`focus-visible`/`focus-within` 祖先链，状态
+ *   变化时入队 `DIRTY.PSEUDO_CLASS`），程序化聚焦无需等 air-input 桥往返即可
+ *   被 style matching 与 doc-sync `pseudoStatesOf` 读到（如选中行 `.mi:focus`
+ *   高亮）；前任焦点元素的三态在切焦时一并清除。桥的显式覆盖仍优先：其捕获
+ *   观察/`reconcileFocusPseudo` 按模态 latch 可在本体派发期改写
+ *   `focus-visible`，`setPseudoState` 同为同一写入口、不双写。
  * - `<script>` 反射（M768）：src/type 字符串属性反射（缺失 ''），async/defer/
  *   noModule 布尔属性反射；脚本正在执行时 document.currentScript 返回该元素
  *   （执行栈与 enter/exit/with 契约见 document.mjs 头注，宿主求值包裹接线见
@@ -3757,14 +3764,66 @@ export class VElement extends VNode {
   get scrollTop() { return this._scrollTop; }
   set scrollTop(v) { const n = Number(v); this._scrollTop = Number.isFinite(n) ? n : 0; }
   // 焦点/点击
+  // M842：程序化 focus()/blur() 同步 _pseudo 焦点三态（见文件头注）。祖先链
+  // 与 air-input 的 elementChainOf 同口径（含自身、止于文档根元素）。
+  _focusPseudoChain() {
+    const out = [];
+    let cur = this;
+    let guard = 0;
+    while (cur && cur.nodeType === 1 && guard < 100000) {
+      out.push(cur);
+      cur = cur.parentNode;
+      guard += 1;
+    }
+    return out;
+  }
+  _syncFocusPseudo(name, active) {
+    // 仅状态真正变化时写入并入队 PSEUDO_CLASS，避免重复 focus() 的脏抖动；
+    // 与桥 setPseudoState 同一写入口，桥的显式覆盖可直接改写同一集合。
+    if (this._hasPseudo(name) === active) return;
+    this.setPseudoState(name, active);
+  }
   focus() {
     const doc = this.ownerDocument;
+    const prev = doc ? doc.activeElement : null;
+    const chain = this._focusPseudoChain();
+    if (prev && prev !== this && prev.nodeType === 1) {
+      if (typeof prev._syncFocusPseudo === 'function') {
+        prev._syncFocusPseudo('focus', false);
+        prev._syncFocusPseudo('focus-visible', false);
+      }
+      // 前任祖先链上不在新链内的清 focus-within，共享祖先（body/html 等）保留。
+      const nextChain = new Set(chain);
+      let cur = prev;
+      let guard = 0;
+      while (cur && cur.nodeType === 1 && guard < 100000) {
+        if (!nextChain.has(cur) && typeof cur._syncFocusPseudo === 'function') {
+          cur._syncFocusPseudo('focus-within', false);
+        }
+        cur = cur.parentNode;
+        guard += 1;
+      }
+    }
     if (doc) doc.activeElement = this;
+    this._syncFocusPseudo('focus', true);
+    this._syncFocusPseudo('focus-visible', true);
+    for (const node of chain) {
+      if (typeof node._syncFocusPseudo === 'function') node._syncFocusPseudo('focus-within', true);
+    }
     this.dispatchEvent(new VEvent('focus', { bubbles: false }));
   }
   blur() {
     const doc = this.ownerDocument;
-    if (doc && doc.activeElement === this) doc.activeElement = doc.body || null;
+    const wasActive = !!(doc && doc.activeElement === this);
+    const hadFocus = this._hasPseudo('focus');
+    if (wasActive) doc.activeElement = doc.body || null;
+    this._syncFocusPseudo('focus', false);
+    this._syncFocusPseudo('focus-visible', false);
+    if (wasActive || hadFocus) {
+      for (const node of this._focusPseudoChain()) {
+        if (typeof node._syncFocusPseudo === 'function') node._syncFocusPseudo('focus-within', false);
+      }
+    }
     this.dispatchEvent(new VEvent('blur', { bubbles: false }));
   }
   click() {
