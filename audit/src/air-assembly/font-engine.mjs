@@ -137,6 +137,72 @@ function nonNegInt(value, fallback) {
   return Number.isInteger(n) && n >= 0 ? n : fallback;
 }
 
+function safeGet(target, key, fallback = undefined) {
+  if (target === null || target === undefined) return fallback;
+  try {
+    const value = target[key];
+    return value === undefined ? fallback : value;
+  } catch (_readError) {
+    return fallback;
+  }
+}
+
+function safeNumber(value, fallback) {
+  try {
+    const n = Number(value);
+    return Number.isFinite(n) ? n : fallback;
+  } catch (_numberError) {
+    return fallback;
+  }
+}
+
+// Matches air-font/text-layout.mjs parsePxNumber(value, fontSizePx, 0, false, true):
+// numeric values are px (no multiplier heuristic), strings accept px/em/%/bare numbers,
+// negatives are allowed, and 'normal'/empty/invalid fall back to 0.
+function wordSpacingPx(value, fontSizePx) {
+  if (value === undefined || value === null || value === '' || value === 'normal') return 0;
+  if (typeof value === 'number') return Number.isFinite(value) ? value : 0;
+  if (typeof value === 'string') {
+    const s = value.trim().toLowerCase();
+    if (!s || s === 'normal') return 0;
+    if (s.endsWith('px')) {
+      const n = Number.parseFloat(s.slice(0, -2));
+      return Number.isFinite(n) ? n : 0;
+    }
+    if (s.endsWith('em')) {
+      const n = Number.parseFloat(s.slice(0, -2));
+      return Number.isFinite(n) ? n * fontSizePx : 0;
+    }
+    if (s.endsWith('%')) {
+      const n = Number.parseFloat(s.slice(0, -1));
+      return Number.isFinite(n) ? (n / 100) * fontSizePx : 0;
+    }
+    const n = Number(s);
+    return Number.isFinite(n) ? n : 0;
+  }
+  return 0;
+}
+
+function safePlainCopy(source, excludeKeys) {
+  const out = {};
+  if (!source || typeof source !== 'object') return out;
+  let keys = [];
+  try {
+    keys = Object.keys(source);
+  } catch (_keysError) {
+    return out;
+  }
+  for (const key of keys) {
+    if (excludeKeys && excludeKeys.has(key)) continue;
+    try {
+      out[key] = source[key];
+    } catch (_readError) {
+      // Omit unreadable property so downstream helpers use their defaults.
+    }
+  }
+  return out;
+}
+
 /**
  * Build a canonical font descriptor from a style-like object with defaults filled. `family` stays the
  * single primary family (compat), while `familyList` / `familyCss` carry the complete CSS list when
@@ -717,12 +783,36 @@ export function createAssemblyFontEngine(options = {}) {
     layoutText(options = {}) {
       assertAlive();
       assertFontReady();
-      const opts = options && typeof options === 'object' ? options : {};
-      const font = layoutFontSpec(opts.font);
-      const metrics = opts.metricsProvider && typeof opts.metricsProvider === 'object'
-        ? opts.metricsProvider
+      const opts = safePlainCopy(options, new Set(['font', 'style', 'metricsProvider', 'wordSpacing']));
+      const rawOpts = options && typeof options === 'object' ? options : {};
+      const rawStyle = safeGet(rawOpts, 'style', null);
+      const style = rawStyle && typeof rawStyle === 'object' ? safePlainCopy(rawStyle) : null;
+      const rawFont = safeGet(rawOpts, 'font', undefined);
+      const fontInput = rawFont !== undefined
+        ? (rawFont && typeof rawFont === 'object' ? safePlainCopy(rawFont) : rawFont)
+        : (style || undefined);
+      const font = layoutFontSpec(fontInput);
+      const metricsCandidate = safeGet(rawOpts, 'metricsProvider', null);
+      const metrics = metricsCandidate && typeof metricsCandidate === 'object'
+        ? metricsCandidate
         : metricsProvider;
-      return layoutTextImpl({ ...opts, font, metricsProvider: metrics });
+      const rawWordSpacing = safeGet(rawOpts, 'wordSpacing', undefined) !== undefined
+        ? safeGet(rawOpts, 'wordSpacing', undefined)
+        : (style ? safeGet(style, 'wordSpacing', undefined) : undefined);
+      const wordSpacing = wordSpacingPx(rawWordSpacing, font.sizePx);
+      if (opts.text !== undefined && opts.text !== null && typeof opts.text !== 'string') {
+        try {
+          opts.text = String(opts.text);
+        } catch (_textError) {
+          opts.text = '';
+        }
+      }
+      if (opts.letterSpacing !== undefined) {
+        opts.letterSpacing = typeof opts.letterSpacing === 'string'
+          ? opts.letterSpacing
+          : safeNumber(opts.letterSpacing, 0);
+      }
+      return layoutTextImpl({ ...opts, font, metricsProvider: metrics, wordSpacing });
     },
     /**
      * Layout-engine measure callback: returns `{ width, height, lines:[{x,y,w,h}] }`.
@@ -730,28 +820,39 @@ export function createAssemblyFontEngine(options = {}) {
     measureText(text, style, extra) {
       assertAlive();
       assertFontReady();
-      const raw = text === null || text === undefined ? '' : String(text);
-      const s = style && typeof style === 'object' ? style : {};
+      let raw = '';
+      try {
+        raw = text === null || text === undefined ? '' : String(text);
+      } catch (_textError) {
+        raw = '';
+      }
+      const s = style && typeof style === 'object' ? safePlainCopy(style) : {};
       const font = layoutFontSpec(s);
-      const fontSizePx = fontDescriptorFromStyle(s, defaultFamily, defaultSizePx).sizePx;
-      const rawLineHeight = Number(s.lineHeight);
+      const fontSizePx = font.sizePx;
+      const rawLineHeight = safeNumber(s.lineHeight, NaN);
       const lineHeightPx = Number.isFinite(rawLineHeight) && rawLineHeight > 0
         ? rawLineHeight
         : fontSizePx * 1.2;
-      const letterSpacing = Number(s.letterSpacing);
+      const letterSpacing = safeNumber(s.letterSpacing, 0);
+      const wordSpacing = wordSpacingPx(s.wordSpacing, fontSizePx);
+      const rawWhiteSpace = s.whiteSpace;
+      const rawTextAlign = s.textAlign;
+      const rawTextTransform = s.textTransform;
       const opts = {
         text: raw,
         font,
         metricsProvider,
         letterSpacing: Number.isFinite(letterSpacing) ? letterSpacing : 0,
+        wordSpacing,
         lineHeightPx,
-        whiteSpace: s.whiteSpace === undefined || s.whiteSpace === null ? 'normal' : s.whiteSpace,
-        textAlign: s.textAlign === undefined || s.textAlign === null ? 'left' : s.textAlign,
-        textTransform: s.textTransform === undefined || s.textTransform === null ? 'none' : s.textTransform,
+        whiteSpace: rawWhiteSpace === undefined || rawWhiteSpace === null ? 'normal' : rawWhiteSpace,
+        textAlign: rawTextAlign === undefined || rawTextAlign === null ? 'left' : rawTextAlign,
+        textTransform: rawTextTransform === undefined || rawTextTransform === null ? 'none' : rawTextTransform,
       };
-      const extraObj = extra && typeof extra === 'object' ? extra : null;
+      const extraObj = extra && typeof extra === 'object' ? safePlainCopy(extra) : null;
       if (extraObj) {
-        const maxWidth = Number(extraObj.maxWidth !== undefined ? extraObj.maxWidth : extraObj.width);
+        const rawMaxWidth = extraObj.maxWidth !== undefined ? extraObj.maxWidth : extraObj.width;
+        const maxWidth = safeNumber(rawMaxWidth, NaN);
         if (Number.isFinite(maxWidth) && maxWidth > 0) opts.maxWidth = maxWidth;
       }
       const result = layoutTextImpl(opts);
