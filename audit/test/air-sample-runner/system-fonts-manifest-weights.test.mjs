@@ -107,6 +107,7 @@ test('serve-sample: resolveSystemFontsConfig serves the broadened defaults and d
       'segoeuiz.ttf', 'segoeuil.ttf', 'segoeuisl.ttf', 'bahnschrift.ttf', 'ariblk.ttf',
       'arial.ttf', 'arialbd.ttf', 'ariali.ttf', 'consola.ttf', 'consolab.ttf', 'consolai.ttf',
       'consolaz.ttf', 'CascadiaCode.ttf', 'CascadiaMono.ttf', 'simhei.ttf',
+      'seguisym.ttf', 'seguiemj.ttf',
     ]);
     for (const file of presentFiles) {
       fs.writeFileSync(path.join(fontsDir, file), Uint8Array.from([0x00, 0x01, 0x00, 0x00, 1, 2, 3]));

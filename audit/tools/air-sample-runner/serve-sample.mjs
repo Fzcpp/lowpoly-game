@@ -71,6 +71,14 @@ export const SYSTEM_FONTS_SCHEMA = 'air-sample-system-fonts/1';
  * to the 400 face. The stack matcher clamps out-of-axis requests (900) to the nearest
  * declared face, which is the closest available glyphs Chrome's variable-font matching
  * would synthesize from the same file.
+ *
+ * `Segoe UI Symbol` (`seguisym.ttf`, weight 400) and `Segoe UI Emoji` (`seguiemj.ttf`,
+ * weight 400) are appended last: Windows Chrome reaches them through its system symbol/
+ * emoji fallback for music-note and pause glyphs in `Segoe UI`/`sans-serif` HUD stacks
+ * (e.g. crossy-road `♪` U+266A and `Ⅱ` U+2161 round buttons, brick-breaker `♥` U+2665).
+ * Serving them makes the faces discoverable by name (`Segoe UI Symbol` / `Segoe UI Emoji`)
+ * to the font stack's generic/symbol fallback and the font-engine symbol rescue; files
+ * absent on a host are skipped by `resolveSystemFontsConfig`.
  */
 export const SYSTEM_FONT_DESCRIPTORS = Object.freeze([
   { family: 'Microsoft YaHei', file: 'msyh.ttc', weight: 400, style: 'normal', faceIndex: 0 },
@@ -101,6 +109,8 @@ export const SYSTEM_FONT_DESCRIPTORS = Object.freeze([
   { family: 'Cascadia Mono', file: 'CascadiaMono.ttf', weight: 400, style: 'normal', faceIndex: 0 },
   { family: 'Cascadia Mono', file: 'CascadiaMono.ttf', weight: 700, style: 'normal', faceIndex: 0 },
   { family: 'SimHei', file: 'simhei.ttf', weight: 400, style: 'normal', faceIndex: 0 },
+  { family: 'Segoe UI Symbol', file: 'seguisym.ttf', weight: 400, style: 'normal', faceIndex: 0 },
+  { family: 'Segoe UI Emoji', file: 'seguiemj.ttf', weight: 400, style: 'normal', faceIndex: 0 },
 ]);
 
 export const MIME_TYPES = Object.freeze({
