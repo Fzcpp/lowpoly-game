@@ -63,6 +63,7 @@ const CANVAS_TAGS = new Set(['canvas', '#canvas']);
 
 const NON_PAINTING_CONTEXT_METHODS = new Set([
   'measureText', 'getImageData', 'createImageData', 'getLineDash', 'getTransform', 'isPointInPath', 'isPointInStroke',
+  'getContextAttributes', 'isContextLost',
   'createLinearGradient', 'createRadialGradient', 'createConicGradient', 'createPattern',
   'save', 'restore', 'translate', 'rotate', 'scale', 'transform', 'setTransform', 'resetTransform',
   'beginPath', 'moveTo', 'lineTo', 'bezierCurveTo', 'quadraticCurveTo', 'arc', 'arcTo', 'ellipse',
@@ -96,7 +97,17 @@ function unwrapSource(source) {
 
 function wrap2dContext(context, onMutate, resolveDrawSource) {
   if (!isObjectLike(context)) return context;
-  if (WRAPPED_CONTEXTS.has(context)) return WRAPPED_CONTEXTS.get(context);
+  const existing = WRAPPED_CONTEXTS.get(context);
+  if (existing) {
+    // A second backend wrapping the same raw context (shared host canvas or a
+    // singleton host context) reuses this wrapper; register its dirty callback
+    // so painting through the shared wrapper also dirties the second record
+    // (M635 G2). Source resolution keeps the first wrapper's resolver.
+    if (typeof onMutate === 'function') existing.owners.add(onMutate);
+    return existing.wrapped;
+  }
+  const owners = new Set();
+  if (typeof onMutate === 'function') owners.add(onMutate);
 
   const bound = new Map();
   const wrapped = new Proxy(context, {
@@ -110,7 +121,9 @@ function wrap2dContext(context, onMutate, resolveDrawSource) {
         const name = String(prop);
         const paint = !NON_PAINTING_CONTEXT_METHODS.has(name);
         bound.set(prop, (...args) => {
-          if (paint) onMutate();
+          if (paint) {
+            for (const owner of owners) owner();
+          }
           if (resolveDrawSource && SOURCE_FIRST_METHODS.has(name) && args.length > 0) {
             args[0] = resolveDrawSource(args[0]);
           }
@@ -124,7 +137,7 @@ function wrap2dContext(context, onMutate, resolveDrawSource) {
       return true;
     },
   });
-  WRAPPED_CONTEXTS.set(context, wrapped);
+  WRAPPED_CONTEXTS.set(context, { wrapped, owners });
   RAW_CONTEXTS.set(wrapped, context);
   return wrapped;
 }
