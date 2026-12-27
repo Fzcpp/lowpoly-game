@@ -3014,6 +3014,216 @@ export function isValidSideTableTextOverflowValue(prop, text) {
   return isValidTextOverflow(prop, text);
 }
 
+/**
+ * CSS `mix-blend-mode` keywords supported by air-composite (`LINEAR_BLEND_ID_BY_MODE`
+ * in `src/air-composite/group-layer.mjs`, `normal` id 0 through `luminosity` id 15).
+ * The normalized value is the canonical lowercase keyword string, which is exactly
+ * what `classifyLayerBlendMode` / `normalizeLayerBlendMode` consume and what
+ * `beginGroup` exposes as `mixBlendMode` / `cssBlendMode`. Values without a
+ * StyleRecord slot ride the resolver's side-table `effective` map under
+ * `'mix-blend-mode'` (kebab-case) and are also read as `mixBlendMode` on style-ish
+ * objects by group consumers. Never throws on hostile inputs.
+ */
+export const MIX_BLEND_MODE_KEYWORDS = Object.freeze([
+  'normal', 'multiply', 'screen', 'overlay', 'darken', 'lighten',
+  'color-dodge', 'color-burn', 'hard-light', 'soft-light', 'difference',
+  'exclusion', 'hue', 'saturation', 'color', 'luminosity',
+]);
+export const MIX_BLEND_MODE_INITIAL = 'normal';
+export const MIX_BLEND_MODE_PROPS = Object.freeze(['mix-blend-mode']);
+
+const MIX_BLEND_MODE_KEYWORD_SET = new Set(MIX_BLEND_MODE_KEYWORDS);
+const SIDE_TABLE_VALUE_MAX_TEXT_LENGTH = 4096;
+
+function stripTrailingImportant(raw) {
+  if (typeof raw !== 'string') return null;
+  if (raw.length > SIDE_TABLE_VALUE_MAX_TEXT_LENGTH) return null;
+  let token;
+  try {
+    token = raw.trim().toLowerCase();
+  } catch {
+    return null;
+  }
+  if (!token) return null;
+  if (token.endsWith('!important')) {
+    token = token.slice(0, -10).trimEnd();
+  }
+  return token || null;
+}
+
+function normalizeMixBlendModeToken(raw) {
+  const token = stripTrailingImportant(raw);
+  if (token === null) return null;
+  return MIX_BLEND_MODE_KEYWORD_SET.has(token) ? token : null;
+}
+
+export function parseMixBlendMode(text) {
+  return normalizeMixBlendModeToken(text);
+}
+
+export function serializeMixBlendMode(value) {
+  return normalizeMixBlendModeToken(value);
+}
+
+export function isValidMixBlendMode(text) {
+  return normalizeMixBlendModeToken(text) !== null;
+}
+
+function normalizeMixBlendModePropName(prop) {
+  if (typeof prop !== 'string') return null;
+  let name;
+  try {
+    name = prop.trim().toLowerCase();
+  } catch {
+    return null;
+  }
+  return name === 'mix-blend-mode' || name === 'mixblendmode' ? 'mix-blend-mode' : null;
+}
+
+export function isValidSideTableMixBlendModeValue(prop, text) {
+  if (normalizeMixBlendModePropName(prop) === null) return false;
+  return isValidMixBlendMode(text);
+}
+
+/**
+ * CSS `isolation` keywords (`auto` initial, `isolate`). Stored as the canonical
+ * lowercase string: `air-input/hit-test.mjs` and `air-vnode/hit-test.mjs` read
+ * `style.isolation === 'isolate'` to form a stacking context, and the side-table
+ * `effective` map carries it under `'isolation'`. Never throws.
+ */
+export const ISOLATION_KEYWORDS = Object.freeze(['auto', 'isolate']);
+export const ISOLATION_INITIAL = 'auto';
+export const ISOLATION_PROPS = Object.freeze(['isolation']);
+
+const ISOLATION_KEYWORD_SET = new Set(ISOLATION_KEYWORDS);
+
+function normalizeIsolationToken(raw) {
+  const token = stripTrailingImportant(raw);
+  if (token === null) return null;
+  return ISOLATION_KEYWORD_SET.has(token) ? token : null;
+}
+
+export function parseIsolation(text) {
+  return normalizeIsolationToken(text);
+}
+
+export function serializeIsolation(value) {
+  return normalizeIsolationToken(value);
+}
+
+export function isValidIsolation(text) {
+  return normalizeIsolationToken(text) !== null;
+}
+
+function normalizeIsolationPropName(prop) {
+  if (typeof prop !== 'string') return null;
+  let name;
+  try {
+    name = prop.trim().toLowerCase();
+  } catch {
+    return null;
+  }
+  return name === 'isolation' ? 'isolation' : null;
+}
+
+export function isValidSideTableIsolationValue(prop, text) {
+  if (normalizeIsolationPropName(prop) === null) return false;
+  return isValidIsolation(text);
+}
+
+/**
+ * CSS `text-decoration` line subset supported by this side-table wave:
+ * `none` (alone) or a space-separated list of distinct `underline` / `line-through`
+ * keywords (at most 2, any input order, normalized to `underline line-through`
+ * order). `none` never combines with line keywords; duplicate keywords, style/color
+ * tokens and CSS-wide keywords fail closed to null. `parseTextDecoration` returns
+ * the pre-shaped decoration record `{ lines, style, color, thickness, offset }`
+ * that `render-plan.mjs` consumes via `normalizeTextDecoration(record)` (and
+ * unwraps via `textDecorationFromFields` on `source.textDecoration` when
+ * `lines.length > 0`); `color: null` = currentColor, `thickness` / `offset` = null
+ * for auto. `serializeTextDecoration` returns the canonical declaration string
+ * (`'none'`, `'underline'`, `'line-through'`, `'underline line-through'`), which
+ * `normalizeTextDecoration` also accepts verbatim from the side-table `effective`
+ * map under `'text-decoration'`. Never throws on hostile inputs.
+ */
+export const TEXT_DECORATION_LINE_KEYWORDS = Object.freeze(['underline', 'line-through']);
+export const TEXT_DECORATION_INITIAL = 'none';
+export const TEXT_DECORATION_PROPS = Object.freeze(['text-decoration']);
+
+function normalizeTextDecorationLines(raw) {
+  const token = stripTrailingImportant(raw);
+  if (token === null) return null;
+  const parts = token.split(/\s+/);
+  if (parts.length === 1 && parts[0] === 'none') return [];
+  if (parts.length < 1 || parts.length > 2) return null;
+  let hasUnderline = false;
+  let hasLineThrough = false;
+  for (const part of parts) {
+    if (part === 'underline' && !hasUnderline) hasUnderline = true;
+    else if (part === 'line-through' && !hasLineThrough) hasLineThrough = true;
+    else return null;
+  }
+  const lines = [];
+  if (hasUnderline) lines.push('underline');
+  if (hasLineThrough) lines.push('line-through');
+  return lines;
+}
+
+function parseTextDecorationRecordInput(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  try {
+    let isArr;
+    try { isArr = Array.isArray(raw.lines); } catch { return null; }
+    if (!isArr) return null;
+    const rawLines = raw.lines;
+    if (rawLines.length === 0) return [];
+    if (rawLines.length > 2) return null;
+    return normalizeTextDecorationLines(rawLines.join(' '));
+  } catch {
+    return null;
+  }
+}
+
+export function parseTextDecoration(text) {
+  const lines = normalizeTextDecorationLines(text);
+  if (lines === null) return null;
+  return {
+    lines: lines.slice(),
+    style: 'solid',
+    color: null,
+    thickness: null,
+    offset: null,
+  };
+}
+
+export function serializeTextDecoration(value) {
+  const lines = typeof value === 'string'
+    ? normalizeTextDecorationLines(value)
+    : parseTextDecorationRecordInput(value);
+  if (lines === null) return null;
+  return lines.length === 0 ? 'none' : lines.join(' ');
+}
+
+export function isValidTextDecoration(text) {
+  return normalizeTextDecorationLines(text) !== null;
+}
+
+function normalizeTextDecorationPropName(prop) {
+  if (typeof prop !== 'string') return null;
+  let name;
+  try {
+    name = prop.trim().toLowerCase();
+  } catch {
+    return null;
+  }
+  return name === 'text-decoration' || name === 'textdecoration' ? 'text-decoration' : null;
+}
+
+export function isValidSideTableTextDecorationValue(prop, text) {
+  if (normalizeTextDecorationPropName(prop) === null) return false;
+  return isValidTextDecoration(text);
+}
+
 const GRID_MATH_FUNCTIONS = new Set(['calc', 'clamp', 'min', 'max']);
 const GRID_IDENT_RE = /^-?[A-Za-z_][A-Za-z0-9_-]*$/;
 const GRID_RESERVED_IDENTS = new Set(['none', 'inherit', 'initial', 'unset', 'revert', 'revert-layer', 'default']);

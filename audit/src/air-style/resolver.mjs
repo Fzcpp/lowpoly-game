@@ -314,6 +314,9 @@ import {
   evaluateCalc,
   expandShorthand,
   isShorthand,
+  isValidIsolation,
+  isValidMixBlendMode,
+  isValidTextDecoration,
   normalizeGridLine,
   parseAlignmentKeyword,
   parseAnimationLonghands,
@@ -2288,6 +2291,9 @@ const SIDE_TABLE_CASCADE_PROPS = new Set([
   ...BOX_EXTRAS_PROPS,
   ...FLEX_CASCADE_PROPS,
   ...TABLE_STYLE_PROPS,
+  'mix-blend-mode',
+  'isolation',
+  'text-decoration',
 ]);
 
 function isSideTableCascadeProp(prop) {
@@ -2564,6 +2570,9 @@ function isValidSideTableValue(prop, value, filterOpts) {
   if (prop === 'text-fill-color') return low === 'currentcolor' || parseColor(text, filterOpts?.currentColor ?? null) !== null;
   if (prop === 'font-variant-numeric') return parseFontVariantNumeric(text) !== null;
   if (prop === 'font-style') return parseFontStyle(text) !== null;
+  if (prop === 'mix-blend-mode') return isValidMixBlendMode(text);
+  if (prop === 'isolation') return isValidIsolation(text);
+  if (prop === 'text-decoration') return isValidTextDecoration(text);
   if (prop === 'white-space') return WHITE_SPACE_KEYWORDS.has(low);
   if (prop === 'word-break') return WORD_BREAK_KEYWORDS.has(low);
   if (prop === 'overflow-wrap') return OVERFLOW_WRAP_KEYWORDS.has(low);
