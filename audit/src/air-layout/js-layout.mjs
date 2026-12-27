@@ -115,9 +115,10 @@
  * - 伪元素盒（`::before` / `::after`）：`layoutTree(root, { ..., getPseudoStyle?, getPseudoBox?, getPseudoContent? })`
  *   或独立入口 `layoutPseudos(root, options)`。回调签名为 `(originNode, pseudo)`，`pseudo` 固定为规范化
  *   `'::before'` / `'::after'`（查找辅助 `lookupPseudoBox(pseudos, node, pseudo)` 亦接受 `:before` / `before` /
- *   `:after` / `after`）。`getPseudoStyle` 返回伪元素 StyleRecord（air-contracts 80-word 记录）；`getPseudoBox`
+ *   `:after` / `after`）。`getPseudoStyle` 返回伪元素 StyleRecord（air-contracts 80-word 记录，
+ *   支持 `{buffer,f32,u32}` / TypedArray 视图 / 裸 ArrayBuffer 三种形态，非法记录按无伪盒降级不抛错）；`getPseudoBox`
  *   可返回 StyleRecord 或描述对象 `{ style|styleRecord|record, content?|text?, marginAuto?, skip? }`，
- *   两者都提供时 `getPseudoBox` 优先；`getPseudoContent` 返回 CSS `content` 值或原始文本：带引号字面量按
+ *   两者都提供时 `getPseudoBox` 优先且其非 null 返回对该伪元素权威（仅含 skip/enabled/content 的抑制描述亦不再回退）；`getPseudoContent` 返回 CSS `content` 值或原始文本：带引号字面量按
  *   CSS 字符串解码（反斜杠转义与 1–6 位十六进制转义、相邻字面量拼接），未加引号文本原样使用（`attr()` / `counter()` /
  *   `url()` 等 CSS 函数值不求值，由回调返回解析后的文本或带引号字面量），`'none'` / `'normal'` 或
  *   `{ skip: true }` / `{ enabled: false }` 表示不生成该伪元素；内容文本作为伪元素的子文本节点经
@@ -371,8 +372,20 @@ function normalizePseudoContentValue(value) {
 }
 
 function isStyleRecordLike(value) {
-  return !!value && typeof value === 'object'
-    && (value.f32 !== undefined || value.u32 !== undefined || value.buffer !== undefined);
+  if (!value || typeof value !== 'object') return false;
+  // style-contract resolveViews 支持的三种形态：ArrayBuffer 本体 / TypedArray 视图 /
+  // { buffer, f32, u32 } 包装对象；裸 ArrayBuffer 没有 .buffer/.f32/.u32 属性，
+  // 需显式接受（跨 realm 时 instanceof 可能失效，toString 兜底）。
+  if (value instanceof ArrayBuffer || Object.prototype.toString.call(value) === '[object ArrayBuffer]') return true;
+  if (ArrayBuffer.isView(value)) return true;
+  // 包装对象必须满足 contract 的真实结构：buffer 为 ArrayBuffer 且 f32/u32 缺一，
+  // 或 f32 与 u32 同为 TypedArray 视图；{ buffer: 123 } 等伪造对象在此被拒，
+  // 不再穿透到 readStyleSnapshot 抛出未捕获 TypeError。
+  const bufIsAB = value.buffer instanceof ArrayBuffer
+    || Object.prototype.toString.call(value.buffer) === '[object ArrayBuffer]';
+  if (bufIsAB && (!value.u32 || !value.f32)) return true;
+  return !!value.f32 && !!value.u32
+    && ArrayBuffer.isView(value.f32) && ArrayBuffer.isView(value.u32);
 }
 
 function unwrapPseudoStyleValue(value) {
@@ -387,39 +400,63 @@ function unwrapPseudoStyleValue(value) {
   return null;
 }
 
+function readPseudoDescriptorFields(descriptor) {
+  const out = { skipped: false, contentRaw: undefined, marginAuto: undefined, hasContent: false };
+  if (!descriptor || typeof descriptor !== 'object') return out;
+  try {
+    if (descriptor.skip === true || descriptor.enabled === false) out.skipped = true;
+    if (descriptor.content !== undefined) {
+      out.contentRaw = descriptor.content;
+      out.hasContent = true;
+    } else if (descriptor.text !== undefined) {
+      out.contentRaw = descriptor.text;
+      out.hasContent = true;
+    }
+    if (descriptor.marginAuto !== undefined) out.marginAuto = descriptor.marginAuto;
+  } catch (_descriptorError) {
+    // Malformed descriptor accessors are treated as absent.
+  }
+  return out;
+}
+
 function readPseudoSpec(env, origin, pseudo) {
   const state = { style: null, contentRaw: undefined, marginAuto: undefined, skipped: false };
-  const takeDescriptor = (descriptor) => {
-    if (!descriptor || typeof descriptor !== 'object') return;
-    try {
-      if (descriptor.skip === true || descriptor.enabled === false) state.skipped = true;
-      if (state.contentRaw === undefined) {
-        if (descriptor.content !== undefined) state.contentRaw = descriptor.content;
-        else if (descriptor.text !== undefined) state.contentRaw = descriptor.text;
-      }
-      if (state.marginAuto === undefined && descriptor.marginAuto !== undefined) state.marginAuto = descriptor.marginAuto;
-    } catch (_descriptorError) {
-      // Malformed descriptor accessors are treated as absent.
-    }
-  };
+  // getPseudoBox 返回非 null/undefined 即为该伪元素的权威结果：裸 StyleRecord、
+  // 带 style 的描述对象，或仅含 skip/enabled/content 的抑制/内容描述对象都不再
+  // 回退 getPseudoStyle；仅当其返回 null/undefined（或非对象垃圾值）时才回退。
+  let boxAuthoritative = false;
   if (typeof env.getPseudoBox === 'function') {
     let value = null;
     try { value = env.getPseudoBox(origin, pseudo); } catch (_pseudoBoxError) { value = null; }
-    let unwrapped = null;
-    try { unwrapped = unwrapPseudoStyleValue(value); } catch (_pseudoBoxUnwrapError) { unwrapped = null; }
-    if (unwrapped) {
-      state.style = unwrapped.style;
-      takeDescriptor(unwrapped.descriptor);
+    if (value != null) {
+      let recordLike = false;
+      try { recordLike = isStyleRecordLike(value); } catch (_recordCheckError) { recordLike = false; }
+      if (recordLike) {
+        state.style = value;
+        boxAuthoritative = true;
+      } else if (typeof value === 'object') {
+        boxAuthoritative = true;
+        const fields = readPseudoDescriptorFields(value);
+        if (fields.skipped) state.skipped = true;
+        if (fields.hasContent) state.contentRaw = fields.contentRaw;
+        if (fields.marginAuto !== undefined) state.marginAuto = fields.marginAuto;
+        let unwrapped = null;
+        try { unwrapped = unwrapPseudoStyleValue(value); } catch (_pseudoBoxUnwrapError) { unwrapped = null; }
+        if (unwrapped) state.style = unwrapped.style;
+      }
     }
   }
-  if (state.style == null && typeof env.getPseudoStyle === 'function') {
+  if (!boxAuthoritative && state.style == null && typeof env.getPseudoStyle === 'function') {
     let value = null;
     try { value = env.getPseudoStyle(origin, pseudo); } catch (_pseudoStyleError) { value = null; }
     let unwrapped = null;
     try { unwrapped = unwrapPseudoStyleValue(value); } catch (_pseudoStyleUnwrapError) { unwrapped = null; }
     if (unwrapped) {
       state.style = unwrapped.style;
-      takeDescriptor(unwrapped.descriptor);
+      const fields = readPseudoDescriptorFields(unwrapped.descriptor);
+      if (fields.skipped) state.skipped = true;
+      if (fields.hasContent && state.contentRaw === undefined) state.contentRaw = fields.contentRaw;
+      if (fields.marginAuto !== undefined && state.marginAuto === undefined) state.marginAuto = fields.marginAuto;
     }
   }
   if (state.skipped || state.style == null) return null;
@@ -431,7 +468,8 @@ function readPseudoSpec(env, origin, pseudo) {
   let content;
   try { content = normalizePseudoContentValue(state.contentRaw); } catch (_contentError) { content = { skip: false, text: '' }; }
   if (content.skip) return null;
-  const snap = getSnapshot(env, state.style);
+  let snap;
+  try { snap = getSnapshot(env, state.style); } catch (_snapshotError) { return null; }
   if (snap.display === DISPLAY.NONE) return null;
   return { style: state.style, text: content.text, marginAuto: state.marginAuto };
 }

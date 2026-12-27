@@ -429,6 +429,95 @@ test('getPseudoBox takes precedence over getPseudoStyle and falls back per pseud
   assert.equal(res.nodes.get(root).h, 20);
 });
 
+test('getPseudoBox suppression-only descriptors are authoritative and never fall back to getPseudoStyle', () => {
+  const suppressors = [
+    { skip: true },
+    { enabled: false },
+    { content: 'none' },
+    { content: 'normal' },
+  ];
+  for (const suppressor of suppressors) {
+    const root = el({ width: 300 }, []);
+    const fallbackRec = makeStyle({ display: 'block', width: 50, height: 10 });
+    const styleCalls = [];
+    const res = layout(root, {
+      viewport: VIEWPORT,
+      getPseudoBox: (n, p) => (n === root && p === '::before' ? suppressor : null),
+      getPseudoStyle: (n, p) => {
+        if (n === root) styleCalls.push(p);
+        return n === root ? fallbackRec : null;
+      },
+    });
+    assert.equal(pbox(res, root, '::before'), null, `suppressor ${JSON.stringify(suppressor)}`);
+    assert.equal(res.pseudos.has(root), true, `::after still generated for ${JSON.stringify(suppressor)}`);
+    assert.deepEqual(rect(pbox(res, root, '::after')), [0, 0, 50, 10]);
+    assert.deepEqual(styleCalls, ['::after'], 'getPseudoStyle is not consulted for the suppressed pseudo');
+    assert.equal(res.nodes.get(root).h, 10);
+  }
+});
+
+test('raw ArrayBuffer and TypedArray StyleRecords generate pseudo boxes', () => {
+  const root = el({ width: 300 }, []);
+  const rec = makeStyle({ display: 'block', width: 50, height: 10 });
+  const res = layout(root, {
+    viewport: VIEWPORT,
+    measureTextRun: charMeasurer(10, 20),
+    getPseudoStyle: (n, p) => (n === root && p === '::before' ? rec.buffer : null),
+    getPseudoContent: (n, p) => (n === root && p === '::before' ? 'X' : undefined),
+  });
+  const before = pbox(res, root, '::before');
+  assert.deepEqual(rect(before), [0, 0, 50, 10]);
+  assert.deepEqual(linesOf(before), [[0, 0, 10, 20]]);
+
+  const root2 = el({ width: 300 }, []);
+  const rec2 = makeStyle({ display: 'block', width: 50, height: 10 });
+  const res2 = layout(root2, {
+    viewport: VIEWPORT,
+    getPseudoBox: (n, p) => (n === root2 && p === '::before' ? { style: rec2.buffer, content: '' } : null),
+  });
+  assert.deepEqual(rect(pbox(res2, root2, '::before')), [0, 0, 50, 10]);
+
+  const root3 = el({ width: 300 }, []);
+  const rec3 = makeStyle({ display: 'block', width: 50, height: 10 });
+  const res3 = layout(root3, {
+    viewport: VIEWPORT,
+    getPseudoStyle: (n, p) => (n === root3 && p === '::before' ? new Uint32Array(rec3.buffer) : null),
+  });
+  assert.deepEqual(rect(pbox(res3, root3, '::before')), [0, 0, 50, 10]);
+});
+
+test('malformed pseudo style records degrade to no box instead of throwing out of layoutTree', () => {
+  const malformed = [
+    { buffer: 123 },
+    { u32: 'abc' },
+    { f32: {}, u32: {} },
+    { style: { buffer: 123 } },
+    { styleRecord: { u32: 'abc' } },
+  ];
+  for (const bad of malformed) {
+    const root = el({ width: 300 }, []);
+    let res;
+    assert.doesNotThrow(() => {
+      res = layout(root, {
+        viewport: VIEWPORT,
+        getPseudoStyle: (n, p) => (n === root && p === '::before' ? bad : null),
+      });
+    }, `malformed ${JSON.stringify(bad)}`);
+    assert.equal(pbox(res, root, '::before'), null, `malformed ${JSON.stringify(bad)}`);
+    assert.equal(res.pseudos.size, 0);
+    assert.equal(res.nodes.get(root).h, 0);
+  }
+
+  const root = el({ width: 300 }, []);
+  const res = layout(root, {
+    viewport: VIEWPORT,
+    getPseudoStyle: (n, p) => (n === root ? makeStyle({ display: 'block', width: 50, height: 10 }) : null),
+    getPseudoBox: (n, p) => (n === root && p === '::before' ? { buffer: 123 } : null),
+  });
+  assert.equal(pbox(res, root, '::before'), null, 'malformed getPseudoBox object is authoritative, no fallback');
+  assert.deepEqual(rect(pbox(res, root, '::after')), [0, 0, 50, 10]);
+});
+
 // ---------------------------------------------------------------------------
 // Clipping
 // ---------------------------------------------------------------------------
