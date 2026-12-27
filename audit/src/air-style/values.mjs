@@ -1167,7 +1167,12 @@ function expandTextStroke(value) {
     if (width !== null) return null;
     const len = parseLength(tok);
     if (!len || len.unit === 'auto' || len.unit === 'none' || len.unit === '%') return null;
-    if (len.unit !== 'calc' && !(len.value >= 0)) return null;
+    if (len.unit === 'calc') {
+      const check = checkMathExpression(len.expression);
+      if (!check.valid || check.provablyNegative) return null;
+    } else if (!(len.value >= 0)) {
+      return null;
+    }
     width = tok;
   }
   if (width === null && color === null) return null;

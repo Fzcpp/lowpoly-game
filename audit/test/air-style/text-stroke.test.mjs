@@ -323,6 +323,112 @@ test('resolveDirty style-only updates text-stroke and propagates to descendants'
   assert.equal(r.getBoxExtras(child), null);
 });
 
+test('expandShorthand rejects provably negative calc widths in text-stroke shorthand and resolver ignores them', () => {
+  assert.equal(expandShorthand('text-stroke', 'calc(2px - 5px) red'), null);
+  assert.equal(expandShorthand('text-stroke', 'calc(bogus) red'), null);
+  assert.deepEqual(expandShorthand('text-stroke', 'calc(1em + 2px) red'), {
+    'text-stroke-width': 'calc(1em + 2px)',
+    'text-stroke-color': 'red',
+  });
+  const node = el('span', { className: 'x' });
+  const { resolver } = resolveAll([
+    { selector: '.x', declarations: { textStroke: 'calc(2px - 5px) red' } },
+  ], [node]);
+  assert.equal(resolver.getBoxExtras(node), null);
+});
+
+test('text-stroke currentColor resolves against each child own color for implicit inheritance and explicit inherit', () => {
+  const parent = el('div', { className: 'p' });
+  const implicit = el('span', { className: 'implicit' });
+  const explicit = el('span', { className: 'explicit' });
+  const longhand = el('span', { className: 'longhand' });
+  append(parent, implicit);
+  append(parent, explicit);
+  append(parent, longhand);
+  const { resolver } = resolveAll([
+    { selector: '.p', declarations: { color: 'red', textStroke: '2px' } },
+    { selector: '.implicit', declarations: { color: 'blue' } },
+    { selector: '.explicit', declarations: { color: 'blue', textStroke: 'inherit' } },
+    { selector: '.longhand', declarations: { color: 'blue', textStrokeColor: 'inherit' } },
+  ], [parent]);
+  assert.deepEqual(resolver.getBoxExtras(parent).textStroke, { width: 2, color: RED });
+  assert.deepEqual(resolver.getBoxExtras(implicit).textStroke, { width: 2, color: BLUE });
+  assert.deepEqual(resolver.getBoxExtras(explicit).textStroke, { width: 2, color: BLUE });
+  assert.deepEqual(resolver.getBoxExtras(longhand).textStroke, { width: 2, color: BLUE });
+});
+
+test('explicit concrete text-stroke-color is inherited unchanged by implicit inheritance and inherit', () => {
+  const parent = el('div', { className: 'p' });
+  const implicit = el('span', { className: 'implicit' });
+  const explicit = el('span', { className: 'explicit' });
+  const longhand = el('span', { className: 'longhand' });
+  append(parent, implicit);
+  append(parent, explicit);
+  append(parent, longhand);
+  const { resolver } = resolveAll([
+    { selector: '.p', declarations: { color: 'red', textStroke: '2px #00ff00' } },
+    { selector: '.implicit', declarations: { color: 'blue' } },
+    { selector: '.explicit', declarations: { color: 'blue', textStroke: 'inherit' } },
+    { selector: '.longhand', declarations: { color: 'blue', textStrokeColor: 'inherit' } },
+  ], [parent]);
+  assert.deepEqual(resolver.getBoxExtras(implicit).textStroke, { width: 2, color: GREEN });
+  assert.deepEqual(resolver.getBoxExtras(explicit).textStroke, { width: 2, color: GREEN });
+  assert.deepEqual(resolver.getBoxExtras(longhand).textStroke, { width: 2, color: GREEN });
+});
+
+test('parent width-only text-stroke keeps color as currentColor resolved by each child for implicit and inherit', () => {
+  const parent = el('div', { className: 'p' });
+  const implicit = el('span', { className: 'implicit' });
+  const explicitWidth = el('span', { className: 'ew' });
+  const explicitAll = el('span', { className: 'ea' });
+  append(parent, implicit);
+  append(parent, explicitWidth);
+  append(parent, explicitAll);
+  const { resolver } = resolveAll([
+    { selector: '.p', declarations: { color: 'red', textStrokeWidth: '2px' } },
+    { selector: '.implicit', declarations: { color: 'blue' } },
+    { selector: '.ew', declarations: { color: 'blue', textStrokeWidth: 'inherit' } },
+    { selector: '.ea', declarations: { color: 'blue', textStroke: 'inherit' } },
+  ], [parent]);
+  assert.deepEqual(resolver.getBoxExtras(parent).textStroke, { width: 2, color: RED });
+  assert.deepEqual(resolver.getBoxExtras(implicit).textStroke, { width: 2, color: BLUE });
+  assert.deepEqual(resolver.getBoxExtras(explicitWidth).textStroke, { width: 2, color: BLUE });
+  assert.deepEqual(resolver.getBoxExtras(explicitAll).textStroke, { width: 2, color: BLUE });
+});
+
+test('text-stroke-width inherit keeps parent computed px width instead of re-resolving em or calc against child font-size', () => {
+  const emParent = el('div', { className: 'emp' });
+  const emImplicit = el('span', { className: 'i' });
+  const emExplicit = el('span', { className: 'e' });
+  const emShorthand = el('span', { className: 's' });
+  const emOwn = el('span', { className: 'o' });
+  append(emParent, emImplicit);
+  append(emParent, emExplicit);
+  append(emParent, emShorthand);
+  append(emParent, emOwn);
+  const calcParent = el('div', { className: 'cp' });
+  const calcImplicit = el('span', { className: 'i' });
+  const calcExplicit = el('span', { className: 'e' });
+  append(calcParent, calcImplicit);
+  append(calcParent, calcExplicit);
+  const { resolver } = resolveAll([
+    { selector: '.emp', declarations: { fontSize: '20px', textStrokeWidth: '0.1em' } },
+    { selector: '.i', declarations: { fontSize: '40px' } },
+    { selector: '.e', declarations: { fontSize: '40px', textStrokeWidth: 'inherit' } },
+    { selector: '.s', declarations: { fontSize: '40px', textStroke: 'inherit' } },
+    { selector: '.o', declarations: { fontSize: '40px', textStrokeWidth: '0.1em' } },
+    { selector: '.cp', declarations: { fontSize: '20px', textStrokeWidth: 'calc(1em + 2px)' } },
+  ], [emParent, calcParent]);
+  assert.deepEqual(resolver.getBoxExtras(emParent).textStroke, { width: 2, color: { r: 0, g: 0, b: 0, a: 1 } });
+  assert.equal(resolver.getBoxExtras(emImplicit).textStroke.width, 2);
+  assert.equal(resolver.getBoxExtras(emExplicit).textStroke.width, 2);
+  assert.equal(resolver.getBoxExtras(emShorthand).textStroke.width, 2);
+  assert.equal(resolver.getBoxExtras(emOwn).textStroke.width, 4);
+  assert.equal(resolver.getBoxExtras(calcParent).textStroke.width, 22);
+  assert.equal(resolver.getBoxExtras(calcImplicit).textStroke.width, 22);
+  assert.equal(resolver.getBoxExtras(calcExplicit).textStroke.width, 22);
+});
+
 test('shorthand resets omitted longhand and longhand initial keeps sibling value', () => {
   const resetByShorthand = el('span', { className: 'x' });
   const widthReset = el('span', { className: 'y' });

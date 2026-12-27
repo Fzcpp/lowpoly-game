@@ -1336,11 +1336,11 @@ function buildGridStyle(effective, declared, displayEnum, fontSize, rootFontSize
   };
 }
 
-function buildTextStroke(widthTouched, colorTouched, effective, parentEntry, fontSize, rootFontSize, viewport, color) {
+function buildTextStroke(widthTouched, colorTouched, widthInherited, effective, parentEntry, fontSize, rootFontSize, viewport, color) {
   const parentStroke = parentEntry ? parentEntry.textStroke : null;
   if (!widthTouched && !colorTouched && !parentStroke) return null;
   let width;
-  if (widthTouched) {
+  if (widthTouched && !widthInherited) {
     const raw = effective.get('text-stroke-width');
     if (raw === undefined) {
       width = 0;
@@ -1355,21 +1355,12 @@ function buildTextStroke(widthTouched, colorTouched, effective, parentEntry, fon
   } else {
     width = parentStroke ? parentStroke.width : 0;
   }
-  let strokeColor;
-  if (colorTouched) {
-    const raw = effective.get('text-stroke-color');
-    if (raw === undefined) {
-      strokeColor = { r: color.r, g: color.g, b: color.b, a: color.a };
-    } else {
-      const parsed = parseColor(raw, color);
-      if (parsed) strokeColor = parsed;
-      else if (parentStroke) strokeColor = { ...parentStroke.color };
-      else strokeColor = { r: color.r, g: color.g, b: color.b, a: color.a };
-    }
-  } else {
-    strokeColor = parentStroke
-      ? { ...parentStroke.color }
-      : { r: color.r, g: color.g, b: color.b, a: color.a };
+  let strokeColor = { r: color.r, g: color.g, b: color.b, a: color.a };
+  const rawColor = effective.get('text-stroke-color');
+  if (rawColor !== undefined) {
+    const parsed = parseColor(rawColor, color);
+    if (parsed) strokeColor = parsed;
+    else if (parentStroke) strokeColor = { ...parentStroke.color };
   }
   return { width, color: strokeColor };
 }
@@ -1652,6 +1643,7 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
 
   const effective = new Map();
   const initialSet = new Set();
+  const inheritedLonghands = new Set();
   for (const [p, info] of longhands) {
     const v = info.value;
     const lv = v.toLowerCase();
@@ -1660,6 +1652,7 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
       continue;
     }
     if (lv === 'inherit') {
+      inheritedLonghands.add(p);
       if (parentEntry) {
         const pv = parentEntry.effective.has(p) ? parentEntry.effective.get(p) : parentEntry.inheritedEffective.get(p);
         if (pv !== undefined) effective.set(p, pv);
@@ -1964,6 +1957,7 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
   const textStroke = buildTextStroke(
     declaredSideProps.has('text-stroke-width'),
     declaredSideProps.has('text-stroke-color'),
+    inheritedLonghands.has('text-stroke-width'),
     effective,
     parentEntry,
     fontSize,
