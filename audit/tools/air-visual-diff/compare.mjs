@@ -543,7 +543,10 @@ export function evaluateAirCapture(airCaptured) {
 
 /**
  * Full compare orchestration. Returns
- * `{ report, html, exitCode, outPaths, originalBytes, airBytes, overlayBytes }`.
+ * `{ report, html, exitCode, outPaths, originalBytes, airBytes, overlayBytes,
+ * sampleReport, sampleExitCode }` (additive M666 fields: the AIR runner
+ * report/exit code, `null`/`undefined` in offline or `--no-air` mode, so
+ * downstream gates can evaluate the full sample gate without re-reading).
  * Throws only on usage/config refusal (exit-2 class: unknown args aside —
  * refused/colliding output paths, input aliasing, missing/unreadable offline
  * inputs, invalid gameId, invalid numeric/mask/tolerance options), before
@@ -600,6 +603,8 @@ export async function runVisualDiffCompare(options = {}, deps = {}) {
   let airImage = null;
   let captureMeta = null;
   let airMeta = null;
+  let sampleReport = null;
+  let sampleExitCode;
 
   if (offline) {
     originalBytes = readInputPng(opts.originalPath, 'original');
@@ -682,6 +687,10 @@ export async function runVisualDiffCompare(options = {}, deps = {}) {
         screenshotPath: outPaths.airOutPath,
       }, deps);
       const evaluatedAir = evaluateAirCapture(airCaptured);
+      sampleReport = isObjectLike(airCaptured) && isObjectLike(airCaptured.report) ? airCaptured.report : null;
+      sampleExitCode = isObjectLike(airCaptured) && typeof airCaptured.exitCode === 'number'
+        ? airCaptured.exitCode
+        : undefined;
       airMeta = {
         mode: 'air-sample-runner',
         systemFonts: airSystemFonts,
@@ -769,6 +778,8 @@ export async function runVisualDiffCompare(options = {}, deps = {}) {
     originalBytes,
     airBytes,
     overlayBytes,
+    sampleReport,
+    sampleExitCode,
   };
 }
 

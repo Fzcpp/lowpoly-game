@@ -281,6 +281,9 @@ export function resolveMatrixOutputPaths(options = {}, plan = null) {
     reportPath: path.resolve(opts.matrixReportPath || path.join(outDir, 'matrix-report.json')),
     htmlPath: path.resolve(opts.matrixHtmlPath || path.join(outDir, 'matrix-report.html')),
     markdownPath: path.resolve(opts.matrixMarkdownPath || path.join(outDir, 'matrix-report.md')),
+    parityReportPath: path.resolve(opts.matrixParityReportPath || path.join(outDir, 'parity-report.json')),
+    parityMarkdownPath: path.resolve(opts.matrixParityMarkdownPath || path.join(outDir, 'parity-report.md')),
+    parityHtmlPath: path.resolve(opts.matrixParityHtmlPath || path.join(outDir, 'parity-report.html')),
     cells: cellPaths,
   };
 }
@@ -301,6 +304,11 @@ export function assertMatrixPathsAllowed(options = {}, matrixPaths = null) {
   assertVisualDiffPathAllowed(paths.reportPath, guardOptionsFor(opts));
   assertVisualDiffPathAllowed(paths.htmlPath, guardOptionsFor(opts));
   if (paths.markdownPath) assertVisualDiffPathAllowed(paths.markdownPath, guardOptionsFor(opts));
+  if (opts.parity === true) {
+    assertVisualDiffPathAllowed(paths.parityReportPath, guardOptionsFor(opts));
+    assertVisualDiffPathAllowed(paths.parityMarkdownPath, guardOptionsFor(opts));
+    assertVisualDiffPathAllowed(paths.parityHtmlPath, guardOptionsFor(opts));
+  }
 
   const seen = new Map();
   const claim = (name, target) => {
@@ -314,6 +322,11 @@ export function assertMatrixPathsAllowed(options = {}, matrixPaths = null) {
   claim('matrix-report', paths.reportPath);
   claim('matrix-html', paths.htmlPath);
   if (paths.markdownPath) claim('matrix-markdown', paths.markdownPath);
+  if (opts.parity === true) {
+    claim('parity-report', paths.parityReportPath);
+    claim('parity-markdown', paths.parityMarkdownPath);
+    claim('parity-html', paths.parityHtmlPath);
+  }
   for (const { cell, paths: cellPaths } of paths.cells) {
     const prefix = `${cell.gameId}/${cell.label}`;
     claim(`${prefix}/report`, cellPaths.reportPath);
@@ -727,18 +740,58 @@ export async function runVisualDiffMatrix(options = {}, deps = {}) {
     }
   }
 
+  // Opt-in parity fold (M666): AND the per-cell sample-gate verdicts
+  // (from the additive compare `sampleReport`/`sampleExitCode` fields)
+  // into the matrix verdict. Loaded dynamically so parity.mjs can import
+  // this module's builders without a static cycle. Without --parity the
+  // summary, artifacts, and exit code are exactly as before.
+  let parity = null;
+  if (opts.parity === true) {
+    const parityMod = await import('./parity.mjs');
+    parity = parityMod.buildParityFromMatrixResult({
+      cells: cellResults.map((result, i) => ({
+        gameId: plan[i].gameId, label: plan[i].label, viewport: plan[i].viewport, result,
+      })),
+    }, { thresholds: opts.thresholds, tolerance: opts.tolerance, tileSize: opts.tileSize, topRegions: opts.topRegions });
+    for (let i = 0; i < cellReports.length; i += 1) {
+      const entry = cellReports[i];
+      const row = parity.cells.find((r) => r.gameId === entry.gameId && (r.label || '') === (entry.label || ''));
+      if (row && !row.pass && isObjectLike(entry.report)) {
+        cellReports[i] = {
+          ...entry,
+          status: 'fail',
+          report: {
+            ...entry.report,
+            pass: false,
+            ok: false,
+            reasons: [...(Array.isArray(entry.report.reasons) ? entry.report.reasons : []), ...row.reasons],
+          },
+        };
+      }
+    }
+    var parityMarkdown = parityMod.buildParityMarkdownReport(parity);
+    var parityHtml = parityMod.buildParityHtmlReport(parity);
+  }
+
   const summary = buildMatrixSummary(cellReports);
+  if (parity) summary.parity = parity;
   const html = buildMatrixHtmlReport(summary);
   const markdown = buildMatrixMarkdownReport(summary);
   fs.mkdirSync(matrixPaths.outDir, { recursive: true });
   fs.writeFileSync(matrixPaths.reportPath, stableStringify(summary) + '\n');
   fs.writeFileSync(matrixPaths.htmlPath, html);
   if (matrixPaths.markdownPath) fs.writeFileSync(matrixPaths.markdownPath, markdown);
+  if (parity) {
+    fs.writeFileSync(matrixPaths.parityReportPath, stableStringify(parity) + '\n');
+    fs.writeFileSync(matrixPaths.parityMarkdownPath, parityMarkdown);
+    fs.writeFileSync(matrixPaths.parityHtmlPath, parityHtml);
+  }
 
   return {
     summary,
     html,
     markdown,
+    parity,
     exitCode: summary.pass ? 0 : 1,
     outPaths: matrixPaths,
     cells: cellResults.map((result, i) => ({
@@ -785,6 +838,10 @@ export function parseMatrixArgs(argv = process.argv.slice(2)) {
       case '--report': options.matrixReportPath = consume(); break;
       case '--html': options.matrixHtmlPath = consume(); break;
       case '--markdown': options.matrixMarkdownPath = consume(); break;
+      case '--parity': options.parity = true; break;
+      case '--parity-report': options.matrixParityReportPath = consume(); break;
+      case '--parity-markdown': options.matrixParityMarkdownPath = consume(); break;
+      case '--parity-html': options.matrixParityHtmlPath = consume(); break;
       case '--max-diff-pixels': (options.thresholds ??= {}).maxDiffPixels = consumeNumber(); break;
       case '--max-diff-ratio': (options.thresholds ??= {}).maxDiffRatio = consumeNumber(); break;
       case '--max-channel-diff': (options.thresholds ??= {}).maxChannelDiff = consumeNumber(); break;
@@ -841,6 +898,10 @@ export function formatMatrixHelp() {
     '  --report <file>          Matrix report JSON path (default: <out-dir>/matrix-report.json)',
     '  --html <file>            Matrix HTML summary path (default: <out-dir>/matrix-report.html)',
     '  --markdown <file>        Matrix Markdown summary path (default: <out-dir>/matrix-report.md)',
+    '  --parity                 Also gate every cell with the sample gate (visual AND sample must pass; writes parity-report.json/.md/.html)',
+    '  --parity-report <file>   Parity report JSON path (default: <out-dir>/parity-report.json)',
+    '  --parity-markdown <file> Parity Markdown path (default: <out-dir>/parity-report.md)',
+    '  --parity-html <file>     Parity HTML path (default: <out-dir>/parity-report.html)',
     '  --max-diff-pixels <n>    Threshold: max differing pixels per cell (default: 0 when thresholds given)',
     '  --max-diff-ratio <n>     Threshold: max diff ratio per cell (default: 0 when thresholds given)',
     '  --max-channel-diff <n>   Threshold: max channel delta per cell (default: 0 when thresholds given)',
@@ -905,6 +966,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === MODULE_PATH) {
         worstCell: result.summary.worstCell,
         totalHotspotTiles: result.summary.totalHotspotTiles,
         reasons: result.summary.reasons,
+        ...(result.parity ? { parityPass: result.parity.pass, parityCells: result.parity.cellCount, parityFailedCells: result.parity.failedCells, parityReportPath: result.outPaths.parityReportPath } : {}),
         reportPath: result.outPaths.reportPath,
         htmlPath: result.outPaths.htmlPath,
         markdownPath: result.outPaths.markdownPath,
