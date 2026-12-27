@@ -352,6 +352,11 @@ test('M708 2d context exposes roundRect/ellipse/createConicGradient (M694 F1)', 
 test('M708 save/restore restores drawing state, transform and line dash', () => {
   const { wx } = makeEnv();
   const ctx = wx.createOffscreenCanvas({ width: 8, height: 8 }).getContext('2d');
+  assert.equal(ctx.imageSmoothingEnabled, true);
+  assert.equal(ctx.imageSmoothingQuality, 'low');
+  assert.equal(ctx.filter, 'none');
+  assert.equal(ctx.fontStretch, 'normal');
+  assert.equal(ctx.letterSpacing, '0px');
   ctx.fillStyle = 'red';
   ctx.strokeStyle = 'blue';
   ctx.globalAlpha = 0.8;
@@ -370,6 +375,14 @@ test('M708 save/restore restores drawing state, transform and line dash', () => 
   ctx.textAlign = 'center';
   ctx.textBaseline = 'top';
   ctx.direction = 'rtl';
+  ctx.fontStretch = 'condensed';
+  ctx.fontVariantCaps = 'small-caps';
+  ctx.textRendering = 'optimizeLegibility';
+  ctx.letterSpacing = '2px';
+  ctx.wordSpacing = '3px';
+  ctx.imageSmoothingEnabled = false;
+  ctx.imageSmoothingQuality = 'high';
+  ctx.filter = 'blur(2px)';
   ctx.setLineDash([4, 2]);
   ctx.translate(10, 20);
   ctx.save();
@@ -391,6 +404,14 @@ test('M708 save/restore restores drawing state, transform and line dash', () => 
   ctx.textAlign = 'right';
   ctx.textBaseline = 'bottom';
   ctx.direction = 'ltr';
+  ctx.fontStretch = 'expanded';
+  ctx.fontVariantCaps = 'all-small-caps';
+  ctx.textRendering = 'geometricPrecision';
+  ctx.letterSpacing = '0px';
+  ctx.wordSpacing = '1px';
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'low';
+  ctx.filter = 'none';
   ctx.setLineDash([1]);
   ctx.translate(5, 5);
   ctx.rotate(Math.PI / 2);
@@ -414,6 +435,14 @@ test('M708 save/restore restores drawing state, transform and line dash', () => 
   assert.equal(ctx.textAlign, 'center');
   assert.equal(ctx.textBaseline, 'top');
   assert.equal(ctx.direction, 'rtl');
+  assert.equal(ctx.fontStretch, 'condensed');
+  assert.equal(ctx.fontVariantCaps, 'small-caps');
+  assert.equal(ctx.textRendering, 'optimizeLegibility');
+  assert.equal(ctx.letterSpacing, '2px');
+  assert.equal(ctx.wordSpacing, '3px');
+  assert.equal(ctx.imageSmoothingEnabled, false);
+  assert.equal(ctx.imageSmoothingQuality, 'high');
+  assert.equal(ctx.filter, 'blur(2px)');
   assert.deepEqual(ctx.getLineDash(), [4, 2]);
   const t = ctx.getTransform();
   assert.deepEqual([t.a, t.b, t.c, t.d, t.e, t.f], [1, 0, 0, 1, 10, 20]);
@@ -445,6 +474,12 @@ test('M708 save/restore nests in LIFO order and dash array is copied', () => {
   const leaked = ctx.getLineDash();
   leaked.push(5);
   assert.deepEqual(ctx.getLineDash(), [2, 2], 'getLineDash must return a copy');
+  ctx.setLineDash(Float32Array.from([5, 6]));
+  assert.deepEqual(ctx.getLineDash(), [5, 6], 'iterable dash input is copied to a plain array');
+  ctx.setLineDash([3, Infinity]);
+  assert.deepEqual(ctx.getLineDash(), [5, 6], 'non-finite dash entries are ignored');
+  ctx.setLineDash(null);
+  assert.deepEqual(ctx.getLineDash(), [5, 6], 'null dash input is ignored');
 });
 
 test('M708 transform accumulates post-multiplied; set/reset/get round-trips', () => {
@@ -466,6 +501,16 @@ test('M708 transform accumulates post-multiplied; set/reset/get round-trips', ()
   ctx.rotate(Math.PI / 2);
   assert.ok(Math.abs(ctx.getTransform().a) < 1e-9);
   assert.ok(Math.abs(ctx.getTransform().b - 1) < 1e-9);
+  // 非有限参数按 Canvas 规范忽略，不污染矩阵。
+  ctx.setTransform(1, 0, 0, 1, 3, 4);
+  ctx.translate(Infinity, 0);
+  ctx.scale(NaN, 2);
+  ctx.rotate(NaN);
+  ctx.transform(1, 0, 0, 1, Infinity, 0);
+  ctx.setTransform(1, 0, 0, 1, NaN, 0);
+  ctx.setTransform({ a: 1, b: 0, c: 0, d: 1, e: Infinity, f: 0 });
+  const kept = ctx.getTransform();
+  assert.deepEqual([kept.a, kept.b, kept.c, kept.d, kept.e, kept.f], [1, 0, 0, 1, 3, 4]);
 });
 
 test('invalid system info is rejected at construction', () => {

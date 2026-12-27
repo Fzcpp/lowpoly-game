@@ -828,10 +828,25 @@ export function createWxEnv(options = {}) {
     ctx.textAlign = 'start';
     ctx.textBaseline = 'alphabetic';
     ctx.direction = 'ltr';
+    ctx.fontStretch = 'normal';
+    ctx.fontVariantCaps = 'normal';
+    ctx.textRendering = 'auto';
+    ctx.letterSpacing = '0px';
+    ctx.wordSpacing = '0px';
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'low';
+    ctx.filter = 'none';
     // 真 save/restore 状态栈：快照全部可写绘制状态（含本 shim 的 fontSize）、
     // 当前变换矩阵与虚线列（拷贝语义），restore 按栈序还原；栈空时 restore 为 no-op
     // （与浏览器语义一致）。变换矩阵以 6 元数组 [a,b,c,d,e,f] 存取。
-    const STATE_KEYS = ['fontSize', 'font', 'fillStyle', 'strokeStyle', 'lineWidth', 'globalAlpha', 'globalCompositeOperation', 'lineCap', 'lineJoin', 'miterLimit', 'lineDashOffset', 'shadowBlur', 'shadowColor', 'shadowOffsetX', 'shadowOffsetY', 'fontKerning', 'textAlign', 'textBaseline', 'direction'];
+    const STATE_KEYS = [
+      'fontSize', 'font', 'fillStyle', 'strokeStyle', 'lineWidth', 'globalAlpha',
+      'globalCompositeOperation', 'lineCap', 'lineJoin', 'miterLimit', 'lineDashOffset',
+      'shadowBlur', 'shadowColor', 'shadowOffsetX', 'shadowOffsetY', 'fontKerning',
+      'textAlign', 'textBaseline', 'direction', 'fontStretch', 'fontVariantCaps',
+      'textRendering', 'letterSpacing', 'wordSpacing', 'imageSmoothingEnabled',
+      'imageSmoothingQuality', 'filter',
+    ];
     let _transform = [1, 0, 0, 1, 0, 0];
     let _lineDash = [];
     const _stateStack = [];
@@ -856,34 +871,49 @@ export function createWxEnv(options = {}) {
       m[0] * n[4] + m[2] * n[5] + m[4],
       m[1] * n[4] + m[3] * n[5] + m[5],
     ];
+    const finiteNumbers = (...values) => values.map((v) => Number(v)).every((v) => Number.isFinite(v));
     const makeDOMMatrixLike = (m) => ({
       a: m[0], b: m[1], c: m[2], d: m[3], e: m[4], f: m[5],
       toString() { return `matrix(${m[0]}, ${m[1]}, ${m[2]}, ${m[3]}, ${m[4]}, ${m[5]})`; },
     });
-    ctx.translate = (x, y) => { _transform = multiplyMatrix(_transform, [1, 0, 0, 1, Number(x) || 0, Number(y) || 0]); };
+    ctx.translate = (x, y) => {
+      if (!finiteNumbers(x, y)) return;
+      _transform = multiplyMatrix(_transform, [1, 0, 0, 1, Number(x), Number(y)]);
+    };
     ctx.rotate = (angle) => {
-      const t = Number(angle) || 0;
+      if (!finiteNumbers(angle)) return;
+      const t = Number(angle);
       const cos = Math.cos(t);
       const sin = Math.sin(t);
       _transform = multiplyMatrix(_transform, [cos, sin, -sin, cos, 0, 0]);
     };
-    ctx.scale = (x, y) => { _transform = multiplyMatrix(_transform, [Number(x) || 0, 0, 0, Number(y) || 0, 0, 0]); };
+    ctx.scale = (x, y) => {
+      if (!finiteNumbers(x, y)) return;
+      _transform = multiplyMatrix(_transform, [Number(x), 0, 0, Number(y), 0, 0]);
+    };
     ctx.transform = (a, b, c, d, e, f) => {
-      _transform = multiplyMatrix(_transform, [Number(a) || 0, Number(b) || 0, Number(c) || 0, Number(d) || 0, Number(e) || 0, Number(f) || 0]);
+      if (!finiteNumbers(a, b, c, d, e, f)) return;
+      _transform = multiplyMatrix(_transform, [Number(a), Number(b), Number(c), Number(d), Number(e), Number(f)]);
     };
     ctx.setTransform = (...args) => {
       let m = null;
-      if (args.length === 6) {
-        m = args.map((v) => Number(v) || 0);
+      if (args.length === 6 && finiteNumbers(...args)) {
+        m = args.map(Number);
       } else if (args.length === 1 && args[0] && typeof args[0] === 'object') {
-        const cand = [args[0].a, args[0].b, args[0].c, args[0].d, args[0].e, args[0].f].map((v) => Number(v));
-        if (cand.every((v) => Number.isFinite(v))) m = cand;
+        const cand = [args[0].a, args[0].b, args[0].c, args[0].d, args[0].e, args[0].f];
+        if (finiteNumbers(...cand)) m = cand.map(Number);
       }
       if (m) _transform = m;
     };
     ctx.resetTransform = () => { _transform = [1, 0, 0, 1, 0, 0]; };
     ctx.getTransform = () => makeDOMMatrixLike(_transform);
-    ctx.setLineDash = (segments) => { if (Array.isArray(segments)) _lineDash = segments.slice(); };
+    ctx.setLineDash = (segments) => {
+      if (segments === null || segments === undefined || typeof segments === 'string') return;
+      if (typeof segments[Symbol.iterator] !== 'function') return;
+      const next = Array.from(segments, (v) => Number(v));
+      if (!next.every((v) => Number.isFinite(v))) return;
+      _lineDash = next;
+    };
     ctx.getLineDash = () => _lineDash.slice();
     const noop = () => undefined;
     for (const m of ['fillRect', 'strokeRect', 'clearRect', 'fillText', 'strokeText', 'beginPath', 'moveTo', 'lineTo', 'closePath', 'stroke', 'fill', 'rect', 'roundRect', 'ellipse', 'arc', 'bezierCurveTo', 'quadraticCurveTo', 'drawImage', 'clip']) {
