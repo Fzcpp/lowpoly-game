@@ -189,10 +189,14 @@
  *     render from the presence of SVG entries in `resourceMap`.
  *   - Frame gating: while any document image load or SVG ensure is in flight, `render()`
  *     returns `{ rendered: false, pending: true, reason: 'images-pending' }` without calling
- *     the assembly (matching the assembly's own pending-resource gate); once settled it marks
- *     a media-ready overlay dirty and renders with the resource map populated. Failures are
- *     counted in diagnostics (`imageResources.docImages.failed` / `imageResources.svg.error`)
- *     without failing the page.
+ *     the assembly (matching the assembly's own pending-resource gate) and without draining
+ *     the game frame queue, so queued game rAF callbacks stay pending for the first presented
+ *     frame instead of painting over the shared buffer with no overlay redraw (M669: in
+ *     `webgl2-3d` the game pass clears the shared default framebuffer, so a gated tick that
+ *     still ran the game loop left a 3D-only capture with the DOM menu overlay missing);
+ *     once settled it marks a media-ready overlay dirty and renders with the resource map
+ *     populated. Failures are counted in diagnostics
+ *     (`imageResources.docImages.failed` / `imageResources.svg.error`) without failing the page.
  *
  * Viewport and resize: explicit plain-object viewports are passed to the assembly as a live
  * getter so runtime, renderer and layout track `boot.viewport`; on host resize the screen
@@ -2699,13 +2703,18 @@ export function createAirGameBoot(input = {}) {
     const ts = tickClock(timestamp);
     renderCalls += 1;
     const frameIndex = renderCalls;
-    const drain = gameFrameQueue ? gameFrameQueue.drain(ts) : { invoked: 0, errors: 0 };
+    let drain = { invoked: 0, errors: 0 };
     let uploadResult = null;
     try {
       syncLiveDocument();
-      if (cfg.mode === 'auto') syncAutoMode();
       refreshMediaResources();
       if (currentMediaPending() > 0) {
+        // M669: hold queued game rAF callbacks while media is pending. Draining first
+        // lets a shared-context game pass clear/repaint the default framebuffer on a
+        // tick that never redraws the AIR1 overlay, leaving 3D-only captures (the
+        // boxhead menu overlay vanished under its Three.js scene). Callbacks stay in
+        // the queue and run on the first presented frame after the gate opens.
+        drain = { invoked: 0, errors: 0 };
         stats.mediaGatedFrames += 1;
         lastMediaSnapshot = buildMediaSnapshot();
         boot.imageResources = lastMediaSnapshot;
@@ -2729,6 +2738,14 @@ export function createAirGameBoot(input = {}) {
         mediaReadyDirty = false;
         markOverlayDirty('media-ready');
       }
+      // M669: the game frame queue drains only on presented ticks (after the media
+      // gate above), so a clearing shared-context game pass is always followed by
+      // the AIR1 overlay redraw in the same tick. Mode detection runs after the
+      // drain (pre-M669 order): callbacks that create the first canvas/context
+      // switch the pipeline for this same tick.
+      drain = gameFrameQueue ? gameFrameQueue.drain(ts) : { invoked: 0, errors: 0 };
+      if (cfg.mode === 'auto') syncAutoMode();
+      syncLiveDocument();
       if (resolvedMode === 'canvas2d') uploadResult = uploadMainCanvas();
       const uploaded = !!(uploadResult && uploadResult.uploaded === true);
       const gameRan = drain.invoked > 0;
