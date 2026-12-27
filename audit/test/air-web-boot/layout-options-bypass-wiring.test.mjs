@@ -89,6 +89,15 @@ test('M926 boot wrapper forwards computed vertical-align and flex order into the
   const ib = findByClass(va.asmDoc.documentElement, 'ib');
   assert.equal(va.res.nodes.get(ib).y, 10, 'baseline dy forwarded on the boot path');
 
+  // r1 P2: a declared length forwards verbatim so the engine maps it to
+  // baseline; dropping it would collapse to the undeclared y=0 top alignment.
+  const len = bootLayout('<html><body><div class="wrap">hi<span class="ib"></span></div></body></html>', [
+    decls('.wrap', [['width', '800px']]),
+    decls('.ib', [['display', 'inline-block'], ['width', '30px'], ['height', '10px'], ['vertical-align', '2em']], 1),
+  ]);
+  const lenIb = findByClass(len.asmDoc.documentElement, 'ib');
+  assert.equal(len.res.nodes.get(lenIb).y, 10, 'vertical-align: 2em dy forwarded on the boot path (engine maps to baseline)');
+
   const fx = bootLayout('<html><body><div class="fx"><div class="a"></div><div class="b"></div></div></body></html>', [
     decls('.fx', [['display', 'flex'], ['width', '200px'], ['height', '100px']]),
     decls('.a', [['width', '40px'], ['height', '10px'], ['order', '2'], ['align-self', 'flex-end']], 1),

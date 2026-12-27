@@ -859,10 +859,14 @@ export function createResolverLayoutHooks(resolver, options = {}) {
     if (keyword === undefined) return undefined;
     if (CSS_WIDE_KEYWORDS.has(keyword)) return undefined;
     if (keyword.startsWith('var(') || keyword.startsWith('calc(')) return undefined;
-    // Length/percentage values are valid `vertical-align` grammar; the
-    // engine maps anything outside its keyword set to baseline, so only
-    // the five keywords are forwarded verbatim here.
     if (VERTICAL_ALIGN_KEYWORDS.has(keyword)) return keyword;
+    // Length/percentage values are valid `vertical-align` grammar (e.g.
+    // `2em`, `10%`): forward them verbatim so the engine's
+    // `normalizeVerticalAlignValue` maps them to baseline — a declared
+    // length must align like baseline, not collapse to the undeclared
+    // zero-offset top alignment. Bare `0` is a valid unitless length.
+    if (/^[+-]?(?:\d+\.?\d*|\.\d+)(?:px|em|rem|ex|ch|vw|vh|vmin|vmax|cm|mm|q|in|pt|pc|%)$/.test(keyword)) return keyword;
+    if (/^[+-]?0+(?:\.0*)?$/.test(keyword)) return keyword;
     return undefined;
   }
 

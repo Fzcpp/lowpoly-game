@@ -190,7 +190,7 @@ test('M926 aspect-ratio: purpose-built resolver accessor wins; throwing accessor
 // getVerticalAlign: effective-record channel
 // ---------------------------------------------------------------------------
 
-test('M926 vertical-align hook forwards keywords and drops non-keywords', () => {
+test('M926 vertical-align hook forwards keywords and lengths/percentages, drops non-keywords', () => {
   const { doc, hooks } = setup(
     '<div><span class="vb">a</span><span class="vt">b</span><span style="vertical-align: MIDDLE">c</span><span>d</span></div>',
     [
@@ -214,11 +214,20 @@ test('M926 vertical-align hook forwards keywords and drops non-keywords', () => 
   assert.equal(hooks.getVerticalAlign(null, VP), undefined);
 
   const node = { nodeType: 1, tagName: 'SPAN' };
-  for (const raw of ['inherit', 'var(--va)', '10%', '2em', 'banana', '']) {
+  for (const raw of ['inherit', 'var(--va)', 'banana', '']) {
     const hostile = createResolverLayoutHooks({
       _lookupSideEntry: () => ({ effective: new Map([['vertical-align', raw]]) }),
     }, { viewport: VP });
     assert.equal(hostile.getVerticalAlign(node, VP), undefined, `${JSON.stringify(raw)} yields no declaration`);
+  }
+  // Length/percentage declarations forward verbatim so the engine's
+  // normalizeVerticalAlignValue maps them to baseline (a declared length
+  // must not collapse to the undeclared zero-offset top alignment).
+  for (const raw of ['2em', '10%', '-3px', '0', '0.5rem']) {
+    const lengthForm = createResolverLayoutHooks({
+      _lookupSideEntry: () => ({ effective: new Map([['vertical-align', raw]]) }),
+    }, { viewport: VP });
+    assert.equal(lengthForm.getVerticalAlign(node, VP), raw, `${JSON.stringify(raw)} forwards verbatim`);
   }
 });
 
@@ -236,6 +245,23 @@ test('M926 vertical-align baseline reaches js-layout: inline-block aligns its bo
   assert.ok(box, 'inline-block box exists');
   assert.equal(box.h, 10);
   assert.equal(box.y, 10, 'explicit baseline: y = lineHeight(20) - boxHeight(10)');
+});
+
+test('M926 vertical-align length declaration reaches js-layout as baseline (review r1 P2)', () => {
+  const { doc, resolver, hooks } = setup('<div class="wrap">hi<span class="ib"></span></div>', [
+    decls({ selector: '.wrap', declarations: [['width', '800px']] }),
+    decls({
+      selector: '.ib',
+      declarations: [['display', 'inline-block'], ['width', '30px'], ['height', '10px'], ['vertical-align', '2em']],
+    }, 1),
+  ]);
+  const ib = findByClass(doc.documentElement, 'ib');
+  assert.equal(hooks.getVerticalAlign(ib, VP), '2em', 'declared length forwards verbatim instead of dropping');
+  const res = layoutWithHooks(doc, resolver, hooks);
+  const box = res.nodes.get(ib);
+  assert.ok(box, 'inline-block box exists');
+  assert.equal(box.h, 10);
+  assert.equal(box.y, 10, 'engine maps the declared length to baseline: y = lineHeight(20) - boxHeight(10), not the undeclared y=0');
 });
 
 // ---------------------------------------------------------------------------
