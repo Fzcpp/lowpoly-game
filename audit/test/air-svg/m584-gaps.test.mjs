@@ -20,11 +20,11 @@ test('M584: data:image CSS url() survives in inline style, paint attr and style 
       + '</svg>',
   );
   const out = serializeSvgNode(svg);
-  // Real-vnode path: air-vnode parseCssText splits inline style on every
-  // semicolon, so the ;base64 tail never reaches the serializer. The paint
-  // attribute and style-element carriers must survive in full, and the
-  // inline declaration must not emit a truncated url( token.
-  assert.equal((out.match(/data:image\/png;base64,iVBORw0KGgo=/g) || []).length, 2);
+  // Real-vnode path: air-vnode now splits style text paren-aware
+  // (splitTopLevelSemicolons), so both inline data URLs survive in full
+  // alongside the paint attribute and style-element carriers (4 total);
+  // the inline declarations must not emit a truncated url( token.
+  assert.equal((out.match(/data:image\/png;base64,iVBORw0KGgo=/g) || []).length, 4);
   assert.doesNotMatch(out, /url\(https|evil\.example/);
   assert.doesNotMatch(out, /url\(data:image\/png"/);
   const duck = {
@@ -253,9 +253,9 @@ test('M584: 1200 distinct raster sizes stay linear and markDirty by descendant c
   }
   const elapsed = Date.now() - started;
   assert.equal(calls.length, 1200);
-  assert.equal(cache.size(), 1200);
+  assert.equal(cache.size(), 512);
   assert.ok(elapsed < 8000, '1200 sizes took ' + elapsed + 'ms');
-  assert.equal(cache.markDirty(svg.childNodes[0]), 1200);
+  assert.equal(cache.markDirty(svg.childNodes[0]), 512);
   assert.equal(cache.size(), 0);
 });
 
@@ -315,4 +315,131 @@ test('M584: registry outer-only refresh does not stale an in-flight nested svg d
   assert.equal(registry.get(inner).status, 'ready');
   assert.equal(registry.resourceMap.has(registry.get(inner).key), true);
   assert.equal(registry.refresh().unchanged, 2);
+});
+
+test('M600: registry refresh detects silent duck-node inline style mutations', () => {
+  function duckEl(tag, attrs, kids, style) {
+    return {
+      nodeType: 1,
+      tagName: tag,
+      _tagLower: tag.toLowerCase(),
+      _attrs: new Map(Object.entries(attrs || {})),
+      childNodes: kids || [],
+      style: style || {},
+      parentNode: null,
+    };
+  }
+  function link(root) {
+    const walk = (n, p) => {
+      n.parentNode = p;
+      (n.childNodes || []).forEach((c) => walk(c, n));
+    };
+    walk(root, null);
+    return root;
+  }
+  const rect = duckEl('rect', { width: '2', height: '2' }, [], { fill: 'red' });
+  const svg = duckEl('svg', { viewBox: '0 0 24 24' }, [rect], {});
+  const root = link(duckEl('div', {}, [svg], {}));
+  const fake = fakeDecoder();
+  const registry = createSvgResourceRegistry({ doc: root, decodeImage: fake.decodeImage });
+  assert.equal(registry.get(svg).version, 1);
+  rect.style.fill = 'blue';
+  let summary = registry.refresh();
+  assert.equal(summary.changed, 1);
+  assert.equal(summary.unchanged, 0);
+  assert.equal(registry.get(svg).version, 2);
+  rect.style = { cssText: 'fill: green' };
+  summary = registry.refresh();
+  assert.equal(summary.changed, 1);
+  assert.equal(registry.get(svg).version, 3);
+  rect.style.cssText = 'fill: yellow';
+  summary = registry.refresh();
+  assert.equal(summary.changed, 1);
+  assert.equal(registry.get(svg).version, 4);
+  summary = registry.refresh();
+  assert.equal(summary.unchanged, 1);
+  assert.equal(registry.get(svg).version, 4);
+  registry.dispose();
+  registry.dispose();
+});
+
+test('M600: raster cache is bounded by default and honors maxEntries', async () => {
+  const doc = makeDoc();
+  const svg = parseSvg(doc, '<svg viewBox="0 0 24 24"><rect width="2" height="2"/></svg>');
+  const fake = fakeDecoder();
+  const cache = createSvgRasterCache({ decodeImage: fake.decodeImage });
+  assert.equal(cache.maxEntries, 512);
+  for (let i = 1; i <= 600; i += 1) {
+    await cache.rasterize(svg, { width: i, height: i });
+  }
+  assert.equal(cache.size(), 512);
+  assert.equal(cache.has(svg), true);
+  const small = createSvgRasterCache({ decodeImage: fake.decodeImage, maxEntries: 3 });
+  assert.equal(small.maxEntries, 3);
+  await small.rasterize(svg, { width: 1, height: 1 });
+  await small.rasterize(svg, { width: 2, height: 2 });
+  await small.rasterize(svg, { width: 3, height: 3 });
+  await small.rasterize(svg, { width: 4, height: 4 });
+  assert.equal(small.size(), 3);
+  const again = await small.rasterize(svg, { width: 1, height: 1 });
+  assert.equal(again.width, 1);
+  assert.equal(small.size(), 3);
+  const open = createSvgRasterCache({ decodeImage: fake.decodeImage, maxEntries: Infinity });
+  assert.equal(open.maxEntries, Infinity);
+  for (let i = 1; i <= 10; i += 1) {
+    await open.rasterize(svg, { width: i, height: i });
+  }
+  assert.equal(open.size(), 10);
+  assert.throws(
+    () => createSvgRasterCache({ decodeImage: fake.decodeImage, maxEntries: 0 }),
+    /maxEntries/,
+  );
+  assert.throws(
+    () => createSvgRasterCache({ decodeImage: fake.decodeImage, maxEntries: -1 }),
+    /maxEntries/,
+  );
+  assert.throws(
+    () => createSvgRasterCache({ decodeImage: fake.decodeImage, maxEntries: 2.5 }),
+    /maxEntries/,
+  );
+  assert.throws(
+    () => createSvgRasterCache({ decodeImage: fake.decodeImage, maxEntries: '3' }),
+    /maxEntries/,
+  );
+  const nullOpt = createSvgRasterCache({ decodeImage: fake.decodeImage, maxEntries: null });
+  assert.equal(nullOpt.maxEntries, 512);
+});
+
+test('M600: relative authored sizes are preserved by serializer and raster falls back to viewBox', async () => {
+  const doc = makeDoc();
+  for (const w of ['100%', '2em', '10vw']) {
+    const svg = parseSvg(doc, '<svg width="' + w + '" viewBox="0 0 24 12"><rect width="2" height="2"/></svg>');
+    const out = serializeSvgNode(svg);
+    assert.match(out, new RegExp('width="' + w.replace('%', '\\%') + '"'));
+    const fake = fakeDecoder();
+    const cache = createSvgRasterCache({ decodeImage: fake.decodeImage });
+    const res = await cache.rasterize(svg);
+    assert.equal(res.width, 24);
+    assert.equal(res.height, 12);
+    assert.deepEqual(fake.requests[0], { width: 24, height: 12, dpr: 1 });
+  }
+  const noView = parseSvg(doc, '<svg width="100%" height="50%"><rect width="2" height="2"/></svg>');
+  const fake2 = fakeDecoder();
+  const cache2 = createSvgRasterCache({ decodeImage: fake2.decodeImage });
+  await assert.rejects(cache2.rasterize(noView), (err) => err.code === 'BAD_DIMENSIONS');
+  const scaled = await cache2.rasterize(noView, { width: 48, height: 24 });
+  assert.equal(scaled.width, 48);
+  assert.equal(scaled.height, 24);
+});
+
+test('M600: index re-exports registry factory, error and signature helpers', async () => {
+  const idx = await import('../../src/air-svg/index.mjs');
+  assert.equal(typeof idx.createSvgResourceRegistry, 'function');
+  assert.equal(typeof idx.SvgRegistryError, 'function');
+  assert.equal(typeof idx.rootEffectiveColor, 'function');
+  assert.equal(typeof idx.resolvedStyleSignature, 'function');
+  const direct = await import('../../src/air-svg/registry.mjs');
+  assert.equal(idx.createSvgResourceRegistry, direct.createSvgResourceRegistry);
+  assert.equal(idx.SvgRegistryError, direct.SvgRegistryError);
+  assert.equal(idx.rootEffectiveColor.length >= 1, true);
 });

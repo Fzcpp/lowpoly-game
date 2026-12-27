@@ -265,6 +265,30 @@ function styleSignatureFor(node, resolveStyle) {
   }
 }
 
+function inlineStyleSignatureOf(node) {
+  const style = node && node.style;
+  if (typeof style === 'string') return style ? `;${style}` : '';
+  if (!style || typeof style !== 'object') return '';
+  if (typeof style.cssText === 'string' && style.cssText) return `;${style.cssText}`;
+  let parts = '';
+  try {
+    for (const key of Object.keys(style)) {
+      if (key === 'cssText' || key === 'length') continue;
+      const val = style[key];
+      if (val === null || val === undefined || typeof val === 'function') continue;
+      if (typeof val === 'object') {
+        if (typeof val.value === 'string' && val.value) {
+          parts += `;${String(key)}=${val.value}${val.important === true ? '!important' : ''}`;
+        }
+        continue;
+      }
+      const text = String(val).trim();
+      if (text) parts += `;${String(key)}=${text}`;
+    }
+  } catch { return ';?style'; }
+  return parts;
+}
+
 function signatureOf(root, resolveStyle) {
   if (!root || typeof root !== 'object') return '?';
   let out = '';
@@ -310,6 +334,7 @@ function signatureOf(root, resolveStyle) {
       }
       parts.sort();
       out += `<${tagLowerOf(node)}[${parts.join('\u0001')}]`;
+      out += inlineStyleSignatureOf(node);
       const styleSig = styleSignatureFor(node, resolveStyle);
       if (styleSig) out += `{${styleSig}}`;
       const kids = childrenOf(node);

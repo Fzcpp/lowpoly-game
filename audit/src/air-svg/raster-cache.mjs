@@ -24,12 +24,22 @@
  * raw other dimension; the scaled dimension is rounded to an integer
  * logical size.
  *
+ * Entries are bounded by `maxEntries` (default 512, `Infinity` for
+ * unbounded legacy behavior): before inserting a new entry, settled
+ * (successfully decoded) entries are evicted least-recently-inserted first;
+ * in-flight entries are never evicted, so a burst of concurrent decodes may
+ * exceed the bound until they settle, and an evicted entry simply re-decodes
+ * on next request. Eviction keeps the default-mode `markDirty` walk and
+ * `has()`/`size()` accounting consistent for every linked node.
+ *
  * Pure JS: no host builtin imports, no host globals, no DOM access.
  */
 
 import { serializeSvgNode, svgToDataUrl } from './serialize.mjs';
 
 const DEFAULT_DPR = 1;
+const DEFAULT_MAX_ENTRIES = 512;
+const INFINITE_SENTINEL = Symbol('airSvgRasterInfinite');
 const MAX_DIM = 8192;
 
 export class SvgRasterError extends Error {
@@ -147,7 +157,7 @@ function deriveRasterSize(node, width, height) {
 }
 
 /**
- * @param {{decodeImage: (src: string, request: {width: number, height: number, dpr: number}) => Promise<{image: *, width: number, height: number}>}} options
+ * @param {{decodeImage: (src: string, request: {width: number, height: number, dpr: number}) => Promise<{image: *, width: number, height: number}>, maxEntries?: number}} options
  *   decodeImage receives the data URL produced by svgToDataUrl plus the
  *   requested raster bitmap size in device pixels (logical size * dpr; the
  *   same size is baked into the serialized SVG root width/height). It must
@@ -157,6 +167,15 @@ function deriveRasterSize(node, width, height) {
  *   (physical pixels, i.e. logical size * dpr when the decoder matches the
  *   request).
  */
+function normalizeCacheMaxEntries(value) {
+  if (value === null || value === undefined) return DEFAULT_MAX_ENTRIES;
+  if (typeof value === 'number') {
+    if (value === Infinity) return INFINITE_SENTINEL;
+    if (Number.isInteger(value) && value >= 1) return value;
+  }
+  throw new TypeError('createSvgRasterCache: maxEntries must be a positive integer or Infinity');
+}
+
 export function createSvgRasterCache(options = {}) {
   const decodeImage = options && typeof options === 'object'
     ? options.decodeImage
@@ -164,6 +183,10 @@ export function createSvgRasterCache(options = {}) {
   if (typeof decodeImage !== 'function') {
     throw new TypeError('createSvgRasterCache: options.decodeImage function is required');
   }
+  const maxEntries = normalizeCacheMaxEntries(
+    options && typeof options === 'object' ? options.maxEntries : undefined,
+  );
+  const bounded = maxEntries !== INFINITE_SENTINEL;
 
   const entries = new Map();
   const byNode = new Map();
@@ -183,6 +206,21 @@ export function createSvgRasterCache(options = {}) {
     if (!set) return;
     set.delete(key);
     if (set.size === 0) byNode.delete(node);
+  }
+
+  function evictToFit() {
+    if (!bounded) return;
+    while (entries.size >= maxEntries) {
+      let evicted = false;
+      for (const [oldKey, oldEntry] of entries) {
+        if (oldEntry.settled) {
+          dropEntry(oldKey, oldEntry);
+          evicted = true;
+          break;
+        }
+      }
+      if (!evicted) break;
+    }
   }
 
   function dropEntry(key, entry) {
@@ -287,7 +325,8 @@ export function createSvgRasterCache(options = {}) {
       return existing.promise.then((r) => ({ ...r }));
     }
 
-    const entry = { key, nodes: new Set(), stale: false, promise: null };
+    evictToFit();
+    const entry = { key, nodes: new Set(), stale: false, promise: null, settled: false };
     entries.set(key, entry);
     linkNode(svgNode, key, entry);
 
@@ -338,6 +377,7 @@ export function createSvgRasterCache(options = {}) {
             { key },
           );
         }
+        entry.settled = true;
         return {
           key,
           width: Number(decoded.width),
@@ -367,6 +407,9 @@ export function createSvgRasterCache(options = {}) {
     },
     size() {
       return entries.size;
+    },
+    get maxEntries() {
+      return bounded ? maxEntries : Infinity;
     },
     clear() {
       for (const entry of entries.values()) {
