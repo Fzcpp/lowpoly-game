@@ -330,6 +330,74 @@ test('M874: nested sticky composes outer-first (CB-clamped layout space)', () =>
   assert.equal(runtime.getLayoutBox(outerSticky).y, 50);
 });
 
+test('M874: bottom-stick resolves against the scroller viewport on the default path (no scrollViewportOf)', () => {
+  // Review P2 repro shape: tall wrapper CB {0,0,300,1000}, sticky box at
+  // y=970 h=30 with bottom:10, small 300x200 scroller, scroll 0. Correct
+  // viewport (200px scroller padding box) pins at view 160 => dy=-810; sizing
+  // the far line from the CB height gave dy=-10 (never engages).
+  const sticky = makeNode({ position: 'sticky', bottom: 10, height: 30 });
+  const lead = makeNode({ height: 970 });
+  const scroller = makeNode({ overflow: 'auto', width: 300, height: 200 }, [lead, sticky]);
+  const root = makeNode({ width: 300, height: 200 }, [scroller]);
+  const boxes = new Map([
+    [root, { x: 0, y: 0, w: 300, h: 200, contentX: 0, contentY: 0, contentW: 300, contentH: 200 }],
+    [scroller, { x: 0, y: 0, w: 300, h: 200, contentX: 0, contentY: 0, contentW: 300, contentH: 200 }],
+    [lead, { x: 0, y: 0, w: 300, h: 970, contentX: 0, contentY: 0, contentW: 300, contentH: 970 }],
+    [sticky, { x: 0, y: 970, w: 300, h: 30, contentX: 0, contentY: 970, contentW: 300, contentH: 30 }],
+  ]);
+  const stickyMap = new Map([
+    [sticky, stickyMeta(sticky, scroller, { x: 0, y: 970, w: 300, h: 30 }, { top: null, right: null, bottom: 10, left: null }, { x: 0, y: 0, w: 300, h: 1000 })],
+  ]);
+  const scene = { root, boxes, stickyMap };
+  const { runtime, frames } = makeRuntime(scene);
+  runtime.init({ root });
+  assert.equal(runtime.renderFrame(16).rendered, true);
+  // No host feed: frame-viewport scroll is 0, so bottom-stick displaces up.
+  assert.equal(runtime.getStickyDisplacements().get(sticky).dy, -810);
+  assert.deepEqual(boxRect(frames[frames.length - 1], sticky.nodeId), [0, 160, 300, 30]);
+  assert.equal(runtime.getLayoutBox(sticky).y, 970);
+
+  // Scrolled past the point where flow reaches the bottom line (scroll 810):
+  // no stick, box paints at flow position (clipped out of the frame here, so
+  // assert via the displacement table + base box instead of a plan rect).
+  runtime.setScrollOffsets({ scrollY: 900 });
+  assert.equal(runtime.renderFrame(32).rendered, true);
+  assert.equal(runtime.getStickyDisplacements()?.get(sticky), undefined);
+  assert.equal(runtime.getLayoutBox(sticky).y, 970);
+});
+
+test('M874: right-stick resolves against the scroller viewport on the default path (no scrollViewportOf)', () => {
+  // Horizontal mirror of the bottom repro: CB {0,0,1000,200}, sticky box at
+  // x=970 w=30 with right:10, small 300x200 scroller, scrollX 0 => right line
+  // view = 300-10-30 = 260, dx = 260-970 = -710.
+  const sticky = makeNode({ position: 'sticky', right: 10, width: 30, height: 200 });
+  const lead = makeNode({ width: 970, height: 200 });
+  const scroller = makeNode({ overflow: 'auto', width: 300, height: 200 }, [lead, sticky]);
+  const root = makeNode({ width: 300, height: 200 }, [scroller]);
+  const boxes = new Map([
+    [root, { x: 0, y: 0, w: 300, h: 200, contentX: 0, contentY: 0, contentW: 300, contentH: 200 }],
+    [scroller, { x: 0, y: 0, w: 300, h: 200, contentX: 0, contentY: 0, contentW: 300, contentH: 200 }],
+    [lead, { x: 0, y: 0, w: 970, h: 200, contentX: 0, contentY: 0, contentW: 970, contentH: 200 }],
+    [sticky, { x: 970, y: 0, w: 30, h: 200, contentX: 970, contentY: 0, contentW: 30, contentH: 200 }],
+  ]);
+  const stickyMap = new Map([
+    [sticky, stickyMeta(sticky, scroller, { x: 970, y: 0, w: 30, h: 200 }, { top: null, right: 10, bottom: null, left: null }, { x: 0, y: 0, w: 1000, h: 200 })],
+  ]);
+  const scene = { root, boxes, stickyMap };
+  const { runtime, frames } = makeRuntime(scene);
+  runtime.init({ root });
+  assert.equal(runtime.renderFrame(16).rendered, true);
+  assert.equal(runtime.getStickyDisplacements().get(sticky).dx, -710);
+  const rect = boxRect(frames[frames.length - 1], sticky.nodeId);
+  assert.equal(rect[0], 260);
+  assert.equal(runtime.getLayoutBox(sticky).x, 970);
+
+  runtime.setScrollOffsets({ scrollX: 900 });
+  assert.equal(runtime.renderFrame(32).rendered, true);
+  assert.equal(runtime.getStickyDisplacements()?.get(sticky), undefined);
+  assert.equal(runtime.getLayoutBox(sticky).x, 970);
+});
+
 test('M874: absent sticky side band leaves legacy plans unchanged under scroll feeds', () => {
   const plain = makeNode({ height: 20 });
   const root = makeNode({ width: 200, height: 100 }, [plain]);

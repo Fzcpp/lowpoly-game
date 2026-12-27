@@ -135,18 +135,18 @@
  * `deps.getScrollOffsets` (per-node `{ scrollX?, scrollTop?, scrollLeft? }` or
  * `[left, top]`), `deps.scrollModel` / `deps.scrollCoordinator` /
  * `deps.scrollController` (a scroll-controller model/coordinator exposing
- * `scrollLeft`/`scrollTop`, optionally with a `readChildRect(key)` /
- * `getChildPosition` sticky readback keyed by node object or `nodeId`), and
- * `deps.scrollViewportOf(node)` (per-node scroller viewport rect). Without a
- * feed the sticky math reduces to the frame-viewport scroll
- * (`viewport.scrollX/scrollY`, scroller = the sticky node's containing-block
- * parent content box). `runtime.setScrollOffsets({ scrollX?, scrollY?, scrollLeft?,
+ * `scrollLeft`/`scrollTop`), and `deps.scrollViewportOf(node)` (per-node
+ * scroller viewport rect). The far-side (bottom/right) stick lines position
+ * against the scroller viewport size: `deps.scrollViewportOf` when wired,
+ * else the CB parent's laid-out (padding) box, else the frame viewport.
+ * Without a feed the sticky math reduces to the frame-viewport scroll
+ * (`viewport.scrollX/scrollY`). `runtime.setScrollOffsets({ scrollX?, scrollY?, scrollLeft?,
  * scrollTop?, node?, scrollerId? })` / `runtime.handleScroll(...)` is the host
  * scroll offset feed: it stores the offsets, marks a render-only frame, and
  * schedules it (never a layout dirty). Hosts that own scroll state in a
  * scroll-controller instead can pass that controller as `deps.scrollController`
- * and drive `setScroll` on it; the runtime then reads its offsets (and its
- * sticky readback when present) per frame. BOOT FOLLOW-UP REQUIRED: boot/host
+ * and drive `setScroll` on it; the runtime then reads its offsets per frame.
+ * BOOT FOLLOW-UP REQUIRED: boot/host
  * code must feed scroll positions into one of these channels (viewport
  * `scrollX/scrollY` via `platform.getViewport`, `deps.scrollController`, or
  * `runtime.setScrollOffsets` on host scroll events / element `scrollTop`
@@ -1494,11 +1494,9 @@ export function createAirRuntime(deps) {
         // Best-effort feed; fall through to the controller / viewport channels.
       }
     }
-    // 4. Scroll-controller model/coordinator offsets + sticky readback.
+    // 3. Scroll-controller model/coordinator scalar offsets.
     const controller = stickyScrollController();
     if (controller) {
-      const readback = stickyControllerReadback(controller, node);
-      if (readback) return readback;
       const left = stickyFinite(Number(controller.scrollLeft !== undefined ? controller.scrollLeft : controller.scrollX));
       const top = stickyFinite(Number(controller.scrollTop !== undefined ? controller.scrollTop : controller.scrollY));
       if (left !== null || top !== null) {
@@ -1532,51 +1530,6 @@ export function createAirRuntime(deps) {
     return { scrollX: x !== null ? x : 0, scrollY: y !== null ? y : 0 };
   }
 
-  function stickyControllerReadback(controller, node) {
-    if (!node || typeof node !== 'object') return null;
-    const id = stickyNodeIdOf(node);
-    const keys = [node, id, id !== null ? String(id) : null].filter((k) => k !== null && k !== undefined);
-    const tries = [];
-    if (typeof controller.readChildRect === 'function') tries.push((key) => controller.readChildRect(key));
-    if (typeof controller.getChildPosition === 'function') tries.push((key) => controller.getChildPosition(key));
-    if (typeof controller.getChildRect === 'function') tries.push((key) => controller.getChildRect(key));
-    if (controller.model && typeof controller.model === 'object') {
-      if (typeof controller.model.readChildRect === 'function') tries.push((key) => controller.model.readChildRect(key));
-      if (typeof controller.model.getChildPosition === 'function') tries.push((key) => controller.model.getChildPosition(key));
-    }
-    for (const attempt of tries) {
-      for (const key of keys) {
-        try {
-          const rect = attempt(key);
-          const resolved = stickyOffsetsFromReadback(rect, node);
-          if (resolved) return resolved;
-        } catch (_readbackError) {
-          // Unknown child key etc.: try the next key/channel.
-        }
-      }
-    }
-    return null;
-  }
-
-  function stickyOffsetsFromReadback(rect, node) {
-    if (!rect || typeof rect !== 'object') return null;
-    const meta = node ? stickyMetaOf(node) : null;
-    const staticBox = meta ? meta.box : null;
-    // M846 readChildRect reports screen/view origins: originX/originY is the
-    // displacement from local (static) coords, viewX/viewY the viewport-rel
-    // position. Recover the scroll offset: scroll = static - viewX (flow) is
-    // only exact unstuck; the controller's own scrollLeft/scrollTop getters
-    // (step 4) carry the authoritative offset, so a readback is accepted only
-    // when it also exposes absolute scroll fields, or when origin offsets can
-    // be combined with the static box: stuckView = static + origin - scroll
-    // is underdetermined alone — prefer controller scalar offsets. We accept
-    // rects that carry explicit scroll fields here.
-    const direct = stickyOffsetsFromRaw(rect);
-    if (direct && (rect.scrollX !== undefined || rect.scrollLeft !== undefined || rect.scrollY !== undefined || rect.scrollTop !== undefined)) return direct;
-    void staticBox;
-    return null;
-  }
-
   function resolveStickyViewportSize(node, viewport, meta) {
     const provider = typeof deps.scrollViewportOf === 'function'
       ? deps.scrollViewportOf
@@ -1586,12 +1539,26 @@ export function createAirRuntime(deps) {
         const rect = stickyRectOf(provider(node, { viewport, meta, root }));
         if (rect) return rect;
       } catch (_scrollViewportError) {
-        // Fall through to the CB / frame-viewport sizes below.
+        // Fall through to the scroller padding box / frame-viewport sizes below.
       }
     }
+    // Scroller padding box: the CB parent's laid-out box is the viewport the
+    // far-side (bottom/right) stick lines position against — but only when it
+    // is a definite box no larger than the CB content extent (and smaller on
+    // some axis, or coincident with it). A tall wrapper's content box is the
+    // full scroll-content size, not the viewport, so it must never size the
+    // far-side lines (that kept bottom/right stickies at flow position on the
+    // default host path — M874 review P2).
     const cb = meta && meta.cbContentBox ? meta.cbContentBox : null;
-    if (cb && Number.isFinite(cb.w) && Number.isFinite(cb.h)) {
-      return { x: cb.x, y: cb.y, w: cb.w, h: cb.h };
+    const parent = meta && meta.parentNode && typeof meta.parentNode === 'object' ? meta.parentNode : null;
+    const parentBox = parent && typeof layoutOfFn === 'function' ? readLayoutBoxOf(parent) : null;
+    if (parentBox && Number.isFinite(parentBox.w) && Number.isFinite(parentBox.h)) {
+      const parentRect = { x: parentBox.x || 0, y: parentBox.y || 0, w: parentBox.w, h: parentBox.h };
+      if (!cb
+        || (parentRect.w <= cb.w && parentRect.h <= cb.h
+          && (parentRect.w < cb.w || parentRect.h < cb.h || (parentRect.x === cb.x && parentRect.y === cb.y)))) {
+        return parentRect;
+      }
     }
     return { x: 0, y: 0, w: viewport.width || 0, h: viewport.height || 0 };
   }
@@ -1714,8 +1681,8 @@ export function createAirRuntime(deps) {
     if (node || scrollerId !== null) {
       const idKey = node ? stickyNodeIdOf(node) : null;
       if (node && typeof stickyScrollFeed.byNodeMap.set === 'function') stickyScrollFeed.byNodeMap.set(node, global);
-      if (idKey !== null && global) stickyScrollFeed.byNode[String(idKey)] = global;
-      if (scrollerId !== null && global) stickyScrollFeed.byNode[String(scrollerId)] = global;
+      if (idKey !== null && global && String(idKey) !== '__proto__') stickyScrollFeed.byNode[String(idKey)] = global;
+      if (scrollerId !== null && global && String(scrollerId) !== '__proto__') stickyScrollFeed.byNode[String(scrollerId)] = global;
       stored = global !== null;
     }
     if (global && !node && scrollerId === null) {
