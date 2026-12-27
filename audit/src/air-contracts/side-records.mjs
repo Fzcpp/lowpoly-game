@@ -2150,6 +2150,31 @@ function splitObjectPositionTokens(value) {
   return tokens;
 }
 
+function hasDoubleWhitespaceAtDepthZero(value) {
+  let depth = 0;
+  let prevWasWhitespace = false;
+  for (let i = 0; i < value.length; i += 1) {
+    const ch = value[i];
+    if (ch === '(') {
+      depth += 1;
+      prevWasWhitespace = false;
+      continue;
+    }
+    if (ch === ')') {
+      depth = Math.max(0, depth - 1);
+      prevWasWhitespace = false;
+      continue;
+    }
+    if (depth === 0 && /\s/.test(ch)) {
+      if (prevWasWhitespace) return true;
+      prevWasWhitespace = true;
+      continue;
+    }
+    prevWasWhitespace = false;
+  }
+  return false;
+}
+
 function parseObjectPositionLengthToken(token) {
   const match = OBJECT_POSITION_LENGTH_RE.exec(token);
   if (!match) return false;
@@ -2193,9 +2218,10 @@ function validateObjectPositionInner(value, label, errors) {
   }
   // Canonical producer output is single-space-joined ('10px 20%' etc.),
   // but the math-expression branch keeps the producer token verbatim, so
-  // internal whitespace inside calc() survives. The padded/double-space
-  // forms below are the producer's pre-normalization inputs and reject.
-  if (value !== value.trim() || value.includes('  ')) {
+  // internal whitespace inside calc()/min()/clamp() survives (e.g.
+  // 'calc(100%  -  10px) 50%'). Only double whitespace at depth 0 is a
+  // pre-normalization separator form and rejects.
+  if (value !== value.trim() || hasDoubleWhitespaceAtDepthZero(value)) {
     errors.push(`${label} must be a canonical 'x y' string (parseObjectPosition output) or null, got ${describeValue(value)}`);
     return;
   }

@@ -79,6 +79,9 @@ test('M804 objectPosition accepts canonical parseObjectPosition output and rejec
     '10px', '10px 20%', '50% 50%', '10px top', 'center left', 'left center',
     'center center', '-10px 5px', 'calc(100% - 10px) 50%', '10PX 20px', '.5em',
     'min(10px, 50%) center', '0', '0 0', 'left 10px',
+    'calc(100%  -  10px) 50%', 'clamp(1px,  2px, 3px) top',
+    'calc(100% - 10px) calc(50%  +  5px)', 'min(10px,  50%) center',
+    'calc(100%\t-\t10px) 50%',
   ];
   for (const css of inputs) {
     const canonical = parseObjectPosition(css);
@@ -214,6 +217,9 @@ test('M804 real resolver getBoxExtras and normalizeBoxExtras outputs validate in
     { 'object-position': 'left top' },
     { 'object-position': 'top left' },
     { 'object-position': 'calc(100% - 10px) 50%' },
+    { 'object-position': 'calc(100%  -  10px) 50%' },
+    { 'object-position': 'clamp(1px,  2px, 3px) top' },
+    { 'object-position': 'calc(100% - 10px) calc(50%  +  5px)' },
     { filter: 'blur(2px) brightness(150%) grayscale(1)' },
     { filter: 'url("a.svg") drop-shadow(1px 2px 3px red) hue-rotate(-90deg)' },
     { 'backdrop-filter': 'blur(3px) blur(4px)' },

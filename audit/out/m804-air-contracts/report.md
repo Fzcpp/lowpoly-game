@@ -86,6 +86,19 @@ the new validators and a combined BoxExtras canonical shape.
 - Mutation teeth verified: disabling the shallow check call turns the M804
   suite red (restore → 7/7 green); stripping the five declarations from
   the self-check required list turns it red (restore → 7/7 green).
+- Round-2 fix (review `rev-m804-r1` P1): `validateObjectPositionInner`'s
+  blanket `includes('  ')` guard rejected genuine `parseObjectPosition`
+  output with double spaces inside math tokens
+  (`calc(100%  -  10px) 50%`, `clamp(1px,  2px, 3px) top`,
+  `calc(100% - 10px) calc(50%  +  5px)`), since the producer keeps math
+  tokens verbatim while splitting only at depth 0. The guard is now
+  depth-aware (`hasDoubleWhitespaceAtDepthZero`): whitespace inside parens
+  passes, while pre-normalization depth-0 double-space separators
+  (`'left  top'`, padded forms) and the two-component splitter check still
+  reject. Parity cases added to both the `parseObjectPosition` acceptance
+  matrix and the real resolver end-to-end matrix in
+  `m804-shallow-box-extras.test.mjs`. Re-verified:
+  `node --test test/air-contracts/*.test.mjs` → **86/86 pass / exit 0**.
 - Hygiene: `git diff --check` clean; LF-only; 0 `node:` imports in touched browser-safe sources (hygiene gate in `contracts.test.mjs` passes). Full suite not run (directed-module mission).
 
 ## Remaining (out of scope)
