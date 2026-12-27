@@ -10,6 +10,7 @@ export {
   parseColorRGBA,
   parseColorAlpha,
   resolveCssVars,
+  evaluateCalc,
   parseLengthPx,
   parseOpacity,
   normalizeCssPropertyName,
