@@ -94,3 +94,29 @@ Zero: `@container`, `mask`, conic-gradient, table display, `writing-mode` (menu-
 
 - `aspect-ratio` + `position: sticky` layout support in `air-layout` (finding filed).
 - Runtime (Chrome/wx) confirmation of blockers 1–3 — explicitly 未证实待验 in this static audit.
+
+## M745 follow-up (2026-12-27 — assembly clip-path consumption)
+
+The `clip-path: polygon(...)` cut corners are carried into the assembled
+render plan only as `clipPath` metadata on the clipped element's own
+items; calc-bearing coordinates stay symbolic
+(`{ unit: 'calc', expression }`) and `air-render` has no clip-path
+consumer, so painted pixels are the full border box (not a cut).
+M745 adds `resolveClipPathForBox` to `audit/src/air-assembly`
+(`clip-path.mjs`): it resolves every clip-length carrier (`polygon`
+points, `inset` offsets + `round`, `circle`/`ellipse` radii +
+position) against the element's laid-out border box and the element
+font sizes (`%` x-axis against width, y-axis against height,
+`em`/`rem` font sizes, `vw`/`vh` viewport), failing closed to `null`
+when any coordinate cannot be resolved. air-assembly attaches
+`resolvedClipPath` + `clipBox` metadata beside the untouched symbolic
+`clipPath`, but does not change scissor/cull behavior: a polygon clip
+that does not cover the box is not a rectangle, so intersecting the
+scissor with the polygon bounds would still paint the cut corners.
+Consuming `resolvedClipPath` (tessellation / stencil / shader point-in-
+polygon, descendant propagation, `inset()` + `round` as an SDF clip)
+is a render-plan / air-render follow-up outside the air-assembly
+scope; backdrop-filter/composite ordering and pseudo background-layer
+wiring are already covered at assembly level (see
+`audit/out/m745-air-assembly/report.md`) and their remaining gaps are
+documented there.

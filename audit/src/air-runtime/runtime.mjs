@@ -123,6 +123,7 @@
 import { INSTANCE_STRIDE_FLOATS, RENDER_KIND } from '../air-contracts/instance-layout.mjs';
 import { STYLE_U32, readStyleF32 } from '../air-contracts/style-contract.mjs';
 import { parseAnimationShorthand } from '../air-style/values.mjs';
+import { attachResolvedClipPath } from '../air-assembly/clip-path.mjs';
 import { createDiagnosticsCollector } from './diagnostics.mjs';
 import {
   AIR_PLAN_ANIMATION_META,
@@ -716,6 +717,7 @@ export function createAirRuntime(deps) {
   const frameTracking = { elapsedMs: 0, runningCount: 0, originMs: 0 };
 
   let frameBoxExtrasCache = null;
+  let framePseudoBoxExtrasCache = null;
   let frameBackgroundLayersCache = null;
   let framePseudoBackgroundLayersCache = null;
   let frameSideTablesCache = null;
@@ -806,6 +808,48 @@ export function createAirRuntime(deps) {
     return merged;
   }
 
+  // M745: resolve symbolic clip-path lengths against the laid-out border box
+  // so plan items carry concrete `resolvedClipPath` geometry beside the
+  // untouched symbolic `clipPath`. Resolution needs this frame's layout and
+  // viewport; on the layout-needed path layoutOfFn is adopted before
+  // buildRenderPlan, and render-only frames reuse the adopted layout. Any
+  // failure (no layout yet, throwing provider/getters) keeps the record
+  // unchanged. Never throws into the frame path.
+  function attachClipResolution(extras, box) {
+    if (!extras || !extras.clipPath || !box) return extras;
+    try {
+      const rawStyle = styleOfValueForClip(box.node);
+      let fontSize = 16;
+      if (rawStyle && typeof rawStyle === 'object') {
+        const direct = Number(rawStyle.fontSize);
+        const slotted = Number(readStyleF32(rawStyle, STYLE_U32.FONT_SIZE));
+        if (Number.isFinite(direct) && direct > 0) fontSize = direct;
+        else if (Number.isFinite(slotted) && slotted > 0) fontSize = slotted;
+      }
+      let rootFontSize = 16;
+      const resolver = deps.styleResolver;
+      if (resolver && typeof resolver.getRootFontSize === 'function') {
+        rootFontSize = Number(resolver.getRootFontSize(box.node, { viewport: frameClipViewport }));
+      }
+      if (!Number.isFinite(rootFontSize) || rootFontSize <= 0) rootFontSize = 16;
+      return attachResolvedClipPath(extras, box.rect, {
+        fontSize,
+        rootFontSize,
+        viewport: frameClipViewport,
+      });
+    } catch (_clipResolveError) {
+      return extras;
+    }
+  }
+
+  function styleOfValueForClip(node) {
+    try {
+      return styleOf(node);
+    } catch (_styleError) {
+      return null;
+    }
+  }
+
   function readBoxExtras(node) {
     if (!boxExtrasProvider || !node || typeof node !== 'object') return null;
     if (frameBoxExtrasCache && frameBoxExtrasCache.has(node)) return frameBoxExtrasCache.get(node);
@@ -816,8 +860,55 @@ export function createAirRuntime(deps) {
     } catch (_boxExtrasError) {
       value = null;
     }
+    if (value && value.clipPath) {
+      const box = readLayoutBoxOf(node);
+      if (box) value = attachClipResolution(value, { node, rect: box });
+    }
     if (frameBoxExtrasCache) frameBoxExtrasCache.set(node, value);
     return value;
+  }
+
+  function readPseudoBoxExtras(node, pseudo) {
+    const provider = deps.pseudoBoxExtrasOf;
+    if (typeof provider !== 'function' || !node || typeof node !== 'object') return null;
+    let byPseudo = null;
+    if (framePseudoBoxExtrasCache) {
+      byPseudo = framePseudoBoxExtrasCache.get(node);
+      if (!byPseudo) {
+        byPseudo = new Map();
+        framePseudoBoxExtrasCache.set(node, byPseudo);
+      }
+      if (byPseudo.has(pseudo)) return byPseudo.get(pseudo);
+    }
+    let value = null;
+    try {
+      const raw = provider(node, pseudo);
+      value = raw && typeof raw === 'object' ? raw : null;
+    } catch (_pseudoBoxExtrasError) {
+      value = null;
+    }
+    if (value && value.clipPath) {
+      const pseudoBox = readPseudoLayoutBoxOf(node, pseudo);
+      if (pseudoBox) value = attachClipResolution(value, { node, rect: pseudoBox });
+    }
+    if (byPseudo) byPseudo.set(pseudo, value);
+    return value;
+  }
+
+  function readPseudoLayoutBoxOf(node, pseudo) {
+    // Pseudo boxes live in the adopted layout result's `pseudos` map; the
+    // runtime keeps the last map in `layoutPseudosMap` (set on layout adoption).
+    try {
+      if (layoutPseudosMap && typeof layoutPseudosMap.get === 'function') {
+        const byPseudo = layoutPseudosMap.get(node);
+        if (byPseudo && typeof byPseudo.get === 'function') {
+          return normalizeLayoutBox(byPseudo.get(pseudo));
+        }
+      }
+    } catch (_pseudoLayoutError) {
+      return null;
+    }
+    return null;
   }
 
   function readBackgroundLayers(node) {
@@ -1520,6 +1611,10 @@ export function createAirRuntime(deps) {
   let lastPacked = null;
   let drawPackScratch = null;
   let lastViewport = null;
+  // M745: this frame's viewport + adopted pseudo boxes for clip resolution
+  // (readBoxExtras runs inside buildRenderPlan, after layout adoption).
+  let frameClipViewport = null;
+  let layoutPseudosMap = null;
   let dirtyBatches = 0;
   let dirtyEvents = 0;
   let framesAttempted = 0;
@@ -1736,6 +1831,7 @@ export function createAirRuntime(deps) {
     };
     diagnostics.beginFrame();
     frameBoxExtrasCache = new Map();
+    framePseudoBoxExtrasCache = new Map();
     frameBackgroundLayersCache = new Map();
     framePseudoBackgroundLayersCache = new Map();
     invalidateFrameSideTables();
@@ -1743,6 +1839,7 @@ export function createAirRuntime(deps) {
     try {
       const viewport = readViewport();
       lastViewport = viewport;
+      frameClipViewport = viewport;
       const frameDirtyNodes = [];
       const frameDirtyRecords = [];
       for (const [node, mask] of frameState.dirtyRecords) {
@@ -1804,6 +1901,14 @@ export function createAirRuntime(deps) {
             layoutMap = null;
           }
         }
+        // M745: keep this pass's pseudo boxes for clip resolution in
+        // readPseudoBoxExtras (layoutPseudos-style result or nodes+pseudos).
+        if (layoutResult && typeof layoutResult === 'object') {
+          const adoptedPseudos = layoutResult.pseudos;
+          layoutPseudosMap = adoptedPseudos && typeof adoptedPseudos.get === 'function'
+            ? adoptedPseudos
+            : null;
+        }
       }
 
       if (layoutNeeded) {
@@ -1838,7 +1943,7 @@ export function createAirRuntime(deps) {
         rootFontSize: deps.rootFontSize,
         maxGradientRepeatTiles: deps.maxGradientRepeatTiles,
         pseudoElements: deps.pseudoElements,
-        pseudoBoxExtrasOf: typeof deps.pseudoBoxExtrasOf === 'function' ? deps.pseudoBoxExtrasOf : undefined,
+        pseudoBoxExtrasOf: typeof deps.pseudoBoxExtrasOf === 'function' ? readPseudoBoxExtras : undefined,
         keyframesOf: keyframesProvider === null || keyframesProvider === undefined ? undefined : keyframesProvider,
         animationTimeMs: resolveFrameTimestampMs(timestamp) !== null ? resolveFrameTimestampMs(timestamp) : undefined,
         animationStartMs: deps.animationStartMs,
