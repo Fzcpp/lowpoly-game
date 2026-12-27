@@ -35,6 +35,20 @@
  * hook stops that frame cleanly (`reason: 'disposed'`) without touching torn
  * down handles (M680 D3).
  *
+ * Phase timing (M966): every frame result (`boot.lastFrame`, `getDiagnostics().lastFrame`)
+ * carries finite non-negative `layoutMs` (`0` when `layoutRan === false`, measured around
+ * the layout pass on `nowMs()`), `layoutRan`, `styleMs`, `frameMs`, plus `buildMs` /
+ * `uploadMs` / `drawMs` passthrough from the assembly result (null when unmeasured).
+ * `timing` summaries (on `lastFrame.timing`, `boot.timing`, `getDiagnostics().timing`,
+ * `getDiagnostics().assembly.stats.timing`, `getDiagnostics().assembly.diagnostics.timing`,
+ * and published `__audit` snapshots) keep `bootPrewarmMs`/`mountMs`/`firstFrameMs` and add
+ * `bootTotalMs` (raw wall monotonic ms from boot start to first presented frame, measured
+ * via `rawNowMs()` in live mode and the raw clock source chain in virtual mode; `bootMs` is
+ * its alias), `layoutFirstMs` (first layout pass on `nowMs()`), and the latest frame's
+ * phase split. Previously `lastFrame` was the raw boot result without top-level timing
+ * fields, while `assembly` `lastFrame.layoutMs` came from the runtime timer (null on
+ * clean/render-only frames) rather than renderer timers.
+ *
  * Boot sequence (`init()`):
  *   1. Resolve the host platform (`options.host` or air-platform BrowserHost over `env`).
  *   2. Fetch the game HTML from `baseUrl` (or use `options.html`) and build the live
@@ -1026,6 +1040,7 @@ export function createAirGameBoot(input = {}) {
     svgRegistry: null,
     docImageLoader: null,
     imageResources: null,
+    timing: null,
   };
 
   function pushError(entry) {
@@ -1128,6 +1143,311 @@ export function createAirGameBoot(input = {}) {
     const clock = ensureBootClock();
     if (clock && typeof clock.rawNow === 'function') return clock.rawNow();
     return nowMs();
+  }
+
+  // M966 boot/frame phase timing. All clock reads go through nowMs() (boot
+  // monotonic clock) or rawNowMs() (raw unheld wall clock), never Date.now,
+  // and every helper fails closed to a finite number when a clock is missing
+  // or throws.
+  function safePhaseNowMs() {
+    try {
+      const v = nowMs();
+      return typeof v === 'number' && Number.isFinite(v) ? v : 0;
+    } catch {
+      return 0;
+    }
+  }
+
+  // Raw wall monotonic instant for `bootTotalMs` (boot start -> first presented
+  // frame, real wall ms). `rawNowMs()` is already raw/unheld in live mode; under
+  // `virtualTime` the boot clock pins `rawNow()` to the virtual instant, so read
+  // the raw source chain there to measure real wall time even in virtual mode.
+  function rawWallNowMs() {
+    try {
+      const clock = ensureBootClock();
+      if (clock && typeof clock.isVirtual === 'function' && clock.isVirtual()) {
+        const src = readClockSource();
+        if (typeof src === 'number' && Number.isFinite(src)) return src;
+      }
+    } catch {
+      // Fall through to rawNowMs().
+    }
+    try {
+      const raw = rawNowMs();
+      if (typeof raw === 'number' && Number.isFinite(raw)) return raw;
+    } catch {
+      // Clock unavailable: fall back to finite 0 below.
+    }
+    return 0;
+  }
+
+  function elapsedOrZero(start, end) {
+    if (typeof start !== 'number' || !Number.isFinite(start) || typeof end !== 'number' || !Number.isFinite(end)) return 0;
+    const delta = end - start;
+    return Number.isFinite(delta) && delta > 0 ? delta : 0;
+  }
+
+  function finiteNonNegOrNull(value) {
+    return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
+  }
+
+  function safeReadProp(obj, key) {
+    if (!obj || (typeof obj !== 'object' && typeof obj !== 'function')) return undefined;
+    try {
+      return obj[key];
+    } catch {
+      return undefined;
+    }
+  }
+
+  const bootStartWallMs = rawWallNowMs();
+  let bootTotalMsLatched = null;
+  let firstLayoutMs = null;
+  let lastMeasuredLayoutMs = null;
+  let lastMeasuredStyleMs = null;
+  let phaseTickActive = false;
+  let tickLayoutMs = 0;
+  let tickLayoutCalls = 0;
+  let tickStyleMs = 0;
+  let tickStyleCalls = 0;
+  let lastFramePhase = null;
+  let phaseTimingHooks = null;
+
+  function noteMeasuredLayout(durationMs) {
+    lastMeasuredLayoutMs = durationMs;
+    if (firstLayoutMs === null) firstLayoutMs = durationMs;
+  }
+
+  // Builds the boot timing summary: preserves assembly mount fields
+  // (`bootPrewarmMs`, `mountMs`, `firstFrameMs`) and adds `bootTotalMs` (raw wall
+  // monotonic ms from boot start to first presented frame; until then reports
+  // elapsed-so-far so it is always finite), `bootMs` (alias of `bootTotalMs`),
+  // `layoutFirstMs` (first layout pass duration on the `nowMs()` boot clock),
+  // `layoutLastMs` (last measured layout pass, persists across clean frames),
+  // plus the latest tick's `frameMs`/`layoutMs`/`styleMs`/`buildMs`/`uploadMs`/`drawMs` split.
+  function buildTimingSummary(baseTiming) {
+    const p = lastFramePhase;
+    const totalMs = bootTotalMsLatched !== null
+      ? bootTotalMsLatched
+      : elapsedOrZero(bootStartWallMs, rawWallNowMs());
+    return {
+      bootPrewarmMs: finiteNonNegOrNull(safeReadProp(baseTiming, 'bootPrewarmMs')),
+      mountMs: finiteNonNegOrNull(safeReadProp(baseTiming, 'mountMs')),
+      firstFrameMs: finiteNonNegOrNull(safeReadProp(baseTiming, 'firstFrameMs')),
+      bootTotalMs: totalMs,
+      bootMs: totalMs,
+      layoutFirstMs: firstLayoutMs,
+      layoutLastMs: lastMeasuredLayoutMs,
+      frameMs: p ? p.frameMs : null,
+      layoutMs: p ? p.layoutMs : (lastMeasuredLayoutMs !== null ? lastMeasuredLayoutMs : 0),
+      layoutRan: p ? p.layoutRan : false,
+      styleMs: p ? p.styleMs : null,
+      buildMs: p ? p.buildMs : null,
+      uploadMs: p ? p.uploadMs : null,
+      drawMs: p ? p.drawMs : null,
+    };
+  }
+
+  function enrichAssemblyLastFrame(lf) {
+    if (!lf || typeof lf !== 'object') lf = {};
+    try {
+      const out = { ...lf };
+      const reported = finiteNonNegOrNull(safeReadProp(lf, 'layoutMs'));
+      const layoutRan = reported !== null || (lastFramePhase ? lastFramePhase.layoutRan : false);
+      out.layoutMs = reported !== null
+        ? reported
+        : (lastFramePhase && lastFramePhase.layoutRan ? lastFramePhase.layoutMs : (lastMeasuredLayoutMs !== null ? lastMeasuredLayoutMs : 0));
+      if (!Object.prototype.hasOwnProperty.call(out, 'layoutRan')) out.layoutRan = layoutRan;
+      if (!Object.prototype.hasOwnProperty.call(out, 'styleMs')) out.styleMs = lastFramePhase ? lastFramePhase.styleMs : lastMeasuredStyleMs;
+      return out;
+    } catch {
+      return { layoutMs: lastMeasuredLayoutMs !== null ? lastMeasuredLayoutMs : 0, layoutRan: lastMeasuredLayoutMs !== null };
+    }
+  }
+
+  function enrichAssemblyBlock(block) {
+    if (!block || typeof block !== 'object') return block;
+    try {
+      const out = { ...block };
+      out.timing = buildTimingSummary(safeReadProp(block, 'timing'));
+      out.lastFrame = enrichAssemblyLastFrame(safeReadProp(block, 'lastFrame'));
+      return out;
+    } catch {
+      return {
+        timing: buildTimingSummary(null),
+        lastFrame: { layoutMs: lastMeasuredLayoutMs !== null ? lastMeasuredLayoutMs : 0, layoutRan: lastMeasuredLayoutMs !== null },
+      };
+    }
+  }
+
+  function enrichPublishedDiagnosticsSnapshot(snapshot) {
+    if (!snapshot || typeof snapshot !== 'object') return snapshot;
+    try {
+      const out = { ...snapshot };
+      out.timing = buildTimingSummary(safeReadProp(snapshot, 'timing'));
+      const rawLf = safeReadProp(snapshot, 'lastFrame');
+      if (rawLf && typeof rawLf === 'object') {
+        const lf = enrichAssemblyLastFrame(rawLf);
+        lf.layoutRan = safeReadProp(rawLf, 'layoutMs') !== null || (lastFramePhase ? lastFramePhase.layoutRan : false);
+        out.lastFrame = lf;
+      }
+      return out;
+    } catch {
+      return snapshot;
+    }
+  }
+
+  // Finalizes a frame result into `boot.lastFrame` with non-null finite `layoutMs`
+  // (0 when layout did not run; `layoutRan` distinguishes skipped from zero-cost),
+  // plus `layoutRan`, `frameMs`, `styleMs` and `buildMs`/`uploadMs`/`drawMs`
+  // passthrough from the assembly result, and an additive `timing` summary.
+  function publishLastFrame(frame, assemblyResult, tickStartMs) {
+    const asmLayoutMs = finiteNonNegOrNull(safeReadProp(assemblyResult, 'layoutMs'));
+    const layoutRan = tickLayoutCalls > 0 || asmLayoutMs !== null;
+    const layoutMs = tickLayoutCalls > 0 ? tickLayoutMs : (asmLayoutMs !== null ? asmLayoutMs : 0);
+    const asmFrameMs = finiteNonNegOrNull(safeReadProp(assemblyResult, 'frameMs'));
+    const frameMs = asmFrameMs !== null ? asmFrameMs : elapsedOrZero(tickStartMs, safePhaseNowMs());
+    const styleMs = tickStyleCalls > 0 ? tickStyleMs : 0;
+    const buildMs = finiteNonNegOrNull(safeReadProp(assemblyResult, 'buildMs'));
+    const uploadMs = finiteNonNegOrNull(safeReadProp(assemblyResult, 'uploadMs'));
+    const drawMs = finiteNonNegOrNull(safeReadProp(assemblyResult, 'drawMs'));
+    lastFramePhase = { frameMs, layoutMs, layoutRan: !!layoutRan, styleMs, buildMs, uploadMs, drawMs };
+    const timing = buildTimingSummary(null);
+    if (frame && typeof frame === 'object') {
+      try {
+        frame.layoutMs = layoutMs;
+        frame.layoutRan = !!layoutRan;
+        frame.styleMs = styleMs;
+        frame.frameMs = frameMs;
+        frame.buildMs = buildMs;
+        frame.uploadMs = uploadMs;
+        frame.drawMs = drawMs;
+        frame.timing = timing;
+      } catch {
+        // Frozen result object: still expose fields via getDiagnostics().
+      }
+    }
+    if (bootTotalMsLatched === null && safeReadProp(frame, 'rendered') === true) {
+      bootTotalMsLatched = elapsedOrZero(bootStartWallMs, rawWallNowMs());
+      timing.bootTotalMs = bootTotalMsLatched;
+      timing.bootMs = bootTotalMsLatched;
+    }
+    boot.lastFrame = frame;
+    boot.timing = timing;
+    return frame;
+  }
+
+  function wrapTimedMethod(target, methodName, onDuration, onError) {
+    if (!target || (typeof target !== 'object' && typeof target !== 'function')) return null;
+    let original;
+    try { original = target[methodName]; } catch { return null; }
+    if (typeof original !== 'function') return null;
+    const wrapped = function timedPhaseCall(...args) {
+      const t0 = safePhaseNowMs();
+      let out;
+      try {
+        out = original.apply(this, args);
+      } catch (err) {
+        const d = elapsedOrZero(t0, safePhaseNowMs());
+        if (onError) onError(d);
+        throw err;
+      }
+      onDuration(elapsedOrZero(t0, safePhaseNowMs()));
+      return out;
+    };
+    try {
+      target[methodName] = wrapped;
+      if (target[methodName] !== wrapped) return null;
+    } catch {
+      return null;
+    }
+    return { target, methodName, original, wrapped };
+  }
+
+  function wrapPlainMethod(target, methodName, transform) {
+    if (!target || (typeof target !== 'object' && typeof target !== 'function')) return null;
+    let original;
+    try { original = target[methodName]; } catch { return null; }
+    if (typeof original !== 'function') return null;
+    const wrapped = function wrappedStatsCall(...args) {
+      const out = original.apply(this, args);
+      try {
+        return transform(out);
+      } catch {
+        return out;
+      }
+    };
+    try {
+      target[methodName] = wrapped;
+      if (target[methodName] !== wrapped) return null;
+    } catch {
+      return null;
+    }
+    return { target, methodName, original, wrapped };
+  }
+
+  // Installed after layoutFeedback.attachAssembly / docSync.attachResolver /
+  // resolverEnvWrap so these wrappers sit outermost, and restored FIRST in
+  // cleanupResources() so each inner wrapper's identity-checked restore runs.
+  function installPhaseTimingHooks(targetHandle) {
+    if (phaseTimingHooks) return;
+    const unwinds = [];
+    try {
+      const engine = targetHandle ? targetHandle.layoutEngine : null;
+      const layoutUnwind = wrapTimedMethod(engine, 'layoutTree', (d) => {
+        noteMeasuredLayout(d);
+        if (phaseTickActive) {
+          tickLayoutMs += d;
+          tickLayoutCalls += 1;
+        }
+      }, (d) => {
+        noteMeasuredLayout(d);
+        if (phaseTickActive) {
+          tickLayoutMs += d;
+          tickLayoutCalls += 1;
+        }
+      });
+      if (layoutUnwind) unwinds.push(layoutUnwind);
+
+      const resolver = targetHandle ? targetHandle.styleResolver : null;
+      for (const methodName of ['resolveTree', 'resolveDirty']) {
+        const styleUnwind = wrapTimedMethod(resolver, methodName, (d) => {
+          lastMeasuredStyleMs = d;
+          if (phaseTickActive) {
+            tickStyleMs += d;
+            tickStyleCalls += 1;
+          }
+        }, (d) => {
+          if (phaseTickActive) {
+            tickStyleMs += d;
+            tickStyleCalls += 1;
+          }
+        });
+        if (styleUnwind) unwinds.push(styleUnwind);
+      }
+
+      const statsUnwind = wrapPlainMethod(targetHandle, 'getStats', (out) => enrichAssemblyBlock(out));
+      if (statsUnwind) unwinds.push(statsUnwind);
+      const diagUnwind = wrapPlainMethod(targetHandle, 'diagnostics', (out) => enrichAssemblyBlock(out));
+      if (diagUnwind) unwinds.push(diagUnwind);
+    } catch {
+      // Best-effort instrumentation: never fail assembly setup.
+    }
+    phaseTimingHooks = { unwinds };
+  }
+
+  function restorePhaseTimingHooks() {
+    const record = phaseTimingHooks;
+    phaseTimingHooks = null;
+    if (!record) return;
+    for (let i = record.unwinds.length - 1; i >= 0; i -= 1) {
+      const u = record.unwinds[i];
+      try {
+        if (u.target[u.methodName] === u.wrapped) u.target[u.methodName] = u.original;
+      } catch {
+        // Best-effort restore.
+      }
+    }
   }
 
   // M763: current held gap in raw-wall ms (0 while not held). After a
@@ -3936,6 +4256,12 @@ export function createAirGameBoot(input = {}) {
     lastRenderTimestamp = ts;
     renderCalls += 1;
     const frameIndex = renderCalls;
+    const tickStartMs = safePhaseNowMs();
+    tickLayoutMs = 0;
+    tickLayoutCalls = 0;
+    tickStyleMs = 0;
+    tickStyleCalls = 0;
+    phaseTickActive = true;
     let drain = { invoked: 0, errors: 0 };
     let uploadResult = null;
     try {
@@ -3946,8 +4272,7 @@ export function createAirGameBoot(input = {}) {
       // after the gate below; dispose-during-drain is caught after it.
       if (disposed) {
         const aborted = buildAbortedFrameResult(frameIndex, ts, 0, uploadResult, 'disposed');
-        boot.lastFrame = aborted;
-        return aborted;
+        return publishLastFrame(aborted, null, tickStartMs);
       }
       syncLiveDocument();
       refreshMediaResources();
@@ -4028,8 +4353,7 @@ export function createAirGameBoot(input = {}) {
             ? { clockHeld: true, heldElapsedMs: mediaGateHeldMsLast, heldTicks: mediaGateHeldTicks }
             : {}),
         };
-        boot.lastFrame = gated;
-        return gated;
+        return publishLastFrame(gated, null, tickStartMs);
       }
       if (mediaReadyDirty) {
         mediaReadyDirty = false;
@@ -4081,8 +4405,7 @@ export function createAirGameBoot(input = {}) {
       if (resolvedMode === 'canvas2d') uploadResult = uploadMainCanvas();
       if (disposed || !handle) {
         const aborted = buildAbortedFrameResult(frameIndex, ts, drain.invoked, uploadResult, 'disposed');
-        boot.lastFrame = aborted;
-        return aborted;
+        return publishLastFrame(aborted, null, tickStartMs);
       }
       const uploaded = !!(uploadResult && uploadResult.uploaded === true);
       const gameRan = drain.invoked > 0;
@@ -4120,16 +4443,14 @@ export function createAirGameBoot(input = {}) {
       } catch (err) {
         if (disposed) {
           const aborted = buildAbortedFrameResult(frameIndex, ts, drain.invoked, uploadResult, 'disposed');
-          boot.lastFrame = aborted;
-          return aborted;
+          return publishLastFrame(aborted, null, tickStartMs);
         }
         throw airWebBootError(CODES.FRAME_FAILED, `air-web-boot: assembly renderFrame threw: ${errorMessage(err)}`, { cause: err });
       }
       if (disposed) {
         presentError = null;
         const aborted = buildAbortedFrameResult(frameIndex, ts, drain.invoked, uploadResult, 'disposed');
-        boot.lastFrame = aborted;
-        return aborted;
+        return publishLastFrame(aborted, null, tickStartMs);
       }
       if (presentError) {
         const err = presentError;
@@ -4151,8 +4472,7 @@ export function createAirGameBoot(input = {}) {
         if (disposed) {
           presentError = null;
           const aborted = buildAbortedFrameResult(frameIndex, ts, drain.invoked, uploadResult, 'disposed');
-          boot.lastFrame = aborted;
-          return aborted;
+          return publishLastFrame(aborted, null, tickStartMs);
         }
       }
       const rendered = !!(assemblyResult && assemblyResult.rendered === true);
@@ -4220,8 +4540,7 @@ export function createAirGameBoot(input = {}) {
         }
         gameClockHeldTicks = 0;
       }
-      boot.lastFrame = result;
-      return result;
+      return publishLastFrame(result, assemblyResult, tickStartMs);
     } catch (err) {
       const wrapped = isAirWebBootError(err)
         ? err
@@ -4229,8 +4548,7 @@ export function createAirGameBoot(input = {}) {
       if (disposed) {
         presentError = null;
         const aborted = buildAbortedFrameResult(frameIndex, ts, drain.invoked, uploadResult, 'disposed');
-        boot.lastFrame = aborted;
-        return aborted;
+        return publishLastFrame(aborted, null, tickStartMs);
       }
       pushError({ phase: 'frame', message: wrapped.message, code: wrapped.code, timestamp: ts });
       const failure = {
@@ -4244,10 +4562,11 @@ export function createAirGameBoot(input = {}) {
         error: wrapped.message,
         code: wrapped.code,
       };
-      boot.lastFrame = failure;
+      publishLastFrame(failure, null, tickStartMs);
       if (options.throwOnFrameError === true) throw wrapped;
       return failure;
     } finally {
+      phaseTickActive = false;
       // M810: close the split-drain window so a stray drawPlan outside this
       // tick (resize layout passes, manual renderer calls) can never consume
       // the next tick's game queue through a stale deferred drain.
@@ -4268,6 +4587,10 @@ export function createAirGameBoot(input = {}) {
 
   function cleanupResources() {
     const errors = [];
+    phaseTickActive = false;
+    // Unwind boot phase-timing wrappers first (outermost last installed) so
+    // layoutFeedback / docSync / resolverEnvWrap / assembly restore in LIFO order.
+    restorePhaseTimingHooks();
     pendingResize = null;
     resizeFlushActive = false;
     const attempt = (label, fn) => {
@@ -5023,6 +5346,18 @@ export function createAirGameBoot(input = {}) {
     ]) {
       if (options[key] !== undefined) assemblyOptions[key] = options[key];
     }
+    // M966: forward enriched diagnostics snapshots (finite `lastFrame.layoutMs`,
+    // `timing.bootTotalMs` / `layoutFirstMs`) to caller publishDiagnostics or the
+    // host's own publisher (`window.__audit` via BrowserHost). Never throws on
+    // enrichment failure.
+    const innerPublishDiagnostics = typeof options.publishDiagnostics === 'function'
+      ? options.publishDiagnostics
+      : (bootPlatform && typeof bootPlatform.publishDiagnostics === 'function'
+        ? (snapshot) => bootPlatform.publishDiagnostics(snapshot)
+        : null);
+    if (innerPublishDiagnostics) {
+      assemblyOptions.publishDiagnostics = (snapshot) => innerPublishDiagnostics(enrichPublishedDiagnosticsSnapshot(snapshot));
+    }
     // M640: runtime phase timing reads the boot clock so one tick instant is
     // shared with rAF drains, webhost timers and the present step. An explicit
     // caller `options.now` already feeds the clock source chain, so forwarding
@@ -5232,6 +5567,8 @@ export function createAirGameBoot(input = {}) {
         throw airWebBootError(CODES.ASSEMBLY_FAILED, `air-web-boot: assembly failed to become ready: ${reason}`, { cause: readyResult.error || null });
       }
     }
+    installPhaseTimingHooks(handle);
+    boot.timing = buildTimingSummary(null);
     attachRuntimeResourceMap();
     refreshMediaResources({ forceSvg: true });
 
@@ -5592,14 +5929,15 @@ export function createAirGameBoot(input = {}) {
       assembly: activeHandle ? {
         version: activeHandle.version !== undefined ? activeHandle.version : null,
         fontState: activeHandle.fontState !== undefined ? activeHandle.fontState : null,
-        stats: typeof activeHandle.getStats === 'function' ? safeCall(() => activeHandle.getStats(), null) : null,
-        diagnostics: typeof activeHandle.diagnostics === 'function' ? safeCall(() => activeHandle.diagnostics(), null) : null,
+        stats: typeof activeHandle.getStats === 'function' ? enrichAssemblyBlock(safeCall(() => activeHandle.getStats(), null)) : null,
+        diagnostics: typeof activeHandle.diagnostics === 'function' ? enrichAssemblyBlock(safeCall(() => activeHandle.diagnostics(), null)) : null,
       } : (boot.runtimeHandle ? {
         version: boot.runtimeHandle.version !== undefined ? boot.runtimeHandle.version : null,
         fontState: boot.runtimeHandle.fontState !== undefined ? boot.runtimeHandle.fontState : null,
-        stats: typeof boot.runtimeHandle.getStats === 'function' ? safeCall(() => boot.runtimeHandle.getStats(), null) : null,
-        diagnostics: typeof boot.runtimeHandle.diagnostics === 'function' ? safeCall(() => boot.runtimeHandle.diagnostics(), null) : null,
+        stats: typeof boot.runtimeHandle.getStats === 'function' ? enrichAssemblyBlock(safeCall(() => boot.runtimeHandle.getStats(), null)) : null,
+        diagnostics: typeof boot.runtimeHandle.diagnostics === 'function' ? enrichAssemblyBlock(safeCall(() => boot.runtimeHandle.diagnostics(), null)) : null,
       } : null),
+      timing: buildTimingSummary(null),
       errors: boot.errors.slice(),
       teardownErrors: teardownErrors.slice(),
       documentSync: boot.documentSync && typeof boot.documentSync.getStats === 'function'
@@ -5621,7 +5959,7 @@ export function createAirGameBoot(input = {}) {
         stats: glSourceUnwrap.stats ? { ...glSourceUnwrap.stats } : null,
       } : null,
       imageResources: mediaDisposed && lastMediaSnapshot ? lastMediaSnapshot : safeCall(() => buildMediaSnapshot(), lastMediaSnapshot),
-      lastFrame: boot.lastFrame ? { ...boot.lastFrame } : null,
+      lastFrame: boot.lastFrame ? { ...boot.lastFrame, timing: boot.lastFrame.timing ? { ...boot.lastFrame.timing } : buildTimingSummary(null) } : null,
     };
   }
 
