@@ -221,7 +221,9 @@
  *     `<img src>` swap with no zero-pending tick in between), the budget/latch restart
  *     for the new source. A `STALE`/`CAP_EXCEEDED` SVG ensure rejection (entry
  *     invalidated/capped while decoding) is not a decode failure and never lands in
- *     `svg.lastError`/`svgFailedTotal`.
+ *     `svg.lastError`/`svgFailedTotal`. `options.svgOptions.maxEntries` forwards a
+ *     positive-integer cap to the SVG registry (default registry cap otherwise); cap
+ *     overflow surfaced during scan stays in the registry's own errors, never boot's.
  *
  * Viewport and resize: explicit plain-object viewports are passed to the assembly as a live
  * getter so runtime, renderer and layout track `boot.viewport`; on host resize the screen
@@ -618,6 +620,18 @@ function validateFactoryInput(input) {
       }
     }
   }
+  if (options.svgOptions !== undefined && options.svgOptions !== null
+    && (!isObjectLike(options.svgOptions) || Array.isArray(options.svgOptions))) {
+    throw airWebBootError(CODES.INVALID_OPTIONS, 'createAirGameBoot: options.svgOptions must be an object');
+  }
+  const svgOptions = options.svgOptions && typeof options.svgOptions === 'object' ? options.svgOptions : null;
+  let svgMaxEntries;
+  if (svgOptions && svgOptions.maxEntries !== undefined && svgOptions.maxEntries !== null) {
+    if (typeof svgOptions.maxEntries !== 'number' || !Number.isInteger(svgOptions.maxEntries) || svgOptions.maxEntries < 1) {
+      throw airWebBootError(CODES.INVALID_OPTIONS, 'createAirGameBoot: options.svgOptions.maxEntries must be a positive integer');
+    }
+    svgMaxEntries = svgOptions.maxEntries;
+  }
   const mediaGateTimeoutRaw = options.mediaGateTimeoutMs;
   let mediaGateTimeoutMs = DEFAULT_MEDIA_GATE_TIMEOUT_MS;
   if (mediaGateTimeoutRaw !== undefined && mediaGateTimeoutRaw !== null) {
@@ -655,6 +669,7 @@ function validateFactoryInput(input) {
     virtualTime: virtualTime === undefined ? null : virtualTime,
     clockOption: options.clock !== undefined && options.clock !== null ? options.clock : null,
     mediaGateTimeoutMs,
+    svgMaxEntries,
   };
 }
 
@@ -1527,6 +1542,7 @@ export function createAirGameBoot(input = {}) {
         doc: svgScanRoot,
         decodeImage: svgDecoder,
         resolveStyle: svgStyleBridge,
+        maxEntries: cfg.svgMaxEntries,
       });
       boot.svgRegistry = svgRegistry;
     } catch (err) {
@@ -3062,8 +3078,9 @@ export function createAirGameBoot(input = {}) {
   }
 
   // True while at least one source the gate episode started with is still pending, so
-  // the episode legitimately continues (a second source joining later extends the same
-  // whole-gate budget; the whole-gate budget is elapsed-based, not per-source).
+  // the episode legitimately continues (a second source joining later shares the
+  // episode's remaining elapsed budget by design — the whole-gate budget is
+  // elapsed-based from the episode's first pending tick, not per-source).
   function signatureHasTimedOutSource(currentSignature, episodeSignature) {
     if (!currentSignature || !episodeSignature) return false;
     const current = new Set(currentSignature.split('\n'));

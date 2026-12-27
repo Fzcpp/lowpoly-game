@@ -9,6 +9,8 @@
 // - SVG registry: an ensure() rejection with code STALE (entry invalidated while decoding)
 //   or CAP_EXCEEDED is not a decode failure of the live entry; it must not pollute
 //   `svg.lastError` / `svgFailedTotal` (pre-fix the stale message sat next to `error: 0`).
+//   R2: CAP rejection driven through boot via `options.svgOptions.maxEntries` (registry
+//   exposes the cap as `maxEntries`; scan-overflow CAP stays in `registry.lastErrors`).
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -298,5 +300,97 @@ test('m717: STALE svg ensure rejection (entry invalidated mid-decode) does not p
     assert.equal(diag.svg.failedTotal, 0);
   } finally {
     boot.dispose();
+  }
+});
+
+test('m717 r2: CAP_EXCEEDED scan overflow stays out of boot svg diagnostics (registry.lastErrors carries it)', async () => {
+  // Review R1 P2-1: at the registry default cap (256) an overflowing node is never
+  // registered, so boot's ensure never sees CAP_EXCEEDED. Forwarding a small cap via
+  // options.svgOptions.maxEntries=1 makes the *second* boot-ensured svg exceed capacity
+  // while the first entry is still pending (tryEvict skips pending), so ensure()
+  // rejects CAP_EXCEEDED — this pins the G3 skip on a real boot-traversed CAP.
+  const gates = [];
+  const envBundle = createFakeEnv();
+  const env = envBundle.env;
+  env.createImageBitmap = () => {
+    const gate = deferred();
+    gates.push(gate);
+    return gate.promise;
+  };
+  const stub = createStubAssemblyFactory({});
+  const boot = createAirGameBoot({
+    env,
+    baseUrl: BASE,
+    options: {
+      html: '<html><body><div id="host"></div><div id="host2"></div></body></html>',
+      mode: 'dom-ui',
+      virtualTime: 0,
+      evaluator: createRecordingEvaluator().evaluate,
+      svgOptions: { maxEntries: 1 },
+      deps: { createAssembly: stub },
+    },
+  });
+  try {
+    await boot.init();
+    assert.equal(boot.svgRegistry.maxEntries, 1, 'svgOptions.maxEntries reaches the registry');
+    const makeSvg = (w, h) => {
+      const svg = boot.doc.createElementNS('http://www.w3.org/2000/svg', 'svg');
+      svg.setAttribute('viewBox', `0 0 ${w} ${h}`);
+      const rect = boot.doc.createElementNS('http://www.w3.org/2000/svg', 'rect');
+      rect.setAttribute('width', '2');
+      rect.setAttribute('height', '2');
+      svg.appendChild(rect);
+      return svg;
+    };
+    const svg1 = makeSvg(10, 10);
+    boot.doc.getElementById('host').appendChild(svg1);
+    assert.equal(boot.render(16).reason, 'images-pending');
+    assert.equal(gates.length, 1, 'first svg decode in flight (pending at cap)');
+
+    // Second svg overflows the cap while the first is still pending: registration is
+    // refused (registry.lastErrors carries CAP) and boot's ensure for the variant
+    // rejects CAP_EXCEEDED without starting a decode.
+    const svg2 = makeSvg(6, 6);
+    boot.doc.getElementById('host2').appendChild(svg2);
+    assert.equal(boot.render(32).reason, 'images-pending');
+    await flushAsync();
+    assert.equal(gates.length, 1, 'CAP rejection starts no decode');
+    let diag = boot.getDiagnostics().imageResources;
+    assert.equal(diag.svg.lastError, null, 'CAP_EXCEEDED is not a decode failure');
+    assert.equal(diag.svg.failedTotal, 0);
+    assert.equal(diag.svg.error, 0);
+    assert.equal(diag.svg.entries, 1, 'only the first svg is registered at cap 1');
+    assert.equal(boot.svgRegistry.lastErrors.length > 0, true);
+    assert.equal(boot.svgRegistry.lastErrors.some((item) => item.error && item.error.code === 'CAP_EXCEEDED'), true,
+      'scan-overflow CAP is surfaced by the registry, not in boot svg diagnostics');
+
+    gates[0].resolve({ image: { id: 'first' }, width: 10, height: 10 });
+    await flushAsync();
+    assert.equal(boot.render(64).rendered, true);
+    diag = boot.getDiagnostics().imageResources;
+    assert.equal(diag.svg.ready, 1);
+    assert.equal(diag.svg.decodedTotal, 1);
+    assert.equal(diag.svg.lastError, null);
+    assert.equal(diag.svg.failedTotal, 0);
+  } finally {
+    boot.dispose();
+  }
+});
+
+test('m717 r2: svgOptions.maxEntries validation rejects non-positive-integer caps', async () => {
+  const envBundle = createFakeEnv();
+  const stub = createStubAssemblyFactory({});
+  for (const bad of [0, -1, 1.5, '2', Number.NaN]) {
+    assert.throws(() => createAirGameBoot({
+      env: envBundle.env,
+      baseUrl: BASE,
+      options: {
+        html: '<html><body></body></html>',
+        virtualTime: 0,
+        evaluator: createRecordingEvaluator().evaluate,
+        svgOptions: { maxEntries: bad },
+        deps: { createAssembly: stub },
+      },
+    }), /svgOptions\.maxEntries/, `maxEntries=${String(bad)}`);
   }
 });

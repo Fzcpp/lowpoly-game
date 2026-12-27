@@ -22,7 +22,9 @@ Fix (`boot.mjs`): the episode is keyed to the pending-set identity
 same loader/registry state the snapshot exposes). If every source the episode started
 with has settled and a different source is pending, the budget and latch restart at
 that tick; if any episode source is still pending, the whole-gate elapsed budget
-continues unchanged (M701 semantics for staggered joins preserved). A companion test
+continues measured from the episode's first pending tick — a later joiner shares the
+episode's remaining elapsed budget by design (it gets no fresh budget; M701 semantics
+for staggered joins preserved). A companion test
 pins that media settling before any tick never opens an episode.
 
 ## G2 — resize flush cap counted (`resize.flushCapped`)
@@ -42,10 +44,10 @@ Pre-fix gap: `ensureSvgResources` recorded every ensure rejection in
 `svg.lastError`, and counted `svgFailedTotal` whenever the still-registered entry's
 status was `error`. A `SvgRegistryError` with code `STALE` (entry invalidated/removed
 while decoding — the key no longer exists, so the else-branch latched the dead key in
-`svgEnsureRejected`) and a `CAP_EXCEEDED` rejection therefore polluted diagnostics:
-`svg.lastError` showed "entry was invalidated while decoding" next to `error: 0` /
-`failedTotal: 0`, and the stale envelope could mask a later real failure in the same
-slot. 【代码实证】(reproduced by mutating an in-flight-decoding `<svg>` mid-flight).
+`svgEnsureRejected`) therefore polluted diagnostics: `svg.lastError` showed "entry
+was invalidated while decoding" next to `error: 0` / `failedTotal: 0`, and the stale
+envelope could mask a later real failure in the same slot. 【代码实证】(reproduced by
+mutating an in-flight-decoding `<svg>` mid-flight).
 
 Fix (`boot.mjs`): rejections with `err.code === 'STALE' || err.code === 'CAP_EXCEEDED'`
 skip `lastSvgError`/`svgFailedTotal`/`svgEnsureRejected` and just re-run
@@ -53,14 +55,26 @@ skip `lastSvgError`/`svgFailedTotal`/`svgEnsureRejected` and just re-run
 refresh) decodes. Real decode failures of still-registered entries keep the M566/M701
 accounting byte-for-byte.
 
+R2 (review P2-1): at the registry default cap (256) a scan-overflow node is never
+registered, so its `CAP_EXCEEDED` stays in `registry.lastErrors`/scan errors and never
+reaches boot's ensure (empirically verified by review sim). Boot now forwards
+`options.svgOptions.maxEntries` (validated positive integer) to the registry, and the
+R2 test drives a cap-1 boot (first svg pending) so the second svg's overflow is pinned
+end-to-end: no decode starts, `svg.lastError`/`failedTotal`/`error` stay clean,
+`entries=1`, and the CAP surfaces in `registry.lastErrors` — while the handler's
+STALE/CAP skip stays as belt-and-braces for any caught CAP rejection.
+
 ## Files changed
 
 - `audit/src/air-web-boot/boot.mjs` — G1 signature/episode reset in
   `evaluateMediaGate` (+ `pendingMediaSignature`, `signatureHasTimedOutSource`,
   `mediaGatePendingSignature` state); G2 `resizeFlushCapped` counter + diagnostics;
   G3 STALE/CAP skip in the SVG ensure rejection handler; module header updated.
-- `audit/test/air-web-boot/m717-media-gate-resize-svg.test.mjs` — 4 focused tests
-  (G1 swap + settle-before-tick, G2 cap, G3 stale-mid-decode).
+  R2: `options.svgOptions.maxEntries` forwarded (+validated) to the registry; G1
+  staggered-join comment corrected to remaining-budget wording.
+- `audit/test/air-web-boot/m717-media-gate-resize-svg.test.mjs` — 6 focused tests
+  (G1 swap + settle-before-tick, G2 cap, G3 stale-mid-decode, R2 CAP-over-boot +
+  `svgOptions.maxEntries` validation).
 - `audit/test/air-web-boot/m701-media-gate-resize.test.mjs` — five additive-fields
   deep-equals gain `flushCapped: 0` (only non-new-file edit).
 - `audit/out/m717-air-web-boot/report.md` — this report (under the gitignored `out/`
@@ -68,17 +82,19 @@ accounting byte-for-byte.
 
 ## Verification [T]
 
-- New file: **4/4 pass, exit 0**.
+- New file: **6/6 pass, exit 0** (R1: 4/4; R2 adds the CAP-over-boot and
+  `svgOptions.maxEntries`-validation tests).
 - Mutation teeth (each reverted in isolation → exactly its focused test red, restored
   → green, `cmp` byte-identical restore verified): G3 skip disabled (STALE test red,
   "STALE rejection is not recorded as a decode failure"); G1 `episodeStale` forced
   false (swap test red); G2 counter increment removed (cap test red).
 - Directed suites: `m701` + `m683` + `m669` + `m566` + `m680` + `m711` + `m717` =
   **72/72 pass, exit 0**.
-- Full module suite `node --test test/air-web-boot/*.test.mjs`: **242/242 pass,
-  exit 0** (pre-existing wall-clock-sensitive `m566 r2 P2-2` frame-budget test passed
-  this run; if it flakes under host load it is the known M683/M701 flake, not this diff —
-  G1 adds an O(pending) signature build only on ticks with pending media).
+- Full module suite `node --test test/air-web-boot/*.test.mjs`: R1 **242/242 pass,
+  exit 0**; R2 **244/244 pass, exit 0** (242 + 2 new R2 tests). (Pre-existing
+  wall-clock-sensitive `m566 r2 P2-2` frame-budget test may flake under host load —
+  known M683/M701 flake, not this diff; G1 adds an O(pending) signature build only on
+  ticks with pending media.)
 - `test/smoke.test.mjs` **6/6**, `test/air-svg/*.test.mjs` **216/216**, both exit 0
   (air-svg untouched; confirms no registry-behavior regression from the boot-side skip).
 - Hygiene [T]: `git diff --check` clean; all touched files LF-only (0 CR bytes);
@@ -91,7 +107,8 @@ accounting byte-for-byte.
 - Pure Node stub-assembly evidence only; no real-Chrome re-run. The M654 boxhead
   shape post-M669/M701/M711 and real ResizeObserver behavior of the deferred flush
   remain **【未证实待验】** (unchanged from M701).
-- The G1 whole-gate budget stays elapsed-based: a second source joining an ongoing
-  episode shares the original episode's remaining budget by design; per-source
-  budgets would need a diagnostics/policy decision beyond this mission.
+- The G1 whole-gate budget stays elapsed-based from the episode's first pending
+  tick: a second source joining an ongoing episode shares the episode's remaining
+  elapsed budget by design (no fresh budget, no extension); per-source budgets would
+  need a diagnostics/policy decision beyond this mission.
 - No perf claim (`windowValid=false`, `perfClaim=false`).
