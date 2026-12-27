@@ -74,10 +74,11 @@
  *   未含 `focus`，例如外部 `node.focus()` 只改了 `activeElement`），保证 `:focus` 依赖样式获得
  *   `DIRTY.PSEUDO_CLASS`。桥会跟踪自己设置过 `focus` 伪类的元素：只要仍有被跟踪元素，就在文档上挂捕获阶段
  *   的 `blur`/`focus` 监听，使外部 `node.blur()/focus()` 即时对账；每个被处理的输入与焦点切换也会对账。
- *   每次焦点切换在不冒泡的 `blur`/`focus` 之后附加冒泡的 `focusout`/`focusin`（不可取消，
- *   `relatedTarget` 与对应事件一致；`focusout` 仅当焦点不归属原元素时派发，避免重入改焦后过期）；
- *   外部 `node.focus()/blur()` 只发不冒泡事件，桥借文档捕获观察点补齐同一对冒泡事件
- *   （`relatedTarget` 取切换后的当前焦点元素），桥自发事件在捕获期尚未改焦、不会被重复合成。
+ *   仅桥驱动的焦点切换（指针按压、Tab）在不冒泡的 `blur`/`focus` 之后附加冒泡的
+ *   `focusout`/`focusin`（不可取消，`relatedTarget` 与对应事件一致；`focusout` 仅当焦点不归属
+ *   原元素时派发，避免重入改焦后过期）。已知边界：桥外的程序化 `node.focus()/blur()` 只发不冒泡
+ *   事件，桥不为其合成 `focusin`/`focusout`（文档捕获观察仅做 `:focus` 伪类对账；给外部调用补齐
+ *   冒泡对偶需基于真实 `activeElement` 跳变跟踪的后续任务）。
  *   外部 `node.blur()/focus()` 或直接改 `doc.activeElement` 留下的过期 `focus` 伪类会被清除并入脏队列；
  *   跟踪集合清空或 `dispose()` 时移除该监听。
  * - 伪类同步一律走 `doc.setPseudoState(node, name, active)`（入队 `DIRTY.PSEUDO_CLASS` 脏位），
@@ -259,7 +260,6 @@ export function createAirInputBridge(options = {}) {
   let mouseHoverChain = [];
   const touchHoverOrder = [];
   const bridgeFocusNodes = new Set();
-  const pendingFocusPairs = [];
   let focusObserverAttached = false;
   let syntheticFocusPairDepth = 0;
   let activeSet = new Set();
@@ -541,7 +541,7 @@ export function createAirInputBridge(options = {}) {
     syncFocusObserver();
   }
 
-  function reconcileFocusPseudo(event) {
+  function reconcileFocusPseudo() {
     const active = activeElementNode();
     for (const node of [...bridgeFocusNodes]) {
       if (node !== active) {
@@ -549,110 +549,18 @@ export function createAirInputBridge(options = {}) {
         bridgeFocusNodes.delete(node);
       }
     }
-    // 外源 focus 落在从未桥跟踪过的元素上时，把它纳入跟踪集：此后其 blur 观察
-    // 与冒泡对偶合成才有锚点（此前仅靠 pending 保持挂载时，新元素 focus 到达
-    // 捕获观察点即应登记，而不是被「activeElement===target」守卫挡掉）。
-    if (
-      event
-      && syntheticFocusPairDepth === 0
-      && event.type === 'focus'
-      && active
-      && active === event.target
-      && active !== doc.body
-      && !bridgeFocusNodes.has(active)
-    ) {
-      bridgeFocusNodes.add(active);
-    }
-    // 外部 node.focus()/blur() 只派发不冒泡事件、无冒泡对偶：借文档捕获观察点补齐
-    // focusout/focusin。捕获回调在目标监听之前执行，直接合成会让 focusout 跑在
-    // blur 监听之前，故只登记待补对，待冒泡阶段尾部（文档冒泡观察点）派发，保证
-    // blur→focusout、focus→focusin 的规范顺序；pending 非空期间观察器保持挂载，
-    // 使 blur 清空跟踪集后随后的外源 focus 仍能被观察到。syntheticFocusPairDepth>0 的
-    // 桥自发事件已有派发路径直接发对偶，这里跳过登记避免重复。
-    const isExternalGainedFocus = !!(
-      event
-      && syntheticFocusPairDepth === 0
-      && event.type === 'focus'
-      && event.eventPhase === 1
-      && event.target
-      && active
-      && active === event.target
-      && active !== doc.body
-    );
-    if (
-      event
-      && syntheticFocusPairDepth === 0
-      && (event.type === 'blur' || event.type === 'focus')
-      && event.target
-      && typeof event.target === 'object'
-      && event.target.nodeType === 1
-      && event.eventPhase === 1
-      && (activeElementNode() !== event.target || isExternalGainedFocus)
-    ) {
-      const pending = {
-        type: event.type === 'blur' ? 'focusout' : 'focusin',
-        target: event.target,
-        relatedTarget: event.type === 'blur' ? (active || null) : event.relatedTarget || null,
-        cleanup: null,
-      };
-      pendingFocusPairs.push(pending);
-      if (pendingFocusPairs.length > 32) {
-        const dropped = pendingFocusPairs.shift();
-        if (dropped && dropped.cleanup) dropped.cleanup();
-      }
-      // blur/focus 不冒泡，文档冒泡观察点永不触发：改为在目标上登记一次性监听。
-      // 捕获阶段登记的监听排在既有目标监听之后，在目标阶段末尾触发，
-      // 对偶事件严格排在 blur/focus 监听之后同步派发。
-      try {
-        const flushAtTarget = () => {
-          const idx = pendingFocusPairs.indexOf(pending);
-          if (idx >= 0) pendingFocusPairs.splice(idx, 1);
-          pending.cleanup = null;
-          dispatchFocusPair(pending.type, pending.target, pending.relatedTarget);
-        };
-        pending.cleanup = () => {
-          try { pending.target.removeEventListener(event.type, flushAtTarget); } catch { /* 清理尽力而为 */ }
-        };
-        event.target.addEventListener(event.type, flushAtTarget, { once: true });
-      } catch {
-        // 目标不可登记监听时退回下一输入 flushPendingFocusPairs 兜底。
-      }
-    }
-    syncFocusObserver();
-  }
-
-  function flushPendingFocusPairs(event) {
-    if (pendingFocusPairs.length === 0) return;
-    // 无事件冲刷（handleInput 入口 / dispatchFocusEvent 返回后）直接派发；
-    // 事件冲刷仅允许冒泡阶段（phase 3），捕获阶段（phase 1）只登记不派发，
-    // 确保对偶事件排在 blur/focus 之后且不丢失（靠下一输入或下次焦点派发清空）。
-    if (event && event.eventPhase !== 3) return;
-    const pending = pendingFocusPairs.splice(0, pendingFocusPairs.length);
-    const sent = new Set();
-    for (const item of pending) {
-      if (state.disposed) return;
-      // 同一目标同类对偶只发一条（桥自发路径与外源登记可能重合）。
-      if (sent.has(item)) continue;
-      sent.add(item);
-      if (item.cleanup) item.cleanup();
-      item.cleanup = null;
-      dispatchFocusPair(item.type, item.target, item.relatedTarget);
-    }
-    // 冲刷清空待补对后同步观察器（可能摘除监听）；仍有跟踪节点时保持挂载。
     syncFocusObserver();
   }
 
   function syncFocusObserver() {
     const shouldAttach = !state.disposed
-      && (bridgeFocusNodes.size > 0 || pendingFocusPairs.length > 0)
+      && bridgeFocusNodes.size > 0
       && typeof doc.addEventListener === 'function';
     if (shouldAttach === focusObserverAttached) return;
     if (shouldAttach) {
       try {
         doc.addEventListener('blur', reconcileFocusPseudo, true);
         doc.addEventListener('focus', reconcileFocusPseudo, true);
-        doc.addEventListener('blur', flushPendingFocusPairs, false);
-        doc.addEventListener('focus', flushPendingFocusPairs, false);
         focusObserverAttached = true;
       } catch {
         stats.errors += 1;
@@ -663,8 +571,6 @@ export function createAirInputBridge(options = {}) {
       if (typeof doc.removeEventListener === 'function') {
         doc.removeEventListener('blur', reconcileFocusPseudo, true);
         doc.removeEventListener('focus', reconcileFocusPseudo, true);
-        doc.removeEventListener('blur', flushPendingFocusPairs, false);
-        doc.removeEventListener('focus', flushPendingFocusPairs, false);
       }
     } catch {
       stats.errors += 1;
@@ -932,9 +838,6 @@ export function createAirInputBridge(options = {}) {
     } finally {
       syntheticFocusPairDepth -= 1;
     }
-    // 刚返回时可能已登记外源待补对（重入改焦产生的 observer 登记）：
-    // 先冲刷它们再发桥自发对偶，避免乱序与重复（同一目标只保留桥自发一条）。
-    flushPendingFocusPairs(null);
     // 冒泡对应事件（附加式，与规范顺序一致）：focusout 紧随 blur、focusin 紧随 focus。
     // 仅在焦点仍归属目标时派发，避免处理器内重入改焦后发出过期通知；
     // focusout/focusin 处理器 preventDefault 不影响既成焦点状态（cancelable=false）。
@@ -1757,10 +1660,6 @@ export function createAirInputBridge(options = {}) {
     if (state.disposed) return false;
     if (state.connected) disconnect();
     state.disposed = true;
-    for (const item of pendingFocusPairs) {
-      if (item.cleanup) item.cleanup();
-    }
-    pendingFocusPairs.length = 0;
     syncFocusObserver();
     bridgeFocusNodes.clear();
     clearTransient();
@@ -1783,7 +1682,6 @@ export function createAirInputBridge(options = {}) {
       stats.invalid += 1;
       return false;
     }
-    flushPendingFocusPairs(null);
     reconcileFocusPseudo();
     let result = false;
     switch (norm.type) {

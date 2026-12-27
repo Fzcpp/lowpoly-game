@@ -12,7 +12,9 @@
  * 变换（transform，见 transform.mjs）：
  * - 节点变换矩阵来自样式：普通样式对象的 `style.transform`（矩阵数组/对象/CSS 字符串）或 `style.transformRef`，
  *   StyleRecord 的 `TRANSFORM_REF` 句柄经 `sideTables.transform` / `sideTables.transforms` 解析；
- *   入参未提供侧表时回退到文档级 `doc._transformSideTables`（对象），显式入参优先；
+ *   入参未提供侧表时回退到文档级 `doc._transformSideTables`（对象或返回对象的函数，与桥
+ *   `resolveSideTables` 同一契约），显式入参优先；入参显式传 `sideTables: null`（或 getter
+ *   返回 null）表示「无覆盖」，同样回退到文档级侧表（不表示禁用）；
  *   矩阵约定 `[a, b, c, d, tx, ty]`（CSS matrix(a,b,c,d,e,f)）。
  * - 默认布局读取中节点 `getBoundingClientRect()` 返回零面积盒（零桩）时穿透到 `doc._layoutProvider`
  *   继续查找真实几何；`_layoutRect()` 的结果（air-vnode 真实几何入口）优先且不被该回退覆盖。
@@ -246,9 +248,17 @@ export function hitTestDocument(input) {
   if (!sideTables) {
     // 文档级侧表回退（附加式）：宿主/样式解析器可把当前 transform 侧表挂到 doc 上，
     // 免得每帧重新构造桥选项。仅在入参未提供侧表时生效，不改变既有显式侧表优先级。
+    // 入参显式传 null（或 getter 返回 null）同样走此处回退，语义为「无覆盖」，
+    // 不表示禁用侧表；需要完全禁用时请提交显式恒等侧表。函数形态与桥一致，
+    // 调用异常时按无侧表隔离处理。
     try {
       const attached = doc._transformSideTables;
-      if (attached && typeof attached === 'object') sideTables = attached;
+      if (typeof attached === 'function') {
+        const tables = attached();
+        if (tables && typeof tables === 'object') sideTables = tables;
+      } else if (attached && typeof attached === 'object') {
+        sideTables = attached;
+      }
     } catch {
       sideTables = null;
     }

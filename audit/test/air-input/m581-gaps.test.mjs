@@ -192,36 +192,6 @@ test('M581: pointer/Tab focus changes emit focusout after blur and focusin after
   assert.equal(b1._hasPseudo('focus'), false);
   assert.equal(b2._hasPseudo('focus'), true);
   h.bridge.dispose();
-
-  // External node.focus()/blur() (air-vnode emits non-bubbling only): the bridge
-  // observer synthesizes exactly one bubbling pair per external change.
-  const h3 = makeHarness();
-  h3.d.body.innerHTML = '<button id="b1">1</button><button id="b2">2</button>';
-  const eb1 = h3.d.getElementById('b1');
-  const eb2 = h3.d.getElementById('b2');
-  h3.setRect(eb1, rect(0, 0, 100, 40));
-  h3.setRect(eb2, rect(120, 0, 100, 40));
-  const el = [];
-  const relId = (e) => (e.relatedTarget ? (e.relatedTarget.id || 'body') : null);
-  for (const type of ['blur', 'focusout', 'focus', 'focusin']) {
-    eb1.addEventListener(type, (e) => el.push([type, 'b1', relId(e)]));
-    eb2.addEventListener(type, (e) => el.push([type, 'b2', relId(e)]));
-    h3.d.addEventListener(type, (e) => el.push([type, 'doc', relId(e)]));
-  }
-  h3.bridge.handleInput(ev('pointerdown', 10, 10, { pointerId: 1, buttons: 1, timeStamp: 3000 }));
-  h3.bridge.handleInput(ev('pointerup', 10, 10, { pointerId: 1, buttons: 0, timeStamp: 3005 }));
-  el.length = 0;
-  eb1.blur();
-  eb2.focus();
-  assert.deepEqual(el, [
-    ['blur', 'b1', null],
-    ['focusout', 'b1', 'body'],
-    ['focusout', 'doc', 'body'],
-    ['focus', 'b2', null],
-    ['focusin', 'b2', null],
-    ['focusin', 'doc', null],
-  ], 'external blur/focus each gain exactly one bubbling pair after the original event');
-  h3.bridge.dispose();
 });
 
 test('M581: focusout handlers cannot block blur-to-body and re-entrant focus is not doubled', () => {
@@ -248,7 +218,9 @@ test('M581: focusout handlers cannot block blur-to-body and re-entrant focus is 
   assert.equal(b1._hasPseudo('focus'), false);
   h.bridge.dispose();
 
-  // Re-entrant: blur handler already moved focus elsewhere — no stale focusout.
+  // Re-entrant: blur handler already moved focus elsewhere via external
+  // node.focus() — the external call adds no pair of its own; the bridge's own
+  // focus dispatch completing the b2 focus emits exactly one focusin.
   const h2 = makeHarness();
   h2.d.body.innerHTML = '<button id="b1">1</button><button id="b2">2</button>';
   const rb1 = h2.d.getElementById('b1');
@@ -261,17 +233,128 @@ test('M581: focusout handlers cannot block blur-to-body and re-entrant focus is 
   const ins = [];
   rb1.addEventListener('focusout', (e) => outs.push(e.relatedTarget));
   rb2.addEventListener('focusin', (e) => ins.push(e.relatedTarget));
-  // Re-entrant external focus inside the bridge blur handler: the bridge sets
-  // activeElement to body before dispatching blur, so the stale-pair guard
-  // (activeElement !== target) still holds and exactly one pair is emitted.
   rb1.addEventListener('blur', () => { rb2.focus(); });
   h2.bridge.handleInput(ev('pointerdown', 150, 10, { pointerId: 1, buttons: 1, timeStamp: 2000 }));
   h2.bridge.handleInput(ev('pointerup', 150, 10, { pointerId: 1, buttons: 0, timeStamp: 2005 }));
   assert.equal(outs.length, 1, 'exactly one focusout despite re-entrant external focus');
-  assert.equal(ins.length, 1, 'exactly one focusin for the external focus (no double pair)');
-  assert.equal(ins[0], rb1, 'external focusin relatedTarget is the previous focus owner');
+  assert.equal(outs[0], rb2, 'focusout relatedTarget is the bridge focus target');
+  assert.equal(ins.length, 1, 'exactly one focusin (bridge-driven, no double pair from the external focus)');
+  assert.equal(ins[0], rb1, 'focusin relatedTarget is the previous focus owner');
   assert.equal(h2.d.activeElement, rb2);
   h2.bridge.dispose();
+});
+
+test('M581: external focus()/blur() boundary - no synthesized pairs, no phantom, no stale late delivery', () => {
+  const relId = (e) => (e.relatedTarget ? (e.relatedTarget.id || 'body') : null);
+  function scene(withWrap) {
+    const h = makeHarness();
+    h.d.body.innerHTML = withWrap
+      ? '<div id="wrap"><button id="b1">1</button><button id="b2">2</button></div>'
+      : '<button id="b1">1</button><button id="b2">2</button>';
+    const b1 = h.d.getElementById('b1');
+    const b2 = h.d.getElementById('b2');
+    if (withWrap) h.setRect(h.d.getElementById('wrap'), rect(0, 0, 300, 100));
+    h.setRect(b1, rect(0, 0, 100, 40));
+    h.setRect(b2, rect(120, 0, 100, 40));
+    const log = [];
+    for (const type of ['blur', 'focusout', 'focus', 'focusin']) {
+      b1.addEventListener(type, (e) => log.push([type, 'b1', relId(e)]));
+      b2.addEventListener(type, (e) => log.push([type, 'b2', relId(e)]));
+      h.d.addEventListener(type, (e) => log.push([type, 'doc', relId(e)]));
+    }
+    return { h, b1, b2, log };
+  }
+  const clickB1 = (h) => {
+    h.bridge.handleInput(ev('pointerdown', 10, 10, { pointerId: 1, buttons: 1, timeStamp: 1000 }));
+    h.bridge.handleInput(ev('pointerup', 10, 10, { pointerId: 1, buttons: 0, timeStamp: 1005 }));
+  };
+
+  // Fresh bridge, never bridge-focused: external focus/blur are observed only
+  // for :focus pseudo reconciliation; no bubbling pair is synthesized.
+  {
+    const { h, b1, log } = scene(false);
+    b1.focus();
+    b1.blur();
+    assert.deepEqual(log, [
+      ['focus', 'b1', null],
+      ['blur', 'b1', null],
+    ], 'fresh-bridge external focus/blur emit only the non-bubbling originals');
+    h.bridge.dispose();
+  }
+
+  // Bridge-focused b1: external blur/focus switch and no-op focus()/blur()
+  // emit no phantom focusin/focusout (only the air-vnode originals).
+  {
+    const { h, b1, b2, log } = scene(false);
+    clickB1(h);
+    assert.equal(h.d.activeElement, b1);
+    log.length = 0;
+    b1.blur();
+    b2.focus();
+    b2.focus();
+    b1.blur();
+    assert.deepEqual(log, [
+      ['blur', 'b1', null],
+      ['focus', 'b2', null],
+      ['focus', 'b2', null],
+      ['blur', 'b1', null],
+    ], 'external switch and no-op calls add no focusin/focusout');
+    assert.equal(b1._hasPseudo('focus'), false, 'external blur still reconciles :focus pseudo');
+    h.bridge.dispose();
+  }
+
+  // Ancestor capture stopPropagation on external blur: nothing is queued, so
+  // no stale focusout can arrive later on unrelated input (regression P1-2).
+  {
+    const { h, b1, b2, log } = scene(true);
+    const wrap = h.d.getElementById('wrap');
+    clickB1(h);
+    wrap.addEventListener('blur', (e) => e.stopPropagation(), true);
+    log.length = 0;
+    b1.blur();
+    assert.deepEqual(log, [], 'capture stopPropagation swallows the external blur entirely');
+    assert.equal(b1._hasPseudo('focus'), false, 'doc capture reconcile still clears :focus');
+    b2.focus();
+    h.bridge.handleInput(ev('pointermove', 500, 500, { pointerId: 1, timeStamp: 3000 }));
+    assert.deepEqual(log, [
+      ['focus', 'b2', null],
+    ], 'no stale focusout delivered on the unrelated pointermove');
+    h.bridge.dispose();
+  }
+
+  // Target stopImmediatePropagation on external blur: likewise no queued pair
+  // and no late delivery on unrelated input.
+  {
+    const { h, b1, log } = scene(false);
+    clickB1(h);
+    b1.addEventListener('blur', (e) => { log.push(['blur-stop', 'b1', null]); e.stopImmediatePropagation(); });
+    log.length = 0;
+    b1.blur();
+    h.bridge.handleInput(ev('pointermove', 500, 500, { pointerId: 1, timeStamp: 3000 }));
+    assert.deepEqual(log, [
+      ['blur', 'b1', null],
+      ['blur-stop', 'b1', null],
+    ], 'stopImmediatePropagation leaves no queued pair for later input');
+    h.bridge.dispose();
+  }
+});
+
+test('M581: hitTestDocument reads function-form doc._transformSideTables; explicit null means no override', () => {
+  const s = hitScene();
+  s.d.body.innerHTML = '<div id="rec"></div>';
+  const node = s.d.getElementById('rec');
+  const rec = createStyleRecord();
+  writeStyleU32(rec, STYLE_U32.TRANSFORM_REF, 0);
+  node.styleRecord = rec;
+  s.set(node, 0, 0, 40, 40);
+  s.d._transformSideTables = () => ({ transforms: [[1, 0, 0, 1, 60, 0]] });
+  assert.equal(s.hit(80, 20).target, node, 'function-form doc tables translate direct hitTestDocument hits');
+  assert.equal(s.hit(20, 20), null, 'original position misses under doc tables');
+  assert.equal(s.hit(80, 20, { sideTables: null }).target, node, 'explicit sideTables:null is no-override, doc fallback applies');
+  assert.equal(s.hit(80, 20, { getSideTables: () => null }).target, node, 'getSideTables returning null is no-override, doc fallback applies');
+  s.d._transformSideTables = () => { throw new Error('tables'); };
+  assert.equal(s.hit(20, 20).target, node, 'throwing doc provider isolated, plain hit preserved');
+  assert.equal(s.hit(80, 20), null);
 });
 
 test('M581: perf guard - 1200 sibling hit tests stay linear (no quadratic blowup)', () => {
