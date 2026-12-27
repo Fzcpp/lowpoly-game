@@ -1907,6 +1907,46 @@ test('resolver pseudo-less shared arrays paint under every forced pseudo they ar
   assert.deepEqual(pseudoItems(bareThenKeyedVisits), ['::after:background'], 'later keyed visit still paints ::after');
 });
 
+test('resolver pseudo-less shared Maps paint under every forced pseudo they are reached with (static parity)', () => {
+  const scene = singleCardScene();
+  const base = {
+    root: scene.card,
+    styleOf: scene.styleOf,
+    layoutOf: scene.layoutOf,
+    viewport: DEFAULT_VP,
+  };
+  const pseudoStyle = { bgColor: [1, 0, 0, 1] };
+  // Descriptor omits originNode (supplied by the Map key) and pseudo (supplied by the enclosing
+  // pseudo key, or null when walked bare). The Map supplies its own fallback origin per entry, but
+  // the forced pseudo still comes from outside, so no such Map may be identity-memoized.
+  const inner = { style: pseudoStyle };
+  const pseudoItems = (plan) => plan.items.filter((item) => item.pseudo).map((item) => `${item.pseudo}:${item.role}`);
+  const assertParity = (label, resolverValue, staticValue) => {
+    const resolverPlan = buildRenderPlan({ ...base, pseudoElements: resolverValue });
+    const staticPlan = buildRenderPlan({ ...base, pseudoElements: staticValue });
+    assert.equal(JSON.stringify(resolverPlan), JSON.stringify(staticPlan), `${label}: resolver plan matches static input`);
+    return resolverPlan;
+  };
+
+  for (const keyMode of ['numeric', 'object']) {
+    const shared = new Map([[keyMode === 'numeric' ? scene.card.nodeId : scene.card, inner]]);
+
+    const bothKeys = assertParity(
+      `shared ${keyMode}-keyed Map under both pseudo keys`,
+      () => ({ '::before': shared, '::after': shared }),
+      { '::before': shared, '::after': shared },
+    );
+    assert.deepEqual(pseudoItems(bothKeys), ['::before:background', '::after:background'], `shared ${keyMode}-keyed Map paints both pseudos`);
+
+    const bareThenKeyed = assertParity(
+      `shared ${keyMode}-keyed Map walked bare then under ::after`,
+      () => [shared, { '::after': shared }],
+      [shared, { '::after': shared }],
+    );
+    assert.deepEqual(pseudoItems(bareThenKeyed), ['::after:background'], `bare walk drops the descriptor, the keyed walk still paints ::after (${keyMode}-keyed Map)`);
+  }
+});
+
 test('P2-1: a shared container reached from different fallback contexts paints at each context origin', () => {
   const c1 = el('div', { nodeId: 2 });
   const c2 = el('div', { nodeId: 3 });

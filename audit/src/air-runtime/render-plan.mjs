@@ -2811,6 +2811,12 @@ export function buildRenderPlan(input = {}) {
     const seenById = new Map();
     const seenByObject = new Map();
     const skipContainers = new WeakSet();
+    // Dependence bits returned by walkValue / considerDescriptor: a container is identity-memoized
+    // only when its walk needed neither context input (bitmask 0). An origin-keyed Map entry
+    // supplies its own fallback origin internally, so only the origin bit is masked out there;
+    // the forced-pseudo bit still comes from outside the Map and must keep propagating.
+    const DEP_ORIGIN = 1;
+    const DEP_PSEUDO = 2;
     const propertyIsEnumerable = Object.prototype.propertyIsEnumerable;
     // Most descriptor records carry one of these enumerable own keys; checking them first avoids an
     // Object.keys allocation on the repeated-batch path while staying identical to the Object.keys scan.
@@ -2823,7 +2829,7 @@ export function buildRenderPlan(input = {}) {
       // context-independent: the same shared array under ::before / ::after keys, or bare before a
       // pseudo key, must be walked again under each forced pseudo.
       const usesForcedPseudo = raw.pseudo === undefined && raw.pseudoElement === undefined;
-      const depends = usesFallback || usesForcedPseudo;
+      const depends = (usesFallback ? DEP_ORIGIN : 0) | (usesForcedPseudo ? DEP_PSEUDO : 0);
       let origin = usesFallback ? fallbackOrigin : (raw.originNode !== undefined ? raw.originNode : raw.origin);
       if (!isPseudoOriginKey(origin)) return depends;
       if (origin === visitNode || (typeof origin === 'number' && queriedId >= 0 && origin === queriedId)) origin = visitNode;
@@ -2862,31 +2868,32 @@ export function buildRenderPlan(input = {}) {
       return depends;
     }
 
-    // Walks one resolver result and returns true when the outcome depended on either context input passed
-    // in by the caller: the fallback origin (visit node, or a Map key for values nested inside that Map)
-    // or the forced pseudo. Only containers whose outcome is independent of both are remembered in
+    // Walks one resolver result and returns a dependence bitmask of the context inputs the outcome
+    // depended on: DEP_ORIGIN (the fallback origin — visit node, or a Map key for values nested inside
+    // that Map) and/or DEP_PSEUDO (the forced pseudo). Only containers with mask 0 are remembered in
     // `skipContainers`, so a shared precomputed batch is skipped in O(1) on later visits while reused
     // containers reached from another context (e.g. one array shared under two Map-key origins, shared
     // bare and inside a Map, or shared under ::before / ::after keys) are still walked for that context.
     function walkValue(value, visitNode, queriedId, fallbackOrigin, forcedPseudo) {
-      if (value === null || value === undefined || typeof value !== 'object') return false;
-      if (skipContainers.has(value)) return false;
+      if (value === null || value === undefined || typeof value !== 'object') return 0;
+      if (skipContainers.has(value)) return 0;
       if (Array.isArray(value) || value instanceof Set) {
-        let depends = false;
+        let depends = 0;
         for (const item of value) {
-          if (walkValue(item, visitNode, queriedId, fallbackOrigin, forcedPseudo)) depends = true;
+          depends |= walkValue(item, visitNode, queriedId, fallbackOrigin, forcedPseudo);
         }
         if (!depends) skipContainers.add(value);
         return depends;
       }
       if (value instanceof Map) {
-        let depends = false;
+        let depends = 0;
         for (const [key, inner] of value) {
           if (isPseudoOriginKey(key)) {
-            // The key is part of this Map, so fallback use inside its value is internal to the Map.
-            walkValue(inner, visitNode, queriedId, key, forcedPseudo);
-          } else if (walkValue(inner, visitNode, queriedId, fallbackOrigin, forcedPseudo)) {
-            depends = true;
+            // The key is part of this Map, so fallback use inside its value is internal to the Map;
+            // dependence on the forced pseudo (supplied from outside the Map) must still propagate.
+            depends |= walkValue(inner, visitNode, queriedId, key, forcedPseudo) & ~DEP_ORIGIN;
+          } else {
+            depends |= walkValue(inner, visitNode, queriedId, fallbackOrigin, forcedPseudo);
           }
         }
         if (!depends) skipContainers.add(value);
@@ -2912,11 +2919,11 @@ export function buildRenderPlan(input = {}) {
       if (isDescriptor) return considerDescriptor(value, visitNode, queriedId, fallbackOrigin, forcedPseudo);
       // Pseudo-keyed record: skip keys that are not ::before / ::after individually; an empty record or
       // irrelevant dictionary yields no descriptors and is safe to skip by identity.
-      let depends = false;
+      let depends = 0;
       for (let i = 0; i < keys.length; i++) {
         const pseudo = normalizePseudoElementName(keys[i]);
         if (pseudo === null) continue;
-        if (walkValue(value[keys[i]], visitNode, queriedId, fallbackOrigin, pseudo)) depends = true;
+        depends |= walkValue(value[keys[i]], visitNode, queriedId, fallbackOrigin, pseudo);
       }
       if (!depends) skipContainers.add(value);
       return depends;
