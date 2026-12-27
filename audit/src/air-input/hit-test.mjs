@@ -12,7 +12,10 @@
  * 变换（transform，见 transform.mjs）：
  * - 节点变换矩阵来自样式：普通样式对象的 `style.transform`（矩阵数组/对象/CSS 字符串）或 `style.transformRef`，
  *   StyleRecord 的 `TRANSFORM_REF` 句柄经 `sideTables.transform` / `sideTables.transforms` 解析；
+ *   入参未提供侧表时回退到文档级 `doc._transformSideTables`（对象），显式入参优先；
  *   矩阵约定 `[a, b, c, d, tx, ty]`（CSS matrix(a,b,c,d,e,f)）。
+ * - 默认布局读取中节点 `getBoundingClientRect()` 返回零面积盒（零桩）时穿透到 `doc._layoutProvider`
+ *   继续查找真实几何；`_layoutRect()` 的结果（air-vnode 真实几何入口）优先且不被该回退覆盖。
  * - transform-origin 取 `style.transformOrigin` / `style['transform-origin']`，缺省按 CSS 默认 50% 50%（盒中心）。
  * - 命中：把指针逆变换回节点未变换的文档空间，再与布局盒矩形做原半开区间判定（旋转/缩放/平移/斜切/矩阵组合
  *   都是精确四边形判定，而非 AABB）；奇异矩阵（如 scale(0)，行列式≈0）节点自身不可命中。
@@ -180,7 +183,16 @@ export function defaultGetLayoutOf(doc, node) {
   if (typeof node.getBoundingClientRect === 'function') {
     try {
       const raw = node.getBoundingClientRect();
-      if (raw && typeof raw === 'object') return raw;
+      // 零面积盒（桩/零矩形）不当作节点真实几何：穿透到 doc._layoutProvider 继续查找；
+      // 已归一化为空盒且无 provider 时仍返回该空格盒，保持既有「无几何→永不命中」结果。
+      if (raw && typeof raw === 'object') {
+        const probe = normalizeLayoutBox(raw);
+        if (probe && probe.width === 0 && probe.height === 0 && doc && doc._layoutProvider) {
+          const provided = queryLayoutProvider(doc._layoutProvider, node);
+          if (provided) return provided;
+        }
+        return raw;
+      }
     } catch { /* 忽略 */ }
   }
   if (doc && doc._layoutProvider) return queryLayoutProvider(doc._layoutProvider, node);
@@ -231,6 +243,16 @@ export function hitTestDocument(input) {
     sideTables = null;
   }
   if (!sideTables || typeof sideTables !== 'object') sideTables = null;
+  if (!sideTables) {
+    // 文档级侧表回退（附加式）：宿主/样式解析器可把当前 transform 侧表挂到 doc 上，
+    // 免得每帧重新构造桥选项。仅在入参未提供侧表时生效，不改变既有显式侧表优先级。
+    try {
+      const attached = doc._transformSideTables;
+      if (attached && typeof attached === 'object') sideTables = attached;
+    } catch {
+      sideTables = null;
+    }
+  }
 
   function safeStyle(node) {
     try {
