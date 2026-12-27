@@ -207,6 +207,13 @@
  *     once settled it marks a media-ready overlay dirty and renders with the resource map
  *     populated. Failures are counted in diagnostics
  *     (`imageResources.docImages.failed` / `imageResources.svg.error`) without failing the page.
+ *     Opt-in held clock (M763): `options.holdClockWhileMediaGated` (default-off) freezes
+ *     the game-visible `tick`/`now` instant at the episode's first gated instant for the
+ *     duration of the hold, so queued rAF callbacks on the first presented frame observe a
+ *     zero hold delta instead of one giant frame gap; the gate budget clock still runs on
+ *     the raw wall source (the 5000ms fail-open budget is preserved verbatim), and the hold
+ *     is exposed as `gate.heldTicks` / `gate.heldElapsedMs` / `gate.heldMs` (+
+ *     `clock.holdOffsetMs`) diagnostics. Steady presented frames carry no held fields.
  *   - Media-gate timeout (M701 R4): a pending episode is held for at most a whole-gate time
  *     budget on the boot clock — `options.mediaGateTimeoutMs`, default
  *     `DEFAULT_MEDIA_GATE_TIMEOUT_MS` (5000ms); `0` fails open on the first pending tick and
@@ -657,6 +664,16 @@ function validateFactoryInput(input) {
     }
     mediaGateTimeoutMs = mediaGateTimeoutRaw;
   }
+  // M763: opt-in held clock while the media gate holds frames (default-off).
+  // Boolean only — the freeze is infinite until the gate opens; the raw-wall
+  // fail-open budget above still bounds the wall episode.
+  let holdClockWhileMediaGated = false;
+  if (options.holdClockWhileMediaGated !== undefined && options.holdClockWhileMediaGated !== null) {
+    if (typeof options.holdClockWhileMediaGated !== 'boolean') {
+      throw airWebBootError(CODES.INVALID_OPTIONS, 'createAirGameBoot: options.holdClockWhileMediaGated must be a boolean (default false)');
+    }
+    holdClockWhileMediaGated = options.holdClockWhileMediaGated;
+  }
   if (options.clearColor !== undefined && options.clearColor !== null) {
     if (!normalizeClearColorValue(options.clearColor)) {
       throw airWebBootError(CODES.INVALID_OPTIONS, 'createAirGameBoot: options.clearColor must be [r,g,b,a] (0..1 numbers) or {r,g,b,a}');
@@ -683,6 +700,7 @@ function validateFactoryInput(input) {
     virtualTime: virtualTime === undefined ? null : virtualTime,
     clockOption: options.clock !== undefined && options.clock !== null ? options.clock : null,
     mediaGateTimeoutMs,
+    holdClockWhileMediaGated,
     svgMaxEntries,
   };
 }
@@ -769,6 +787,16 @@ export function createAirGameBoot(input = {}) {
   let mediaGateHeldMsTotal = 0;
   let mediaGateHeldMsLast = 0;
   let gameClockHeldTicks = 0;
+  // M763: opt-in held clock (options.holdClockWhileMediaGated, default-off).
+  // While the media gate holds frames, the game-visible tick/now instants
+  // freeze at the episode's first gated instant; the gate budget keeps
+  // running on the raw wall source (5000ms fail-open preserved), and the
+  // hold is accumulated as gate.heldMs / clock.holdOffsetMs diagnostics.
+  let clockHoldActive = false;
+  let clockHoldSinceRawMs = null;
+  let clockHoldTicks = 0;
+  let clockHoldLastGapMs = 0;
+  let clockHoldTotalMs = 0;
   let mediaDisposed = false;
   let bootResourceMap = null;
   let runtimeResourceMap = null;
@@ -965,6 +993,7 @@ export function createAirGameBoot(input = {}) {
       now: () => readClockSource(),
       virtual,
       startTime: typeof cfg.virtualTime === 'number' ? cfg.virtualTime : undefined,
+      hold: cfg.holdClockWhileMediaGated === true,
     });
     return bootClock;
   }
@@ -979,6 +1008,72 @@ export function createAirGameBoot(input = {}) {
   // chain is consulted (live mode) or the pinned instant is kept (virtual).
   function tickClock(timestamp) {
     return ensureBootClock().tick(timestamp).timestamp;
+  }
+
+  // M763 raw wall instant (unheld): while the clock is held, gate-budget
+  // and episode bookkeeping keep running on the raw source so the
+  // mediaGateTimeoutMs fail-open budget is preserved exactly. Falls back
+  // to the source chain when the clock is not hold-capable.
+  function rawNowMs() {
+    const clock = ensureBootClock();
+    if (clock && typeof clock.rawNow === 'function') return clock.rawNow();
+    return nowMs();
+  }
+
+  // M763: current held gap in raw-wall ms (0 while not held). After a
+  // release the accumulated gap lives in clock.holdOffsetMs (getStats);
+  // the boot-level mirrors below keep the last episode's gap readable.
+  function clockHoldGapMs() {
+    if (!clockHoldActive) return 0;
+    const frozen = clockHoldSinceRawMs;
+    if (frozen === null) return 0;
+    // The absorbed tick candidate is the raw standpoint while held: in
+    // virtual mode rawNow() IS the frozen instant, so the gap must come
+    // from the last candidate the clock absorbed (lastCandidateRaw).
+    const clock = ensureBootClock();
+    const hs = clock && typeof clock.holdStats === 'function' ? clock.holdStats() : null;
+    const cand = hs && typeof hs.lastCandidateRaw === 'number' ? hs.lastCandidateRaw : rawNowMs();
+    return Math.max(0, cand - frozen);
+  }
+
+  function engageClockHold(firstGatedTs) {
+    if (cfg.holdClockWhileMediaGated !== true || clockHoldActive) return;
+    const clock = ensureBootClock();
+    if (!clock || typeof clock.holdAt !== 'function') return;
+    clock.holdAt(firstGatedTs);
+    clockHoldActive = true;
+    // Anchor on the freeze instant (the candidate axis ticks arrive on);
+    // rawNowMs() would drift off-axis under explicit live timestamps.
+    clockHoldSinceRawMs = typeof firstGatedTs === 'number' && Number.isFinite(firstGatedTs)
+      ? firstGatedTs
+      : rawNowMs();
+    clockHoldTicks = 0;
+    clockHoldLastGapMs = 0;
+  }
+
+  function releaseClockHold(atRawTs) {
+    if (!clockHoldActive) return 0;
+    const frozen = clockHoldSinceRawMs;
+    const clock = ensureBootClock();
+    const hs = clock && typeof clock.holdStats === 'function' ? clock.holdStats() : null;
+    let rawAt = typeof atRawTs === 'number' && Number.isFinite(atRawTs) ? atRawTs : null;
+    if (rawAt === null) {
+      rawAt = hs && typeof hs.lastCandidateRaw === 'number' ? hs.lastCandidateRaw : rawNowMs();
+    }
+    let gap = 0;
+    if (frozen !== null && rawAt > frozen) gap = rawAt - frozen;
+    else if (frozen !== null && hs && typeof hs.lastCandidateRaw === 'number' && hs.lastCandidateRaw > frozen) {
+      gap = hs.lastCandidateRaw - frozen;
+    }
+    clockHoldLastGapMs = gap;
+    clockHoldTotalMs += gap;
+    if (clock && typeof clock.releaseHold === 'function') {
+      try { clock.releaseHold(rawAt); } catch { /* bookkeeping below still stands */ }
+    }
+    clockHoldActive = false;
+    clockHoldSinceRawMs = null;
+    clockHoldTicks = 0;
+    return gap;
   }
 
   function checkDisposed(stage) {
@@ -2277,7 +2372,13 @@ export function createAirGameBoot(input = {}) {
     const loaderStats = loaderStatsOverride && typeof loaderStatsOverride === 'object'
       ? loaderStatsOverride
       : (readLoaderStatsSafe() || fallbackLoaderStats);
-    const snapshotNow = typeof nowOverride === 'number' && Number.isFinite(nowOverride) ? nowOverride : nowMs();
+    // M763: snapshot ages/startedAt are raw-wall readings (startedAt stamps
+    // come from nowMs() — frozen during a hold, raw otherwise — so ages
+    // must be computed against the raw source to stay comparable). The
+    // default-off path keeps the pre-M763 single now() read.
+    const snapshotNow = typeof nowOverride === 'number' && Number.isFinite(nowOverride)
+      ? nowOverride
+      : (cfg.holdClockWhileMediaGated === true ? rawNowMs() : nowMs());
     const docPendingSources = pendingDocSources(snapshotNow);
     const svgPendingSources = pendingSvgSources(snapshotNow);
     let oldestPendingAgeMs = null;
@@ -2322,6 +2423,13 @@ export function createAirGameBoot(input = {}) {
         heldTicks: mediaGateHeldTicks,
         heldMsLast: mediaGateHeldMsLast,
         heldMsTotal: mediaGateHeldMsTotal,
+        // M763: opt-in held clock (default-off; off => all zero/false).
+        // `heldElapsedMs` aliases heldMsLast for the freeze-aware reader;
+        // `heldMs` is the accumulated released gap (clock offset fold).
+        holdClock: cfg.holdClockWhileMediaGated === true,
+        clockHeld: clockHoldActive,
+        heldElapsedMs: clockHoldActive ? clockHoldGapMs() : clockHoldLastGapMs,
+        heldMs: clockHoldTotalMs,
       },
       docImages: {
         loadCalls: loaderStats.loadCalls,
@@ -3089,6 +3197,9 @@ export function createAirGameBoot(input = {}) {
       mediaGatePendingSinceMs = null;
       mediaGateTimedOut = false;
       mediaGatePendingSignature = '';
+      // M763: the gate opened (media settled) — release any held clock so
+      // the present tick resumes game-visible time from the frozen point.
+      if (clockHoldActive) releaseClockHold();
       // M737: the held-clock episode closes with the gate episode. The span
       // was already folded into totals on every gated tick; clear the anchor.
       mediaGateHeldSinceMs = null;
@@ -3116,7 +3227,14 @@ export function createAirGameBoot(input = {}) {
     } else if (mediaGatePendingSignature === '') {
       mediaGatePendingSignature = signature;
     }
-    const elapsedMs = Math.max(0, now - mediaGatePendingSinceMs);
+    // M763 budget clock runs on the RAW wall source: while held, nowMs()
+    // is frozen at the episode's first gated instant, so elapsed must be
+    // measured raw-vs-raw (both anchors are raw) for the 5000ms fail-open
+    // to fire on wall time exactly as before. Default-off keeps the
+    // single-read path (`now` above).
+    const elapsedMs = cfg.holdClockWhileMediaGated === true
+      ? Math.max(0, rawNowMs() - mediaGatePendingSinceMs)
+      : Math.max(0, now - mediaGatePendingSinceMs);
     if (!mediaGateTimedOut && elapsedMs >= cfg.mediaGateTimeoutMs) {
       mediaGateTimedOut = true;
       stats.mediaGateTimeouts += 1;
@@ -3204,9 +3322,17 @@ export function createAirGameBoot(input = {}) {
         // below runs normally (queued game callbacks drain, overlay redraws) without
         // waiting for the stuck source; `mediaReadyDirty` still triggers a redraw once
         // the episode settles. Counters expose the fail-open frames in diagnostics.
+        // M763: fail-open is a release point — the held clock resumes from
+        // the frozen instant before the drain below runs game callbacks.
+        if (clockHoldActive) releaseClockHold();
         stats.mediaGateFailOpenFrames += 1;
         lastMediaSnapshot = buildMediaSnapshot();
         boot.imageResources = lastMediaSnapshot;
+      }
+      if (mediaGate.timedOut && clockHoldActive) {
+        // M763 fail-open release (see the timedOut block above): kept
+        // adjacent to the drain so no presented path can skip it.
+        releaseClockHold();
       }
       if (mediaGate.gated) {
         // M737: bookkeep the held span. Every gated tick advances the boot
@@ -3220,7 +3346,17 @@ export function createAirGameBoot(input = {}) {
         }
         mediaGateHeldTicks += 1;
         gameClockHeldTicks += 1;
-        mediaGateHeldMsLast = Math.max(0, ts - mediaGateHeldSinceMs);
+        // M763: with the held clock on, the raw span (not the frozen ts
+        // delta) is the hold; engage once per episode. The freeze engages
+        // at THIS tick's instant, so held callbacks drain at the frozen
+        // instant on the first presented frame.
+        if (cfg.holdClockWhileMediaGated === true) {
+          engageClockHold(ts);
+          clockHoldTicks += 1;
+          mediaGateHeldMsLast = clockHoldGapMs();
+        } else {
+          mediaGateHeldMsLast = Math.max(0, ts - mediaGateHeldSinceMs);
+        }
         mediaGateHeldMsTotal = Math.max(mediaGateHeldMsTotal, mediaGateHeldMsLast);
         // M669: hold queued game rAF callbacks while media is pending. Draining first
         // lets a shared-context game pass clear/repaint the default framebuffer on a
@@ -3250,7 +3386,11 @@ export function createAirGameBoot(input = {}) {
           media: lastMediaSnapshot,
           // M737: the hold is visible on the gated result itself (host delta
           // since the episode's first gated tick), not only via diagnostics.
+          // M763: held-clock ticks carry the raw hold span + tick count.
           mediaGateHeldMs: mediaGateHeldMsLast,
+          ...(cfg.holdClockWhileMediaGated === true
+            ? { clockHeld: true, heldElapsedMs: mediaGateHeldMsLast, heldTicks: mediaGateHeldTicks }
+            : {}),
         };
         boot.lastFrame = gated;
         return gated;
@@ -3368,6 +3508,15 @@ export function createAirGameBoot(input = {}) {
       if (gameClockHeldTicks > 0) {
         result.mediaGateHeldTicks = gameClockHeldTicks;
         result.mediaGateHeldMs = mediaGateHeldMsLast;
+        // M763: with the held clock on, also surface the released hold
+        // on the first presented frame. The release folded the whole
+        // wall gap (presenting stamp included) into the clock offset, so
+        // heldElapsedMs/heldMs here read the released fold — one present
+        // delta past the M737 `mediaGateHeldMs` (gated ticks only).
+        if (cfg.holdClockWhileMediaGated === true) {
+          result.heldElapsedMs = clockHoldLastGapMs;
+          result.heldMs = clockHoldTotalMs;
+        }
         gameClockHeldTicks = 0;
       }
       boot.lastFrame = result;
