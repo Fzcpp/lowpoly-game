@@ -7389,6 +7389,29 @@ export function buildRenderPlan(input = {}) {
     }
   }
 
+  // M1069: attach `borderWidths: [top, right, bottom, left]` only when a box-family item
+  // has a visible border whose four side widths are not all equal (and at least one side
+  // is positive). Uniform widths, zero borders, invisible border color, and non-box kinds
+  // omit the field so legacy item/box snapshots and the uniform shader path stay byte-identical.
+  function nonUniformBorderWidths4(raw) {
+    if (raw === undefined || raw === null) return null;
+    if (Array.isArray(raw) || ArrayBuffer.isView(raw)) {
+      if (raw.length < 4) return null;
+      const w = [
+        Math.max(0, finiteOr(Number(raw[0]), 0)),
+        Math.max(0, finiteOr(Number(raw[1]), 0)),
+        Math.max(0, finiteOr(Number(raw[2]), 0)),
+        Math.max(0, finiteOr(Number(raw[3]), 0)),
+      ];
+      if (w[0] === w[1] && w[1] === w[2] && w[2] === w[3]) return null;
+      return w[0] > 0 || w[1] > 0 || w[2] > 0 || w[3] > 0 ? w : null;
+    }
+    if (typeof raw === 'object' && (raw.top !== undefined || raw.left !== undefined)) {
+      return nonUniformBorderWidths4([raw.top, raw.right, raw.bottom, raw.left]);
+    }
+    return null;
+  }
+
   function emitItem(fields) {
     const rawTexture = fields.textureRef !== undefined ? fields.textureRef : null;
     const pageSource = fields.texOrAtlasPage !== undefined
@@ -7526,6 +7549,12 @@ export function buildRenderPlan(input = {}) {
       if (cloned) item.selectionStyle = cloned;
     }
     if (fields.ellipsis === true) item.ellipsis = true;
+    if ((item.kind === RENDER_KIND.BOX || item.kind === RENDER_KIND.LINEAR_GRAD || item.kind === RENDER_KIND.RADIAL_GRAD)
+      && item.borderWidth > 0
+      && Array.isArray(item.borderColor) && item.borderColor[3] > 0) {
+      const perSide = nonUniformBorderWidths4(fields.borderWidths);
+      if (perSide) item.borderWidths = perSide;
+    }
     const index = items.length;
     items.push(item);
     return index;
@@ -8450,6 +8479,7 @@ export function buildRenderPlan(input = {}) {
         color: fill,
         borderColor,
         borderWidth,
+        borderWidths: style.borderWidths,
         matrix: localMatrix,
         clipRect: clipScreen,
         textureRef: null,
@@ -8483,6 +8513,7 @@ export function buildRenderPlan(input = {}) {
         color: TRANSPARENT,
         borderColor,
         borderWidth: style.borderWidth,
+        borderWidths: style.borderWidths,
         matrix: localMatrix,
         clipRect: clipScreen,
         textureRef: null,
