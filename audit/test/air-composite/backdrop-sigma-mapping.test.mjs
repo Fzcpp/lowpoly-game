@@ -31,9 +31,21 @@ function makeItem(overrides = {}) {
   };
 }
 
-function makeSpy() {
+function makeSpy(gl) {
   const calls = [];
   const fn = (opts) => {
+    // Record caller GL texture state as observed by the executor (P1-1).
+    if (gl) {
+      try {
+        opts.callerActiveTexture = gl.getParameter(GL.ACTIVE_TEXTURE);
+        const savedActive = opts.callerActiveTexture;
+        gl.activeTexture(GL.TEXTURE0);
+        opts.callerUnit0Texture = gl.getParameter(GL.TEXTURE_BINDING_2D);
+        gl.activeTexture(savedActive);
+      } catch {
+        opts.callerActiveTexture = undefined;
+      }
+    }
     calls.push(opts);
     return { passCount: 1, drawCalls: 1, blurPx: opts.blurPx };
   };
@@ -188,6 +200,61 @@ test('m985: sourceTexture gets CLAMP_TO_EDGE texParameteri on unit 0 with caller
   assert.deepEqual(env.errors, []);
 });
 
+test('m985: clamp helper preserves caller state when ACTIVE_TEXTURE is TEXTURE1 (P1-1)', () => {
+  const env = createMockGL({ defaultViewportWidth: 400, defaultViewportHeight: 300 });
+  const tex0 = env.createTexture();
+  const tex1 = env.createTexture();
+  const srcTex = env.createTexture();
+  srcTex.params.set(GL.TEXTURE_WRAP_S, 0x2901); // REPEAT
+  srcTex.params.set(GL.TEXTURE_WRAP_T, 0x2901);
+
+  // Caller state: tex0 bound on unit 0, tex1 bound on unit 1, unit 1 active.
+  env.gl.activeTexture(GL.TEXTURE0);
+  env.gl.bindTexture(GL.TEXTURE_2D, tex0);
+  env.gl.activeTexture(GL.TEXTURE1);
+  env.gl.bindTexture(GL.TEXTURE_2D, tex1);
+  assert.equal(env.state.activeTexture, GL.TEXTURE1);
+
+  const clamped = clampSourceTextureToEdge(env.gl, srcTex);
+  assert.equal(clamped, true);
+  assert.equal(srcTex.params.get(GL.TEXTURE_WRAP_S), GL.CLAMP_TO_EDGE);
+  assert.equal(srcTex.params.get(GL.TEXTURE_WRAP_T), GL.CLAMP_TO_EDGE);
+  // Both units' bindings + the active unit survive the helper.
+  assert.equal(env.state.activeTexture, GL.TEXTURE1, 'ACTIVE_TEXTURE restored');
+  assert.equal(env.state.texturesByUnit.get(GL.TEXTURE0), tex0, 'unit-0 binding not clobbered with active-unit texture');
+  assert.equal(env.state.texturesByUnit.get(GL.TEXTURE1), tex1, 'unit-1 binding intact');
+  assert.deepEqual(env.errors, []);
+});
+
+test('m985: apply() preserves TEXTURE1 caller state around the source clamp (P1-1)', () => {
+  const env = createMockGL({ defaultViewportWidth: 400, defaultViewportHeight: 300 });
+  env.gl.viewport(0, 0, 400, 300);
+
+  const tex0 = env.createTexture();
+  const tex1 = env.createTexture();
+  const srcTex = env.createTexture();
+  env.gl.activeTexture(GL.TEXTURE0);
+  env.gl.bindTexture(GL.TEXTURE_2D, tex0);
+  env.gl.activeTexture(GL.TEXTURE1);
+  env.gl.bindTexture(GL.TEXTURE_2D, tex1);
+  assert.equal(env.state.activeTexture, GL.TEXTURE1);
+
+  const spy = makeSpy(env.gl);
+  const pass = createBackdropBlurPass({ gl: env.gl, blur: spy });
+  const res = pass.apply([makeItem({ blur: 7 })], { viewport: [0, 0, 400, 300], sourceTexture: srcTex });
+  assert.equal(res.ok, true);
+  assert.equal(res.items[0].sourceTextureClamped, true);
+  assert.equal(srcTex.params.get(GL.TEXTURE_WRAP_S), GL.CLAMP_TO_EDGE);
+  // The executor observes the caller's classes unchanged, and the outer
+  // snapshot/restore at apply() exit leaves the same state behind.
+  assert.equal(spy.calls[0].callerActiveTexture, GL.TEXTURE1);
+  assert.equal(spy.calls[0].callerUnit0Texture, tex0);
+  assert.equal(env.state.activeTexture, GL.TEXTURE1, 'active unit restored after apply');
+  assert.equal(env.state.texturesByUnit.get(GL.TEXTURE0), tex0, 'unit-0 binding intact after apply');
+  assert.equal(env.state.texturesByUnit.get(GL.TEXTURE1), tex1, 'unit-1 binding intact after apply');
+  assert.deepEqual(env.errors, []);
+});
+
 test('m985: clampSourceTextureToEdge is a no-op (false) for missing/hostile textures and never throws', () => {
   const env = createMockGL();
   assert.equal(clampSourceTextureToEdge(env.gl, null), false);
@@ -313,7 +380,7 @@ test('m985: NaN blur radius fails closed structured (INVALID_ITEM) with zero exe
 test('m985: missing/hostile backdrop handles never throw bare TypeErrors out of apply (structured or tolerated)', () => {
   const env = createMockGL({ defaultViewportWidth: 400, defaultViewportHeight: 300 });
   env.gl.viewport(0, 0, 400, 300);
-  const spy = makeSpy();
+  const spy = makeSpy(env.gl);
   const pass = createBackdropBlurPass({ gl: env.gl, blur: spy });
 
   // Null/undefined sourceTexture simply means live-canvas mode (no clamp).
@@ -323,12 +390,24 @@ test('m985: missing/hostile backdrop handles never throw bare TypeErrors out of 
   assert.equal(resNull.items[0].sourceTextureClamped, undefined);
 
   // Primitive sourceTexture is forwarded verbatim to the executor (host
-  // owns texture validity); the wrapper clamp is a no-op and must not throw.
+  // owns texture validity); the wrapper clamp is a no-op and must not
+  // throw, and must report clamped=false (P1-2: no false edge evidence).
   const resPrim = pass.apply([makeItem({ blur: 4 })], { viewport: [0, 0, 400, 300], sourceTexture: 42 });
   assert.equal(resPrim.ok, true);
   assert.equal(spy.calls[spy.calls.length - 1].sourceTexture, 42);
-  assert.equal(resPrim.items[0].sourceTextureClamped, true, 'clamp attempted, helper tolerated primitive');
+  assert.equal(resPrim.items[0].sourceTextureClamped, false, 'primitive texture was never clamped');
   assert.deepEqual(env.errors, []);
+
+  // Proxy-hostile sourceTexture: same tolerance, same honest false.
+  const hostile = new Proxy({}, {
+    get() { throw new Error('hostile texture getter'); },
+  });
+  let resHostile;
+  assert.doesNotThrow(() => {
+    resHostile = pass.apply([makeItem({ blur: 4 })], { viewport: [0, 0, 400, 300], sourceTexture: hostile });
+  });
+  assert.equal(resHostile.ok, true);
+  assert.equal(resHostile.items[0].sourceTextureClamped, false, 'hostile texture was never clamped');
 });
 
 test('m985: pooled snapshot textures carry CLAMP_TO_EDGE from fbo-pool creation (live-canvas path)', () => {

@@ -110,10 +110,7 @@ const GL_FALLBACK = Object.freeze({
   BLEND_EQUATION_ALPHA: 0x883d,
   TEXTURE_WRAP_S: 0x2802,
   TEXTURE_WRAP_T: 0x2803,
-  TEXTURE_MIN_FILTER: 0x2801,
-  TEXTURE_MAG_FILTER: 0x2800,
   CLAMP_TO_EDGE: 0x812f,
-  LINEAR: 0x2601,
   COLOR_BUFFER_BIT: 0x4000,
   NEAREST: 0x2600,
 });
@@ -812,17 +809,34 @@ function itemRawBounds(item) {
 // window UV (panel edges, half-res kernel taps past the snapshot rect)
 // would then wrap to the opposite edge instead of clamping. Before the
 // executor runs we actively bind the texture on unit 0 and set
-// TEXTURE_WRAP_S/T = CLAMP_TO_EDGE (plus LINEAR filters when unset), then
-// restore the caller's unit-0 binding. Pooled snapshot textures already
-// carry CLAMP_TO_EDGE from fbo-pool creation, so the live-canvas path is
-// untouched. `sourceValidRect`/`sourceUvRect` pin the valid UV sub-rect so
-// executor clamp uniforms can stay inside it (see resolveSourceValidRect).
+// TEXTURE_WRAP_S/T = CLAMP_TO_EDGE only (filter modes are the caller's
+// choice and are left untouched), then restore the caller's unit-0
+// binding and ACTIVE_TEXTURE. The save order matters: the caller's
+// ACTIVE_TEXTURE is recorded first, TEXTURE0 is activated, and only then
+// is TEXTURE_BINDING_2D read — it is per-unit state of the *active* unit,
+// so reading it before activating TEXTURE0 would return the wrong unit's
+// texture and clobber unit 0 on restore. Wrap params are permanent once
+// set; restoring bindings + active unit is the contract. Pooled snapshot
+// textures already carry CLAMP_TO_EDGE from fbo-pool creation, so the
+// live-canvas path is untouched. Returns true only when both
+// texParameteri calls actually ran; consumers must not report an edge
+// clamp when this returns false.
 export function clampSourceTextureToEdge(gl, texture) {
   if (!texture || (typeof texture !== 'object' && typeof texture !== 'function')) return false;
   if (!gl || typeof gl.texParameteri !== 'function') return false;
   const textureTarget = enumOf(gl, 'TEXTURE_2D');
   const texture0 = enumOf(gl, 'TEXTURE0');
-  const prevTex = safeGetParameter(gl, enumOf(gl, 'TEXTURE_BINDING_2D'));
+  const savedActiveRaw = safeGetParameter(gl, enumOf(gl, 'ACTIVE_TEXTURE'));
+  const savedActive = savedActiveRaw === undefined || savedActiveRaw === null ? texture0 : savedActiveRaw;
+  let prevTex = null;
+  if (savedActive === texture0) {
+    const raw = safeGetParameter(gl, enumOf(gl, 'TEXTURE_BINDING_2D'));
+    prevTex = raw === undefined ? null : raw;
+  } else {
+    callIf(gl, 'activeTexture', texture0);
+    const raw = safeGetParameter(gl, enumOf(gl, 'TEXTURE_BINDING_2D'));
+    prevTex = raw === undefined ? null : raw;
+  }
   let ok = true;
   try {
     callIf(gl, 'activeTexture', texture0);
@@ -832,8 +846,13 @@ export function clampSourceTextureToEdge(gl, texture) {
   } catch {
     ok = false;
   } finally {
-    callIf(gl, 'activeTexture', texture0);
-    callIf(gl, 'bindTexture', textureTarget, prevTex === undefined ? null : prevTex);
+    try {
+      callIf(gl, 'activeTexture', texture0);
+      callIf(gl, 'bindTexture', textureTarget, prevTex);
+    } catch {
+      // best-effort restore; clamping result already recorded above
+    }
+    callIf(gl, 'activeTexture', savedActive);
   }
   return ok;
 }
@@ -879,8 +898,11 @@ export function sanitizeSourceBounds(rawBounds, rawW, rawH) {
 // M985: valid UV rect of the backdrop snapshot within `sourceTexture`.
 // `sourceBounds` is [x0, y0, x1, y1] in source pixels; `sourceWidth` /
 // `sourceHeight` (or explicit `sourceTextureWidth/Height`) give the full
-// texture size. When no finite size is known the whole texture isValid is
-// reported as [0, 0, 1, 1] (executor then relies on CLAMP_TO_EDGE).
+// texture size. When no finite size is known the whole texture is
+// reported as [0, 0, 1, 1] (the executor then relies on CLAMP_TO_EDGE).
+// This value is wrapper-side evidence for custom executors only; the
+// default blur.mjs executor computes its own window UV rect and ignores
+// it (see the passOpts assignment in apply()).
 export function resolveSourceValidRect(options = {}) {
   const opts = options && typeof options === 'object' ? options : {};
   const rawW = opts.sourceTextureWidth !== undefined ? opts.sourceTextureWidth : opts.sourceWidth;
@@ -892,11 +914,6 @@ export function resolveSourceValidRect(options = {}) {
     const x1 = Math.min(1, Math.max(x0, bounds[2] / width));
     const y1 = Math.min(1, Math.max(y0, bounds[3] / height));
     return Object.freeze([x0, y0, x1, y1]);
-  }
-  if (bounds && opts.sourceTextureWidth === undefined && opts.sourceWidth === undefined) {
-    const w = bounds[2] - bounds[0];
-    const h = bounds[3] - bounds[1];
-    if (opts.sourceBoundsOnly === true && w > 0 && h > 0) return Object.freeze([0, 0, 1, 1]);
   }
   return Object.freeze([0, 0, 1, 1]);
 }
@@ -1256,7 +1273,10 @@ function computeRegionFromItem(item, context) {
   const maskSkipReason = maskOversize ? 'mask-polygon-too-large' : null;
   const skipped = skipForRegion || maskOversize;
   const finalReason = skipForRegion ? reason : maskSkipReason;
-  const blurUnits = resolveBackdropBlurUnits(blurCss, blurScale, item.algorithm !== undefined && item.algorithm !== null ? item.algorithm : algorithm);
+  // resolveBackdropBlurUnits is intentionally algorithm-independent: the
+  // CSS->sigma mapping (factor 1) is the same for gaussian and kawase;
+  // each executor branch converts blurPx to its own kernel internally.
+  const blurUnits = resolveBackdropBlurUnits(blurCss, blurScale);
   const blurPx = blurUnits.blurPx;
 
   return {
@@ -1856,6 +1876,17 @@ export function createBackdropBlurPass(options = {}) {
             sourceTextureWidth: passOpts.sourceWidth,
             sourceTextureHeight: passOpts.sourceHeight,
           };
+          // Custom-executor pass-through evidence ONLY: the default
+          // blur.mjs executor ignores these four fields and computes its
+          // own `plan.sourceUvRect` (window mapped into page-texture UV
+          // with GL flip) + window-UV clamping internally. `sourceUvRect`
+          // here is therefore NOT the same rect as blur.mjs's plan field
+          // (wrapper value = snapshot sub-rect in source-texture UV);
+          // a custom executor must not feed it back into blur.mjs's
+          // options as if it were the plan rect, or the mapping would be
+          // applied twice. Real default-path edge protection is the
+          // shader window-UV clamp + pooled CLAMP_TO_EDGE (pre-existing)
+          // and the texParameteri clamp below for caller textures.
           passOpts.sourceValidRect = resolveSourceValidRect(validRectSrc).slice();
           passOpts.sourceUvRect = passOpts.sourceValidRect.slice();
           passOpts.edgeClamp = 'CLAMP_TO_EDGE';
@@ -1865,8 +1896,7 @@ export function createBackdropBlurPass(options = {}) {
           itemResult.edgeClamp = 'CLAMP_TO_EDGE';
           itemResult.wrapMode = 'CLAMP_TO_EDGE';
           if (sourceTexture !== undefined && sourceTexture !== null) {
-            clampSourceTextureToEdge(gl, sourceTexture);
-            itemResult.sourceTextureClamped = true;
+            itemResult.sourceTextureClamped = clampSourceTextureToEdge(gl, sourceTexture) === true;
           }
         }
         if (targetFramebuffer !== undefined) {
