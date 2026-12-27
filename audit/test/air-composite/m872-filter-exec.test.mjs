@@ -908,3 +908,90 @@ test('m872-p2-5: two-shadow chain stays leak-free on the blur-chain path', () =>
   assert.deepEqual(env.errors, []);
   assert.equal(pool.getStats().inUse, 0, 'intermediate shadow blur handles released, main snapshot released in finally');
 });
+
+test('m872-p2-A: normalizeGroupFilter / beginGroup fail closed on unsupported + truncated chains', () => {
+  // url(): mixed chain must throw before any FBO acquire (never composite surviving steps).
+  assert.throws(() => normalizeGroupFilter('url(#f) brightness(2)'), RangeError);
+  assert.throws(() => normalizeGroupFilter(buildFilterState('url(#f) brightness(2)')), /unsupported filter/);
+  // Unknown function name.
+  assert.throws(() => normalizeGroupFilter('frobnicate(2) brightness(1.5)'), /unsupported filter/);
+  const unknown = buildFilterState('brightness(1.5)');
+  unknown.supported = false;
+  unknown.unsupported = ['frobnicate'];
+  assert.throws(() => normalizeGroupFilter(unknown), /unsupported filter/);
+  // supported:false with empty unsupported list (pass-path parity: blocked).
+  const bareUnsupported = buildFilterState('brightness(1.5)');
+  bareUnsupported.supported = false;
+  bareUnsupported.unsupported = [];
+  assert.throws(() => normalizeGroupFilter(bareUnsupported), /unsupported filter/);
+  // Chain > 8: truncated flag, `chain>8` label, and hand-built 9-step descriptors all throw.
+  const chain9 = Array.from({ length: 9 }, () => 'brightness(1.1)').join(' ');
+  assert.equal(buildFilterState(chain9).truncated, true);
+  assert.throws(() => normalizeGroupFilter(chain9), /chain exceeds the 8-step/);
+  assert.throws(() => normalizeGroupFilter(buildFilterState(chain9)), /chain exceeds the 8-step/);
+  const hand9 = {
+    steps: Array.from({ length: 9 }, () => ({
+      name: 'brightness', value: 1.1, matrix: [1, 0, 0, 0, 1, 0, 0, 0, 1], offset: [0, 0, 0], alpha: 1,
+    })),
+    alpha: 1,
+  };
+  assert.throws(() => normalizeGroupFilter(hand9), /exceed the group shader bound/);
+  // Exactly-8 chains still normalize.
+  const d8 = normalizeGroupFilter(Array.from({ length: 8 }, () => 'brightness(1.1)').join(' '));
+  assert.equal(d8.stepCount, 8);
+  // Drop-shadow-only is the documented exception (no colour step executes at group layer).
+  const shadowState = buildFilterState('drop-shadow(2px 5px 6px rgba(0,0,0,0.35)) brightness(1.2)');
+  assert.equal(shadowState.supported, false);
+  assert.deepEqual(shadowState.unsupported, ['drop-shadow']);
+  const dShadow = normalizeGroupFilter(shadowState);
+  assert.equal(dShadow.stepCount, 1);
+  assert.deepEqual(dShadow.unsupported, ['drop-shadow']);
+  assert.equal(normalizeGroupFilter('drop-shadow(2px 5px 6px rgba(0,0,0,0.35))'), null);
+
+  // beginGroup path: throws BEFORE acquiring an FBO (pool stays empty, stack empty).
+  const { pool } = setup();
+  const comp = createLayerCompositor({ gl: setup().env.gl, fboPool: pool });
+  assert.throws(
+    () => comp.beginGroup({ opacity: 1, bounds: [0, 0, 40, 40], filter: 'url(#f) brightness(2)' }),
+    /unsupported filter/,
+  );
+  assert.equal(comp.getStackDepth(), 0);
+  assert.equal(pool.getStats().inUse, 0);
+});
+
+test('m872-p2-B: bare plan.filters mirror self-declaring unsupported fails closed (no composite)', () => {
+  const { env, pool } = setup();
+  const pass = createElementFilterPass({ gl: env.gl, fboPool: pool });
+  const mirror = {
+    nodeId: 7, itemIndex: 0, bounds: [100, 50, 80, 40], rect: [100, 50, 80, 40],
+    radius: [0, 0, 0, 0], blur: 2, opacity: 1, filterAlpha: 1, alpha: 1,
+    supported: false, unsupported: ['url'], needsOffscreenPass: true,
+  };
+  assert.equal(isElementFilterItem(mirror), true, 'bare mirror is detected');
+  const geo = computeElementFilterRegion(mirror, { viewport: [0, 0, 320, 240] });
+  assert.equal(geo.skipped, true, 'mirror-only unsupported chain skips instead of blur-compositing');
+  assert.equal(geo.reason, ELEMENT_FILTER_SKIP_REASONS.UNSUPPORTED_FILTER);
+  assert.equal(geo.supported, false);
+  assert.deepEqual(geo.unsupported, ['url']);
+  const drawsBefore = env.state.drawHistory.length;
+  const res = pass.composite({ viewport: { width: 320, height: 240, dpr: 1 }, plan: { filters: [mirror] } });
+  assert.equal(res.ok, true, 'per-item skip is not a pass failure');
+  assert.equal(res.appliedCount, 0);
+  assert.equal(res.skippedCount, 1);
+  assert.equal(res.items[0].reason, ELEMENT_FILTER_SKIP_REASONS.UNSUPPORTED_FILTER);
+  assert.deepEqual(env.state.drawHistory.length, drawsBefore, 'no snapshot/composite draw ran');
+  assert.deepEqual(env.errors, []);
+  assert.equal(pool.getStats().inUse, 0);
+
+  // Supported mirror with no unsupported field still runs (degrade path intact).
+  const goodMirror = {
+    nodeId: 8, itemIndex: 1, bounds: [10, 10, 40, 40], rect: [10, 10, 40, 40],
+    radius: [0, 0, 0, 0], blur: 1, opacity: 1, filterAlpha: 1, alpha: 1,
+    supported: true, needsOffscreenPass: true,
+  };
+  const goodRes = pass.composite({ viewport: { width: 320, height: 240, dpr: 1 }, plan: { filters: [goodMirror] } });
+  assert.equal(goodRes.ok, true);
+  assert.equal(goodRes.appliedCount, 1);
+  assert.deepEqual(env.errors, []);
+  assert.equal(pool.getStats().inUse, 0);
+});

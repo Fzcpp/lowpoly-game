@@ -1099,6 +1099,14 @@ function resolveItemFilter(item, label) {
       const n = Number(item.extra[0]);
       if (Number.isFinite(n)) blurPxRaw = n;
     }
+    // M872 P2-B: bare `plan.filters` mirrors self-declare support. Seed the
+    // classification from the mirror fields so a mirror that declares itself
+    // unsupported (e.g. mixed url()+brightness chains, or chain>8) is skipped
+    // fail-closed by the shared blocked check below instead of blur-
+    // compositing as identity.
+    if (Array.isArray(item.unsupported)) unsupported = item.unsupported.slice();
+    if (typeof item.supported === 'boolean') supported = item.supported;
+    else if (item.supported !== undefined) supported = item.supported !== false;
   }
   let blurPx = blurPxRaw > 0 ? blurPxRaw : 0;
   for (const fn of functions) {
@@ -1128,13 +1136,25 @@ function resolveItemFilter(item, label) {
     normalizeError = err;
   }
   if (normalizeError) {
-    throw fail(
-      ELEMENT_FILTER_ERROR_CODES.INVALID_ITEM,
-      `${label}: invalid filter descriptor: ${normalizeError && normalizeError.message ? normalizeError.message : String(normalizeError)}`,
-      { item },
-      normalizeError,
-      normalizeError && normalizeError.name === 'TypeError' ? TypeError : RangeError,
-    );
+    // P2-A: when the group-layer normalizer refused an unsupported/truncated
+    // chain, convert the refusal into the pass's structured per-item skip
+    // instead of a hard INVALID_ITEM failure. The blocked classification
+    // below (seeded from state/mirror `supported`/`unsupported`) already
+    // distinguishes url/unknown vs chain-too-long and the drop-shadow-only
+    // exception, so only genuinely malformed/hostile descriptors throw.
+    const message = normalizeError && normalizeError.message ? normalizeError.message : String(normalizeError);
+    const isClassificationRefusal = /unsupported filter function/.test(message)
+      || /chain exceeds the 8-step/.test(message)
+      || /exceed the group shader bound/.test(message);
+    if (!isClassificationRefusal) {
+      throw fail(
+        ELEMENT_FILTER_ERROR_CODES.INVALID_ITEM,
+        `${label}: invalid filter descriptor: ${message}`,
+        { item },
+        normalizeError,
+        normalizeError && normalizeError.name === 'TypeError' ? TypeError : RangeError,
+      );
+    }
   }
   const alpha = groupFilter ? groupFilter.alpha : clamp01(alphaRaw);
   const effectiveBlurPx = groupFilter && groupFilter.blurPx > 0 ? groupFilter.blurPx : blurPx;

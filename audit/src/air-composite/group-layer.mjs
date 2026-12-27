@@ -447,6 +447,19 @@ const FILTER_UNIFORM_MAX_STEPS = 8;
  * `normalizeBlendHook`. Steps beyond the 8-slot shader bound fail closed
  * instead of truncating silently (the builder already caps at
  * `FILTER_MAX_OPS` for string inputs; hand-built descriptors are checked).
+ *
+ * Fail-closed classification (M872 P2-A, mirroring the element-filter pass):
+ * a descriptor the builder marks `supported: false` with any unsupported
+ * entry other than `drop-shadow` throws a RangeError instead of returning
+ * an executable descriptor — `url(...)` and unknown function names must not
+ * composite their surviving steps. A truncated chain (`truncated: true`, a
+ * `chain>8` unsupported entry, or more steps than the 8-slot bound) throws
+ * the same RangeError so the first-8 steps never silently run as the whole
+ * chain. One deliberate exception: `drop-shadow` is reported unsupported by
+ * `filters.mjs` (no colour step executes for it in this shader), so a
+ * drop-shadow-only descriptor still normalizes (shadow geometry remains a
+ * filter-exec concern); `supported: false` is blocked unless the unsupported
+ * list is drop-shadow-only.
  */
 export function normalizeGroupFilter(filter) {
   if (filter === undefined || filter === null) return null;
@@ -461,6 +474,27 @@ export function normalizeGroupFilter(filter) {
   if (rawSteps.length > FILTER_UNIFORM_MAX_STEPS) {
     throw new RangeError(
       `beginGroup: filter steps (${rawSteps.length}) exceed the group shader bound (${FILTER_UNIFORM_MAX_STEPS})`,
+    );
+  }
+  // M872 P2-A: fail closed on unsupported/truncated descriptors (same
+  // classification as the element-filter pass). The drop-shadow-only case is
+  // allowed through: no colour step executes for drop-shadow in this shader
+  // (shadow geometry is a filter-exec concern), so nothing runs silently.
+  const descriptorUnsupported = Array.isArray(descriptor.unsupported) ? descriptor.unsupported : [];
+  const blockingUnsupported = descriptorUnsupported.filter((entry) => entry !== 'drop-shadow');
+  const chainTooLong = Boolean(descriptor.truncated)
+    || descriptorUnsupported.some((entry) => typeof entry === 'string' && entry.startsWith('chain>'));
+  if (chainTooLong) {
+    throw new RangeError(
+      'beginGroup: filter chain exceeds the 8-step group shader bound (truncated steps never run)',
+    );
+  }
+  const onlyDropShadowUnsupported = descriptorUnsupported.length > 0
+    && descriptorUnsupported.every((entry) => entry === 'drop-shadow');
+  if (blockingUnsupported.length > 0
+    || (descriptor.supported === false && !onlyDropShadowUnsupported)) {
+    throw new RangeError(
+      `beginGroup: unsupported filter function(s) [${blockingUnsupported.join(', ')}] fail closed`,
     );
   }
   const matrices = new Float32Array(FILTER_UNIFORM_MAX_STEPS * 9);
