@@ -237,6 +237,7 @@ import {
   writeStyleU32,
 } from '../air-contracts/style-contract.mjs';
 import { DIRTY } from '../air-contracts/vnode-contract.mjs';
+import { getSafeAreaInsets, resolveSafeAreaLengthPx } from '../viewport-env/env-state.mjs';
 import {
   compareSpecificity,
   isElementNode,
@@ -542,7 +543,20 @@ function normalizeViewport(viewport) {
   const v = viewport && typeof viewport === 'object' ? viewport : {};
   const width = Number.isFinite(Number(v.width)) ? Number(v.width) : 0;
   const height = Number.isFinite(Number(v.height)) ? Number(v.height) : 0;
-  return { width, height };
+  const safeAreaInsets = viewport && typeof viewport === 'object'
+    ? getSafeAreaInsets(viewport)
+    : Object.freeze({ top: 0, right: 0, bottom: 0, left: 0 });
+  return { width, height, safeAreaInsets };
+}
+
+const SAFE_AREA_ENV_CALL_RE = /(?:^|[^A-Za-z0-9_-])env\s*\(/i;
+
+function resolveEnvLengthPx(raw, parentFontSize, rootFontSize, viewport, percentBase) {
+  if (typeof raw !== 'string' || !SAFE_AREA_ENV_CALL_RE.test(raw)) return null;
+  return resolveSafeAreaLengthPx(raw, viewport, {
+    evaluateMath: evaluateCalc,
+    lengthCtx: { parentFontSize, rootFontSize, viewport, percentBase },
+  });
 }
 
 /**
@@ -923,6 +937,10 @@ function buildLonghandMap(sortedWinners, lookup) {
 }
 
 function resolvePxValue(raw, parentFontSize, rootFontSize, viewport, percentBase) {
+  const base = percentBase === undefined ? viewport.width : percentBase;
+  if (typeof raw === 'string' && SAFE_AREA_ENV_CALL_RE.test(raw)) {
+    return resolveEnvLengthPx(raw, parentFontSize, rootFontSize, viewport, base);
+  }
   const len = parseLength(raw);
   if (!len) return null;
   if (len.unit === 'auto' || len.unit === 'none') return null;
@@ -930,7 +948,7 @@ function resolvePxValue(raw, parentFontSize, rootFontSize, viewport, percentBase
     parentFontSize,
     rootFontSize,
     viewport,
-    percentBase: percentBase === undefined ? viewport.width : percentBase,
+    percentBase: base,
   });
 }
 
@@ -1862,7 +1880,7 @@ function buildAnimationStyle(effective, declared, shorthandRaws) {
   return { animations, transitions, animationText, transitionText };
 }
 
-function buildBoxExtras(effective, declared, fontSize, rootFontSize, viewport, color, textStroke, animationStyle, textPaint) {
+function buildBoxExtras(effective, declared, fontSize, rootFontSize, viewport, color, textStroke, animationStyle, textPaint, parentEntry = null) {
   // M712: a declared `transform` (the StyleRecord TRANSFORM_REF side table) makes
   // the box-extras record relevant even without a `transform-origin` longhand, so
   // the record can carry the CSS-default origin token explicitly. Downstream
@@ -1898,6 +1916,15 @@ function buildBoxExtras(effective, declared, fontSize, rootFontSize, viewport, c
   if (clipRaw !== undefined && clipRaw.trim().toLowerCase() !== 'none') {
     const parsed = parseClipPath(clipRaw);
     if (parsed !== null) clipPath = parsed;
+    else if (parentEntry && parentEntry.boxExtras && parentEntry.boxExtras.clipPath !== null && parentEntry.boxExtras.clipPath !== undefined) {
+      // M789: `clip-path: inherit` is already copied into `effective` by the
+      // generic inherit handling, so a non-none raw value here means the
+      // copied parent declaration failed to re-parse (e.g. it was itself
+      // inherited `none` or a symbolic calc() shape); fall back to the
+      // parent's structured clip. A parent with no clip (clipPath null)
+      // yields null (CSS initial), which is the resolved value.
+      clipPath = parentEntry.boxExtras.clipPath;
+    }
   }
   const filterOpts = {
     currentColor: color,
@@ -2376,9 +2403,17 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
   for (const prop of Object.keys(UNIT_SLOTS)) {
     const raw = effective.get(prop);
     if (raw === undefined) continue;
+    const slot = UNIT_SLOTS[prop];
+    if (typeof raw === 'string' && SAFE_AREA_ENV_CALL_RE.test(raw)) {
+      const percentBase = PROP_HEIGHT_BASE.has(prop) ? viewport.height : viewport.width;
+      const px = resolveEnvLengthPx(raw, parentFontSize, remBase, viewport, percentBase);
+      if (px === null || !Number.isFinite(px)) continue;
+      writeStyleU32(rec, slot, UNIT.PX);
+      writeStyleF32(rec, slot + 1, px);
+      continue;
+    }
     const len = parseLength(raw);
     if (!len) continue;
-    const slot = UNIT_SLOTS[prop];
     if (len.unit === 'none') {
       if (prop !== 'max-width' && prop !== 'max-height') continue;
       writeStyleU32(rec, slot, UNIT.NONE);
@@ -2552,7 +2587,7 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
     viewport,
   );
   const textPaint = buildTextPaint(effective, declaredSideProps, parentEntry, color);
-  const boxExtras = buildBoxExtras(effective, hasLonghandDeclaration, fontSize, remBase, viewport, color, textStroke, animationStyleResult, textPaint);
+  const boxExtras = buildBoxExtras(effective, hasLonghandDeclaration, fontSize, remBase, viewport, color, textStroke, animationStyleResult, textPaint, parentEntry);
   const animationStyle = animationStyleResult && (animationStyleResult.animations !== null || animationStyleResult.transitions !== null)
     ? { animations: animationStyleResult.animations, transitions: animationStyleResult.transitions }
     : null;
@@ -2562,8 +2597,9 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
   const flexBasis = buildFlexBasis(effective, declaredSideProps.has('flex-basis') || longhands.has('flex-basis'), fontSize, remBase, viewport);
   // `fb` covers explicit `flex-basis: inherit` on descendants, `ts` covers inherited
   // text-stroke, `ma`/`ct` cover explicit `margin: inherit` / `content: inherit` on
-  // descendants and pseudo-elements: when the parent's resolved value changes
-  // (DIRTY.STYLE-only update), its fingerprint changes and children re-resolve.
+  // descendants and pseudo-elements, `cp` covers explicit `clip-path: inherit`
+  // (M789): when the parent's resolved value changes (DIRTY.STYLE-only update),
+  // its fingerprint changes and children re-resolve.
   const inheritedFingerprint = JSON.stringify({
     fs: fontSize,
     rfs: rootFontSizeForChildren,
@@ -2576,6 +2612,7 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
     tp: textPaint,
     ma: marginAuto,
     ct: contentRaw,
+    cp: boxExtras ? boxExtras.clipPath : null,
   });
 
   return {
@@ -3028,7 +3065,8 @@ export class StyleResolver {
   _prepareContext(options) {
     const viewport = normalizeViewport(options && options.viewport);
     const pseudoStates = options && options.pseudoStates !== undefined ? options.pseudoStates : null;
-    const contextKey = `${viewport.width}x${viewport.height}|${this._defaultFontSize}|${pseudoFingerprint(pseudoStates)}`;
+    const sa = viewport.safeAreaInsets;
+    const contextKey = `${viewport.width}x${viewport.height}|${sa.top},${sa.right},${sa.bottom},${sa.left}|${this._defaultFontSize}|${pseudoFingerprint(pseudoStates)}`;
     return { viewport, pseudoStates, contextKey };
   }
 
