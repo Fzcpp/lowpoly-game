@@ -89,6 +89,7 @@ import {
 import {
   buildVisualDiffReport,
   buildVisualDiffHtmlReport,
+  buildVisualDiffMarkdownReport,
   stableStringify,
 } from './report.mjs';
 import { validateGameId, AUDIT_ROOT } from '../air-sample-runner/serve-sample.mjs';
@@ -188,6 +189,7 @@ export function resolveCompareOutputPaths(options = {}) {
   const outDir = path.resolve(opts.outDir || aliasOutDir || defaultCompareOutDir({ ...opts, gameId }));
   const reportPath = path.resolve(opts.reportPath || path.join(outDir, 'report.json'));
   const htmlPath = path.resolve(opts.htmlPath || path.join(outDir, 'report.html'));
+  const markdownPath = path.resolve(opts.markdownPath || path.join(outDir, 'report.md'));
   const originalOutPath = path.resolve(opts.originalOutPath || path.join(outDir, 'original.png'));
   const airOutPath = path.resolve(opts.airOutPath || path.join(outDir, 'air.png'));
   const diffOutPath = path.resolve(opts.diffOutPath || path.join(outDir, 'diff.png'));
@@ -198,6 +200,7 @@ export function resolveCompareOutputPaths(options = {}) {
     outDir,
     reportPath,
     htmlPath,
+    markdownPath,
     originalOutPath,
     airOutPath,
     diffOutPath,
@@ -244,6 +247,7 @@ export function assertComparePathsAllowed(options = {}, outPaths = null) {
   const targetEntries = [
     ['report', paths.reportPath],
     ['html', paths.htmlPath],
+    ...(paths.markdownPath ? [['markdown', paths.markdownPath]] : []),
     ['original-out', paths.originalOutPath],
     ['air-out', paths.airOutPath],
     ['diff-out', paths.diffOutPath],
@@ -318,6 +322,12 @@ export function parseCompareArgs(argv = process.argv.slice(2)) {
       case '--out': options.reportPath = consume(); break;
       case '--report': options.reportPath = consume(); break;
       case '--html': options.htmlPath = consume(); break;
+      case '--markdown': options.markdownPath = consume(); break;
+      case '--max-diff-pixels': (options.thresholds ??= {}).maxDiffPixels = consumeNumber(); break;
+      case '--max-diff-ratio': (options.thresholds ??= {}).maxDiffRatio = consumeNumber(); break;
+      case '--max-channel-diff': (options.thresholds ??= {}).maxChannelDiff = consumeNumber(); break;
+      case '--max-ink-mass': (options.thresholds ??= {}).maxInkMass = consumeNumber(); break;
+      case '--max-hotspot-tiles': (options.thresholds ??= {}).maxHotspotTiles = consumeNumber(); break;
       case '--original-out': options.originalOutPath = consume(); break;
       case '--air-out': options.airOutPath = consume(); break;
       case '--diff-out': options.diffOutPath = consume(); break;
@@ -366,6 +376,12 @@ export function formatCompareHelp() {
     '  --out-dir <dir>          Output directory inside an out/ directory (default: out/air-visual-diff/<game>; reports/ and non-out paths refused)',
     '  --report/--out <file>    Report JSON path (default: <out-dir>/report.json)',
     '  --html <file>            HTML report path (default: <out-dir>/report.html)',
+    '  --markdown <file>        Markdown summary path (default: <out-dir>/report.md)',
+    '  --max-diff-pixels <n>    Threshold: max differing pixels (default: 0 when thresholds given)',
+    '  --max-diff-ratio <n>     Threshold: max diff ratio (default: 0 when thresholds given)',
+    '  --max-channel-diff <n>   Threshold: max channel delta (default: 0 when thresholds given)',
+    '  --max-ink-mass <n>       Threshold: max ink mass (default: 0 when thresholds given)',
+    '  --max-hotspot-tiles <n>  Threshold: max hotspot tiles (default: 0 when thresholds given)',
     '  --original-out <file>    Original screenshot output (default: <out-dir>/original.png)',
     '  --air-out <file>         AIR screenshot output (default: <out-dir>/air.png)',
     '  --diff-out <file>        Diff overlay output (default: <out-dir>/diff.png)',
@@ -718,6 +734,7 @@ export async function runVisualDiffCompare(options = {}, deps = {}) {
     originalBytes,
     airBytes,
     diff,
+    ...(opts.thresholds ? { thresholds: { tolerance, ...opts.thresholds } } : {}),
     extraReasons: reasons,
     meta: {
       gameId,
@@ -730,6 +747,7 @@ export async function runVisualDiffCompare(options = {}, deps = {}) {
   };
   const report = buildVisualDiffReport(reportInput);
   const html = buildVisualDiffHtmlReport({ ...reportInput, overlayBytes });
+  const markdown = buildVisualDiffMarkdownReport(reportInput);
 
   // Write outputs only after every path was guard-checked above. Screenshots
   // are written only when the capture succeeded; report JSON/HTML are always
@@ -740,10 +758,12 @@ export async function runVisualDiffCompare(options = {}, deps = {}) {
   if (overlayBytes && overlayBytes.byteLength > 0) writeFileGuarded(outPaths.diffOutPath, overlayBytes);
   writeFileGuarded(outPaths.reportPath, stableStringify(report) + '\n');
   writeFileGuarded(outPaths.htmlPath, html);
+  if (outPaths.markdownPath) writeFileGuarded(outPaths.markdownPath, markdown);
 
   return {
     report,
     html,
+    markdown,
     exitCode: report.pass ? 0 : 1,
     outPaths,
     originalBytes,
@@ -782,10 +802,13 @@ if (process.argv[1] && path.resolve(process.argv[1]) === MODULE_PATH) {
         viewport: result.report.viewport,
         requestedViewport: result.report.requestedViewport,
         summary: result.report.summary,
+        thresholds: result.report.thresholds,
+        thresholdVerdict: result.report.thresholdVerdict,
         topRegions: result.report.topRegions.slice(0, 3),
         reasons: result.report.reasons.slice(0, 10),
         reportPath: result.outPaths.reportPath,
         htmlPath: result.outPaths.htmlPath,
+        markdownPath: result.outPaths.markdownPath,
         originalPath: result.outPaths.originalOutPath,
         airPath: result.outPaths.airOutPath,
         diffPath: result.outPaths.diffOutPath,

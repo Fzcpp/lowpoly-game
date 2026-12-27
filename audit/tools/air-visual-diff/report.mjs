@@ -14,10 +14,31 @@
  */
 
 import { createHash } from 'node:crypto';
-import { encodeImagePng, buildDiffOverlayImage } from './diff.mjs';
+import { encodeImagePng, buildDiffOverlayImage, countHotspotTiles } from './diff.mjs';
+import { evaluatePixelGate } from '../air-gate/png-diff.mjs';
 
 export const VISUAL_DIFF_SCHEMA = 'air-visual-diff/1';
 export const REPORT_SCHEMA_VERSION = 1;
+
+/**
+ * Threshold keys mirror the air-gate sample-gate pixel gate
+ * (`DEFAULT_SAMPLE_GATE_THRESHOLDS` in `../air-gate/sample-gate.mjs`) so a
+ * visual-diff report verdict reuses the same gate numbers with zero
+ * relaxation. Thresholds are opt-in: when the caller supplies none,
+ * `thresholds`/`thresholdVerdict` stay `null` and `pass` is unchanged.
+ */
+export const VISUAL_DIFF_THRESHOLD_KEYS = Object.freeze([
+  'maxDiffPixels', 'maxDiffRatio', 'maxChannelDiff', 'maxInkMass', 'maxHotspotTiles', 'tolerance',
+]);
+const VISUAL_DIFF_PIXEL_THRESHOLD_KEYS = Object.freeze(['maxDiffPixels', 'maxDiffRatio', 'maxChannelDiff', 'maxInkMass']);
+export const DEFAULT_VISUAL_DIFF_THRESHOLDS = Object.freeze({
+  maxDiffPixels: 0,
+  maxDiffRatio: 0,
+  maxChannelDiff: 0,
+  maxInkMass: 0,
+  maxHotspotTiles: 0,
+  tolerance: 0,
+});
 
 function isObjectLike(v) {
   return v !== null && typeof v === 'object';
@@ -71,6 +92,109 @@ function formatNumber(value) {
 function formatRatio(value) {
   if (typeof value !== 'number' || !Number.isFinite(value)) return String(value);
   return value.toFixed(6);
+}
+
+function isPlainObjectLike(v) {
+  return v !== null && typeof v === 'object' && !Array.isArray(v);
+}
+
+function numOrNull(value) {
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
+/**
+ * Resolve caller thresholds against `DEFAULT_VISUAL_DIFF_THRESHOLDS`.
+ * Returns `{ thresholds, problems }`: `thresholds` is `null` when the caller
+ * supplied nothing (opt-in ladder disabled, fully backward compatible);
+ * otherwise every known key is filled from defaults and unknown/invalid
+ * values land in `problems` (fail-closed, echoed thresholds sanitized to
+ * finite numbers or `null` so the report always serializes).
+ */
+export function resolveVisualDiffThresholds(raw) {
+  if (raw === undefined || raw === null) return { thresholds: null, problems: [] };
+  if (!isPlainObjectLike(raw)) {
+    return { thresholds: null, problems: [`thresholds must be a plain object, got ${typeof raw}`] };
+  }
+  const problems = [];
+  const merged = { ...DEFAULT_VISUAL_DIFF_THRESHOLDS };
+  for (const key of Object.keys(raw)) {
+    if (!VISUAL_DIFF_THRESHOLD_KEYS.includes(key)) {
+      problems.push(`unknown threshold key: ${key}`);
+      continue;
+    }
+    if (raw[key] !== undefined) merged[key] = raw[key];
+  }
+  for (const key of VISUAL_DIFF_PIXEL_THRESHOLD_KEYS) {
+    const value = merged[key];
+    if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
+      problems.push(`threshold ${key} must be a finite number >= 0, got ${String(value)}`);
+    }
+  }
+  if (!Number.isInteger(merged.maxHotspotTiles) || merged.maxHotspotTiles < 0) {
+    problems.push(`threshold maxHotspotTiles must be an integer >= 0, got ${String(merged.maxHotspotTiles)}`);
+  }
+  const tolerance = merged.tolerance;
+  if (typeof tolerance !== 'number' || !Number.isFinite(tolerance) || tolerance < 0 || tolerance > 255) {
+    problems.push(`threshold tolerance must be a finite number in [0, 255], got ${String(tolerance)}`);
+  }
+  const thresholds = {};
+  for (const key of VISUAL_DIFF_THRESHOLD_KEYS) {
+    const value = merged[key];
+    thresholds[key] = typeof value === 'number' && Number.isFinite(value) ? value : null;
+  }
+  return { thresholds, problems };
+}
+
+/**
+ * Evaluate the threshold ladder against one diff (or diff-like stats).
+ * Returns `null` when no thresholds were resolved; otherwise
+ * `{ pass, reasons, thresholds, hotspotTiles, maxHotspotTiles }` where
+ * `pass` is false on any pixel-gate breach, hotspot overflow, tolerance
+ * mismatch, or unusable stats. Pixel checks reuse air-gate
+ * `evaluatePixelGate` so gate numbers match the sample gate exactly.
+ */
+export function evaluateVisualDiffThresholds(diff, thresholds, hotspotTilesOverride) {
+  if (!thresholds) return null;
+  const hotspotTiles = typeof hotspotTilesOverride === 'number' && Number.isInteger(hotspotTilesOverride) && hotspotTilesOverride >= 0
+    ? hotspotTilesOverride
+    : countHotspotTiles(diff);
+  const reasons = [];
+  const source = isObjectLike(diff) ? diff : {};
+  const diffTolerance = numOrNull(source.tolerance);
+  if (diffTolerance !== null && typeof thresholds.tolerance === 'number' && diffTolerance !== thresholds.tolerance) {
+    reasons.push(`visualDiff.tolerance ${diffTolerance} disagrees with threshold tolerance ${thresholds.tolerance} (fail-closed)`);
+  }
+  const gateStats = {
+    totalPixels: numOrNull(source.countedPixels) ?? numOrNull(source.totalPixels),
+    diffPixels: numOrNull(source.diffPixels),
+    diffRatio: numOrNull(source.diffRatio),
+    maxChannelDiff: numOrNull(source.maxChannelDiff),
+    inkMass: numOrNull(source.inkMass),
+    meanAbsDiff: numOrNull(source.meanAbsDiff),
+  };
+  const statsUsable = Object.values(gateStats).every((v) => v !== null);
+  if (!statsUsable) {
+    reasons.push('pixel gate: missing diff stats (fail-closed)');
+  } else {
+    const pixelThresholds = {};
+    for (const key of VISUAL_DIFF_PIXEL_THRESHOLD_KEYS) pixelThresholds[key] = thresholds[key];
+    const verdict = evaluatePixelGate(gateStats, pixelThresholds);
+    for (const reason of verdict.reasons) reasons.push(`pixel gate: ${reason}`);
+  }
+  if (Number.isInteger(thresholds.maxHotspotTiles) && hotspotTiles > thresholds.maxHotspotTiles) {
+    reasons.push(`hotspot tiles ${hotspotTiles} exceeds maxHotspotTiles ${thresholds.maxHotspotTiles}`);
+  }
+  return {
+    pass: reasons.length === 0,
+    reasons,
+    thresholds: { ...thresholds },
+    hotspotTiles,
+    maxHotspotTiles: typeof thresholds.maxHotspotTiles === 'number' && Number.isFinite(thresholds.maxHotspotTiles) ? thresholds.maxHotspotTiles : null,
+  };
+}
+
+function escapeMarkdownCell(value) {
+  return String(value).replaceAll('|', '\\|').replaceAll('\n', ' ').replaceAll('\r', ' ');
 }
 
 /**
@@ -144,6 +268,27 @@ export function buildVisualDiffReport(input = {}) {
     }
   }
 
+  const hotspotTiles = diff ? countHotspotTiles(diff) : 0;
+  const resolvedThresholds = resolveVisualDiffThresholds(
+    src.thresholds !== undefined ? src.thresholds : (isObjectLike(src.diff) ? src.diff.thresholds : undefined),
+  );
+  let thresholdVerdict = null;
+  if (resolvedThresholds.thresholds) {
+    thresholdVerdict = evaluateVisualDiffThresholds(diff, resolvedThresholds.thresholds, hotspotTiles);
+    for (const problem of resolvedThresholds.problems) {
+      if (!reasons.includes(problem)) reasons.push(problem);
+    }
+    if (thresholdVerdict) {
+      for (const reason of thresholdVerdict.reasons) {
+        if (!reasons.includes(reason)) reasons.push(reason);
+      }
+    }
+  } else {
+    for (const problem of resolvedThresholds.problems) {
+      if (!reasons.includes(problem)) reasons.push(problem);
+    }
+  }
+
   const summary = diff
     ? {
       width: diff.width,
@@ -160,6 +305,7 @@ export function buildVisualDiffReport(input = {}) {
       boundingBox: diff.diffBoundingBox,
       maskedPixels: diff.maskedPixels,
       maskedDiffPixels: diff.maskedDiffPixels,
+      hotspotTiles,
       identical: diff.diffPixels === 0 && (diff.maskedDiffPixels ?? 0) === 0,
     }
     : null;
@@ -175,6 +321,8 @@ export function buildVisualDiffReport(input = {}) {
     label: typeof meta.label === 'string' && meta.label ? meta.label : null,
     viewport,
     requestedViewport,
+    thresholds: resolvedThresholds.thresholds ? { ...resolvedThresholds.thresholds } : null,
+    thresholdVerdict,
     images: {
       original: byteSummary(originalBytes) ,
       air: byteSummary(airBytes),
@@ -272,6 +420,7 @@ export function buildVisualDiffHtmlReport(input = {}) {
       ['maskedPixels', formatNumber(summary.maskedPixels)],
       ['maskedDiffPixels', formatNumber(summary.maskedDiffPixels)],
       ['maskedMaxChannelDiff', formatNumber(report.mask.maskedMaxChannelDiff)],
+      ...(typeof summary.hotspotTiles === 'number' ? [['hotspotTiles', formatNumber(summary.hotspotTiles)]] : []),
       ['identical', summary.identical ? 'yes' : 'no'],
     ]
     : [['summary', 'missing']];
@@ -341,4 +490,70 @@ export function buildVisualDiffHtmlReport(input = {}) {
     '</html>',
     '',
   ].join('\n');
+}
+
+/**
+ * Build a deterministic Markdown summary for one visual-diff report input
+ * (same shape as `buildVisualDiffReport`). Pipe characters and newlines in
+ * caller-supplied text are escaped so table rows stay intact. No images are
+ * embedded; digests identify the screenshots.
+ */
+export function buildVisualDiffMarkdownReport(input = {}) {
+  const report = buildVisualDiffReport(input);
+  const lines = [];
+  lines.push(report.gameId ? `# AIR visual diff — ${escapeMarkdownCell(report.gameId)}` : '# AIR visual diff');
+  lines.push('');
+  lines.push(`- schema: ${report.schema}`);
+  lines.push(`- pass: ${report.pass} · windowValid=false · perfClaim=false`);
+  if (report.summary) {
+    lines.push(`- size: ${formatNumber(report.summary.width)}x${formatNumber(report.summary.height)} · identical: ${report.summary.identical ? 'yes' : 'no'}`);
+  } else {
+    lines.push('- summary: missing');
+  }
+  lines.push('');
+  if (report.summary) {
+    lines.push('| metric | value |');
+    lines.push('| --- | --- |');
+    lines.push(`| diffPixels | ${formatNumber(report.summary.diffPixels)} |`);
+    lines.push(`| diffRatio | ${formatRatio(report.summary.diffRatio)} |`);
+    lines.push(`| maxChannelDiff | ${formatNumber(report.summary.maxChannelDiff)} |`);
+    lines.push(`| inkMass | ${formatRatio(report.summary.inkMass)} |`);
+    lines.push(`| meanAbsDiff | ${formatRatio(report.summary.meanAbsDiff)} |`);
+    lines.push(`| tolerance | ${formatNumber(report.summary.tolerance)} |`);
+    lines.push(`| maskedPixels | ${formatNumber(report.summary.maskedPixels)} |`);
+    lines.push(`| maskedDiffPixels | ${formatNumber(report.summary.maskedDiffPixels)} |`);
+    if (typeof report.summary.hotspotTiles === 'number') {
+      lines.push(`| hotspotTiles | ${formatNumber(report.summary.hotspotTiles)} |`);
+    }
+    lines.push('');
+  }
+  if (report.thresholdVerdict) {
+    lines.push(`## Threshold verdict: ${report.thresholdVerdict.pass ? 'pass' : 'fail'} (hotspotTiles ${formatNumber(report.thresholdVerdict.hotspotTiles)} / max ${formatNumber(report.thresholdVerdict.maxHotspotTiles)})`);
+    lines.push('');
+  }
+  lines.push('## Top diff regions');
+  lines.push('');
+  if (report.topRegions.length > 0) {
+    lines.push('| tile | origin | size | diffPixels | diffRatio | maxChannelDiff |');
+    lines.push('| --- | --- | --- | --- | --- | --- |');
+    for (const t of report.topRegions) {
+      lines.push(`| ${escapeMarkdownCell(formatNumber(t.index))} | ${escapeMarkdownCell(`${formatNumber(t.x)},${formatNumber(t.y)}`)} | ${escapeMarkdownCell(`${formatNumber(t.width)}x${formatNumber(t.height)}`)} | ${escapeMarkdownCell(formatNumber(t.diffPixels))} | ${escapeMarkdownCell(formatRatio(t.diffRatio))} | ${escapeMarkdownCell(formatNumber(t.maxChannelDiff))} |`);
+    }
+  } else {
+    lines.push('no differing tiles');
+  }
+  lines.push('');
+  lines.push('## Images');
+  lines.push('');
+  lines.push(`- original sha256 ${report.images.original.sha256 || 'n/a'} (${formatNumber(report.images.original.byteLength)} B)`);
+  lines.push(`- air sha256 ${report.images.air.sha256 || 'n/a'} (${formatNumber(report.images.air.byteLength)} B)`);
+  lines.push(`- overlay sha256 ${report.images.overlay.sha256 || 'n/a'} (${formatNumber(report.images.overlay.byteLength)} B)`);
+  if (report.reasons.length > 0) {
+    lines.push('');
+    lines.push('## Reasons');
+    lines.push('');
+    for (const reason of report.reasons) lines.push(`- ${escapeMarkdownCell(reason)}`);
+  }
+  lines.push('');
+  return lines.join('\n');
 }
