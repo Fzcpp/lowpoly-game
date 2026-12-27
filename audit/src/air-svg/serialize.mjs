@@ -42,7 +42,9 @@
  * only survive as #fragment or data:image/* references; CSS url(...) tokens
  * (including unclosed or CSS-escaped forms) must be well-formed local
  * fragments or safe data:image/* references (the same data:image/* forms
- * href/src attributes may carry), and
+ * href/src attributes may carry); a <style> element may additionally carry
+ * safe data:font/* or data:application/font-* references (embedded
+ * @font-face sources, M634), and
  * image-set()/-webkit-image-set()/image()/src() arguments may
  * only carry local fragments or safe data:image strings; CSS comments are
  * recognized only on unescaped `/*` outside strings and unquoted `url(...)`
@@ -986,6 +988,19 @@ function isSafeDataImageUrl(value) {
   return !/[\s"'()<>\\]/.test(t);
 }
 
+function isSafeDataFontUrl(value) {
+  const t = normalizeUrlProbe(value);
+  if (!/^data:(?:font\/|application\/(?:font-|x-font-))[^;,]+(?:;[^;,]*)*;/i.test(t)
+    && !/^data:(?:font\/|application\/(?:font-|x-font-))[^;,]+(?:;[^;,]*)*$/i.test(t)) {
+    return false;
+  }
+  return !/[\s"'()<>\\]/.test(t);
+}
+
+function isSafeStyleUrlTarget(value) {
+  return isSafeFragmentUrl(value) || isSafeDataImageUrl(value) || isSafeDataFontUrl(value);
+}
+
 function isSafeUrlAttrValue(value) {
   const probe = normalizeUrlProbe(value);
   if (/^(?:javascript|vbscript|livescript)\s*:/i.test(probe)) return false;
@@ -1637,7 +1652,7 @@ function serializeStyleElement(node, ctx, tag) {
   const scan = scanCssUrls(decoded);
   if (scan.malformed) return '';
   for (const u of scan.urls) {
-    if (!isSafeFragmentUrl(u.target) && !isSafeDataImageUrl(u.target)) return '';
+    if (!isSafeStyleUrlTarget(u.target)) return '';
   }
   if (!cssResourceFunctionsAreSafe(decoded)) return '';
   const attrs = buildAttrMap(node, ctx);
