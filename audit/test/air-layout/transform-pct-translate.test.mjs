@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { layoutTree } from '../../src/air-layout/js-layout.mjs';
+import { createJsLayout, layoutTree } from '../../src/air-layout/js-layout.mjs';
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
 import { doc, el as styleEl } from '../air-style/helpers.mjs';
 
@@ -190,6 +190,49 @@ test('m922 plain px transforms never shift layout boxes (paint-side surface unch
   const box = out.nodes.get(child);
   near(box.x, 500);
   assert.equal(box.resolvedTransform, undefined);
+});
+
+test('m922 engine-level sideTables channel resolves percent translate', () => {
+  const { root, child } = centeredTree('translateX(-50%)');
+  const res = resolveTreeOf(root);
+  const engine = createJsLayout({
+    getStyleRecord: (n) => res.styles.get(n) || null,
+    sideTables: res.sideTables,
+  });
+  const out = engine.layoutTree(root, { viewport: VP });
+  const box = out.nodes.get(child);
+  near(box.x, 400);
+  near(box.w, 200);
+  near(box.x + box.w / 2, 500, 1e-9);
+  assert.deepEqual(box.resolvedTransform, [1, 0, 0, 1, -100, 0]);
+});
+
+test('m922 engine-level getSideTables channel resolves percent translate', () => {
+  const { root, child } = centeredTree('translateX(-50%)');
+  const res = resolveTreeOf(root);
+  const engine = createJsLayout({
+    getStyleRecord: (n) => res.styles.get(n) || null,
+    getSideTables: () => res.sideTables,
+  });
+  const out = engine.layoutTree(root, { viewport: VP });
+  const box = out.nodes.get(child);
+  near(box.x, 400);
+  near(box.w, 200);
+  near(box.x + box.w / 2, 500, 1e-9);
+  assert.deepEqual(box.resolvedTransform, [1, 0, 0, 1, -100, 0]);
+});
+
+test('m922 engine-level sideTables alone without throw centers box', () => {
+  const { root, child } = centeredTree('translateX(-50%)');
+  const res = resolveTreeOf(root);
+  const engine = createJsLayout({ sideTables: res.sideTables });
+  const out = engine.layoutTree(root, {
+    viewport: VP,
+    getStyleRecord: (n) => res.styles.get(n) || null,
+  });
+  const box = out.nodes.get(child);
+  near(box.x, 400);
+  assert.deepEqual(box.resolvedTransform, [1, 0, 0, 1, -100, 0]);
 });
 
 test('m922 hostile side tables fail soft instead of breaking layout', () => {

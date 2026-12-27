@@ -7421,12 +7421,12 @@ export function createJsLayout(options = {}) {
     env.getFlexOrder = typeof callOpts.getFlexOrder === 'function' ? callOpts.getFlexOrder : baseEnv.defaultGetFlexOrder;
     env.getTableStyle = typeof callOpts.getTableStyle === 'function' ? callOpts.getTableStyle : baseEnv.defaultGetTableStyle;
     env.getTableSpan = typeof callOpts.getTableSpan === 'function' ? callOpts.getTableSpan : baseEnv.defaultGetTableSpan;
+    const mergedOpts = Object.assign({}, callOpts);
     // M922: per-call side tables win over engine-level defaults.
     if (callOpts.sideTables === undefined && typeof callOpts.getSideTables !== 'function') {
       if (baseEnv.defaultGetSideTables) mergedOpts.getSideTables = baseEnv.defaultGetSideTables;
       else if (baseEnv.defaultSideTables !== null) mergedOpts.sideTables = baseEnv.defaultSideTables;
     }
-    const mergedOpts = Object.assign({}, callOpts);
     if (mergedOpts.rootFontSize === undefined && baseEnv.defaultRootFontSize !== undefined) {
       mergedOpts.rootFontSize = baseEnv.defaultRootFontSize;
     }
