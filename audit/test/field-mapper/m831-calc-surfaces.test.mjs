@@ -200,6 +200,36 @@ test('M831 transform rotate accepts angle calc(), rejects unitless/length math',
   assert.equal(compiled.errors.length, 0);
 });
 
+test('M831 transform scale*/rotate/translate* arity is enforced (P2-1, round 2)', () => {
+  // scaleX/scaleY/scaleZ/rotate previously dropped extra args (and scaleZ()
+  // with no arg silently became identity); air-style parseTransform
+  // returns null for all of these. Now arities throw RangeError naming the
+  // function, matching the scale()/scale3d()/matrix() guards.
+  for (const bad of [
+    'scaleX(2, 3)', 'scaleY(2, 3)', 'scaleZ(2, 3)',
+    'scaleX()', 'scaleY()', 'scaleZ()',
+    'rotate(90deg, 99)', 'rotate()',
+    'translateX(5px, 99px)', 'translateY(5px, 99px)',
+    'translateX()', 'translateY()',
+  ]) {
+    assert.throws(() => computeComposedTransformSlots(bad, undefined, {}), RangeError, bad);
+  }
+  // Error messages name the offending function.
+  assert.throws(() => computeComposedTransformSlots('scaleZ()', undefined, {}), /scaleZ\(\) expects 1 arg/);
+  assert.throws(() => computeComposedTransformSlots('rotate(90deg, 99)', undefined, {}), /rotate\(\) expects 1 arg/);
+  assert.throws(() => computeComposedTransformSlots('scaleX(2, 3)', undefined, {}), /scaleX\(\) expects 1 arg/);
+  // Single-arg forms still work.
+  assert.deepEqual(computeComposedTransformSlots('scaleX(2)', undefined, {}), [2, 0, 0, 1, 0, 0]);
+  assert.deepEqual(computeComposedTransformSlots('scaleY(2)', undefined, {}), [1, 0, 0, 2, 0, 0]);
+  assert.deepEqual(computeComposedTransformSlots('scaleZ(2)', undefined, {}), [1, 0, 0, 1, 0, 0]);
+  assert.deepEqual(computeComposedTransformSlots('rotate(90deg)', undefined, {}), [0, 1, -1, 0, 0, 0]);
+  assert.deepEqual(computeComposedTransformSlots('translateX(5px)', undefined, {}), [1, 0, 0, 1, 5, 0]);
+  assert.deepEqual(computeComposedTransformSlots('translateY(5px)', undefined, {}), [1, 0, 0, 1, 0, 5]);
+  // End to end: a malformed transform throws through compileStyleDelta
+  // instead of silently baking into slots.
+  assert.throws(() => compileStyleDelta({ transform: 'scaleX(2, 3)' }), /scaleX\(\) expects 1 arg/);
+});
+
 test('M831 translate calc() lengths keep working alongside the new numeric paths', () => {
   assert.deepEqual(
     computeComposedTransformSlots('translate(calc(1em), 10px)', undefined, { fontSizePx: 16 }),

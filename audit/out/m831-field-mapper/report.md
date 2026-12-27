@@ -81,3 +81,18 @@ rejects as non-numeric).
 
 No Chrome/browser run (pure Node parse contracts, matching
 M725/M739/M749/M770/M778/M802 evidence layer); no performance claim.
+
+## Round-2 fix (review rev-m831-r1, P2-1)
+
+`parseTransformMatrix` (src/field-mapper/vec-layout.mjs) now enforces
+single-argument arity on the M831-newly-introduced scaleX/scaleY/scaleZ
+and rotate arms (throwing `RangeError: transform: <fn>() expects 1 arg`)
+and, per the reviewer's optional note, on translateX/translateY in the
+same parser. Previously extra args were silently dropped
+(`scaleX(2,3)`, `rotate(90deg, 99)`) and `scaleZ()` with no argument
+silently became identity. Pinned by a new test in
+test/field-mapper/m831-calc-surfaces.test.mjs (malformed forms throw;
+single-arg forms unchanged; end-to-end compileStyleDelta throws).
+Verification: `test/field-mapper/*.test.mjs` 87/87 pass; neighbours
+(air-style m739+m770, air-render m700, transition, browser-adapter)
+126/126 pass; `test/air-render/*.test.mjs` 205/205 pass — all exit 0.

@@ -498,8 +498,10 @@ function parseTransformMatrix(raw, ctx) {
       const ty = args[1] !== undefined ? parseLengthPx(args[1], context, { label: `${label}.translateY` }) : 0;
       m = [1, 0, 0, 1, tx, ty];
     } else if (fn.name === 'translatex') {
+      if (args.length !== 1) throw new RangeError(`${label}: translateX() expects 1 arg`);
       m = [1, 0, 0, 1, parseLengthPx(args[0], context, { label: `${label}.translateX` }), 0];
     } else if (fn.name === 'translatey') {
+      if (args.length !== 1) throw new RangeError(`${label}: translateY() expects 1 arg`);
       m = [1, 0, 0, 1, 0, parseLengthPx(args[0], context, { label: `${label}.translateY` })];
     } else if (fn.name === 'scale' || fn.name === 'scale3d' || fn.name === 'scalex' || fn.name === 'scaley' || fn.name === 'scalez') {
       const vals = args.map((a) => scaleFactorValue(a, context, label));
@@ -512,13 +514,17 @@ function parseTransformMatrix(raw, ctx) {
         if (vals.length !== 3) throw new RangeError(`${label}: scale3d() expects 3 args`);
         m = [vals[0], 0, 0, vals[1], 0, 0];
       } else if (fn.name === 'scalex') {
+        if (vals.length !== 1) throw new RangeError(`${label}: scaleX() expects 1 arg`);
         m = [scaleFactorValue(args[0], context, label), 0, 0, 1, 0, 0];
       } else if (fn.name === 'scaley') {
+        if (vals.length !== 1) throw new RangeError(`${label}: scaleY() expects 1 arg`);
         m = [1, 0, 0, scaleFactorValue(args[0], context, label), 0, 0];
       } else {
+        if (vals.length !== 1) throw new RangeError(`${label}: scaleZ() expects 1 arg`);
         m = [1, 0, 0, 1, 0, 0];
       }
     } else if (fn.name === 'rotate') {
+      if (args.length !== 1) throw new RangeError(`${label}: rotate() expects 1 arg`);
       const rad = angleTokenToRadians(args[0], context, label);
       const c = Math.cos(rad);
       const s = Math.sin(rad);
