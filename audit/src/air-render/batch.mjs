@@ -33,6 +33,9 @@
  *   平面 width 才覆盖盒内 width；平面 width 为 0/NaN/Inf/负数时回退盒内 width，
  *   两者皆无效才无描边。width/sdfRadius 钳制到 MAX_TEXT_STROKE_WIDTH_PX，
  *   避免 1e9/Infinity 写入 Float32 实例缓冲。非 GLYPH kind 携带 textStroke 时忽略，不置位。
+ *   同 spec 若已置阴影位（M643 R2），描边贡献整体跳过——阴影与描边共用
+ *   `aExtra`/`aBorderColor` 槽位且 shader 阴影分支优先，置位会毁掉阴影编码；
+ *   真正的阴影+描边组合需两条实例（follow-up F1）。
  * - 渐变重复（M629）：`gradient.repeating === true`（或 spec 级 `repeating`）在显式
  *   `aExtra` 路径同样置 GRADIENT_REPEAT；此前该路径直接透传 aExtra 而丢标志位。
  */
@@ -895,7 +898,14 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
       if (strokeColorRaw !== undefined && strokeColorRaw !== null) {
         try { strokeColor = parseColor(strokeColorRaw); } catch (_e) { strokeColor = null; }
       }
-      if (strokeColor && strokeColor[3] > 0) {
+      // M643 R2: a shadow bit already set means aExtra/aBorderColor carry the
+      // shadow encoding, and the shader checks shadow before stroke. Setting
+      // GLYPH_STROKE here would overwrite the shadow slots with stroke values
+      // and render a hybrid garbage instance (stroke width read as blur).
+      // Shadow wins: stroke contribution is skipped entirely. True
+      // shadow+stroke composition needs two instances (follow-up F1).
+      const hasShadowFlag = (flags & (INSTANCE_FLAGS.OUTER_SHADOW | INSTANCE_FLAGS.INSET_SHADOW)) !== 0;
+      if (strokeColor && strokeColor[3] > 0 && !hasShadowFlag) {
         let radiusRaw = pick('sdfRadiusPx');
         if (radiusRaw === undefined && tsBox) {
           try { radiusRaw = tsBox.sdfRadiusPx; } catch (_e) { radiusRaw = undefined; }
