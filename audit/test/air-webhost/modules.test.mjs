@@ -1593,6 +1593,16 @@ test('duplicate top-level bindings and import/local conflicts fail as MODULE_SYN
     ['const b = 1; const b = 2; export const marker = 0;', /duplicate declaration of "b"/],
     ['let b = 1; var b = 2; export const marker = 0;', /duplicate declaration of "b"/],
     ['var v = 1; function f() {} let f = 2; export const marker = 0;', /duplicate declaration of "f"/],
+    ['var v = 1; function v() {} export const marker = 0;', /duplicate declaration of "v"/],
+    ['function f() {} var f = 1; export const marker = 0;', /duplicate declaration of "f"/],
+    ['function f() {} function f() {} export const marker = 0;', /duplicate declaration of "f"/],
+    ['async function f() {} function f() {} export const marker = 0;', /duplicate declaration of "f"/],
+    ['class C {} function C() {} export const marker = 0;', /duplicate declaration of "C"/],
+    ['export function f() {} function f() {} export const marker = 0;', /duplicate declaration of "f"/],
+    ['export function f() {} export function f() {}', /duplicate export name "f"/],
+    ['function f() {} export default function f() {}', /duplicate declaration of "f"/],
+    ['export default function f() {} var f = 1;', /duplicate declaration of "f"/],
+    ['export default class C {} class C {}', /duplicate declaration of "C"/],
     ['const a = 1; export const a = 2;', /duplicate declaration of "a"/],
     ['export const a = 1; export const a = 2;', /duplicate export name "a"/],
   ]) {
@@ -1601,7 +1611,7 @@ test('duplicate top-level bindings and import/local conflicts fail as MODULE_SYN
   }
   for (const src of [
     'var v = 1; var v = 2; var v; export const marker = 0;',
-    'var v = 1; function v() {} export const marker = 0;',
+    'function helper(a) { var a = 2; return a; } export { helper };',
     'const a = 1; function f(a) { const a = 2; return a; } export { a, f };',
     'const o = { const: 1, let: 2 }; const value = o.const + o.let; export { value };',
     'function helper() {} export { helper };',
@@ -1956,4 +1966,181 @@ test('cached failed passthrough modules keep dependency attribution when importe
   assert.match(externalImporters.summary.errors[2].message, /imported by https:\/\/example\.com\/app\/e2\.js/);
   assert.equal(externalImporters.summary.errors[2].message.includes('e1.js'), false);
   externalImporters.host.dispose();
+});
+
+test('standalone blocks after call or parenthesized statements hoist var bindings', async () => {
+  const env = await runHtml(scriptForModule([
+    "import { blockVar } from './call-block.js';",
+    "import { blockVar2 } from './paren-block.js';",
+    "import { bv2 } from './method-call-block.js';",
+    "import { fromBlock2 } from './if-call-block.js';",
+    "import { ok } from './call-block-regex.js';",
+    "import { dw } from './do-while-block.js';",
+    'window.__afterCallBlocks = { blockVar, blockVar2, bv2, fromBlock2, ok, dw };',
+  ].join('\n')), {
+    files: {
+      'https://example.com/app/call-block.js': 'globalThis.__noop = () => {}; globalThis.__noop()\n{ var blockVar = 99; }\nexport { blockVar };',
+      'https://example.com/app/paren-block.js': '(1 + 2)\n{ var blockVar2 = 77; }\nexport { blockVar2 };',
+      'https://example.com/app/method-call-block.js': 'const o = { f() {} }; o.f()\n{ var bv2 = 6; }\nexport { bv2 };',
+      'https://example.com/app/if-call-block.js': 'if (false) console.log(1)\n{ var fromBlock2 = 88; }\nexport { fromBlock2 };',
+      'https://example.com/app/call-block-regex.js': 'globalThis.__noop2 = () => {}; globalThis.__noop2()\n{ }\n/export/.test("export");\nexport const ok = 1;',
+      'https://example.com/app/do-while-block.js': 'do {} while (false)\n{ var dw = 5; }\nexport { dw };',
+    },
+  });
+  assert.equal(env.summary.failed, 0);
+  assert.equal(env.summary.executed, 1);
+  assert.deepEqual(plain(env.win.__afterCallBlocks), {
+    blockVar: 99, blockVar2: 77, bv2: 6, fromBlock2: 88, ok: 1, dw: 5,
+  });
+  env.host.dispose();
+});
+
+test('methods named after control keywords keep their local var bindings function-scoped', async () => {
+  const env = await runHtml(scriptForModule([
+    "import { res } from './obj-catch.js';",
+    "import { result } from './obj-if.js';",
+    "import { x } from './obj-switch.js';",
+    "import { k as genK } from './obj-gen-if.js';",
+    "import { k as asyncK } from './obj-async-switch.js';",
+    "import { z as forZ } from './obj-for.js';",
+    "import { z as whileZ } from './obj-while.js';",
+    "import { z as withZ } from './obj-with.js';",
+    "import { z as getterZ } from './obj-getter.js';",
+    "import { z as setterZ } from './obj-setter.js';",
+    "import { z as stringZ } from './obj-string-method.js';",
+    "import { z as numberZ } from './obj-num-method.js';",
+    "import { z as computedZ } from './obj-computed-method.js';",
+    "import { z as classZ } from './class-if.js';",
+    'window.__keywordMethods = {',
+    '  res, result, x, genK, asyncK, forZ, whileZ, withZ,',
+    '  getterZ, setterZ, stringZ, numberZ, computedZ, classZ,',
+    '};',
+  ].join('\n')), {
+    files: {
+      'https://example.com/app/other.js': 'export const x = 7;',
+      'https://example.com/app/obj-catch.js': 'const o = { catch(e) { var res = 1; return res; } }; let res = 42; export { res };',
+      'https://example.com/app/obj-if.js': 'const o = { if() { var result = 1; } }; let result = 2; export { result };',
+      'https://example.com/app/obj-switch.js': "import { x } from './other.js'; const o = { switch() { var x = 1; } }; export { x };",
+      'https://example.com/app/obj-gen-if.js': 'const obj = { *if() { var k = 1; } }; let k = 42; export { k };',
+      'https://example.com/app/obj-async-switch.js': 'const obj = { async switch() { var k = 1; } }; let k = 42; export { k };',
+      'https://example.com/app/obj-for.js': 'const o = { for() { var z = 1; } }; let z = 3; export { z };',
+      'https://example.com/app/obj-while.js': 'const o = { while() { var z = 1; } }; let z = 3; export { z };',
+      'https://example.com/app/obj-with.js': 'const o = { with() { var z = 1; } }; let z = 3; export { z };',
+      'https://example.com/app/obj-getter.js': 'const o = { get m() { var z = 1; return 2; } }; let z = 3; export { z };',
+      'https://example.com/app/obj-setter.js': 'const o = { set m(v) { var z = 1; } }; let z = 3; export { z };',
+      'https://example.com/app/obj-string-method.js': 'const o = { "if"() { var z = 1; } }; let z = 3; export { z };',
+      'https://example.com/app/obj-num-method.js': 'const o = { 7() { var z = 1; } }; let z = 3; export { z };',
+      'https://example.com/app/obj-computed-method.js': 'const o = { ["if"]() { var z = 1; } }; let z = 3; export { z };',
+      'https://example.com/app/class-if.js': 'class C { if() { var z = 1; } catch() { var w = 1; } } let z = 3; export { z };',
+    },
+  });
+  assert.equal(env.summary.failed, 0);
+  assert.equal(env.summary.executed, 1);
+  assert.deepEqual(plain(env.win.__keywordMethods), {
+    res: 42, result: 2, x: 7, genK: 42, asyncK: 42, forZ: 3, whileZ: 3, withZ: 3,
+    getterZ: 3, setterZ: 3, stringZ: 3, numberZ: 3, computedZ: 3, classZ: 3,
+  });
+  env.host.dispose();
+
+  for (const src of [
+    'const o = { if() { var localOnly = 123; } }; export { localOnly };',
+    'class C { catch() { var only = 1; } } export { only };',
+    'const o = { *if() { var localOnly = 1; } }; export { localOnly };',
+    'const o = { async switch() { var localOnly = 1; } }; export { localOnly };',
+    'const o = { get if() { var localOnly = 1; return 1; } }; export { localOnly };',
+    'const o = { set if(v) { var localOnly = v; } }; export { localOnly };',
+    'const o = { [name]() { var localOnly = 1; } }; export { localOnly };',
+    'const o = { "if"() { var localOnly = 1; } }; export { localOnly };',
+  ]) {
+    const err = moduleError(
+      () => transformModuleSource(src, { url: BASE }),
+      MODULE_ERROR_CODES.SYNTAX,
+      /Export '(localOnly|only)' is not defined in module/,
+    );
+    assert.equal(err.moduleUrl, BASE);
+  }
+
+  const rejected = await runHtml(scriptForModule(
+    'window.__ranKeywordMethod = true; const o = { if() { var localOnly = 123; } }; export { localOnly };',
+  ), { files: {} });
+  assert.equal(rejected.summary.failed, 1);
+  assert.equal(rejected.summary.executed, 0);
+  assert.equal(rejected.summary.errors[0].phase, 'module-syntax');
+  assert.equal(rejected.summary.errors[0].code, 'MODULE_SYNTAX_ERROR');
+  assert.equal(rejected.calls.length, 0);
+  assert.equal(rejected.win.__ranKeywordMethod, undefined);
+  rejected.host.dispose();
+});
+
+test('cached failures reached from a direct module src entry keep classic evaluation errors', async () => {
+  const specs = [
+    {
+      name: 'plain-boom.js',
+      counter: '__pb',
+      message: 'plain boom',
+      source: 'window.__pb = (window.__pb || 0) + 1; throw new Error("plain boom");',
+    },
+    {
+      name: 'm-boom.js',
+      counter: '__m',
+      message: 'm boom',
+      source: 'window.__m = (window.__m || 0) + 1; throw new Error("m boom");',
+    },
+  ];
+  for (const spec of specs) {
+    const targetUrl = `https://example.com/app/${spec.name}`;
+    const e1Url = 'https://example.com/app/e1.js';
+    const e2Url = 'https://example.com/app/e2.js';
+    const files = {
+      [targetUrl]: spec.source,
+      [e1Url]: `import './${spec.name}';`,
+      [e2Url]: `import './${spec.name}';`,
+    };
+
+    const inlineFirst = await runHtml([
+      '<html><body>',
+      scriptForModule(`import './${spec.name}';`),
+      `<script type="module" src="${spec.name}"></script>`,
+      '<script type="module" src="e2.js"></script>',
+      '</body></html>',
+    ].join(''), { files });
+    assert.equal(inlineFirst.summary.failed, 3);
+    assert.equal(inlineFirst.summary.executed, 0);
+    assert.equal(inlineFirst.win[spec.counter], 1);
+    assert.equal(inlineFirst.calls.length, 1);
+    assert.equal(inlineFirst.loaded.filter((l) => l.url === targetUrl).length, 1);
+    assert.deepEqual(inlineFirst.summary.errors.map((e) => [e.phase, e.code, e.moduleUrl, e.importerUrl, e.filename]), [
+      ['module-evaluate', 'MODULE_EVALUATE_ERROR', targetUrl, BASE, targetUrl],
+      ['evaluate', 'SCRIPT_EVALUATION_ERROR', undefined, undefined, targetUrl],
+      ['module-evaluate', 'MODULE_EVALUATE_ERROR', targetUrl, e2Url, targetUrl],
+    ]);
+    assert.match(inlineFirst.summary.errors[0].message, new RegExp(`imported by ${BASE.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')} failed to evaluate: ${spec.message}`));
+    assert.equal(inlineFirst.summary.errors[1].message, spec.message);
+    assert.match(inlineFirst.summary.errors[2].message, /imported by https:\/\/example\.com\/app\/e2\.js failed to evaluate:/);
+    assert.equal(inlineFirst.summary.errors[2].message.includes('index.html'), false);
+    inlineFirst.host.dispose();
+
+    const externalFirst = await runHtml([
+      '<html><body>',
+      '<script type="module" src="e1.js"></script>',
+      `<script type="module" src="${spec.name}"></script>`,
+      scriptForModule(`import './${spec.name}';`),
+      '</body></html>',
+    ].join(''), { files });
+    assert.equal(externalFirst.summary.failed, 3);
+    assert.equal(externalFirst.summary.executed, 0);
+    assert.equal(externalFirst.win[spec.counter], 1);
+    assert.equal(externalFirst.calls.length, 1);
+    assert.equal(externalFirst.loaded.filter((l) => l.url === targetUrl).length, 1);
+    assert.deepEqual(externalFirst.summary.errors.map((e) => [e.phase, e.code, e.moduleUrl, e.importerUrl, e.filename]), [
+      ['module-evaluate', 'MODULE_EVALUATE_ERROR', targetUrl, e1Url, targetUrl],
+      ['evaluate', 'SCRIPT_EVALUATION_ERROR', undefined, undefined, targetUrl],
+      ['module-evaluate', 'MODULE_EVALUATE_ERROR', targetUrl, BASE, targetUrl],
+    ]);
+    assert.match(externalFirst.summary.errors[0].message, /imported by https:\/\/example\.com\/app\/e1\.js failed to evaluate:/);
+    assert.equal(externalFirst.summary.errors[1].message, spec.message);
+    assert.match(externalFirst.summary.errors[2].message, /imported by https:\/\/example\.com\/app\/index\.html failed to evaluate:/);
+    assert.equal(externalFirst.summary.errors[2].message.includes('e1.js'), false);
+    externalFirst.host.dispose();
+  }
 });

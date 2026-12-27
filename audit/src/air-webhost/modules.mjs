@@ -5,12 +5,18 @@
  * small tokenizer understands comments, strings, template literals (including
  * nested template expressions), regular expression literals and bracket nesting
  * so module syntax is only recognized in real code positions. Parenthesis and
- * brace context is tracked so a regex literal after `if (...)`, `while (...)`,
- * `for (...)`, `with (...)`, `switch (...)`, `catch (...)` conditions, after a
- * statement block `}` (including class declarations, labelled blocks, `case`
- * clauses, `catch {}` and `static {}` blocks) is lexed as a regex, not as
- * division; after an object literal or class expression `}` the `/` stays a
- * division operator.
+ * brace context is tracked so a regex literal after control headers `if (...)`,
+ * `while (...)`, `for (...)`, `with (...)`, `switch (...)`, `catch (...)` and
+ * after a statement block `}` (including function/method bodies, class
+ * declarations, labelled blocks, `case` clauses, `catch {}` and `static {}`
+ * blocks) is lexed as a regex, not as division; after an object literal or
+ * class expression `}` the `/` stays a division operator. Function and method
+ * bodies are recognized from their headers (`function`/`function*`, arrow `=>`,
+ * or a method/accessor name at member position in a class or object literal),
+ * so a `{` block after an ordinary call or parenthesized expression statement
+ * stays a plain block and local `var` declarations in block-bodied methods
+ * (including methods named after control keywords such as `if` or `catch`) are
+ * not treated as module-scoped.
  *
  * Supported static module syntax, rewritten into a strict wrapper function that
  * the injected evaluator runs as a classic script:
@@ -36,9 +42,12 @@
  * - MODULE_IMPORT_UNRESOLVED for bare, empty or otherwise unresolvable specifiers
  * - MODULE_SYNTAX_ERROR for malformed import/export declarations, duplicate
  *   export names, duplicate declarations (import bindings colliding with
- *   module-scope lexical/var/function/class declarations or each other),
- *   `export { name }` references that do not resolve to a module-scope binding
- *   and unsupported import attributes; all reported before any module executes.
+ *   module-scope lexical/var/function/class declarations or each other;
+ *   top-level `function` declarations conflict with `var`, other `function`
+ *   declarations and lexical declarations like native modules, while repeated
+ *   top-level `var` declarations remain valid), `export { name }` references
+ *   that do not resolve to a module-scope binding and unsupported import
+ *   attributes; all reported before any module executes.
  *   `var` declarations nested in blocks, loops, switch clauses, try/catch and
  *   labelled blocks are module-hoisted and count as module-scope bindings, while
  *   block-scoped `let`/`const`/`function`/`class` and `var` inside function,
@@ -378,10 +387,90 @@ function tokenizeModuleSource(source) {
     const pendingQuestion = [];
     const pendingCase = [];
 
+    const recentTokens = [];
+
     function setPrev(token) {
       prev3 = prev2;
       prev2 = prev;
       prev = token;
+      recentTokens.push(token);
+      if (recentTokens.length > 16) recentTokens.shift();
+    }
+
+    function isFunctionHeaderBeforeParen() {
+      const list = recentTokens;
+      let k = list.length - 1;
+      if (k < 0) return false;
+      if (list[k].type === 'ident' && list[k].value !== 'function') k -= 1;
+      if (k >= 0 && list[k].type === 'punct' && list[k].value === '*') k -= 1;
+      if (k < 0) return false;
+      if (list[k].type !== 'ident' || list[k].value !== 'function') return false;
+      const before = k > 0 ? list[k - 1] : null;
+      return !(before && before.type === 'punct' && (before.value === '.' || before.value === '?.'));
+    }
+
+    function memberFrameTop() {
+      if (delimStack.length === 0) return null;
+      const top = delimStack[delimStack.length - 1];
+      if (top.type === 'brace' && (top.scopeKind === 'class' || top.scopeKind === 'object')) return top;
+      return null;
+    }
+
+    function isMemberModifier(tok) {
+      return !!tok && tok.type === 'ident'
+        && (tok.value === 'get' || tok.value === 'set' || tok.value === 'async' || tok.value === 'static');
+    }
+
+    function isMemberNameContinuation(tok) {
+      return isMemberModifier(tok) || isPunctToken(tok, '*') || isPunctToken(tok, '#');
+    }
+
+    function noteMemberToken(token) {
+      const frame = memberFrameTop();
+      if (!frame || !frame.memberState) return;
+      const state = frame.memberState;
+      if (token.type === 'ident' || token.type === 'string' || token.type === 'number') {
+        if (state === 'start') frame.memberState = 'nameSeen';
+        else if (state === 'nameSeen') {
+          if (isMemberNameContinuation(prev)) frame.memberState = 'nameSeen';
+          else frame.memberState = 'value';
+        } else if (state === 'value') {
+          if (frame.scopeKind === 'class' && token.lineBreakBefore
+            && !(prev && prev.type === 'punct' && CONTINUATION_PRECEDER_PUNCT.has(prev.value))
+            && !(prev && prev.type === 'ident' && CONTINUATION_PRECEDER_KEYWORDS.has(prev.value))) {
+            frame.memberState = 'nameSeen';
+          }
+        } else if (state === 'afterMember' || state === 'inMethod' || state === 'inStaticBlock'
+          || state === 'computedKey') {
+          frame.memberState = 'nameSeen';
+        }
+      }
+    }
+
+    function noteMemberPunct(token) {
+      const frame = memberFrameTop();
+      if (!frame || !frame.memberState) return;
+      const state = frame.memberState;
+      const value = token.value;
+      if (state === 'value') {
+        if (value === ',' || value === ';') frame.memberState = 'start';
+        return;
+      }
+      if (state === 'start') {
+        if (value === '...') frame.memberState = 'value';
+        else if (value === '*' || value === '#') frame.memberState = 'nameSeen';
+        return;
+      }
+      if (state === 'nameSeen') {
+        if (value === ':') frame.memberState = 'value';
+        else if (value === ',' || value === ';') frame.memberState = 'start';
+        else if (value === '=') frame.memberState = 'value';
+        else if (value === '*') frame.memberState = isMemberModifier(prev) ? 'nameSeen' : 'value';
+        return;
+      }
+      if (state === 'afterMember') {
+        if (value === ',' || value === ';') frame.memberState = 'start';
+      }
     }
 
     function isStatementContext() {
@@ -442,6 +531,7 @@ function tokenizeModuleSource(source) {
     }
 
     function finishToken(token) {
+      if (token.type !== 'punct') noteMemberToken(token);
       updatePendingClass(token);
       tokens.push(token);
       setPrev(token);
@@ -556,27 +646,53 @@ function tokenizeModuleSource(source) {
         lineBreakBefore: sawBreak, depth: nest, templateId,
       };
       if (punct === '(') {
+        const memberFrame = memberFrameTop();
+        let functionParen = isFunctionHeaderBeforeParen();
+        if (!functionParen && memberFrame && memberFrame.memberState === 'nameSeen') {
+          functionParen = true;
+          memberFrame.memberState = 'inMethod';
+        }
         let controlKind = null;
-        if (prev && prev.type === 'ident' && CONTROL_HEADER_KEYWORDS.has(prev.value)
-          && !(prev2 && prev2.type === 'punct' && (prev2.value === '.' || prev2.value === '?.'))) {
+        if (!functionParen
+          && prev && prev.type === 'ident' && CONTROL_HEADER_KEYWORDS.has(prev.value)
+          && !(prev2 && prev2.type === 'punct' && (prev2.value === '.' || prev2.value === '?.'))
+          && isStatementContext()) {
           controlKind = prev.value;
-        } else if (prev && prev.type === 'ident' && prev.value === 'await'
-          && prev2 && prev2.type === 'ident' && prev2.value === 'for') {
+        } else if (!functionParen && prev && prev.type === 'ident' && prev.value === 'await'
+          && prev2 && prev2.type === 'ident' && prev2.value === 'for'
+          && isStatementContext()) {
           controlKind = 'for';
         }
-        parenStack.push(controlKind);
-        delimStack.push({ type: 'paren', control: controlKind });
+        parenStack.push({ control: controlKind, functionParen });
+        delimStack.push({ type: 'paren', control: controlKind, functionParen });
       } else if (punct === ')') {
-        const controlKind = parenStack.length > 0 ? parenStack.pop() : null;
+        const parenFrame = parenStack.length > 0 ? parenStack.pop() : null;
+        const controlKind = parenFrame ? parenFrame.control : null;
         if (controlKind) {
           token.controlParen = true;
           token.controlKeyword = controlKind;
         }
+        if (parenFrame && parenFrame.functionParen) token.functionParen = true;
         closeDelim('paren');
       } else if (punct === '[') {
-        delimStack.push({ type: 'bracket' });
+        let computedKey = false;
+        const memberFrame = memberFrameTop();
+        if (memberFrame && memberFrame.memberState) {
+          if (memberFrame.memberState === 'start') computedKey = true;
+          else if (memberFrame.memberState === 'nameSeen'
+            && (isMemberModifier(prev) || isPunctToken(prev, '*'))) computedKey = true;
+        }
+        if (computedKey && memberFrame) memberFrame.memberState = 'computedKey';
+        delimStack.push({ type: 'bracket', computedKey });
       } else if (punct === ']') {
-        closeDelim('bracket');
+        const bracketFrame = closeDelim('bracket');
+        if (bracketFrame && bracketFrame.computedKey) {
+          const parent = delimStack.length > 0 ? delimStack[delimStack.length - 1] : null;
+          if (parent && parent.type === 'brace'
+            && (parent.scopeKind === 'class' || parent.scopeKind === 'object')) {
+            parent.memberState = 'nameSeen';
+          }
+        }
       } else if (punct === '{') {
         while (pendingClass.length > 0 && pendingClass[pendingClass.length - 1].depth > nest) {
           pendingClass.pop();
@@ -601,19 +717,32 @@ function tokenizeModuleSource(source) {
         else if (isStaticBlock) scopeKind = 'static';
         else if (isSwitchBlock) scopeKind = 'switch';
         else if (prev && prev.type === 'punct' && prev.value === '=>') scopeKind = 'function';
-        else if (prev && prev.type === 'punct' && prev.value === ')' && prev.controlParen !== true) scopeKind = 'function';
+        else if (prev && prev.type === 'punct' && prev.value === ')' && prev.functionParen === true) scopeKind = 'function';
         else if (isBlock) scopeKind = 'block';
         else scopeKind = 'object';
         const varScope = scopeKind === 'class' || scopeKind === 'static' || scopeKind === 'function';
         token.scopeKind = scopeKind;
         token.varScope = varScope;
+        if (isStaticBlock && parent && parent.type === 'brace' && parent.scopeKind === 'class') {
+          parent.memberState = 'inStaticBlock';
+        }
         delimStack.push({
           type: 'brace', block: isBlock, classBody: !!classFrame,
-          switchBlock: isSwitchBlock, varScope,
+          switchBlock: isSwitchBlock, varScope, scopeKind,
+          memberState: (scopeKind === 'class' || scopeKind === 'object') ? 'start' : null,
         });
       } else if (punct === '}') {
         const entry = closeDelim('brace');
         if (entry && entry.block === true) token.blockBrace = true;
+        const parent = delimStack.length > 0 ? delimStack[delimStack.length - 1] : null;
+        if (parent && parent.type === 'brace'
+          && (parent.scopeKind === 'class' || parent.scopeKind === 'object')) {
+          if (parent.memberState === 'inMethod') {
+            parent.memberState = parent.scopeKind === 'class' ? 'start' : 'afterMember';
+          } else if (parent.memberState === 'inStaticBlock') {
+            parent.memberState = 'start';
+          }
+        }
       } else if (punct === ':') {
         if (pendingQuestion.length > 0 && pendingQuestion[pendingQuestion.length - 1] === nest) {
           pendingQuestion.pop();
@@ -625,8 +754,12 @@ function tokenizeModuleSource(source) {
           if (prev.value === 'default') token.statementColon = true;
           else if (startsStatement(prev, prev2, prev3)) token.statementColon = true;
         }
+        noteMemberPunct(token);
       } else if (punct === '?') {
         pendingQuestion.push(nest);
+        noteMemberPunct(token);
+      } else if (punct !== '(' && punct !== ')' && punct !== '[' && punct !== ']' && punct !== '{' && punct !== '}') {
+        noteMemberPunct(token);
       }
       finishToken(token);
       if (closeExprBrace) {
@@ -851,7 +984,8 @@ export function transformModuleSource(source, options) {
   const exportSpecs = [];
   const exportedNameSet = new Set();
   const declaredLexical = new Set();
-  const declaredVarLike = new Set();
+  const declaredVar = new Set();
+  const declaredFunctions = new Set();
   const localExportRefs = [];
   const consumedTokens = new Array(tokens.length).fill(false);
   let importCounter = 0;
@@ -861,7 +995,8 @@ export function transformModuleSource(source, options) {
   }
 
   function isModuleBindingDeclared(name) {
-    return boundLocals.has(name) || declaredLexical.has(name) || declaredVarLike.has(name);
+    return boundLocals.has(name) || declaredLexical.has(name)
+      || declaredVar.has(name) || declaredFunctions.has(name);
   }
 
   function registerDeclaration(name, kind, tok) {
@@ -870,14 +1005,20 @@ export function transformModuleSource(source, options) {
       throw syntaxError(`duplicate declaration of "${name}" conflicts with an imported binding`, tok);
     }
     const hasLexical = declaredLexical.has(name);
-    const hasVarLike = declaredVarLike.has(name);
+    const hasVar = declaredVar.has(name);
+    const hasFunction = declaredFunctions.has(name);
     if (kind === 'lexical') {
-      if (hasLexical || hasVarLike) throw syntaxError(`duplicate declaration of "${name}"`, tok);
+      if (hasLexical || hasVar || hasFunction) throw syntaxError(`duplicate declaration of "${name}"`, tok);
       declaredLexical.add(name);
       return;
     }
-    if (hasLexical) throw syntaxError(`duplicate declaration of "${name}"`, tok);
-    declaredVarLike.add(name);
+    if (kind === 'function') {
+      if (hasLexical || hasVar || hasFunction) throw syntaxError(`duplicate declaration of "${name}"`, tok);
+      declaredFunctions.add(name);
+      return;
+    }
+    if (hasLexical || hasFunction) throw syntaxError(`duplicate declaration of "${name}"`, tok);
+    declaredVar.add(name);
   }
 
   function syntaxError(message, tok) {
@@ -1492,9 +1633,13 @@ export function transformModuleSource(source, options) {
   // validated statically. `var` is hoisted to module scope from blocks, loops,
   // switch clauses and try/catch/finally blocks, but not from class bodies,
   // static blocks or function bodies; `let`/`const`/`class`/`function` are
-  // module-scoped only at the top level.
+  // module-scoped only at the top level. Each brace frame records whether it is
+  // inside a var-scope (function/arrow/method/class/static body), so nested
+  // plain blocks inherit the enclosing function scope without perturbing it.
   const scopeStack = [];
-  let varScopeOpen = 0;
+  function inVarScope() {
+    return scopeStack.length > 0 && scopeStack[scopeStack.length - 1] === true;
+  }
   function collectDeclaredNames(startIdx) {
     const tok = tokens[startIdx];
     const baseDepth = tok.depth;
@@ -1530,13 +1675,11 @@ export function transformModuleSource(source, options) {
     const tok = tokens[i];
     if (tok.type === 'punct' && tok.templateId === 0) {
       if (tok.value === '{') {
-        const isVarScope = tok.varScope === true;
-        scopeStack.push(isVarScope);
-        if (isVarScope) varScopeOpen += 1;
+        scopeStack.push(tok.varScope === true || inVarScope());
         continue;
       }
       if (tok.value === '}') {
-        if (scopeStack.length > 0 && scopeStack.pop() === true) varScopeOpen -= 1;
+        if (scopeStack.length > 0) scopeStack.pop();
         continue;
       }
     }
@@ -1545,12 +1688,12 @@ export function transformModuleSource(source, options) {
     if (isAfterDot(tokens, i)) continue;
     const value = tok.value;
     if (value === 'var') {
-      if (varScopeOpen > 0) continue;
+      if (inVarScope()) continue;
       const declared = collectDeclaredNames(i);
       for (const item of declared) registerDeclaration(item.name, 'var', item.tok);
       continue;
     }
-    if (tok.depth !== 0 || varScopeOpen > 0) continue;
+    if (tok.depth !== 0 || inVarScope()) continue;
     if (!isTopLevelDeclarationPosition(i)) continue;
     if (value === 'let' || value === 'const') {
       const declared = collectDeclaredNames(i);

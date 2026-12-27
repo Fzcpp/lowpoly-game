@@ -477,6 +477,7 @@ export function createScriptRunner(context) {
         visitState: 'new',
         failure: null,
         failureKind: null,
+        ownEvaluationError: null,
         namespace: null,
         rawExports: null,
         refreshImports: null,
@@ -811,6 +812,13 @@ export function createScriptRunner(context) {
           { moduleUrl: dep.url, importerUrl, cause: dep.failure },
         );
       }
+      if (dep.ownEvaluationError) {
+        return createModuleError(
+          MODULE_ERROR_CODES.EVALUATE,
+          `Module ${dep.url} imported by ${importerUrl} failed to evaluate: ${errorText(dep.ownEvaluationError)}`,
+          { moduleUrl: dep.url, importerUrl, cause: dep.ownEvaluationError },
+        );
+      }
       return dep.failure;
     }
 
@@ -878,6 +886,7 @@ export function createScriptRunner(context) {
 
     async function evaluateModuleGraph(entryRecord, evalContext) {
       function recordEvaluationError(record, err) {
+        record.ownEvaluationError = err;
         if (record === evalContext.entryRecord) {
           record.state = 'failed';
           record.failure = err;
@@ -1047,6 +1056,7 @@ export function createScriptRunner(context) {
             record.state = 'failed';
             record.failure = error;
             record.failureKind = 'entry-evaluate';
+            record.ownEvaluationError = error;
             record.visitState = 'failed';
             return;
           }
@@ -1079,6 +1089,7 @@ export function createScriptRunner(context) {
       record.visitState = 'new';
       record.failure = null;
       record.failureKind = null;
+      record.ownEvaluationError = null;
       record.namespace = null;
       record.rawExports = null;
       record.refreshImports = null;
@@ -1195,6 +1206,10 @@ export function createScriptRunner(context) {
         const kind = record ? record.failureKind : null;
         if (kind === 'entry-evaluate') {
           failEvaluate(failure);
+          return;
+        }
+        if (plan.external && record && record.ownEvaluationError && record.url === moduleBase) {
+          failEvaluate(record.ownEvaluationError);
           return;
         }
         const baseErr = failure !== null && failure !== undefined
