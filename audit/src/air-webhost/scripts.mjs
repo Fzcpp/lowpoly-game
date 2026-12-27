@@ -134,10 +134,11 @@
  *   ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING) through the classic 'evaluate' error
  *   report, and later scripts still run unless stopOnError is set. Once the
  *   host is disposed (the runner's `isDisposed` predicate, when supplied,
- *   reports true), the classic bridge and module dynamic imports reject with
- *   a structured MODULE_EVALUATE_ERROR ("host has been disposed") instead of
- *   fetching or evaluating modules into the disposed host; an import already
- *   executing is not cancelled, but no new fetch or evaluation starts.
+ *   reports true), the classic bridge and all module dynamic imports,
+ *   including imports of already-evaluated cached namespaces, reject with
+ *   a structured MODULE_EVALUATE_ERROR ("host has been disposed") instead
+ *   of fetching or evaluating; an import whose evaluation has not yet begun
+ *   rejects before evaluation, while one already evaluating finishes.
  * - A URL record is committed to one module type (JavaScript, or JSON when
  *   requested with `type: "json"` or inferred from a `.json` pathname). A later
  *   import of the same URL with a conflicting type is rejected instead of

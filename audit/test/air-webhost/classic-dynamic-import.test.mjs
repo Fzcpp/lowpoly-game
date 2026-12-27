@@ -177,6 +177,31 @@ test('post-dispose classic bridge rejects with a structured error and does not f
   assert.equal(env.loaded.length, loadedBefore);
 });
 
+test('post-dispose classic bridge rejects even for an already-evaluated namespace without refetching or re-evaluating', async () => {
+  const env = setupHost('<script>window.__ready = true;</script>', {
+    'https://example.com/app/dep.js': 'window.__depEvals = (window.__depEvals || 0) + 1; export const v = 7;',
+  });
+  const summary = await env.host.runScripts({ evaluator: env.evaluator, loadBytes: env.loadBytes });
+  assert.equal(summary.failed, 0);
+  const bridge = env.classicMetas[0].meta.importModuleDynamically;
+  const ns = await bridge('./dep.js');
+  assert.equal(ns.v, 7);
+  assert.equal(env.win.__depEvals, 1);
+  assert.equal(env.loaded.filter((entry) => entry.url === 'https://example.com/app/dep.js').length, 1);
+  env.host.dispose();
+  const loadedBefore = env.loaded.length;
+  await assert.rejects(bridge('./dep.js'), (err) => {
+    assert.equal(err.code, MODULE_ERROR_CODES.EVALUATE);
+    assert.equal(err.importerUrl, BASE);
+    assert.equal(err.specifier, './dep.js');
+    assert.match(err.message, /host has been disposed/);
+    return true;
+  });
+  assert.equal(ns.v, 7);
+  assert.equal(env.win.__depEvals, 1);
+  assert.equal(env.loaded.length, loadedBefore);
+});
+
 test('classic dynamic import failure raised by the evaluator is reported and later scripts and load proceed', async () => {
   const env = setupHost('<script>import("./x.js");</script><script>window.__later = true;</script>');
   const events = [];

@@ -75,14 +75,19 @@ importer record so cached-failure re-attribution names the script base URL inste
 Rejections are the existing structured `MODULE_*` errors; a type conflict surfaces the A12
 `TypeError`. Module evaluator meta is unchanged (no bridge key). Once the host is disposed, the
 bridge and module dynamic imports reject with `MODULE_EVALUATE_ERROR`
-("`AirWebHost host has been disposed`") without fetching or evaluating: the runner gains a
-create-time `isDisposed` predicate (wired by the host's own `dispose()` flag), checked at the
-classic bridge / `loadDynamicModule` entry, again when a queued dynamic import starts, and again
-before a dynamic import evaluates its graph — queued-but-not-started and in-flight-before-eval
-imports stop without a fetch/evaluation, while an import already executing finishes.
-Tests: `test/air-webhost/classic-dynamic-import.test.mjs` (7 tests: inline cache sharing, module
+("`AirWebHost host has been disposed`") without fetching or evaluating, including imports
+of already-evaluated cached namespaces (the entry and queue-start guards fire before the
+evaluated-namespace fast path, so a cached namespace is not returned post-dispose): the
+runner gains a create-time `isDisposed` predicate (wired by the host's own `dispose()`
+flag), checked at the classic bridge / `loadDynamicModule` entry, again when a queued
+dynamic import starts, before fetch/graph preparation, and again after graph preparation
+immediately before evaluation. Queued-but-not-started and in-flight (fetch/graph
+preparation) imports therefore reject before evaluation; only an import whose evaluation
+has already begun runs to completion.
+Tests: `test/air-webhost/classic-dynamic-import.test.mjs` (8 tests: inline cache sharing, module
 meta isolation, external URL resolution, structured rejections + JSON options, cached failure
-re-attribution, post-dispose structured rejection with no fetch, evaluator-thrown dynamic-import
+re-attribution, post-dispose structured rejection with no fetch, post-dispose rejection of an
+already-evaluated namespace with no refetch/re-evaluation, evaluator-thrown dynamic-import
 error still reported at phase `evaluate` with later scripts and `DOMContentLoaded`/`load`
 running).
 
@@ -108,11 +113,11 @@ reported as a phase-`evaluate` error while later scripts and lifecycle continue;
 ## 6. Verification (Node v24.15.0, no browser)
 
 - New focused tests: `node --test test/air-webhost/classic-dynamic-import.test.mjs
-  test/air-webhost/attribute-type-conflicts.test.mjs` → 17/17 pass, exit 0 (round 2: the 14
+  test/air-webhost/attribute-type-conflicts.test.mjs` → 18/18 pass, exit 0 (round 2: the 14
   round-1 tests plus the post-dispose bridge test and the two failed-record claim-ordering
-  tests)【代码实证】.
+  tests; round 3 adds the already-evaluated post-dispose rejection test)【代码实证】.
 - Full air-webhost suite: `node --test --test-concurrency=2 test/air-webhost/*.test.mjs` →
-  243 tests / 243 pass / 0 fail, exit 0 (226 pre-existing + 14 round-1 tests + 3 round-2
+  244 tests / 244 pass / 0 fail, exit 0 (226 pre-existing + 14 round-1 tests + 4 round-2/3
   tests)【代码实证】. At default
   concurrency the same suite is 239/240 under host CPU contention because of the pre-existing
   wall-clock assertion in `runtime-gaps.test.mjs` ("brace-free TLA-heavy transform took
