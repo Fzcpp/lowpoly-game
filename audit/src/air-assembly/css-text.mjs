@@ -25,6 +25,9 @@ import { parseKeyframes } from '../air-style/values.mjs';
 /** Selector matching elements that must not produce layout/render boxes. */
 export const NON_RENDERED_SELECTOR = 'head, style, script, meta, link, title, base, noscript, template';
 
+/** UA `[hidden]` attribute selector (HTML Standard UA stylesheet, M811). */
+export const HIDDEN_SELECTOR = '[hidden]';
+
 /** Base rules applied ahead of authored CSS (order far below author rules). */
 export const BASE_HIDE_RULES = Object.freeze([
   Object.freeze({
@@ -32,6 +35,17 @@ export const BASE_HIDE_RULES = Object.freeze([
     declarations: Object.freeze([Object.freeze({ prop: 'display', value: 'none', important: false })]),
     media: null,
     order: -1000000,
+  }),
+  // UA [hidden] (M811): hides any element carrying the attribute. It keeps
+  // author origin with an order far below author CSS, so any author
+  // display rule (including `*`) still overrides it; the resolver
+  // additionally carries the same rule at UA origin (UA_HIDDEN_RULE) for
+  // bare StyleResolver use without assembly.
+  Object.freeze({
+    selector: HIDDEN_SELECTOR,
+    declarations: Object.freeze([Object.freeze({ prop: 'display', value: 'none', important: false })]),
+    media: null,
+    order: -999999,
   }),
 ]);
 
