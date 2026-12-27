@@ -65,3 +65,30 @@ session (no Chrome, no cargo, no npm install); 【估算/推断】 = spec deduct
    underneath. Follow-up in `air-runtime` with golden pixel checks.
 5. Follow-up not in this pass: `background-image` gradient interpolation / cross-fade, `composite: add/accumulate`
    (`animation-composition`), and CSS transitions (`style.transition` stateful registry, M639 F1 / M655 G4).
+
+## Implementation verification (m670-w2, finishing checkpoint ba40fa1e)
+
+Checkpoint ba40fa1e already carried the G1/G2a/G2c/G4a/G4b/G5/G7/G8/G9/G10 implementation
+in `render-plan.mjs` + `runtime.mjs` plus the new test file. This worker verified it and
+fixed the remaining three failures (19/22 at takeover) with focused changes:
+
+1. Runtime mid-flight pause/resume offset was lost: on `running -> paused` the stored
+   `resumeOffsetMs` was set to `frozenElapsed - elapsedNow` (= 0 at the pause frame), so
+   resume restarted at the origin. Fixed in `advancePauseStateFor` (`runtime.mjs`): paused
+   records keep the prior offset, and the resume offset (`frozenElapsed - elapsedNow`) is
+   computed once at the `paused -> running` transition.
+2. Test expectation arithmetic: endpoint-synthesis case — progress 200/2000 = 0.1 in span
+   [0, 0.5] gives segment-local 0.2, so expected values are 0.12 (layered) and 0.68 (solo),
+   not 0.14/0.56. Corrected the test; the layered-synthesis code was already correct.
+3. Memo/currentColor test double-wrapped its provider (`{ bc: bcFrames }` where `bcFrames`
+   already maps `bc` to frames), so lookup returned null and sampling never ran. Fixed the
+   test to pass `bcFrames` directly; per-plan stops memo and `currentColor` parsing were
+   already correct (verified by direct probes).
+
+Verification (pure Node in worktree `audit/`, real exit codes):
+- `node --test test/air-runtime/m670-animation-gaps.test.mjs` -> 22/22 pass, exit 0.
+- `node --test test/air-runtime/*.test.mjs` -> 293/293 pass (271 baseline + 22 new), exit 0.
+- Scope hygiene: only `audit/src/air-runtime/**`, `audit/test/air-runtime/**`,
+  `audit/out/m670-air-runtime-anim2/**` touched; src files have zero `node:` imports and
+  LF endings; non-enumerable `AIR_PLAN_ANIMATION_META` keeps no-animation plans
+  byte-identical (`Object.keys` / `deepEqual` clean, pinned by tests).

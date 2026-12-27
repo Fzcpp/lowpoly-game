@@ -509,14 +509,15 @@ export function createAirRuntime(deps) {
         }
       }
       if (!isPaused) {
-        const effectiveElapsed = elapsedNowMs + prev.resumeOffsetMs;
+        const resumeOffsetMs = prev.wasPaused ? prev.frozenElapsed - elapsedNowMs : prev.resumeOffsetMs;
+        const effectiveElapsed = elapsedNowMs + resumeOffsetMs;
         if (hasFrames && isAnimationTimeDependentAt(spec, effectiveElapsed)) frameTracking.runningCount += 1;
-        recordElapsedMs.push(prev.resumeOffsetMs !== 0 ? effectiveElapsed : null);
-        nextRecords.push({ wasPaused: false, frozenElapsed: 0, resumeOffsetMs: prev.resumeOffsetMs });
+        recordElapsedMs.push(resumeOffsetMs !== 0 ? effectiveElapsed : null);
+        nextRecords.push({ wasPaused: false, frozenElapsed: 0, resumeOffsetMs });
       } else {
         const frozenAt = prev.wasPaused ? prev.frozenElapsed : (Number.isFinite(elapsedNowMs) ? elapsedNowMs + prev.resumeOffsetMs : prev.resumeOffsetMs);
         recordElapsedMs.push(frozenAt);
-        nextRecords.push({ wasPaused: true, frozenElapsed: frozenAt, resumeOffsetMs: frozenAt - elapsedNowMs });
+        nextRecords.push({ wasPaused: true, frozenElapsed: frozenAt, resumeOffsetMs: prev.resumeOffsetMs });
       }
     }
     perOrigin.set(pseudoKey, nextRecords);

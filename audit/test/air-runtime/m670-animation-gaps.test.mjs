@@ -81,13 +81,13 @@ test('M670 multi-animation: missing 0%/100% endpoints synthesize from underlying
   };
   // Static opacity 0.8; at t=200ms of 2s linear, lower record `a` evaluates to 0.1.
   // `b` covers span [0, 0.5] and has no 0% stop -> synth = a(200ms) = 0.1 (NOT static 0.8).
-  // Segment-local progress at 200ms of span [0, 500ms] is 200/500 = 0.4 -> mix(0.1, 0.2, 0.4) = 0.14.
+  // Progress is 200/2000 = 0.1 within span [0, 0.5] -> segment-local 0.2 -> mix(0.1, 0.2, 0.2) = 0.12.
   const out = sampleAnimatedStyle({
     style: { animation: 'a 2s linear, b 2s linear', opacity: 0.8 },
     keyframesOf,
     timeMs: 200,
   });
-  close(out.opacity, 0.14, 1e-6, 'underlying value at current instant is lower record a=0.1, not static 0.8');
+  close(out.opacity, 0.12, 1e-6, 'underlying value at current instant is lower record a=0.1, not static 0.8');
 
   // With no lower record, endpoint synthesis still uses static style 0.8.
   const solo = sampleAnimatedStyle({
@@ -95,7 +95,7 @@ test('M670 multi-animation: missing 0%/100% endpoints synthesize from underlying
     keyframesOf,
     timeMs: 200,
   });
-  close(solo.opacity, 0.8 + (0.2 - 0.8) * 0.4, 1e-6);
+  close(solo.opacity, 0.8 + (0.2 - 0.8) * 0.2, 1e-6);
 });
 
 test('M670 multi-animation: discrete fallback honors eased steps threshold instead of raw 0.5', () => {
@@ -700,7 +700,7 @@ test('M670 meta & memo hygiene: AIR_PLAN_ANIMATION_META is non-enumerable (deepE
         ? { color: [0, 0, 1, 1], borderColor: [0, 0, 0, 1], borderWidth: 2, borderStyle: 1, animation: 'bc 1s linear', bgColor: [0, 0, 1, 1] }
         : { bgColor: [1, 1, 1, 1] })),
     layoutOf: () => makeRect(0, 0, 50, 50),
-    keyframesOf: { bc: bcFrames },
+    keyframesOf: bcFrames,
     animationTimeMs: 500,
   });
   closeArray(bcPlan.items.find((i) => i.nodeId === 2 && i.role === 'background').borderColor, [1, 0, 0, 1]);
