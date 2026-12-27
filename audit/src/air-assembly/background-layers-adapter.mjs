@@ -26,8 +26,15 @@
  *   inspected (throwing getter, revoked proxy, ...) is rewritten to the
  *   unsupported marker with `gradient: null` instead of propagating the
  *   throw into the frame path or passing the unreadable layer through.
+ *   The same discipline covers the entry points themselves: revoked-proxy
+ *   inputs are returned unchanged (`adaptBackgroundLayersForPaint`) or as
+ *   null extras, index reads that throw before the first rewrite still
+ *   preserve entry indexes, and a list whose `length` cannot be read
+ *   collapses to a single marker entry instead of passing its layers
+ *   through unadapted.
  * - `adaptBoxExtrasForPaint` applies the same guard to a BoxExtras record's
- *   `backgroundLayers` (and its `background_layers` alias): the render plan
+ *   `backgroundLayers` (and its `background_layers` alias, including when
+ *   the primary field is present but null): the render plan
  *   also consumes layer lists carried on normalized styles fed from box
  *   extras, so guarding only the `getBackgroundLayers` provider left that
  *   path able to paint conic as linear. Records without conic/hostile
@@ -47,6 +54,16 @@ function safeGet(obj, key) {
     return { ok: true, value: obj[key] };
   } catch {
     return { ok: false, value: undefined };
+  }
+}
+
+// `Array.isArray` itself throws on revoked proxies; treat those as non-arrays
+// so the never-throws contract holds at the entry points too.
+function safeIsArray(value) {
+  try {
+    return Array.isArray(value);
+  } catch {
+    return false;
   }
 }
 
@@ -108,18 +125,24 @@ function unsupportedMarker(layer) {
  * @returns {Array<object>|null|undefined} new list when a layer was rewritten, otherwise the input
  */
 export function adaptBackgroundLayersForPaint(layers) {
-  if (!Array.isArray(layers)) return layers;
+  if (!safeIsArray(layers)) return layers;
   let length;
   try {
     length = layers.length;
   } catch {
-    return layers;
+    return [{ type: CONIC_PAINT_UNSUPPORTED_TYPE, gradient: null }];
   }
   let out = null;
   for (let i = 0; i < length; i += 1) {
     const layer = safeGet(layers, i);
     if (!layer.ok) {
-      if (out === null) out = [];
+      if (out === null) {
+        out = [];
+        for (let j = 0; j < i; j += 1) {
+          const prior = safeGet(layers, j);
+          out.push(prior.ok ? prior.value : { type: CONIC_PAINT_UNSUPPORTED_TYPE, gradient: null });
+        }
+      }
       out.push({ type: CONIC_PAINT_UNSUPPORTED_TYPE, gradient: null });
       continue;
     }
@@ -154,13 +177,13 @@ export function adaptBackgroundLayersForPaint(layers) {
  * @returns {*}
  */
 export function adaptBoxExtrasForPaint(extras) {
-  if (!extras || typeof extras !== 'object' || Array.isArray(extras)) return extras;
+  if (!extras || typeof extras !== 'object' || safeIsArray(extras)) return extras;
   const primary = safeGet(extras, 'backgroundLayers');
   if (!primary.ok) return null;
   const alias = safeGet(extras, 'background_layers');
   if (!alias.ok) return null;
-  const primaryLayers = primary.value !== undefined ? primary.value : alias.value;
-  if (!Array.isArray(primaryLayers)) return extras;
+  const primaryLayers = primary.value !== undefined && primary.value !== null ? primary.value : alias.value;
+  if (!safeIsArray(primaryLayers)) return extras;
   const adapted = adaptBackgroundLayersForPaint(primaryLayers);
   if (adapted === primaryLayers) return extras;
   try {

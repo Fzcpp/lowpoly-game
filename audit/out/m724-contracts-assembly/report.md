@@ -56,13 +56,42 @@ the guard hole is for any extras producer carrying the field, which the
 contract explicitly declares and `normalizeBoxExtras` always emits.)
 
 Fix: new `adaptBoxExtrasForPaint` in the adapter module (guards
-`backgroundLayers` and the `background_layers` alias, drops the alias on
-rewrite, returns clean records by reference, null on unreadable records,
-never throws, never mutates); `assembly.mjs` routes both `boxExtrasOf` and
-`pseudoBoxExtrasOf` through it. Assembly tests pin element + pseudo extras
-conic → 0 gradient instances, and a paintable linear extras layer still
-paints (guard does not over-suppress). Mutation check: removing the extras
-routing reproduces the pre-fix 3/4 LINEAR counts.
+`backgroundLayers` and the `background_layers` alias — including when the
+primary field is present but null, per the round-2 fix below — drops the
+alias on rewrite, returns clean records by reference, null on unreadable
+records, never throws, never mutates); `assembly.mjs` routes both
+`boxExtrasOf` and `pseudoBoxExtrasOf` through it. Assembly tests pin
+element + pseudo extras conic → 0 gradient instances, and a paintable
+linear extras layer still paints (guard does not over-suppress). Mutation
+check: removing the extras routing reproduces the pre-fix 3/4 LINEAR
+counts.
+
+### Round 2 (rev-m724-r1, p2-1..p2-5) 【代码实证】
+
+Reviewer probes found four p2 defects in the adapter above; all fixed in
+`background-layers-adapter.mjs` with three new tests in
+`m724-conic-paint-boundary.test.mjs`:
+
+- p2-1: a throwing INDEX getter before the first rewrite truncated the
+  layer list (clean entries at 0..i-1 were dropped). The hostile-index
+  branch now backfills prior entries exactly like the conic branch, so
+  indexes, counts, and order are preserved.
+- p2-2: `{ backgroundLayers: null, background_layers: [conic] }` was
+  returned by reference (the alias list went unguarded, contrary to this
+  module's contract even though the current downstream normalizer happens
+  to ignore the alias). A null primary now falls through to the alias,
+  matching the runtime's explicit-vs-extras merge.
+- p2-3: revoked-proxy inputs threw at the `Array.isArray` entry checks.
+  Entry checks now use a `safeIsArray` helper (mirroring side-records);
+  revoked lists return unchanged and revoked extras records resolve to
+  null (their guarded field reads fail, matching the existing
+  unreadable-record policy) — the never-throws claim holds.
+- p2-4: a list whose `length` read throws was passed through by
+  reference, so a conic layer inside would paint as linear. It now
+  collapses to a single `conic-gradient` marker entry.
+- p2-5: this G2 section previously overstated the alias coverage; the
+  null-primary fall-through (p2-2) and the index-preservation fix (p2-1)
+  are now reflected above and in the module header.
 
 ## G3 — Side-record contract never value-validated backgroundLayers 【代码实证】
 

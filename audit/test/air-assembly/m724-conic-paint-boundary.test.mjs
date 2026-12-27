@@ -124,6 +124,60 @@ test('M724 adaptBoxExtrasForPaint guards backgroundLayers and its alias without 
   assert.equal(adaptBoxExtrasForPaint({ get backgroundLayers() { throw new Error('boom-extras'); } }), null);
 });
 
+test('M724-r2 hostile index getter before the first rewrite preserves layer count and order', () => {
+  const linear = { type: 'gradient', gradient: { type: 'linear', stops: [] } };
+  const conicLayer = { type: 'gradient', gradient: CONIC_GRADIENT };
+  const hostileIndex = [];
+  hostileIndex[0] = linear;
+  Object.defineProperty(hostileIndex, '1', {
+    configurable: true,
+    get() { throw new Error('boom-index'); },
+  });
+  hostileIndex[2] = conicLayer;
+
+  const adapted = adaptBackgroundLayersForPaint(hostileIndex);
+  assert.equal(adapted.length, 3, 'hostile index must not truncate the layer list');
+  assert.equal(adapted[0], linear, 'clean layers before the hostile index are preserved by reference');
+  assert.equal(adapted[1].type, CONIC_PAINT_UNSUPPORTED_TYPE);
+  assert.equal(adapted[1].gradient, null);
+  assert.equal(adapted[2].type, CONIC_PAINT_UNSUPPORTED_TYPE, 'conic layers after the hostile index still rewrite');
+});
+
+test('M724-r2 adaptBoxExtrasForPaint falls through a present-but-null primary to the alias list', () => {
+  const nullPrimary = { backgroundLayers: null, background_layers: [{ type: 'gradient', gradient: CONIC_GRADIENT }] };
+  const adapted = adaptBoxExtrasForPaint(nullPrimary);
+  assert.notEqual(adapted, nullPrimary);
+  assert.equal(adapted.backgroundLayers[0].type, CONIC_PAINT_UNSUPPORTED_TYPE);
+  assert.equal(Object.prototype.hasOwnProperty.call(adapted, 'background_layers'), false);
+  assert.equal(nullPrimary.background_layers[0].type, 'gradient', 'input record is not mutated');
+
+  const cleanAlias = { backgroundLayers: null, background_layers: [{ type: 'gradient', gradient: { type: 'linear', stops: [] } }] };
+  assert.equal(adaptBoxExtrasForPaint(cleanAlias), cleanAlias, 'clean alias lists keep the record by reference');
+});
+
+test('M724-r2 adapter entry points never throw on revoked proxies or length-throwing lists', () => {
+  const { proxy: revokedList, revoke: revokeList } = Proxy.revocable([{ type: 'gradient', gradient: CONIC_GRADIENT }], {});
+  const { proxy: revokedExtras, revoke: revokeExtras } = Proxy.revocable({ backgroundLayers: [] }, {});
+  revokeList();
+  revokeExtras();
+
+  assert.equal(adaptBackgroundLayersForPaint(revokedList), revokedList);
+  assert.equal(adaptBoxExtrasForPaint(revokedExtras), null);
+
+  const lengthThrows = new Proxy([{ type: 'gradient', gradient: CONIC_GRADIENT }], {
+    get(target, prop, receiver) {
+      if (prop === 'length') throw new Error('boom-length');
+      return Reflect.get(target, prop, receiver);
+    },
+  });
+  const adapted = adaptBackgroundLayersForPaint(lengthThrows);
+  assert.deepEqual(adapted, [{ type: CONIC_PAINT_UNSUPPORTED_TYPE, gradient: null }]);
+  assert.deepEqual(
+    adaptBoxExtrasForPaint({ backgroundLayers: lengthThrows }).backgroundLayers,
+    [{ type: CONIC_PAINT_UNSUPPORTED_TYPE, gradient: null }],
+  );
+});
+
 test('M724 assembly box-extras conic backgroundLayers never paint as linear (element)', () => {
   const { gl, handle } = build({
     html: '<div class="x" style="width:40px;height:20px"></div>',
