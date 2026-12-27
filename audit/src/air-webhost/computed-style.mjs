@@ -11,9 +11,12 @@
  *   computed declarations in browsers.
  * - Property access uses camelCase IDL names (`animationName`,
  *   `transitionDuration`, `transform`); `getPropertyValue` accepts kebab-case
- *   or camelCase names. Custom properties (`--name`) keep their case and are
- *   returned with `var()` references substituted when resolvable, otherwise
- *   as the raw declared token stream. Unknown camelCase reads return
+ *   or camelCase names. Custom properties (`--name`) keep their case and
+ *   return their computed value: the cascaded token stream with `var()`
+ *   references substituted. An unresolvable `var()` or the `initial`
+ *   keyword makes the property guaranteed-invalid, so it is omitted from
+ *   the snapshot and reads return the empty string; `inherit`/`unset`
+ *   take the parent's computed value. Unknown camelCase reads return
  *   `undefined`; unknown `getPropertyValue` reads return the empty string.
  * - Animation and transition longhands always serialize from the structured
  *   cascade records (comma lists joined with `, `, times in seconds such as
@@ -704,6 +707,55 @@ function readRawCustom(entry) {
   return entry && entry.rawCustom instanceof Map ? entry.rawCustom : null;
 }
 
+// Node `style` read that cannot throw on hostile getters/Proxies.
+function safeNodeStyle(node) {
+  try {
+    return node && typeof node === 'object' ? node.style : null;
+  } catch {
+    return null;
+  }
+}
+
+function safeNameText(input) {
+  if (input === null || input === undefined) return '';
+  try {
+    return String(input).trim();
+  } catch {
+    return '';
+  }
+}
+
+// Computed custom-property value for one entry: cascade winners already won
+// in the resolver, so this only substitutes var() chains (with the resolver's
+// own resolveVars, same lookup it used internally) and applies the CSS-wide
+// keywords. Unresolvable var() / `initial` => guaranteed-invalid (omit);
+// `inherit`/`unset` => parent computed value (omit at the root).
+function computeCustomValues(rawCustom, parentCustom, lookupMap) {
+  const out = {};
+  if (!rawCustom) return out;
+  const source = lookupMap || rawCustom;
+  const lookup = (name) => (source.has(name) ? source.get(name) : undefined);
+  const parentGet = (name) => {
+    if (!parentCustom) return undefined;
+    if (parentCustom instanceof Map) return parentCustom.has(name) ? parentCustom.get(name) : undefined;
+    return Object.prototype.hasOwnProperty.call(parentCustom, name) ? parentCustom[name] : undefined;
+  };
+  for (const [name, rawValue] of rawCustom.entries()) {
+    const declared = String(rawValue).trim();
+    const keyword = declared.toLowerCase();
+    if (keyword === 'initial') continue;
+    if (keyword === 'inherit' || keyword === 'unset') {
+      const inherited = parentGet(name);
+      if (inherited !== undefined) out[name] = inherited;
+      continue;
+    }
+    const resolved = resolveVars(declared, lookup);
+    if (resolved === null || resolved === undefined) continue;
+    out[name] = String(resolved).trim();
+  }
+  return out;
+}
+
 function fontSizeOf(entry, fallback) {
   if (entry && Number.isFinite(entry.fontSize)) return entry.fontSize;
   return Number.isFinite(fallback) ? fallback : 16;
@@ -819,7 +871,7 @@ class ComputedStyleSnapshot {
   }
 
   getPropertyValue(name) {
-    const text = String(name == null ? '' : name).trim();
+    const text = safeNameText(name);
     if (!text) return '';
     if (text.startsWith('--')) {
       return this._store.custom.has(text) ? this._store.custom.get(text) : '';
@@ -845,6 +897,7 @@ function buildSnapshotValues(input) {
   const {
     entry,
     originEntry,
+    parentEntry,
     pseudoName,
     viewport,
     allStyleTexts,
@@ -1028,11 +1081,12 @@ function buildSnapshotValues(input) {
   }
 
   const styleDeclValues = (name) => {
-    if (!entry || !entry.node || !entry.node.style || typeof entry.node.style.getPropertyValue !== 'function') {
+    const entryStyle = safeNodeStyle(entry && entry.node);
+    if (!entryStyle || typeof entryStyle.getPropertyValue !== 'function') {
       return undefined;
     }
     try {
-      const v = entry.node.style.getPropertyValue(name);
+      const v = entryStyle.getPropertyValue(name);
       return v === '' || v === null || v === undefined ? undefined : String(v);
     } catch {
       return undefined;
@@ -1445,25 +1499,36 @@ function buildSnapshotValues(input) {
     ]);
   }
 
-  const custom = {};
   const rawCustom = readRawCustom(entry);
-  if (rawCustom) {
-    const lookup = (name) => (rawCustom.has(name) ? String(rawCustom.get(name)) : undefined);
-    for (const [name, rawValue] of rawCustom.entries()) {
-      const rawText = String(rawValue);
-      const resolved = resolveVars(rawText, lookup);
-      custom[name] = resolved !== null && resolved !== undefined ? String(resolved).trim() : rawText.trim();
-    }
-  }
+  const custom = computeCustomValues(
+    rawCustom,
+    computeCustomValues(readRawCustom(parentEntry), null),
+  );
   const nodeForCustom = pseudoName ? originEntry : entry;
-  if (nodeForCustom && nodeForCustom.node && nodeForCustom.node.style) {
+  if (nodeForCustom && nodeForCustom.node && safeNodeStyle(nodeForCustom.node)) {
     try {
-      const styleObj = nodeForCustom.node.style;
+      const styleObj = safeNodeStyle(nodeForCustom.node);
       const entries = typeof styleObj._entriesArray === 'function' ? styleObj._entriesArray() : null;
       if (Array.isArray(entries)) {
+        const inlineCustom = new Map();
         for (const item of entries) {
           if (item && typeof item[0] === 'string' && item[0].startsWith('--')) {
-            if (!(item[0] in custom)) custom[item[0]] = String(item[1]).trim();
+            inlineCustom.set(item[0], String(item[1]).trim());
+          }
+        }
+        const mergedLookup = new Map(rawCustom || []);
+        for (const [k, v] of inlineCustom) mergedLookup.set(k, v);
+        const inlineComputed = computeCustomValues(
+          inlineCustom,
+          computeCustomValues(readRawCustom(parentEntry), null),
+          mergedLookup,
+        );
+        // Inline declarations already won inside the resolver's cascade
+        // (rawCustom holds the winner, inline included), so only fill names
+        // the resolver never saw; never overwrite or delete its winners.
+        for (const name of Object.keys(inlineComputed)) {
+          if (!Object.prototype.hasOwnProperty.call(custom, name)) {
+            custom[name] = inlineComputed[name];
           }
         }
       } else if (typeof styleObj.getPropertyValue === 'function') {
@@ -1752,9 +1817,20 @@ export function createComputedStyleService(options = {}) {
       }
     }
 
+    let parentEntry = null;
+    try {
+      const parentNode = targetNode && targetNode.parentNode ? targetNode.parentNode : null;
+      parentEntry = parentNode && !(pseudoName && originEntry)
+        ? safeResolveEntry(resolver, parentNode, resolveOptions)
+        : null;
+    } catch {
+      parentEntry = null;
+    }
+
     const data = buildSnapshotValues({
       entry: entryView,
       originEntry: pseudoName ? originEntry : entryView,
+      parentEntry,
       pseudoName,
       viewport,
       allStyleTexts: null,
@@ -1798,7 +1874,7 @@ export function createComputedStyleService(options = {}) {
 
   function readInlineEffective(node) {
     const out = new Map();
-    const styleObj = node && node.style ? node.style : null;
+    const styleObj = safeNodeStyle(node);
     if (!styleObj) return out;
     try {
       if (typeof styleObj._entriesArray === 'function') {
