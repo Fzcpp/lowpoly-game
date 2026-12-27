@@ -32,12 +32,22 @@
  *       through the namespace), named/namespace/star re-exports are forwarded, and
  *       `export *` excludes `default` and names provided ambiguously by two or more
  *       distinct star sources (an explicit local export wins); `import.meta` is
- *       exposed as `{ url }`;
+ *       exposed as a frozen `{ url, resolve }` object whose `url` is the
+ *       module URL and whose `resolve(specifier)` resolves against it;
  *     - namespaces and raw export maps are null-prototype objects tagged
  *       `[object Module]`, so only own exports exist (`"toString" in ns` and
  *       `import { constructor }` cannot leak Object.prototype members);
- *     - dynamic import(...) fails with MODULE_DYNAMIC_IMPORT_UNSUPPORTED and
- *       malformed import/export syntax fails with MODULE_SYNTAX_ERROR before the
+ *     - dynamic import(...) resolves against the importing module URL and
+ *       loads through the same per-run URL cache (fetched once, evaluated
+ *       once; failures are cached and re-reject for later callers with the
+ *       current importer attribution); calls are serialized in call order so
+ *       concurrent dynamic imports cannot race the cache; a dynamic import
+ *       returns a promise for the target namespace and rejects with the
+ *       structured MODULE_LOAD_ERROR / MODULE_IMPORT_UNRESOLVED /
+ *       MODULE_SYNTAX_ERROR / MODULE_EVALUATE_ERROR codes; passing
+ *       { allowDynamicImport: false } to runScripts restores the legacy
+ *       transform-time MODULE_DYNAMIC_IMPORT_UNSUPPORTED failure; malformed
+ *       import/export syntax fails with MODULE_SYNTAX_ERROR before the
  *       evaluator runs; top-level await, import maps/attributes and truly live
  *       imported named bindings are not supported (best-effort snapshots refreshed
  *       after graph evaluation; cyclic top-level reads of an unfinished exporter
@@ -383,6 +393,7 @@ export function createScriptRunner(context) {
     }
     const loadBytes = resolveLoader(options);
     const stopOnError = options.stopOnError === true;
+    const allowDynamicImport = options.allowDynamicImport !== false;
 
     const runErrors = [];
     let executed = 0;
@@ -878,6 +889,7 @@ export function createScriptRunner(context) {
         record.parsed = transformModuleSource(record.source, {
           url: record.url,
           resolveSpecifier: (specifier, importerUrl) => resolveModuleSpecifier(specifier, importerUrl),
+          allowDynamicImport,
         });
         record.state = 'prepared';
       } catch (err) {
@@ -930,6 +942,62 @@ export function createScriptRunner(context) {
         record.visitState = 'failed';
         throw record.failure || failure;
       }
+    }
+
+    let dynamicQueue = Promise.resolve();
+    function enqueueDynamicImport(specifier, importerUrl, importerRecord, ownerContext) {
+      const run = () => loadDynamicModuleNow(specifier, importerUrl, importerRecord, ownerContext);
+      const result = dynamicQueue.then(run, run);
+      dynamicQueue = result.catch(() => undefined);
+      return result;
+    }
+
+    async function loadDynamicModule(specifier, importerUrl, importerRecord, ownerContext) {
+      return enqueueDynamicImport(specifier, importerUrl, importerRecord, ownerContext);
+    }
+
+    async function loadDynamicModuleNow(specifier, importerUrl, importerRecord, ownerContext) {
+      const rawSpecifier = specifier === null || specifier === undefined ? '' : String(specifier);
+      const importer = typeof importerUrl === 'string' && importerUrl.length > 0
+        ? importerUrl
+        : (importerRecord && importerRecord.url ? importerRecord.url : '(unknown module)');
+      let targetUrl;
+      try {
+        targetUrl = resolveModuleSpecifier(rawSpecifier, importer);
+      } catch (err) {
+        if (err && typeof err === 'object' && err.__airModuleError === true) throw err;
+        throw createModuleError(
+          MODULE_ERROR_CODES.RESOLVE,
+          `Module specifier "${rawSpecifier}" imported by ${importer} could not be resolved: ${errorText(err)}`,
+          { specifier: rawSpecifier, importerUrl: importer, moduleUrl: importer, cause: err },
+        );
+      }
+      const dep = getOrCreateDependencyRecord(targetUrl);
+      const edge = { specifier: rawSpecifier, url: targetUrl };
+      if (dep.state === 'evaluated' && dep.namespace) return dep.namespace;
+      if (dep.state === 'failed') throw moduleDependencyFailure(dep, importerRecord, edge);
+      try {
+        if (dep.state === 'new') {
+          await prepareModuleRecord(dep, {
+            specifier: rawSpecifier,
+            importerUrl: importer,
+            index: ownerContext ? ownerContext.index : null,
+          });
+        }
+        await visitModuleGraph(dep, ownerContext ? ownerContext.index : null);
+        validateModuleLinks(dep, new Set());
+        const graphContext = ownerContext && ownerContext.entryRecord
+          ? ownerContext
+          : { index: ownerContext ? ownerContext.index : null, entryRecord: dep, entryMeta: {}, evaluatedOrder: [] };
+        await evaluateModuleGraph(dep, graphContext);
+      } catch (err) {
+        if (err && typeof err === 'object' && err.__airModuleError === true) throw err;
+        if (dep.state === 'failed' && dep.failure) throw moduleDependencyFailure(dep, importerRecord, edge);
+        throw normalizeModuleFailure(err, dep);
+      }
+      if (dep.state === 'failed') throw moduleDependencyFailure(dep, importerRecord, edge);
+      if (!dep.namespace) dep.namespace = Object.create(null);
+      return dep.namespace;
     }
 
     async function evaluateModuleGraph(entryRecord, evalContext) {
@@ -999,7 +1067,13 @@ export function createScriptRunner(context) {
                 { moduleUrl: record.url },
               );
             }
-            const slot = { imports: importsMap, rawExports: null, refreshImports: null };
+            const slot = {
+              imports: importsMap,
+              rawExports: null,
+              refreshImports: null,
+              dynamicImport: (specifier, importerUrl) => loadDynamicModule(specifier, importerUrl, record, evalContext),
+              resolveMeta: (specifier, importerUrl) => resolveModuleSpecifier(specifier, importerUrl),
+            };
             moduleRuntime.active = slot;
             try {
               const result = evaluate.call(win, parsed.code, win, evalMeta);
@@ -1070,6 +1144,7 @@ export function createScriptRunner(context) {
         parsed = transformModuleSource(code, {
           url: moduleBase,
           resolveSpecifier: (specifier, importerUrl) => resolveModuleSpecifier(specifier, importerUrl),
+          allowDynamicImport,
         });
       } catch (err) {
         const failure = normalizeModuleFailure(err, { url: moduleBase });

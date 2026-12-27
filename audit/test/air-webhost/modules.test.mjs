@@ -60,6 +60,9 @@ async function runHtml(html, options = {}) {
     loadBytes: env.loadBytes,
   };
   if (options.stopOnError === true) runOptions.stopOnError = true;
+  if (Object.prototype.hasOwnProperty.call(options, 'allowDynamicImport')) {
+    runOptions.allowDynamicImport = options.allowDynamicImport;
+  }
   const summary = await env.host.runScripts(runOptions);
   return { ...env, summary };
 }
@@ -186,12 +189,15 @@ test('transformModuleSource rewrites static import/export forms and reports meta
   assert.equal(out.code.includes('export const'), false);
   assert.equal(out.code.includes('export default'), false);
   assert.equal(out.code.includes('export {'), false);
-  assert.equal(out.code.includes('import.meta'), false);
+  assert.equal(out.code.includes('import.meta.url'), false);
   assert.equal(out.code.includes('import * as ns'), false);
   assert.match(out.code, /let def = __airImport_\d+\["default"\];/);
   assert.match(out.code, /let c = __airImport_\d+\["b"\];/);
   assert.match(out.code, /const ns = __airImport_\d+;/);
-  assert.match(out.code, /var __airImportMeta = \{ url: "https:\/\/example\.com\/app\/mod\.js" \};/);
+  assert.equal(out.usesDynamicImport, false);
+  assert.match(out.code, /var __airImportMeta = Object\.freeze\(\{/);
+  assert.match(out.code, /url: "https:\/\/example\.com\/app\/mod\.js",/);
+  assert.match(out.code, /resolve: function \(specifier\) \{/);
   assert.match(out.code, /\$\{__airImportMeta\.url\}\/asset/);
   assert.match(out.code, /get "x"\(\) \{ return x; \},/);
   assert.match(out.code, /get "default"\(\) \{ return f; \},/);
@@ -244,7 +250,7 @@ test('resolveModuleSpecifier rejects bare, hash-prefixed and empty specifiers', 
   }
 });
 
-test('transformModuleSource rejects dynamic import syntax everywhere with MODULE_DYNAMIC_IMPORT_UNSUPPORTED', () => {
+test('transformModuleSource rejects dynamic import syntax everywhere with MODULE_DYNAMIC_IMPORT_UNSUPPORTED only when allowDynamicImport is false', () => {
   const url = 'https://example.com/app/dyn.js';
   const cases = [
     "export function load(name) { return import('./' + name + '.js'); }",
@@ -252,10 +258,36 @@ test('transformModuleSource rejects dynamic import syntax everywhere with MODULE
     "export const t = `${import('./in-template.js')}`;",
   ];
   for (const src of cases) {
-    const err = moduleError(() => transformModuleSource(src, { url }), MODULE_ERROR_CODES.DYNAMIC_IMPORT, /dynamic import\(\)/);
+    const err = moduleError(
+      () => transformModuleSource(src, { url, allowDynamicImport: false }),
+      MODULE_ERROR_CODES.DYNAMIC_IMPORT,
+      /dynamic import\(\)/,
+    );
     assert.equal(err.moduleUrl, url);
     assert.equal(typeof err.line, 'number');
   }
+});
+
+test('transformModuleSource rewrites dynamic import occurrences to the runtime helper by default', () => {
+  const url = 'https://example.com/app/dyn.js';
+  const cases = [
+    "export function load(name) { return import('./' + name + '.js'); }",
+    "const p = import('./lazy.js');\nexport const ready = p;",
+    "export const t = `${import('./in-template.js')}`;",
+  ];
+  for (const src of cases) {
+    const out = transformModuleSource(src, { url });
+    assert.equal(out.passthrough, false);
+    assert.equal(out.usesDynamicImport, true);
+    assert.equal(out.dynamicImportCount, 1);
+    assert.match(out.code, /var __airDynamicImport = function \(specifier, options\) \{/);
+    assert.equal(out.code.includes('import('), false);
+  }
+  const multi = transformModuleSource("import('./a.js'); import('./b.js');", { url });
+  assert.equal(multi.dynamicImportCount, 2);
+  const none = transformModuleSource('export const z = 1;', { url });
+  assert.equal(none.usesDynamicImport, false);
+  assert.equal(none.dynamicImportCount, 0);
 });
 
 test('transformModuleSource ignores import/export keywords inside strings, comments, templates and regexes', () => {
@@ -946,6 +978,7 @@ test('dependency transform errors propagate structured code and moduleUrl to the
     files: {
       'https://example.com/app/bad-dyn.js': "export function load() { return import('./lazy.js'); }",
     },
+    allowDynamicImport: false,
   });
   assert.equal(dyn.summary.failed, 1);
   assert.equal(dyn.summary.executed, 0);
@@ -957,6 +990,15 @@ test('dependency transform errors propagate structured code and moduleUrl to the
   assert.deepEqual(dyn.calls, []);
   assert.equal(dyn.win.__never, undefined);
   dyn.host.dispose();
+
+  const dynInline = await runHtml(scriptForModule("const p = import('./lazy.js'); window.__never2 = p;"), {
+    files: {},
+    allowDynamicImport: false,
+  });
+  assert.equal(dynInline.summary.failed, 1);
+  assert.equal(dynInline.summary.errors[0].code, 'MODULE_DYNAMIC_IMPORT_UNSUPPORTED');
+  assert.equal(dynInline.win.__never2, undefined);
+  dynInline.host.dispose();
 
   const syntax = await runHtml(scriptForModule("import './bad-syntax.js';"), {
     files: {
