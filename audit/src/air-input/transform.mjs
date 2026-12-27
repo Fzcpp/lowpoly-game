@@ -443,6 +443,10 @@ export function inverseTransformPoint(matrix, x, y) {
   return transformPoint(inv, x, y);
 }
 
+function isNoneTransformString(value) {
+  return typeof value === 'string' && value.trim().toLowerCase() === 'none';
+}
+
 function boxTransformParams(box, transform, options) {
   const rect = normalizeRect(box);
   if (!rect) return null;
@@ -459,7 +463,12 @@ function boxTransformParams(box, transform, options) {
     if (transform.origin !== undefined) originRaw = transform.origin;
     else if (transform.transformOrigin !== undefined) originRaw = transform.transformOrigin;
   }
-  if (matrixRaw === null || matrixRaw === undefined || isIdentityTransform(matrixRaw)) {
+  if (
+    matrixRaw === null
+    || matrixRaw === undefined
+    || isNoneTransformString(matrixRaw)
+    || isIdentityTransform(matrixRaw)
+  ) {
     return { rect, docMatrix: IDENTITY_TRANSFORM.slice(), scroll: opts.scroll };
   }
   const matrix = normalizeTransformMatrix(matrixRaw, { ...opts, boxWidth: rect.width, boxHeight: rect.height });
@@ -475,7 +484,8 @@ function boxTransformParams(box, transform, options) {
 
 /**
  * 元素局部坐标（未变换布局盒空间）→ 文档坐标：经盒文档矩阵 D（与绘制/命中同一矩阵）。
- * 无变换/恒等矩阵时按布局盒原点平移；奇异/非法返回 null（绝不返回 NaN 点）。
+ * 无变换/恒等矩阵（含 CSS 字符串 `'none'`，与 `getHitRect` 同口径）时按布局盒原点平移；
+ * 奇异/非法返回 null（绝不返回 NaN 点）。
  * @param {any} box 布局盒（文档坐标，任意 `normalizeRect` 可识别形态）
  * @param {any} transform 矩阵、CSS 字符串或 `{matrix|transform, origin|transformOrigin}` 描述符
  * @param {number|{x:number,y:number}} x

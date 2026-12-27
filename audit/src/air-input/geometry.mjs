@@ -112,6 +112,12 @@ export function normalizeScrollOffsets(scroll) {
  * 缺失时回退 `pageX/pageY` 原样，再回退 `x/y`（文档坐标原样）。返回有限 `{x, y}` 或 null
  * （全部字段缺失/非有限）。布局矩形以文档（页）坐标表达，与之比较前须统一到该口径；
  * 纯 `{x, y}` 点不加滚动，避免与数值坐标调用点重复加偏移。
+ *
+ * 注意（M1043 P2-2，桥接缝已知缺口）：`bridge.mjs` 的 `readNormalized` 目前只读
+ * `x/clientX`（且按文档坐标原样使用，不读 `pageX/pageY`、不加滚动），其坐标系与本
+ * 函数的文档口径不同。本函数供 `screenToLocalPoint`/`offsetPointOf` 与未来桥接改造
+ * 共用；在桥采用本归一化（另立 bridge 作用域任务）之前，不要把桥的 `x/y` 直接当作
+ * 本函数的返回值相互替换。
  * @param {any} point
  * @param {any} [scroll] 滚动偏移 `{scrollX, scrollY}` / `{scrollLeft, scrollTop}`
  * @returns {{ x: number, y: number }|null}

@@ -41,6 +41,8 @@ function assertFinitePoint(p) {
   assert.ok(p && Number.isFinite(p.x) && Number.isFinite(p.y), `point must be finite, got ${JSON.stringify(p)}`);
 }
 
+
+
 const BOX = { x: 100, y: 100, width: 50, height: 50 };
 const SCROLL = { scrollX: 5, scrollY: 7 };
 
@@ -219,6 +221,47 @@ test('zero-area boxes and bad inputs never produce NaN', () => {
   assert.equal(localToScreenPoint({ x: 0, y: 0 }, null, 1, 1), null);
   assert.equal(screenToLocalPoint(BOX, 'bogus(', 125, 125), null);
   assert.equal(localToDocumentPoint(BOX, 'bogus(', 1, 1), null);
+});
+
+test("CSS 'none' transform degrades to identity in local/screen/offset helpers (P2-1)", () => {
+  // Mirrors getHitRect: null/undefined/'none' all mean "no transform".
+  const identityDoc = { x: 110, y: 120 };
+  for (const t of [null, undefined, 'none', ' NONE ', 'None', 'matrix(1, 0, 0, 1, 0, 0)', [1, 0, 0, 1, 0, 0]]) {
+    assert.deepEqual(localToDocumentPoint(BOX, t, 10, 20), identityDoc, `localToDocumentPoint(${JSON.stringify(t)})`);
+    assert.deepEqual(documentToLocalPoint(BOX, t, 110, 120), { x: 10, y: 20 }, `documentToLocalPoint(${JSON.stringify(t)})`);
+    assert.deepEqual(offsetPointOf(BOX, t, { x: 110, y: 120 }), { x: 10, y: 20 }, `offsetPointOf(${JSON.stringify(t)})`);
+    assert.deepEqual(screenToLocalPoint(BOX, t, 110, 120), { x: 10, y: 20 }, `screenToLocalPoint(${JSON.stringify(t)})`);
+    assert.deepEqual(
+      localToScreenPoint(BOX, t, 10, 20, { scroll: SCROLL }),
+      { x: 105, y: 113, clientX: 105, clientY: 113 },
+      `localToScreenPoint(${JSON.stringify(t)})`,
+    );
+  }
+  // Descriptor form carrying 'none' behaves the same (raw style strings reach
+  // boxTransformParams through the {matrix|transform} unwrapping too).
+  assert.deepEqual(localToDocumentPoint(BOX, { transform: 'none' }, 10, 20), identityDoc);
+  assert.deepEqual(localToDocumentPoint(BOX, { matrix: ' none ' }, 10, 20), identityDoc);
+  // A 'none' with an origin override still contributes no rotation/scale:
+  // the origin term cancels for the identity matrix.
+  assert.deepEqual(localToDocumentPoint(BOX, { transform: 'none', origin: '0 0' }, 10, 20), identityDoc);
+  // Malformed transforms still degrade to null (never NaN) alongside 'none'.
+  assert.equal(localToDocumentPoint(BOX, 'bogus(', 10, 20), null);
+  assert.equal(screenToLocalPoint(BOX, 'none ', NaN, 5), null);
+});
+
+test('page-only and client-only host events normalize to the same document point (P2-2 contract)', () => {
+  // In-scope contract for the follow-up bridge mission: when bridge.readNormalized
+  // adopts normalizeClientPoint, page-only and client+scroll events for the same
+  // document point must agree exactly (and page coords must not be double-scrolled).
+  const docPt = { x: 110, y: 120 };
+  assert.deepEqual(normalizeClientPoint({ pageX: 110, pageY: 120 }, SCROLL), docPt);
+  assert.deepEqual(normalizeClientPoint({ clientX: 105, clientY: 113 }, SCROLL), docPt);
+  assert.deepEqual(normalizeClientPoint({ pageX: 110, pageY: 120, clientX: 105, clientY: 113 }, SCROLL), docPt);
+  // Same agreement through the offset helper on a scrolled, scaled box.
+  assert.deepEqual(offsetPointOf(BOX, 'scale(2)', { pageX: 125, pageY: 125 }, { scroll: SCROLL }), { x: 25, y: 25 });
+  assert.deepEqual(offsetPointOf(BOX, 'scale(2)', { clientX: 120, clientY: 118 }, { scroll: SCROLL }), { x: 25, y: 25 });
+  // Non-finite client fields fall through to page coords instead of poisoning.
+  assert.deepEqual(normalizeClientPoint({ clientX: NaN, clientY: Infinity, pageX: 110, pageY: 120 }, SCROLL), docPt);
 });
 
 test('hit-test agrees with screenToLocalPoint for a rotated element (shared inverse convention)', () => {
