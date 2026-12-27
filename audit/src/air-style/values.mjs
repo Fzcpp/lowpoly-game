@@ -3016,8 +3016,10 @@ function parseKeyframeSelectorOffset(token) {
  * block yields `{ name, frames: [{ offset, declarations }] }` where `offset`
  * is a 0..1 fraction (`from` -> 0, `to` -> 1, `<pct>%` -> pct/100) and
  * `declarations` maps kebab-case property names to trimmed string values
- * (`!important` is stripped). Duplicate offsets keep every declaration in
- * order. Names are returned verbatim. Returns null for
+ * (`!important` is stripped). Property names are normalized like resolver
+ * rule declarations (camelCase -> kebab-case, vendor prefix stripped, M656)
+ * so the render-plan sampler's kebab lookups hit them. Duplicate offsets keep
+ * every declaration in order. Names are returned verbatim. Returns null for
  * empty input or any malformed block so callers keep their fail-safe path.
  *
  * @param {string} text
@@ -3103,6 +3105,14 @@ function parseKeyframeBody(body) {
   return frames.length > 0 ? frames : null;
 }
 
+function normalizeKeyframePropertyName(prop) {
+  let p = String(prop).trim();
+  if (!p || p.startsWith('--')) return p.toLowerCase();
+  p = p.replace(/[A-Z]/g, (m) => `-${m.toLowerCase()}`).toLowerCase();
+  p = p.replace(/^-(webkit|moz|ms|o)-/, '').replace(/^(webkit|moz|ms|o)-/, '');
+  return p;
+}
+
 function parseKeyframeDeclarations(text) {
   const declarations = {};
   const parts = splitTopLevel(text, ';');
@@ -3111,7 +3121,7 @@ function parseKeyframeDeclarations(text) {
     if (!piece) continue;
     const colon = piece.indexOf(':');
     if (colon <= 0) return null;
-    const prop = piece.slice(0, colon).trim().toLowerCase();
+    const prop = normalizeKeyframePropertyName(piece.slice(0, colon));
     let value = piece.slice(colon + 1).trim();
     if (!prop || !value) return null;
     value = value.replace(/!important\s*$/i, '').trim();
