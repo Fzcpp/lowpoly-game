@@ -71,6 +71,17 @@ export {
 } from './backdrop-blur-pass.mjs';
 
 export {
+  createElementFilterPass,
+  createElementFilterPassError,
+  ELEMENT_FILTER_ERROR_CODES,
+  ELEMENT_FILTER_PASS_ORDER,
+  collectFilterItems,
+  computeElementFilterRegion,
+  extractFilterSegmentItems,
+  isElementFilterItem,
+} from './filter-exec.mjs';
+
+export {
   createCompositePipeline,
   createCompositePipelineError,
   COMPOSITE_PIPELINE_ERROR_CODES,
