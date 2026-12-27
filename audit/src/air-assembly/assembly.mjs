@@ -1501,30 +1501,60 @@ export function createAir1RuntimeAssembly(options = {}) {
       // M724: box extras can carry a backgroundLayers list that the render
       // plan consumes ahead of the getBackgroundLayers provider, so run the
       // same conic paint guard over extras records as over layer providers.
-      deps.boxExtrasOf = (node) => adaptBoxExtrasForPaint(adaptClipPathExtrasForPaint(
-        styleResolver.getBoxExtras(node),
-        styleResolver,
-        node,
-        undefined,
-        recoveredClipRules,
-        recoveredPseudoClipRules,
-        clipExtrasCaches,
-      ));
+      // M974: box-extras layer lists are collected for the draw-boundary
+      // conic conversion too (the runtime reads them ahead of the
+      // getBackgroundLayers provider, so conic params collected only there
+      // never reached box-extras conic layers).
+      const collectExtrasBackgroundInfo = (node, pseudo, extras) => {
+        try {
+          if (!extras || typeof extras !== 'object') return;
+          const layersRead = extras.backgroundLayers !== undefined && extras.backgroundLayers !== null
+            ? extras.backgroundLayers : extras.background_layers;
+          collectBackgroundInfo(node, pseudo || null, layersRead);
+        } catch {
+          // Additive paint refinement only; never fail a frame.
+        }
+      };
+      deps.boxExtrasOf = (node) => {
+        const extras = adaptClipPathExtrasForPaint(
+          styleResolver.getBoxExtras(node),
+          styleResolver,
+          node,
+          undefined,
+          recoveredClipRules,
+          recoveredPseudoClipRules,
+          clipExtrasCaches,
+        );
+        collectExtrasBackgroundInfo(node, null, extras);
+        return adaptBoxExtrasForPaint(extras);
+      };
     }
     if (
       typeof styleResolver.resolvePseudo === 'function'
       && typeof styleResolver.getPseudoContent === 'function'
       && typeof styleResolver.getBoxExtras === 'function'
     ) {
-      deps.pseudoBoxExtrasOf = (node, pseudo) => adaptBoxExtrasForPaint(adaptClipPathExtrasForPaint(
-        styleResolver.getBoxExtras(node, pseudo),
-        styleResolver,
-        node,
-        pseudo,
-        recoveredClipRules,
-        recoveredPseudoClipRules,
-        clipExtrasCaches,
-      ));
+      deps.pseudoBoxExtrasOf = (node, pseudo) => {
+        const extras = adaptClipPathExtrasForPaint(
+          styleResolver.getBoxExtras(node, pseudo),
+          styleResolver,
+          node,
+          pseudo,
+          recoveredClipRules,
+          recoveredPseudoClipRules,
+          clipExtrasCaches,
+        );
+        try {
+          if (extras && typeof extras === 'object') {
+            const layersRead = extras.backgroundLayers !== undefined && extras.backgroundLayers !== null
+              ? extras.backgroundLayers : extras.background_layers;
+            collectBackgroundInfo(node, pseudo || null, layersRead);
+          }
+        } catch {
+          // Additive paint refinement only; never fail a frame.
+        }
+        return adaptBoxExtrasForPaint(extras);
+      };
     }
     if (typeof styleResolver.getBackgroundLayers === 'function') {
       // M709 (M685 G6 follow-up): the resolver exposes conic gradient layers as metadata, but
