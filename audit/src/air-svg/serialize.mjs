@@ -207,6 +207,12 @@ const STRICT_VAR_PROPS = new Set([
   'stroke-width', 'stroke-dasharray', 'stroke-dashoffset',
   'stroke-linecap', 'stroke-linejoin', 'stroke-miterlimit',
   'font-size', 'letter-spacing', 'word-spacing',
+  // M982: `vector-effect` joins the strict set so a resolvable
+  // `var(--ve, non-scaling-stroke)` in an inline style, an authored
+  // attribute, or a resolved value bakes concretely instead of leaving a
+  // dangling token the standalone rasterizer would drop (which silently
+  // re-enables stroke scaling for non-scaling-stroke line icons).
+  'vector-effect',
 ]);
 
 // M720: URL-valued reference props. Only local fragment / safe data:image
@@ -3331,6 +3337,69 @@ function serializeElement(node, ctx, inheritedColor, depth, ancestors, isRoot) {
     // the useShadowColor note above). Only when nothing else already
     // emits a color for this element.
     overrides.set('color', bakeCurrentColor(useShadowColor, effectiveColor));
+  }
+  // M982: with no resolver override for a presentation prop, a winning
+  // inline declaration outranks a stale authored presentation attribute
+  // in the true cascade (inline style > presentation attribute, which
+  // has author-origin specificity 0). Emitting both carried the stale
+  // attribute into a standalone markup whose decoder must re-apply
+  // that priority (line icons relying on `style="fill:none"` over a
+  // stray `fill="blue"` attribute painted filled wherever the host did
+  // not cascade). Fold the winning inline value into the attribute when
+  // it sanitizes as a presentation value, keep the inline declaration
+  // verbatim, and drop it when the inline value cannot be carried as an
+  // attribute (unresolvable var(), url() fallbacks, keywords) — the
+  // inline declaration alone then carries the true value. This runs
+  // only for direct presentation attributes the standalone viewer
+  // understands (CSS_PRESENTATION_ATTRS plus the M720 keyword set);
+  // `color`/`opacity` keep the resolver/override paths above, and a
+  // resolver reset/override for the prop already handled it.
+  const INLINE_ATTR_FOLD_PROPS = new Set([
+    ...CSS_PRESENTATION_ATTRS,
+    'vector-effect', 'paint-order', 'visibility',
+  ]);
+  for (const prop of INLINE_ATTR_FOLD_PROPS) {
+    if (prop === 'color' || prop === 'opacity') continue;
+    if (overrides.has(prop)) continue;
+    const attrEntry = attrs.get(prop);
+    if (!attrEntry) continue;
+    const winner = winningInlineDecl(inlineDecls, prop);
+    if (!winner) continue;
+    // M982: fold only the *concrete* winning inline value. A `var()`
+    // token the scope cannot resolve, or a paint-server value whose
+    // emitted inline form recovers a fallback (`url(ext) #f80` ->
+    // `#f80`) while the raw winner does not sanitize as-is, keeps both
+    // carriers authored: in the standalone output the inline
+    // declaration still outranks the attribute, and the earlier
+    // channels (BAKE_PROPS literal rewrite, strict substitution on
+    // numeric props, paint-fallback recovery) have already aligned
+    // each carrier with what the viewer will compute. Folding the raw
+    // winner in those cases would instead plant a value the inline
+    // channel deliberately did not emit (e.g. folding `currentColor`
+    // over `url(#grad)`).
+    const rawWinner = String(winner.value ?? '').trim();
+    if (/var\(/.test(rawWinner)) {
+      const strictSub = resolveOpacityVarsIn(rawWinner).trim();
+      if (/var\(/.test(strictSub)) continue;
+    }
+    if (isPaintServerProp(prop)
+      && recoverPaintServerFallback(rawWinner) !== null
+      && sanitizeCssPaintValue(rawWinner) === null) {
+      continue;
+    }
+    const substituted = resolveVarsIn(rawWinner);
+    if (/var\(/.test(substituted)) continue;
+    // M982: a currentColor-shaped winner belongs to the BAKE channels
+    // (standalone-token bake in each carrier, P2-2 pinned contract):
+    // folding the baked color over a paint-server attribute would
+    // clobber a `url(#…)` reference the pin preserves.
+    if (/currentcolor/i.test(substituted)) continue;
+    const folded = sanitizeResolvedPresentationValue(prop, substituted);
+    if (folded !== null) {
+      attrEntry.value = bakeCurrentColor(folded, effectiveColor);
+    } else {
+      attrs.delete(prop);
+    }
   }
   let finalInlineDecls = inlineDecls;
   if (overrides.size > 0) {
