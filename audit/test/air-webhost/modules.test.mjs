@@ -2144,3 +2144,277 @@ test('cached failures reached from a direct module src entry keep classic evalua
     externalFirst.host.dispose();
   }
 });
+
+test('template literals are tokenized as expressions for export default and template initializers', async () => {
+  const env = await runHtml(scriptForModule([
+    "import defHello from './tpl-default.js';",
+    "import { after as afterFn } from './tpl-default-follow.js';",
+    "import defHi, { Foo } from './tpl-class-follow.js';",
+    "import interpDef from './tpl-interp.js';",
+    "import { v, after } from './tpl-const.js';",
+    "import { after as localAfter } from './tpl-local.js';",
+    "import { tpl as escaped } from './tpl-escaped.js';",
+    "import { nested } from './tpl-nested.js';",
+    "import { meta } from './tpl-meta.js';",
+    "import defDef, { ok } from './tpl-default-export.js';",
+    'window.__templates = {',
+    '  defHello, afterType: typeof afterFn, afterName: afterFn.name, afterValue: afterFn(),',
+    '  defHi, fooType: typeof Foo, fooName: Foo.name,',
+    '  interpDef, v, after, localAfter, escaped, nested, meta, defDef, ok,',
+    '};',
+  ].join('\n')), {
+    files: {
+      'https://example.com/app/tpl-default.js': 'export default `hello`;',
+      'https://example.com/app/tpl-default-follow.js': 'export default `hello`\nfunction after() { return 1; }\nexport { after };',
+      'https://example.com/app/tpl-class-follow.js': 'export default `hi`\nclass Foo {}\nexport { Foo };',
+      'https://example.com/app/tpl-interp.js': 'export default `he${function () { return 4; }()}llo`;',
+      'https://example.com/app/tpl-const.js': 'export const v = `hello`\nexport const after = 1;',
+      'https://example.com/app/tpl-local.js': 'const v = `hi`\nconst after = 2;\nexport { after };',
+      'https://example.com/app/tpl-escaped.js': 'const t = `a\\`b\\${c}`;\nexport const tpl = t;',
+      'https://example.com/app/tpl-nested.js': 'const t = `a${`b${1}`}`;\nexport const nested = t;',
+      'https://example.com/app/tpl-meta.js': 'export const meta = `url: ${import.meta.url}`;',
+      'https://example.com/app/tpl-default-export.js': 'export default `def`\nexport const ok = 1;',
+    },
+  });
+  assert.equal(env.summary.failed, 0);
+  assert.equal(env.summary.executed, 1);
+  assert.deepEqual(plain(env.win.__templates), {
+    defHello: 'hello',
+    afterType: 'function',
+    afterName: 'after',
+    afterValue: 1,
+    defHi: 'hi',
+    fooType: 'function',
+    fooName: 'Foo',
+    interpDef: 'he4llo',
+    v: 'hello',
+    after: 1,
+    localAfter: 2,
+    escaped: 'a`b${c}',
+    nested: 'ab1',
+    meta: 'url: https://example.com/app/tpl-meta.js',
+    defDef: 'def',
+    ok: 1,
+  });
+  env.host.dispose();
+
+  const defOut = transformModuleSource('export default `hello`;', { url: BASE });
+  assert.equal(defOut.passthrough, false);
+  assert.equal(defOut.code.includes('export default'), false);
+  assert.match(defOut.code, /const __airDefault = `hello`;/);
+  assert.deepEqual(defOut.exportNames, ['default']);
+
+  const constOut = transformModuleSource('export const v = `hello`\nexport const after = 1;', { url: BASE });
+  assert.equal(constOut.code.includes('export const'), false);
+  assert.equal(constOut.code.includes('const v = `hello`'), true);
+  assert.equal(constOut.code.includes('const after = 1;'), true);
+  assert.deepEqual(constOut.exportNames, ['v', 'after']);
+
+  const interpOut = transformModuleSource('export default `he${function () { return 4; }()}llo`;', { url: BASE });
+  assert.equal(interpOut.code.includes('const __airDefault = `he${function () { return 4; }()}llo`;'), true);
+  assert.equal(interpOut.code.includes('__airDefault ('), false);
+  assert.deepEqual(interpOut.exportNames, ['default']);
+});
+
+test('unterminated template literals fail as MODULE_SYNTAX_ERROR before evaluation', async () => {
+  const direct = moduleError(
+    () => transformModuleSource('export const s = `oops', { url: BASE }),
+    MODULE_ERROR_CODES.SYNTAX,
+    /unterminated template literal/,
+  );
+  assert.equal(direct.moduleUrl, BASE);
+  assert.equal(direct.line, 1);
+  moduleError(
+    () => transformModuleSource('const s = `oops', { url: BASE }),
+    MODULE_ERROR_CODES.SYNTAX,
+    /unterminated template literal/,
+  );
+  moduleError(
+    () => transformModuleSource('export const s = `a${1', { url: BASE }),
+    MODULE_ERROR_CODES.SYNTAX,
+    /unterminated template literal/,
+  );
+
+  const env = await runHtml(scriptForModule('window.__ranUnterminated = true; export const s = `oops'), { files: {} });
+  assert.equal(env.summary.failed, 1);
+  assert.equal(env.summary.executed, 0);
+  assert.equal(env.summary.errors[0].phase, 'module-syntax');
+  assert.equal(env.summary.errors[0].code, 'MODULE_SYNTAX_ERROR');
+  assert.match(env.summary.errors[0].message, /unterminated template literal/);
+  assert.equal(env.calls.length, 0);
+  assert.equal(env.win.__ranUnterminated, undefined);
+  env.host.dispose();
+});
+
+test('block statements after line breaks following complete expressions stay blocks for regex lexing', async () => {
+  const env = await runHtml(scriptForModule([
+    "import { ok1 } from './x-block.js';",
+    "import { retValue } from './return-block.js';",
+    "import { breakOk } from './break-block.js';",
+    "import { hit, ok2 } from './x-block-regex.js';",
+    "import { tplValue } from './template-block.js';",
+    "import { arrValue } from './array-block.js';",
+    "import { strValue } from './string-block.js';",
+    "import { numValue } from './number-block.js';",
+    "import { reValue } from './regex-block.js';",
+    "import { incValue } from './postfix-block.js';",
+    'window.__blockInfo = { ok1, retValue, breakOk, hit, ok2, tplValue, arrValue, strValue, numValue, reValue, incValue };',
+  ].join('\n')), {
+    files: {
+      'https://example.com/app/x-block.js': 'let x = 1;\nx\n{\n  if (1) window.__blk1 = /import("x")/.source;\n}\nexport const ok1 = 1;',
+      'https://example.com/app/return-block.js': 'function f(c) { if (c) return\n{ if (1) window.__blk2 = /import("x")/.source; }\nreturn 2; }\nexport const retValue = f(false);',
+      'https://example.com/app/break-block.js': 'lbl: for (let i = 0; i < 1; i++) { if (i > 5) break lbl\n{ if (1) window.__blk3 = /import("x")/.source; } }\nexport const breakOk = true;',
+      'https://example.com/app/x-block-regex.js': 'const x = 1;\nx\n{ let a = 1; }\n/export/.source && (window.__blk10 = true);\nexport const hit = true;\nexport const ok2 = 1;',
+      'https://example.com/app/template-block.js': 'const t = `t`\n{ if (1) window.__blk4 = /import("x")/.source; }\nexport const tplValue = t;',
+      'https://example.com/app/array-block.js': 'const a = [1]\n{ if (1) window.__blk5 = /import("x")/.source; }\nexport const arrValue = a[0];',
+      'https://example.com/app/string-block.js': 'const s = "s"\n{ if (1) window.__blk6 = /import("x")/.source; }\nexport const strValue = s;',
+      'https://example.com/app/number-block.js': 'let n = 5\nn\n{ if (1) window.__blk7 = /import("x")/.source; }\nexport const numValue = n;',
+      'https://example.com/app/regex-block.js': 'const r = /a/\n{ if (1) window.__blk8 = /import("x")/.source; }\nexport const reValue = r.source;',
+      'https://example.com/app/postfix-block.js': 'let c = 0; c++\n{ if (1) window.__blk9 = /import("x")/.source; }\nexport const incValue = c;',
+    },
+  });
+  assert.equal(env.summary.failed, 0);
+  assert.equal(env.summary.executed, 1);
+  assert.deepEqual(plain(env.win.__blockInfo), {
+    ok1: 1,
+    retValue: 2,
+    breakOk: true,
+    hit: true,
+    ok2: 1,
+    tplValue: 't',
+    arrValue: 1,
+    strValue: 's',
+    numValue: 5,
+    reValue: 'a',
+    incValue: 1,
+  });
+  for (let i = 1; i <= 9; i += 1) {
+    assert.equal(env.win[`__blk${i}`], 'import("x")', `block regex probe ${i} should execute`);
+  }
+  assert.equal(env.win.__blk10, true);
+  env.host.dispose();
+});
+
+test('object literal continuations across line breaks stay objects while identifiers become blocks', async () => {
+  const env = await runHtml(scriptForModule([
+    "import defaultObj from './default-object.js';",
+    "import { typeofValue } from './typeof-object.js';",
+    "import { assignedValue } from './assign-object.js';",
+    "import { ofCaughtValue } from './of-header.js';",
+    "import { inProp } from './prop-block.js';",
+    "import { ofVar } from './of-var.js';",
+    "import { nestedValue } from './colon-object.js';",
+    'window.__objectInfo = { defaultObj, typeofValue, assignedValue, ofCaughtValue, inProp, ofVar, nestedValue };',
+  ].join('\n')), {
+    files: {
+      'https://example.com/app/default-object.js': 'export default\n{ a: 1 };',
+      'https://example.com/app/typeof-object.js': 'const t = typeof\n{};\nexport const typeofValue = t;',
+      'https://example.com/app/assign-object.js': 'const x =\n{ a: 2 };\nexport const assignedValue = x.a;',
+      'https://example.com/app/of-header.js': 'let caught = false;\ntry { for (const x of\n{}) {} } catch (err) { caught = err instanceof TypeError; }\nexport const ofCaughtValue = caught;',
+      'https://example.com/app/prop-block.js': 'const o = { in: 1 };\no.in\n{ if (1) window.__objBlk = /import("x")/.source; }\nexport const inProp = o.in;',
+      'https://example.com/app/of-var.js': 'let of = 1;\nof\n{ if (1) window.__objBlk2 = /import("x")/.source; }\nexport const ofVar = of;',
+      'https://example.com/app/colon-object.js': 'const o = { a:\n{ b: 4 } };\nexport const nestedValue = o.a.b;',
+    },
+  });
+  assert.equal(env.summary.failed, 0);
+  assert.equal(env.summary.executed, 1);
+  assert.deepEqual(plain(env.win.__objectInfo), {
+    defaultObj: { a: 1 },
+    typeofValue: 'object',
+    assignedValue: 2,
+    ofCaughtValue: true,
+    inProp: 1,
+    ofVar: 1,
+    nestedValue: 4,
+  });
+  assert.equal(env.win.__objBlk, 'import("x")');
+  assert.equal(env.win.__objBlk2, 'import("x")');
+  moduleError(
+    () => transformModuleSource('for (const x of\n{ m() { var local = 1; } }) {}\nexport { local };', { url: BASE }),
+    MODULE_ERROR_CODES.SYNTAX,
+    /Export 'local' is not defined in module/,
+  );
+  env.host.dispose();
+});
+
+test('cached module source load failures keep per-entry attribution and are fetched once', async () => {
+  const e1Url = 'https://example.com/app/e1.js';
+  const e2Url = 'https://example.com/app/e2.js';
+  const missingUrl = 'https://example.com/app/missing.js';
+  const files = {
+    [e1Url]: "import './missing.js';",
+    [e2Url]: "import './missing.js';",
+  };
+
+  const importersFirst = await runHtml([
+    '<html><body>',
+    '<script type="module" src="e1.js"></script>',
+    '<script type="module" src="e2.js"></script>',
+    '<script type="module" src="missing.js"></script>',
+    '</body></html>',
+  ].join(''), { files });
+  assert.equal(importersFirst.summary.failed, 3);
+  assert.equal(importersFirst.summary.executed, 0);
+  assert.equal(importersFirst.loaded.filter((l) => l.url === missingUrl).length, 1);
+  assert.equal(importersFirst.calls.length, 0);
+  assert.deepEqual(importersFirst.summary.errors.map((e) => [e.phase, e.code, e.moduleUrl, e.importerUrl, e.filename, e.src]), [
+    ['module-load', 'MODULE_LOAD_ERROR', missingUrl, e1Url, missingUrl, e1Url],
+    ['module-load', 'MODULE_LOAD_ERROR', missingUrl, e2Url, missingUrl, e2Url],
+    ['load', 'SCRIPT_LOAD_ERROR', undefined, undefined, missingUrl, missingUrl],
+  ]);
+  assert.match(importersFirst.summary.errors[0].message, /^Module import "\.\/missing\.js" \(https:\/\/example\.com\/app\/missing\.js\) imported by https:\/\/example\.com\/app\/e1\.js failed to load: 404 not found/);
+  assert.match(importersFirst.summary.errors[1].message, /imported by https:\/\/example\.com\/app\/e2\.js failed to load: 404 not found/);
+  assert.equal(importersFirst.summary.errors[1].message.includes(e1Url), false);
+  assert.equal(importersFirst.summary.errors[2].message, `Script load failed for ${missingUrl}: 404 not found: ${missingUrl}`);
+  assert.deepEqual(importersFirst.summary.entries.map((e) => e.status), ['failed', 'failed', 'failed']);
+  importersFirst.host.dispose();
+
+  const directFirst = await runHtml([
+    '<html><body>',
+    '<script type="module" src="missing.js"></script>',
+    '<script type="module" src="e1.js"></script>',
+    '<script type="module" src="missing.js"></script>',
+    '<script type="module" src="e2.js"></script>',
+    '</body></html>',
+  ].join(''), { files });
+  assert.equal(directFirst.summary.failed, 4);
+  assert.equal(directFirst.summary.executed, 0);
+  assert.equal(directFirst.loaded.filter((l) => l.url === missingUrl).length, 1);
+  assert.equal(directFirst.calls.length, 0);
+  assert.deepEqual(directFirst.summary.errors.map((e) => [e.phase, e.code, e.moduleUrl, e.importerUrl, e.filename]), [
+    ['load', 'SCRIPT_LOAD_ERROR', undefined, undefined, missingUrl],
+    ['module-load', 'MODULE_LOAD_ERROR', missingUrl, e1Url, missingUrl],
+    ['load', 'SCRIPT_LOAD_ERROR', undefined, undefined, missingUrl],
+    ['module-load', 'MODULE_LOAD_ERROR', missingUrl, e2Url, missingUrl],
+  ]);
+  assert.equal(directFirst.summary.errors[0].message, `Script load failed for ${missingUrl}: 404 not found: ${missingUrl}`);
+  assert.equal(directFirst.summary.errors[2].message, directFirst.summary.errors[0].message);
+  assert.match(directFirst.summary.errors[1].message, /imported by https:\/\/example\.com\/app\/e1\.js failed to load: 404 not found/);
+  assert.equal(directFirst.summary.errors[1].message.includes('index.html'), false);
+  assert.match(directFirst.summary.errors[3].message, /imported by https:\/\/example\.com\/app\/e2\.js failed to load: 404 not found/);
+  assert.equal(directFirst.summary.errors[3].message.includes(e1Url), false);
+  directFirst.host.dispose();
+
+  const responseFail = await runHtml([
+    '<html><body>',
+    '<script type="module" src="missing.js"></script>',
+    '<script type="module" src="e1.js"></script>',
+    '</body></html>',
+  ].join(''), {
+    files: {
+      ...files,
+      [missingUrl]: () => ({ ok: false, status: 404, text: async () => '' }),
+    },
+  });
+  assert.equal(responseFail.summary.failed, 2);
+  assert.equal(responseFail.summary.executed, 0);
+  assert.equal(responseFail.loaded.filter((l) => l.url === missingUrl).length, 1);
+  assert.equal(responseFail.calls.length, 0);
+  assert.deepEqual(responseFail.summary.errors.map((e) => [e.phase, e.code, e.moduleUrl, e.importerUrl, e.filename]), [
+    ['load', 'SCRIPT_LOAD_ERROR', undefined, undefined, missingUrl],
+    ['module-load', 'MODULE_LOAD_ERROR', missingUrl, e1Url, missingUrl],
+  ]);
+  assert.match(responseFail.summary.errors[0].message, /Script load failed for https:\/\/example\.com\/app\/missing\.js: fetch failed \(404\)/);
+  assert.match(responseFail.summary.errors[1].message, /imported by https:\/\/example\.com\/app\/e1\.js failed to load: fetch failed \(404\)/);
+  responseFail.host.dispose();
+});

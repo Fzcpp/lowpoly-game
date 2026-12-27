@@ -12,11 +12,18 @@
  * blocks) is lexed as a regex, not as division; after an object literal or
  * class expression `}` the `/` stays a division operator. Function and method
  * bodies are recognized from their headers (`function`/`function*`, arrow `=>`,
- * or a method/accessor name at member position in a class or object literal),
- * so a `{` block after an ordinary call or parenthesized expression statement
- * stays a plain block and local `var` declarations in block-bodied methods
- * (including methods named after control keywords such as `if` or `catch`) are
- * not treated as module-scoped.
+ * or a method/accessor name at member position in a class or object literal), so
+ * a `{` block after an ordinary call or parenthesized expression statement stays
+ * a plain block and local `var` declarations in block-bodied methods (including
+ * methods named after control keywords such as `if` or `catch`) are not treated
+ * as module-scoped. A `{` after a line break following a complete expression
+ * statement (identifier, literal, template literal, regex, `]`, postfix `++`/`--`)
+ * is a block statement under ASI rules, while continuation keywords (`return`,
+ * `await`, `typeof`, `of` in a for header, `export default`, ...) keep the object
+ * literal reading. Template literals emit a template token (with nested `${...}`
+ * expression tokens kept out of the declaration stream) so `export default`
+ * template literals, template initializers and ASI after them follow the same
+ * rules.
  *
  * Supported static module syntax, rewritten into a strict wrapper function that
  * the injected evaluator runs as a classic script:
@@ -40,8 +47,9 @@
  * Structured error codes thrown while transforming a module:
  * - MODULE_DYNAMIC_IMPORT_UNSUPPORTED for dynamic import(...)
  * - MODULE_IMPORT_UNRESOLVED for bare, empty or otherwise unresolvable specifiers
- * - MODULE_SYNTAX_ERROR for malformed import/export declarations, duplicate
- *   export names, duplicate declarations (import bindings colliding with
+ * - MODULE_SYNTAX_ERROR for malformed import/export declarations,
+ *   unterminated template literals, duplicate export names, duplicate
+ *   declarations (import bindings colliding with
  *   module-scope lexical/var/function/class declarations or each other;
  *   top-level `function` declarations conflict with `var`, other `function`
  *   declarations and lexical declarations like native modules, while repeated
@@ -194,15 +202,31 @@ function isDigitCode(code) {
   return code >= 48 && code <= 57;
 }
 
-function isBlockBraceOpener(prev) {
+const NEWLINE_CONTINUATION_KEYWORDS = new Set([
+  'await', 'typeof', 'void', 'delete', 'new', 'in', 'instanceof',
+  'const', 'let', 'var', 'import', 'export', 'default', 'case', 'extends', 'function',
+]);
+
+function isBlockBraceOpener(prev, tok, prev2, insideForHeader) {
   if (!prev) return true;
+  const lineBreak = !!(tok && tok.lineBreakBefore === true);
   if (prev.type === 'punct') {
     if (prev.value === ':') return prev.statementColon === true;
-    return prev.value === ')' || prev.value === '}' || prev.value === ';' || prev.value === '{' || prev.value === '=>';
+    if (prev.value === ')' || prev.value === '}' || prev.value === ';' || prev.value === '{' || prev.value === '=>') return true;
+    return lineBreak && (prev.value === ']' || prev.value === '++' || prev.value === '--');
   }
   if (prev.type === 'ident') {
-    return prev.value === 'else' || prev.value === 'do' || prev.value === 'try'
-      || prev.value === 'finally' || prev.value === 'catch' || prev.value === 'static';
+    if (prev.value === 'else' || prev.value === 'do' || prev.value === 'try'
+      || prev.value === 'finally' || prev.value === 'catch' || prev.value === 'static') return true;
+    if (!lineBreak) return false;
+    const afterDot = !!(prev2 && prev2.type === 'punct' && (prev2.value === '.' || prev2.value === '?.'));
+    if (afterDot) return true;
+    if (prev.value === 'of') return !insideForHeader;
+    if (NEWLINE_CONTINUATION_KEYWORDS.has(prev.value)) return false;
+    return true;
+  }
+  if (lineBreak && (prev.type === 'number' || prev.type === 'string' || prev.type === 'template' || prev.type === 'regex')) {
+    return true;
   }
   return false;
 }
@@ -290,9 +314,11 @@ function tokenizeModuleSource(source) {
   const s = source === null || source === undefined ? '' : String(source);
   const n = s.length;
   const tokens = [];
+  const innerTokens = [];
   let line = 1;
   let nest = 0;
   let templateSeq = 0;
+  let unterminatedTemplateLine = null;
 
   function readString(start, quote, templateId, lineBreakBefore) {
     let i = start + 1;
@@ -356,7 +382,7 @@ function tokenizeModuleSource(source) {
         i += 2;
         continue;
       }
-      if (ch === '`') return i + 1;
+      if (ch === '`') return { end: i + 1, closed: true };
       if (ch === '\n') { line += 1; i += 1; continue; }
       if (ch === '\r') {
         if (s[i + 1] === '\n') i += 1;
@@ -366,15 +392,15 @@ function tokenizeModuleSource(source) {
       }
       if (ch === '$' && s[i + 1] === '{') {
         templateSeq += 1;
-        i = scanCode(i + 2, templateSeq, true);
+        i = scanCode(i + 2, templateSeq, true, innerTokens);
         continue;
       }
       i += 1;
     }
-    return n;
+    return { end: n, closed: false };
   }
 
-  function scanCode(start, templateId, closeExprBrace) {
+  function scanCode(start, templateId, closeExprBrace, sink) {
     let i = start;
     let exprBrace = 0;
     let sawBreak = false;
@@ -533,7 +559,7 @@ function tokenizeModuleSource(source) {
     function finishToken(token) {
       if (token.type !== 'punct') noteMemberToken(token);
       updatePendingClass(token);
-      tokens.push(token);
+      sink.push(token);
       setPrev(token);
     }
 
@@ -574,10 +600,18 @@ function tokenizeModuleSource(source) {
       }
       if (closeExprBrace && ch === '}' && exprBrace === 0) return i + 1;
       if (ch === '`') {
-        i = scanTemplate(i + 1);
-        const templateTok = { type: 'template', value: '`' };
-        updatePendingClass(templateTok);
-        setPrev(templateTok);
+        const templateStart = i;
+        const templateLine = line;
+        const templateLineBreakBefore = sawBreak;
+        const scanned = scanTemplate(i + 1);
+        const templateTok = {
+          type: 'template', value: '`', start: templateStart, end: scanned.end,
+          line: templateLine, lineBreakBefore: templateLineBreakBefore,
+          depth: nest, templateId,
+        };
+        if (!scanned.closed && unterminatedTemplateLine === null) unterminatedTemplateLine = templateLine;
+        i = scanned.end;
+        finishToken(templateTok);
         sawBreak = false;
         continue;
       }
@@ -711,7 +745,10 @@ function tokenizeModuleSource(source) {
         let isBlock;
         if (classFrame) isBlock = classFrame.declaration === true;
         else if (isStaticBlock) isBlock = true;
-        else isBlock = isBlockBraceOpener(prev);
+        else {
+          const insideForHeader = !!parent && parent.type === 'paren' && parent.control === 'for';
+          isBlock = isBlockBraceOpener(prev, token, prev2, insideForHeader);
+        }
         let scopeKind;
         if (classFrame) scopeKind = 'class';
         else if (isStaticBlock) scopeKind = 'static';
@@ -789,8 +826,9 @@ function tokenizeModuleSource(source) {
   if (s.startsWith('#!')) {
     while (startIndex < n && s[startIndex] !== '\n' && s[startIndex] !== '\r') startIndex += 1;
   }
-  scanCode(startIndex, 0, false);
-  return { tokens };
+  scanCode(startIndex, 0, false, tokens);
+  for (let k = 0; k < innerTokens.length; k += 1) tokens.push(innerTokens[k]);
+  return { tokens, unterminatedTemplateLine };
 }
 
 function isIdentToken(tok, value) {
@@ -807,7 +845,9 @@ function isStringToken(tok) {
 
 function isAfterDot(tokens, index) {
   const prev = tokens[index - 1];
-  return !!prev && prev.type === 'punct' && (prev.value === '.' || prev.value === '?.');
+  const cur = tokens[index];
+  if (!prev || prev.type !== 'punct' || (prev.value !== '.' && prev.value !== '?.')) return false;
+  return !cur || prev.templateId === cur.templateId;
 }
 
 function isDeclarationToken(tok) {
@@ -850,6 +890,7 @@ function scanModuleSyntax(tokens) {
       break;
     }
   }
+  if (dynamicImports.length > 1) dynamicImports.sort((a, b) => a.start - b.start);
   return { hasImportMeta, hasDynamicImport, hasStaticImport, hasExport, dynamicImports, importMetaRanges };
 }
 
@@ -860,7 +901,8 @@ function scanModuleSyntax(tokens) {
  * count). Kept for callers that only need a syntax probe.
  */
 export function detectModuleImportsExports(source) {
-  const { tokens } = tokenizeModuleSource(source);
+  const { tokens: rawTokens } = tokenizeModuleSource(source);
+  const tokens = rawTokens.slice().sort((a, b) => a.start - b.start);
   for (let i = 0; i < tokens.length; i += 1) {
     const tok = tokens[i];
     if (tok.type !== 'ident' || tok.value !== 'import' || isAfterDot(tokens, i)) continue;
@@ -923,7 +965,14 @@ export function transformModuleSource(source, options) {
     ? opts.resolveSpecifier
     : (specifier, importerUrl) => resolveModuleSpecifier(specifier, importerUrl);
 
-  const { tokens } = tokenizeModuleSource(rawSource);
+  const { tokens, unterminatedTemplateLine } = tokenizeModuleSource(rawSource);
+  if (unterminatedTemplateLine !== null) {
+    throw createModuleError(
+      MODULE_ERROR_CODES.SYNTAX,
+      `Module syntax error in ${moduleUrl} at line ${unterminatedTemplateLine}: unterminated template literal`,
+      { moduleUrl, line: unterminatedTemplateLine },
+    );
+  }
   const scan = scanModuleSyntax(tokens);
   if (!scan.hasImportMeta && !scan.hasDynamicImport && !scan.hasStaticImport && !scan.hasExport) {
     return passthroughResult(rawSource, moduleUrl);

@@ -61,7 +61,12 @@
  *   keep pointing at the failing dependency); a cached passthrough module that
  *   failed earlier as its own entry shares this dependency attribution when later
  *   imported (while repeated direct script entries keep the classic evaluate
- *   phase).
+ *   phase). Source load failures are cached by URL as well: a direct
+ *   <script type="module" src> entry of that URL reports the classic load phase /
+ *   SCRIPT_LOAD_ERROR with the raw loader error, later direct entries reuse that
+ *   cached error without refetching, and importers get a fresh MODULE_LOAD_ERROR
+ *   naming their own specifier/importerUrl, so a failing URL is fetched once
+ *   across direct src tags and module imports.
  * - runScripts always returns a Promise. When every script/evaluator/loader is
  *   synchronous, classic scripts and lifecycle events complete before the call
  *   returns and the promise is already resolved; asynchronous steps continue via
@@ -478,6 +483,7 @@ export function createScriptRunner(context) {
         failure: null,
         failureKind: null,
         ownEvaluationError: null,
+        ownLoadError: null,
         namespace: null,
         rawExports: null,
         refreshImports: null,
@@ -492,6 +498,30 @@ export function createScriptRunner(context) {
         record = createModuleRecord(key, url, false);
         moduleCache.set(key, record);
       }
+      return record;
+    }
+
+    function cacheModuleLoadFailure(url, rawError) {
+      if (typeof url !== 'string' || url.length === 0) return null;
+      const key = 'url:' + url;
+      let record = moduleCache.get(key);
+      if (!record) {
+        record = createModuleRecord(key, url, false);
+        moduleCache.set(key, record);
+      }
+      if (record.state === 'failed') return record;
+      const loadError = rawError === undefined || rawError === null
+        ? new Error(`load failed for ${url}`)
+        : rawError;
+      record.state = 'failed';
+      record.failureKind = 'load';
+      record.visitState = 'failed';
+      record.ownLoadError = loadError;
+      record.failure = createModuleError(
+        MODULE_ERROR_CODES.LOAD,
+        `Module ${url} failed to load: ${errorText(loadError)}`,
+        { moduleUrl: url, dependencyUrl: url, cause: loadError },
+      );
       return record;
     }
 
@@ -795,8 +825,22 @@ export function createScriptRunner(context) {
       }
     }
 
-    function moduleDependencyFailure(dep, importerRecord) {
+    function moduleDependencyFailure(dep, importerRecord, edge) {
       const importerUrl = importerRecord ? importerRecord.url : undefined;
+      const specifier = edge && edge.specifier !== undefined ? edge.specifier : null;
+      if (dep && dep.failureKind === 'load' && dep.ownLoadError) {
+        return createModuleError(
+          MODULE_ERROR_CODES.LOAD,
+          `Module import ${JSON.stringify(specifier === null ? dep.url : specifier)} (${dep.url}) imported by ${importerUrl || 'entry module'} failed to load: ${errorText(dep.ownLoadError)}`,
+          {
+            moduleUrl: dep.url,
+            dependencyUrl: dep.url,
+            importerUrl: importerUrl || undefined,
+            specifier: specifier === null ? undefined : specifier,
+            cause: dep.ownLoadError,
+          },
+        );
+      }
       if (!dep || !dep.failure) {
         const target = dep && dep.url ? dep.url : '(unknown module)';
         return createModuleError(
@@ -841,6 +885,10 @@ export function createScriptRunner(context) {
         record.state = 'failed';
         record.failure = failure;
         record.failureKind = 'module';
+        if (failure && failure.code === MODULE_ERROR_CODES.LOAD) {
+          record.ownLoadError = failure.cause !== undefined ? failure.cause : failure;
+          record.failureKind = 'load';
+        }
         throw failure;
       }
     }
@@ -864,12 +912,12 @@ export function createScriptRunner(context) {
               index: entryIndex,
             });
           } else if (dep.state === 'failed') {
-            throw moduleDependencyFailure(dep, record);
+            throw moduleDependencyFailure(dep, record, edge);
           }
           if (dep.visitState !== 'done' && dep.visitState !== 'visiting') {
             await visitModuleGraph(dep, entryIndex);
           }
-          if (dep.state === 'failed') throw moduleDependencyFailure(dep, record);
+          if (dep.state === 'failed') throw moduleDependencyFailure(dep, record, edge);
         }
         record.visitState = 'done';
       } catch (err) {
@@ -926,7 +974,7 @@ export function createScriptRunner(context) {
                 },
               );
             }
-            if (dep.state === 'failed') throw moduleDependencyFailure(dep, record);
+            if (dep.state === 'failed') throw moduleDependencyFailure(dep, record, edge);
             await evaluateRecord(dep);
           }
           const importsMap = Object.create(null);
@@ -1090,6 +1138,7 @@ export function createScriptRunner(context) {
       record.failure = null;
       record.failureKind = null;
       record.ownEvaluationError = null;
+      record.ownLoadError = null;
       record.namespace = null;
       record.rawExports = null;
       record.refreshImports = null;
@@ -1208,6 +1257,10 @@ export function createScriptRunner(context) {
           failEvaluate(failure);
           return;
         }
+        if (kind === 'load' && plan.external && record && record.url === moduleBase) {
+          done(failLoad(plan, record.url, record.ownLoadError || failure));
+          return;
+        }
         if (plan.external && record && record.ownEvaluationError && record.url === moduleBase) {
           failEvaluate(record.ownEvaluationError);
           return;
@@ -1289,7 +1342,18 @@ export function createScriptRunner(context) {
       }
 
       function failLoad(planRef, failedUrl, rawError) {
-        const message = `Script load failed for ${failedUrl}: ${rawError && rawError.message ? rawError.message : String(rawError)}`;
+        if (rawError && rawError.code === 'SCRIPT_LOADER_MISSING') {
+          if (planRef.kind === 'module' && moduleBase && failedUrl === moduleBase) {
+            cacheModuleLoadFailure(moduleBase, rawError);
+          }
+          return fail(planRef, 'load', rawError, failedUrl, { code: rawError.code, src: failedUrl });
+        }
+        if (planRef.kind === 'module' && moduleBase && failedUrl === moduleBase) {
+          cacheModuleLoadFailure(moduleBase, rawError);
+        }
+        const rawMessage = rawError && rawError.message ? String(rawError.message) : String(rawError);
+        const prefix = `Script load failed for ${failedUrl}: `;
+        const message = rawMessage.startsWith(prefix) ? rawMessage : prefix + rawMessage;
         const wrapped = new Error(message);
         wrapped.code = 'SCRIPT_LOAD_ERROR';
         wrapped.cause = rawError;
@@ -1335,7 +1399,9 @@ export function createScriptRunner(context) {
       function afterData(data) {
         const decoded = decodeUtf8Bytes(data);
         if (decoded === null) {
-          done(fail(plan, 'load', unsupportedLoadedError(url), url, { code: 'SCRIPT_LOAD_ERROR', src: url }));
+          const err = unsupportedLoadedError(url);
+          if (plan.kind === 'module') done(failLoad(plan, url, err));
+          else done(fail(plan, 'load', err, url, { code: 'SCRIPT_LOAD_ERROR', src: url }));
           return;
         }
         afterCode(decoded);
@@ -1346,7 +1412,8 @@ export function createScriptRunner(context) {
           || (response.ok === undefined && Number.isFinite(response.status) && response.status >= 400);
         if (rejected) {
           const err = responseLoadError(response, url);
-          done(fail(plan, 'load', err, url, { code: err.code, src: url }));
+          if (plan.kind === 'module') done(failLoad(plan, url, err));
+          else done(fail(plan, 'load', err, url, { code: err.code, src: url }));
           return;
         }
         let read;
@@ -1375,6 +1442,7 @@ export function createScriptRunner(context) {
         if (typeof loadBytes !== 'function') {
           const err = new Error(`AirWebHost.runScripts: no loader available for script ${url}`);
           err.code = 'SCRIPT_LOADER_MISSING';
+          if (plan.kind === 'module') cacheModuleLoadFailure(moduleBase, err);
           done(fail(plan, 'load', err, url, { code: err.code, src: url }));
           return;
         }
