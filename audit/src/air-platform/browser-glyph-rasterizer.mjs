@@ -4,10 +4,11 @@
  * 所有浏览器能力（FontFace、document.fonts、离屏 canvas 工厂 / document.createElement）
  * 一律经注入的 env 访问；栅格化 canvas 绝不插入 DOM。真实文档解析回退链：
  * `env.realDocument` → `env.document`（browser-host 用 `env.document`，故二者等价接受；
- * realDocument 优先以保持既有行为逐字节不变）。注意 wx 回退
- * `wx.createCanvas()` 的首次调用返回屏幕画布而非离屏画布
- * （见 platform/wx/wx-env.mjs）；当前调用方均先经 getWebGL2Context()
- * 取过屏幕画布，故隔离栅格化安全，独立使用本栅格化器时须留意此顺序。
+ * realDocument 优先以保持既有行为逐字节不变）。wx 回退优先
+ * `wx.createOffscreenCanvas()`（M619，避免误取 `wx.createCanvas()` 的首次
+ * 屏幕画布，见 platform/wx/wx-env.mjs）；其不存在时才退 `wx.createCanvas()`，
+ * 此时当前调用方均先经 getWebGL2Context() 取过屏幕画布，隔离栅格化安全；
+ * 独立使用本栅格化器且宿主无 createOffscreenCanvas 时须留意此顺序。
  *
  * 位图约定：
  * - 每个字形位图是正方形 cell + 四周 padding：width = height = ceil(sizePx) + 2 * padding；
@@ -86,6 +87,8 @@ export function createGlyphRasterizer(options = {}) {
         canvas = doc.createElement('canvas');
       } else if (typeof env.createCanvas === 'function') {
         canvas = env.createCanvas();
+      } else if (env.wx && typeof env.wx === 'object' && typeof env.wx.createOffscreenCanvas === 'function') {
+        canvas = env.wx.createOffscreenCanvas({ width, height });
       } else if (env.wx && typeof env.wx === 'object' && typeof env.wx.createCanvas === 'function') {
         canvas = env.wx.createCanvas();
       } else {
