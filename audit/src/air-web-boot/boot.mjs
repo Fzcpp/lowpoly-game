@@ -360,7 +360,11 @@ const MAX_DEFERRED_RESIZE_PASSES = 8;
 // framebuffer that is read back asynchronously (canvas `toDataURL` and compositor screenshots
 // taken after the frame), so a non-preserved buffer can be cleared before the readback lands
 // and yield an empty capture. Game `canvas.getContext('webgl2', attrs)` requests and explicit
-// `options.contextAttributes` override these before the shared context is created.
+// `options.contextAttributes` override these before the shared context is created, with one
+// exception (M733): a game-side `preserveDrawingBuffer: false` never downgrades the boot
+// default. Three.js always sends an explicit boolean for this key (false when unset), so
+// honoring it would silently recreate the M609 zero-byte capture shape for every Three.js
+// game; only an explicit `options.contextAttributes` may opt out.
 const BOOT_WEBGL2_CONTEXT_ATTRIBUTES = Object.freeze({
   depth: true,
   antialias: true,
@@ -379,6 +383,12 @@ function filterRequestedContextAttributes(attrs) {
   for (let i = 0; i < WEBGL2_BOOLEAN_ATTRIBUTE_KEYS.length; i += 1) {
     const key = WEBGL2_BOOLEAN_ATTRIBUTE_KEYS[i];
     if (typeof attrs[key] === 'boolean') {
+      // M733: ignore a game-side preserveDrawingBuffer:false. Three.js passes
+      // an explicit false whenever the game does not opt in, which would
+      // otherwise downgrade the M609 boot default and reintroduce empty
+      // async readbacks. Explicit options.contextAttributes still win in
+      // mergeRequestedContextAttributes below.
+      if (key === 'preserveDrawingBuffer' && attrs[key] === false) continue;
       out[key] = attrs[key];
       count += 1;
     }
