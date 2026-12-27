@@ -1295,7 +1295,10 @@ export function parseTransform(text, ctx = {}) {
         m = [1, 0, 0, 1, tx, ty];
       } else {
         const txRaw = fn === 'translatey' ? '0' : args[0];
-        const tyRaw = fn === 'translatex' ? '0' : (args.length > 1 ? args[1] : '0');
+        // M712: translateY's single argument is the Y length; the old
+        // `args.length > 1 ? args[1] : '0'` always yielded '0', silently
+        // dropping e.g. .title-slash `translateY(.05em)`.
+        const tyRaw = fn === 'translatey' ? args[0] : (fn === 'translatex' ? '0' : (args.length > 1 ? args[1] : '0'));
         const tx = parseTransformLength(txRaw, parentFontSize, rootFontSize, viewport, viewport.width);
         const ty = parseTransformLength(tyRaw, parentFontSize, rootFontSize, viewport, viewport.height);
         if (tx === null || ty === null) return null;
@@ -1823,7 +1826,15 @@ function buildAnimationStyle(effective, declared, shorthandRaws) {
 }
 
 function buildBoxExtras(effective, declared, fontSize, rootFontSize, viewport, color, textStroke, animationStyle) {
+  // M712: a declared `transform` (the StyleRecord TRANSFORM_REF side table) makes
+  // the box-extras record relevant even without a `transform-origin` longhand, so
+  // the record can carry the CSS-default origin token explicitly. Downstream
+  // consumers that resolve the side record against the layout box must then apply
+  // the center origin (CSS default 50% 50%) instead of falling back to (0, 0);
+  // the old behavior returned null here and every consumer defaulted the skew/
+  // rotate origin to the box top-left (~13px left for .title-slash).
   let relevant = textStroke !== null && textStroke !== undefined;
+  if (!relevant && effective.has('transform') && effective.get('transform').trim().toLowerCase() !== 'none') relevant = true;
   if (!relevant) {
     for (const prop of BOX_EXTRAS_PROPS) {
       if (declared.has(prop) || effective.has(prop)) {
@@ -1896,6 +1907,10 @@ function buildBoxExtras(effective, declared, fontSize, rootFontSize, viewport, c
   if (originRaw !== undefined) {
     const parsedOrigin = parseTransformOrigin(originRaw);
     if (parsedOrigin !== null) extras.transformOrigin = parsedOrigin;
+  } else if (effective.has('transform') && effective.get('transform').trim().toLowerCase() !== 'none') {
+    // No transform-origin longhand: emit the CSS initial value so side-record
+    // consumers resolve the origin against the box center, not (0, 0) (M712).
+    extras.transformOrigin = { x: '50%', y: '50%', z: null };
   }
   if (textStroke !== null && textStroke !== undefined) extras.textStroke = textStroke;
   return extras;
