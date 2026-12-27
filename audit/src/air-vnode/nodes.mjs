@@ -3593,17 +3593,19 @@ export class VElement extends VNode {
       },
       contains(t) { return self._cls.includes(validateClassToken(t)); },
       add(...tokens) {
+        // Atomic (DOMTokenList spec): validate every token before mutating,
+        // so an invalid token throws with no partial mutation.
+        const toks = tokens.map((t) => validateClassToken(t));
         let changed = false;
-        for (const t of tokens) {
-          const tok = validateClassToken(t);
+        for (const tok of toks) {
           if (!self._cls.includes(tok)) { self._cls.push(tok); changed = true; }
         }
         if (changed) self._syncClassAttr(DIRTY.CLASS);
       },
       remove(...tokens) {
+        const toks = tokens.map((t) => validateClassToken(t));
         let changed = false;
-        for (const t of tokens) {
-          const tok = validateClassToken(t);
+        for (const tok of toks) {
           const i = self._cls.indexOf(tok);
           if (i >= 0) { self._cls.splice(i, 1); changed = true; }
         }
@@ -3640,7 +3642,10 @@ export class VElement extends VNode {
       values() { return self._cls.values(); },
       get value() { return self._cls.join(' '); },
       set value(v) {
-        self._cls = parseClassList(v == null ? '' : String(v));
+        // Update `_cls` in place (never swap the array object) so iterators
+        // handed out earlier stay live views of the token set.
+        const next = parseClassList(v == null ? '' : String(v));
+        self._cls.splice(0, self._cls.length, ...next);
         self._syncClassAttr(DIRTY.CLASS);
       },
       [Symbol.iterator]() { return self._cls[Symbol.iterator](); },
@@ -3807,7 +3812,8 @@ export class VElement extends VNode {
       }
     }
     if (key === 'class') {
-      this._cls = parseClassList(val);
+      // In-place update keeps classList iterators handed out earlier live.
+      this._cls.splice(0, this._cls.length, ...parseClassList(val));
       this._attrs.set('class', this._cls.join(' '));
     }
     if (key === 'style') {
@@ -3857,7 +3863,7 @@ export class VElement extends VNode {
         requestImageLoad(this);
       }
     }
-    if (key === 'class') this._cls = [];
+    if (key === 'class') this._cls.length = 0;
     if (key === 'style') {
       this._styleAttrSyncing = true;
       try { this._styleDecl._replaceEntries([]); } finally { this._styleAttrSyncing = false; }
@@ -3902,7 +3908,7 @@ export class VElement extends VNode {
   get className() { return this._cls.join(' '); }
   set className(v) {
     const s = v == null ? '' : String(v);
-    this._cls = parseClassList(s);
+    this._cls.splice(0, this._cls.length, ...parseClassList(s));
     this._attrs.set('class', this._cls.join(' '));
     this._enqueueDirty(DIRTY.CLASS | DIRTY.ATTR);
   }
