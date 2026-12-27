@@ -434,6 +434,81 @@ export const INSTANCE_FLAGS = Object.freeze({
   GLYPH_STROKE: 64,
 });
 
+// M700 (M684 F6): normalize one static `text-shadow` layer list into the
+// runtime form `[{ x, y, blur, color: [r,g,b,a] }]` (spread/inset dropped:
+// neither exists for text-shadow). Accepts resolver shapes
+// (`{ offsetX, offsetY, blur, color: {r,g,b,a} }`), runtime shapes
+// (`{ x, y, blur, color: [r,g,b,a] }`), flat tuples
+// `[x, y, blur, spread, color]`, and grouped side-table entries
+// (`{ textShadow: [...] }`). Colors read through normalizeColor4 (string
+// colors rejected, like normalizeTextStrokeRecord). Returns [] for
+// absent/malformed input; layers with non-finite geometry or a fully
+// transparent/unparseable color are dropped. Never throws.
+export function normalizeTextShadowLayers(raw) {
+  if (raw === null || raw === undefined) return [];
+  const toLayer = (layer) => {
+    try {
+      if (!layer || typeof layer !== 'object') return null;
+      let x;
+      let y;
+      let blur;
+      let colorRaw;
+      if (Array.isArray(layer) || ArrayBuffer.isView(layer)) {
+        x = Number(layer[0]);
+        y = Number(layer[1]);
+        blur = Math.max(0, finiteOr(Number(layer[2]), 0));
+        colorRaw = layer[4];
+      } else {
+        x = Number(layer.x !== undefined ? layer.x : layer.offsetX);
+        y = Number(layer.y !== undefined ? layer.y : layer.offsetY);
+        const blurRaw = layer.blur !== undefined ? layer.blur
+          : (layer.blurRadius !== undefined ? layer.blurRadius : 0);
+        blur = Math.max(0, finiteOr(blurRaw, 0));
+        colorRaw = layer.color;
+      }
+      if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(blur)) return null;
+      let color = null;
+      if (colorRaw !== undefined && colorRaw !== null) {
+        try { color = normalizeColor4(colorRaw, null); } catch (_e) { color = null; }
+      }
+      if (!color) color = [0, 0, 0, 1];
+      if (!(color[3] > 0)) return null;
+      return { x, y, blur, color };
+    } catch (_e) {
+      return null;
+    }
+  };
+  try {
+    if (Array.isArray(raw.textShadow)) return normalizeTextShadowLayers(raw.textShadow);
+  } catch (_e) {
+    return [];
+  }
+  let list;
+  if (Array.isArray(raw) || ArrayBuffer.isView(raw)) {
+    const first = raw.length > 0 ? raw[0] : undefined;
+    if (first !== undefined && first !== null && typeof first === 'object'
+      && !Array.isArray(first) && !ArrayBuffer.isView(first)) {
+      list = raw;
+    } else if (typeof first === 'number') {
+      list = [raw];
+    } else if (Array.isArray(first) || ArrayBuffer.isView(first)) {
+      list = raw;
+    } else {
+      return [];
+    }
+  } else if (raw && typeof raw === 'object') {
+    list = [raw];
+  } else {
+    return [];
+  }
+  const out = [];
+  for (const layer of list) {
+    const normalized = toLayer(layer);
+    if (normalized) out.push(normalized);
+  }
+  return out;
+}
+
 const GRADIENT_TABLE_TEXELS_PER_STOP = 2;
 const GRADIENT_TABLE_FLOATS_PER_STOP = 8;
 const GRADIENT_TABLE_MAX_STOPS = 64;
@@ -750,6 +825,10 @@ function defaultNormalizedStyle() {
     transform: null,
     transformRef: null,
     shadowRef: null,
+    // M700: static text-shadow layers (empty = none). The packed style
+    // record has no text-shadow slot, so record normalization fills this
+    // from explicit style/extras fields when present.
+    textShadowRef: [],
     gradRef: null,
     backgroundLayers: null,
     bgImageResId: null,
@@ -2002,7 +2081,12 @@ function sampleRecordAtElapsed(spec, elapsedMs) {
  *     percentage/elliptical forms fail closed) returned as `radius`, and discrete
  *     `visibility` (CSS rule: visible throughout any segment with a visible endpoint)
  *     returned as the `VISIBILITY` enum. Percentage lengths inside `box-shadow` values are
- *     invalid per CSS and reject the value (discrete/static fallback).
+ *     invalid per CSS and reject the value (discrete/static fallback);
+ *   - M700: `text-shadow` lists via the same parser (spread/inset rejected:
+ *     neither exists for text-shadow; percentage lengths reject as invalid,
+ *     matching box-shadow) returned as a `textShadowRef` layer array
+ *     (`{ x, y, blur, color }[]`, empty array = no shadow). Consumed by glyph
+ *     paint in buildRenderPlan and unanimated by default.
  * M699 (F10): raw `currentColor` tokens in color-carrying declarations resolve against the
  * element's animated `color` at the same instant (two-pass eval: `color` is sampled first, then
  * `background-color`/`border-color`/`box-shadow` re-parse with that animated color). An animated
@@ -2107,6 +2191,26 @@ export function sampleAnimatedStyle(input = {}) {
       ? style.visibility
       : VISIBILITY.VISIBLE,
     shadow: getStaticShadowLayers(),
+    // M700: static text-shadow layers for endpoint synthesis. A grouped
+    // side-table entry ({ textShadow: [...] }).textShadow wins over a flat
+    // style.textShadow / style.textShadows field; missing halves mean [].
+    textShadow: (() => {
+      let raw = null;
+      try {
+        const grouped = resolveSideRef(input.sideTables, 'shadow', style.shadowRef);
+        if (grouped && Array.isArray(grouped.textShadow)) raw = grouped.textShadow;
+      } catch (_e) {
+        raw = null;
+      }
+      if (raw === null) {
+        raw = style.textShadow !== undefined ? style.textShadow : style.textShadows;
+      }
+      try {
+        return normalizeTextShadowLayers(raw);
+      } catch (_e) {
+        return [];
+      }
+    })(),
   };
 
   const stopsMemo = input.__stopsMemo instanceof Map ? input.__stopsMemo : new Map();
@@ -2116,7 +2220,7 @@ export function sampleAnimatedStyle(input = {}) {
     if (kind === 'borderWidth') return stopsForExtractor(frames, extractBorderWidthDecl);
     if (kind === 'borderStyle') return stopsForExtractor(frames, extractBorderStyleDecl);
     if (kind === 'radius') return stopsForExtractor(frames, extractBorderRadiusDecl);
-    const directProp = kind === 'shadow' ? 'box-shadow' : kind;
+    const directProp = kind === 'shadow' ? 'box-shadow' : (kind === 'textShadow' ? 'text-shadow' : kind);
     return keyframeStopsFor(frames, directProp);
   };
 
@@ -2137,6 +2241,25 @@ export function sampleAnimatedStyle(input = {}) {
       radius: (raw) => (typeof raw === 'string' && raw.includes('%') ? null : parseAnimatedLengthPx(raw, lengthCtx)),
       visibility: parseAnimatedVisibility,
       shadow: (raw) => parseAnimatedShadowLayers(raw, rawEndpointColorFor('shadow'), lengthCtx),
+      // M700: text-shadow reuses the box-shadow parser, but CSS text-shadow
+      // has no spread and no inset: a string layer carrying either rejects
+      // the whole value. Layers are stripped to { x, y, blur, color } here;
+      // object/array endpoints are normalized via normalizeTextShadowLayers
+      // (spread/inset simply dropped, like the static path). Like shadow,
+      // `currentColor` resolves against the same-instant animated color.
+      textShadow: (raw) => {
+        if (typeof raw === 'string') {
+          const layers = parseAnimatedShadowLayers(raw, rawEndpointColorFor('textShadow'), lengthCtx);
+          if (layers === null) return null;
+          for (const layer of layers) {
+            if (layer.inset === true || layer.spread !== 0) return null;
+          }
+          return layers.map((layer) => ({ x: layer.x, y: layer.y, blur: layer.blur, color: layer.color.slice() }));
+        }
+        return normalizeTextShadowLayers(raw).map((layer) => ({
+          x: layer.x, y: layer.y, blur: layer.blur, color: layer.color.slice(),
+        }));
+      },
     };
     const parseValue = parseFns[kind];
     let under = null;
@@ -2172,8 +2295,13 @@ export function sampleAnimatedStyle(input = {}) {
       if (full[0].offset > 0) full.unshift({ offset: 0, value: synthVal, timingFunction: null });
       if (full[full.length - 1].offset < 1) full.push({ offset: 1, value: synthVal, timingFunction: null });
       let value = null;
-      if (kind === 'shadow') {
+      if (kind === 'shadow' || kind === 'textShadow') {
         value = interpolateAnimatedShadows(full, sampler.progress, parseValue, sampler.easeLocal, sampler.easeSegment);
+        // M700: mixing/discrete clones carry box-shadow spread/inset keys;
+        // text-shadow results expose only { x, y, blur, color }.
+        if (kind === 'textShadow' && Array.isArray(value)) {
+          value = value.map((layer) => ({ x: layer.x, y: layer.y, blur: layer.blur, color: layer.color.slice() }));
+        }
       } else if (kind === 'borderStyle') {
         value = interpolateDiscreteStops(full, sampler.progress, parseValue, sampler.easeLocal, sampler.easeSegment);
       } else if (kind === 'visibility') {
@@ -2231,6 +2359,7 @@ export function sampleAnimatedStyle(input = {}) {
   }
   put('visibility', evalProperty('visibility'), false);
   put('shadowRef', evalProperty('shadow'), false);
+  put('textShadowRef', evalProperty('textShadow'), false);
   return out;
 }
 
@@ -2928,7 +3057,31 @@ export function normalizeStyle(raw, sideTables, extras) {
     transform,
     transformRef,
     shadowRef,
-    gradRef,
+    // M700: static text-shadow layers — explicit style fields win, then a
+    // grouped shadow side-table entry; absent/empty both mean [].
+    textShadowRef: (() => {
+      let fields = [];
+      try {
+        fields = normalizeTextShadowLayers(
+          s.textShadowRef !== undefined ? s.textShadowRef
+            : (s.textShadow !== undefined ? s.textShadow : s.textShadows),
+        );
+      } catch (_e) {
+        fields = [];
+      }
+      if (fields.length === 0) {
+        try {
+          const grouped = resolveSideRef(sideTables, 'shadow', shadowRef);
+          if (grouped && Array.isArray(grouped.textShadow)) {
+            fields = normalizeTextShadowLayers(grouped.textShadow);
+          }
+        } catch (_e) {
+          // keep explicit fields ([]) — hostile side tables degrade to none
+        }
+      }
+      return fields;
+    })(),
+    gradRef: gradRef,
     backgroundLayers: boxFields.backgroundLayers,
     bgImageResId,
     objectFit: boxFields.objectFit,
@@ -4100,6 +4253,21 @@ function scaledStroke(stroke, opacity) {
   return { width: stroke.width, color };
 }
 
+// M700: clone normalized text-shadow layers with each alpha premultiplied by
+// the accumulated opacity (mirrors scaledStroke); null when no visible layer
+// survives. Input goes through normalizeTextShadowLayers so resolver and
+// runtime shapes both work.
+function scaledTextShadows(layers, opacity) {
+  const normalized = normalizeTextShadowLayers(layers);
+  const out = [];
+  for (const layer of normalized) {
+    const alpha = clamp01(layer.color[3] * opacity);
+    if (!(alpha > 0)) continue;
+    out.push({ x: layer.x, y: layer.y, blur: layer.blur, color: [layer.color[0], layer.color[1], layer.color[2], alpha] });
+  }
+  return out.length > 0 ? out : null;
+}
+
 function stylePaddingWidths(style) {
   const widths = style && Array.isArray(style.paddingWidths) ? style.paddingWidths : ZERO4;
   return [0, 1, 2, 3].map((i) => Math.max(0, finiteOr(Number(widths[i]), 0)));
@@ -4932,6 +5100,9 @@ export function buildRenderPlan(input = {}) {
             out.visibilityExplicit = true;
           }
           if (animated.shadowRef !== undefined) out.shadowRef = animated.shadowRef.map((layer) => ({ ...layer, color: layer.color.slice() }));
+          if (animated.textShadowRef !== undefined) {
+            out.textShadowRef = animated.textShadowRef.map((layer) => ({ x: layer.x, y: layer.y, blur: layer.blur, color: layer.color.slice() }));
+          }
           animatedStyle = out;
         }
       }
@@ -5039,6 +5210,10 @@ export function buildRenderPlan(input = {}) {
     }
     if (fields.textStroke !== undefined && fields.textStroke !== null) {
       item.textStroke = { width: fields.textStroke.width, color: fields.textStroke.color.slice() };
+    }
+    if (fields.textShadow !== undefined && fields.textShadow !== null) {
+      const layers = normalizeTextShadowLayers(fields.textShadow);
+      if (layers.length > 0) item.textShadow = layers;
     }
     if (fields.layerIndex !== undefined) item.layerIndex = fields.layerIndex;
     if (fields.layerCount !== undefined) item.layerCount = fields.layerCount;
@@ -6272,6 +6447,11 @@ export function buildRenderPlan(input = {}) {
     // a stroke; otherwise inherit the nearest ancestor stroke carried by the walk context. This
     // mirrors resolver.getBoxExtras inheritance without forcing providers to re-resolve ancestry.
     const inheritedStroke = effectiveStyle.textStroke || ctx.inheritedTextStroke || null;
+    // M700: text-shadow inherits like text-stroke — the node's own layers win,
+    // else the nearest ancestor's (carried by the walk context).
+    const inheritedTextShadow = (Array.isArray(effectiveStyle.textShadowRef) && effectiveStyle.textShadowRef.length > 0)
+      ? effectiveStyle.textShadowRef
+      : (ctx.inheritedTextShadow || null);
     const textExtras = extrasItemFields(effectiveStyle);
     for (const run of runs) {
       const runRectScreen = toScreenRect(run.rect, viewport);
@@ -6286,6 +6466,11 @@ export function buildRenderPlan(input = {}) {
         color[3] = clamp01(color[3] * opacity);
         const textureRef = glyph.textureRef !== null && glyph.textureRef !== undefined ? glyph.textureRef : (run.textureRef !== null && run.textureRef !== undefined ? run.textureRef : 0);
         const glyphStroke = scaledStroke(glyph.textStroke || run.textStroke || inheritedStroke, opacity);
+        const glyphTextShadow = scaledTextShadows(
+          glyph.textShadow !== undefined ? glyph.textShadow
+            : (run.textShadow !== undefined ? run.textShadow : inheritedTextShadow),
+          opacity,
+        );
         const index = emitItem({
           kind: RENDER_KIND.GLYPH,
           role: 'glyph',
@@ -6308,6 +6493,7 @@ export function buildRenderPlan(input = {}) {
           letterSpacing: effectiveStyle.letterSpacing,
           text: run.text,
           ...(glyphStroke ? { textStroke: glyphStroke } : null),
+          ...(glyphTextShadow ? { textShadow: glyphTextShadow } : null),
           ...(textExtras || {}),
         });
         if (firstGlyphIndex < 0) firstGlyphIndex = index;
@@ -6367,6 +6553,10 @@ export function buildRenderPlan(input = {}) {
       opacity,
       visible,
       inheritedTextStroke: style.textStroke || ctx.inheritedTextStroke || null,
+      // M700: text-shadow inherits like text-stroke (nearest non-empty wins).
+      inheritedTextShadow: (Array.isArray(style.textShadowRef) && style.textShadowRef.length > 0)
+        ? style.textShadowRef
+        : (ctx.inheritedTextShadow || null),
       parentStyle: style,
       parentRawStyle: rawStyle,
       parentLayoutRect: rect,
@@ -6390,6 +6580,7 @@ export function buildRenderPlan(input = {}) {
     opacity: 1,
     visible: true,
     inheritedTextStroke: null,
+    inheritedTextShadow: null,
     parentStyle: null,
     parentRawStyle: null,
     parentLayoutRect: null,
