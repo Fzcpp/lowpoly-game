@@ -5,14 +5,22 @@
  * - 天然可聚焦：`button`、`select`、`textarea`、`summary`、非 hidden 的 `input`、
  *   带 `href` 的 `a`/`area`、`contenteditable`（非 `false`）；
  * - `tabindex` 属性为合法整数时：>= 0 可聚焦并进入 Tab 顺序，< 0（如 -1）可编程聚焦但不进入 Tab 顺序；
- * - `disabled` 属性 / `disabled === true` / `hidden` 属性 / 调用方注入的样式隐藏回调命中时不可聚焦；
+ * - `disabled` 属性 / `disabled === true` / `hidden` 属性（含祖先 `hidden`，与 Tab 收集的
+ *   整棵子树剪枝一致）/ 调用方注入的样式隐藏回调命中时不可聚焦；
  * - `inert` 属性（含祖先 `inert`）使子树不可聚焦、不可 Tab（HTML inert 语义）；`disabled`
  *   `fieldset` 的后代表单控件同样不可聚焦，第一条 `legend` 元素子树的控件除外（规范例外）；
  *   例外判定统一为「该控件位于被禁用的那条 `fieldset` 本身的第一条 `legend` 子元素子树内」，
  *   内层无禁用 `fieldset` 不影响外层例外，外层 `legend` 亦不为内层遮蔽（嵌套场景两路径一致）；
  * - 同组 radio 的 Tab 顺序只保留 Tab 停靠点：已 `checked` 的成员优先，否则最终 Tab 顺序中
  *   首个成员（含正值段与零值段统一决胜）；正值 `tabindex` 只决定该唯一停靠点的先后，
- *   不为同组多出停靠点（规范 radio-group 语义）。
+ *   不为同组多出停靠点（规范 radio-group 语义）。组边界为（表单所有者, name）：同名 radio
+ *   跨表单（祖先 `form` 或 `form=` 属性所有者不同）各自成组，无所有者者按文档级单组（M662）；
+ * - `input[type=hidden]` 永不可聚焦（即使带 `tabindex`，其 `tabIndexOf` 恒 -1）；
+ * - `disabled` 仅对可禁用（disableable）元素生效（button/input/select/textarea/
+ *   optgroup/option/fieldset，与 air-vnode 选择器的 DISABLEABLE_TAGS 同口径）：非表单元素
+ *   （如 `div[disabled][tabindex="0"]`）的 disabled 属性无语义，仍可聚焦（M662）；
+ * - `details` 内的 `summary` 仅第一个可聚焦（其余 summary 子元素按规范不可聚焦，
+ *   与 details 是否 open 无关）；非 details 子元素的孤立 summary 保持可聚焦（向后兼容）（M662）。
  *
  * Tab 顺序：正值 `tabindex` 升序优先，其后默认（天然 0 或 `tabindex="0"`）按 DOM 前序；负值不参与。
  * 当前焦点为 `tabindex="-1"` 等列表外可聚焦元素时，按 DOM 序（含正值段位置）推出相邻停靠点。
@@ -36,8 +44,17 @@ function readAttr(el, name) {
   }
 }
 
+// 可禁用（disableable）元素标签集，与 air-vnode query.mjs 的 DISABLEABLE_TAGS 同口径：
+// disabled 只对这些元素有语义；其余元素（如 div）携带 disabled 属性不阻断聚焦（M662）。
+const DISABLEABLE_TAGS = new Set(['BUTTON', 'INPUT', 'SELECT', 'TEXTAREA', 'OPTGROUP', 'OPTION', 'FIELDSET']);
+
+function isDisableableElement(el) {
+  return DISABLEABLE_TAGS.has(tagNameOf(el));
+}
+
 function isDisabledElement(el) {
   if (!el || typeof el !== 'object') return false;
+  if (!isDisableableElement(el)) return false;
   if (el.disabled === true) return true;
   return readAttr(el, 'disabled') !== null;
 }
@@ -57,6 +74,39 @@ function isInsideInert(el) {
     guard += 1;
   }
   return false;
+}
+
+// 祖先（含自身）hidden 属性：与 collectTabOrder 的子树剪枝一致，使节点级谓词
+// 与 Tab 收集口径统一（M662）。沿 parentNode 上溯，有界防环。
+function isInsideHidden(el) {
+  let cur = el;
+  let guard = 0;
+  while (cur && typeof cur === 'object' && cur.nodeType === 1 && guard < 100000) {
+    if (readAttr(cur, 'hidden') !== null) return true;
+    cur = cur.parentNode;
+    guard += 1;
+  }
+  return false;
+}
+
+// details 的第一个元素子 summary（规范：details 内仅首个 summary 可交互/聚焦）。
+function firstSummaryChildOf(parent) {
+  if (!parent || !Array.isArray(parent.childNodes)) return null;
+  for (let i = 0; i < parent.childNodes.length; i += 1) {
+    const kid = parent.childNodes[i];
+    if (kid && kid.nodeType === 1 && tagNameOf(kid) === 'SUMMARY') return kid;
+  }
+  return null;
+}
+
+// summary 可聚焦性：非 details 父元素的孤立 summary 保持可聚焦（向后兼容，M662）；
+// details 直接子元素中仅第一个 summary 可聚焦，其余不可（open 与否无关）。
+function isFocusableSummary(el) {
+  if (tagNameOf(el) !== 'SUMMARY') return true;
+  const parent = el.parentNode;
+  if (!parent || typeof parent !== 'object' || parent.nodeType !== 1) return true;
+  if (tagNameOf(parent) !== 'DETAILS') return true;
+  return firstSummaryChildOf(parent) === el;
 }
 
 function firstLegendChildOf(fieldset) {
@@ -113,6 +163,76 @@ function radioGroupName(el) {
   return name === null || name === '' ? null : name;
 }
 
+// radio 表单所有者（组边界，M662）：优先节点既有 `form` 属性（宿主/桥接实现提供时为
+// 已关联的 form 元素）；否则按规范顺序解析：① `form=` 属性指向文档内同 id 的 form
+// 元素（跳出祖先链）；② 最近祖先 form；③ 文档级单组（null）。
+// 同名 radio 跨不同表单所有者各自成组，每组保留一个 Tab 停靠点。
+// 注：air-vnode 节点不提供 form 关系（实测 i.form 为 undefined），故用祖先链/`form=`
+// 属性近似；无法关联时按 null 组统一处理（与旧行为一致）。
+function radioFormOwner(el) {
+  if (!el || typeof el !== 'object') return null;
+  // 仅当宿主在节点上显式定义了 form 属性（own 或原型访问器）时采信；
+  // air-vnode 的 HTMLInputElement 无 form 定义（实测 undefined），不得把
+  // undefined/null 当作已关联所有者（会把所有 radio 误并入同一 null 组——M662）。
+  let direct;
+  try { direct = el.form; } catch { direct = undefined; }
+  if (direct && typeof direct === 'object' && direct.nodeType === 1) return direct;
+  const formId = readAttr(el, 'form');
+  if (formId !== null && formId.trim() !== '') {
+    let root = el;
+    let guard = 0;
+    while (root && root.parentNode && guard < 100000) { root = root.parentNode; guard += 1; }
+    const match = findFormById(root, formId.trim());
+    if (match) return match;
+  }
+  let cur = el.parentNode;
+  let guard = 0;
+  while (cur && typeof cur === 'object' && cur.nodeType === 1 && guard < 100000) {
+    if (tagNameOf(cur) === 'FORM') return cur;
+    cur = cur.parentNode;
+    guard += 1;
+  }
+  return null;
+}
+
+function findFormById(root, id) {
+  if (!root || typeof root !== 'object') return null;
+  let found = null;
+  const stack = [root];
+  let guard = 0;
+  while (stack.length && guard < 200000) {
+    const node = stack.pop();
+    guard += 1;
+    if (!node || typeof node !== 'object') continue;
+    if (node.nodeType === 1 && tagNameOf(node) === 'FORM' && readAttr(node, 'id') === id) {
+      found = node;
+      break;
+    }
+    const kids = Array.isArray(node.childNodes) ? node.childNodes : [];
+    for (let i = kids.length - 1; i >= 0; i -= 1) stack.push(kids[i]);
+  }
+  return found;
+}
+
+// 组键（字符串）：表单所有者以 WeakMap 分配的递增 id 为键（同表单元素同组）、
+// name 为次级键；无所有者时 owner id=0（文档级单组，与旧行为一致）。
+// 每次调用返回新字符串而非新对象——Map 按值命中，避免「同组两次新建键不相等」（M662）。
+const radioOwnerIds = new WeakMap();
+let radioOwnerSeq = 0;
+function radioGroupKey(el) {
+  const name = radioGroupName(el);
+  if (name === null) return null;
+  const owner = radioFormOwner(el);
+  if (!owner) return `0|${name}`;
+  let id = radioOwnerIds.get(owner);
+  if (id === undefined) {
+    radioOwnerSeq += 1;
+    id = radioOwnerSeq;
+    radioOwnerIds.set(owner, id);
+  }
+  return `${id}|${name}`;
+}
+
 function isRadioChecked(el) {
   if (el.checked === true) return true;
   return readAttr(el, 'checked') !== null;
@@ -141,6 +261,7 @@ export function tabIndexAttribute(el) {
 export function isNaturallyFocusable(el) {
   if (!el || typeof el !== 'object' || el.nodeType !== 1) return false;
   const tag = tagNameOf(el);
+  if (tag === 'SUMMARY') return isFocusableSummary(el);
   if (FOCUSABLE_TAGS.has(tag)) return true;
   if (tag === 'INPUT') {
     const type = String(readAttr(el, 'type') || el.type || 'text').trim().toLowerCase();
@@ -154,10 +275,14 @@ export function isNaturallyFocusable(el) {
 
 /**
  * 计算元素 tabIndex：属性优先，否则天然可聚焦为 0，其余 -1。
+ * `input[type=hidden]` 恒 -1（即使带 tabindex 属性，M662）；`details` 内
+ * 第二个及之后的 `summary` 恒 -1（M662）。
  * @param {object} el
  * @returns {number}
  */
 export function tabIndexOf(el) {
+  if (inputTypeOf(el) === 'hidden') return -1;
+  if (!isFocusableSummary(el)) return -1;
   const attr = tabIndexAttribute(el);
   if (attr !== null) return attr;
   return isNaturallyFocusable(el) ? 0 : -1;
@@ -171,10 +296,12 @@ export function tabIndexOf(el) {
  */
 export function isFocusableElement(el, options = {}) {
   if (!el || typeof el !== 'object' || el.nodeType !== 1) return false;
+  if (inputTypeOf(el) === 'hidden') return false;
   if (isDisabledElement(el)) return false;
   if (isInsideInert(el)) return false;
   if (isFormControlTag(el) && isDisabledFieldsetDescendant(el)) return false;
-  if (readAttr(el, 'hidden') !== null) return false;
+  if (isInsideHidden(el)) return false;
+  if (!isFocusableSummary(el)) return false;
   if (typeof options.isExcluded === 'function') {
     let excluded = false;
     try {
@@ -198,7 +325,8 @@ export function isActivatableElement(el) {
   if (isDisabledElement(el)) return false;
   if (isInsideInert(el)) return false;
   if (isFormControlTag(el) && isDisabledFieldsetDescendant(el)) return false;
-  if (readAttr(el, 'hidden') !== null) return false;
+  if (isInsideHidden(el)) return false;
+  if (!isFocusableSummary(el)) return false;
   const tag = tagNameOf(el);
   if (tag === 'BUTTON' || tag === 'SUMMARY') return true;
   if (tag === 'INPUT') {
@@ -281,7 +409,9 @@ export function collectTabOrder(root, options = {}) {
       if (!disabledByFieldset) {
         const attr = tabIndexAttribute(node);
         const natural = isNaturallyFocusable(node);
-        if (attr !== null || natural) {
+        // type=hidden 恒不可聚焦（即使带 tabindex）；第二个+ summary 不可聚焦（M662）。
+        const barred = inputTypeOf(node) === 'hidden' || !isFocusableSummary(node);
+        if (!barred && (attr !== null || natural)) {
           const order = attr !== null ? attr : 0;
           if (order > 0) {
             positives.push({ node, order, domIndex: myDomIndex });
@@ -300,35 +430,38 @@ export function collectTabOrder(root, options = {}) {
   zeros.sort((a, b) => a.domIndex - b.domIndex);
   // 同组停靠点选择：正值段与零值段合并为最终顺序后，首个 checked 成员胜出，否则首个成员。
   // 正值 tabindex 只决定该唯一停靠点的位置，不为同组多出停靠点。
+  // 组键为（表单所有者, name）（M662）：同名 radio 跨表单各保留一个停靠点，
+  // 无所有者者归文档级单组（与旧行为一致）。radioGroupKey 每成员仅解析一次（线性）。
+  const keyOfEntry = new Map();
   for (let i = 0; i < positives.length; i += 1) {
     const entry = positives[i];
-    const group = radioGroupName(entry.node);
-    if (group !== null) radioEntries.push({ group, entry });
+    const key = radioGroupKey(entry.node);
+    if (key !== null) { keyOfEntry.set(entry, key); radioEntries.push({ key, entry }); }
   }
   for (let i = 0; i < zeros.length; i += 1) {
     const entry = zeros[i];
-    const group = radioGroupName(entry.node);
-    if (group !== null) radioEntries.push({ group, entry });
+    const key = radioGroupKey(entry.node);
+    if (key !== null) { keyOfEntry.set(entry, key); radioEntries.push({ key, entry }); }
   }
   const radioStopByGroup = new Map();
-  for (const { group, entry } of radioEntries) {
-    const current = radioStopByGroup.get(group);
+  for (const { key, entry } of radioEntries) {
+    const current = radioStopByGroup.get(key);
     if (!current) {
-      radioStopByGroup.set(group, entry);
+      radioStopByGroup.set(key, entry);
     } else if (isRadioChecked(entry.node) && !isRadioChecked(current.node)) {
-      radioStopByGroup.set(group, entry);
+      radioStopByGroup.set(key, entry);
     }
   }
   const radioStops = new Set(radioStopByGroup.values());
   const out = [];
   for (let i = 0; i < positives.length; i += 1) {
     const entry = positives[i];
-    if (radioGroupName(entry.node) !== null && !radioStops.has(entry)) continue;
+    if (keyOfEntry.has(entry) && !radioStops.has(entry)) continue;
     out.push(entry.node);
   }
   for (let i = 0; i < zeros.length; i += 1) {
     const entry = zeros[i];
-    if (radioGroupName(entry.node) !== null && !radioStops.has(entry)) continue;
+    if (keyOfEntry.has(entry) && !radioStops.has(entry)) continue;
     out.push(entry.node);
   }
   return out;
