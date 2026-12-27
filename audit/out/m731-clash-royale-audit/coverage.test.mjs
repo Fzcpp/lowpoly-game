@@ -1,7 +1,8 @@
 // M731: static coverage pins for the clash-royale main-menu audit.
 // Verifies the parse/resolve-level claims in report.md against the real
-// air-style/air-layout modules; layout absences are asserted as current
-// behavior so a future fix turns these tests red on purpose.
+// air-style/air-layout modules. M813 (aspect-ratio) and M845 (sticky Phase A
+// side-band metadata) landed after the original audit; the pins below are
+// positive (feature present) so removing either feature turns them red.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, existsSync } from 'node:fs';
@@ -91,12 +92,20 @@ test('M731 matchesMedia covers the game 980px/720px breakpoints', () => {
   assert.equal(matchesMedia('(max-height: 720px) and (min-width: 981px)', { width: 900, height: 600 }), false);
 });
 
-test('M731 documented layout absences: aspect-ratio and sticky unhandled in air-layout', () => {
-  // Current-behavior pins (report §4 blockers 5-6). If air-layout gains
-  // aspectRatio/sticky support, update report.md and flip these assertions.
+test('M731 layout features: aspect-ratio (M813) and sticky Phase A (M845) handled in air-layout', () => {
+  // Positive pins (report §2 P2 rows, §4 blockers 5-6 after M813/M845).
+  // Aspect-ratio: JS-side bypass channel `getAspectRatio` / style string
+  // fields in js-layout + engine (Rust kernel still lacks the slot).
+  // Sticky: Phase A keeps boxes in flow at their static position and emits
+  // side-band `sticky` metadata Map via layoutTree / layoutSticky();
+  // scroll-time displacement is a later phase (M822 §5).
   const layoutDir = join(here, '..', '..', 'src', 'air-layout');
   const engine = readFileSync(join(layoutDir, 'engine.mjs'), 'utf8');
   const jsLayout = readFileSync(join(layoutDir, 'js-layout.mjs'), 'utf8');
-  assert.doesNotMatch(engine + jsLayout, /aspectRatio|aspect-ratio/, 'aspect-ratio now handled — update M731 report');
-  assert.doesNotMatch(jsLayout, /\bsticky\b/, 'sticky now handled in js-layout — update M731 report');
+  assert.match(jsLayout, /aspectRatioDeclOf/, 'js-layout must parse declared aspect-ratio (M813)');
+  assert.match(engine, /getAspectRatio/, 'engine must thread getAspectRatio (M813)');
+  assert.match(engine + jsLayout, /aspectRatioVia/, 'aspectRatioVia must be documented in LAYOUT_SPEC (M813)');
+  assert.match(jsLayout, /buildStickyMeta/, 'js-layout must build sticky side-band metadata (M845)');
+  assert.match(jsLayout, /stickyVia/, 'stickyVia must be documented in LAYOUT_SPEC (M845)');
+  assert.match(engine, /layoutSticky/, 'engine must expose layoutSticky() (M845)');
 });

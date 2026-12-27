@@ -48,8 +48,8 @@ Zero: `@container`, `mask`, conic-gradient, table display, `writing-mode` (menu-
 | P1 | Animations: `float 3.4s infinite` crown, `slideIn .45s … forwards` menu entries with nth-child delays (`game.css:212,260-266,296`), `var(--ease)` timing | `air-style`/`air-assembly` animation side-record, `transition` | M612 phase-1 capture research applies: shorthand+longhand+media-nested keyframes; menu relies on fill `forwards` + staggered `nth-child` delays |
 | P1 | `@media` breakpoints 980px/720px/720px-height (`game.css:866,874,899`) restack the title shell | `air-style` resolver `matchesMedia` | Supported in resolver; layout must re-run on viewport change (wx `onWindowResize` path in `air-platform`) |
 | P1 | Inline SVG icons with `<linearGradient id="gold">` + stops (`game.html:37`), crown circles | `air-svg` | Static SVG subset; gradient + shapes are the known raster risk |
-| P2 | `aspect-ratio: 3/4` card art (`game.css:378,432,1058,1155`) | `air-layout` | **No match** for `aspectRatio`/`aspect-ratio` in `src/air-layout/*.mjs` or `src/air-style/*.mjs` (grep) — cards size by content instead; visual drift on art tiles |
-| P2 | `position: sticky` deck head (`game.css:395`) | `air-layout` / scroll | Resolver knows `POSITION.STICKY` (`resolver.mjs:373`) but no sticky handling found in `air-layout`/`air-assembly` — degrades to static/relative scroll behavior |
+| P2 | `aspect-ratio: 3/4` card art (`game.css:378,432,1058,1155`) | `air-layout` | **Handled (M813)** — JS-side bypass channel: `options.getAspectRatio(node)` or style string fields `aspectRatio`/`aspect-ratio` (`LAYOUT_SPEC.aspectRatioVia`); applies when width or height is auto, on the content box, then min/max clamps; declared ratio wins over replaced intrinsic ratio. Rust kernel still lacks the slot (`WASM_MIGRATION_GAPS` `aspect-ratio-and-replaced-intrinsic`) 【代码实证】 |
+| P2 | `position: sticky` deck head (`game.css:395`) | `air-layout` / scroll | **Phase A handled (M845)** — sticky boxes lay out in flow at their static position (insets never shift `LayoutBox`, no scroll input to `layoutTree`); `result.sticky` side-band `Map<node, meta>` carries static border/margin box, resolved px insets (null = auto/unresolved), clamp CB = parent content box, inset-resolution CB, subtree record range (`LAYOUT_SPEC.stickyVia`, `engine.layoutSticky()`). Scroll-time displacement is the scroll layer / Phase B (M822 §5), not layout 【代码实证】 |
 | P2 | `text-overflow: ellipsis` (`game.css:490`) + single-line truncation | `air-vnode` (grammar `textOverflow: clip\|ellipsis`, `style-grammar.mjs:421`), `field-mapper:1142` | Grammar/field exist; actual ellipsis truncation in text pipeline is a render-plan question |
 | P2 | `filter: drop-shadow/brightness/grayscale` (`game.css:124,153,212,477,529,814,1013`) | `air-style` values parsers (`drop-shadow`, `brightness`…) | Parsed; paint support per-function varies (drop-shadow on SVG/img is the menu-visible case) |
 | P2 | `object-fit: contain` on card `<img>` (`game.css:477,1065,1229`) | `air-assembly` (M544 IMG sizing) | Wired via resolver extras → assembly; containment math is the risk, low menu impact (icons centered) |
@@ -69,8 +69,8 @@ Zero: `@container`, `mask`, conic-gradient, table display, `writing-mode` (menu-
 2. **Polygon clip-path with mixed px/%/`calc()` coordinates** — 25 uses, all menu surfaces. `parseClipPath` (`src/air-style/values.mjs:2660ff`) accepts polygon points and keeps `calc()` as `{unit:'calc', expression}` symbolic lengths; whether the render batcher evaluates calc-bearing clip polygons per-box (vs px/% only) is the concrete check. Test below pins the parse side.
 3. **`@keyframes` staggered entry + `forwards` fill** (`game.css:260-266,296`, `float` infinite) — capture must preserve shorthand+`var()` timing and nth-child delays (M612 findings); a snapshot-at-t0 port shows the menu mid-slide-in.
 4. **Grid approximation envelope** — menu grids are plain tracks today, but `repeat(auto-fit,minmax(...))` in the deck collection would silently become 1 column under the documented approximation (`js-layout.mjs:132`). Currently not used in menu CSS (grep) — watch item, not a present blocker.
-5. **`aspect-ratio` unsupported in layout** — card tiles (`game.css:378` etc.) would size by content. Concrete, small, fixable in `air-layout` (out of this mission's scope — filed as finding).
-6. **`position: sticky` unsupported in layout** — deck head sticking (`game.css:395`) degrades to normal flow; the title screen itself doesn't stick, so menu impact is deck-screen only.
+5. ~~**`aspect-ratio` unsupported in layout**~~ — **Resolved by M813** (JS-side bypass; see §2 P2 row). Remaining gap is Rust-kernel parity (`WASM_MIGRATION_GAPS`), not JS layout.
+6. ~~**`position: sticky` unsupported in layout**~~ — **Phase A resolved by M845** (see §2 P2 row): static in-flow layout + side-band metadata. Remaining gap is scroll-time displacement (Phase B / scroll layer, M822 §5), so the deck head still needs the host scroll layer to actually stick.
 
 ## 5. What is NOT a blocker (evidence-checked absences)
 
@@ -83,9 +83,10 @@ Zero: `@container`, `mask`, conic-gradient, table display, `writing-mode` (menu-
 - New focused test (this dir): `node --test out/m731-clash-royale-audit/coverage.test.mjs` —
   pins parse-level facts the report relies on: game polygon+`calc()` clip-paths parse in
   `air-style`, resolver accepts the menu's grey-box palette values, `matchesMedia` covers the
-  980/720 breakpoints, and the documented `aspect-ratio`/`sticky` layout absences (asserted as
-  current behavior so a future fix turns this test red on purpose).
-- New focused test: `node --test out/m731-clash-royale-audit/coverage.test.mjs` → **6/6 pass / exit 0** (`duration_ms` 118.0; one initial ENOENT from a wrong relative `src/` anchor in the test itself was fixed and rerun green).
+  980/720 breakpoints, and — since M813/M845 — positive pins that `aspect-ratio`
+  (`aspectRatioDeclOf`/`getAspectRatio`/`aspectRatioVia`) and sticky Phase A
+  (`buildStickyMeta`/`stickyVia`/`layoutSticky`) are handled in `air-layout`.
+- New focused test (original M731 run): `node --test out/m731-clash-royale-audit/coverage.test.mjs` → **6/6 pass / exit 0** (`duration_ms` 118.0; one initial ENOENT from a wrong relative `src/` anchor in the test itself was fixed and rerun green). **M845 pin-flip rerun (wt-845): see mission M845 report for the fresh exit code.**
 - Directed existing suites for mapped modules (run from `audit/`):
   `node --test "test/air-style/*.test.mjs" "test/air-layout/*.test.mjs"` → **775/775 pass / 0 fail / exit 0** (`duration_ms` 1163.4).
 - Zero game diff: `git diff --stat` in this worktree touches only `audit/out/m731-clash-royale-audit/**`.
