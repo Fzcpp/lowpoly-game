@@ -263,3 +263,55 @@ test('M799 S3: non-Space keys and Space on link do not press :active-pseudo chai
   assert.equal(b1._hasPseudo('active'), false, 'Enter keydown: no lingering :active (activates immediately)');
   bridge.dispose();
 });
+
+test('M799 S4: Space :active clears immediately on external focus drift and blur (no keyup needed)', () => {
+  const { d, bridge } = scene('<div id="c"><button id="b1">1</button><button id="b2">2</button></div>', (doc) => {
+    const c = doc.getElementById('c'); const b1 = doc.getElementById('b1'); const b2 = doc.getElementById('b2');
+    return rectMap([[c, rect(0, 0, 200, 60)], [b1, rect(0, 0, 80, 30)], [b2, rect(100, 0, 80, 30)]]);
+  });
+  const c = d.getElementById('c'); const b1 = d.getElementById('b1'); const b2 = d.getElementById('b2');
+  let clicks = 0;
+  b1.addEventListener('click', () => { clicks += 1; });
+
+  b1.focus();
+  bridge.handleInput({ type: 'keydown', key: ' ', code: 'Space', timeStamp: 1000 });
+  assert.equal(b1._hasPseudo('active'), true, 'Space presses b1 chain');
+  b2.focus(); // external drift while Space held — no keyup sent
+  assert.equal(b1._hasPseudo('active'), false, 'external focus() clears b1 :active immediately');
+  assert.equal(c._hasPseudo('active'), false, 'ancestor :active cleared with drift');
+  assert.equal(b2._hasPseudo('active'), false, 'new focus element is not active');
+  bridge.handleInput({ type: 'keyup', key: ' ', code: 'Space', timeStamp: 1010 });
+  assert.equal(clicks, 0, 'drifted activation still suppressed at keyup');
+
+  b1.focus();
+  bridge.handleInput({ type: 'keydown', key: ' ', code: 'Space', timeStamp: 2000 });
+  assert.equal(b1._hasPseudo('active'), true);
+  b1.blur(); // external blur while Space held — no keyup sent
+  assert.equal(b1._hasPseudo('active'), false, 'external blur() clears b1 :active immediately');
+  bridge.handleInput({ type: 'keyup', key: ' ', code: 'Space', timeStamp: 2010 });
+  assert.equal(clicks, 0);
+  bridge.dispose();
+});
+
+test('M799 S5: Space :active clears immediately on bridge Tab and on dispose while held', () => {
+  const { d, bridge } = scene('<button id="b1">1</button><button id="b2">2</button>', () => () => null);
+  const b1 = d.getElementById('b1'); const b2 = d.getElementById('b2');
+  let clicks = 0;
+  b1.addEventListener('click', () => { clicks += 1; });
+
+  b1.focus();
+  bridge.handleInput({ type: 'keydown', key: ' ', code: 'Space', timeStamp: 1000 });
+  assert.equal(b1._hasPseudo('active'), true);
+  bridge.handleInput({ type: 'keydown', key: 'Tab', timeStamp: 1005 });
+  assert.equal(d.activeElement, b2, 'Tab moved focus to b2');
+  assert.equal(b1._hasPseudo('active'), false, 'Tab clears previous :active immediately');
+  assert.equal(b2._hasPseudo('active'), false);
+  bridge.handleInput({ type: 'keyup', key: ' ', code: 'Space', timeStamp: 1010 });
+  assert.equal(clicks, 0, 'Space keyup after Tab does not activate b1');
+
+  b1.focus();
+  bridge.handleInput({ type: 'keydown', key: ' ', code: 'Space', timeStamp: 2000 });
+  assert.equal(b1._hasPseudo('active'), true);
+  bridge.dispose(); // Space still held — no keyup sent
+  assert.equal(b1._hasPseudo('active'), false, 'dispose clears Space :active immediately');
+});

@@ -768,8 +768,8 @@ export function createAirInputBridge(options = {}) {
       }
     }
     // M799：Space 按压期间当前焦点元素（按钮类）同样进入 :active（浏览器在
-    // Space keyup 激活前保持按下态）。焦点易主/失焦后 spacePressPending 已
-    // 作废，链随焦点对账回收。
+    // Space keyup 激活前保持按下态）。焦点易主/失焦后归属门不再放行，
+    // reconcileFocusPseudo 末尾的链重算即时回收（不依赖后续 keyup）。
     if (spacePressPending && spacePressPending === activeElementNode()) {
       for (const node of elementChainOf(spacePressPending)) {
         if (!nextSet.has(node)) {
@@ -1035,6 +1035,9 @@ export function createAirInputBridge(options = {}) {
         bridgeWithinNodes.add(node);
       }
     }
+    // M799 round2：焦点对账同时重算 :active 链——外部 focus()/blur() 易主后
+    // Space 按压链归属门失效，须即时回收而非等到 keyup（指针链不受影响）。
+    recomputeActiveChain();
     syncFocusObserver();
   }
 
@@ -2903,9 +2906,12 @@ export function createAirInputBridge(options = {}) {
     if (phase === 'keydown' && !ev.defaultPrevented) {
       if (norm.key === 'Tab') {
         if (moveFocusByTab(norm.shiftKey ? -1 : 1)) stats.tabMoves += 1;
+        // M799 round2：Tab 移焦后立即重算 :active（Space 按压链随焦点易主回收）。
+        recomputeActiveChain();
       } else if (isRadioArrowKey(norm.key) && activeFocusable
         && inputTypeLower(active) === 'radio' && !norm.ctrlKey && !norm.altKey && !norm.metaKey) {
         moveRadioSelectionByArrow(active, norm.key);
+        recomputeActiveChain();
       } else if (isActivationKey(norm.key, norm.code) && !isSpaceActivationKey(norm.key, norm.code)
         && !norm.repeat) {
         // Enter（非 Space 家族）：keydown 激活链接/按钮/summary（M687/M698 提升保留）。
@@ -2946,6 +2952,9 @@ export function createAirInputBridge(options = {}) {
     state.pointerTypes.clear();
     state.duplicateMouse.clear();
     state.lastClick = null;
+    // M799 round2：断开/销毁时 Space 待激活一并作废（与指针按压同口径），
+    // 随下方 recomputeActiveChain 回收键盘 :active 链。
+    spacePressPending = null;
     state.lastHit = null;
     applyEffectiveHover();
     if (boundaryChain.length) {
