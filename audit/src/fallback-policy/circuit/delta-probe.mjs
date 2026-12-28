@@ -51,23 +51,42 @@ function errorMessageOf(err) {
   return 'unknown error';
 }
 
-const OWN_ERROR_PREFIXES = ['DirtyProbeLayout', 'ComponentProbeTracker', 'collectFrom', 'collectChangedSlots', 'Slot index', 'coordinateSpace'];
+const OWN_ERROR_MARK = Symbol('deltaProbeOwnError');
+
+function markOwnProbeError(err) {
+  try {
+    Object.defineProperty(err, OWN_ERROR_MARK, { value: true, configurable: true });
+  } catch {
+    // A frozen or non-extensible error keeps working; only the marker is lost.
+  }
+  return err;
+}
+
+function ownProbeError(type, message) {
+  return markOwnProbeError(new type(message));
+}
 
 function isOwnProbeError(err) {
-  const message = errorMessageOf(err);
-  return OWN_ERROR_PREFIXES.some((prefix) => message.startsWith(prefix));
+  if (err instanceof TypeError || err instanceof RangeError) {
+    try {
+      if (err[OWN_ERROR_MARK] === true) return true;
+    } catch {
+      // A hostile error object whose marker read throws is not treated as own.
+    }
+  }
+  return false;
 }
 
 function rethrowAsReadError(err, label, noun) {
   if (isOwnProbeError(err)) throw err;
   const message = `${label}: ${noun} could not be read (${errorMessageOf(err)})`;
-  if (err instanceof RangeError) throw new RangeError(message);
-  throw new TypeError(message);
+  if (err instanceof RangeError) throw ownProbeError(RangeError, message);
+  throw ownProbeError(TypeError, message);
 }
 
 function assertNonNegInt(value, label) {
   if (!isNonNegInt(value)) {
-    throw new RangeError(`${label}: expected non-negative integer, got ${describeValue(value)}`);
+    throw ownProbeError(RangeError, `${label}: expected non-negative integer, got ${describeValue(value)}`);
   }
 }
 
@@ -83,12 +102,12 @@ function normalizeRegion(region) {
 function normalizeCoordinateSpace(value, fallback = 'instance-block') {
   if (value === undefined || value === null) return fallback;
   if (typeof value !== 'string') {
-    throw new RangeError(`coordinateSpace must be 'instance-block' or 'region', got ${describeValue(value)}`);
+    throw ownProbeError(RangeError, `coordinateSpace must be 'instance-block' or 'region', got ${describeValue(value)}`);
   }
   const v = value.toLowerCase();
   if (v === 'region' || v === 'region-relative' || v === 'region_relative') return 'region';
   if (v === 'instance-block' || v === 'block' || v === 'block-offset' || v === 'instance_block') return 'instance-block';
-  throw new RangeError(`coordinateSpace must be 'instance-block' or 'region', got ${describeValue(value)}`);
+  throw ownProbeError(RangeError, `coordinateSpace must be 'instance-block' or 'region', got ${describeValue(value)}`);
 }
 
 function normalizeSlotDescriptor(rawInput, index, regions, label) {
@@ -96,7 +115,7 @@ function normalizeSlotDescriptor(rawInput, index, regions, label) {
     return parseSlotDescriptor(rawInput, index, regions, label, new Set());
   } catch (err) {
     if (isOwnProbeError(err)) throw err;
-    throw new TypeError(`${label}[${index}]: slot descriptor could not be read (${errorMessageOf(err)})`);
+    throw ownProbeError(TypeError, `${label}[${index}]: slot descriptor could not be read (${errorMessageOf(err)})`);
   }
 }
 
@@ -104,7 +123,7 @@ function parseSlotDescriptor(raw, index, regions, label, seenSpans) {
   if (typeof raw === 'number') {
     assertNonNegInt(raw, `${label}[${index}] byteOffset`);
     if (!isNonNegInt(raw + PROBE_STRIDE_BYTES)) {
-      throw new RangeError(`${label}[${index}] span end: expected non-negative integer, got ${describeValue(raw + PROBE_STRIDE_BYTES)}`);
+      throw ownProbeError(RangeError, `${label}[${index}] span end: expected non-negative integer, got ${describeValue(raw + PROBE_STRIDE_BYTES)}`);
     }
     return { slotId: index, spans: [[raw, raw + PROBE_STRIDE_BYTES, null]] };
   }
@@ -112,10 +131,15 @@ function parseSlotDescriptor(raw, index, regions, label, seenSpans) {
     return { slotId: raw, spans: [] };
   }
   if (!raw || typeof raw !== 'object') {
-    throw new TypeError(`${label}[${index}]: slot descriptor must be an object, string or byte offset`);
+    throw ownProbeError(TypeError, `${label}[${index}]: slot descriptor must be an object, string or byte offset`);
   }
 
-  const slotId = raw.slotId !== undefined ? raw.slotId : (raw.id !== undefined ? raw.id : index);
+  let slotId;
+  try {
+    slotId = raw.slotId !== undefined ? raw.slotId : (raw.id !== undefined ? raw.id : index);
+  } catch (err) {
+    rethrowAsReadError(err, `${label}[${index}]`, 'slot descriptor');
+  }
   {
     const knownKeys = ['slotId', 'id', 'name', 'index', 'spans', 'blockOffset', 'contentBlockOffset', 'byteOffset', 'byteLength', 'offset', 'offsetSpace', 'start', 'end', 'size', 'region', 'fieldType', 'type', 'fieldName', 'fieldOffset', 'fieldIndex', 'statePatch', 'contentFieldName', 'contentBlockOffset'];
     let keys;
@@ -129,7 +153,7 @@ function parseSlotDescriptor(raw, index, regions, label, seenSpans) {
       if (knownKeys.includes(key)) { recognized = true; break; }
     }
     if (!recognized) {
-      throw new TypeError(label + '[' + index + ']: slot descriptor must be an object, string or byte offset, got unrecognized object');
+      throw ownProbeError(TypeError, label + '[' + index + ']: slot descriptor must be an object, string or byte offset, got unrecognized object');
     }
   }
   const spans = [];
@@ -147,7 +171,13 @@ function parseSlotDescriptor(raw, index, regions, label, seenSpans) {
   }
   if (declaredSpans && !seenSpans.has(declaredSpans)) {
     seenSpans.add(declaredSpans);
-    for (let si = 0; si < declaredSpans.length; si += 1) {
+    let declaredSpansLength;
+    try {
+      declaredSpansLength = declaredSpans.length;
+    } catch (err) {
+      rethrowAsReadError(err, `${label}[${index}] spans`, 'span entry');
+    }
+    for (let si = 0; si < declaredSpansLength; si += 1) {
       let sp;
       try {
         sp = declaredSpans[si];
@@ -180,51 +210,55 @@ function parseSlotDescriptor(raw, index, regions, label, seenSpans) {
         }
         pushSpan(s, e, reg);
       } else {
-        throw new TypeError(`${label}[${index}] spans[${si}]: span entry must be an array or object, got ${describeValue(sp)}`);
+        throw ownProbeError(TypeError, `${label}[${index}] spans[${si}]: span entry must be an array or object, got ${describeValue(sp)}`);
       }
     }
   }
 
-  if (isNonNegInt(raw.blockOffset)) {
-    const region = normalizeRegion(raw.fieldType || raw.type || raw.region);
-    const size = raw.size !== undefined ? raw.size : (TYPE_SIZES[region] || PROBE_STRIDE_BYTES);
-    pushSpan(raw.blockOffset, raw.blockOffset + size, region);
-    if (isNonNegInt(raw.contentBlockOffset)) {
-      pushSpan(raw.contentBlockOffset, raw.contentBlockOffset + 4, 'u32');
-    }
-  } else if (isNonNegInt(raw.start) && isNonNegInt(raw.end)) {
-    pushSpan(raw.start, raw.end, raw.region || raw.type);
-  } else if (isNonNegInt(raw.byteOffset)) {
-    const region = normalizeRegion(raw.region || raw.fieldType || raw.type);
-    const size = raw.byteLength !== undefined
-      ? raw.byteLength
-      : (raw.size !== undefined ? raw.size : (TYPE_SIZES[region] || PROBE_STRIDE_BYTES));
-    pushSpan(raw.byteOffset, raw.byteOffset + size, region);
-  } else if (isNonNegInt(raw.offset)) {
-    const region = normalizeRegion(raw.region || raw.fieldType || raw.type) || 'f32';
-    const size = raw.byteLength !== undefined ? raw.byteLength : (raw.size !== undefined ? raw.size : (TYPE_SIZES[region] || PROBE_STRIDE_BYTES));
-    let regionBase = 0;
-    if (raw.offsetSpace !== 'region' && regions) {
-      let regionInfo;
-      try {
-        regionInfo = regions[region];
-      } catch (err) {
-        rethrowAsReadError(err, label + '[' + index + ']', 'slot descriptor region');
+  try {
+    if (isNonNegInt(raw.blockOffset)) {
+      const region = normalizeRegion(raw.fieldType || raw.type || raw.region);
+      const size = raw.size !== undefined ? raw.size : (TYPE_SIZES[region] || PROBE_STRIDE_BYTES);
+      pushSpan(raw.blockOffset, raw.blockOffset + size, region);
+      if (isNonNegInt(raw.contentBlockOffset)) {
+        pushSpan(raw.contentBlockOffset, raw.contentBlockOffset + 4, 'u32');
       }
-      if (regionInfo) {
-        let infoBase;
+    } else if (isNonNegInt(raw.start) && isNonNegInt(raw.end)) {
+      pushSpan(raw.start, raw.end, raw.region || raw.type);
+    } else if (isNonNegInt(raw.byteOffset)) {
+      const region = normalizeRegion(raw.region || raw.fieldType || raw.type);
+      const size = raw.byteLength !== undefined
+        ? raw.byteLength
+        : (raw.size !== undefined ? raw.size : (TYPE_SIZES[region] || PROBE_STRIDE_BYTES));
+      pushSpan(raw.byteOffset, raw.byteOffset + size, region);
+    } else if (isNonNegInt(raw.offset)) {
+      const region = normalizeRegion(raw.region || raw.fieldType || raw.type) || 'f32';
+      const size = raw.byteLength !== undefined ? raw.byteLength : (raw.size !== undefined ? raw.size : (TYPE_SIZES[region] || PROBE_STRIDE_BYTES));
+      let regionBase = 0;
+      if (raw.offsetSpace !== 'region' && regions) {
+        let regionInfo;
         try {
-          infoBase = regionInfo.base;
+          regionInfo = regions[region];
         } catch (err) {
           rethrowAsReadError(err, label + '[' + index + ']', 'slot descriptor region');
         }
-        regionBase = infoBase || 0;
+        if (regionInfo) {
+          let infoBase;
+          try {
+            infoBase = regionInfo.base;
+          } catch (err) {
+            rethrowAsReadError(err, label + '[' + index + ']', 'slot descriptor region');
+          }
+          regionBase = infoBase || 0;
+        }
       }
+      const base = regionBase;
+      pushSpan(base + raw.offset, base + raw.offset + size, region);
+    } else if (isNonNegInt(raw.index)) {
+      pushSpan(raw.index * PROBE_STRIDE_BYTES, (raw.index + 1) * PROBE_STRIDE_BYTES, 'f32');
     }
-    const base = regionBase;
-    pushSpan(base + raw.offset, base + raw.offset + size, region);
-  } else if (isNonNegInt(raw.index)) {
-    pushSpan(raw.index * PROBE_STRIDE_BYTES, (raw.index + 1) * PROBE_STRIDE_BYTES, 'f32');
+  } catch (err) {
+    rethrowAsReadError(err, `${label}[${index}]`, 'slot descriptor');
   }
 
   return { slotId, spans };
@@ -340,7 +374,7 @@ function buildAtomicTable(entries, offsetBias = 0) {
 function validateRegionsMap(regions, label) {
   if (regions == null) return null;
   if (typeof regions !== 'object') {
-    throw new TypeError(`DirtyProbeLayout: ${label} regions must be an object or null, got ${describeValue(regions)}`);
+    throw ownProbeError(TypeError, `DirtyProbeLayout: ${label} regions must be an object or null, got ${describeValue(regions)}`);
   }
   let regionKeys;
   try {
@@ -357,7 +391,7 @@ function validateRegionsMap(regions, label) {
     }
     if (info == null) continue;
     if (typeof info !== 'object') {
-      throw new TypeError(`DirtyProbeLayout: regions.${key} must be an object or null, got ${describeValue(info)}`);
+      throw ownProbeError(TypeError, `DirtyProbeLayout: regions.${key} must be an object or null, got ${describeValue(info)}`);
     }
     let base;
     let bytes;
@@ -372,16 +406,16 @@ function validateRegionsMap(regions, label) {
       rethrowAsReadError(err, `DirtyProbeLayout regions.${key}`, 'region info');
     }
     if (base !== undefined && !isNonNegInt(base)) {
-      throw new RangeError(`DirtyProbeLayout: regions.${key}.base must be a non-negative integer, got ${describeValue(base)}`);
+      throw ownProbeError(RangeError, `DirtyProbeLayout: regions.${key}.base must be a non-negative integer, got ${describeValue(base)}`);
     }
     if (bytes !== undefined && !isNonNegInt(bytes)) {
-      throw new RangeError(`DirtyProbeLayout: regions.${key}.bytes must be a non-negative integer, got ${describeValue(bytes)}`);
+      throw ownProbeError(RangeError, `DirtyProbeLayout: regions.${key}.bytes must be a non-negative integer, got ${describeValue(bytes)}`);
     }
     if (count !== undefined && !isNonNegInt(count)) {
-      throw new RangeError(`DirtyProbeLayout: regions.${key}.count must be a non-negative integer, got ${describeValue(count)}`);
+      throw ownProbeError(RangeError, `DirtyProbeLayout: regions.${key}.count must be a non-negative integer, got ${describeValue(count)}`);
     }
     if (size !== undefined && !isNonNegInt(size)) {
-      throw new RangeError(`DirtyProbeLayout: regions.${key}.size must be a non-negative integer, got ${describeValue(size)}`);
+      throw ownProbeError(RangeError, `DirtyProbeLayout: regions.${key}.size must be a non-negative integer, got ${describeValue(size)}`);
     }
   }
   return regions;
@@ -415,7 +449,7 @@ function safeLengthOf(value, label) {
   try {
     const len = value.length;
     if (!isNonNegInt(len)) {
-      throw new RangeError(`${label}: length must be a non-negative integer, got ${describeValue(len)}`);
+      throw ownProbeError(RangeError, `${label}: length must be a non-negative integer, got ${describeValue(len)}`);
     }
     return len;
   } catch (err) {
@@ -430,7 +464,8 @@ function isIntegerKindView(view, label) {
     || view instanceof BigInt64Array || view instanceof BigUint64Array) {
     return true;
   }
-  if (view instanceof Float16Array || view instanceof Float32Array || view instanceof Float64Array) {
+  const Float16ArrayCtor = typeof Float16Array !== 'undefined' ? Float16Array : null;
+  if ((Float16ArrayCtor !== null && view instanceof Float16ArrayCtor) || view instanceof Float32Array || view instanceof Float64Array) {
     return false;
   }
   let byteLength;
@@ -476,16 +511,17 @@ function resolveOut(out, fallbackOut, allowOptionsShorthand) {
 }
 
 function assertOutArray(out, label) {
-  if (Array.isArray(out)) return out;
-  throw new TypeError(`${label}: out must be an array, got ${describeValue(out)}`);
-}
-
-function safeOutLength(out, label) {
+  let isArray;
   try {
-    return out.length;
+    isArray = Array.isArray(out);
   } catch (err) {
     return rethrowAsReadError(err, label, 'out');
   }
+  if (!isArray) {
+    throw ownProbeError(TypeError, `${label}: out must be an array, got ${describeValue(out)}`);
+  }
+  safeOutLengthRead(out, label);
+  return out;
 }
 
 function safeTruncateOut(out, label) {
@@ -496,10 +532,34 @@ function safeTruncateOut(out, label) {
   }
 }
 
+function safeOutPush(out, value, label) {
+  try {
+    out.push(value);
+  } catch (err) {
+    return rethrowAsReadError(err, label, 'out');
+  }
+}
+
+function safeOutLengthRead(out, label) {
+  try {
+    return out.length;
+  } catch (err) {
+    return rethrowAsReadError(err, label, 'out');
+  }
+}
+
+function safeOutWriteAt(out, index, value, label) {
+  try {
+    out[index] = value;
+  } catch (err) {
+    return rethrowAsReadError(err, label, 'out');
+  }
+}
+
 function resolvePoolBase(options, label) {
   if (options == null) return 0;
   if (typeof options !== 'object') {
-    throw new TypeError(`${label}: options must be an object, got ${describeValue(options)}`);
+    throw ownProbeError(TypeError, `${label}: options must be an object, got ${describeValue(options)}`);
   }
   let raw;
   let hasPool = false;
@@ -516,7 +576,7 @@ function resolvePoolBase(options, label) {
   }
   if (!hasPool && !hasBase) return 0;
   if (!isNonNegInt(raw)) {
-    throw new RangeError(`${label}: poolByteOffset must be a non-negative integer, got ${describeValue(raw)}`);
+    throw ownProbeError(RangeError, `${label}: poolByteOffset must be a non-negative integer, got ${describeValue(raw)}`);
   }
   return raw;
 }
@@ -524,7 +584,7 @@ function resolvePoolBase(options, label) {
 function resolveOpsPoolBase(options, label) {
   if (options == null) return 0;
   if (typeof options !== 'object') {
-    throw new TypeError(`${label}: options must be an object, got ${describeValue(options)}`);
+    throw ownProbeError(TypeError, `${label}: options must be an object, got ${describeValue(options)}`);
   }
   let raw;
   try {
@@ -536,14 +596,14 @@ function resolveOpsPoolBase(options, label) {
     return rethrowAsReadError(err, label, 'options');
   }
   if (!isNonNegInt(raw)) {
-    throw new RangeError(`${label}: poolByteOffset must be a non-negative integer, got ${describeValue(raw)}`);
+    throw ownProbeError(RangeError, `${label}: poolByteOffset must be a non-negative integer, got ${describeValue(raw)}`);
   }
   return raw;
 }
 
 function readRangeItem(item, label) {
   if (item == null) {
-    throw new RangeError(label + ': invalid range');
+    throw ownProbeError(RangeError, label + ': invalid range');
   }
   if (Array.isArray(item)) {
     let st;
@@ -577,7 +637,7 @@ function readRangeItem(item, label) {
     const en = end !== undefined ? end : (endByte !== undefined ? endByte : to);
     return [st, en];
   }
-  throw new TypeError(label + ': invalid range item');
+  throw ownProbeError(TypeError, label + ': invalid range item');
 }
 
 function readMergeInput(ranges, label, poolByteOffset) {
@@ -585,10 +645,10 @@ function readMergeInput(ranges, label, poolByteOffset) {
   const isView = safeIsView(ranges, label);
   if (isView && !safeIsDataView(ranges)) {
     if (!isIntegerKindView(ranges, label)) {
-      throw new TypeError(label + ': float typed arrays are not valid ranges; pass integer byte offsets');
+      throw ownProbeError(TypeError, label + ': float typed arrays are not valid ranges; pass integer byte offsets');
     }
     const len = safeLengthOf(ranges, label);
-    if ((len & 1) !== 0) throw new RangeError(label + ': flat typed range array length must be even');
+    if ((len & 1) !== 0) throw ownProbeError(RangeError, label + ': flat typed range array length must be even');
     const pairs = [];
     for (let i = 0; i < len; i += 2) {
       let rawS;
@@ -600,7 +660,7 @@ function readMergeInput(ranges, label, poolByteOffset) {
         rethrowAsReadError(err, label, 'range element');
       }
       if (!isNonNegInt(rawS) || !isNonNegInt(rawE) || rawE < rawS) {
-        throw new RangeError(label + ': invalid half-open range [' + describeValue(rawS) + ', ' + describeValue(rawE) + ')');
+        throw ownProbeError(RangeError, label + ': invalid half-open range [' + describeValue(rawS) + ', ' + describeValue(rawE) + ')');
       }
       const a = Math.max(0, rawS - poolByteOffset);
       const b = rawE - poolByteOffset;
@@ -623,7 +683,7 @@ function readMergeInput(ranges, label, poolByteOffset) {
       return rethrowAsReadError(err, label, 'ranges length');
     }
     if (!isNonNegInt(len)) {
-      throw new RangeError(label + ': invalid range');
+      throw ownProbeError(RangeError, label + ': invalid range');
     }
     let flatNumeric = len > 0;
     if (flatNumeric) {
@@ -638,7 +698,7 @@ function readMergeInput(ranges, label, poolByteOffset) {
       }
     }
     if (flatNumeric) {
-      if ((len & 1) !== 0) throw new RangeError(label + ': invalid range');
+      if ((len & 1) !== 0) throw ownProbeError(RangeError, label + ': invalid range');
       for (let i = 0; i < len; i += 2) {
         let rawS;
         let rawE;
@@ -649,7 +709,7 @@ function readMergeInput(ranges, label, poolByteOffset) {
           rethrowAsReadError(err, label, 'range item');
         }
         if (!isNonNegInt(rawS) || !isNonNegInt(rawE) || rawE < rawS) {
-          throw new RangeError(label + ': invalid half-open range [' + describeValue(rawS) + ', ' + describeValue(rawE) + ')');
+          throw ownProbeError(RangeError, label + ': invalid half-open range [' + describeValue(rawS) + ', ' + describeValue(rawE) + ')');
         }
         const a = Math.max(0, rawS - poolByteOffset);
         const b = rawE - poolByteOffset;
@@ -667,7 +727,7 @@ function readMergeInput(ranges, label, poolByteOffset) {
       const se = readRangeItem(item, label);
       const st = se[0];
       const en = se[1];
-      if (!isNonNegInt(st) || !isNonNegInt(en) || en < st) throw new RangeError(label + ': invalid range');
+      if (!isNonNegInt(st) || !isNonNegInt(en) || en < st) throw ownProbeError(RangeError, label + ': invalid range');
       const a = Math.max(0, st - poolByteOffset);
       const b = en - poolByteOffset;
       if (b > a) pairs.push([a, b]);
@@ -681,14 +741,14 @@ function readMergeInput(ranges, label, poolByteOffset) {
     return rethrowAsReadError(err, label, 'ranges');
   }
   if (typeof iterable !== 'function') {
-    throw new TypeError(label + ': ranges must be an array, typed array or iterable of ranges');
+    throw ownProbeError(TypeError, label + ': ranges must be an array, typed array or iterable of ranges');
   }
   try {
     for (const item of ranges) {
       const se = readRangeItem(item, label);
       const st = se[0];
       const en = se[1];
-      if (!isNonNegInt(st) || !isNonNegInt(en) || en < st) throw new RangeError(label + ': invalid range');
+      if (!isNonNegInt(st) || !isNonNegInt(en) || en < st) throw ownProbeError(RangeError, label + ': invalid range');
       const a = Math.max(0, st - poolByteOffset);
       const b = en - poolByteOffset;
       if (b > a) pairs.push([a, b]);
@@ -704,7 +764,7 @@ function readMergeInput(ranges, label, poolByteOffset) {
 export class DirtyProbeLayout {
   constructor(descriptor = {}) {
     if (!descriptor || typeof descriptor !== 'object') {
-      throw new TypeError('DirtyProbeLayout: descriptor must be an object');
+      throw ownProbeError(TypeError, 'DirtyProbeLayout: descriptor must be an object');
     }
     let template;
     let templateId;
@@ -741,12 +801,21 @@ export class DirtyProbeLayout {
     this.templateId = templateId;
     this.regions = validateRegionsMap(regionsRaw, 'descriptor');
     if (!Array.isArray(rawSlots)) {
-      throw new TypeError('DirtyProbeLayout: slots, fields or template.slots array is required');
+      throw ownProbeError(TypeError, 'DirtyProbeLayout: slots, fields or template.slots array is required');
     }
 
     this.coordinateSpace = normalizeCoordinateSpace(coordRaw, 'instance-block');
     this.slotKey = slotKeyRaw || 'index';
-    this.slotCount = rawSlots.length;
+    let slotCountRaw;
+    try {
+      slotCountRaw = rawSlots.length;
+    } catch (err) {
+      rethrowAsReadError(err, 'DirtyProbeLayout slots', 'slot count');
+    }
+    if (!isNonNegInt(slotCountRaw)) {
+      throw ownProbeError(RangeError, `DirtyProbeLayout: slot count must be a non-negative integer, got ${describeValue(slotCountRaw)}`);
+    }
+    this.slotCount = slotCountRaw;
     this.slots = new Array(this.slotCount);
     for (let i = 0; i < this.slotCount; i += 1) {
       let s;
@@ -756,7 +825,7 @@ export class DirtyProbeLayout {
         rethrowAsReadError(err, `DirtyProbeLayout slots[${i}]`, 'slot descriptor');
       }
       if (s == null) {
-        throw new TypeError(`DirtyProbeLayout[${i}]: slot descriptor must be an object, string or byte offset, got ${describeValue(s)}`);
+        throw ownProbeError(TypeError, `DirtyProbeLayout[${i}]: slot descriptor must be an object, string or byte offset, got ${describeValue(s)}`);
       }
       const norm = normalizeSlotDescriptor(s, i, this.regions, 'DirtyProbeLayout');
       let slotName;
@@ -861,7 +930,7 @@ export class DirtyProbeLayout {
   _emitSlot(slotIdx, out) {
     if (this._seen[slotIdx] === this._stamp) return;
     this._seen[slotIdx] = this._stamp;
-    out.push(this.slots[slotIdx].slotId);
+    safeOutPush(out, this.slots[slotIdx].slotId, 'collect out');
     this.stats.emittedSlots += 1;
   }
 
@@ -898,7 +967,7 @@ export class DirtyProbeLayout {
         const slotIdx = slots[j];
         if (seen[slotIdx] !== stamp) {
           seen[slotIdx] = stamp;
-          out.push(this.slots[slotIdx].slotId);
+          safeOutPush(out, this.slots[slotIdx].slotId, 'collectFromSlotOps');
           emitted += 1;
         }
       }
@@ -920,7 +989,7 @@ export class DirtyProbeLayout {
   _readAndMergeRanges(ranges, label, poolByteOffset = 0) {
     if (ranges == null) return 0;
     if (typeof ranges === 'string') {
-      throw new TypeError(label + ': HTML/tree string signatures are forbidden; pass dirtyRanges');
+      throw ownProbeError(TypeError, label + ': HTML/tree string signatures are forbidden; pass dirtyRanges');
     }
     const pairs = readMergeInput(ranges, label, poolByteOffset);
     return this._mergePairsToScratch(pairs);
@@ -973,7 +1042,7 @@ export class DirtyProbeLayout {
   _appendRanges(ranges, table, out, reuseStamp = false, poolByteOffset = 0) {
     assertOutArray(out, 'collectFromDirtyRanges');
     const m = this._readAndMergeRanges(ranges, 'collectFromDirtyRanges', poolByteOffset);
-    if (m === 0) { out.length = 0; return out; }
+    if (m === 0) { safeTruncateOut(out, 'collectFromDirtyRanges'); return out; }
     if (!reuseStamp) this._nextStamp();
     return this._appendMergedRanges(table, out, m, reuseStamp);
   }
@@ -1034,9 +1103,16 @@ export class DirtyProbeLayout {
         }
       }
     }
-    const baseLen = reuseStamp ? out.length : 0;
-    for (let k = 0; k < w; k += 1) out[baseLen + k] = scratch[k];
-    out.length = baseLen + w;
+    let baseLen = 0;
+    if (reuseStamp) {
+      baseLen = safeOutLengthRead(out, 'collect out');
+    }
+    for (let k = 0; k < w; k += 1) safeOutWriteAt(out, baseLen + k, scratch[k], 'collect out');
+    try {
+      out.length = baseLen + w;
+    } catch (err) {
+      rethrowAsReadError(err, 'collect out', 'out');
+    }
     this.stats.binarySearchSteps += steps;
     this.stats.strideVisits += visits;
     this.stats.emittedSlots += emitted;
@@ -1072,7 +1148,7 @@ export class DirtyProbeLayout {
         rethrowAsReadError(err, 'collectFromDirtyRanges ranges', 'ranges length');
       }
       if (len === 0) return resolvedOut;
-      if (!isNonNegInt(len)) throw new RangeError('collectFromDirtyRanges: invalid range');
+      if (!isNonNegInt(len)) throw ownProbeError(RangeError, 'collectFromDirtyRanges: invalid range');
     } else if (safeIsView(dirtyRanges, 'collectFromDirtyRanges ranges')) {
       if (safeLengthOf(dirtyRanges, 'collectFromDirtyRanges ranges') === 0) return resolvedOut;
     }
@@ -1140,11 +1216,11 @@ export class DirtyProbeLayout {
     safeTruncateOut(target, 'collectFromSlotIndices');
     if (slotIndices == null) return target;
     if (typeof slotIndices === 'string') {
-      throw new TypeError('collectFromSlotIndices: expected an iterable of slot indices');
+      throw ownProbeError(TypeError, 'collectFromSlotIndices: expected an iterable of slot indices');
     }
     const iterator = iteratorMethodOf(slotIndices, 'collectFromSlotIndices input');
     if (typeof iterator !== 'function') {
-      throw new TypeError('collectFromSlotIndices: expected an iterable of slot indices');
+      throw ownProbeError(TypeError, 'collectFromSlotIndices: expected an iterable of slot indices');
     }
     return this._appendSlotIndicesOnly(slotIndices, target);
   }
@@ -1161,7 +1237,7 @@ export class DirtyProbeLayout {
     assertOutArray(resolvedOut, 'collectFromSlotOps');
     const opts = resolvedOptions || {};
     if (typeof opts !== 'object') {
-      throw new TypeError('collectFromSlotOps: options must be an object, got ' + describeValue(opts));
+      throw ownProbeError(TypeError, 'collectFromSlotOps: options must be an object, got ' + describeValue(opts));
     }
     let optSpaceRaw;
     try {
@@ -1178,7 +1254,7 @@ export class DirtyProbeLayout {
     safeTruncateOut(resolvedOut, 'collectFromSlotOps');
     if (ops == null) return resolvedOut;
     if (typeof ops === 'string') {
-      throw new TypeError('collectFromSlotOps: expected an iterable of slot ops');
+      throw ownProbeError(TypeError, 'collectFromSlotOps: expected an iterable of slot ops');
     }
     let opsIsArray;
     try {
@@ -1221,16 +1297,23 @@ export class DirtyProbeLayout {
         const perBatch = [];
         for (const batch of batchesVal) {
           this.collectFromSlotOps(batch, perBatch, opts);
-          for (let j = 0; j < perBatch.length; j += 1) resolvedOut.push(perBatch[j]);
+          for (let j = 0; j < perBatch.length; j += 1) safeOutPush(resolvedOut, perBatch[j], 'collectFromSlotOps');
           perBatch.length = 0;
         }
         const unique = [];
         const seenIds = new Set();
-        for (let i = 0; i < resolvedOut.length; i += 1) {
-          if (!seenIds.has(resolvedOut[i])) { seenIds.add(resolvedOut[i]); unique.push(resolvedOut[i]); }
+        const collectedLen = safeOutLengthRead(resolvedOut, 'collectFromSlotOps');
+        for (let i = 0; i < collectedLen; i += 1) {
+          let item;
+          try {
+            item = resolvedOut[i];
+          } catch (err) {
+            rethrowAsReadError(err, 'collectFromSlotOps', 'out');
+          }
+          if (!seenIds.has(item)) { seenIds.add(item); unique.push(item); }
         }
-        resolvedOut.length = 0;
-        for (let i = 0; i < unique.length; i += 1) resolvedOut.push(unique[i]);
+        safeTruncateOut(resolvedOut, 'collectFromSlotOps');
+        for (let i = 0; i < unique.length; i += 1) safeOutPush(resolvedOut, unique[i], 'collectFromSlotOps');
         return resolvedOut;
       }
       if (innerOpsFound) {
@@ -1238,7 +1321,7 @@ export class DirtyProbeLayout {
         const innerSpace = envelopeSpace || space;
         const resolvedPoolBase = envelopeHasPool ? envelopePool : batchBase;
         if (!isNonNegInt(resolvedPoolBase)) {
-          throw new RangeError('collectFromSlotOps: poolByteOffset must be a non-negative integer, got ' + describeValue(resolvedPoolBase));
+          throw ownProbeError(RangeError, 'collectFromSlotOps: poolByteOffset must be a non-negative integer, got ' + describeValue(resolvedPoolBase));
         }
         return this.collectFromSlotOps(innerOpsVal, resolvedOut, Object.assign({}, opts, {
           poolByteOffset: resolvedPoolBase,
@@ -1249,7 +1332,7 @@ export class DirtyProbeLayout {
     }
     const iterator = iteratorMethodOf(ops, 'collectFromSlotOps ops');
     if (typeof iterator !== 'function') {
-      throw new TypeError('collectFromSlotOps: expected an iterable of slot ops');
+      throw ownProbeError(TypeError, 'collectFromSlotOps: expected an iterable of slot ops');
     }
     if (opsIsArray) {
       let opsLength;
@@ -1294,7 +1377,7 @@ export class DirtyProbeLayout {
               }
               tmp.length = 0;
             }
-            for (let i = 0; i < unique.length; i += 1) resolvedOut.push(unique[i]);
+            for (let i = 0; i < unique.length; i += 1) safeOutPush(resolvedOut, unique[i], 'collectFromSlotOps');
             this.stats.probes += 1;
             return resolvedOut;
           }
@@ -1351,7 +1434,7 @@ export class DirtyProbeLayout {
             table = second;
           } else {
             if (second !== undefined && second !== null && !isNonNegInt(second)) {
-              throw new RangeError('collectFromSlotOps: patch base must be a non-negative integer, got ' + describeValue(second));
+              throw ownProbeError(RangeError, 'collectFromSlotOps: patch base must be a non-negative integer, got ' + describeValue(second));
             }
             base = (second || 0) + base;
             table = third;
@@ -1375,7 +1458,7 @@ export class DirtyProbeLayout {
           }
           table = patchTable || patchTableAlt || tableAlt || patchSingle || [];
           if (opBaseRaw !== undefined && opBaseRaw !== null && !isNonNegInt(opBaseRaw)) {
-            throw new RangeError('collectFromSlotOps: patch base must be a non-negative integer, got ' + describeValue(opBaseRaw));
+            throw ownProbeError(RangeError, 'collectFromSlotOps: patch base must be a non-negative integer, got ' + describeValue(opBaseRaw));
           }
           base = (opBaseRaw || 0) + base;
         }
@@ -1472,7 +1555,7 @@ export class DirtyProbeLayout {
     assertOutArray(target, 'collectChangedSlots');
     if (input == null) { safeTruncateOut(target, 'collectChangedSlots'); return target; }
     if (typeof input === 'string') {
-      throw new TypeError('collectChangedSlots: HTML/tree string signatures are forbidden; pass dirtyRanges');
+      throw ownProbeError(TypeError, 'collectChangedSlots: HTML/tree string signatures are forbidden; pass dirtyRanges');
     }
     let inputIsArray = false;
     try {
@@ -1489,7 +1572,7 @@ export class DirtyProbeLayout {
         rethrowAsReadError(err, 'collectChangedSlots input', 'input length');
       }
       if (len === 0) return target;
-      if (!isNonNegInt(len)) throw new RangeError('collectChangedSlots: invalid range');
+      if (!isNonNegInt(len)) throw ownProbeError(RangeError, 'collectChangedSlots: invalid range');
       let first;
       try {
         first = input[0];
@@ -1567,7 +1650,7 @@ export class DirtyProbeLayout {
       if (keys !== undefined) return this.collectFromSlotIndices(keys, target);
       if (opsVal !== undefined) return this.collectFromSlotOps(opsVal, target, optionsVal);
     }
-    throw new TypeError('collectChangedSlots: unsupported input shape');
+    throw ownProbeError(TypeError, 'collectChangedSlots: unsupported input shape');
   }
   _appendSlotIndicesOnly(iterable, out) {
     assertOutArray(out, 'collectFromSlotIndices');
@@ -1601,10 +1684,10 @@ export class DirtyProbeLayout {
         rethrowAsReadError(err, 'collectFromSlotIndices input', 'slot indices length');
       }
       if (!isNonNegInt(len)) {
-        throw new RangeError('collectFromSlotIndices: invalid slot index');
+        throw ownProbeError(RangeError, 'collectFromSlotIndices: invalid slot index');
       }
       if (iterableIsView && !isIntegerKindView(iterable, 'collectFromSlotIndices input')) {
-        throw new TypeError('collectFromSlotIndices: float typed arrays are not valid slot indices; pass integer indices');
+        throw ownProbeError(TypeError, 'collectFromSlotIndices: float typed arrays are not valid slot indices; pass integer indices');
       }
       if (iterableIsArray) {
         const map = this._slotIdToIndex;
@@ -1622,7 +1705,7 @@ export class DirtyProbeLayout {
           } else if (map.has(item)) {
             emitIndex(map.get(item));
           } else {
-            throw new RangeError('Slot index out of range [0, ' + maxIdx + '): ' + describeValue(item));
+            throw ownProbeError(RangeError, 'Slot index out of range [0, ' + maxIdx + '): ' + describeValue(item));
           }
         }
       } else {
@@ -1636,7 +1719,7 @@ export class DirtyProbeLayout {
         if (Number.isInteger(item) && item >= 0 && item < maxIdx) {
           emitIndex(item);
         } else {
-          throw new RangeError('Slot index out of range [0, ' + maxIdx + '): ' + describeValue(item));
+          throw ownProbeError(RangeError, 'Slot index out of range [0, ' + maxIdx + '): ' + describeValue(item));
         }
       }
       }
@@ -1649,7 +1732,7 @@ export class DirtyProbeLayout {
         rethrowAsReadError(err, 'collectFromSlotIndices input', 'slot indices');
       }
       if (typeof iterator !== 'function') {
-        throw new TypeError('collectFromSlotIndices: expected an iterable of slot indices');
+        throw ownProbeError(TypeError, 'collectFromSlotIndices: expected an iterable of slot indices');
       }
       try {
         for (const item of iterable) {
@@ -1660,7 +1743,7 @@ export class DirtyProbeLayout {
           } else if (map.has(item)) {
             emitIndex(map.get(item));
           } else {
-            throw new RangeError('Slot index out of range [0, ' + maxIdx + '): ' + describeValue(item));
+            throw ownProbeError(RangeError, 'Slot index out of range [0, ' + maxIdx + '): ' + describeValue(item));
           }
         }
       } catch (err) {
@@ -1681,7 +1764,7 @@ export class DirtyProbeLayout {
   }
   getSlotId(slotIndex) {
     assertNonNegInt(slotIndex, 'getSlotId');
-    if (slotIndex >= this.slotCount) throw new RangeError('getSlotId: slotIndex ' + slotIndex + ' out of range');
+    if (slotIndex >= this.slotCount) throw ownProbeError(RangeError, 'getSlotId: slotIndex ' + slotIndex + ' out of range');
     return this.slots[slotIndex].slotId;
   }
 }
@@ -1693,7 +1776,7 @@ export function createDirtyProbeLayout(descriptor) {
 export class ComponentProbeTracker {
   constructor(options = {}) {
     if (!options || typeof options !== 'object') {
-      throw new TypeError('ComponentProbeTracker: options must be an object');
+      throw ownProbeError(TypeError, 'ComponentProbeTracker: options must be an object');
     }
     let layout = null;
     let layoutInput;
@@ -1721,44 +1804,57 @@ export class ComponentProbeTracker {
       rethrowAsReadError(err, 'ComponentProbeTracker', 'options');
     }
     layout = layoutInput || null;
-    if (layout !== null && layout !== undefined && (typeof layout !== 'object' || typeof layout.collectChangedSlots !== 'function')) {
-      throw new TypeError('ComponentProbeTracker: layout must be a DirtyProbeLayout or layout-like object with collectChangedSlots');
-    }
-    if (!layout && templateInput) layout = new DirtyProbeLayout({ template: templateInput });
-    if (!layout && descriptorInput) layout = new DirtyProbeLayout(descriptorInput);
-    if (!layout) {
-      let slotsIsArray = false;
-      let fieldsIsArray = false;
+    if (layout !== null && layout !== undefined) {
+      let collectChangedSlotsFn = null;
       try {
-        slotsIsArray = Array.isArray(slotsInput);
-        fieldsIsArray = Array.isArray(fieldsInput);
+        collectChangedSlotsFn = typeof layout === 'object' ? layout.collectChangedSlots : null;
       } catch (err) {
-        rethrowAsReadError(err, 'ComponentProbeTracker options', 'options');
+        rethrowAsReadError(err, 'ComponentProbeTracker', 'layout');
       }
-      if (slotsIsArray || fieldsIsArray) {
-        layout = new DirtyProbeLayout({
-          slots: slotsInput,
-          fields: fieldsInput,
-          regions: regionsInput,
-          coordinateSpace: coordinateSpaceInput,
-        });
+      if (typeof layout !== 'object' || typeof collectChangedSlotsFn !== 'function') {
+        throw ownProbeError(TypeError, 'ComponentProbeTracker: layout must be a DirtyProbeLayout or layout-like object with collectChangedSlots');
       }
+    }
+    try {
+      if (!layout && templateInput) layout = new DirtyProbeLayout({ template: templateInput });
+      if (!layout && descriptorInput) layout = new DirtyProbeLayout(descriptorInput);
+      if (!layout) {
+        let slotsIsArray = false;
+        let fieldsIsArray = false;
+        try {
+          slotsIsArray = Array.isArray(slotsInput);
+          fieldsIsArray = Array.isArray(fieldsInput);
+        } catch (err) {
+          rethrowAsReadError(err, 'ComponentProbeTracker options', 'options');
+        }
+        if (slotsIsArray || fieldsIsArray) {
+          layout = new DirtyProbeLayout({
+            slots: slotsInput,
+            fields: fieldsInput,
+            regions: regionsInput,
+            coordinateSpace: coordinateSpaceInput,
+          });
+        }
+      }
+    } catch (err) {
+      if (isOwnProbeError(err)) throw err;
+      rethrowAsReadError(err, 'ComponentProbeTracker', 'layout');
     }
     this.layout = layout;
 
     const ringSize = ringSizeInput === undefined ? DEFAULT_RING_SIZE : ringSizeInput;
     if (!Number.isInteger(ringSize) || ringSize < 6) {
-      throw new RangeError(`ComponentProbeTracker: ringSize must be an integer >= 6, got ${describeValue(ringSize)}`);
+      throw ownProbeError(RangeError, `ComponentProbeTracker: ringSize must be an integer >= 6, got ${describeValue(ringSize)}`);
     }
     this.ringSize = ringSize;
 
     const windowMs = windowMsInput === undefined ? DEFAULT_PROBE_WINDOW_MS : windowMsInput;
     const maxL3PerWindow = maxL3Input === undefined ? DEFAULT_PROBE_MAX_L3 : maxL3Input;
     if (typeof windowMs !== 'number' || !Number.isFinite(windowMs) || windowMs <= 0) {
-      throw new RangeError(`ComponentProbeTracker: windowMs must be a positive finite number, got ${describeValue(windowMs)}`);
+      throw ownProbeError(RangeError, `ComponentProbeTracker: windowMs must be a positive finite number, got ${describeValue(windowMs)}`);
     }
     if (!Number.isInteger(maxL3PerWindow) || maxL3PerWindow < 0 || maxL3PerWindow >= ringSize) {
-      throw new RangeError(`ComponentProbeTracker: maxL3PerWindow must be an integer in [0, ${ringSize - 1}]`);
+      throw ownProbeError(RangeError, `ComponentProbeTracker: maxL3PerWindow must be an integer in [0, ${ringSize - 1}]`);
     }
     this.windowMs = windowMs;
     this.maxL3PerWindow = maxL3PerWindow;
@@ -1775,7 +1871,7 @@ export class ComponentProbeTracker {
 
   recordL3Fallback(nowMs) {
     if (typeof nowMs !== 'number' || !Number.isFinite(nowMs)) {
-      throw new TypeError(`ComponentProbeTracker.recordL3Fallback: nowMs must be a finite number, got ${describeValue(nowMs)}`);
+      throw ownProbeError(TypeError, `ComponentProbeTracker.recordL3Fallback: nowMs must be a finite number, got ${describeValue(nowMs)}`);
     }
     this.l3FallbackCount += 1;
     if (!this.pinnedToL3) {
@@ -1796,7 +1892,7 @@ export class ComponentProbeTracker {
 
   countInWindow(nowMs) {
     if (typeof nowMs !== 'number' || !Number.isFinite(nowMs)) {
-      throw new TypeError(`ComponentProbeTracker.countInWindow: nowMs must be a finite number, got ${describeValue(nowMs)}`);
+      throw ownProbeError(TypeError, `ComponentProbeTracker.countInWindow: nowMs must be a finite number, got ${describeValue(nowMs)}`);
     }
     let count = 0;
     const ts = this.timestamps;
@@ -1870,7 +1966,7 @@ export class ComponentProbeTracker {
         rethrowAsReadError(err, 'ComponentProbeTracker.probe out', 'out');
       }
       if (!outIsArray) {
-        throw new TypeError('ComponentProbeTracker.probe: out must be an array, got ' + describeValue(out));
+        throw ownProbeError(TypeError, 'ComponentProbeTracker.probe: out must be an array, got ' + describeValue(out));
       }
       target = out;
     }
@@ -1880,7 +1976,7 @@ export class ComponentProbeTracker {
       return target;
     }
     if (typeof input === 'string') {
-      throw new TypeError('ComponentProbeTracker.probe: string/HTML signatures are forbidden');
+      throw ownProbeError(TypeError, 'ComponentProbeTracker.probe: string/HTML signatures are forbidden');
     }
     let inputIsArray = false;
     try {
@@ -1961,10 +2057,16 @@ export class ComponentProbeTracker {
         if (isOwnProbeError(err)) throw err;
         rethrowAsReadError(err, 'ComponentProbeTracker.probe', 'layout probe');
       }
-      if (!Array.isArray(list)) {
-        throw new TypeError('ComponentProbeTracker.probe: layout.collectChangedSlots must return an array');
+      let listIsArray = false;
+      try {
+        listIsArray = Array.isArray(list);
+      } catch (err) {
+        rethrowAsReadError(err, 'ComponentProbeTracker.probe', 'layout probe');
       }
-      this.changedSlotVisitCount += list.length;
+      if (!listIsArray) {
+        throw ownProbeError(TypeError, 'ComponentProbeTracker.probe: layout.collectChangedSlots must return an array');
+      }
+      this.changedSlotVisitCount += safeOutLengthRead(list, 'ComponentProbeTracker.probe');
       return list;
     }
 
@@ -2003,7 +2105,7 @@ export class ComponentProbeTracker {
       }
     }
     if (src == null) {
-      this.changedSlotVisitCount += listTarget.length;
+      this.changedSlotVisitCount += safeOutLengthRead(listTarget, 'ComponentProbeTracker.probe');
       return listTarget;
     }
     let srcIterator = null;
@@ -2015,15 +2117,15 @@ export class ComponentProbeTracker {
       }
     }
     if (typeof srcIterator !== 'function') {
-      throw new TypeError('ComponentProbeTracker.probe: expected an iterable of changed slots');
+      throw ownProbeError(TypeError, 'ComponentProbeTracker.probe: expected an iterable of changed slots');
     }
     try {
-      for (const item of src) listTarget.push(item);
+      for (const item of src) safeOutPush(listTarget, item, 'ComponentProbeTracker.probe');
     } catch (err) {
       if (isOwnProbeError(err)) throw err;
       rethrowAsReadError(err, 'ComponentProbeTracker.probe input', 'input');
     }
-    this.changedSlotVisitCount += listTarget.length;
+    this.changedSlotVisitCount += safeOutLengthRead(listTarget, 'ComponentProbeTracker.probe');
     return listTarget;
   }
 }

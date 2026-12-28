@@ -194,6 +194,46 @@ test('tracker constructor validates an injected layout shape', () => {
   assert.deepEqual(real.probe([[0, 4]]), ['a']);
 });
 
+test('review round-1 P2 regressions: Float16Array absence, throwing length proxies, prefix-spoofed errors', () => {
+  const lengthThrowingProxy = (error) => new Proxy([], {
+    get(target, prop, receiver) {
+      if (prop === 'length') throw error;
+      return Reflect.get(target, prop, receiver);
+    },
+  });
+  // (P2-1) Float16Array only exists on Node >= 22; the declared floor is Node 20.
+  // Deleting the global must not turn the float-rejection paths into a raw
+  // ReferenceError, and integer views must keep working.
+  const savedFloat16 = globalThis.Float16Array;
+  delete globalThis.Float16Array;
+  try {
+    assert.equal(typeof globalThis.Float16Array, 'undefined');
+    assertProbeError(() => makeLayout().collectFromDirtyRanges(new Float64Array([0, 4])), /float typed arrays/);
+    assertProbeError(() => makeLayout().collectFromSlotIndices(new Float64Array([0])), /float typed arrays/);
+    assert.deepEqual(makeLayout().collectFromSlotIndices(new Uint32Array([0])), ['a']);
+    assert.deepEqual(makeLayout().collectFromDirtyRanges(new Int32Array([0, 4])), ['a']);
+  } finally {
+    if (savedFloat16) globalThis.Float16Array = savedFloat16;
+  }
+  // (P2-2a) Constructor slotCount read of a length-throwing array proxy.
+  assertProbeError(() => createDirtyProbeLayout({ slots: lengthThrowingProxy(new Error('BOOM')) }), /slot count could not be read/);
+  assertProbeError(() => createDirtyProbeLayout({ slots: lengthThrowingProxy(new RangeError('collectFromDirtyRanges: BOOM')) }), /slot count could not be read/);
+  // (P2-2b) Tracker layout construction through the same proxy.
+  assertProbeError(() => createComponentProbeTracker({ slots: lengthThrowingProxy(new Error('BOOM')) }), /slot count could not be read/);
+  // (P2-2c) Out buffers whose length get throws, across the collect entry points.
+  assertProbeError(() => makeLayout().collectFromDirtyRanges([[0, 4]], lengthThrowingProxy(new Error('BOOM'))), /out could not be read/);
+  assertProbeError(() => makeLayout().collectFromSlotIndices([0], lengthThrowingProxy(new Error('BOOM'))), /out could not be read/);
+  assertProbeError(() => makeLayout().collectChangedSlots([0], lengthThrowingProxy(new Error('BOOM'))), /out could not be read/);
+  assertProbeError(() => makeLayout().collectFromSlotOps([[1, 0, 1]], lengthThrowingProxy(new Error('BOOM'))), /out could not be read/);
+  // Prefix spoofing: a hostile getter that mimics an own probe error message
+  // must be wrapped, never rethrown verbatim.
+  const spoofedOps = { get ops() { throw new Error('collectFromSlotOps: BOOM'); } };
+  const spoofedError = assertProbeError(() => makeLayout().collectFromSlotOps(spoofedOps, []), /could not be read/);
+  assert.notEqual(spoofedError.message, 'collectFromSlotOps: BOOM');
+  const spoofedType = { get changedSlotIndices() { throw new TypeError('collectFromSlotOps: BOOM'); } };
+  assertProbeError(() => createComponentProbeTracker({ layout: makeLayout() }).probe(spoofedType), /could not be read/);
+});
+
 test('probe() without a layout rejects non-iterable and sparse inputs honestly', () => {
   const tracker = createComponentProbeTracker();
   assert.deepEqual(tracker.probe([]), EMPTY_PROBE_RESULT);
