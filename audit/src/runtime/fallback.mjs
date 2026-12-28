@@ -38,25 +38,126 @@ function countInWindow(state, now) {
   return count;
 }
 
+function describeValue(value) {
+  try {
+    const type = typeof value;
+    if (type === 'number') return Number.isFinite(value) ? String(value) : String(value);
+    if (type === 'bigint') return `${value}n`;
+    if (type === 'symbol') return value.toString();
+    if (value === null) return 'null';
+    if (type === 'string') return JSON.stringify(value);
+    if (type === 'boolean' || type === 'undefined') return String(value);
+    if (Array.isArray(value)) return 'array';
+    return type;
+  } catch {
+    return 'unknown';
+  }
+}
+
+function describeError(err) {
+  try {
+    if (err && typeof err.message === 'string') return err.message;
+    return String(err);
+  } catch {
+    return 'unknown error';
+  }
+}
+
+const REQUIRED_TIER_COUNTERS = ['l1', 'l2', 'l3', 'pinnedComponents', 'circuitOpened'];
+
+function readOptionsField(options, field) {
+  try {
+    return options[field];
+  } catch (err) {
+    throw new TypeError(`TierController: options.${field} could not be read: ${describeError(err)}`);
+  }
+}
+
+function validateMetrics(metrics) {
+  if (!metrics || (typeof metrics !== 'object' && typeof metrics !== 'function')) {
+    throw new TypeError('TierController: metrics from createMetrics() is required');
+  }
+  let recordFallback;
+  try {
+    recordFallback = metrics.recordFallback;
+  } catch (err) {
+    throw new TypeError(`TierController: metrics.recordFallback could not be read: ${describeError(err)}`);
+  }
+  if (typeof recordFallback !== 'function') {
+    throw new TypeError('TierController: metrics from createMetrics() is required');
+  }
+  let tierCounts;
+  try {
+    tierCounts = metrics.tierCounts;
+  } catch (err) {
+    throw new TypeError(`TierController: metrics.tierCounts could not be read: ${describeError(err)}`);
+  }
+  if (!tierCounts || typeof tierCounts !== 'object') {
+    throw new TypeError('TierController: metrics from createMetrics() is required');
+  }
+  for (const key of REQUIRED_TIER_COUNTERS) {
+    let value;
+    try {
+      value = tierCounts[key];
+    } catch (err) {
+      throw new TypeError(`TierController: metrics.tierCounts.${key} could not be read: ${describeError(err)}`);
+    }
+    if (!Number.isInteger(value) || value < 0) {
+      throw new TypeError(
+        `TierController: metrics.tierCounts.${key} must be a non-negative integer, got ${describeValue(value)}`,
+      );
+    }
+    // Frozen / accessor-only counters cannot be incremented later; reject
+    // them now instead of failing obscurely on the first recordTier call.
+    let descriptor;
+    try {
+      descriptor = Object.getOwnPropertyDescriptor(tierCounts, key);
+    } catch (err) {
+      throw new TypeError(`TierController: metrics.tierCounts.${key} could not be inspected: ${describeError(err)}`);
+    }
+    if (!descriptor || descriptor.writable !== true) {
+      throw new TypeError(`TierController: metrics.tierCounts.${key} must be writable`);
+    }
+  }
+}
+
 function assertTier(tier) {
   if (tier !== 1 && tier !== 2 && tier !== 3) {
-    throw new RangeError(`TierController: tier must be 1, 2 or 3, got ${tier}`);
+    throw new RangeError(`TierController: tier must be 1, 2 or 3, got ${describeValue(tier)}`);
   }
 }
 
 function assertReasonCode(code) {
   if (!Number.isInteger(code) || code < 0 || code >= FALLBACK_REASON_COUNT) {
-    throw new RangeError(`TierController: reasonCode must be an integer in [0, ${FALLBACK_REASON_COUNT - 1}], got ${code}`);
+    throw new RangeError(`TierController: reasonCode must be an integer in [0, ${FALLBACK_REASON_COUNT - 1}], got ${describeValue(code)}`);
   }
+}
+
+function readStateNow(clock) {
+  try {
+    const now = clock();
+    if (typeof now !== 'number' || !Number.isFinite(now)) return NaN;
+    return now;
+  } catch {
+    return NaN;
+  }
+}
+
+function metricsError(err) {
+  return new TypeError(`TierController: metrics recording failed: ${describeError(err)}`);
 }
 
 export class TierController {
   constructor(options = {}) {
-    const { clock = defaultClock, metrics } = options;
-    if (typeof clock !== 'function') throw new TypeError('TierController: clock must be a function');
-    if (!metrics || typeof metrics.recordFallback !== 'function' || !metrics.tierCounts) {
-      throw new TypeError('TierController: metrics from createMetrics() is required');
+    if (options === null || (typeof options !== 'object' && typeof options !== 'function')) {
+      throw new TypeError('TierController: options must be an object');
     }
+    const clock = readOptionsField(options, 'clock') === undefined
+      ? defaultClock
+      : readOptionsField(options, 'clock');
+    const metrics = readOptionsField(options, 'metrics');
+    if (typeof clock !== 'function') throw new TypeError('TierController: clock must be a function');
+    validateMetrics(metrics);
     this.clock = clock;
     this.metrics = metrics;
     this._states = new Map();
@@ -64,9 +165,13 @@ export class TierController {
 
   _key(handleOrId) {
     let slotId;
-    if (handleOrId && typeof handleOrId === 'object') slotId = handleOrId.slotId;
-    else slotId = handleOrId;
-    if (!Number.isInteger(slotId) || slotId <= 0) {
+    let readOk = true;
+    try {
+      slotId = (handleOrId && typeof handleOrId === 'object') ? handleOrId.slotId : handleOrId;
+    } catch {
+      readOk = false;
+    }
+    if (!readOk || !Number.isInteger(slotId) || slotId <= 0) {
       throw new TypeError('TierController: expected an instance handle with a positive slotId');
     }
     return slotId;
@@ -100,7 +205,7 @@ export class TierController {
   getState(handle) {
     const state = this._states.get(this._key(handle));
     if (!state) return null;
-    const now = this.clock();
+    const now = readStateNow(this.clock);
     return {
       currentTier: state.currentTier,
       pinned: state.pinned,
@@ -108,7 +213,7 @@ export class TierController {
       pinnedAt: state.pinnedAt,
       l3FallbackCount: state.l3FallbackCount,
       l3ReasonCounts: Array.from(state.l3ReasonCounts),
-      l3EventsInWindow: countInWindow(state, now),
+      l3EventsInWindow: Number.isFinite(now) ? countInWindow(state, now) : 0,
       blockedAttempts: state.blockedAttempts,
     };
   }
@@ -116,29 +221,78 @@ export class TierController {
   recordTier(handle, tier, reasonCode = 0) {
     assertTier(tier);
     assertReasonCode(reasonCode);
-    const now = this.clock();
-    if (typeof now !== 'number' || !Number.isFinite(now)) {
-      throw new TypeError(`TierController: clock must return a finite number, got ${String(now)}`);
+    const key = this._key(handle);
+    let now;
+    try {
+      now = this.clock();
+    } catch (err) {
+      throw new TypeError(`TierController: clock must return a finite number, got ${describeValue(now)} (${describeError(err)})`);
     }
-    const state = this._ensure(handle);
+    if (typeof now !== 'number' || !Number.isFinite(now)) {
+      throw new TypeError(`TierController: clock must return a finite number, got ${describeValue(now)}`);
+    }
+    let state = this._states.get(key);
+    const created = !state;
+    if (created) {
+      state = createTierState();
+    }
     const previous = state.currentTier;
-    if (tier === 1) this.metrics.tierCounts.l1 += 1;
-    else if (tier === 2) this.metrics.tierCounts.l2 += 1;
-    else this.metrics.tierCounts.l3 += 1;
-    if (previous !== tier) {
-      const transitionKey = `l${previous}ToL${tier}`;
-      if (this.metrics.tierCounts[transitionKey] !== undefined) {
-        this.metrics.tierCounts[transitionKey] += 1;
+    const tierCounts = this.metrics.tierCounts;
+    const tierKey = tier === 1 ? 'l1' : tier === 2 ? 'l2' : 'l3';
+    const transitionKey = previous !== tier ? `l${previous}ToL${tier}` : null;
+    let tierCountBefore;
+    let transitionBefore;
+    let hasTransitionBefore = false;
+    try {
+      if (tierCounts === null || typeof tierCounts !== 'object') throw new Error('metrics.tierCounts is missing');
+      tierCountBefore = tierCounts[tierKey];
+      if (transitionKey !== null) {
+        const existing = tierCounts[transitionKey];
+        if (existing !== undefined) {
+          hasTransitionBefore = true;
+          transitionBefore = existing;
+          tierCounts[transitionKey] = existing + 1;
+        }
       }
+      tierCounts[tierKey] = tierCountBefore + 1;
+    } catch (err) {
+      try {
+        if (tierCounts && typeof tierCounts === 'object') {
+          if (tierCountBefore !== undefined) tierCounts[tierKey] = tierCountBefore;
+          if (hasTransitionBefore && transitionKey !== null) tierCounts[transitionKey] = transitionBefore;
+        }
+      } catch { /* best-effort rollback */ }
+      if (created) {
+        // State was never stored, so nothing to roll back.
+      }
+      throw metricsError(err);
+    }
+    if (created) this._states.set(key, state);
+    if (previous !== tier) {
+      // Transition counter was already applied above only when it existed;
+      // mirror the original no-op for unknown transition keys. The counter
+      // increment itself is not repeated here.
       state.currentTier = tier;
     }
     if (tier === 2) {
-      if (reasonCode > 0) this.metrics.recordFallback(reasonCode);
+      if (reasonCode > 0) {
+        try {
+          this.metrics.recordFallback(reasonCode);
+        } catch (err) {
+          this._rollbackTierWrite(state, tierKey, tierCountBefore, transitionKey, transitionBefore, hasTransitionBefore, previous, created, key);
+          throw metricsError(err);
+        }
+      }
       return { tier: 2, reasonCode, pinnedL3: state.pinned, circuitOpened: false };
     }
     if (tier === 3) {
       const effectiveReason = reasonCode === 0 ? FALLBACK_REASON_CODES.OTHER : reasonCode;
-      this.metrics.recordFallback(effectiveReason);
+      try {
+        this.metrics.recordFallback(effectiveReason);
+      } catch (err) {
+        this._rollbackTierWrite(state, tierKey, tierCountBefore, transitionKey, transitionBefore, hasTransitionBefore, previous, created, key);
+        throw metricsError(err);
+      }
       state.l3FallbackCount += 1;
       state.l3ReasonCounts[effectiveReason] += 1;
       state.timestamps[state.ringPtr] = now;
@@ -148,8 +302,13 @@ export class TierController {
       if (eventsInWindow > L3_PIN_THRESHOLD && !state.pinned) {
         state.pinned = true;
         state.pinnedAt = now;
-        this.metrics.tierCounts.circuitOpened += 1;
-        this.metrics.tierCounts.pinnedComponents += 1;
+        try {
+          this.metrics.tierCounts.circuitOpened += 1;
+          this.metrics.tierCounts.pinnedComponents += 1;
+        } catch (err) {
+          this._rollbackTierWrite(state, tierKey, tierCountBefore, transitionKey, transitionBefore, hasTransitionBefore, previous, created, key, true);
+          throw metricsError(err);
+        }
         circuitOpened = true;
       }
       return {
@@ -163,10 +322,54 @@ export class TierController {
     return { tier: 1, reasonCode, pinnedL3: state.pinned, circuitOpened: false };
   }
 
+  _rollbackTierWrite(state, tierKey, tierCountBefore, transitionKey, transitionBefore, hasTransitionBefore, previousTier, created, key, pinApplied = false) {
+    try {
+      const tierCounts = this.metrics && this.metrics.tierCounts;
+      if (tierCounts && typeof tierCounts === 'object') {
+        if (tierCountBefore !== undefined) tierCounts[tierKey] = tierCountBefore;
+        if (hasTransitionBefore && transitionKey !== null) tierCounts[transitionKey] = transitionBefore;
+        if (pinApplied) {
+          tierCounts.circuitOpened = Math.max(0, (tierCounts.circuitOpened || 0) - 1);
+          tierCounts.pinnedComponents = Math.max(0, (tierCounts.pinnedComponents || 0) - 1);
+        }
+      }
+    } catch { /* best-effort rollback */ }
+    try {
+      if (created) {
+        this._states.delete(key);
+      } else if (state) {
+        state.currentTier = previousTier;
+        if (pinApplied) {
+          state.pinned = false;
+          state.pinnedAt = 0;
+        }
+      }
+    } catch { /* best-effort rollback */ }
+  }
+
   recordBlocked(handle) {
-    const state = this._ensure(handle);
-    this.metrics.tierCounts.l3 += 1;
-    this.metrics.recordFallback(FALLBACK_REASON_CODES.CIRCUIT_OPEN);
+    const key = this._key(handle);
+    let state = this._states.get(key);
+    const created = !state;
+    if (created) {
+      state = createTierState();
+    }
+    const tierCounts = this.metrics.tierCounts;
+    let l3Before;
+    try {
+      if (tierCounts === null || typeof tierCounts !== 'object') throw new Error('metrics.tierCounts is missing');
+      l3Before = tierCounts.l3;
+      tierCounts.l3 = l3Before + 1;
+      this.metrics.recordFallback(FALLBACK_REASON_CODES.CIRCUIT_OPEN);
+    } catch (err) {
+      try {
+        if (tierCounts && typeof tierCounts === 'object' && l3Before !== undefined) {
+          tierCounts.l3 = l3Before;
+        }
+      } catch { /* best-effort rollback */ }
+      throw metricsError(err);
+    }
+    if (created) this._states.set(key, state);
     state.blockedAttempts += 1;
     return {
       tier: 3,
@@ -182,8 +385,13 @@ export class TierController {
     const state = this._states.get(key);
     if (!state) return false;
     if (state.pinned) {
-      this.metrics.tierCounts.pinnedComponents = Math.max(0, this.metrics.tierCounts.pinnedComponents - 1);
-      this.metrics.tierCounts.circuitResets += 1;
+      const tierCounts = this.metrics.tierCounts;
+      try {
+        const current = tierCounts && typeof tierCounts === 'object' ? tierCounts.pinnedComponents : undefined;
+        const safeCurrent = Number.isInteger(current) && current >= 0 ? current : 0;
+        tierCounts.pinnedComponents = Math.max(0, safeCurrent - 1);
+        tierCounts.circuitResets += 1;
+      } catch { /* pinned counter rollback is best-effort; state removal still proceeds */ }
     }
     this._states.delete(key);
     return true;
