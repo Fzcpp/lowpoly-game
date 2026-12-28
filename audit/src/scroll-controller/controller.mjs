@@ -113,6 +113,73 @@ function readStyleOverflow(style, axis) {
   return undefined;
 }
 
+function readComputedOverflow(candidate, axis) {
+  if (!isObjectLike(candidate)) return undefined;
+  try {
+    let cs = null;
+    const view = candidate.ownerDocument && candidate.ownerDocument.defaultView;
+    if (view && typeof view.getComputedStyle === 'function') cs = view.getComputedStyle(candidate);
+    if (!cs && typeof candidate.getComputedStyle === 'function') cs = candidate.getComputedStyle();
+    if (!cs && typeof globalThis !== 'undefined' && typeof globalThis.getComputedStyle === 'function'
+      && candidate.nodeType !== undefined) {
+      cs = globalThis.getComputedStyle(candidate);
+    }
+    if (isObjectLike(cs)) {
+      const value = readStyleOverflow(cs, axis);
+      if (hasExplicitOverflow(value)) return value;
+    }
+  } catch { /* computed style is best-effort */ }
+  return undefined;
+}
+
+function readComputedOverscroll(candidate, axis) {
+  if (!isObjectLike(candidate)) return undefined;
+  try {
+    let cs = null;
+    const view = candidate.ownerDocument && candidate.ownerDocument.defaultView;
+    if (view && typeof view.getComputedStyle === 'function') cs = view.getComputedStyle(candidate);
+    if (!cs && typeof candidate.getComputedStyle === 'function') cs = candidate.getComputedStyle();
+    if (!cs && typeof globalThis !== 'undefined' && typeof globalThis.getComputedStyle === 'function'
+      && candidate.nodeType !== undefined) {
+      cs = globalThis.getComputedStyle(candidate);
+    }
+    if (isObjectLike(cs)) return readNodeOverscrollMode(cs, axis);
+  } catch { /* best-effort */ }
+  return undefined;
+}
+
+function readNodeOverscrollMode(node, axis) {
+  if (!isObjectLike(node)) return undefined;
+  try {
+    const longhand = axis === 'x' ? node.overscrollBehaviorX : node.overscrollBehaviorY;
+    if (typeof longhand === 'string' && longhand.trim() !== '') return longhand;
+    const style = node.style;
+    if (isObjectLike(style)) {
+      const camel = axis === 'x' ? 'overscrollBehaviorX' : 'overscrollBehaviorY';
+      const kebab = axis === 'x' ? 'overscroll-behavior-x' : 'overscroll-behavior-y';
+      const fromCamel = style[camel];
+      if (typeof fromCamel === 'string' && fromCamel.trim() !== '') return fromCamel;
+      const fromKebab = style[kebab];
+      if (typeof fromKebab === 'string' && fromKebab.trim() !== '') return fromKebab;
+      if (typeof style.getPropertyValue === 'function') {
+        const viaGetter = style.getPropertyValue(kebab);
+        if (typeof viaGetter === 'string' && viaGetter.trim() !== '') return viaGetter;
+      }
+      const styleShorthand = style.overscrollBehavior !== undefined ? style.overscrollBehavior : style['overscroll-behavior'];
+      if (typeof styleShorthand === 'string' && styleShorthand.trim() !== '') {
+        return parseOverscrollBehavior(styleShorthand)[axis];
+      }
+    }
+    const shorthand = node.overscrollBehavior;
+    if (typeof shorthand === 'string' && shorthand.trim() !== '') {
+      return parseOverscrollBehavior(shorthand)[axis];
+    }
+    return undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function readCandidateOverflow(candidate, axis) {
   const own = candidate && (axis === 'x' ? candidate.overflowX : candidate.overflowY);
   if (hasExplicitOverflow(own)) return own;
@@ -127,6 +194,8 @@ function readCandidateOverflow(candidate, axis) {
     const tokens = shorthand.trim().toLowerCase().split(/\s+/).filter(Boolean);
     if (tokens.length >= 1) return axis === 'x' ? tokens[0] : (tokens[1] !== undefined ? tokens[1] : tokens[0]);
   }
+  const fromComputed = readComputedOverflow(candidate, axis);
+  if (hasExplicitOverflow(fromComputed)) return fromComputed;
   return undefined;
 }
 
@@ -153,12 +222,64 @@ function candidateAxisScrollable(candidate, axis, { gestureOnly = false } = {}) 
   if (!isObjectLike(candidate)) return false;
   const overflow = readCandidateOverflow(candidate, axis);
   if (isNonScrollableOverflow(overflow)) return false;
+  if (overflow === 'hidden') return !gestureOnly;
   if (gestureOnly) {
     if (hasExplicitOverflow(overflow)) return isGestureOverflow(overflow);
     return candidateAxisMaxScroll(candidate, axis) > 0;
   }
   if (overflow === undefined) return true;
   return overflow === 'auto' || overflow === 'scroll' || overflow === 'hidden';
+}
+
+function entryGestureConsumable(entry, axis) {
+  const overflow = entryOverflowMode(entry, axis);
+  if (isNonScrollableOverflow(overflow)) return false;
+  if (overflow === 'hidden') return false;
+  if (hasExplicitOverflow(overflow)) return isGestureOverflow(overflow);
+  const targetObj = entry.model || entry.node || entry.source;
+  return candidateAxisMaxScroll(targetObj, axis) > 0 || (entry.model ? true : false);
+}
+
+function resolveEntryScroller(entry) {
+  if (!entry) return null;
+  if (entry.model) return entry;
+  const node = entry.node || entry.source;
+  if (isObjectLike(node)) {
+    const assoc = node[CONTROLLER_ASSOC] || node.scrollCoordinator || node.coordinator || node._scrollCoordinator;
+    if (assoc instanceof ScrollCoordinator) {
+      return { source: assoc, model: assoc.model, coordinator: assoc, node, order: entry.order };
+    }
+    if (isObjectLike(assoc) && assoc.model && typeof assoc.model.setScroll === 'function') {
+      return { source: node, model: assoc.model, coordinator: assoc instanceof ScrollCoordinator ? assoc : null, node, order: entry.order };
+    }
+  }
+  return entry;
+}
+
+function spliceCoordinatorEntry(chain, coord) {
+  if (!coord || !(coord.model instanceof ScrollModel)) return chain;
+  if (chain.some((entry) => entry.model === coord.model || entry.coordinator === coord)) return chain;
+  const anchorNodes = [coord._wheelTarget, coord._attachedElement, coord._target, coord.target];
+  const anchorModels = [coord.model];
+  let idx = chain.findIndex((entry) => (entry.node && anchorNodes.includes(entry.node)) || entry.source === coord.model);
+  if (idx === -1) {
+    idx = chain.findIndex((entry) => anchorModels.includes(entry.model) || anchorModels.includes(entry.source));
+  }
+  const coordEntry = toScrollerEntry(coord, idx === -1 ? chain.length : idx);
+  if (!coordEntry) return chain;
+  if (idx === -1) {
+    chain.unshift(coordEntry);
+    return chain;
+  }
+  chain.splice(idx, 0, coordEntry);
+  return chain;
+}
+
+function originContainsCoord(chain, coord) {
+  if (!coord || !isObjectLike(coord)) return false;
+  return chain.some((entry) => entry.model === coord.model || entry.coordinator === coord
+    || entry.source === coord || entry.source === coord.model
+    || (entry.node && (entry.node === coord._wheelTarget || entry.node === coord._attachedElement || entry.node === coord._target)));
 }
 
 function candidateOffset(candidate, axis) {
@@ -170,8 +291,8 @@ function candidateOffset(candidate, axis) {
   return fromModel !== undefined ? fromModel : 0;
 }
 
-function axisHasRoom(candidate, axis, delta) {
-  if (delta === 0 || !candidateAxisScrollable(candidate, axis)) return false;
+function axisHasRoom(candidate, axis, delta, { gestureOnly = false } = {}) {
+  if (delta === 0 || !candidateAxisScrollable(candidate, axis, { gestureOnly })) return false;
   const max = candidateAxisMaxScroll(candidate, axis);
   const cur = Math.min(Math.max(candidateOffset(candidate, axis), 0), max);
   if (delta > 0) return cur < max;
@@ -182,8 +303,8 @@ function canConsumeDelta(candidate, deltaX, deltaY, opts = {}) {
   if (!isObjectLike(candidate) || !isFiniteNumber(deltaX) || !isFiniteNumber(deltaY)) return false;
   if (deltaX === 0 && deltaY === 0) return false;
   const gestureOnly = opts.gestureOnly !== false;
-  return (deltaX !== 0 && axisHasRoom(candidate, 'x', deltaX))
-    || (deltaY !== 0 && axisHasRoom(candidate, 'y', deltaY));
+  return (deltaX !== 0 && axisHasRoom(candidate, 'x', deltaX, { gestureOnly }))
+    || (deltaY !== 0 && axisHasRoom(candidate, 'y', deltaY, { gestureOnly }));
 }
 
 function isDomNodeLike(value) {
@@ -324,10 +445,17 @@ function entryOverscrollMode(entry, axis) {
     if (entry.model) {
       const mode = axis === 'x' ? entry.model.overscrollBehaviorX : entry.model.overscrollBehaviorY;
       if (mode !== undefined) return normalizeOverscrollBehavior(mode);
-      return normalizeOverscrollBehavior(parseOverscrollBehavior(entry.model.overscrollBehavior)[axis]);
+      if (entry.model.overscrollBehavior !== undefined) {
+        return normalizeOverscrollBehavior(parseOverscrollBehavior(entry.model.overscrollBehavior)[axis]);
+      }
     }
-    const fromNode = readNodeOverscrollMode(entry.node || entry.source, axis);
-    return normalizeOverscrollBehavior(fromNode);
+    const node = entry.node || entry.source;
+    const fromNode = readNodeOverscrollMode(node, axis);
+    if (fromNode !== undefined) return normalizeOverscrollBehavior(fromNode);
+    const fromComputed = readComputedOverscroll(node, axis);
+    if (fromComputed !== undefined) return normalizeOverscrollBehavior(fromComputed);
+    if (entry.model) return 'auto';
+    return 'auto';
   } catch {
     return 'auto';
   }
@@ -465,18 +593,19 @@ function executeDeltaDispatch(coord, deltaX, deltaY, options = {}, startTarget =
 
   let chain;
   if (Array.isArray(options.chain)) {
-    chain = buildCandidateChain(null, { chain: options.chain });
+    chain = buildCandidateChain(null, { chain: options.chain }).map((entry) => resolveEntryScroller(entry));
   } else if (Array.isArray(options.candidates) || Array.isArray(options.models)) {
     chain = buildCandidateChain(null, {
       candidates: options.candidates,
       models: options.models,
       root: options.root,
-    });
+    }).map((entry) => resolveEntryScroller(entry));
   } else {
     const explicitOrigin = startTarget || options.startTarget || options.from || options.element || options.target;
     const origin = explicitOrigin || (coord ? (coord._target || coord._wheelTarget || coord.model) : null);
-    chain = buildCandidateChain(origin, { root: options.root });
+    chain = buildCandidateChain(origin, { root: options.root }).map((entry) => resolveEntryScroller(entry));
     if (coord && coord.model) {
+      spliceCoordinatorEntry(chain, coord);
       const originIsSelf = !explicitOrigin || origin === coord.model || origin === coord._target || origin === coord._wheelTarget
         || chain.some((entry) => entry.model === coord.model || entry.coordinator === coord);
       if (originIsSelf) {
@@ -485,7 +614,7 @@ function executeDeltaDispatch(coord, deltaX, deltaY, options = {}, startTarget =
         const seenRaw = new Set();
         while (parentRaw && !seenRaw.has(parentRaw)) {
           seenRaw.add(parentRaw);
-          const parentEntry = toScrollerEntry(parentRaw, chain.length);
+          const parentEntry = resolveEntryScroller(toScrollerEntry(parentRaw, chain.length));
           parentRaw = parentEntry ? entryParentNode(parentEntry) : null;
           if (!parentEntry) continue;
           if (parentEntry.model && seenModels.has(parentEntry.model)) continue;
@@ -502,11 +631,35 @@ function executeDeltaDispatch(coord, deltaX, deltaY, options = {}, startTarget =
 
   if (singleScroller) {
     const gestureOnly = options.gestureOnly !== false;
-    const firstEntry = chain.find((entry) => {
-      const targetObj = entry.model || entry.node || entry.source;
-      return canConsumeDelta(targetObj, deltaX, deltaY, { gestureOnly });
-    });
+    let firstEntry = null;
+    const entryCanConsume = (entry) => {
+      if (!gestureOnly) {
+        const targetObj = entry.model || entry.node || entry.source;
+        return canConsumeDelta(targetObj, deltaX, deltaY, { gestureOnly });
+      }
+      const canX = deltaX !== 0 && entryGestureConsumable(entry, 'x') && axisHasRoom(entry.model || entry.node || entry.source, 'x', deltaX, { gestureOnly: true });
+      const canY = deltaY !== 0 && entryGestureConsumable(entry, 'y') && axisHasRoom(entry.model || entry.node || entry.source, 'y', deltaY, { gestureOnly: true });
+      return canX || canY;
+    };
+    // Single-scroller mode consumes on the FIRST scroller in the chain only. Non-scrollable
+    // wrappers (visible/clip, or non-gesture overflow) ahead of it pass through, but once the
+    // first scrollable entry is reached the delta never escapes to an ancestor — even at its
+    // limit — because the remainder is swallowed locally per single-consume semantics. An
+    // explicit `target` option still names that first entry directly.
+    for (const entry of chain) {
+      firstEntry = entry;
+      if (entryCanConsume(entry)) break;
+      const anyGesture = entryGestureConsumable(entry, 'x') || entryGestureConsumable(entry, 'y');
+      if (anyGesture) break;
+    }
     if (!firstEntry) return result;
+    // A non-gesture first entry (visible/clip/hidden wrapper placed first explicitly) that
+    // cannot consume must not block silently: treat as pass-through by delegating to the
+    // generic gesture search only when the caller explicitly placed it via `target`.
+    if (!entryCanConsume(firstEntry) && options.target && chain.length > 1) {
+      const fallback = chain.find((entry) => entryCanConsume(entry));
+      if (fallback) firstEntry = fallback;
+    }
     const applied = applyLocalOnlySlice(firstEntry, deltaX, deltaY);
     const targetObj = firstEntry.source;
     result.target = targetObj;
@@ -798,7 +951,8 @@ export class ScrollCoordinator {
 
     const attachElement = options.element
       || (options.target && typeof options.target.addEventListener === 'function' ? options.target : null);
-    if (attachElement && options.attachWheel !== false && options.autoAttach !== false) {
+    if (attachElement && typeof attachElement.addEventListener === 'function'
+      && options.attachWheel !== false && options.autoAttach !== false) {
       this.attach(attachElement, isObjectLike(options.wheelOptions) ? options.wheelOptions : undefined);
     }
   }
@@ -951,18 +1105,49 @@ export class ScrollCoordinator {
         options.viewport || this.model.viewportRect,
       );
       if (!css) return null;
-      return this.pickTarget(css.dx, css.dy, { ...options, ...(isObjectLike(deltaY) ? deltaY : {}) });
+      const merged = { ...(isObjectLike(deltaY) ? deltaY : {}), ...options };
+      if (merged.from === undefined && merged.startTarget === undefined && merged.chain === undefined
+        && ev.target !== undefined && ev.target !== ev) {
+        merged.from = ev.target;
+      }
+      return this.pickTarget(css.dx, css.dy, merged);
     }
     if (!isFiniteNumber(deltaX) || !isFiniteNumber(deltaY)) return null;
-    const opts = { chain: options.chain || undefined, root: options.root || this._root || undefined, gestureOnly: options.gestureOnly !== false };
-    const list = buildCandidateChain(options.from || options.startTarget || this._wheelTarget || this.model, opts);
-    if (!list.some((entry) => entry.model === this.model)) {
+    const gestureOnly = options.gestureOnly !== false;
+    const opts = { root: options.root || this._root || undefined, gestureOnly };
+    if (options.chain !== undefined) opts.chain = options.chain;
+    if (options.candidates !== undefined) opts.candidates = options.candidates;
+    if (options.models !== undefined) opts.models = options.models;
+    const explicitOrigin = options.from || options.startTarget || options.target || options.element || null;
+    let list = buildCandidateChain(explicitOrigin || this._wheelTarget || this.model, opts)
+      .map((entry) => resolveEntryScroller(entry));
+    if (explicitOrigin) {
+      spliceCoordinatorEntry(list, this);
+    } else if (!list.some((entry) => entry.model === this.model)) {
       list.unshift({ source: this.model, model: this.model, coordinator: this, node: this._wheelTarget || null, order: -1 });
     }
-    for (const entry of list) {
-      if (canConsumeDelta(entry.model || entry.node || entry.source, deltaX, deltaY, { gestureOnly: options.gestureOnly !== false })) {
-        return entry.node || entry.source;
+    // Include coordinator parent chain entries after the explicit origin so pickTarget can
+    // resolve at-limit inners to their parent scroller (matches handleWheel chaining).
+    if (explicitOrigin && list.some((entry) => entry.model === this.model || entry.coordinator === this)) {
+      const seenModels = new Set(list.map((entry) => entry.model).filter(Boolean));
+      let parentRaw = this.model.parentScroller;
+      const seenRaw = new Set();
+      while (parentRaw && !seenRaw.has(parentRaw)) {
+        seenRaw.add(parentRaw);
+        const parentEntry = resolveEntryScroller(toScrollerEntry(parentRaw, list.length));
+        parentRaw = parentEntry ? entryParentNode(parentEntry) : null;
+        if (!parentEntry) continue;
+        if (parentEntry.model && seenModels.has(parentEntry.model)) continue;
+        if (parentEntry.model) seenModels.add(parentEntry.model);
+        list.push(parentEntry);
       }
+    }
+    for (const entry of list) {
+      const canX = deltaX !== 0 && entryGestureConsumable(entry, 'x') && axisHasRoom(entry.model || entry.node || entry.source, 'x', deltaX, { gestureOnly: true });
+      const canY = deltaY !== 0 && entryGestureConsumable(entry, 'y') && axisHasRoom(entry.model || entry.node || entry.source, 'y', deltaY, { gestureOnly: true });
+      const can = gestureOnly ? (canX || canY)
+        : canConsumeDelta(entry.model || entry.node || entry.source, deltaX, deltaY, { gestureOnly });
+      if (can) return entry.node || entry.source;
     }
     return null;
   }
@@ -1100,7 +1285,17 @@ export class ScrollCoordinator {
     const opts = { ...this._dragOptions, ...(isObjectLike(maybeOptions) ? maybeOptions : {}) };
     if (ev) opts.event = ev;
     const sensitivity = isFiniteNumber(opts.sensitivity) ? opts.sensitivity : 1;
-    return this.scrollByDelta(-dxMove * sensitivity, -dyMove * sensitivity, opts);
+    // Drag follows the same per-axis overscroll chaining/containment as wheel: a `contain`
+    // scroller swallows the remainder at its limit, while `auto` chains it to the parent.
+    // (`scrollByDelta` stays strictly single-consume for direct programmatic callers.)
+    const dragOpts = { ...opts };
+    delete dragOpts.chainRemainder;
+    delete dragOpts.chain;
+    delete dragOpts.contain;
+    if (dragOpts.from === undefined && dragOpts.startTarget === undefined && dragOpts.target === undefined) {
+      dragOpts.from = (_dragOriginOf(this, ev) || this.model);
+    }
+    return executeDeltaDispatch(this, -dxMove * sensitivity, -dyMove * sensitivity, dragOpts, dragOpts.from);
   }
 
   handleDragEnd(eventOrPoint, maybeOptions) {
@@ -1555,6 +1750,20 @@ function safeRemoveListener(target, type, listener, options) {
   } catch {
     try { target.removeEventListener(type, listener); } catch { /* ignore */ }
   }
+}
+
+function _dragOriginOf(coord, ev) {
+  const candidates = [
+    ev && ev.target,
+    coord._dragStartTarget,
+    coord._wheelTarget,
+    coord._attachedElement,
+    coord._target,
+  ];
+  for (const candidate of candidates) {
+    if (candidate && candidate !== ev) return candidate;
+  }
+  return null;
 }
 
 function readPointerPoint(input) {
