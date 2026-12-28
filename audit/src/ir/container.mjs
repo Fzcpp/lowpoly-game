@@ -8,7 +8,17 @@ import {
 } from './bytes.mjs';
 
 export const MAGIC = 'AIR1';
-export const MAGIC_BYTES = Uint8Array.of(0x41, 0x49, 0x52, 0x31);
+const MAGIC_BYTES_BACKING = Uint8Array.of(0x41, 0x49, 0x52, 0x31);
+export const MAGIC_BYTES = new Proxy(MAGIC_BYTES_BACKING, {
+  get(target, prop) {
+    const value = Reflect.get(target, prop, target);
+    return typeof value === 'function' ? value.bind(target) : value;
+  },
+  set() { throw new TypeError('MAGIC_BYTES is read-only'); },
+  defineProperty() { throw new TypeError('MAGIC_BYTES is read-only'); },
+  deleteProperty() { throw new TypeError('MAGIC_BYTES is read-only'); },
+  setPrototypeOf() { throw new TypeError('MAGIC_BYTES is read-only'); },
+});
 export const FORMAT_VERSION = 1;
 export const FIXED_HEADER_SIZE = 28;
 export const DIRECTORY_ENTRY_SIZE = 20;
@@ -39,8 +49,17 @@ const STRING_POOL_HEADER_SIZE = 12;
 const POOL_CHUNK = 8192;
 
 export function align4(value) {
-  if (!Number.isInteger(value) || value < 0) throw new RangeError(`align4: expected non-negative integer, got ${value}`);
+  if (!Number.isSafeInteger(value) || value < 0) throw new RangeError(`align4: expected non-negative safe integer, got ${value}`);
   return Math.ceil(value / 4) * 4;
+}
+
+function assertOffsetArray(values, min, max, label) {
+  for (let i = 0; i < values.length; i += 1) {
+    const v = values[i];
+    if (!Number.isInteger(v) || v < min || v > max) {
+      throw new RangeError(`${label}: expected integer in [${min}, ${max}] at index ${i}, got ${v}`);
+    }
+  }
 }
 
 function u16(value, label) {
@@ -195,8 +214,21 @@ export class IrContainer {
     this.schemaHash = header.schemaHash;
     this.engineHash = header.engineHash;
     this.fontProfileHash = header.fontProfileHash;
-    this.sectionCount = sections.length;
-    this.sections = sections;
+    if (!Array.isArray(sections)) throw new TypeError('IrContainer: sections must be an array');
+    const frozenSections = sections.map((s, i) => {
+      if (!s || typeof s !== 'object') throw new TypeError(`IrContainer: section[${i}] must be an object`);
+      return Object.freeze({
+        index: s.index === undefined ? i : s.index,
+        sectionType: s.sectionType,
+        flags: s.flags,
+        elementStride: s.elementStride,
+        elementCount: s.elementCount,
+        byteOffset: s.byteOffset,
+        byteLength: s.byteLength,
+      });
+    });
+    this.sectionCount = frozenSections.length;
+    this.sections = Object.freeze(frozenSections);
   }
 
   section(index) {
@@ -357,8 +389,10 @@ export function createStringPool(offsetsOrPool, maybeUnits) {
   if (!offsetsInput || typeof offsetsInput.length !== 'number' || !unitsInput || typeof unitsInput.length !== 'number') {
     throw new TypeError('createStringPool: expected { offsets, units } or (offsets, units)');
   }
-  const offsets = offsetsInput instanceof Uint32Array ? offsetsInput : Uint32Array.from(offsetsInput);
-  const units = unitsInput instanceof Uint16Array ? unitsInput : Uint16Array.from(unitsInput);
+  if (!(offsetsInput instanceof Uint32Array)) assertOffsetArray(offsetsInput, 0, 0xffffffff, 'createStringPool offsets');
+  if (!(unitsInput instanceof Uint16Array)) assertOffsetArray(unitsInput, 0, 0xffff, 'createStringPool units');
+  const offsets = offsetsInput instanceof Uint32Array ? offsetsInput.slice() : Uint32Array.from(offsetsInput);
+  const units = unitsInput instanceof Uint16Array ? unitsInput.slice() : Uint16Array.from(unitsInput);
   if (offsets.length < 1) throw new RangeError('createStringPool: offsets must contain at least one entry');
   let prev = 0;
   for (let i = 0; i < offsets.length; i += 1) {
@@ -380,7 +414,7 @@ export function getString(pool, idx) {
   }
   const start = offsets[idx];
   const end = offsets[idx + 1];
-  if (start > end || end > units.length) {
+  if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || start > end || end > units.length) {
     throw new RangeError(`getString: corrupt offsets [${start}, ${end}) for units.length=${units.length}`);
   }
   if (start === end) return '';
@@ -444,6 +478,8 @@ export function decodeStringPool(source, byteOffset = 0) {
 }
 
 export function buildStringsSection(strings, sectionType, flags = 0) {
+  u16(sectionType, 'buildStringsSection.sectionType');
+  u16(flags, 'buildStringsSection.flags');
   const pool = buildStringPool(strings);
   const data = encodeStringPool(pool);
   return {
