@@ -41,6 +41,10 @@ export const POLL_UNTIL_MAX_POLLS = 250;
 // when scroll extents explode (P2-3: 24-char ids + 6-digit dx/dy x40 rows
 // would serialize past the 1700 target).
 const OVERFLOW_MAX_D = 999999;
+// Serialized-length budget helper emitted page-side: truncates a string so
+// `JSON.stringify(s).length - 2 <= max` even when every char escapes (P2-B:
+// raw-char caps under-budget control/quote-heavy values by up to 6x).
+const SB_FN = '  function sb(s, m) { try { let v = String(s == null ? "" : s); while (v.length > 0 && JSON.stringify(v).length - 2 > m) v = v.slice(0, -1); return v; } catch (e) { return ""; } }';
 
 const LEGEND_SELECTOR_CAP = 120;
 const BOOT_CLASS_CAP = 12;
@@ -120,8 +124,10 @@ export function pollUntilStep(expression, options = {}) {
   let label = '';
   // Strip comment terminators and newlines BEFORE slicing so a label like
   // 'x */ || true /*' cannot close the comment and inject `|| true` code.
-  try { label = typeof opts.label === 'string' ? opts.label.replace(/[\r\n]+/g, ' ').replace(/\*\//g, '*').slice(0, 60) : ''; } catch { label = ''; }
-  label = label.replace(/\*\//g, '*');
+  try { label = typeof opts.label === 'string' ? opts.label.replace(/[\r\n]+/g, ' ').replace(/\*+/g, '').slice(0, 60) : ''; } catch { label = ''; }
+  // Removing every '*' guarantees no '*/' terminator can re-form from a
+  // star run (P2-A: '***///' survived a single-pass terminator strip).
+  label = label.replace(/\*+/g, '');
   if (label) expr = `${expr} /* pollUntil:${label} */`;
   const pollExpr = `JSON.stringify((() => { try { return ((${expr})) ? "1" : "0"; } catch (e) { return "0"; } })())`;
   let polls = Math.max(1, Math.ceil(timeoutMs / intervalMs));
@@ -174,13 +180,14 @@ export function buttonRectCheckExpr(selectors) {
   const lines = [
     'JSON.stringify((() => {',
     DOC_LADDER,
+    SB_FN,
     '  const sels = ' + stagedJson + ';',
     '  const out = [];',
     '  function dispOf(el) {',
     '    try {',
-    '      if (typeof getComputedStyle === "function") { const cs = getComputedStyle(el); if (cs && typeof cs.display === "string") return cs.display.slice(0, 12); }',
+    '      if (typeof getComputedStyle === "function") { const cs = getComputedStyle(el); if (cs && typeof cs.display === "string") return sb(cs.display, 12); }',
     '    } catch (e) { /* fall through */ }',
-    '    try { if (el && el.style && typeof el.style.display === "string" && el.style.display) return el.style.display.slice(0, 12); } catch (e) { /* fall through */ }',
+    '    try { if (el && el.style && typeof el.style.display === "string" && el.style.display) return sb(el.style.display, 12); } catch (e) { /* fall through */ }',
     '    return "";',
     '  }',
     '  for (let i = 0; i < sels.length; i += 1) {',
@@ -188,7 +195,7 @@ export function buttonRectCheckExpr(selectors) {
     '    try { el = doc && typeof doc.querySelector === "function" ? doc.querySelector(sels[i]) : null; } catch (e) { el = null; }',
     '    if (!el) { out.push([0, 0, 0, 0, ""]); continue; }',
     '    let x = 0, y = 0, w = 0, h = 0;',
-    '    function fi(v) { try { const n = Number(v); return Number.isFinite(n) ? Math.round(n) : 0; } catch (e) { return 0; } }',
+    '    function fi(v) { try { const n = Number(v); return Number.isFinite(n) ? Math.max(-999999, Math.min(999999, Math.round(n))) : 0; } catch (e) { return 0; } }',
     '    try {',
     '      if (typeof el.getBoundingClientRect === "function") {',
     '        const r = el.getBoundingClientRect();',
@@ -223,6 +230,7 @@ export function bootSummaryExpr() {
     'JSON.stringify((() => {',
     DOC_LADDER,
     '  function num(v) { return typeof v === "number" && Number.isFinite(v) ? Math.trunc(v) : null; }',
+    SB_FN,
     '  let mode = null, errs = null, frames = null, diag = null, b2 = null;',
     '  try { b2 = (typeof boot !== "undefined" && boot) || (window && window.__airSampleBoot) || null; } catch (e) { b2 = null; }',
     '  try {',
@@ -248,8 +256,8 @@ export function bootSummaryExpr() {
     '      else if (sp !== null) frames = sp;',
     '    }',
     '  } catch (e) { frames = null; }',
-    '  try { mode = diag && typeof diag.mode === "string" && diag.mode ? diag.mode.slice(0, 32) : null; } catch (e) { mode = null; }',
-    '  try { if (mode === null && b2 && typeof b2.mode === "string" && b2.mode) mode = b2.mode.slice(0, 32); } catch (e) { /* keep */ }',
+    '  try { mode = diag && typeof diag.mode === "string" && diag.mode ? sb(diag.mode, 32) : null; } catch (e) { mode = null; }',
+    '  try { if (mode === null && b2 && typeof b2.mode === "string" && b2.mode) mode = sb(b2.mode, 32); } catch (e) { /* keep */ }',
     '  try { errs = diag && Array.isArray(diag.errors) ? diag.errors.length : null; } catch (e) { errs = null; }',
     '  try {',
     '    if (errs === null && window && window.__airSample && typeof window.__airSample.runtimeErrorCount === "number") errs = num(window.__airSample.runtimeErrorCount);',
@@ -260,9 +268,9 @@ export function bootSummaryExpr() {
     '    const cl = de ? de.classList : null;',
     '    if (cl && typeof cl.length === "number") {',
     '      const n = Math.min(cl.length, ' + BOOT_CLASS_CAP + ');',
-    '      for (let i = 0; i < n; i += 1) { try { const v = cl[i]; if (typeof v === "string" && v) classes.push(v.slice(0, ' + BOOT_CLASS_CHARS + ')); } catch (e) { break; } }',
+    '      for (let i = 0; i < n; i += 1) { try { const v = cl[i]; if (typeof v === "string" && v) classes.push(sb(v, ' + BOOT_CLASS_CHARS + ')); } catch (e) { break; } }',
     '    } else if (cl && typeof cl.forEach === "function") {',
-    '      cl.forEach((v) => { if (classes.length < ' + BOOT_CLASS_CAP + ' && typeof v === "string" && v) classes.push(v.slice(0, ' + BOOT_CLASS_CHARS + ')); });',
+    '      cl.forEach((v) => { if (classes.length < ' + BOOT_CLASS_CAP + ' && typeof v === "string" && v) classes.push(sb(v, ' + BOOT_CLASS_CHARS + ')); });',
     '    }',
     '  } catch (e) { /* classes stay [] */ }',
     '  return { m: mode, e: errs, f: frames, c: classes };',
@@ -291,6 +299,7 @@ export function airLayoutTextOverflowExpr(selector) {
     '  const rootSel = ' + selJson + ';',
     '  const textTags = new Set([' + tagList + ']);',
     '  function tagOf(el) { try { return typeof el.tagName === "string" ? el.tagName.toUpperCase() : ""; } catch (e) { return ""; } }',
+    SB_FN,
     '  function rectOf(el) {',
     '    try { if (el && typeof el.getBoundingClientRect === "function") { const r = el.getBoundingClientRect(); if (r) return r; } } catch (e) { return null; }',
     '    return null;',
@@ -347,7 +356,7 @@ export function airLayoutTextOverflowExpr(selector) {
     '    try { dy = Math.min(dy, ' + OVERFLOW_MAX_D + '); } catch (e) { /* keep */ }',
     '    if (dx > 1 || dy > 1 || parentBoxOver) {',
     '      let key = "";',
-    '      try { key = typeof el.id === "string" && el.id ? el.id.slice(0, ' + OVERFLOW_ID_CHARS + ') : tag.toLowerCase().slice(0, ' + OVERFLOW_ID_CHARS + '); } catch (e) { key = tag.toLowerCase(); }',
+    '      try { key = typeof el.id === "string" && el.id ? sb(el.id, ' + OVERFLOW_ID_CHARS + ') : sb(tag.toLowerCase(), ' + OVERFLOW_ID_CHARS + '); } catch (e) { key = sb(tag.toLowerCase(), ' + OVERFLOW_ID_CHARS + '); }',
     '      rows.push([key, dx, dy]);',
     '    }',
     '  }',

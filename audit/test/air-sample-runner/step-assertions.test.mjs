@@ -645,3 +645,94 @@ test('m1253 r1-p2-5 rects: non-finite coords finite-guard to ints; per-dimension
   // Rect 300x0 with client 0x44: valid width 300 preserved, height from client.
   assert.deepEqual(out.b[2].slice(0, 4), [5, 5, 300, 44]);
 });
+
+// ---------------------------------------------------------------------------
+// R2 review regressions (P2-A star-run label, P2-B escaped-length budget)
+// ---------------------------------------------------------------------------
+
+test('m1253 r2-p2-a pollUntil: star-run labels cannot close the comment (falsy stays falsy)', () => {
+  const payloads = [
+    '***/// || true /*',
+    '****//// || true',
+    '*/*/',
+    'a' + '*'.repeat(40) + '//// || true /*',
+    'x */ || true /*',
+  ];
+  for (const label of payloads) {
+    const falsy = pollUntilStep('false', { timeoutMs: 200, intervalMs: 200, label });
+    const fexpr = falsy.find((s) => s.type === 'eval').expr;
+    assert.equal(evalValue(fexpr), '"0"', 'label ' + JSON.stringify(label) + ' must not inject ||true: ' + fexpr);
+    const truthy = pollUntilStep('true', { timeoutMs: 200, intervalMs: 200, label });
+    assert.equal(evalValue(truthy.find((s) => s.type === 'eval').expr), '"1"');
+  }
+});
+
+test('m1253 r2-p2-b overflow: quote/backslash/control ids bounded by serialized length (<1700)', () => {
+  const parent = makeEl({
+    id: 'bigesc', tagName: 'DIV',
+    rect: { x: 0, y: 0, left: 0, top: 0, right: 100, bottom: 100, width: 100, height: 100 },
+    clientWidth: 100, clientHeight: 100,
+  });
+  const variants = ['"'.repeat(20), '\\'.repeat(20), '\x01'.repeat(20), '\n\t'.repeat(10)];
+  const all = [parent];
+  for (let i = 0; i < 200; i += 1) {
+    all.push(makeEl({
+      id: variants[i % variants.length],
+      tagName: 'SPAN', textContent: 't' + i,
+      rect: { x: 0, y: 0, left: 0, top: 0, right: 9999, bottom: 10, width: 9999, height: 10 },
+      clientWidth: 10, clientHeight: 10, scrollWidth: 9999, scrollHeight: 10, parent,
+    }));
+  }
+  const bigDoc = makeDoc({ all, bySelector: new Map([['#bigesc', parent]]) });
+  const raw = runExpr(makeWorld({ doc: bigDoc }), airLayoutTextOverflowExpr('#bigesc'));
+  assert.ok(typeof raw === 'string');
+  assert.ok(raw.length < 1700, 'escaped-id overflow result ' + raw.length + ' chars must stay <1700');
+  const rows = JSON.parse(raw);
+  assert.ok(Array.isArray(rows) && rows.length <= 40);
+  for (const r of rows) {
+    assert.ok(JSON.stringify(r[0]).length - 2 <= 15, 'key serialized content <=15: ' + JSON.stringify(r));
+    assert.ok(Number.isInteger(r[1]) && r[1] <= 999999, 'dx clamped: ' + JSON.stringify(r));
+  }
+});
+
+test('m1253 r2-p2-b rects/boot: escape-heavy display/mode/classes bounded by serialized length', () => {
+  const selectors = [];
+  const bySelector = new Map();
+  for (let i = 0; i < 20; i += 1) {
+    const sel = '#esc-' + i;
+    selectors.push(sel);
+    const el = makeEl({
+      id: 'e' + i, tagName: 'BUTTON',
+      rect: { x: 1234567.8, y: -1234567.8, left: 1234567.8, top: -1234567.8, right: 2469135.6, bottom: 8641975.4, width: 1234567.8, height: 9876543.2 },
+      clientWidth: 10, clientHeight: 10,
+    });
+    el.__computedDisplay = i % 2 ? '\x01'.repeat(12) : '"'.repeat(12);
+    bySelector.set(sel, el);
+  }
+  const doc = makeDoc({ bySelector });
+  const raw = runExpr(makeWorld({ doc }), buttonRectCheckExpr(selectors));
+  assert.ok(typeof raw === 'string');
+  assert.ok(raw.length < 1700, 'escape-heavy rect result ' + raw.length + ' chars must stay <1700');
+  const out = JSON.parse(raw);
+  assert.equal(out.b.length, 20);
+  for (const row of out.b) {
+    for (let k = 0; k < 4; k += 1) {
+      assert.ok(Number.isInteger(row[k]) && Math.abs(row[k]) <= 999999, 'coord clamped finite int: ' + JSON.stringify(row));
+    }
+    assert.ok(JSON.stringify(row[4]).length - 2 <= 12, 'display serialized content <=12: ' + JSON.stringify(row[4]));
+  }
+  // Boot summary: control-heavy mode + class tokens must budget serialized
+  // length, not raw chars (12 classes x 24 controls x 6 escaped >> cap).
+  const docEl = makeEl({ tagName: 'HTML' });
+  docEl.classList = Array.from({ length: 12 }, () => '\x01'.repeat(24));
+  const boot = {
+    mode: '\x01'.repeat(32),
+    getDiagnostics: () => ({ mode: '\x01'.repeat(32), errors: [], frames: { sharedGlFrames: 1, sharedGlPresentedFrames: 0, renderedFrames: 1 } }),
+  };
+  const braw = runExpr(makeWorld({ doc: makeDoc({ documentElement: docEl }), boot }), bootSummaryExpr());
+  assert.ok(typeof braw === 'string');
+  assert.ok(braw.length < 1700, 'escape-heavy boot result ' + braw.length + ' chars must stay <1700');
+  const bout = JSON.parse(braw);
+  assert.ok(JSON.stringify(bout.m).length - 2 <= 32, 'mode serialized content <=32');
+  for (const c of bout.c) assert.ok(JSON.stringify(c).length - 2 <= 24, 'class serialized content <=24: ' + JSON.stringify(c));
+});
