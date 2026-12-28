@@ -12,8 +12,9 @@
  *     `env.decodeImage`, then `env.createImageBitmap`. When no fetch source exists the resolved
  *     URL itself is handed to the decoder (a host decoder may fetch it).
  *   - Results normalize to `{ image, width, height }` (positive finite raster dimensions) and
- *     reject with an Error on fetch/decode failure so the vnode surface fires `error` and keeps
- *     the image incomplete. When every injected decoder leg rejects (the headless-Chrome
+ *     reject with an Error on fetch/decode failure so the vnode surface fires `error` and the
+ *     broken image settles `complete === true` with `naturalWidth` 0 (WHATWG HTML img semantics:
+ *     `complete` is false only while loading or with no src). When every injected decoder leg rejects (the headless-Chrome
  *     Blob `createImageBitmap` failure M711 diagnosed for SVG), data-URL and URL-direct loads
  *     retry through an off-DOM `<img>` element (M780) before failing closed. `getStats()`
  *     exposes call counters plus the in-flight `pending` count used by boot frame gating and
