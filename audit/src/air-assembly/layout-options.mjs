@@ -101,37 +101,45 @@
  *     unchanged. `getIntrinsicSize` has no resolver/computed channel (it is
  *     host natural-size data, not a computed style), so no adapter is
  *     exposed for it; caller hooks keep working untouched.
- *   - `getTextStyle(node)` (M1057): forwards the computed text-layout
- *     options (`letterSpacing` / `wordSpacing` in px, `lineHeight` /
- *     `lineHeightPx` in px, `textAlign` / `whiteSpace` keywords,
- *     `wordBreak` / `overflowWrap` / `fontWeight` / `fontStyle`) in the
- *     units the air-layout snapshot and air-font consumers expect:
- *     lengths are px numbers, never unit strings. Sources, in order:
- *     a purpose-built `resolver.getTextStyle(node, { viewport })`
- *     accessor (plain-object answers are unit-converted here:
- *     `em` / `%` letter- and word-spacing resolve against the element's
- *     own font-size, `rem` against the root font-size, a unitless
- *     `lineHeight` multiplier in (0, 4] becomes `multiplier * fontSize`
- *     px while unit-bearing strings keep their length, and negative
- *     spacing is preserved); the resolved StyleRecord slots
- *     (`FONT_SIZE` / `LINE_HEIGHT` / `LETTER_SPACING` / `FONT_WEIGHT`
- *     f32 slots, `TEXT_ALIGN` / `WHITE_SPACE` u32 enums mapped back to
- *     keywords — the resolver already folded `em` / `%` / unitless
- *     multipliers into px there, so slot values pass through as px
- *     and are never re-multiplied); and the no-slot side channels
- *     (`resolver.getBoxExtras(node)` for `fontStyle` / `whiteSpace` /
- *     `wordBreak` / `overflowWrap`, including the `break-spaces`
- *     keyword the u32 slot cannot express, plus the side entry's
- *     `effective` map for `word-spacing`, which has no StyleRecord
- *     slot at all). Explicit `0` values are declarations and survive
- *     (`0` letter-spacing stays `0`, never a fallback); undeclared or
- *     invalid fields are omitted, never `NaN`, so consumers keep their
- *     own defaults. The hook is only exposed when the resolver can
- *     actually answer (accessor, `resolveNode`, side-entry lookup or
- *     `getBoxExtras`). Engine-level forwarding of `getTextStyle` in
- *     air-layout (`createJsLayout` / `createLayoutEngine`) is a
- *     follow-up owned by the js-layout consumer; until it lands the
- *     hook rides the per-call context for hosts that read it.
+ *   - `getTextStyle(node)` (M1057): maps computed text-layout options
+ *     (`letterSpacing` / `wordSpacing` / `lineHeight` / `lineHeightPx` in px,
+ *     `fontSize` in px, `textAlign` / `whiteSpace` / `wordBreak` /
+ *     `overflowWrap` / `fontStyle` keywords, numeric `fontWeight`) into the
+ *     units the air-layout snapshot, air-runtime `layoutOptionsFor` and
+ *     air-font `layoutText` / `measureText` consumers read. Lengths are px
+ *     numbers, never unit strings, and `lineHeight` is always emitted in px
+ *     (not a bare multiplier) so air-font's `lineHeightPxFromStyle` — which
+ *     multiplies numeric `lineHeight <= 4` by `fontSize` — never multiplies
+ *     an already-px line box.
+ *     Own cascade declarations (author rules, inline `style`, `font` /
+ *     `font-size` shorthands, `!important`) take precedence and are resolved
+ *     against the element's own font-size: `em` and `%` letter-/word-spacing
+ *     against own font-size (`%` letter-spacing too, since CSS resolves
+ *     spacing percentages against font-size, not viewport width), `rem`
+ *     against root font-size, unitless `line-height` (any non-negative
+ *     multiplier, not capped at 4) as `multiplier * fontSize` px, `"18px"`
+ *     as 18px, and negative letter-/word-spacing preserved (valid CSS
+ *     tightening). Inherited values keep their computed CSS meaning:
+ *     inherited letter-spacing lengths come from the parent's computed px
+ *     slot (never re-multiplied by the child's font-size), inherited
+ *     unitless line-height keeps its factor against the child's font-size,
+ *     and text nodes mirror their parent element's mapped text options.
+ *     Explicit `0` values (`0` letter-spacing, `0` line-height, `0`
+ *     word-spacing) survive — never `||`-defaulted — and negative
+ *     line-height, NaN/Infinity and unknown keywords are omitted per field
+ *     so consumers fall back to their own defaults with no NaN arithmetic.
+ *     Sources, in priority order per field: a purpose-built
+ *     `resolver.getTextStyle(node, { viewport })` accessor, own declarations
+ *     resolved here, raw `effective` values (own declarations on hand-built
+ *     side entries), computed StyleRecord slots / side-entry fields, and
+ *     `resolver.getBoxExtras(node)` (`fontStyle`, `whiteSpace` including
+ *     `break-spaces`, `wordBreak`, `overflowWrap`). The hook is only exposed
+ *     when the resolver can answer through one of those channels, and
+ *     explicit caller hooks in `layoutOptions` or per-call context always
+ *     win. Engine-level consumption of `getTextStyle` inside air-layout's
+ *     `createJsLayout` / `createLayoutEngine` is out of scope here (owned by
+ *     js-layout) — until that consumer wiring lands, the hook is carried on
+ *     the per-call `layoutTree` context for hosts and callers that read it.
  *
  * Explicit caller hooks always win: hooks supplied in `options.layoutOptions` or in a per-call
  * `layoutTree(root, ctx)` context are never overridden by the resolver adapters. An explicit
@@ -158,7 +166,16 @@
  * Pure JS, browser-safe: no Node builtins, no host globals.
  */
 
-import { evaluateCalc } from '../air-style/values.mjs';
+import {
+  evaluateCalc,
+  expandShorthand,
+  isShorthand,
+  resolveVars,
+  shorthandLonghands,
+} from '../air-style/values.mjs';
+import { matchSelector } from '../air-style/selector.mjs';
+import { matchesMedia } from '../air-style/resolver.mjs';
+import { parseCssDeclarations } from './css-text.mjs';
 import { readStyleF32, readStyleU32, STYLE_U32, TEXT_ALIGN, WHITE_SPACE } from '../air-contracts/style-contract.mjs';
 import {
   adaptPseudoContentForLayout,
@@ -1071,21 +1088,11 @@ export function createResolverLayoutHooks(resolver, options = {}) {
     }
   }
 
-  // M1057: computed text-layout options. Consumer units (verified
-  // read-only): air-layout's readStyleSnapshot reads LINE_HEIGHT /
-  // LETTER_SPACING as px f32 slots and passes them to measureTextRun
-  // styles; air-font's parsePxNumber treats numbers as px and
-  // unitless lineHeight numbers in (0, 4) as multipliers of fontSize.
-  // The resolver already emits px into the slots (em/%/unitless parts
-  // folded against the element's own fontSize), so slot values are
-  // forwarded verbatim as px — never re-multiplied. Raw effective /
-  // accessor string lengths, by contrast, still carry units and are
-  // converted here against the element's own fontSize (em, %) or the
-  // root font-size (rem). Explicit 0 is a declaration: it is kept via
-  // ?? / explicit guards, never ||-defaulted away, and negative
-  // spacing (legal CSS, tightens tracking) is preserved. Every field
-  // is independently optional: missing/invalid data omits the field
-  // instead of emitting NaN/undefined so consumers keep defaults.
+  // M1057: computed text-layout options in consumer px units.
+  // Own declarations (rules / inline / font shorthand) resolve against
+  // own fontSize; computed slots pass through as px without re-scaling;
+  // explicit 0 and negative spacing are preserved; missing/invalid
+  // fields are omitted per field (never NaN).
   const TEXT_ALIGN_BY_ENUM = new Map([
     [TEXT_ALIGN.LEFT, 'left'],
     [TEXT_ALIGN.CENTER, 'center'],
@@ -1132,9 +1139,11 @@ export function createResolverLayoutHooks(resolver, options = {}) {
 
   // Convert a raw CSS length (px/em/rem/%/unitless number or string)
   // to px. em and % resolve against the element's own font-size, rem
-  // against the root font-size. Negative results are preserved.
-  // `normal`, empty, CSS-wide, var()/calc() and unparseable inputs
-  // yield undefined (no declaration) rather than a fabricated 0.
+  // against the root font-size (default 16px when unknown). Negative
+  // results are preserved. `normal`, empty, CSS-wide, var()/calc() and
+  // unparseable inputs yield undefined (no declaration) rather than a
+  // fabricated 0; callers fall back to the resolver-folded px slot for
+  // expressions this parser intentionally leaves to the cascade.
   function spacingLengthToPx(raw, fontSize, rootFontSize) {
     if (raw === null || raw === undefined) return undefined;
     if (typeof raw === 'number') return Number.isFinite(raw) ? raw : undefined;
@@ -1148,46 +1157,46 @@ export function createResolverLayoutHooks(resolver, options = {}) {
     if (!Number.isFinite(numeric)) return undefined;
     const unit = match[2] || 'px';
     if (unit === 'px') return numeric;
-    if (unit === 'em') return fontSize !== undefined ? numeric * fontSize : undefined;
-    if (unit === '%') return fontSize !== undefined ? (numeric / 100) * fontSize : undefined;
-    return rootFontSize !== undefined ? numeric * rootFontSize : undefined;
+    if (unit === 'em') return fontSize !== undefined && Number.isFinite(fontSize) ? numeric * fontSize : undefined;
+    if (unit === '%') return fontSize !== undefined && Number.isFinite(fontSize) ? (numeric / 100) * fontSize : undefined;
+    const remBase = rootFontSize !== undefined && Number.isFinite(rootFontSize) && rootFontSize > 0 ? rootFontSize : 16;
+    return numeric * remBase;
   }
 
-  // line-height: a unitless multiplier (number or bare string) in
-  // (0, 4] folds to multiplier * fontSize px — the same band the
-  // air-font consumer applies to unitless lineHeight. Unit-bearing
-  // lengths (px/em/rem/%) resolve like spacing lengths. 0 is a legal
-  // declared line-height and is preserved as 0px.
+  // line-height: a CSS unitless value (number or bare numeric string)
+  // is a multiplier of the element's own font-size regardless of
+  // magnitude (CSS places no 4x ceiling on line-height), folded here to
+  // px so air-font's (0, 4) lineHeight multiplier heuristic never
+  // re-multiplies a small px result. Unit-bearing lengths (px/em/rem/%)
+  // resolve against own font-size / root font-size, `normal` is the
+  // 1.2 x font-size metric used by the resolver, and 0 stays 0px.
   function lineHeightToPx(raw, fontSize, rootFontSize) {
     if (raw === null || raw === undefined) return undefined;
+    const ownFs = fontSize !== undefined && Number.isFinite(fontSize) && fontSize > 0 ? fontSize : undefined;
     if (typeof raw === 'number') {
       if (!Number.isFinite(raw) || raw < 0) return undefined;
-      if (raw === 0) return 0;
-      if (raw <= 4) return fontSize !== undefined ? raw * fontSize : undefined;
-      return raw;
+      return raw === 0 ? 0 : (ownFs !== undefined ? raw * ownFs : undefined);
     }
     if (typeof raw !== 'string') return undefined;
     const text = raw.trim().toLowerCase().replace(/\s*!important\s*$/, '').trim();
-    if (text === '' || text === 'normal') return undefined;
-    if (CSS_WIDE_KEYWORDS.has(text) || text.startsWith('var(') || text.startsWith('calc(')) return undefined;
-    if (/^[+]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/.test(text)) {
+    if (text === '' || CSS_WIDE_KEYWORDS.has(text)) return undefined;
+    if (text === 'normal') return ownFs !== undefined ? ownFs * 1.2 : undefined;
+    if (text.startsWith('var(') || text.startsWith('calc(')) return undefined;
+    if (/^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/.test(text)) {
       const multiplier = Number(text);
       if (!Number.isFinite(multiplier) || multiplier < 0) return undefined;
-      if (multiplier === 0) return 0;
-      if (multiplier <= 4) return fontSize !== undefined ? multiplier * fontSize : undefined;
-      return multiplier;
+      return multiplier === 0 ? 0 : (ownFs !== undefined ? multiplier * ownFs : undefined);
     }
     const match = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(px|em|rem|%)$/.exec(text);
     if (!match) return undefined;
     const numeric = Number(match[1]);
-    if (!Number.isFinite(numeric)) return undefined;
+    if (!Number.isFinite(numeric) || numeric < 0) return undefined;
     const unit = match[2];
-    let px;
-    if (unit === 'px') px = numeric;
-    else if (unit === 'em') px = fontSize !== undefined ? numeric * fontSize : undefined;
-    else if (unit === '%') px = fontSize !== undefined ? (numeric / 100) * fontSize : undefined;
-    else px = rootFontSize !== undefined ? numeric * rootFontSize : undefined;
-    return px !== undefined && px >= 0 ? px : undefined;
+    if (unit === 'px') return numeric;
+    if (unit === 'em') return ownFs !== undefined ? numeric * ownFs : undefined;
+    if (unit === '%') return ownFs !== undefined ? (numeric / 100) * ownFs : undefined;
+    const remBase = rootFontSize !== undefined && Number.isFinite(rootFontSize) && rootFontSize > 0 ? rootFontSize : 16;
+    return numeric * remBase;
   }
 
   function cleanTextKeyword(raw) {
@@ -1196,33 +1205,19 @@ export function createResolverLayoutHooks(resolver, options = {}) {
     return value === '' ? undefined : value;
   }
 
-  function normalizeTextAlignKeyword(raw) {
-    const keyword = cleanTextKeyword(raw);
-    if (keyword === undefined || CSS_WIDE_KEYWORDS.has(keyword)) return undefined;
-    if (keyword.startsWith('var(') || keyword.startsWith('calc(')) return undefined;
-    return TEXT_ALIGN_KEYWORDS.has(keyword) ? keyword : undefined;
+  function keywordNormalizer(allowed) {
+    return (raw) => {
+      const keyword = cleanTextKeyword(raw);
+      if (keyword === undefined || CSS_WIDE_KEYWORDS.has(keyword)) return undefined;
+      if (keyword.startsWith('var(') || keyword.startsWith('calc(')) return undefined;
+      return allowed.has(keyword) ? keyword : undefined;
+    };
   }
 
-  function normalizeWhiteSpaceKeyword(raw) {
-    const keyword = cleanTextKeyword(raw);
-    if (keyword === undefined || CSS_WIDE_KEYWORDS.has(keyword)) return undefined;
-    if (keyword.startsWith('var(') || keyword.startsWith('calc(')) return undefined;
-    return WHITE_SPACE_KEYWORDS.has(keyword) ? keyword : undefined;
-  }
-
-  function normalizeWordBreakKeyword(raw) {
-    const keyword = cleanTextKeyword(raw);
-    if (keyword === undefined || CSS_WIDE_KEYWORDS.has(keyword)) return undefined;
-    if (keyword.startsWith('var(') || keyword.startsWith('calc(')) return undefined;
-    return WORD_BREAK_KEYWORDS.has(keyword) ? keyword : undefined;
-  }
-
-  function normalizeOverflowWrapKeyword(raw) {
-    const keyword = cleanTextKeyword(raw);
-    if (keyword === undefined || CSS_WIDE_KEYWORDS.has(keyword)) return undefined;
-    if (keyword.startsWith('var(') || keyword.startsWith('calc(')) return undefined;
-    return OVERFLOW_WRAP_KEYWORDS.has(keyword) ? keyword : undefined;
-  }
+  const normalizeTextAlignKeyword = keywordNormalizer(TEXT_ALIGN_KEYWORDS);
+  const normalizeWhiteSpaceKeyword = keywordNormalizer(WHITE_SPACE_KEYWORDS);
+  const normalizeWordBreakKeyword = keywordNormalizer(WORD_BREAK_KEYWORDS);
+  const normalizeOverflowWrapKeyword = keywordNormalizer(OVERFLOW_WRAP_KEYWORDS);
 
   function normalizeFontStyleKeyword(raw) {
     const keyword = cleanTextKeyword(raw);
@@ -1273,77 +1268,321 @@ export function createResolverLayoutHooks(resolver, options = {}) {
     }
   }
 
-  function textStyleFieldsFromRecord(record) {
-    const fields = {};
-    const fontSize = fontSizeOfRecord(record);
-    if (fontSize !== undefined) fields.fontSize = fontSize;
+  function textStyleFieldsFromRecord(record, out = {}, onlyUndefined = false) {
+    const put = (key, value) => {
+      if (value === undefined) return;
+      if (onlyUndefined && out[key] !== undefined) return;
+      out[key] = value;
+    };
+    put('fontSize', fontSizeOfRecord(record));
     const lineHeightSlot = finiteOrUndefined(recordSlot(record, STYLE_U32.LINE_HEIGHT, readStyleF32));
-    if (lineHeightSlot !== undefined && lineHeightSlot >= 0) fields.lineHeightPx = lineHeightSlot;
+    if (lineHeightSlot !== undefined && lineHeightSlot >= 0) put('lineHeightPx', lineHeightSlot);
     const letterSpacingSlot = finiteOrUndefined(recordSlot(record, STYLE_U32.LETTER_SPACING, readStyleF32));
-    if (letterSpacingSlot !== undefined) fields.letterSpacing = letterSpacingSlot;
+    if (letterSpacingSlot !== undefined) put('letterSpacing', letterSpacingSlot);
     const fontWeightSlot = finiteOrUndefined(recordSlot(record, STYLE_U32.FONT_WEIGHT, readStyleF32));
-    if (fontWeightSlot !== undefined && fontWeightSlot > 0) fields.fontWeight = Math.min(fontWeightSlot, 1000);
+    if (fontWeightSlot !== undefined && fontWeightSlot > 0) put('fontWeight', Math.min(fontWeightSlot, 1000));
     const textAlignSlot = recordSlot(record, STYLE_U32.TEXT_ALIGN, readStyleU32);
-    const textAlignKeyword = textAlignSlot !== undefined ? TEXT_ALIGN_BY_ENUM.get(textAlignSlot) : undefined;
-    if (textAlignKeyword !== undefined) fields.textAlign = textAlignKeyword;
+    put('textAlign', textAlignSlot !== undefined ? TEXT_ALIGN_BY_ENUM.get(textAlignSlot) : undefined);
     const whiteSpaceSlot = recordSlot(record, STYLE_U32.WHITE_SPACE, readStyleU32);
-    const whiteSpaceKeyword = whiteSpaceSlot !== undefined ? WHITE_SPACE_BY_ENUM.get(whiteSpaceSlot) : undefined;
-    if (whiteSpaceKeyword !== undefined) fields.whiteSpace = whiteSpaceKeyword;
-    return fields;
+    put('whiteSpace', whiteSpaceSlot !== undefined ? WHITE_SPACE_BY_ENUM.get(whiteSpaceSlot) : undefined);
+    return out;
   }
 
-  function textStyleFieldsFromRaw(raw, fontSize, rootFontSize) {
-    const fields = {};
-    const letterSpacing = spacingLengthToPx(
-      raw.letterSpacing !== undefined ? raw.letterSpacing : raw['letter-spacing'],
-      fontSize,
-      rootFontSize,
-    );
-    if (letterSpacing !== undefined) fields.letterSpacing = letterSpacing;
-    const wordSpacing = spacingLengthToPx(
-      raw.wordSpacing !== undefined ? raw.wordSpacing : raw['word-spacing'],
-      fontSize,
-      rootFontSize,
-    );
-    if (wordSpacing !== undefined) fields.wordSpacing = wordSpacing;
-    const lineHeight = lineHeightToPx(
-      raw.lineHeight !== undefined ? raw.lineHeight : raw['line-height'],
-      fontSize,
-      rootFontSize,
-    );
-    if (lineHeight !== undefined) fields.lineHeightPx = lineHeight;
-    const textAlign = normalizeTextAlignKeyword(
-      raw.textAlign !== undefined ? raw.textAlign : raw['text-align'],
-    );
-    if (textAlign !== undefined) fields.textAlign = textAlign;
-    const whiteSpace = normalizeWhiteSpaceKeyword(
-      raw.whiteSpace !== undefined ? raw.whiteSpace : raw['white-space'],
-    );
-    if (whiteSpace !== undefined) fields.whiteSpace = whiteSpace;
-    const wordBreak = normalizeWordBreakKeyword(
-      raw.wordBreak !== undefined ? raw.wordBreak : raw['word-break'],
-    );
-    if (wordBreak !== undefined) fields.wordBreak = wordBreak;
-    const overflowWrap = normalizeOverflowWrapKeyword(
-      raw.overflowWrap !== undefined ? raw.overflowWrap : raw['overflow-wrap'],
-    );
-    if (overflowWrap !== undefined) fields.overflowWrap = overflowWrap;
-    const fontWeight = normalizeFontWeightValue(raw.fontWeight !== undefined ? raw.fontWeight : raw['font-weight']);
-    if (fontWeight !== undefined) fields.fontWeight = fontWeight;
-    const fontStyle = normalizeFontStyleKeyword(
-      raw.fontStyle !== undefined ? raw.fontStyle : raw['font-style'],
-    );
-    if (fontStyle !== undefined) fields.fontStyle = fontStyle;
-    return fields;
+  function rawField(raw, camel, kebab) {
+    if (camel in Object(raw)) {
+      const camelValue = safeTextField(() => raw[camel]);
+      if (camelValue !== undefined) return camelValue;
+    }
+    return safeTextField(() => raw[kebab]);
+  }
+
+  function textStyleFieldsFromRaw(raw, fontSize, rootFontSize, out = {}, onlyUndefined = false) {
+    const put = (key, value) => {
+      if (value === undefined) return;
+      if (onlyUndefined && out[key] !== undefined) return;
+      out[key] = value;
+    };
+    put('letterSpacing', spacingLengthToPx(rawField(raw, 'letterSpacing', 'letter-spacing'), fontSize, rootFontSize));
+    put('wordSpacing', spacingLengthToPx(rawField(raw, 'wordSpacing', 'word-spacing'), fontSize, rootFontSize));
+    const rawLhPx = safeTextField(() => raw.lineHeightPx);
+    if (rawLhPx !== undefined) {
+      if (typeof rawLhPx === 'number') {
+        if (Number.isFinite(rawLhPx) && rawLhPx >= 0) put('lineHeightPx', rawLhPx);
+      } else {
+        put('lineHeightPx', spacingLengthToPx(rawLhPx, fontSize, rootFontSize));
+      }
+    }
+    if (out.lineHeightPx === undefined) {
+      put('lineHeightPx', lineHeightToPx(rawField(raw, 'lineHeight', 'line-height'), fontSize, rootFontSize));
+    }
+    put('textAlign', normalizeTextAlignKeyword(rawField(raw, 'textAlign', 'text-align')));
+    put('whiteSpace', normalizeWhiteSpaceKeyword(rawField(raw, 'whiteSpace', 'white-space')));
+    put('wordBreak', normalizeWordBreakKeyword(rawField(raw, 'wordBreak', 'word-break')));
+    put('overflowWrap', normalizeOverflowWrapKeyword(rawField(raw, 'overflowWrap', 'overflow-wrap')));
+    put('fontWeight', normalizeFontWeightValue(rawField(raw, 'fontWeight', 'font-weight')));
+    put('fontStyle', normalizeFontStyleKeyword(rawField(raw, 'fontStyle', 'font-style')));
+    return out;
+  }
+
+  // Own-declaration extraction (cascade winners declared on this node,
+  // as opposed to values inherited from an ancestor's raw string).
+  // Needed because CSS inherits the COMPUTED value of letter-spacing /
+  // line-height / word-spacing (px for lengths, unitless factor for
+  // unitless line-height) while StyleResolver's `entry.effective` map
+  // carries the parent's raw declaration text: a child with font-size
+  // 40px under a parent declaring `letter-spacing: 0.1em` must inherit
+  // 2px (slot value), not 4px, whereas a child declaring its own
+  // `0.1em` at font-size 40px (or `50%` which the resolver folds against
+  // viewport width) must resolve against its own font-size.
+  const TEXT_OWN_PROPS = new Set([
+    'letter-spacing', 'word-spacing', 'line-height', 'text-align',
+    'white-space', 'word-break', 'overflow-wrap', 'font-weight', 'font-style',
+  ]);
+  const TEXT_INHERITED_PROPS = new Set([
+    'font-weight', 'font-style', 'line-height', 'letter-spacing',
+    'text-align', 'white-space', 'word-break', 'overflow-wrap',
+  ]);
+  const TYPOGRAPHY_DECL_PROPS = new Set([
+    ...TEXT_OWN_PROPS, 'font', 'font-size',
+  ]);
+  const TYPOGRAPHY_CASCADE_PROPS = new Set([
+    ...TYPOGRAPHY_DECL_PROPS, 'word-wrap',
+  ]);
+  const PROP_ALIASES = Object.freeze({ 'word-wrap': 'overflow-wrap' });
+
+  function normalizeOwnPropName(prop) {
+    if (typeof prop !== 'string') return '';
+    let p = prop.trim();
+    if (!p) return '';
+    if (p.startsWith('--')) return p;
+    p = p.replace(/([a-z0-9])([A-Z])/g, '$1-$2').replace(/([A-Z]+)([A-Z][a-z])/g, '$1-$2').toLowerCase();
+    p = p.replace(/^-(webkit|moz|ms|o)-/, '').replace(/^(webkit|moz|ms|o)-/, '');
+    return PROP_ALIASES[p] || p;
+  }
+
+  function splitOwnImportant(rawValue, important) {
+    try {
+      let value = rawValue === null || rawValue === undefined ? '' : String(rawValue).trim();
+      let imp = important === true || important === 'important';
+      const m = /^(.*?)\s*!\s*important\s*$/i.exec(value);
+      if (m) {
+        value = m[1].trim();
+        imp = true;
+      }
+      return { value, important: imp };
+    } catch (_importantError) {
+      return { value: '', important: false };
+    }
+  }
+
+  function ruleDeclaresTypography(rule) {
+    if (!rule || !Array.isArray(rule.declarations)) return false;
+    for (const d of rule.declarations) {
+      const p = normalizeOwnPropName(d && d.prop);
+      if (p === 'all' || p.startsWith('--') || TYPOGRAPHY_CASCADE_PROPS.has(p)) return true;
+    }
+    return false;
+  }
+
+  const typographyRulesCache = new WeakMap();
+
+  function typographyRulesFor() {
+    if (!Array.isArray(resolver._rules)) return null;
+    const rules = resolver._rules;
+    const cached = typographyRulesCache.get(rules);
+    if (cached) return cached;
+    const filtered = [];
+    for (let i = 0; i < rules.length; i += 1) {
+      if (ruleDeclaresTypography(rules[i])) filtered.push(rules[i]);
+    }
+    typographyRulesCache.set(rules, filtered);
+    return filtered;
+  }
+
+  function compareOwnDeclPriority(a, b) {
+    if (a.important !== b.important) return a.important ? 1 : -1;
+    if (a.inline !== b.inline) return a.inline ? 1 : -1;
+    for (let i = 0; i < 3; i += 1) {
+      if (a.specificity[i] !== b.specificity[i]) return a.specificity[i] - b.specificity[i];
+    }
+    if (a.order !== b.order) return a.order - b.order;
+    return a.index - b.index;
+  }
+
+  function collectOwnInlineDeclarations(node, out) {
+    const style = safeTextField(() => node.style);
+    if (!style) return;
+    const push = (prop, value, important) => {
+      const name = normalizeOwnPropName(prop);
+      if (!name || (!TYPOGRAPHY_CASCADE_PROPS.has(name) && name !== 'all' && !name.startsWith('--'))) return;
+      const parsed = splitOwnImportant(value, important);
+      if (!parsed.value) return;
+      out.push({
+        prop: name,
+        value: parsed.value,
+        important: parsed.important,
+        inline: true,
+        specificity: [0, 0, 0],
+        order: 0,
+        index: out.length,
+      });
+    };
+    try {
+      if (typeof style === 'string') {
+        for (const d of parseCssDeclarations(style)) push(d.prop, d.value, d.important);
+      } else if (typeof style === 'object') {
+        if (typeof style.cssText === 'string' && style.cssText) {
+          for (const d of parseCssDeclarations(style.cssText)) push(d.prop, d.value, d.important);
+        }
+        for (const key of Object.keys(style)) {
+          if (key === 'cssText' || key === 'length') continue;
+          const val = style[key];
+          if (val === null || val === undefined || typeof val === 'function') continue;
+          if (typeof val === 'object') {
+            if (val.value !== undefined && val.value !== null) push(key, val.value, val.important === true);
+          } else {
+            push(key, val, false);
+          }
+        }
+      }
+    } catch (_inlineError) {
+      // Ignore unreadable inline style fragments; rule declarations still apply.
+    }
+  }
+
+  function buildOwnLonghands(sortedDecls, rawCustom) {
+    const lookup = (name) => (rawCustom.has(name) ? rawCustom.get(name) : undefined);
+    const longhands = new Map();
+    for (const d of sortedDecls) {
+      if (d.prop === 'all') {
+        const allValue = resolveVars(d.value, lookup);
+        if (allValue === null || allValue === undefined) continue;
+        const t = allValue.trim().toLowerCase();
+        if (t === 'initial' || t === 'inherit' || t === 'unset' || t === 'revert' || t === 'revert-layer') {
+          for (const prop of TEXT_OWN_PROPS) longhands.set(prop, { value: t });
+        }
+        continue;
+      }
+      if (d.prop.startsWith('--')) continue;
+      const resolved = resolveVars(d.value, lookup);
+      if (resolved === null || resolved === undefined) continue;
+      const value = resolved.trim();
+      if (!value) continue;
+      let lower = value.toLowerCase();
+      if (lower === 'unset' || lower === 'revert' || lower === 'revert-layer') {
+        lower = TEXT_INHERITED_PROPS.has(d.prop) ? 'inherit' : 'initial';
+      }
+      if (lower === 'initial') {
+        for (const lp of shorthandLonghands(d.prop)) {
+          if (TEXT_OWN_PROPS.has(lp)) longhands.set(lp, { value: 'initial' });
+        }
+        continue;
+      }
+      if (lower === 'inherit') {
+        for (const lp of shorthandLonghands(d.prop)) {
+          if (TEXT_OWN_PROPS.has(lp)) longhands.set(lp, { value: 'inherit' });
+        }
+        continue;
+      }
+      if (isShorthand(d.prop)) {
+        const expanded = expandShorthand(d.prop, value);
+        if (!expanded) continue;
+        for (const lp of Object.keys(expanded)) {
+          if (TEXT_OWN_PROPS.has(lp)) longhands.set(lp, { value: expanded[lp] });
+        }
+      } else if (TEXT_OWN_PROPS.has(d.prop)) {
+        longhands.set(d.prop, { value });
+      }
+    }
+    return longhands;
+  }
+
+  const ownDeclMemo = new WeakMap();
+
+  function ownDeclarationsFor(node, entry, vp) {
+    if (!entry || typeof entry !== 'object') return new Map();
+    let byEntry = ownDeclMemo.get(entry);
+    if (byEntry && byEntry.has(node)) return byEntry.get(node);
+
+    const decls = [];
+    const rules = typographyRulesFor();
+    if (rules) {
+      for (let i = 0; i < rules.length; i += 1) {
+        const rule = rules[i];
+        if (rule.media !== null && rule.media !== undefined && rule.media !== '') {
+          let mediaOk = false;
+          try {
+            mediaOk = matchesMedia(rule.media, vp || { width: 0, height: 0 });
+          } catch (_mediaError) {
+            mediaOk = false;
+          }
+          if (!mediaOk) continue;
+        }
+        let m;
+        try {
+          m = matchSelector(rule.ast, node);
+        } catch (_matchError) {
+          continue;
+        }
+        if (!m || !m.matched) continue;
+        for (let j = 0; j < rule.declarations.length; j += 1) {
+          const d = rule.declarations[j];
+          const prop = normalizeOwnPropName(d && d.prop);
+          if (!TYPOGRAPHY_CASCADE_PROPS.has(prop) && prop !== 'all' && !(prop && prop.startsWith('--'))) continue;
+          const parsed = splitOwnImportant(d.value, d.important);
+          if (!parsed.value) continue;
+          decls.push({
+            prop,
+            value: parsed.value,
+            important: parsed.important,
+            inline: false,
+            specificity: m.specificity || [0, 0, 0],
+            order: typeof rule.order === 'number' ? rule.order : 0,
+            index: j,
+          });
+        }
+      }
+    }
+    collectOwnInlineDeclarations(node, decls);
+    const sorted = decls.sort(compareOwnDeclPriority);
+    const rawCustom = safeTextField(() => entry.rawCustom);
+    const custom = rawCustom instanceof Map ? rawCustom : new Map();
+    const map = buildOwnLonghands(sorted, custom);
+    if (!byEntry) {
+      byEntry = new WeakMap();
+      ownDeclMemo.set(entry, byEntry);
+    }
+    byEntry.set(node, map);
+    return map;
+  }
+
+  function inheritedFontStyleFor(node, vp) {
+    if (typeof resolver._lookupSideEntry !== 'function' || typeof resolver.resolveNode !== 'function') return undefined;
+    let current = safeTextField(() => node.parentNode);
+    let guard = 0;
+    while (current && typeof current === 'object' && guard < 256) {
+      guard += 1;
+      try {
+        resolver.resolveNode(current, vp ? { viewport: vp } : undefined);
+        const entry = resolver._lookupSideEntry(current);
+        const ex = typeof resolver.getBoxExtras === 'function' ? resolver.getBoxExtras(current) : null;
+        const raw = ex && ex.fontStyle !== undefined
+          ? ex.fontStyle
+          : (entry && entry.effective ? sideEffectiveGet(entry.effective, 'font-style') : undefined);
+        const kw = normalizeFontStyleKeyword(raw);
+        if (kw !== undefined) return kw;
+      } catch (_ancestorError) {
+        return undefined;
+      }
+      current = safeTextField(() => current.parentNode);
+    }
+    return undefined;
   }
 
   function textStyleFor(node, viewport) {
     if (!hasResolver || !node || typeof node !== 'object') return undefined;
     try {
       const vp = resolveViewport(viewport);
-      // Resolve the node's computed record once (lazily, like the other
-      // side-channel hooks) so slot values and the element font-size
-      // are available as unit-conversion bases.
       let record = null;
       if (typeof resolver.resolveNode === 'function') {
         try {
@@ -1352,88 +1591,237 @@ export function createResolverLayoutHooks(resolver, options = {}) {
           record = null;
         }
       }
+      let entry = null;
+      if (typeof resolver._lookupSideEntry === 'function') {
+        entry = safeTextField(() => resolver._lookupSideEntry(node)) || null;
+      }
       const accessor = callResolverAccessor('getTextStyle', node, viewport);
       const accessorRaw = accessor.present && accessor.value && typeof accessor.value === 'object'
         ? accessor.value
         : null;
       let fontSize = fontSizeOfRecord(record);
-      if (fontSize === undefined && accessorRaw) {
-        const rawFontSize = accessorRaw.fontSize !== undefined
-          ? accessorRaw.fontSize
-          : accessorRaw['font-size'];
-        fontSize = spacingLengthToPx(rawFontSize, undefined, rootFontSizeOf(node, viewport));
-      }
+      if (fontSize === undefined && entry) fontSize = finiteOrUndefined(entry.fontSize);
       const rootFontSize = rootFontSizeOf(node, viewport);
-      const out = {};
-      // 1. Purpose-built resolver accessor: unit-convert its raw answer.
-      if (accessorRaw) {
-        Object.assign(out, textStyleFieldsFromRaw(accessorRaw, fontSize, rootFontSize));
+      if (fontSize === undefined && accessorRaw) {
+        fontSize = spacingLengthToPx(
+          rawField(accessorRaw, 'fontSize', 'font-size'),
+          undefined,
+          rootFontSize,
+        );
+        if (fontSize !== undefined && fontSize <= 0) fontSize = undefined;
       }
-      // The effective record is read before the slots: it carries the
-      // authored declarations, and its converted values must win over
-      // slot echoes (a freshly-created record reads 1.2 * default
-      // line-height / 0 letter-spacing initials that would otherwise
-      // shadow a declared conversion). Slot values fill the rest.
-      const effective = sideEffectiveFor(node, viewport);
+      const out = {};
+      if (accessorRaw) {
+        textStyleFieldsFromRaw(accessorRaw, fontSize, rootFontSize, out);
+      }
+
+      // Own cascade declarations (rules / inline / font shorthand) win
+      // over slot echoes and are resolved against THIS element's own
+      // font-size (or inherited font-size as the CSS percentage base).
+      const isElement = (() => {
+        const nt = safeTextField(() => node.nodeType);
+        if (typeof nt === 'number') return nt === 1;
+        return Boolean(safeTextField(() => node.tagName) || safeTextField(() => node._tagLower));
+      })();
+      const own = entry && isElement ? ownDeclarationsFor(node, entry, vp) : new Map();
+      const parentEntry = (() => {
+        if (typeof resolver._lookupSideEntry !== 'function') return null;
+        const parent = safeTextField(() => node.parentNode);
+        if (!parent || typeof parent !== 'object') return null;
+        let pe = safeTextField(() => resolver._lookupSideEntry(parent)) || null;
+        if (!pe && typeof resolver.resolveNode === 'function') {
+          try {
+            resolver.resolveNode(parent, vp ? { viewport: vp } : undefined);
+            pe = safeTextField(() => resolver._lookupSideEntry(parent)) || null;
+          } catch (_parentResolveError) {
+            pe = null;
+          }
+        }
+        return pe;
+      })();
+      const parentFontSize = parentEntry ? finiteOrUndefined(parentEntry.fontSize) : undefined;
+      const lhPctBase = fontSize !== undefined ? fontSize : parentFontSize;
+      const lsPctBase = parentFontSize !== undefined ? parentFontSize : fontSize;
+
+      const parentOwn = parentEntry && parentEntry.node
+        ? ownDeclarationsFor(parentEntry.node, parentEntry, vp)
+        : new Map();
+      const parentDeclaredLengthPx = (prop) => {
+        if (!parentEntry) return undefined;
+        const pfs = finiteOrUndefined(parentEntry.fontSize);
+        const pDecl = parentOwn.get(prop);
+        if (pDecl && pDecl.value) {
+          const pv = pDecl.value.trim().toLowerCase();
+          if (pv !== 'inherit' && pv !== 'initial') {
+            if (pv.endsWith('%')) {
+              const pct = Number(pv.slice(0, -1));
+              return Number.isFinite(pct) && (prop !== 'line-height' || pct >= 0) && pfs !== undefined
+                ? (pct / 100) * pfs
+                : undefined;
+            }
+            return prop === 'line-height'
+              ? lineHeightToPx(pDecl.value, pfs, rootFontSize)
+              : spacingLengthToPx(pDecl.value, pfs, rootFontSize);
+          }
+          if (pv === 'initial') return prop === 'line-height' && pfs !== undefined ? pfs * 1.2 : 0;
+        }
+        return undefined;
+      };
+      const inheritedLetterSpacingPx = () => {
+        if (!parentEntry) return undefined;
+        const fromParentOwn = parentDeclaredLengthPx('letter-spacing');
+        if (fromParentOwn !== undefined) return fromParentOwn;
+        const slot = finiteOrUndefined(recordSlot(parentEntry.record, STYLE_U32.LETTER_SPACING, readStyleF32));
+        return slot !== undefined ? slot : undefined;
+      };
+      const inheritedLineHeightPx = (childFs) => {
+        if (!parentEntry) return undefined;
+        if (parentOwn.has('line-height')) {
+          const raw = parentOwn.get('line-height').value.trim().toLowerCase();
+          if (/^[+-]?(?:\d+\.?\d*|\.\d+)$/.test(raw)) {
+            const factor = Number(raw);
+            return Number.isFinite(factor) && factor >= 0 && childFs !== undefined ? factor * childFs : undefined;
+          }
+        }
+        const rawEff = parentEntry.effective ? sideEffectiveGet(parentEntry.effective, 'line-height') : undefined;
+        if (!parentOwn.has('line-height') && typeof rawEff === 'string' && /^[+-]?(?:\d+\.?\d*|\.\d+)$/.test(rawEff.trim())) {
+          const factor = Number(rawEff.trim());
+          if (Number.isFinite(factor) && factor >= 0 && childFs !== undefined) return factor * childFs;
+        }
+        const slot = finiteOrUndefined(recordSlot(parentEntry.record, STYLE_U32.LINE_HEIGHT, readStyleF32));
+        return slot !== undefined && slot >= 0 ? slot : undefined;
+      };
+
+      const applyOwnLength = (prop, targetKey, convert, slotIdx) => {
+        if (out[targetKey] !== undefined) return;
+        const decl = own.get(prop);
+        if (!decl) return;
+        const v = decl.value;
+        const low = v.trim().toLowerCase();
+        if (low === 'inherit') {
+          if (prop === 'word-spacing') {
+            if (parentEntry && parentEntry.effective) {
+              const parentRaw = sideEffectiveGet(parentEntry.effective, 'word-spacing');
+              const fromParent = spacingLengthToPx(parentRaw, parentFontSize, rootFontSize);
+              if (fromParent !== undefined) out.wordSpacing = fromParent;
+            }
+            return;
+          }
+          const inherited = prop === 'letter-spacing'
+            ? inheritedLetterSpacingPx()
+            : inheritedLineHeightPx(fontSize);
+          if (inherited !== undefined) out[targetKey] = inherited;
+          else if (parentEntry && slotIdx !== undefined) {
+            const slot = finiteOrUndefined(recordSlot(parentEntry.record, slotIdx, readStyleF32));
+            if (slot !== undefined) out[targetKey] = slot;
+          }
+          return;
+        }
+        if (low === 'initial') {
+          out[targetKey] = targetKey === 'lineHeightPx' && fontSize !== undefined ? fontSize * 1.2 : 0;
+          return;
+        }
+        if (prop === 'line-height' && low.endsWith('%')) {
+          const pct = Number(low.slice(0, -1));
+          if (Number.isFinite(pct) && pct >= 0 && fontSize !== undefined) {
+            out.lineHeightPx = (pct / 100) * fontSize;
+          }
+          return;
+        }
+        const converted = convert(v, fontSize, rootFontSize);
+        if (converted !== undefined) out[targetKey] = converted;
+      };
+
+      const percentAwareSpacing = (v, fs, rfs) => {
+        const t = typeof v === 'string' ? v.trim().toLowerCase() : '';
+        if (t.endsWith('%')) {
+          const pct = Number(t.slice(0, -1));
+          const base = fontSize !== undefined ? fontSize : lsPctBase;
+          return Number.isFinite(pct) && base !== undefined ? (pct / 100) * base : undefined;
+        }
+        return spacingLengthToPx(v, fs, rfs);
+      };
+
+      applyOwnLength('letter-spacing', 'letterSpacing', percentAwareSpacing, STYLE_U32.LETTER_SPACING);
+      applyOwnLength('word-spacing', 'wordSpacing', percentAwareSpacing, STYLE_U32.LETTER_SPACING);
+      applyOwnLength('line-height', 'lineHeightPx', (v, fs, rfs) => lineHeightToPx(v, fs !== undefined ? fs : lhPctBase, rfs), STYLE_U32.LINE_HEIGHT);
+
+      const applyOwnKeyword = (prop, targetKey, normalizer, slotIdx, enumMap) => {
+        if (out[targetKey] !== undefined) return;
+        const decl = own.get(prop);
+        if (!decl) return;
+        const low = decl.value.trim().toLowerCase();
+        if (low === 'inherit') {
+          if (targetKey === 'whiteSpace' && parentEntry) {
+            const parentWs = normalizeWhiteSpaceKeyword(parentEntry.whiteSpace);
+            if (parentWs !== undefined) out.whiteSpace = parentWs;
+          }
+          return;
+        }
+        if (low === 'initial') {
+          const initialMap = {
+            textAlign: 'left',
+            whiteSpace: 'normal',
+            wordBreak: 'normal',
+            overflowWrap: 'normal',
+            fontWeight: 400,
+            fontStyle: 'normal',
+          };
+          if (initialMap[targetKey] !== undefined) out[targetKey] = initialMap[targetKey];
+          return;
+        }
+        const value = normalizer(decl.value);
+        if (value !== undefined) out[targetKey] = value;
+        else if (slotIdx !== undefined && enumMap) {
+          const slot = recordSlot(record, slotIdx, readStyleU32);
+          const kw = slot !== undefined ? enumMap.get(slot) : undefined;
+          if (kw !== undefined) out[targetKey] = kw;
+        }
+      };
+      applyOwnKeyword('text-align', 'textAlign', normalizeTextAlignKeyword, STYLE_U32.TEXT_ALIGN, TEXT_ALIGN_BY_ENUM);
+      applyOwnKeyword('white-space', 'whiteSpace', normalizeWhiteSpaceKeyword, STYLE_U32.WHITE_SPACE, WHITE_SPACE_BY_ENUM);
+      applyOwnKeyword('word-break', 'wordBreak', normalizeWordBreakKeyword);
+      applyOwnKeyword('overflow-wrap', 'overflowWrap', normalizeOverflowWrapKeyword);
+      applyOwnKeyword('font-weight', 'fontWeight', normalizeFontWeightValue, STYLE_U32.FONT_WEIGHT);
+      applyOwnKeyword('font-style', 'fontStyle', normalizeFontStyleKeyword);
+
+      // Effective side record: word-spacing is non-inherited in CSS, so
+      // any `word-spacing` in `effective` belongs to this node (unless it
+      // was an explicit `inherit` handled above). letter-spacing and
+      // line-height ARE inherited: if the raw string equals the parent
+      // element's raw string and this node declared no own value, it is an
+      // inherited value — keep the slot's computed px (letter-spacing) or
+      // re-apply the inherited unitless line-height factor below, never
+      // re-multiplying a parent's em/% raw string by this node's font-size.
+      const inheritedFromParent = (prop) => Boolean(
+        !own.has(prop)
+        && parentEntry
+        && parentEntry.effective
+        && sideEffectiveGet(parentEntry.effective, prop) !== undefined
+        && sideEffectiveGet(parentEntry.effective, prop) === sideEffectiveGet(entry && entry.effective, prop)
+      );
+
+      const effective = entry && entry.effective && typeof entry.effective.get === 'function'
+        ? entry.effective
+        : (!entry ? sideEffectiveFor(node, viewport) : null);
       if (effective) {
         if (out.wordSpacing === undefined) {
-          const value = spacingLengthToPx(sideEffectiveGet(effective, 'word-spacing'), fontSize, rootFontSize);
+          const rawWs = sideEffectiveGet(effective, 'word-spacing');
+          const wsBase = !isElement && parentFontSize !== undefined ? parentFontSize : fontSize;
+          const value = spacingLengthToPx(rawWs, wsBase, rootFontSize);
           if (value !== undefined) out.wordSpacing = value;
         }
-        if (out.letterSpacing === undefined) {
-          const rawLetterSpacing = sideEffectiveGet(effective, 'letter-spacing');
-          // The resolver folds letter-spacing em/% against the OWN
-          // font-size into the slot; when the slot already carries
-          // that folded px (non-zero, or a declared 0), trust it over
-          // re-deriving — only a slot echo of the 0 initial with a
-          // declared effective value needs the conversion below.
-          const slotValue = record
-            ? finiteOrUndefined(recordSlot(record, STYLE_U32.LETTER_SPACING, readStyleF32))
-            : undefined;
-          const converted = spacingLengthToPx(rawLetterSpacing, fontSize, rootFontSize);
-          if (converted !== undefined && (slotValue === undefined || slotValue === 0)) {
-            out.letterSpacing = converted;
-          } else if (slotValue !== undefined) {
-            out.letterSpacing = slotValue;
-          } else if (converted !== undefined) {
-            out.letterSpacing = converted;
-          }
+        if (isElement && out.letterSpacing === undefined) {
+          const value = inheritedFromParent('letter-spacing')
+            ? inheritedLetterSpacingPx()
+            : spacingLengthToPx(sideEffectiveGet(effective, 'letter-spacing'), fontSize, rootFontSize);
+          if (value !== undefined) out.letterSpacing = value;
         }
-        if (out.lineHeightPx === undefined) {
-          const rawLineHeight = sideEffectiveGet(effective, 'line-height');
-          const slotValue = record
-            ? finiteOrUndefined(recordSlot(record, STYLE_U32.LINE_HEIGHT, readStyleF32))
-            : undefined;
-          // Unit-bearing lengths (px/em/rem/%) are already folded by
-          // the resolver into the slot (em/% against the PARENT
-          // font-size); only unitless declarations are converted
-          // here, against the own font-size. A slot echoing the
-          // 1.2x initial over a declared unit length means no real
-          // slot exists (hand-built record), so the conversion —
-          // against own font-size — is the only available answer.
-          const hasUnit = typeof rawLineHeight === 'string'
-            && /(?:px|em|rem|%)\s*(?:!important\s*)?$/i.test(rawLineHeight.trim());
-          const converted = lineHeightToPx(rawLineHeight, fontSize, rootFontSize);
-          const useSlot = slotValue !== undefined && slotValue >= 0
-            && !(hasUnit && fontSize !== undefined && Math.abs(slotValue - fontSize * 1.2) < 1e-3);
-          // The resolver folds line-height into the slot itself
-          // (em/% against the PARENT font-size, unitless multipliers
-          // against own font-size), so slot values pass through
-          // verbatim — re-deriving em against own font-size would
-          // double-fold. A hand-built record echoing the 1.2x initial
-          // with a declared effective value is the exception: when
-          // the slot exactly equals 1.2 * fontSize (the initial) and
-          // the converted declaration differs, the declaration wins.
-          const isInitialEcho = slotValue !== undefined
-            && fontSize !== undefined
-            && Math.abs(slotValue - fontSize * 1.2) < 1e-3;
-          if (converted !== undefined && (slotValue === undefined || isInitialEcho)) {
-            out.lineHeightPx = converted;
-          } else if (slotValue !== undefined && slotValue >= 0) {
-            out.lineHeightPx = slotValue;
-          } else if (converted !== undefined) {
-            out.lineHeightPx = converted;
-          }
+        if (isElement && out.lineHeightPx === undefined) {
+          const value = inheritedFromParent('line-height')
+            ? inheritedLineHeightPx(fontSize)
+            : lineHeightToPx(sideEffectiveGet(effective, 'line-height'), fontSize, rootFontSize);
+          if (value !== undefined) out.lineHeightPx = value;
         }
         if (out.textAlign === undefined) {
           const value = normalizeTextAlignKeyword(sideEffectiveGet(effective, 'text-align'));
@@ -1460,18 +1848,42 @@ export function createResolverLayoutHooks(resolver, options = {}) {
           if (value !== undefined) out.fontStyle = value;
         }
       }
-      // 2. Computed StyleRecord slots (already px / enums in the
-      // resolver's folded units).
-      if (record && typeof record === 'object') {
-        for (const [key, value] of Object.entries(textStyleFieldsFromRecord(record))) {
-          if (out[key] === undefined) out[key] = value;
+
+      // Computed StyleRecord slots and entry-level computed fields fill
+      // every field not already resolved above. Inherited letter-spacing
+      // lengths arrive in computed px here (never re-scaled).
+      if (entry) {
+        if (out.fontWeight === undefined) {
+          const w = normalizeFontWeightValue(entry.fontWeight);
+          if (w !== undefined) out.fontWeight = w;
+        }
+        if (out.whiteSpace === undefined) {
+          const ws = normalizeWhiteSpaceKeyword(entry.whiteSpace);
+          if (ws !== undefined) out.whiteSpace = ws;
+        }
+        if (out.wordBreak === undefined) {
+          const wb = normalizeWordBreakKeyword(entry.wordBreak);
+          if (wb !== undefined) out.wordBreak = wb;
+        }
+        if (out.overflowWrap === undefined) {
+          const ow = normalizeOverflowWrapKeyword(entry.overflowWrap);
+          if (ow !== undefined) out.overflowWrap = ow;
         }
       }
-      // 3. No-slot side channels: box extras (font-style plus the
-      // white-space / word-break / overflow-wrap strings, whose
-      // break-spaces keyword the u32 slot cannot express). The
-      // effective map was already consulted above (word-spacing has
-      // no slot at all; its authored declarations win over echoes).
+      if (!isElement && parentEntry && parentEntry.node && parentEntry.node !== node) {
+        const fromParent = textStyleFor(parentEntry.node, vp);
+        if (fromParent && typeof fromParent === 'object') {
+          for (const [key, value] of Object.entries(fromParent)) {
+            if (out[key] === undefined) out[key] = value;
+          }
+        }
+      }
+      if (record && typeof record === 'object') {
+        textStyleFieldsFromRecord(record, out, true);
+      }
+
+      // Side channels without StyleRecord slots: box extras (fontStyle
+      // and keyword strings including break-spaces).
       let boxExtras = null;
       if (typeof resolver.getBoxExtras === 'function') {
         try {
@@ -1479,6 +1891,14 @@ export function createResolverLayoutHooks(resolver, options = {}) {
         } catch (_boxExtrasError) {
           boxExtras = null;
         }
+      }
+      if (out.fontStyle === undefined && boxExtras && typeof boxExtras === 'object') {
+        const value = normalizeFontStyleKeyword(safeTextField(() => boxExtras.fontStyle));
+        if (value !== undefined) out.fontStyle = value;
+      }
+      if (out.fontStyle === undefined && !isElement && !parentEntry) {
+        const inheritedStyle = inheritedFontStyleFor(node, vp);
+        if (inheritedStyle !== undefined) out.fontStyle = inheritedStyle;
       }
       if (boxExtras && typeof boxExtras === 'object') {
         if (out.fontStyle === undefined) {
@@ -1498,7 +1918,13 @@ export function createResolverLayoutHooks(resolver, options = {}) {
           if (value !== undefined) out.overflowWrap = value;
         }
       }
-      if (out.lineHeightPx !== undefined) out.lineHeight = out.lineHeightPx;
+      if (out.lineHeightPx !== undefined) {
+        // `lineHeight` is read by air-layout's snapshot, air-runtime's
+        // layoutOptionsFor and air-font's font engine. Keep it strictly px
+        // (`lineHeightPx` is the strict-px M514 alias) — never emit a bare
+        // multiplier where a px line box is expected.
+        out.lineHeight = out.lineHeightPx;
+      }
       return Object.keys(out).length > 0 ? out : undefined;
     } catch (_textStyleError) {
       return undefined;

@@ -11,11 +11,13 @@
 //     unitless lineHeight numbers in (0, 4) as fontSize multipliers,
 //     and 'em' / '%' strings as fontSize-relative; its align/white-space
 //     normalizers accept the same keyword sets above.
-//   - The StyleResolver already folds `letter-spacing: 0.14em` and
-//     unitless `line-height: 1.5` into px against the element's own
-//     font-size when it writes the slots, so slot values must pass
-//     through as px (never re-multiplied) while raw accessor /
-//     effective strings must be converted exactly once here.
+//   - Because air-font treats numeric lineHeight <= 4 as a multiplier
+//     (`lineHeightPxFromStyle`), the adapter emits `lineHeight` and
+//     `lineHeightPx` as resolved px numbers. Own declarations are
+//     converted against the element's own font-size; inherited values
+//     keep their computed CSS meaning (inherited letter-spacing px slots
+//     pass through without re-multiplication, inherited unitless
+//     line-height keeps its factor against the child's font-size).
 //
 // Classic option-mapping bugs pinned against regressions: `||`
 // defaulting that turns a declared `0` letter-spacing / line-height
@@ -130,9 +132,9 @@ test('M1057 line-height: unitless 1.5 at 16px -> 24px px (not twice-multiplied, 
   const pxLength = hooks.getTextStyle(findByClass(doc.documentElement, 'p'), VP);
   const emLength = hooks.getTextStyle(findByClass(doc.documentElement, 'e'), VP);
   assert.equal(unitless.lineHeightPx, 24, '1.5 * 16 folded once by the resolver slot');
-  assert.equal(unitless.lineHeight, 24, 'lineHeight mirrors the px value for multiplier-band consumers');
+  assert.equal(unitless.lineHeight, 24, 'lineHeight is px (matches lineHeightPx) for measureTextRun / layoutOptionsFor consumers');
   assert.equal(pxLength.lineHeightPx, 18, '"18px" stays 18px, never re-read as a ratio');
-  assert.equal(emLength.lineHeightPx, 24, 'resolver folds line-height em against the PARENT font-size (1.5 * 16 default), slot passes through verbatim');
+  assert.equal(emLength.lineHeightPx, 30, 'own `line-height: 1.5em` at font-size 20px is 1.5 * 20 = 30px against own font-size (not parent 16px slot 24)');
 });
 
 test('M1057 explicit 0 letter-spacing and 0 line-height survive (no || fallback to a default)', () => {
@@ -223,7 +225,7 @@ test('M1057 raw effective letter-spacing em/% convert once against the element f
   assert.ok(Math.abs(at('0.14em', 12) - 1.68) < 1e-9, '12px base differs from 24px base');
 });
 
-test('M1057 raw effective unitless line-height band: <=4 multiplies, >4 is px, 0 stays 0', () => {
+test('M1057 raw effective line-height: unitless multiplies at any magnitude, px stays px, 0 stays 0', () => {
   const at = (raw, fontSize = 16) => hooksWithEffective(
     new Map([['line-height', raw]]),
     { resolveNode: () => recordWith({ fontSize }) },
@@ -233,10 +235,12 @@ test('M1057 raw effective unitless line-height band: <=4 multiplies, >4 is px, 0
   assert.equal(at('2'), 32, 'unitless 2 * 16px');
   assert.equal(at(1.5), 24, 'numeric multiplier folds the same way');
   assert.equal(at('18px'), 18, 'px length is never treated as a ratio');
-  assert.equal(at('1.5em'), 24, 'em length * fontSize');
+  assert.equal(at('1.5em'), 24, 'em length * own fontSize');
   assert.equal(at('0'), 0, 'declared 0 stays 0, never a fallback');
   assert.equal(at(0), 0, 'numeric 0 stays 0');
-  assert.equal(at('24'), 24, 'unitless string above the band (24 > 4) reads as px, not 24 * 16');
+  assert.equal(at('24'), 384, 'unitless 24 is a CSS line-height multiplier: 24 * 16 = 384px, never read as 24px');
+  assert.equal(at('0.2'), 3.2, 'unitless 0.2 is 0.2 * fontSize px (never read as 0.2px)');
+  assert.equal(at('150%'), 24, '150% resolves against own font-size: 1.5 * 16 = 24px');
   const negative = hooksWithEffective(new Map([['line-height', '-1.5']])).getTextStyle(NODE, VP);
   assert.equal(negative?.lineHeightPx, undefined, 'negative line-height is invalid, field omitted (no slot to fall back to)');
 });
