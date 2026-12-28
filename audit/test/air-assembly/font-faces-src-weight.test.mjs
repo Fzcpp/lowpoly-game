@@ -210,6 +210,40 @@ test('normalized face carries clean url/format/src/urls; loader weight is numeri
   assert.equal(face.style, 'italic');
 });
 
+test('P2-1: comments inside @font-face block do not drop the rule', () => {
+  const before = parseFontFaceCss('@font-face{/* hi */ font-family:"C"; src:url(x.woff2) format("woff2")}');
+  assert.deepEqual(before.map((d) => d.family), ['C']);
+  assert.equal(before[0].url, 'x.woff2');
+  const between = parseFontFaceCss('@font-face{font-family:"C"; /* note */ src:url(x.woff2) format("woff2"); font-weight:700}');
+  assert.equal(between.length, 1);
+  assert.equal(between[0].family, 'C');
+  assert.equal(between[0].url, 'x.woff2');
+  assert.equal(between[0].weight, '700');
+  const trailing = parseFontFaceCss('@font-face{font-family:"C"; src:url(x.woff2) /* tail */; font-style:italic}');
+  assert.equal(trailing[0].style, 'italic');
+});
+
+test('P2-2: semicolon inside quoted url() does not truncate src', () => {
+  const ds = parseFontFaceCss('@font-face{font-family:"C"; src:url("x;y.woff2") format("woff2")}');
+  assert.equal(ds.length, 1);
+  assert.equal(ds[0].url, 'x;y.woff2');
+  assert.equal(ds[0].format, 'woff2');
+  const data = parseFontFaceCss('@font-face{font-family:"D"; src:url(data:font/woff2;base64,AAA) format("woff2")}');
+  assert.equal(data[0].url, 'data:font/woff2;base64,AAA');
+});
+
+test('P2-3: uppercase @FONT-FACE matches; commented-out rule is ignored', () => {
+  const upper = parseFontFaceCss('@FONT-FACE{font-family:"U"; src:url(u.woff2) format("woff2")}');
+  assert.deepEqual(upper.map((d) => d.family), ['U']);
+  const mixed = parseFontFaceCss('@Font-Face{font-family:"M"; src:url(m.woff2)}');
+  assert.deepEqual(mixed.map((d) => d.family), ['M']); // hygiene: length guard below
+  assert.equal(mixed.length, 1);
+  const fake = parseFontFaceCss('/* @font-face {font-family:"Fake";src:url(f.woff2)} */ @font-face{font-family:"Real";src:url(r.woff2)}');
+  assert.deepEqual(fake.map((d) => d.family), ['Real']);
+  const inString = parseFontFaceCss('.x{content:"@font-face{font-family:\\"S\\";src:url(s.woff2)}"} @font-face{font-family:"Real";src:url(r.woff2)}');
+  assert.deepEqual(inString.map((d) => d.family), ['Real']);
+});
+
 test('bytesByUrl (plain object) supplies bytes for URL-only descriptors', () => {
   const config = normalizeFontFaceOptions({
     fontFaces: [{ family: 'Obj Font', src: 'url(obj.woff2) format("woff2")', weight: 400 }],

@@ -326,6 +326,62 @@ export function fontFaceDescriptorFromCssRule(rule, bytesByUrl) {
   return descriptor;
 }
 
+function skipCssComment(text, start) {
+  const end = text.indexOf('*/', start + 2);
+  return end < 0 ? text.length : end + 2;
+}
+
+function findFontFaceAtRule(text, from) {
+  let idx = from;
+  while (idx < text.length) {
+    const ch = text[idx];
+    if (ch === '/' && text[idx + 1] === '*') { idx = skipCssComment(text, idx); continue; }
+    if (ch === '"' || ch === "'") {
+      const quote = ch;
+      idx += 1;
+      while (idx < text.length) {
+        if (text[idx] === '\\') { idx += 2; continue; }
+        if (text[idx] === quote) { idx += 1; break; }
+        idx += 1;
+      }
+      continue;
+    }
+    if (ch === '@' && idx + 10 <= text.length
+      && text.slice(idx, idx + 10).toLowerCase() === '@font-face') return idx;
+    idx += 1;
+  }
+  return -1;
+}
+
+function splitCssDeclarations(body) {
+  const chunks = [];
+  let current = '';
+  let quote = null;
+  let depth = 0;
+  for (let idx = 0; idx < body.length; idx += 1) {
+    const ch = body[idx];
+    if (quote !== null) {
+      current += ch;
+      if (ch === '\\' && idx + 1 < body.length) { current += body[idx + 1]; idx += 1; continue; }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") { quote = ch; current += ch; continue; }
+    if (ch === '\\' && idx + 1 < body.length) { current += ch + body[idx + 1]; idx += 1; continue; }
+    if (ch === '/' && body[idx + 1] === '*') {
+      current += ' ';
+      idx = skipCssComment(body, idx) - 1;
+      continue;
+    }
+    if (ch === '(') depth += 1;
+    else if (ch === ')' && depth > 0) depth -= 1;
+    if (ch === ';' && depth === 0) { chunks.push(current); current = ''; continue; }
+    current += ch;
+  }
+  chunks.push(current);
+  return chunks;
+}
+
 export function parseFontFaceCss(cssText, bytesByUrl, opts) {
   const out = [];
   if (typeof cssText !== 'string' || cssText.length === 0) return out;
@@ -333,10 +389,14 @@ export function parseFontFaceCss(cssText, bytesByUrl, opts) {
   let i = 0;
   const len = cssText.length;
   while (i < len) {
-    const at = cssText.indexOf('@font-face', i);
+    const at = findFontFaceAtRule(cssText, i);
     if (at < 0) break;
     let j = at + '@font-face'.length;
-    while (j < len && /\s/.test(cssText[j])) j += 1;
+    while (j < len) {
+      if (/\s/.test(cssText[j])) { j += 1; continue; }
+      if (cssText[j] === '/' && cssText[j + 1] === '*') { j = skipCssComment(cssText, j); continue; }
+      break;
+    }
     if (cssText[j] !== '{') { i = at + 1; continue; }
     let depth = 1;
     let k = j + 1;
@@ -351,8 +411,7 @@ export function parseFontFaceCss(cssText, bytesByUrl, opts) {
       }
       if (ch === '"' || ch === "'") { quote = ch; k += 1; continue; }
       if (ch === '/' && cssText[k + 1] === '*') {
-        const end = cssText.indexOf('*/', k + 2);
-        k = end < 0 ? len : end + 2;
+        k = skipCssComment(cssText, k);
         continue;
       }
       if (ch === '{') depth += 1;
@@ -362,7 +421,7 @@ export function parseFontFaceCss(cssText, bytesByUrl, opts) {
     if (depth !== 0) break;
     const body = cssText.slice(j + 1, k - 1);
     const rule = {};
-    for (const chunk of body.split(';')) {
+    for (const chunk of splitCssDeclarations(body)) {
       const colon = chunk.indexOf(':');
       if (colon < 0) continue;
       const prop = chunk.slice(0, colon).trim().toLowerCase();
