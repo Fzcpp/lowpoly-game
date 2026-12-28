@@ -73,11 +73,20 @@ function clamp01(v) {
   return n < 0 ? 0 : (n > 1 ? 1 : n);
 }
 
-function sanitizePoolByteOffset(value) {
+function sanitizeByteOffset(value, align = 4) {
   if (value === undefined) return undefined;
   const n = Number(value);
   if (!Number.isFinite(n) || n < 0) return undefined;
-  return Math.floor(n / 4) * 4;
+  const a = align && Number.isFinite(align) && align > 0 ? align : 4;
+  return Math.floor(n / a) * a;
+}
+
+function sanitizePoolByteOffset(value) {
+  return sanitizeByteOffset(value, 4);
+}
+
+function sanitizeVisibleByteOffset(value, bpe) {
+  return sanitizeByteOffset(value, bpe || 2);
 }
 
 function sanitizeNonNegativeInt(value, fallback = 0) {
@@ -805,15 +814,15 @@ export function resolveVisibleTarget(visibleInput, options, byteBase, writtenCou
   if (!visibleInput || typeof visibleInput.length !== 'number') return null;
   const bpe = visibleInput.BYTES_PER_ELEMENT || 2;
   const targetObj = options.target || null;
-  const visiblePoolByteOffset = sanitizePoolByteOffset(options.visiblePoolByteOffset !== undefined
+  const visiblePoolByteOffset = sanitizeVisibleByteOffset(options.visiblePoolByteOffset !== undefined
     ? options.visiblePoolByteOffset
-    : (targetObj && targetObj.visiblePoolByteOffset !== undefined ? targetObj.visiblePoolByteOffset : undefined)) ?? 0;
+    : (targetObj && targetObj.visiblePoolByteOffset !== undefined ? targetObj.visiblePoolByteOffset : undefined), bpe) ?? 0;
   const visibleBaseInstance = options.visibleStartInstanceIndex !== undefined
     ? sanitizeNonNegativeInt(options.visibleStartInstanceIndex)
     : Math.round(visiblePoolByteOffset / bpe);
-  const viewByteBase = sanitizePoolByteOffset(options.visibleViewByteBase !== undefined
+  const viewByteBase = sanitizeVisibleByteOffset(options.visibleViewByteBase !== undefined
     ? options.visibleViewByteBase
-    : (targetObj && targetObj.visibleViewByteBase !== undefined ? targetObj.visibleViewByteBase : undefined)) ?? 0;
+    : (targetObj && targetObj.visibleViewByteBase !== undefined ? targetObj.visibleViewByteBase : undefined), bpe) ?? 0;
 
   const poolInstanceBase = sanitizeNonNegativeInt(Math.floor(Number(byteBase) / TEX_STRIDE));
   const firstVisIndex = poolInstanceBase - visibleBaseInstance;
@@ -1544,10 +1553,11 @@ export function clearTailGlyphInstances(targetF32, firstTailIndex, prevCount, op
   }
   const vis = options.visibleU16 || options.visible;
   const bpe = vis && typeof vis.BYTES_PER_ELEMENT === 'number' ? vis.BYTES_PER_ELEMENT : 2;
+  const sanitizedVisiblePoolByteOffset = sanitizeVisibleByteOffset(options.visiblePoolByteOffset, bpe);
   const visibleBaseInstance = options.visibleStartInstanceIndex !== undefined
     ? sanitizeNonNegativeInt(options.visibleStartInstanceIndex)
-    : (sanitizePoolByteOffset(options.visiblePoolByteOffset) !== undefined
-      ? Math.round(sanitizePoolByteOffset(options.visiblePoolByteOffset) / bpe)
+    : (sanitizedVisiblePoolByteOffset !== undefined
+      ? Math.round(sanitizedVisiblePoolByteOffset / bpe)
       : 0);
   if (vis && typeof vis.length === 'number') {
     for (let i = 0; i < count; i += 1) {

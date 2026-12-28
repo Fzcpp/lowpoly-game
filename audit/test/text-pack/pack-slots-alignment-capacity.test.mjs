@@ -176,6 +176,80 @@ test('clearTailGlyphInstances: negative/NaN/inverted bounds return 0 and write n
   assert.equal(vis2[2], 1);
 });
 
+test('visible target P2-1: 2-byte visiblePoolByteOffset is a valid Uint16 sub-view base (no %4 floor)', () => {
+  const pool = new Float32Array(32 * 32).fill(555);
+  const vis = new Uint16Array(32).fill(0);
+  // No explicit visibleStartInstanceIndex: base instance = round(2/2)=1,
+  // so pool instance 3 maps to vis[2]. (%4 flooring would write vis[3] and report 0.)
+  const r = packTextRun({ text: 'AB', x: 0, y: 10 }, makeProvider(), {
+    targetF32: pool,
+    startInstanceIndex: 3,
+    visibleU16: vis,
+    visiblePoolByteOffset: 2,
+    visibleViewByteBase: 2,
+  });
+  assert.equal(r.visiblePoolByteOffset, 2);
+  assert.equal(r.visibleViewByteBase, 2);
+  assert.equal(vis[2], 1);
+  assert.equal(vis[3], 1);
+  assert.equal(vis[1], 0);
+  assert.equal(vis[4], 0);
+  // visibleDirtyRanges: viewByteBase(2) + visIdx*2 => [6,10); pool coords same here.
+  assert.deepEqual(r.visibleDirtyRanges, [[6, 10]]);
+  assert.deepEqual(r.visiblePoolDirtyRanges, [[6, 10]]);
+  assertNoOverlapAndFinite(r);
+});
+
+test('visible target P2-1: explicit index keeps 2-byte reported offset unshifted', () => {
+  const pool = new Float32Array(32 * 32).fill(555);
+  const vis = new Uint16Array(32).fill(0);
+  const r = packTextRun({ text: 'A', x: 0, y: 10 }, makeProvider(), {
+    targetF32: pool,
+    startInstanceIndex: 3,
+    visibleU16: vis,
+    visibleStartInstanceIndex: 3,
+    visiblePoolByteOffset: 2,
+  });
+  assert.equal(r.visiblePoolByteOffset, 2);
+  assert.equal(vis[0], 1);
+  assert.equal(vis[1], 0);
+  assert.deepEqual(r.visiblePoolDirtyRanges, [[2, 4]]);
+});
+
+test('clearTail P2-2: visibleStartInstanceIndex beyond tail base -> negative visIdx writes nothing', () => {
+  const pool = new Float32Array(32 * 32).fill(7);
+  const vis = new Uint16Array(32).fill(1);
+  const before = Array.from(vis);
+  // baseInstance = 1+1=2, visibleBase=5 => visIdx -3,-2,-1 (all negative)
+  const n = clearTailGlyphInstances(pool, 1, 4, {
+    visibleU16: vis,
+    startInstanceIndex: 1,
+    visibleStartInstanceIndex: 5,
+  });
+  assert.equal(n, 3);
+  assert.deepEqual(Array.from(vis), before, 'no visible element changed');
+  assert.equal(pool[2 * TEX_FLOATS + T_INDEX.A], 0);
+  assert.equal(pool[0], 7, 'instance 0 untouched');
+});
+
+test('clearTail P2-2: partially negative visIdx clears only in-range slots (plain array exposes guard)', () => {
+  const pool = new Float32Array(32 * 32).fill(7);
+  const vis = new Array(32).fill(1);
+  // baseInstance=2, visibleBase=3 => visIdx -1,0,1; -1 must be skipped entirely.
+  const n = clearTailGlyphInstances(pool, 1, 4, {
+    visible: vis,
+    startInstanceIndex: 1,
+    visibleStartInstanceIndex: 3,
+  });
+  assert.equal(n, 3);
+  assert.equal(vis[0], 0);
+  assert.equal(vis[1], 0);
+  assert.equal(vis[2], 1);
+  assert.equal(vis[-1], undefined);
+  assert.ok(!Object.prototype.hasOwnProperty.call(vis, '-1'), 'no negative-index property written');
+  assert.equal(vis.length, 32);
+});
+
 test('diffGlyphInstances with sanitized byteBase keeps byte ranges finite non-negative', () => {
   const p = makeProvider();
   const pool = new Float32Array(32 * 32);
