@@ -255,8 +255,12 @@ function interpolateValue(a, b, t) {
 export class VKeyframeEffect {
   constructor(target, keyframes, timing) {
     this.target = target;
-    this._keyframes = Array.isArray(keyframes) ? keyframes : [];
-    this._timing = timing && typeof timing === 'object' ? timing : normalizeTiming({});
+    // Defensive (M1125 P2-1): Array.isArray on a revoked proxy throws, so
+    // guard the whole normalization — hostile keyframes degrade to [].
+    try { this._keyframes = Array.isArray(keyframes) ? keyframes : []; }
+    catch { this._keyframes = []; }
+    try { this._timing = timing && typeof timing === 'object' ? timing : normalizeTiming({}); }
+    catch { this._timing = normalizeTiming({}); }
   }
   get keyframes() {
     try { return this._keyframes.map((k) => (k && typeof k === 'object' ? { ...k } : {})); }
@@ -279,8 +283,13 @@ export class VKeyframeEffect {
     try {
       progress = this._animation ? this._animation._computedProgress() : null;
     } catch { progress = null; }
+    // Defensive (M1125 P2-2): never spread/enumerate the raw caller timing
+    // (hostile ownKeys/getters throw) — build via per-key safe reads so a
+    // throwing field degrades alone and siblings survive.
+    const base = {};
+    for (const [k, v] of entriesSafe(timing)) base[k] = v;
     return {
-      ...timing,
+      ...base,
       endTime: Number.isFinite(endTime) ? endTime : null,
       activeDuration: Number.isFinite(activeRaw) ? activeRaw : null,
       localTime: localTime === undefined ? null : localTime,

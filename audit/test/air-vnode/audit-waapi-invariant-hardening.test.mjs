@@ -231,6 +231,41 @@ test('M1125 invariant: function-valued element target is accepted (typeof functi
   assert.throws(() => createVAnimation('div', [], {}), TypeError);
 });
 
+test('M1125 invariant (P2-1): revoked-proxy keyframes/timing in VKeyframeEffect constructor degrade to empty/defaults', () => {
+  const r1 = Proxy.revocable([], {});
+  const revokedArr = r1.proxy;
+  r1.revoke();
+  const eff = new VKeyframeEffect(fakeEl(), revokedArr, {});
+  assert.deepEqual(eff.keyframes, []);
+  assert.deepEqual(eff.getTiming(), {});
+  const r2 = Proxy.revocable({}, {});
+  const revokedObj = r2.proxy;
+  r2.revoke();
+  const eff2 = new VKeyframeEffect(fakeEl(), revokedObj, revokedObj);
+  assert.deepEqual(eff2.keyframes, []);
+  const ct = eff2.getComputedTiming();
+  assert.equal(ct.localTime, null);
+  assert.equal(ct.endTime, null);
+});
+
+test('M1125 invariant (P2-2): getComputedTiming survives hostile timing proxy and throwing getters', () => {
+  const hostile = new Proxy({ duration: 100, iterations: 2 }, {
+    ownKeys() { throw new Error('ownKeys boom'); },
+  });
+  const eff = new VKeyframeEffect(fakeEl(), [], hostile);
+  const ct = eff.getComputedTiming();
+  assert.equal(ct.activeDuration, 200);
+  assert.equal(ct.localTime, null);
+  const throwing = { duration: 100, iterations: 2 };
+  Object.defineProperty(throwing, 'delay', { enumerable: true, get() { throw new Error('delay boom'); } });
+  const eff2 = new VKeyframeEffect(fakeEl(), [], throwing);
+  const ct2 = eff2.getComputedTiming();
+  assert.equal(ct2.duration, 100, 'sibling field preserved when delay getter throws');
+  assert.equal(ct2.iterations, 2);
+  assert.equal(ct2.activeDuration, 200);
+  assert.equal(ct2.endTime, null, 'throwing delay degrades endTime to null');
+});
+
 test('M1125 invariant: valid ordinary behavior preserved end-to-end via document', () => {
   const { d, advance } = docWithClock();
   const el = d.createElement('div');
