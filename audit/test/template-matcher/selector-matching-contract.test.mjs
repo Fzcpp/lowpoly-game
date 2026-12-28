@@ -377,7 +377,7 @@ test('父级约束 parentTagName / requiredParentTagName：三级一致，大小
   );
 });
 
-test('宿主约束 hostTagName：三级一致；elInfo.tag 别名同样生效', () => {
+test('宿主约束 hostTagName：三级一致；componentVariant 层宿主独占 elInfo.tag 别名回退（判别性）', () => {
   const entry = {
     templateId: 'host-entry',
     templateSourceId: 'src/host.ts:1:1',
@@ -413,7 +413,8 @@ test('宿主约束 hostTagName：三级一致；elInfo.tag 别名同样生效', 
     'exactTemplate 不得绕过宿主约束',
   );
 
-  // componentVariant 层：tag 别名同样生效
+  // componentVariant 层（已声明 tagShapeKey 时）：elInfo.tag 是元素根标签，须先过
+  // tagShapeKey 根标签门；与 host 门的先后不改变结论（tag=button 冲突由根门拒绝）。
   const activeHtml = '<div class="box is-active"><b>1</b></div>';
   const baseKeys = computeBaseShapeKeys(activeHtml);
   const variantSel = createTemplateSelector({
@@ -430,7 +431,7 @@ test('宿主约束 hostTagName：三级一致；elInfo.tag 别名同样生效', 
   assert.deepEqual(
     variantSel.matchElement({ tag: 'button', html: activeHtml }),
     UNMATCHED,
-    'tag 别名是根标签而非宿主标签：与 tagShapeKey 根标签冲突时不命中（componentVariant 层）',
+    'tag 别名是元素根标签而非宿主标签：与 entry.tagShapeKey 根标签冲突时不命中（componentVariant 层）',
   );
   assert.equal(
     variantSel.matchElement({ hostTagName: 'button', tag: 'div', html: activeHtml }).matchTier,
@@ -438,6 +439,38 @@ test('宿主约束 hostTagName：三级一致；elInfo.tag 别名同样生效', 
     'hostTagName 给出宿主、tag 给出根标签（与 tagShapeKey 一致）时命中',
   );
   assert.deepEqual(variantSel.matchElement({ hostTagName: 'a', html: activeHtml }), UNMATCHED);
+
+  // 判别性覆盖（round-1 review p2）：entry 不声明 tagShapeKey 根标签门，宿主约束仅由
+  // hostTagName 声明；且元素携带的根标签信息与之相容。命中经纯状态差
+  // （isPureStateDiff：entry 基准形状 cs_deef… 与元素 base 一致、strict 不同）走
+  // componentVariant 层。此处 elInfo.tag 是唯一宿主承载者：tagShapeCompatibleForVariant
+  // 的 host 读取 `hostTagName || tagName || tag` 中 elInfo.tag 回退是承重的——删去它
+  // （只读 hostTagName || tagName），宿主读为 null ≠ button，正例立即转红。
+  // 注：exactComponent 因严格形状不同走不通、无 templateSourceId 请求走不通
+  // exactTemplate，故只能在 variant 层以该回退命中（结构上与 isTagConsistent 等价的
+  // harmless parity，但带可观察的判别面）。
+  const hvHtml = '<div class="box is-active"><b>1</b></div>';
+  const hvBase = computeBaseShapeKeys(hvHtml);
+  const hvSel = createTemplateSelector({
+    registryEntries: [{
+      templateId: 'hv-alias-entry',
+      templateSourceId: 'src/hv-alias.ts:1:1',
+      componentShapeKey: hvBase.componentShapeKey,
+      // tagShapeKey 故意缺省：无根标签门，host 门只认 elInfo.tag（唯一宿主承载者）
+      hostTagName: 'button',
+      variantKeys: ['default'],
+    }],
+  });
+  assert.equal(
+    hvSel.matchElement({ tag: 'button', html: hvHtml }).matchTier,
+    'componentVariant',
+    '无 tagShapeKey 时 elInfo.tag 承载宿主：host 门回退到 elInfo.tag 使 variant 层命中',
+  );
+  assert.deepEqual(
+    hvSel.matchElement({ tag: 'div', html: hvHtml }),
+    UNMATCHED,
+    'tag 宿主与 entry.hostTagName 不一致时不得经 variant 层命中',
+  );
 });
 
 test('根标签约束：entry.tagName 大小写不敏感；elInfo.tag 别名不得被 tagShapeKey 根标签检查误杀', () => {
