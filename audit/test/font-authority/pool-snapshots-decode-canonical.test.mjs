@@ -160,14 +160,24 @@ test('M1102 FBM1: out-of-range kern code point is rejected', () => {
   assertDecodeError(() => decodeFbm1Snapshot(corrupt), 'FBM1');
 });
 
-test('M1102 FBM1: surrogate advance-run bounds are rejected', () => {
-  const good = buildFbm([{ startCp: 65, endCp: 66, advance: 10 }], []);
-  const runOff = new DataView(good.buffer).getUint32(72 + 24 + 4, true);
-  const corrupt = repackFbm1(good, (b, dv) => {
-    dv.setUint32(runOff, 0xd800, true);
-    dv.setUint32(runOff + 4, 0xd801, true);
-  });
-  assertDecodeError(() => decodeFbm1Snapshot(corrupt), 'FBM1');
+test('M1102 FBM1: surrogate advance-run bounds accepted (canonical encoder/decoder parity)', () => {
+  // tools/font-baker/format-fbm.mjs bounds code points only by
+  // [0, 0x10FFFF]; both its encoder and reference decoder accept
+  // surrogate-valued bounds (advance-run [0xD800,0xD801] and the single-point
+  // glyph0-style run [0xD800,0xD800]). snapshots must not reject files the
+  // canonical tools produce (M1102 rework P2-1).
+  const ranged = decodeFbm1Snapshot(buildFbm([{ startCp: 0xd800, endCp: 0xd801, advance: 10 }], []));
+  assert.deepEqual(ranged.advanceRuns, [{ startCp: 0xd800, endCp: 0xd801, advance: 10 }]);
+  const single = decodeFbm1Snapshot(buildFbm([{ startCp: 0xd800, endCp: 0xd800, advance: 5 }], []));
+  assert.deepEqual(single.advanceRuns, [{ startCp: 0xd800, endCp: 0xd800, advance: 5 }]);
+});
+
+test('M1102 FBM1: surrogate kern code points accepted (canonical encoder/decoder parity)', () => {
+  // Same parity contract as above: format-fbm.mjs kern decode checks only
+  // >0x10FFFF, so ((0xD800, 65)) from the canonical encoder must decode.
+  const good = buildFbm([{ startCp: 65, endCp: 66, advance: 10 }], [[0xd800, 65, -1]]);
+  const decoded = decodeFbm1Snapshot(repackFbm1(good, () => {}));
+  assert.deepEqual(decoded.kernPairs, [[0xd800, 65, -1]]);
 });
 
 test('M1102 FBM1: adjacent equal-advance runs merge in the encoder and decode as one run', () => {

@@ -339,7 +339,9 @@ export function decodeFbm1Snapshot(input) {
     const startCp = rr.u32();
     const endCp = rr.u32();
     const advance = readFiniteF32(rr, 'advance', format);
-    if (!isScalarCodePoint(endCp) || !isScalarCodePoint(startCp) || startCp > endCp || startCp <= prevEnd) decodeFail(format, `invalid advance run at ${i}`);
+    // FBM1 bound check parity with tools/font-baker/format-fbm.mjs: only
+    // >MAX_CODE_POINT is rejected; surrogate-valued bounds are legal there.
+    if (endCp > MAX_CODE_POINT || startCp > endCp || startCp <= prevEnd) decodeFail(format, `invalid advance run at ${i}`);
     advanceRuns.push({ startCp, endCp, advance });
     sumAdv += endCp - startCp + 1;
     prevEnd = endCp;
@@ -373,7 +375,9 @@ export function decodeFbm1Snapshot(input) {
       r = kr.u32();
       value = readFiniteF32(kr, 'kern value', format);
     }
-    if (!isScalarCodePoint(l) || !isScalarCodePoint(r) || !Number.isFinite(value) || value === 0) decodeFail(format, `invalid kern pair at index ${i}`);
+    // FBM1 kern parity with tools/font-baker/format-fbm.mjs: surrogate-valued
+    // code points are accepted by both its encoder and reference decoder.
+    if (l > MAX_CODE_POINT || r > MAX_CODE_POINT || !Number.isFinite(value) || value === 0) decodeFail(format, `invalid kern pair at index ${i}`);
     const key = l * CODE_POINT_RADIX + r;
     if (key <= prevKey) decodeFail(format, 'kern pairs unsorted');
     prevKey = key;
