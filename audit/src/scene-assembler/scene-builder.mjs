@@ -945,6 +945,17 @@ function normalizeTemplateItem(raw, index, templateId) {
   if (positioned === undefined) positioned = raw.isOutOfFlow === true;
   if (typeof positioned !== 'boolean') throw new TypeError(`${label}.positioned: expected boolean`);
 
+  const requireTemplateBoolean = (value, field) => {
+    if (value === undefined) return undefined;
+    if (typeof value !== 'boolean') throw new TypeError(`${label}.${field}: expected boolean`);
+    return value;
+  };
+  const liveBarrier = requireTemplateBoolean(raw.liveBarrier, 'liveBarrier');
+  const canvasBarrier = requireTemplateBoolean(raw.canvasBarrier, 'canvasBarrier');
+  if (liveBarrier === true && canvasBarrier === true) {
+    throw new RangeError(`${label}: liveBarrier and canvasBarrier are mutually exclusive`);
+  }
+
   let passIsland = raw.passIsland !== undefined ? raw.passIsland : null;
   let itemGroupChain = raw.renderGroupChain !== undefined && raw.renderGroupChain !== null
     ? (Array.isArray(raw.renderGroupChain) ? raw.renderGroupChain.slice() : [raw.renderGroupChain])
@@ -980,8 +991,8 @@ function normalizeTemplateItem(raw, index, templateId) {
     unbatchable: raw.unbatchable === true,
     barrier: raw.barrier,
     barrierKind: raw.barrierKind,
-    liveBarrier: raw.liveBarrier,
-    canvasBarrier: raw.canvasBarrier,
+    liveBarrier,
+    canvasBarrier,
     textPass: raw.textPass === true || raw.textPassOnly === true,
     zClass: raw.zClass !== undefined ? raw.zClass : (raw.zIndex !== undefined ? raw.zIndex : 'zero'),
     zIndex: raw.zIndex,
@@ -2125,28 +2136,70 @@ export class SceneBuilder {
       // Two-bucket per component: non-positioned items first, then positioned items.
       // Within each bucket, items sort by (zClass phase, subOrder, templateIndex) so
       // negative zClass precedes zero/positive while preserving template subOrder inside a phase.
+      // The positioned bucket must not swallow a canvas/live anchor: buildDrawPlan
+      // keeps anchored splits at their canonical position (it does not reorder
+      // hard splits across the positioned partition), so a positioned anchor
+      // declared between flow items would paint after every flow HUD item
+      // (covering it) and an anchor declared first would still land after flow
+      // HUD (hiding the external canvas under the opaque HUD). Canvas/live
+      // anchors therefore splice back into the flow bucket at their subOrder
+      // position (after negative-z flow, before first zero/positive flow with
+      // subOrder >= anchor's). Ordinary positioned items keep the bucket.
       const flowEntries = [];
       const posEntries = [];
+      const anchorEntries = [];
       for (const item of comp.items) {
         const t = item.template;
         if (t.barrier) {
           flowEntries.push(item);
           continue;
         }
-        if (t.positioned) posEntries.push(item);
+        if (t.liveBarrier === true || t.canvasBarrier === true) anchorEntries.push(item);
+        else if (t.positioned) posEntries.push(item);
         else flowEntries.push(item);
       }
       const byPhaseAndSubOrder = (a, b) => {
         const za = this._itemZIndex(comp, a.template);
         const zb = this._itemZIndex(comp, b.template);
-        const pa = za < 0 ? 1 : 0;
-        const pb = zb < 0 ? 1 : 0;
+        // Negative zClass paints before zero/positive within a bucket: phase
+        // 0 (negative) sorts ahead of phase 1.
+        const pa = za < 0 ? 0 : 1;
+        const pb = zb < 0 ? 0 : 1;
         if (pa !== pb) return pa - pb;
         if (a.template.subOrder !== b.template.subOrder) return a.template.subOrder - b.template.subOrder;
         return a.template.templateIndex - b.template.templateIndex;
       };
       flowEntries.sort(byPhaseAndSubOrder);
       posEntries.sort(byPhaseAndSubOrder);
+      anchorEntries.sort(byPhaseAndSubOrder);
+
+      // Splice each anchor into the flow bucket at its subOrder seam. The
+      // negative-z flow segment is pinned (anchors paint after it, matching
+      // the bucket order), so the seam search starts at the first
+      // non-negative flow entry; anchors with equal keys keep template order
+      // and no flow item crosses the anchor -- flow relative order is
+      // unchanged, only the seam position of the anchor changes.
+      let negFlowCount = 0;
+      while (negFlowCount < flowEntries.length
+        && this._itemZIndex(comp, flowEntries[negFlowCount].template) < 0) {
+        negFlowCount += 1;
+      }
+      for (const anchor of anchorEntries) {
+        let insertAt = negFlowCount;
+        let foundPinned = false;
+        for (let i = flowEntries.length - 1; i >= negFlowCount; i -= 1) {
+          const f = flowEntries[i].template;
+          const a = anchor.template;
+          if (f.subOrder < a.subOrder
+            || (f.subOrder === a.subOrder && f.templateIndex < a.templateIndex)) {
+            insertAt = i + 1;
+            foundPinned = true;
+            break;
+          }
+        }
+        if (!foundPinned) insertAt = negFlowCount;
+        flowEntries.splice(insertAt, 0, anchor);
+      }
 
       const orderedLocal = [...flowEntries, ...posEntries];
       let localOrder = 0;
@@ -2191,7 +2244,32 @@ export class SceneBuilder {
       ibOpts.poolSlotIndexResolver = (slotId) => slotId - this.firstSlotId;
     }
 
-    const plan = buildDrawPlan(itemsForPlan, { clipInterner: this.clipInterner });
+    // Canvas/live anchors split the frame in buildDrawPlan at the position
+    // they occupy in this sorted candidate list, but buildDrawPlan's
+    // comparator partitions by `positioned` before it ever consults
+    // orderPath, so a positioned anchor would be dragged behind every flow
+    // item (covering the HUD) and a positioned background behind a flow HUD
+    // in a later component. When a visible anchor is present the builder has
+    // already resolved the intended paint order (component zIndex, then the
+    // per-component bucket/subOrder sort above), so hand the plan neutral
+    // sort fields and let orderPath carry that order verbatim. Scenes without
+    // an anchor keep the plan's positioned/z semantics untouched. The
+    // candidate items returned to callers keep their real fields.
+    const hasCanvasSplit = itemsForPlan.some((it) => it.visible !== false
+      && (it.liveBarrier === true || it.canvasBarrier === true));
+    const planItems = hasCanvasSplit
+      ? itemsForPlan.map((it) => {
+        const isTextPassItem = it.textPass === true
+          || (typeof it.zClass === 'string' && it.zClass.trim().toLowerCase().startsWith('text'));
+        if (isTextPassItem) {
+          const copy = { ...it, positioned: false, zClass: 'textPass' };
+          delete copy.zIndex;
+          return copy;
+        }
+        return { ...it, positioned: false, zIndex: 0, zClass: 'zero' };
+      })
+      : itemsForPlan;
+    const plan = buildDrawPlan(planItems, { clipInterner: this.clipInterner });
     const ibResult = buildOrderIb(plan, ibOpts);
     const orderIndex = ibResult.orderIndex;
 
@@ -2220,6 +2298,10 @@ export class SceneBuilder {
       instancedDrawCalls: plan.stats.instancedDrawCalls,
       instanceCount: plan.stats.instanceCount,
       barrierCount: plan.stats.barrierCount,
+      canvasDrawCalls: plan.stats.canvasDrawCalls,
+      liveDrawCalls: plan.stats.liveDrawCalls,
+      canvasBarrierCount: plan.stats.canvasBarrierCount,
+      liveBarrierCount: plan.stats.liveBarrierCount,
       culledCount,
       culledOutsideViewportCount: outsideViewportCount,
       hiddenCount: plan.stats.hiddenCount,
