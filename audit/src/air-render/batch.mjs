@@ -130,25 +130,28 @@
  * - 盒阴影的 kind 门（M772）：LINEAR_GRAD / RADIAL_GRAD 渐变填充同样展开
  *   （shader 阴影分支先于 kind 分支），纹理类 kind 仍不展开。M900 起
  *   CONTRACT_KIND.CONIC_GRAD 同样展开（盒形填充、阴影分支先行，与线性/径向一致）。
- * - CSS outline 空心带（M852，M836 G9）：专用实例（plan `role: 'outline'`，或裸 spec
- *   `outline: { width|outlineWidth, color|outlineColor, offset|outlineOffset, style }`
- *   / `outlineWidths` 平面别名）打包为 BOX kind + OUTLINE 位（bit9），
- *   `aExtra = [outlineWidthPx, outlineOffsetPx, 0, 0]`，`aColor` 为描边色与 `aRadius`
- *   为元素边框盒圆角；片元只画外缘（盒+offset+width）与内缘（盒+offset）之间的环带。
- *   `normalizeOutlineSpec` / `expandOutlineSpecs` / `writeInstanceWithOutline` 为导出；
- *   `expandOutlineSpecs` 在填充 spec 前写出描边副本（描边在下、填充在上），
- *   并从所有副本剥除 outline 载荷避免重复展开。`style` 为 `none/hidden` 或宽度 <=0 /
- *   非有限 / 颜色透明时不绘制（不置位）；`dashed/dotted/double/groove/ridge/inset/
- *   outset/auto` 等非 solid 样式同样不置位、不绘制（实边近似为后续跟进，文档明示）。
+ * - CSS outline 空心带（M852，M836 G9；M1435 非 solid 样式）：专用实例（plan
+ *   `role: 'outline'`，或裸 spec `outline: { width|outlineWidth, color|outlineColor,
+ *   offset|outlineOffset, style }` / `outlineWidths` 平面别名）打包为 BOX kind + OUTLINE
+ *   位（bit9），`aExtra = [outlineWidthPx, outlineOffsetPx, outlineStyleCode, 0]`
+ *   （outlineStyleCode 取 shaders.mjs OUTLINE_STYLE：0=solid，2=dashed，3=dotted，
+ *   4=double，5=groove，6=ridge，7=inset，8=outset；solid 恒为 0，槽位与 M852 逐字节
+ *   一致），`aColor` 为描边色与 `aRadius` 为元素边框盒圆角；片元只画外缘（盒+offset+width）
+ *   与内缘（盒+offset）之间的环带。`normalizeOutlineSpec` / `expandOutlineSpecs` /
+ *   `writeInstanceWithOutline` 为导出；`expandOutlineSpecs` 在填充 spec 前写出描边副本
+ *   （描边在下、填充在上），并从所有副本剥除 outline 载荷避免重复展开。
+ *   `style` 为 `none/hidden` 或宽度 <=0 / 非有限 / 颜色透明时不绘制（不置位）；
+ *   `dashed/dotted/double/groove/ridge/inset/outset` 由片元按 style 码绘制（dashed/dotted
+ *   复用 M1391 边框弧长虚线/点线周期，double 两条 width/3 实线带 + width/3 透明缝，
+ *   groove/ridge/inset/outset 双色明暗）；`auto` 仍声明但不绘制（平台焦点环语义，文档明示）。
  *   阴影位与 OUTLINE 位同置时阴影优先并清掉 OUTLINE 位（shader 阴影分支先行），打包
  *   对账同 M660/M820：无合法描边载荷的裸 OUTLINE 位一律清位、槽位逐字不变。
  *   render-plan 挂载点：M850 不在本 scope 内，render-plan 尚未产出 outline item
  *   时，本 helper 即为其消费契约——产出 `role: 'outline'` 纯带 item（`extra =
- *   [widthPx, offsetPx, 0, 0]`，`color` 为描边色，`radius` 为元素圆角），或在填充
- *   item 上携带 `outline` 对象（`{ width|outlineWidth, color|outlineColor,
- *   offset|outlineOffset, style }`，扁平 outlineWidths 同理），renderer 的 repack
- *   （`planItemHasOutline`）与本模块的组合展开保证它落屏；非 solid 样式在打包层
- *   声明不绘制，待 M850/render-plan 给出分段策略后再跟进。
+ *   [widthPx, offsetPx, styleCode|styleName, 0]`，`color` 为描边色，`radius` 为元素圆角，
+ *   也可用扁平 `outlineStyle`），或在填充 item 上携带 `outline` 对象（`{ width|
+ *   outlineWidth, color|outlineColor, offset|outlineOffset, style }`，扁平 outlineWidths
+ *   同理），renderer 的 repack（`planItemHasOutline`）与本模块的组合展开保证它落屏。
  * - 颜色函数（M700，M685 G11；M772 补命名色）：`parseColor` 接受
  *   hsl/hsla、hwb、lab/lch、oklab/oklch 与 color(srgb …)，与
  *   air-style/values.mjs 同口径（逗号与空格/斜杠形态、`none` 取初始值、
@@ -212,6 +215,7 @@ import {
   CLIP_SHAPE_KIND,
   CLIP_FILL_RULE,
   CLIP_TABLE_WIDTH,
+  OUTLINE_STYLE,
 } from './shaders.mjs';
 
 function attribOffset(name) {
@@ -2203,7 +2207,9 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
       const hasShadowBitO = (flags & (INSTANCE_FLAGS.OUTER_SHADOW | INSTANCE_FLAGS.INSET_SHADOW)) !== 0;
       if (!hasShadowBitO) {
         flags |= INSTANCE_FLAGS.OUTLINE;
-        aExtra = [outlinePack.width, outlinePack.offset, 0, 0];
+        // M1435: solid packs style code 0, byte-identical to the M852
+        // [width, offset, 0, 0] slot value.
+        aExtra = [outlinePack.width, outlinePack.offset, outlineStyleCode(outlinePack.style), 0];
         aColor = outlinePack.color.slice();
         aBorderColor = [0, 0, 0, 0];
       }
@@ -2212,10 +2218,12 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
       const hasShadowBitO = (flags & (INSTANCE_FLAGS.OUTER_SHADOW | INSTANCE_FLAGS.INSET_SHADOW)) !== 0;
       const packedW = aExtra ? finiteOr(aExtra[0], 0) : 0;
       const packedOff = aExtra ? finiteOr(aExtra[1], NaN) : NaN;
+      const packedStyle = aExtra ? Math.round(finiteOr(aExtra[2], NaN)) : NaN;
       const packedAlpha = aColor ? finiteOr(aColor[3], 0) : 0;
       const okPacked = outlinePack && outlinePack.valid
         && Math.abs(packedW - outlinePack.width) < 1e-9
-        && Math.abs(packedOff - outlinePack.offset) < 1e-9;
+        && Math.abs(packedOff - outlinePack.offset) < 1e-9
+        && packedStyle === outlineStyleCode(outlinePack.style);
       if (hasShadowBitO || !(packedW > 0) || !(packedAlpha > 0) || !okPacked) {
         flags &= ~INSTANCE_FLAGS.OUTLINE;
       }
@@ -2309,20 +2317,50 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
 // - a plan item with `role: 'outline'` (M850 render-plan hook): the item's
 //   own color/rect/radius are the outline paint, with width/offset from
 //   `outlineWidth`/`extra[0..1]`/`aExtra[0..1]` in that order.
-// Returns `{ valid: true, width, offset, color }`, or
+// Returns `{ valid: true, width, offset, color, style }`, or
 // `{ valid: false, present }` where `present` marks that an outline was
-// declared but does not paint (style none/hidden, non-solid style,
-// zero/negative/non-finite width, or a fully transparent/unparseable
-// color). `present: false` means no outline was declared at all.
-// Non-solid styles (dashed/dotted/double/groove/ridge/inset/outset/auto)
-// are declared-but-not-painted here; approximating them as solid bands is
-// a documented follow-up, not a silent substitution. Never throws
+// declared but does not paint (style none/hidden/auto, zero/negative/
+// non-finite width, or a fully transparent/unparseable color). `present:
+// false` means no outline was declared at all. M1435: dashed/dotted/double/
+// groove/ridge/inset/outset paint via the OUTLINE_STYLE code packed in
+// aExtra[2] (see shaders.mjs bit9); `auto` stays declared-but-unpainted
+// (platform focus-ring semantics, documented follow-up). Never throws
 // (hostile getters degrade to not-present), mirroring the M613/M820
 // degrade contracts.
-export const OUTLINE_PAINT_STYLES = Object.freeze(['solid']);
+export const OUTLINE_PAINT_STYLES = Object.freeze([
+  'solid', 'dashed', 'dotted', 'double', 'groove', 'ridge', 'inset', 'outset',
+]);
 export const OUTLINE_DECLARED_STYLES = Object.freeze([
   'none', 'hidden', 'dotted', 'dashed', 'solid', 'double', 'groove', 'ridge', 'inset', 'outset', 'auto',
 ]);
+
+// M1435: style keyword <-> OUTLINE_STYLE numeric slot code (aExtra[2]).
+// Unknown keywords/codes fall back to solid (0), matching normalizeOutlineSpec
+// treating an unrecognized style token as solid.
+const OUTLINE_STYLE_CODE = Object.freeze({
+  solid: OUTLINE_STYLE.SOLID,
+  dashed: OUTLINE_STYLE.DASHED,
+  dotted: OUTLINE_STYLE.DOTTED,
+  double: OUTLINE_STYLE.DOUBLE,
+  groove: OUTLINE_STYLE.GROOVE,
+  ridge: OUTLINE_STYLE.RIDGE,
+  inset: OUTLINE_STYLE.INSET,
+  outset: OUTLINE_STYLE.OUTSET,
+});
+const OUTLINE_STYLE_BY_CODE = Object.freeze({
+  [OUTLINE_STYLE.SOLID]: 'solid',
+  [OUTLINE_STYLE.DASHED]: 'dashed',
+  [OUTLINE_STYLE.DOTTED]: 'dotted',
+  [OUTLINE_STYLE.DOUBLE]: 'double',
+  [OUTLINE_STYLE.GROOVE]: 'groove',
+  [OUTLINE_STYLE.RIDGE]: 'ridge',
+  [OUTLINE_STYLE.INSET]: 'inset',
+  [OUTLINE_STYLE.OUTSET]: 'outset',
+});
+
+function outlineStyleCode(style) {
+  return hasOwn(OUTLINE_STYLE_CODE, style) ? OUTLINE_STYLE_CODE[style] : OUTLINE_STYLE.SOLID;
+}
 
 function readOutlineWidthRaw(box) {
   if (!box || typeof box !== 'object') return undefined;
@@ -2426,7 +2464,7 @@ export function normalizeOutlineSpec(raw, fallbackColor) {
     }
     const style = outlineStyleKeyword(readOutlineStyleRaw(box));
     if (style === 'none' || style === 'hidden') return { valid: false, present: true };
-    if (style !== null && style !== 'solid') return { valid: false, present: true };
+    if (style !== null && !OUTLINE_PAINT_STYLES.includes(style)) return { valid: false, present: true };
     // Width: only an explicit finite value paints. Box width (clamped)
     // wins over a zero/NaN/Infinity flat alias only when the flat value is
     // not a finite positive number (M629 mirror).
@@ -2526,22 +2564,43 @@ function normalizeOutlinePackSpec(spec, inner, pick) {
     }
     if (isOutlineRole && !norm.valid) {
       // Pure outline item: width/offset fall back to the plan extra slots
-      // ([widthPx, offsetPx, ...]) and aExtra; color is the item color.
+      // ([widthPx, offsetPx, styleCode|styleName, ...]) and aExtra; color is
+      // the item color. Slot 2 carries the M1435 OUTLINE_STYLE code (0 solid,
+      // 2 dashed, 3 dotted, 4 double, ...) or a style keyword; flat
+      // `outlineStyle` wins when present.
       let wRaw;
       let oRaw;
+      let styleRaw;
       try {
         const extra0 = pick('extra');
         const aExtra0 = pick('aExtra');
         if (Array.isArray(extra0) || ArrayBuffer.isView(extra0)) {
           wRaw = Number(extra0[0]);
           oRaw = extra0.length > 1 ? Number(extra0[1]) : undefined;
+          if (extra0.length > 2) styleRaw = extra0[2];
         }
         if (!(Number.isFinite(wRaw) && wRaw > 0) && (Array.isArray(aExtra0) || ArrayBuffer.isView(aExtra0))) {
           wRaw = Number(aExtra0[0]);
           oRaw = aExtra0.length > 1 ? Number(aExtra0[1]) : oRaw;
+          styleRaw = aExtra0.length > 2 ? aExtra0[2] : styleRaw;
         }
       } catch (_e) { /* keep undefined */ }
-      if (Number.isFinite(wRaw) && wRaw > 0) {
+      let roleStyle = null;
+      if (flatStyle !== undefined && flatStyle !== null) {
+        roleStyle = outlineStyleKeyword(flatStyle);
+      }
+      if (roleStyle === null && styleRaw !== undefined && styleRaw !== null) {
+        const styleText = typeof styleRaw === 'string' ? styleRaw.trim() : '';
+        if (typeof styleRaw === 'number' || /^[+-]?\d+$/.test(styleText)) {
+          const code = Math.round(Number(styleRaw));
+          roleStyle = hasOwn(OUTLINE_STYLE_BY_CODE, code) ? OUTLINE_STYLE_BY_CODE[code] : null;
+        } else {
+          roleStyle = outlineStyleKeyword(styleRaw);
+        }
+      }
+      if (roleStyle === null) roleStyle = 'solid';
+      const stylePaints = roleStyle === 'solid' || OUTLINE_PAINT_STYLES.includes(roleStyle);
+      if (Number.isFinite(wRaw) && wRaw > 0 && stylePaints) {
         const offsetN = Number.isFinite(oRaw)
           ? Math.max(-MAX_OUTLINE_OFFSET_PX, Math.min(MAX_OUTLINE_OFFSET_PX, oRaw))
           : 0;
@@ -2554,9 +2613,11 @@ function normalizeOutlinePackSpec(spec, inner, pick) {
             width: Math.min(wRaw, MAX_OUTLINE_WIDTH_PX),
             offset: offsetN,
             color: col,
-            style: 'solid',
+            style: roleStyle,
           };
         }
+      } else if (Number.isFinite(wRaw) && wRaw > 0 && !stylePaints) {
+        return { valid: false, present: true };
       }
     }
     return norm;
@@ -2571,7 +2632,7 @@ function normalizeOutlinePackSpec(spec, inner, pick) {
 // itself; a negative offset band overlaps the border-box edge and the fill
 // still covers its inner half, matching CSS paint order). The copy keeps
 // the element rect/radius/matrix/clip, packs exactly like a pure outline
-// instance (BOX kind, OUTLINE flag, aExtra [width, offset, 0, 0], outline
+// instance (BOX kind, OUTLINE flag, aExtra [width, offset, styleCode, 0], outline
 // color in aColor, transparent border), and carries no shadow/gradient/
 // text payload. The fill spec is returned last, byte-identical in paint
 // terms except that every copy (and the fill clone kept by the combined
@@ -2630,6 +2691,7 @@ export function expandOutlineSpecs(spec) {
     norm = null;
   }
   if (!norm || !norm.valid) return [spec];
+  const styleCode = outlineStyleCode(norm.style);
   let copy = null;
   try {
     copy = { ...spec };
@@ -2689,7 +2751,7 @@ export function expandOutlineSpecs(spec) {
       if (p.length > 3) p[3] = sanitizeInstanceFlags(p[3]) | INSTANCE_FLAGS.OUTLINE;
       fieldsCopy.aParams = p;
     }
-    if (fieldsCopy.aExtra !== undefined) fieldsCopy.aExtra = [norm.width, norm.offset, 0, 0];
+    if (fieldsCopy.aExtra !== undefined) fieldsCopy.aExtra = [norm.width, norm.offset, styleCode, 0];
     if (fieldsCopy.borderColor !== undefined) fieldsCopy.borderColor = [0, 0, 0, 0];
     if (fieldsCopy.aBorderColor !== undefined) fieldsCopy.aBorderColor = [0, 0, 0, 0];
     if (fieldsCopy.borderWidth !== undefined) fieldsCopy.borderWidth = 0;
@@ -2709,8 +2771,8 @@ export function expandOutlineSpecs(spec) {
     copy.aParams = p;
   }
   copy.kind = RENDER_KIND.BOX;
-  copy.extra = [norm.width, norm.offset, 0, 0];
-  copy.aExtra = [norm.width, norm.offset, 0, 0];
+  copy.extra = [norm.width, norm.offset, styleCode, 0];
+  copy.aExtra = [norm.width, norm.offset, styleCode, 0];
   copy.color = norm.color.slice();
   if (copy.aColor !== undefined) copy.aColor = copy.color;
   if (copy.borderColor !== undefined) copy.borderColor = [0, 0, 0, 0];
