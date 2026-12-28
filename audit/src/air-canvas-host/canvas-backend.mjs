@@ -202,8 +202,11 @@
 //   untouched), saved/restored with the stack, and written back to the
 //   host on restore so tracked and host state stay in sync even with
 //   hosts lacking a save stack.
-// - Save/restore state fidelity (M1276): with enhanceContext every listed
-//   state-stack property round-trips save()/restore(). save() snapshots the
+// - Save/restore state fidelity (M1276): with enhanceContext the listed
+//   state-stack properties round-trip save()/restore() on spec-stack hosts;
+//   on stackless hosts every listed property round-trips EXCEPT a
+//   CSS-string -> CSS-string fillStyle/strokeStyle change (documented
+//   follow-up gap below). save() snapshots the
 //   tracked state (transform matrix, dash, dashOffset, globalAlpha, lineWidth,
 //   shadowBlur/shadowColor/shadowOffsetX/Y, imageSmoothingEnabled,
 //   globalCompositeOperation) plus the host-owned style/text properties
@@ -216,10 +219,13 @@
 //   stackless or shared-wrapper host also ends up with the pre-save state —
 //   no stale transform/shadow/alpha/composite/lineWidth leaks into later
 //   draws. Gradient/pattern fillStyle/strokeStyle objects are restored by
-//   identity; CSS color strings remain host-owned on stackless hosts (M1048
-//   pin — a spec host's own restore stack still pops them), while a
-//   string<->object change rolls back to the saved string. restore() on an
-//   empty stack is a spec no-op: never pops below the current state, never
+//   identity; a string<->object change rolls back to the saved string.
+//   GAP (documented follow-up): on a stackless host a CSS-string ->
+//   CSS-string fillStyle/strokeStyle change is deliberately NOT written
+//   back (pre-existing M1048 pin in global-alpha-restore.test.mjs asserts
+//   the mutated string stays verbatim); a spec host's own restore stack
+//   still pops strings, so round-trip holds there. restore() on an empty
+//   stack is a spec no-op: never pops below the current state, never
 //   throws, never paints.
 
 import { CANVAS_HOST_ERROR_CODES as CODES, createCanvasHostError } from './errors.mjs';
@@ -930,8 +936,8 @@ function registerWrappedOwner(context, owner) {
           writeTrackedStateToHost(context, state);
           // M1276: same write-back for the host-owned style/text snapshot
           // (fillStyle/strokeStyle/font/textAlign/...). Object styles are
-          // identity-restored; CSS color strings stay host-owned on
-          // stackless hosts per the M1048 pin (see restoreHostStyleState).
+          // identity-restored; stackless string->string color changes stay
+          // host-owned per the M1048 pin (documented gap, see header).
           restoreHostStyleState(context, snap.hostStyle);
         }
         return result;
@@ -1311,8 +1317,6 @@ const RESTORED_HOST_STATE_PROPS = [
   'filter',
 ];
 
-const COLOR_STYLE_PROPS = new Set(['fillStyle', 'strokeStyle']);
-
 function snapshotHostStyleState(context) {
   const snapshot = {};
   for (const prop of RESTORED_HOST_STATE_PROPS) {
@@ -1330,12 +1334,15 @@ function restoreHostStyleState(context, snapshot) {
     if (saved === undefined || saved === null) continue;
     const current = readStateProp(context, prop);
     if (current === saved) continue;
-    // M1048 pin: CSS color strings stay host-owned when the host lacks a save
-    // stack (pre-save and current are both strings); a spec-stack host already
-    // popped the saved string, so only the divergent string pair is skipped.
-    // Gradient/pattern objects (and string<->object changes) are written back
-    // so a stale fill/stroke never outlives restore().
-    if (COLOR_STYLE_PROPS.has(prop) && typeof saved === 'string' && typeof current === 'string') continue;
+    const isColorStyle = prop === 'fillStyle' || prop === 'strokeStyle';
+    // GAP (documented follow-up): on a stackless host only, a CSS-string ->
+    // CSS-string fill/stroke change is not written back (M1048 pin in
+    // global-alpha-restore.test.mjs asserts the mutated string stays);
+    // spec hosts already popped the string, so this branch never sees a
+    // divergent pair there. Every other divergence below — gradient/pattern
+    // objects, string<->object changes, and all non-color props — writes
+    // back so no stale style outlives restore().
+    if (isColorStyle && typeof saved === 'string' && typeof current === 'string') continue;
     try {
       context[prop] = saved;
     } catch {

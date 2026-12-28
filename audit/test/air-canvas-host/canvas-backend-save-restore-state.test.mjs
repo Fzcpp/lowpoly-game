@@ -467,11 +467,14 @@ test('M1276 enhanced spec-stack host: CSS color strings roll back through the ho
   assert.equal(raw.globalAlpha, 0.6);
 });
 
-test('M1276 enhanced stackless host: M1048 CSS color strings stay host-owned while other state rolls back', () => {
-  // global-alpha-restore.test.mjs (M1048) pins that a stackless host keeps
-  // the verbatim CSS color string after restore() while alpha rolls back.
-  // String-to-string color changes therefore stay host-owned; every other
-  // property, and object (gradient/pattern) styles, still roll back here.
+test('M1276 enhanced stackless host: string->string colors stay host-owned (documented gap, M1048 pin) while other state rolls back', () => {
+  // GAP (documented follow-up, review P2-1): on stackless hosts a
+  // CSS-string -> CSS-string fill/stroke change is NOT written back —
+  // pre-existing M1048 pin in global-alpha-restore.test.mjs asserts the
+  // mutated string stays verbatim after restore(). This is the sole
+  // non-round-tripping cell; header + dedicated follow-up track closing
+  // it. Every other property, and object (gradient/pattern) styles,
+  // still roll back here; spec hosts pop strings via their own stack.
   const { ctx, raw } = setup({ withStack: false });
   ctx.fillStyle = '#112233';
   ctx.strokeStyle = '#445566';
