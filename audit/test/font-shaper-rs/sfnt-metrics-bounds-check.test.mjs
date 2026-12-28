@@ -207,14 +207,22 @@ test('bounds: truncated hmtx exposes only whole pairs inside the declared length
 });
 
 test('bounds: numberOfHMetrics caps the long-metric array; missing hmtx metrics stay absent', () => {
-  // Only glyphs 0..1 have long metrics; glyph 2 has no entry in the capped
-  // list (the parser must not promote the third pair in the buffer).
+  // Only glyphs 0..1 have long metrics; glyph 2 shares the last advance per
+  // spec (the parser must not promote the third pair in the buffer).
   const capped = readSfntFaceInfo(buildFont({
     numberOfHMetrics: 2,
     advances: [500, 1000, 250],
   }), 0);
   assert.equal(capped.numberOfHMetrics, 2);
-  assert.deepEqual(capped.advances, [500, 1000]);
+  assert.deepEqual(capped.advances, [500, 1000, 1000]);
+
+  // Monospace-style: a single long metric covers the whole face.
+  const mono = readSfntFaceInfo(buildFont({
+    numberOfHMetrics: 1,
+    advances: [500, 1000, 250],
+  }), 0);
+  assert.equal(mono.numberOfHMetrics, 1);
+  assert.deepEqual(mono.advances, [500, 500, 500]);
 
   // numberOfHMetrics 0 with glyphs present: no honest advances.
   const none = readSfntFaceInfo(buildFont({ numberOfHMetrics: 0 }), 0);

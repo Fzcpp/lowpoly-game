@@ -122,7 +122,7 @@ function readHmtxAdvances(bytes, view, hmtxTable, numberOfHMetrics, glyphCount) 
   // tables), and glyphs past the returned list have no honest advance.
   if (!hmtxTable) return [];
   const { offset, length } = hmtxTable;
-  const wanted = Math.min(glyphCount, Math.max(numberOfHMetrics, 0));
+  const wanted = glyphCount;
   const advances = [];
   if (wanted <= 0) return advances;
   // Whole pairs that fit the declared length, within the buffer.
