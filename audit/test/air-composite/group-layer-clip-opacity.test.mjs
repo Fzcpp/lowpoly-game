@@ -246,3 +246,98 @@ test('m1262: identity-filter opacity-1 group stays legacy-sized (no extended all
   assert.equal(pool.getStats().inUse, 0);
   assert.deepEqual(env.errors, []);
 });
+
+test('m1262 r1: polygon point count is bounded by the sibling shader bound (fail-closed before acquire)', () => {
+  const { env, pool, comp, acquireSizes } = setup();
+  const points64 = Array.from({ length: 64 }, (_, i) => [i, i % 7]);
+  const h = comp.beginGroup({
+    opacity: 0.5,
+    bounds: [0, 0, 100, 80],
+    clipPath: { type: 'polygon', points: points64 },
+  });
+  const params = comp.endGroup(h);
+  assert.equal(params.clipPath.points.length, 64, 'a 64-point polygon (the shader bound) is accepted');
+
+  const before = acquireSizes.length;
+  const points100 = Array.from({ length: 100 }, (_, i) => [i, i % 7]);
+  assert.throws(
+    () => comp.beginGroup({
+      opacity: 0.5,
+      bounds: [0, 0, 100, 80],
+      clipPath: { type: 'polygon', points: points100 },
+    }),
+    /64 point shader bound/,
+    'an oversize polygon fails closed instead of truncating in a 64-slot mask consumer',
+  );
+  assert.equal(acquireSizes.length, before, 'oversize polygon throws before any FBO acquire');
+  assert.equal(comp.getStackDepth(), 0);
+  assert.equal(pool.getStats().inUse, 0);
+  assert.deepEqual(env.errors, []);
+});
+
+test('m1262 r1: render-plan array/tuple shadow shapes expand the layer and the allocation predicate', () => {
+  const { env, pool, comp, acquireSizes } = setup();
+  // Array of layer objects (cf. normalizeShadowLayers) on a child.
+  const byObjects = comp.beginGroup({
+    opacity: 0.5,
+    bounds: BADGE,
+    children: [{ bounds: BADGE, boxShadow: [{ x: 0, y: 10, blur: 30, color: 'red' }] }],
+  });
+  assert.deepEqual(byObjects.layerRect, BADGE_LAYER, 'array-of-objects shadow halo expands the layer');
+  comp.endGroup(byObjects);
+
+  // Flat render-plan tuple `[x, y, blur, spread, color]` on the group itself.
+  const byTuple = comp.beginGroup({
+    opacity: 1,
+    bounds: BADGE,
+    boxShadow: [0, 10, 30, 0, 'red'],
+  });
+  assert.deepEqual(byTuple.layerRect, BADGE_LAYER, 'top-level tuple shadow halo expands the layer');
+  comp.endGroup(byTuple);
+
+  // Inset tuple (6th slot) paints inside the box: no expansion.
+  const inset = comp.beginGroup({
+    opacity: 1,
+    bounds: BADGE,
+    boxShadow: [0, 10, 30, 0, 'red', true],
+  });
+  assert.deepEqual(inset.layerRect, { x: 10, y: 10, width: 120, height: 40 });
+  comp.endGroup(inset);
+
+  assert.equal(pool.getStats().inUse, 0);
+  assert.deepEqual(env.errors, []);
+});
+
+test('m1262 r1: allocation predicate aligns with hasIndependentGroupLayerReason on isolation/rendererCapture', () => {
+  assert.equal(
+    shouldAllocateGroupLayer({ opacity: 1, bounds: BADGE, isolation: 'isolate' }),
+    true,
+    "isolation: 'isolate' needs a layer (sibling hasIndependentGroupLayerReason agrees)",
+  );
+  assert.equal(
+    shouldAllocateGroupLayer({ opacity: 1, bounds: BADGE, isolation: 'auto' }),
+    false,
+    "isolation: 'auto' does not force a layer",
+  );
+  assert.equal(
+    shouldAllocateGroupLayer({ opacity: 1, bounds: BADGE, rendererCapture: true }),
+    true,
+    'rendererCapture needs a layer (sibling agrees)',
+  );
+  assert.equal(
+    shouldAllocateGroupLayer({ opacity: 1, bounds: BADGE, children: [{ bounds: BADGE, boxShadow: [{ x: 0, y: 10, blur: 30 }] }] }),
+    true,
+    'child shadow layers in render-plan object-array shape need a layer',
+  );
+  assert.equal(
+    shouldAllocateGroupLayer({ opacity: 1, bounds: BADGE, children: [{ bounds: BADGE, textShadow: [0, 10, 30, 0] }] }),
+    true,
+    'child text-shadow tuple needs a layer',
+  );
+  assert.equal(
+    shouldAllocateGroupLayer({ opacity: 1, bounds: BADGE, boxShadow: [0, 10, 30, 0, 'red'] }),
+    true,
+    'top-level shadow tuple needs a layer',
+  );
+  assert.equal(typeof shouldAllocateGroupLayer, 'function');
+});

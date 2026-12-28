@@ -1,4 +1,4 @@
-import { createCompositePrograms, normalizeRadii, shaderSources } from './blur.mjs';
+import { createCompositePrograms, MAX_MASK_POINTS, normalizeRadii, shaderSources } from './blur.mjs';
 import { buildFilterMatrix, isIdentityColorMatrix } from './filters.mjs';
 
 const GL_FALLBACK = Object.freeze({
@@ -537,6 +537,24 @@ export function parseShadowOutsetInput(value) {
       spread: parsed.spread === null ? 0 : parsed.spread,
     };
   }
+  if (Array.isArray(value) || ArrayBuffer.isView(value)) {
+    // M1262 r1 (P2-2): render-plan shadow tuple `[x, y, blur, spread, ...]`
+    // (cf. `normalizeShadowLayer` in render-plan.mjs: non-finite slots read
+    // as 0, blur clamps to >= 0). Accepts the flat tuple only — an array of
+    // layer objects is handled one level up by `shadowListOutset`.
+    if (value.length < 2) return null;
+    const offsetX = parseCssPxLength(value[0]);
+    const offsetY = parseCssPxLength(value[1]);
+    const blur = value.length > 2 ? parseCssPxLength(value[2]) : 0;
+    const spread = value.length > 3 ? parseCssPxLength(value[3]) : 0;
+    if (offsetX === null || offsetY === null) return null;
+    return {
+      offsetX,
+      offsetY,
+      blur: blur === null ? 0 : Math.max(0, blur),
+      spread: spread === null ? 0 : spread,
+    };
+  }
   if (typeof value !== 'string') return null;
   const lengths = [];
   for (const token of splitTopLevelWhitespace(value)) {
@@ -707,8 +725,8 @@ export function computeGroupPaintBounds(contentRect, children = []) {
       y1 = Math.max(y1, rect.y + rect.height + g);
     };
     try {
-      grow(parseShadowOutset(safeField(child, 'boxShadow'), { boxShadow: true }));
-      grow(parseShadowOutset(safeField(child, 'textShadow')));
+      grow(shadowListOutset(safeField(child, 'boxShadow'), { boxShadow: true }));
+      grow(shadowListOutset(safeField(child, 'textShadow')));
       for (const outset of filterOutsetsFor(child)) grow(outset);
     } catch {
       // Hostile child descriptors contribute only the base rects.
@@ -826,6 +844,52 @@ function filterOutsetsFor(child) {
   return outsets;
 }
 
+// M1262 r1 (P2-2): outset for one shadow declaration in any accepted shape —
+// CSS string, single structured object, render-plan tuple
+// `[x, y, blur, spread]`, or a LIST of shadow layers (array of layer
+// objects / tuples, cf. `normalizeShadowLayers` in render-plan.mjs). Lists
+// reduce by max reach, mirroring the comma-split CSS list in
+// `parseShadowOutset`. `boxShadow: true` treats `inset` as zero outset
+// (object flag or tuple's 6th slot, matching `normalizeShadowLayer`).
+function shadowListOutset(value, { boxShadow = false } = {}) {
+  if (Array.isArray(value) || ArrayBuffer.isView(value)) {
+    // A flat numeric tuple (render-plan `[x, y, blur, spread, ...]` whose
+    // first two slots are CSS lengths) is ONE layer, not a list: the list
+    // form's elements are objects/arrays, so a leading number/array-length
+    // slot pair means the tuple itself. Without this branch the tuple's
+    // numeric slots would iterate as length-less junk layers and read 0.
+    const first = value.length > 0 ? value[0] : undefined;
+    const second = value.length > 1 ? value[1] : undefined;
+    const isCssLengthSlot = (v) => typeof v === 'number' || typeof v === 'string';
+    if (isCssLengthSlot(first) && isCssLengthSlot(second)) {
+      if (boxShadow && value.length > 5 && value[5] === true) return 0;
+      return parseShadowOutset(value, { boxShadow });
+    }
+    let best = 0;
+    for (const layer of value) {
+      if (boxShadow && layer && typeof layer === 'object' && !Array.isArray(layer) && !ArrayBuffer.isView(layer) && safeField(layer, 'inset')) continue;
+      if (boxShadow && (Array.isArray(layer) || ArrayBuffer.isView(layer)) && layer.length > 5 && layer[5] === true) continue;
+      const reach = parseShadowOutset(layer, { boxShadow });
+      if (reach > best) best = reach;
+    }
+    return best;
+  }
+  return parseShadowOutset(value, { boxShadow });
+}
+
+// POLYGON CLIP CONTRACT (M1262 r1, P2-1): `normalizeClipPath` preserves the
+// resolved polygon record (kind/type/fillRule/frozen [x,y] points, bounded
+// by MAX_MASK_POINTS before any FBO acquire) and `buildCompositeParams`
+// exposes it as `params.clipPath`, but the shipped group fragment
+// (`GROUP_LAYER_FRAGMENT` in blur.mjs) declares no `u_mask*` uniforms and
+// performs no point-in-polygon test — that path exists only in
+// `BACKDROP_COMPOSITE_FRAGMENT`. Polygon masking on the default composite
+// path is therefore deferred/record-only: a polygon-clipped group
+// composites as a border-box rounded-rect quad unless the host consumes
+// `params.clipPath` via a custom `options.program` or renderer hook
+// (`renderer.compositeLayer`/`compositeGroup`). `shouldAllocateGroupLayer`
+// still forces an offscreen layer for a polygon clip so direct-draw
+// callers never skip the mask entirely.
 function normalizeClipPath(clipPath, width, height) {
   if (clipPath === undefined || clipPath === null) return null;
   if (typeof clipPath === 'object' && !Array.isArray(clipPath) && !ArrayBuffer.isView(clipPath)) {
@@ -841,6 +905,15 @@ function normalizeClipPath(clipPath, width, height) {
       }
       if (rawPoints.length < 3) {
         throw new RangeError(`beginGroup: clipPath polygon needs at least 3 points, got ${rawPoints.length}`);
+      }
+      // M1262 r1 (P2-1): same fail-closed bound as the sibling mask shader
+      // (`normalizeBackdropMask` / MAX_MASK_POINTS in blur.mjs). The built-in
+      // group fragment does not consume polygon points yet (record-only on
+      // the default path, see the drawCompositeQuad contract note), but a
+      // custom consumer forwarding them to the 64-slot mask shader must
+      // fail closed here instead of truncating/clamping silently.
+      if (rawPoints.length > MAX_MASK_POINTS) {
+        throw new RangeError(`beginGroup: clipPath polygon has ${rawPoints.length} points, exceeding the ${MAX_MASK_POINTS} point shader bound`);
       }
       if (clipPath.fillRule !== undefined && clipPath.fillRule !== null
         && clipPath.fillRule !== 'evenodd' && clipPath.fillRule !== 'nonzero') {
@@ -923,6 +996,14 @@ export function shouldAllocateGroupLayer(groupOptions) {
     if (typeof blendRaw === 'number' && blendRaw !== 0 && blendRaw !== 1 && blendRaw !== 2) return true;
   }
   if (opts.isolated === true) return true;
+  // M1262 r1 (P2-2): mirror `hasIndependentGroupLayerReason` (filters.mjs) so
+  // the predicate never disagrees with the established sibling helper on the
+  // CSS-string `isolation: 'isolate'` form or the renderer-capture hook.
+  // (`beginGroup` itself honors only the boolean `isolated`; the string form
+  // forces allocation here so a direct-draw caller cannot silently skip a
+  // boundary the sibling helper would keep.)
+  if (typeof opts.isolation === 'string' && opts.isolation.trim().toLowerCase() === 'isolate') return true;
+  if (opts.rendererCapture === true) return true;
   if (opts.extent !== undefined && opts.extent !== null) return true;
   if (opts.contentOffsetPx !== undefined && opts.contentOffsetPx !== null) {
     const off = opts.contentOffsetPx;
@@ -947,8 +1028,8 @@ export function shouldAllocateGroupLayer(groupOptions) {
   ];
   for (const probe of topLevelChildren) {
     try {
-      if (parseShadowOutset(probe.boxShadow, { boxShadow: true }) > 0) return true;
-      if (parseShadowOutset(probe.textShadow) > 0) return true;
+      if (shadowListOutset(probe.boxShadow, { boxShadow: true }) > 0) return true;
+      if (shadowListOutset(probe.textShadow) > 0) return true;
       if (filterOutsetsFor(probe).length > 0) return true;
     } catch {
       return true;
@@ -964,8 +1045,8 @@ export function shouldAllocateGroupLayer(groupOptions) {
     const list = Array.isArray(childrenRaw) ? childrenRaw : [childrenRaw];
     for (const child of list) {
       try {
-        if (parseShadowOutset(safeField(child, 'boxShadow'), { boxShadow: true }) > 0) return true;
-        if (parseShadowOutset(safeField(child, 'textShadow')) > 0) return true;
+        if (shadowListOutset(safeField(child, 'boxShadow'), { boxShadow: true }) > 0) return true;
+        if (shadowListOutset(safeField(child, 'textShadow')) > 0) return true;
         if (filterOutsetsFor(child).length > 0) return true;
         if (child && typeof child === 'object' && child.filter !== undefined && child.filter !== null && child.filter !== '') {
           if (normalizeGroupFilter(child.filter) !== null) return true;
@@ -2195,8 +2276,8 @@ export function createLayerCompositor(options = {}) {
       const topBoxShadow = safeField(opts, 'boxShadow');
       const topTextShadow = safeField(opts, 'textShadow');
       const topBackdropFilter = safeField(opts, 'backdropFilter');
-      if (parseShadowOutset(topBoxShadow, { boxShadow: true }) > 0) sawSources = true;
-      if (parseShadowOutset(topTextShadow) > 0) sawSources = true;
+      if (shadowListOutset(topBoxShadow, { boxShadow: true }) > 0) sawSources = true;
+      if (shadowListOutset(topTextShadow) > 0) sawSources = true;
       if (filterOutsetsFor({ backdropFilter: topBackdropFilter, filter: topBackdropFilter }).length > 0) sawSources = true;
 
       let rawClip;
