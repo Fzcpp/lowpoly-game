@@ -90,8 +90,11 @@ function isDetachedBuffer(buffer) {
     if (buffer === null || typeof buffer !== 'object') return true;
     const d = buffer.detached;
     if (typeof d === 'boolean') return d;
-    const probe = new Uint8Array(buffer);
-    return probe.byteLength === 0 && buffer.byteLength === 0;
+    // ArrayBuffer.prototype.detached is absent on Node 20: byteLength===0 is
+    // not a detach proof (every live empty buffer qualifies), so fall back to
+    // the spec probe — DataView throws TypeError only for detached buffers.
+    new DataView(buffer);
+    return false;
   } catch (_) {
     return true;
   }
