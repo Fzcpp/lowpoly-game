@@ -169,6 +169,54 @@ test('setViewport evaluates each patch key exactly once (getter reads are not re
   assert.equal(env.height, 450);
 });
 
+test('nested safe-area traps fail closed with TypeError in constructor and setViewport', () => {
+  const makeSaTrap = (edge, msg) => {
+    const o = {};
+    Object.defineProperty(o, edge, {
+      enumerable: true, configurable: true,
+      get() { throw new Error(msg); },
+    });
+    return o;
+  };
+  assert.throws(() => createEnvState({ safeAreaInsets: makeSaTrap('top', 'sa trap') }), TypeError);
+  assert.throws(() => createEnvState({ safeArea: makeSaTrap('left', 'sa trap') }), TypeError);
+  assert.throws(() => createEnvState({ viewport: { safeAreaInsets: makeSaTrap('top', 'sa trap') } }), TypeError);
+
+  const env = createEnvState({ width: 800, height: 600, safeAreaInsets: { top: 3 } });
+  assert.throws(() => env.setViewport({ width: 900, safeAreaInsets: makeSaTrap('top', 'sa2 trap') }), TypeError);
+  assert.equal(env.width, 800, 'nested safe-area trap keeps setViewport atomic');
+  assert.equal(env.safeAreaInsets.top, 3);
+  assert.throws(() => env.setViewport({ width: 900, safeArea: makeSaTrap('top', 'sa2 trap') }), TypeError);
+  assert.equal(env.width, 800);
+  assert.throws(() => env.setViewport({ viewport: { safeAreaInsets: makeSaTrap('top', 'sa2 trap') } }), TypeError);
+  assert.equal(env.width, 800);
+});
+
+test('trap classification is by key, not message text, and agrees between entry points', () => {
+  const makeTrap = (key, msg) => {
+    const o = { width: 800, height: 600 };
+    Object.defineProperty(o, key, {
+      enumerable: true, configurable: true,
+      get() { throw new Error(msg); },
+    });
+    return o;
+  };
+  // A width trap whose message contains 'any' must stay TypeError everywhere.
+  assert.throws(() => createEnvState(makeTrap('width', 'company width trap')), TypeError);
+  const env = createEnvState({ width: 800, height: 600 });
+  assert.throws(() => env.setViewport(makeTrap('width', 'company width trap')), TypeError);
+  assert.equal(env.width, 800);
+
+  // Hover/pointer-family keys are RangeError in both entry points, even when
+  // the message carries no hover/pointer keyword.
+  assert.throws(() => createEnvState(makeTrap('hover', 'neutral msg')), RangeError);
+  assert.throws(() => env.setViewport(makeTrap('hover', 'neutral msg')), RangeError);
+  assert.throws(() => createEnvState(makeTrap('anyHover', 'neutral msg')), RangeError);
+  assert.throws(() => env.setViewport(makeTrap('anyHover', 'neutral msg')), RangeError);
+  assert.throws(() => env.setViewport(makeTrap('pointerCoarse', 'pc trap')), RangeError);
+  assert.equal(env.width, 800);
+});
+
 test('snapshot masks stay within ENV_ALL and every bit maps to a frozen name', () => {
   const env = createEnvState({ width: 800, height: 600 });
   const bits = env.setViewport({ width: 900, height: 700, dpr: 2, rootPx: 20 });

@@ -154,23 +154,71 @@ function hasOwnInternal(obj, key) {
   return hasOwnPropertyFn.call(obj, key);
 }
 
+const HOVER_POINTER_TRAP_KEYS = new Set([
+  'hover', 'pointer', 'pointerCoarse', 'pointer-coarse',
+  'anyHover', 'any-hover', 'anyPointer', 'any-pointer',
+]);
+
+function trapTaggedError(key, cause) {
+  const wrapped = new Error(cause instanceof Error ? cause.message : 'trap');
+  wrapped.trapKey = key;
+  wrapped.cause = cause;
+  return wrapped;
+}
+
+function throwDeclaredTrap(err, entryLabel, typeNoun) {
+  if (err instanceof TypeError || err instanceof RangeError) throw err;
+  const cause = err && typeof err === 'object' && 'cause' in err ? err.cause : err;
+  if (cause instanceof TypeError || cause instanceof RangeError) throw cause;
+  const key = err && typeof err === 'object' ? err.trapKey : undefined;
+  const msg = cause instanceof Error ? cause.message : 'trap';
+  if (key && HOVER_POINTER_TRAP_KEYS.has(key)) {
+    throw new RangeError(`${entryLabel}: unreadable hover/pointer (${msg})`);
+  }
+  throw new TypeError(`${entryLabel}: unreadable ${typeNoun} (${msg})`);
+}
+
 function snapshotProps(source, keys, { throwOnTrap = false } = {}) {
   const out = Object.create(null);
   if (!source) return out;
   for (const key of keys) {
     let has;
     if (throwOnTrap) {
-      // Let descriptor traps propagate as-is so the caller can retype them.
-      has = hasOwnInternal(source, key);
+      try { has = hasOwnInternal(source, key); } catch (err) { throw trapTaggedError(key, err); }
     } else {
       try { has = hasOwnInternal(source, key); } catch { has = false; }
     }
     if (!has) continue;
     if (throwOnTrap) {
-      out[key] = source[key];
+      try { out[key] = source[key]; } catch (err) { throw trapTaggedError(key, err); }
     } else {
       try { out[key] = source[key]; } catch { out[key] = undefined; }
     }
+  }
+  return out;
+}
+
+const SAFE_AREA_INPUT_KEYS = [
+  ...SAFE_AREA_EDGES,
+  ...SAFE_AREA_EDGES.map((edge) => `safeAreaInset${edge[0].toUpperCase()}${edge.slice(1)}`),
+  ...SAFE_AREA_EDGES.map((edge) => `safe-area-inset-${edge}`),
+  'safeArea', 'safe-area', 'insets', '__isWxSafeAreaRect',
+  'windowWidth', 'windowHeight', 'width', 'height',
+];
+
+function snapshotSafeAreaInputValue(value) {
+  if (!value || typeof value !== 'object') return value;
+  const out = Object.create(null);
+  for (const key of SAFE_AREA_INPUT_KEYS) {
+    let has;
+    try { has = hasOwnInternal(value, key); } catch (err) { throw trapTaggedError(key, err); }
+    if (!has) continue;
+    let v;
+    try { v = value[key]; } catch (err) { throw trapTaggedError(key, err); }
+    if (v && typeof v === 'object' && (key === 'safeArea' || key === 'safe-area' || key === 'insets')) {
+      v = snapshotSafeAreaInputValue(v);
+    }
+    out[key] = v;
   }
   return out;
 }
@@ -500,8 +548,7 @@ class EnvState {
           : {};
         mergedOptions = { ...nested, ...snapshotProps(options, ENV_STATE_OPTION_KEYS, { throwOnTrap: true }) };
       } catch (err) {
-        if (err instanceof TypeError || err instanceof RangeError) throw err;
-        throw new TypeError(`createEnvState: unreadable options (${err instanceof Error ? err.message : 'trap'})`);
+        throwDeclaredTrap(err, 'createEnvState', 'options');
       }
       options = mergedOptions;
     }
@@ -556,11 +603,17 @@ class EnvState {
     // `setSafeAreaInsets`; the default is all-zero (desktop, no notch), which
     // is the historically observed "padding resolves to 0" behaviour. Probes
     // for notched devices must pass a simulated inset explicitly.
-    this.safeAreaInsets = normalizeSafeAreaInsetsInput(
-      options.safeAreaInsets !== undefined
-        ? options.safeAreaInsets
+    let ctorInsetsInput;
+    try {
+      const snapValue = (value) => {
+        if (!value || typeof value !== 'object') return value;
+        if (Array.isArray(value)) return value;
+        return snapshotSafeAreaInputValue(value);
+      };
+      ctorInsetsInput = options.safeAreaInsets !== undefined
+        ? snapValue(options.safeAreaInsets)
         : pickFirst(options, ['safeArea', 'safe-area']) !== undefined
-          ? { safeArea: pickFirst(options, ['safeArea', 'safe-area']) }
+          ? { safeArea: snapValue(pickFirst(options, ['safeArea', 'safe-area'])) }
           : (() => {
             const flat = {};
             let found = false;
@@ -570,9 +623,14 @@ class EnvState {
               if (options[camel] !== undefined) { flat[edge] = options[camel]; found = true; }
             }
             return found ? flat : undefined;
-          })(),
-      { width, height },
-    );
+          })();
+      if (ctorInsetsInput && (ctorInsetsInput.safeArea || ctorInsetsInput['safe-area'])) {
+        ctorInsetsInput = { ...ctorInsetsInput, safeArea: snapshotSafeAreaInputValue(ctorInsetsInput.safeArea ?? ctorInsetsInput['safe-area']) };
+      }
+    } catch (err) {
+      throwDeclaredTrap(err, 'createEnvState', 'options');
+    }
+    this.safeAreaInsets = normalizeSafeAreaInsetsInput(ctorInsetsInput, { width, height });
     this.safeAreaInsetTop = this.safeAreaInsets.top;
     this.safeAreaInsetRight = this.safeAreaInsets.right;
     this.safeAreaInsetBottom = this.safeAreaInsets.bottom;
@@ -736,12 +794,7 @@ class EnvState {
         : {};
       effective = { ...nested, ...snapshotProps(patch, SET_VIEWPORT_OPTION_KEYS, { throwOnTrap: true }) };
     } catch (err) {
-      if (err instanceof TypeError || err instanceof RangeError) throw err;
-      const msg = err instanceof Error ? err.message : 'trap';
-      if (/hover|pointer|any/i.test(msg)) {
-        throw new RangeError(`setViewport: unreadable hover/pointer (${msg})`);
-      }
-      throw new TypeError(`setViewport: unreadable patch (${msg})`);
+      throwDeclaredTrap(err, 'setViewport', 'patch');
     }
 
     const nextW = effective.width !== undefined ? effective.width : prevWidth;
@@ -846,12 +899,20 @@ class EnvState {
     // lives in the caller, never guessed from width/height).
     let nextInsets = null;
     if (effective.safeAreaInsets !== undefined || effective.safeArea !== undefined || effective['safe-area'] !== undefined) {
-      nextInsets = normalizeSafeAreaInsetsInput(
-        effective.safeAreaInsets !== undefined
-          ? effective.safeAreaInsets
-          : { safeArea: effective.safeArea ?? effective['safe-area'] },
-        { width: nextWidth, height: nextHeight },
-      );
+      let svInsetsInput;
+      try {
+        const snapValue = (value) => {
+          if (!value || typeof value !== 'object') return value;
+          if (Array.isArray(value)) return value;
+          return snapshotSafeAreaInputValue(value);
+        };
+        svInsetsInput = effective.safeAreaInsets !== undefined
+          ? snapValue(effective.safeAreaInsets)
+          : { safeArea: snapValue(effective.safeArea ?? effective['safe-area']) };
+      } catch (err) {
+        throwDeclaredTrap(err, 'setViewport', 'patch');
+      }
+      nextInsets = normalizeSafeAreaInsetsInput(svInsetsInput, { width: nextWidth, height: nextHeight });
     }
     if (hasFlatInset) {
       // Flat keys merge per-edge over the replacement (or current) insets.
