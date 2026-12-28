@@ -705,11 +705,25 @@ function scanDuplicateText(boxes, textRuns, options, anomalies, itemCount = 0) {
   // textRuns whose first glyph already contributed a line box are skipped
   // (the `boxes` pass covers them); orphan runs become candidates here.
   // Duplicate textRuns pointing at the same instance keep one candidate.
+  // Orphan runs already converted into boxes by the caller are also
+  // skipped (matched by rect+text) so they are not counted twice.
+  const boxRunSignatures = new Set();
+  for (const box of boxes) {
+    if (Array.isArray(box.indices) && box.indices.length === 1 && box.indices[0] >= itemCount) {
+      const r = box.rect;
+      boxRunSignatures.add(`${box.indices[0]}|${r ? `${r.x},${r.y},${r.w},${r.h}` : ''}|${box.normalized}`);
+    }
+  }
   for (const run of textRuns) {
     const normalized = normalizeText(readField(run, 'text'));
     if (!normalized) continue;
     const instanceIndex = readField(run, 'instanceIndex');
     if (Number.isInteger(instanceIndex) && instanceIndex >= 0 && instanceIndex < itemCount) continue;
+    {
+      const r0 = rectOf(run);
+      const signature = `${Number.isInteger(instanceIndex) && instanceIndex >= 0 ? instanceIndex : -1}|${r0 ? `${r0.x},${r0.y},${r0.w},${r0.h}` : ''}|${normalized}`;
+      if (boxRunSignatures.has(signature)) continue;
+    }
     const rect = rectOf(run);
     if (!rect || rect.w <= 0 || rect.h <= 0) continue;
     candidates.push({

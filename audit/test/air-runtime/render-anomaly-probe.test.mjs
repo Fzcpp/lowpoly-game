@@ -656,3 +656,51 @@ test('every anomaly carries code/detail/indices and ok mirrors emptiness', () =>
     assert.ok(anomaly.indices.every((i) => Number.isInteger(i) && i >= 0));
   }
 });
+
+test('orphan textRuns only plan with 2 duplicated copies is clean', () => {
+  const runs = [
+    { text: 'rr', rect: [10, 10, 40, 16], instanceIndex: 500 },
+    { text: 'rr', rect: [10, 10, 40, 16], instanceIndex: 501 },
+  ];
+  const result = scanRenderPlanAnomalies({ items: [], textRuns: runs });
+  const dups = result.anomalies.filter((a) => a.code === 'DUPLICATE_TEXT');
+  assert.deepEqual(dups, [], JSON.stringify(result.anomalies));
+});
+
+test('orphan textRuns only plan with 3 duplicated copies reports once with exact indices', () => {
+  const runs = [
+    { text: 'rr', rect: [10, 10, 40, 16], instanceIndex: 501 },
+    { text: 'rr', rect: [10, 10, 40, 16], instanceIndex: 500 },
+    { text: 'rr', rect: [10, 10, 40, 16], instanceIndex: 502 },
+  ];
+  const result = scanRenderPlanAnomalies({ items: [], textRuns: runs });
+  const dups = result.anomalies.filter((a) => a.code === 'DUPLICATE_TEXT');
+  assert.equal(dups.length, 1, JSON.stringify(result.anomalies));
+  assert.deepEqual(dups[0].indices, [500, 501, 502]);
+  assert.ok(dups[0].detail.includes('painted 3 times'), dups[0].detail);
+});
+
+test('orphan box-only identical pairs stay clean and duplicates keep exact indices', () => {
+  // Same-instance orphan entries (including identical copies that the
+  // overlap grouper collapses) must not fabricate extra duplicate copies.
+  const clean = scanRenderPlanAnomalies({
+    items: [],
+    textRuns: [
+      { text: 'rr', rect: [10, 10, 40, 16], instanceIndex: 500, ownerId: 1 },
+      { text: 'rr', rect: [10, 10, 40, 16], instanceIndex: 501, ownerId: 1 },
+    ],
+  });
+  assert.deepEqual(clean.anomalies.filter((a) => a.code === 'DUPLICATE_TEXT'), []);
+  const flagged = scanRenderPlanAnomalies({
+    items: [],
+    textRuns: [500, 501, 502].map((instanceIndex) => ({
+      text: 'rr',
+      rect: [10, 10, 40, 16],
+      instanceIndex,
+      ownerId: 9,
+    })),
+  });
+  const dups = flagged.anomalies.filter((a) => a.code === 'DUPLICATE_TEXT');
+  assert.equal(dups.length, 1, JSON.stringify(flagged.anomalies));
+  assert.deepEqual(dups[0].indices, [500, 501, 502]);
+});
