@@ -126,16 +126,9 @@ function safeIsFrozen(obj) {
 }
 
 function describeNonInteger(v) {
-  if (typeof v === 'number') {
-    if (Number.isNaN(v)) return 'NaN (number)';
-    if (!Number.isFinite(v)) return `${v > 0 ? 'Infinity' : '-Infinity'} (number)`;
-    return `${String(v)} (number)`;
+  if (typeof v === 'number' || typeof v === 'string' || typeof v === 'bigint' || typeof v === 'boolean' || v === null || v === undefined) {
+    return String(v);
   }
-  if (typeof v === 'string') return `${JSON.stringify(v)} (string)`;
-  if (v === null) return 'null';
-  if (v === undefined) return 'undefined';
-  if (typeof v === 'bigint') return `${String(v)}n (bigint)`;
-  if (typeof v === 'boolean') return `${String(v)} (boolean)`;
   return typeof v === 'object' ? '[object]' : typeof v;
 }
 
@@ -213,14 +206,14 @@ export function validateSideRecordContracts(overrides) {
     if (!isObjectLike(overrides)) {
       errors.push('overrides must be an object when provided');
     } else {
-      const readable = safeGet(overrides, 'fields');
       opts = overrides;
-      if (!readable.ok) errors.push('overrides are not readable');
     }
   }
   const optFields = isObjectLike(opts) ? safeGet(opts, 'fields') : { ok: true, value: undefined };
+  const fieldsMalformed = optFields.ok && optFields.value !== undefined && !isObjectLike(optFields.value);
   const fieldsRaw = optFields.ok && isObjectLike(optFields.value) ? optFields.value : {};
   if (!optFields.ok) errors.push('overrides.fields is not readable');
+  else if (fieldsMalformed) errors.push('overrides.fields is not readable');
   const fieldListNames = [
     'TEXT_STROKE_FIELDS',
     'TEXT_STROKE_COLOR_FIELDS',
@@ -259,8 +252,9 @@ export function validateSideRecordContracts(overrides) {
   const trackKindNames = trackGot.ok && trackGot.value !== undefined ? trackGot.value : GRID_TRACK_KIND_NAMES;
   if (!trackGot.ok) errors.push('overrides.trackKindNames is not readable');
   const validatorsGot = safeGet(opts, 'validators');
+  const validatorsMalformed = validatorsGot.ok && validatorsGot.value !== undefined && !isObjectLike(validatorsGot.value);
   const injectedRaw = validatorsGot.ok && isObjectLike(validatorsGot.value) ? validatorsGot.value : {};
-  if (!validatorsGot.ok) errors.push('overrides.validators is not readable');
+  if (!validatorsGot.ok || validatorsMalformed) errors.push('overrides.validators is not readable');
   const defaults = {
     validateTextStrokeRecord,
     validateAnimationRecord,

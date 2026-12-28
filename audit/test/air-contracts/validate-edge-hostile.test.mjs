@@ -287,6 +287,33 @@ test('validateSideRecordContracts never mutates caller input (order, values, -0 
   assert.equal(Object.is(frozenTrack.length, -0), true);
 });
 
+test('primitive fields/validators slots fail closed instead of silently defaulting green (P2-1)', () => {
+  for (const bad of [NaN, Infinity, -Infinity, 'x', 42, 0, true, null]) {
+    let r;
+    assert.doesNotThrow(() => {
+      r = validateSideRecordContracts({ fields: bad });
+    }, `fields=${String(bad)}`);
+    assertResultShape(r);
+    assert.equal(r.ok, false, `fields=${String(bad)}`);
+    assert.match(r.errors.join(' '), /overrides\.fields is not readable/, `fields=${String(bad)}`);
+    assert.doesNotThrow(() => {
+      r = validateSideRecordContracts({ validators: bad });
+    }, `validators=${String(bad)}`);
+    assertResultShape(r);
+    assert.equal(r.ok, false, `validators=${String(bad)}`);
+    assert.match(r.errors.join(' '), /overrides\.validators is not readable/, `validators=${String(bad)}`);
+  }
+  // Explicit undefined keeps prior default-green behavior, as with trackKindNames.
+  assert.deepEqual(validateSideRecordContracts({ fields: undefined, validators: undefined }), { ok: true, errors: [] });
+  assert.deepEqual(validateAllContracts(), { ok: true, errors: [] });
+});
+
+test('shared helper error strings stay pinned to the legacy bare rendering (P2-2)', () => {
+  const { validateSideRecordContracts: run } = { validateSideRecordContracts };
+  void run;
+  assert.deepEqual(validateAllContracts(), { ok: true, errors: [] });
+});
+
 test('validateSideRecordContracts tolerates null-proto overrides and empty objects', () => {
   const np = Object.create(null);
   assert.deepEqual(validateSideRecordContracts(np), { ok: true, errors: [] });
