@@ -230,3 +230,105 @@ test('M1287: plain-text innerHTML twice leaves a single text node (no duplicate 
   assert.equal(r3.handled, true);
   assert.equal(host.childNodes.length, 0);
 });
+
+test('M1287 P2-1: nested template switch reconciles in place (wrap/row identity preserved, nested insert recorded on wrap)', () => {
+  const doc = createVirtualDocument();
+  const tplA = parseTemplate({ key: 'm1287-nest-a', html: '<div class="wrap"><span class="row">${label}</span></div>' });
+  const tplB = parseTemplate({ key: 'm1287-nest-b', html: '<div class="wrap"><span class="row">${label}</span><span class="row2">X</span></div>' });
+  const { records, adapter } = makeBridge(doc, tplA);
+  const registryBridge = makeInnerHTMLInterceptor({
+    templateRegistry: new Map([[tplA.templateKey, tplA], [tplB.templateKey, tplB]]),
+    reconcileFn: planReconcile,
+    contextFingerprintOf: () => 'ctx',
+    nodeFactory: (spec) => (spec && (spec.tag === '#text' || spec.nodeType === 3))
+      ? doc.createTextNode(spec.text != null ? String(spec.text) : '')
+      : doc.createElement(String((spec && spec.tag) || 'div')),
+    adapter,
+  });
+  const host = newHost(doc);
+  const r1 = registryBridge(host, { skeleton: tplA.templateKey, slotData: { label: '当前卡组' } });
+  assert.equal(r1.handled, true, `nested A handled (reason=${r1.reason})`);
+  const wrap = host.childNodes[0];
+  const row = wrap.childNodes[0];
+  assert.equal(wrap.childNodes.length, 1);
+
+  records.pushTreeMutation.length = 0;
+  const r2 = registryBridge(host, { skeleton: tplB.templateKey, slotData: { label: '当前卡组' } });
+  assert.equal(r2.handled, true, `nested B handled (reason=${r2.reason})`);
+  assert.equal(r2.fullRebuildApplied, false, 'nested-only divergence must not full-rebuild the top level');
+  assert.equal(host.childNodes.length, 1);
+  assert.equal(host.childNodes[0], wrap, 'wrap node identity must be preserved');
+  assert.equal(wrap.childNodes[0], row, 'row node identity must be preserved');
+  assert.equal(wrap.childNodes.length, 2, 'nested sibling inserted inside wrap');
+  assert.equal(wrap.childNodes[1].textContent, 'X');
+  assert.equal(wrap.childNodes[1].parentNode, wrap);
+  assert.ok(
+    records.pushTreeMutation.some((r) => r.target === wrap && r.detail && r.detail.op === 'rebuild' && Array.isArray(r.detail.children) && r.detail.children.length === 2),
+    'a structure rebuild record must target the wrap with its 2 live children',
+  );
+});
+
+test('M1287 P2-1: nested template switch removing a sibling detaches it and records the remove on wrap', () => {
+  const doc = createVirtualDocument();
+  const tplA = parseTemplate({ key: 'm1287-nest-c', html: '<div class="wrap"><span class="row">${label}</span><span class="row2">X</span></div>' });
+  const tplB = parseTemplate({ key: 'm1287-nest-d', html: '<div class="wrap"><span class="row">${label}</span></div>' });
+  const records = { pushTreeMutation: [], recordStructure: [], markParentDirty: [] };
+  const adapter = {
+    pushTreeMutation(kind, target, detail) { records.pushTreeMutation.push({ kind, target, detail }); },
+    recordStructure(el, detail) { records.recordStructure.push({ el, detail }); },
+    markParentDirty(el) { records.markParentDirty.push(el); },
+  };
+  const bridge = makeInnerHTMLInterceptor({
+    templateRegistry: new Map([[tplA.templateKey, tplA], [tplB.templateKey, tplB]]),
+    reconcileFn: planReconcile,
+    contextFingerprintOf: () => 'ctx',
+    nodeFactory: (spec) => (spec && (spec.tag === '#text' || spec.nodeType === 3))
+      ? doc.createTextNode(spec.text != null ? String(spec.text) : '')
+      : doc.createElement(String((spec && spec.tag) || 'div')),
+    adapter,
+  });
+  const host = newHost(doc);
+  assert.equal(bridge(host, { skeleton: tplA.templateKey, slotData: { label: '当前卡组' } }).handled, true);
+  const wrap = host.childNodes[0];
+  const row = wrap.childNodes[0];
+  const row2 = wrap.childNodes[1];
+  assert.equal(wrap.childNodes.length, 2);
+
+  records.pushTreeMutation.length = 0;
+  const r2 = bridge(host, { skeleton: tplB.templateKey, slotData: { label: '当前卡组' } });
+  assert.equal(r2.handled, true, `remove handled (reason=${r2.reason})`);
+  assert.equal(r2.fullRebuildApplied, false, 'nested removal must not full-rebuild the top level');
+  assert.equal(host.childNodes[0], wrap, 'wrap identity preserved on nested removal');
+  assert.equal(wrap.childNodes[0], row, 'row identity preserved on nested removal');
+  assert.equal(wrap.childNodes.length, 1, 'exactly the row remains inside wrap');
+  assert.equal(row2.parentNode, null, 'removed nested row must be detached');
+  assert.ok(
+    records.pushTreeMutation.some((r) => r.target === wrap && r.detail && r.detail.op === 'remove' && r.detail.child === row2),
+    'a remove record for the detached nested row must target the wrap',
+  );
+});
+
+test('M1287 P2-1: top-level sibling add via template switch keeps host clean (exactly 2 children, no duplicates)', () => {
+  const doc = createVirtualDocument();
+  const tplA = parseTemplate({ key: 'm1287-top-a', html: '<div class="wrap"><span class="row">${label}</span></div>' });
+  const tplB = parseTemplate({ key: 'm1287-top-b', html: '<div class="wrap"><span class="row">${label}</span></div><span class="extra">E</span>' });
+  const b2 = makeInnerHTMLInterceptor({
+    templateRegistry: new Map([[tplA.templateKey, tplA], [tplB.templateKey, tplB]]),
+    reconcileFn: planReconcile,
+    contextFingerprintOf: () => 'ctx',
+    nodeFactory: (spec) => (spec && (spec.tag === '#text' || spec.nodeType === 3))
+      ? doc.createTextNode(spec.text != null ? String(spec.text) : '')
+      : doc.createElement(String((spec && spec.tag) || 'div')),
+    adapter: { pushTreeMutation() {} },
+  });
+  const host = newHost(doc);
+  assert.equal(b2(host, { skeleton: tplA.templateKey, slotData: { label: '当前卡组' } }).handled, true);
+  const wrap = host.childNodes[0];
+
+  const r2 = b2(host, { skeleton: tplB.templateKey, slotData: { label: '当前卡组' } });
+  assert.equal(r2.handled, true, `top-level switch handled (reason=${r2.reason})`);
+  assert.equal(host.childNodes.length, 2, `exactly wrap+extra at top level, got ${host.childNodes.length}`);
+  assert.equal(host.childNodes[0], wrap, 'matched wrap keeps identity on top-level add');
+  assert.equal(wrap.childNodes.length, 1, 'wrap subtree untouched (no stale duplicate rows)');
+  assert.equal(host.textContent, '当前卡组E');
+});

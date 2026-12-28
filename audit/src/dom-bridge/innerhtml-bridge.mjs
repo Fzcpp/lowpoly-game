@@ -690,9 +690,6 @@ function applyInitialAttrs(target, vnode) {
     }
   }
   if (attrs && attrs.id !== undefined) target._id = String(attrs.id);
-  else if (attrs && attrs.id === undefined && '_id' in target && target._id === '' && typeof target.setAttribute === 'function' && isAirVNode(target)) {
-    // unreachable for air-vnode (handled above); kept for shape clarity
-  }
   if (Array.isArray(vnode.classes)) {
     if (target._classes instanceof Set) {
       target._classes.clear();
@@ -771,6 +768,41 @@ function syncVirtualViewOfReal(realNode, realToIdMap, liveRealSet, prevKeyByReal
     delete vnode.key;
   }
   return vnode;
+}
+
+// Positional reuse check for the shape-mismatch retry (M1287 P2-1): every
+// matched position (up to the shorter child list) must keep the same node
+// type/tag so the planner reuses the real node instead of replacing it.
+// Length differences are fine — they become tail inserts/removes.
+function planPairPositionallyCompatible(realNode, planNode, depth) {
+  if (!realNode || !planNode || typeof planNode !== 'object' || depth > 1000) return false;
+  try {
+    if (planNode.type === 'text') return realNode.nodeType === 3 || realTagOf(realNode) === '#TEXT';
+    if (planNode.type === 'comment') return realNode.nodeType === 8 || realTagOf(realNode) === '#COMMENT';
+    if (planNode.type !== 'element') return false;
+    const realTag = realTagOf(realNode).toLowerCase();
+    const planTag = String(planNode.tag || '').toLowerCase();
+    if (!realTag || !planTag || realTag !== planTag) return false;
+    const realKids = childrenOf(realNode).filter((c) => c && !isBridgePseudoNode(c));
+    const planKids = Array.isArray(planNode.children) ? planNode.children : [];
+    const n = Math.min(realKids.length, planKids.length);
+    for (let i = 0; i < n; i += 1) {
+      if (!planPairPositionallyCompatible(realKids[i], planKids[i], depth + 1)) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function planTreesPositionallyCompatible(realChildren, planChildren) {
+  if (!Array.isArray(realChildren) || !Array.isArray(planChildren)) return false;
+  const n = Math.min(realChildren.length, planChildren.length);
+  if (n === 0) return false;
+  for (let i = 0; i < n; i += 1) {
+    if (!planPairPositionallyCompatible(realChildren[i], planChildren[i], 0)) return false;
+  }
+  return true;
 }
 
 function makeGenericTextNode(initialText, extraProps = null) {
@@ -1083,7 +1115,16 @@ function applyVirtualPlanOps(element, ops, reconcileMeta, adapter, options, mapp
 
     if (type === 'fullReplace') {
       const treeRoot = reconcileMeta && reconcileMeta.tree;
-      if (treeRoot && Array.isArray(treeRoot.children) && options.allowPlanFullReplace === true) {
+      // M1287 review P2-1: align with the caller's forced-rebuild gate — a
+      // shape-mismatch/template-key fullReplace is a REPLACE directive honored
+      // in auto mode too, not only when allowPlanFullReplace === true. An
+      // explicit allowPlanFullReplace:false still always falls back.
+      const planReason = safeReadProp(rawOp, 'reason') || safeReadProp(reconcileMeta, 'reason');
+      const reasonText = typeof planReason === 'string' ? planReason : '';
+      const shapeReplaceAllowed = safeReadProp(options, 'allowPlanFullReplace') !== false
+        && (reasonText.startsWith('shape-mismatch') || reasonText.startsWith('template-key-mismatch'));
+      const replaceAllowed = safeReadProp(options, 'allowPlanFullReplace') === true || shapeReplaceAllowed;
+      if (replaceAllowed && treeRoot && Array.isArray(treeRoot.children)) {
         for (const c of currentChildrenOf(element).slice()) {
           if (!c || isBridgePseudoNode(c)) continue;
           recordRemoved(c, element);
@@ -1095,6 +1136,23 @@ function applyVirtualPlanOps(element, ops, reconcileMeta, adapter, options, mapp
           if (rn) bridgeLinkChild(element, rn);
         }
         structureChanged = true;
+        structureParents.add(element);
+        continue;
+      }
+      const replacementChildren = safeReadProp(rawOp, 'children') || safeReadProp(rawOp, 'nodes');
+      if (replaceAllowed && Array.isArray(replacementChildren)) {
+        for (const c of currentChildrenOf(element).slice()) {
+          if (!c || isBridgePseudoNode(c)) continue;
+          recordRemoved(c, element);
+          bridgeUnlinkChild(c);
+        }
+        roundIdToReal.clear();
+        for (const item of replacementChildren) {
+          const rn = isRealDomNode(item) ? item : materializeFresh(item);
+          if (rn) bridgeLinkChild(element, rn);
+        }
+        structureChanged = true;
+        structureParents.add(element);
         continue;
       }
       fallbackReason = rawOp.reason || (reconcileMeta && reconcileMeta.reason) || 'reconcile-full-replace';
@@ -1216,9 +1274,11 @@ function applyVirtualPlanOps(element, ops, reconcileMeta, adapter, options, mapp
     if (type === 'remove') {
       const child = resolveOldRef(rawOp.node || rawOp.nodeId);
       if (child) {
-        recordRemoved(child, child.parentElement || parentHintForOp(element, rawOp));
+        const oldParent = child.parentElement || child.parentNode || resolveAnchor(rawOp.parent) || parentHintForOp(element, rawOp);
+        recordRemoved(child, oldParent);
         bridgeUnlinkChild(child);
         structureChanged = true;
+        if (oldParent) recordStructuralParent(oldParent);
       }
       continue;
     }
@@ -1987,7 +2047,10 @@ export function commitReconcileOutcome(commitInfo) {
           if (p === element) rebuildChildren = Array.isArray(afterChildren) ? afterChildren.slice() : [];
           else {
             let kids;
-            try { kids = p && p._children; } catch { kids = undefined; }
+            // childNodes-storage hosts (air-vnode) keep children there, not in
+            // `_children`; read the live storage list so a nested rebuild
+            // record carries the actual new children instead of [].
+            try { kids = childListOf(p) || (p && p._children); } catch { kids = undefined; }
             rebuildChildren = Array.isArray(kids) ? kids.slice() : [];
           }
           pushTreeMutation.call(adapterObj, 'structure', p, {
@@ -3135,10 +3198,10 @@ export function makeInnerHTMLInterceptor(options = {}) {
       return { realTop, innerIdToReal };
     };
 
-    const callReconcile = (inArg) => {
+    const callReconcile = (inArg, retryOpts) => {
       fastPathStats.planReconcileCalls += 1;
       try {
-        return reconcileFn(inArg, template, slotData, reconcileContext);
+        return reconcileFn(inArg, template, slotData, retryOpts ? Object.assign({}, reconcileContext, retryOpts) : reconcileContext);
       } catch (e) {
         const evilMsg = e && e.message ? String(e.message) : String(e);
         return { ops: [], fullReplace: true, reason: 'reconcile-threw:' + evilMsg };
@@ -3203,13 +3266,58 @@ export function makeInnerHTMLInterceptor(options = {}) {
       if (!explicitlyDisallowed && (isDivergedRealShape && usedVirtualInput || shapeMismatchReplace)) {
         const freshPlan = callReconcile(null);
         if (freshPlan && freshPlan.fullReplace !== true && freshPlan.tree && Array.isArray(freshPlan.tree.children)) {
-          forcedFullReplacePlan = freshPlan;
-          fullRebuildReason = reconcileMeta.reason || 'shape-mismatch-full-rebuild';
-          isVirtualPlan = true;
-          effectiveMeta = Object.assign({}, freshPlan, { fullReplace: false });
+          // M1287 P2-1: a nested-only divergence (wrap+span gaining/losing a
+          // sibling INSIDE matched elements) must reconcile in place so the
+          // matched wrap/span keep identity and only the nested insert/remove
+          // is recorded. Re-run the planner against the live old tree with the
+          // shape gate overridden — planTreeDepth/aliased guards stay in force,
+          // so only shape/template-key mismatches reach the diff. If the
+          // positional pairs do not line up, fall through to the forced rebuild.
+          let inPlacePlan = null;
+          if (typeof reconcileMeta.reason === 'string'
+            && (reconcileMeta.reason.startsWith('shape-mismatch:') && !reconcileMeta.reason.startsWith('shape-mismatch:max-depth')
+              && !reconcileMeta.reason.startsWith('shape-mismatch:aliased') || reconcileMeta.reason.startsWith('template-key-mismatch'))
+            && planTreesPositionallyCompatible(prevNonPseudoChildren, freshPlan.tree.children)) {
+            const retryMetaShape = safeReadProp(freshPlan, 'componentShapeKey') || safeReadProp(freshPlan, 'shapeKey') || safeReadProp(template, 'componentShapeKey') || safeReadProp(template, 'shapeKey');
+            const retryMetaTagShape = safeReadProp(freshPlan, 'tagShapeKey') || safeReadProp(template, 'tagShapeKey');
+            let retryInput = built.input;
+            let retryOldIdToReal = built.oldIdToReal;
+            if (!retryInput || !retryInput.children || !retryInput.children.length) {
+              const rebuilt = buildVirtualInput();
+              retryInput = rebuilt.input;
+              retryOldIdToReal = rebuilt.oldIdToReal;
+            }
+            if (retryInput && retryOldIdToReal) {
+              built = { input: retryInput, oldIdToReal: retryOldIdToReal, oldTree: retryInput };
+              const annotatedInput = Object.assign({}, retryInput, {
+                shapeKey: retryMetaShape,
+                componentShapeKey: retryMetaShape,
+                tagShapeKey: retryMetaTagShape,
+                templateKey: safeReadProp(freshPlan, 'templateKey') || safeReadProp(template, 'templateKey'),
+              });
+              const retryPlan = callReconcile(annotatedInput, { allowInPlaceShapeRetry: true });
+              if (retryPlan && retryPlan.fullReplace !== true && retryPlan.tree && Array.isArray(retryPlan.tree.children)) {
+                const retryOps = safeReadProp(retryPlan, 'ops');
+                if (Array.isArray(retryOps) && !retryOps.some((op) => { const t = op && (op.op || op.type || op.kind); return t === 'fullReplace'; })) {
+                  inPlacePlan = retryPlan;
+                }
+              }
+            }
+          }
+          if (inPlacePlan) {
+            reconcileMeta = inPlacePlan;
+            ops = safeReadProp(inPlacePlan, 'ops') || ops;
+            isVirtualPlan = true;
+            effectiveMeta = inPlacePlan;
+          } else {
+            forcedFullReplacePlan = freshPlan;
+            fullRebuildReason = reconcileMeta.reason || 'shape-mismatch-full-rebuild';
+            isVirtualPlan = true;
+            effectiveMeta = Object.assign({}, freshPlan, { fullReplace: false });
+          }
         }
       }
-      if (!forcedFullReplacePlan) {
+      if (!forcedFullReplacePlan && reconcileMeta.fullReplace === true) {
         return failReturn(reconcileMeta.reason || 'reconcile-full-replace', { skeletonFingerprint });
       }
     }
