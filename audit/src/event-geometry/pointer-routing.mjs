@@ -1438,7 +1438,7 @@ export function createPointerRouter(deps = {}) {
     }
 
     const nowMs = Number(now()) || 0;
-    if (lastSynthClick && lastSynthClick.pointerId === pointerId && lastSynthClick.target
+    if (type === 'click' && lastSynthClick && lastSynthClick.pointerId === pointerId && lastSynthClick.target
       && nowMs - lastSynthClick.time < clickDedupeWindowMs
       && Math.abs(lastSynthClick.x - clientX) <= 1 && Math.abs(lastSynthClick.y - clientY) <= 1) {
       return Object.assign(baseResult, { blockedReason: 'duplicate-click-deduped', deduped: true });

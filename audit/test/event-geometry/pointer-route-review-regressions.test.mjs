@@ -275,3 +275,49 @@ test('M1064 R5: synthesized and direct boundary events agree on cancelable, comp
     assert.deepEqual([bubbles, cancelable, composed], expected[type], `${type} flags consistent between paths`);
   }
 });
+
+test('M1064 R6: click dedupe does not swallow direct boundary events within dedupe window', () => {
+  let clock = 1000;
+  const { a, a1, b, b1, router } = setup({ synthesizeClick: true, now: () => clock });
+  const log = [];
+  for (const n of [a, a1, b, b1]) {
+    for (const t of ['pointerover', 'pointerout', 'pointerenter', 'pointerleave', 'click']) {
+      n.addEventListener(t, (e) => { if (e.target === n) log.push([t, n.id]); });
+    }
+  }
+
+  const down = router.handleEvent({ type: 'pointerdown', pointerId: 1, pointerType: 'mouse', clientX: 10, clientY: 10 });
+  assert.equal(down.dispatched, true);
+  const up = router.handleEvent({ type: 'pointerup', pointerId: 1, pointerType: 'mouse', clientX: 10, clientY: 10 });
+  assert.ok(up.synthesizedClick, 'pointerup synthesized click');
+  assert.deepEqual(log.filter(([t]) => t === 'click'), [['click', 'A']]);
+
+  clock += 50;
+
+  const out = router.handleEvent({ type: 'pointerout', pointerId: 1, pointerType: 'mouse', clientX: 10, clientY: 10, targetShell: a, relatedTarget: null });
+  assert.equal(out.dispatched, true, 'direct pointerout within dedupe window dispatches');
+  assert.notEqual(out.deduped, true);
+  assert.equal(router.getHoverTarget(1, 'mouse'), null, 'pointerout clears hover to relatedTarget null');
+
+  const leave = router.handleEvent({ type: 'pointerleave', pointerId: 1, pointerType: 'mouse', clientX: 10, clientY: 10, targetShell: a, relatedTarget: null });
+  assert.equal(leave.dispatched, true, 'direct pointerleave within dedupe window dispatches');
+  assert.notEqual(leave.deduped, true);
+
+  const over = router.handleEvent({ type: 'pointerover', pointerId: 1, pointerType: 'mouse', clientX: 10, clientY: 10, targetShell: a });
+  assert.equal(over.dispatched, true, 'direct pointerover within dedupe window dispatches');
+  assert.equal(router.getHoverTarget(1, 'mouse'), a);
+
+  const enter = router.handleEvent({ type: 'pointerenter', pointerId: 1, pointerType: 'mouse', clientX: 10, clientY: 10, targetShell: a });
+  assert.equal(enter.dispatched, true, 'direct pointerenter within dedupe window dispatches');
+  assert.equal(router.getHoverTarget(1, 'mouse'), a);
+
+  assert.ok(log.some(([t, id]) => t === 'pointerout' && id === 'A'));
+  assert.ok(log.some(([t, id]) => t === 'pointerleave' && id === 'A'));
+  assert.ok(log.some(([t, id]) => t === 'pointerover' && id === 'A'));
+  assert.ok(log.some(([t, id]) => t === 'pointerenter' && id === 'A'));
+
+  const dup = router.handleEvent({ type: 'click', pointerId: 1, pointerType: 'mouse', clientX: 10, clientY: 10 });
+  assert.equal(dup.deduped, true, 'trailing duplicate click still deduped');
+  assert.equal(dup.blockedReason, 'duplicate-click-deduped');
+  assert.notEqual(dup.dispatched, true);
+});
