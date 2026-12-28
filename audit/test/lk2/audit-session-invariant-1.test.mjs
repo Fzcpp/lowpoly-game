@@ -352,6 +352,24 @@ test('constructor/options: hostile pool options fail with the documented error t
   // treeKey not in pool carries the structured code.
   assert.throws(() => new Lk2Session(api, { treeKey: 'other:tree' }), (e) => e instanceof Lk2SessionError && e.code === 'TREE_KEY_NOT_IN_POOL');
 
+  // Hostile non-string constructor treeKeys fail closed as TREE_KEY_NOT_IN_POOL
+  // (Symbol conversion and throwing Symbol.toPrimitive must not escape), and
+  // the original key is preserved on the error.
+  for (const badKey of [42, null, true, 10n, Symbol('k'), {}, [], hostilePrimitive]) {
+    assert.throws(
+      () => new Lk2Session(api, { treeKey: badKey }),
+      (e) => e instanceof Lk2SessionError && e.code === 'TREE_KEY_NOT_IN_POOL' && e.treeKey === badKey,
+      `constructor treeKey=${typeof badKey}`,
+    );
+  }
+  for (const key of ['__proto__', 'constructor']) {
+    assert.throws(
+      () => new Lk2Session(api, { treeKey: key }),
+      (e) => e instanceof Lk2SessionError && e.code === 'TREE_KEY_NOT_IN_POOL' && e.treeKey === key,
+    );
+  }
+  assert.equal({}.polluted, undefined);
+
   // Negative / NaN / fractional capacities fail through createResultSoA's
   // assertNonNegativeInt. capacity 0 is legal there (zero-length SoA buffers),
   // so only the non-negative-integer violations are pinned here.

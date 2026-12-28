@@ -447,8 +447,14 @@ export class Lk2Session {
     this._controlSoa = createResultSoA({ capacity: 4, lineCapacity: 4 });
 
     if (opts.treeKey !== undefined) {
+      if (typeof opts.treeKey !== 'string' || !safeArrayIncludes(this.poolKeys, opts.treeKey)) {
+        throw new Lk2SessionError(`createLk2Session: treeKey '${describeValue(opts.treeKey)}' is not in the bounded pool (${keys.join(', ')})`, {
+          code: 'TREE_KEY_NOT_IN_POOL',
+          treeKey: opts.treeKey,
+        });
+      }
       if (!this._slots.has(opts.treeKey)) {
-        throw new Lk2SessionError(`createLk2Session: treeKey '${opts.treeKey}' is not in the bounded pool (${keys.join(', ')})`, {
+        throw new Lk2SessionError(`createLk2Session: treeKey '${describeValue(opts.treeKey)}' is not in the bounded pool (${keys.join(', ')})`, {
           code: 'TREE_KEY_NOT_IN_POOL',
           treeKey: opts.treeKey,
         });
