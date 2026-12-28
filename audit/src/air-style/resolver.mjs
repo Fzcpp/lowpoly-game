@@ -353,6 +353,7 @@ import {
   buildTableStyle,
   isValidTableStyleValue,
 } from './table-style.mjs';
+import { emitStyleRecordV2ForNode } from './style-record-v2-emit.mjs';
 
 export { readStyleF32, readStyleI32, readStyleU32, resolveClipPath };
 
@@ -6598,6 +6599,24 @@ export class StyleResolver {
       textShadow: cloneShadowLayers(entry.textShadow || EMPTY_SHADOWS),
       shadowRef: entry.shadowRef === null || entry.shadowRef === undefined ? 0xffffffff : entry.shadowRef,
     };
+  }
+
+  /**
+   * Emit a StyleRecord v2 (128 u32 words = 512 B) for a resolved node by
+   * delegating to `style-record-v2-emit.mjs`. The emitted record carries the
+   * layout words 0..85, the Rust-declared paint/font f32 words 89..106 and
+   * 1-based side-table ids at words 108..119 (reserved words 120..127 stay 0).
+   * Side-table rows are appended to the shared `options.context.tables`
+   * container (deduplicated by `addSideRow`), or to a fresh per-call context
+   * when omitted. This method is additive: it never mutates the legacy
+   * 80-word record, BoxExtras or side-getter outputs.
+   *
+   * @param {object} node
+   * @param {{viewport?:{width:number,height:number}, env?:object, media?:object, pseudoStates?:*, pseudoElement?:string, context?:object, tables?:object}} [options]
+   * @returns {Uint32Array|null} 128-word record or null when the node is not resolved
+   */
+  emitNodeStyleRecordV2(node, options = {}) {
+    return emitStyleRecordV2ForNode(this, node, options);
   }
 
   /**
