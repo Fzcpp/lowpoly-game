@@ -443,32 +443,34 @@ function xmlSafeText(value) {
   return out;
 }
 
-// Already-escaped XML references (the predefined entities this serializer
-// itself emits) pass through verbatim: a stored value arriving pre-escaped
-// — a literal `&amp;` set via setAttribute, carried by a duck-typed node,
-// or left over from an earlier serialization — keeps its single escape
-// instead of growing a second one (`&amp;amp;`). A bare `&` and non-XML
-// references (`&copy;`, `&amp` without `;`, numeric refs) still escape
-// once, so emitted markup stays well-formed standalone XML.
-const XML_ESCAPED_REF_RE = /&(?:amp|lt|gt|quot|apos);|[&<>]/g;
-const XML_ESCAPED_REF_ATTR_RE = /&(?:amp|lt|gt|quot|apos);|[&"<]/g;
-
+// M1317-r2 (resolves M1317 P2-1): the escape pass is value-preserving
+// (identity), mirroring the air-vnode serializer contract
+// (audit/src/air-vnode/serialize.mjs: value `&amp;` serializes to
+// `&amp;amp;` and parses back to `&amp;`). A stored value is always the
+// unescaped string — the parser decodes references on ingest and
+// setAttribute stores verbatim — so every bare `&`, `<`, `>` and `"` is
+// escaped exactly once and a stored literal `&amp;` sequence keeps its
+// characters through a serialize/parse round trip. There is no
+// value-only way to distinguish "literal `&amp;` meant as text" from
+// "already-escaped `&` left over from an earlier serialization"; the
+// fixed-point pass-through considered in r1 was therefore replaced by
+// plain single-escaping: the mission fixture path (parsed bare `&`)
+// still emits exactly one `&amp;`, standalone output stays well-formed
+// XML, and re-serializing previously serialized markup as *stored
+// text* now yields the double-escaped form — callers must
+// parse/standard-decode first if they want the fixed point.
 function escapeText(s) {
-  return xmlSafeText(s).replace(XML_ESCAPED_REF_RE, (m) => {
-    if (m === '&') return '&amp;';
-    if (m === '<') return '&lt;';
-    if (m === '>') return '&gt;';
-    return m;
-  });
+  return xmlSafeText(s)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
 }
 
 function escapeAttr(s) {
-  return xmlSafeText(s).replace(XML_ESCAPED_REF_ATTR_RE, (m) => {
-    if (m === '&') return '&amp;';
-    if (m === '"') return '&quot;';
-    if (m === '<') return '&lt;';
-    return m;
-  });
+  return xmlSafeText(s)
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/</g, '&lt;');
 }
 
 function clamp01(n) {

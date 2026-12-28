@@ -1,6 +1,7 @@
 // M1317: serialize invariants — SVG case-sensitive attribute casing
-// (viewBox / gradientUnits), single escaping of `&` (never `&amp;amp;`
-// double-escape of an already-escaped stored value), and currentColor
+// (viewBox / gradientUnits), single escaping of `&` (parsed bare `&`
+// emits exactly one `&amp;`), value-preserving literal `&amp;` identity
+// (mirrors the air-vnode serializer contract), and currentColor
 // resolution per module option ({color}, {overrideColor}, resolveStyle,
 // authored color attributes/inline styles). Pure Node, self-contained.
 import test from 'node:test';
@@ -133,26 +134,42 @@ test('bare & escapes exactly once in attribute values and text', () => {
   assert.doesNotMatch(out, /&amp;amp;/);
 });
 
-test('already-escaped stored values keep a single escape (no &amp;amp; double-escape)', () => {
+test('literal &-entity stored values keep identity (M1317-r2: &amp;amp; round trip)', () => {
   const doc = makeDoc();
-  // Programmatically stored literal `&amp;` (setAttribute / text data):
-  // the stored string is pre-escaped markup text; serializing must not
-  // grow a second escape layer.
+  // Stored values are the unescaped strings: the parser decodes
+  // references on ingest ("&amp;amp;" -> "&amp;") and setAttribute
+  // stores verbatim. Serializing must escape the bare "&" of that
+  // literal exactly once, so the value parses back unchanged — the
+  // same contract as audit/src/air-vnode/serialize.mjs (M1317 P2-1).
+  const parsed = parseSvg(doc, '<svg viewBox="0 0 24 24"><path d="M1 &amp;amp; 2" data-q="&amp;quot;"/><text>A &amp;amp; B &amp;gt; C</text></svg>');
+  assert.equal(parsed.firstChild.getAttribute('d'), 'M1 &amp; 2');
+  assert.equal(parsed.lastChild.firstChild.data, 'A &amp; B &gt; C');
+  const out = serializeSvgNode(parsed);
+  assert.match(out, /<path d="M1 &amp;amp; 2" data-q="&amp;quot;"/);
+  assert.match(out, /<text>A &amp;amp; B &amp;gt; C<\/text>/);
+  const reparsed = parseSvg(doc, out);
+  assert.equal(reparsed.firstChild.getAttribute('d'), 'M1 &amp; 2');
+  assert.equal(reparsed.firstChild.getAttribute('data-q'), '&quot;');
+  assert.equal(reparsed.lastChild.firstChild.data, 'A &amp; B &gt; C');
+
   const svg = parseSvg(doc, '<svg viewBox="0 0 24 24"><path d="M0 0"/><text>x</text></svg>');
   svg.firstChild.setAttribute('d', 'M1 &amp; 2');
   svg.firstChild.setAttribute('data-q', 'say &quot;hi&quot; &apos;ok&apos;');
   svg.lastChild.firstChild.data = 'Tom &amp; Jerry &lt;3';
-  const out = serializeSvgNode(svg);
-  assert.match(out, /<path d="M1 &amp; 2" data-q="say &quot;hi&quot; &apos;ok&apos;"\/>/);
-  assert.match(out, /<text>Tom &amp; Jerry &lt;3<\/text>/);
-  assert.doesNotMatch(out, /&amp;amp;|&amp;quot;|&amp;lt;|&amp;gt;/);
+  const outProg = serializeSvgNode(svg);
+  assert.match(outProg, /<path d="M1 &amp;amp; 2" data-q="say &amp;quot;hi&amp;quot; &amp;apos;ok&amp;apos;"\/>/);
+  assert.match(outProg, /<text>Tom &amp;amp; Jerry &amp;lt;3<\/text>/);
+  const backProg = parseSvg(doc, outProg);
+  assert.equal(backProg.firstChild.getAttribute('d'), 'M1 &amp; 2');
+  assert.equal(backProg.firstChild.getAttribute('data-q'), 'say &quot;hi&quot; &apos;ok&apos;');
+  assert.equal(backProg.lastChild.firstChild.data, 'Tom &amp; Jerry &lt;3');
 
   const duck = el('svg', { viewBox: '0 0 24 24' }, [
     el('path', { d: 'M1 &amp; 2', fill: 'currentColor' }),
   ]);
   const duckOut = serializeSvgNode(duck, { color: '#123456' });
-  assert.match(duckOut, /<path d="M1 &amp; 2" fill="#123456"\/>/);
-  assert.doesNotMatch(duckOut, /&amp;amp;/);
+  assert.match(duckOut, /<path d="M1 &amp;amp; 2" fill="#123456"\/>/);
+  assert.equal(duckOut.includes('&amp;amp;amp;'), false);
 });
 
 test('non-XML references and bare < > " still escape once (standalone XML stays well-formed)', () => {
@@ -165,7 +182,7 @@ test('non-XML references and bare < > " still escape once (standalone XML stays 
   assert.match(out, /<text>1 &lt; 2 &gt; 0 &amp;amp x<\/text>/);
 });
 
-test('<style> text: bare & escapes once, pre-escaped &amp; is not doubled', () => {
+test('<style> text: bare & escapes once, literal &amp; keeps identity', () => {
   const doc = makeDoc();
   const bare = serializeSvgNode(
     parseSvg(doc, '<svg viewBox="0 0 24 24"><style>.a::after{content:"&"}</style><path d="M0 0"/></svg>'),
@@ -176,8 +193,8 @@ test('<style> text: bare & escapes once, pre-escaped &amp; is not doubled', () =
   const svg = parseSvg(doc, '<svg viewBox="0 0 24 24"><style>x</style><path d="M0 0"/></svg>');
   svg.firstChild.firstChild.data = '.a{content:"&amp;"}';
   const pre = serializeSvgNode(svg);
-  assert.match(pre, /<style>\.a\{content:"&amp;"\}<\/style>/);
-  assert.doesNotMatch(pre, /&amp;amp;/);
+  assert.match(pre, /<style>\.a\{content:"&amp;amp;"\}<\/style>/);
+  assert.equal(parseSvg(doc, pre).firstChild.firstChild.data, '.a{content:"&amp;"}');
 });
 
 test('serialize -> parse -> serialize round trip is a fixed point', () => {
