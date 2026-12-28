@@ -234,3 +234,215 @@ test('M1153 cyclic knownTemplates items are deep-copied to an acyclic snapshot (
   assert.notEqual(snapItem.self, item);
   assert.notEqual(snapItem.self, snapItem);
 });
+
+test('M1153-R2 non-configurable getters are memoized read-once like every other property', () => {
+  // Round-1 review P1-1: the wrapper's non-configurable branch re-sampled
+  // the getter on every access, so a flipping mode getter was read 3 times
+  // and validation threw spuriously ('off' read first, 'ir' thereafter).
+  // Descriptor shape must not change read-once semantics.
+  let reads = 0;
+  const entry = { templateId: 't', slots: [] };
+  Object.defineProperty(entry, 'mode', {
+    enumerable: true,
+    configurable: false,
+    get() { reads += 1; return reads <= 1 ? 'off' : 'ir'; },
+  });
+  const out = validateOptInConfig({ enabled: true, enabledGames: ['boxhead'], components: { w: entry } });
+  assert.equal(out.components.w.mode, 'off');
+  assert.equal(reads, 1);
+
+  // Reverse flip: first (and only) sample 'ir' with a real slot stays a
+  // consistent ir entry even though later samples would say 'off'.
+  let reads2 = 0;
+  const entry2 = { templateId: 't', slots: ['s'] };
+  Object.defineProperty(entry2, 'mode', {
+    enumerable: true,
+    configurable: false,
+    get() { reads2 += 1; return reads2 <= 1 ? 'ir' : 'off'; },
+  });
+  const out2 = validateOptInConfig({ enabled: true, enabledGames: ['boxhead'], components: { w: entry2 } });
+  assert.equal(out2.components.w.mode, 'ir');
+  assert.equal(out2.components.w.slots.length, 1);
+  assert.equal(reads2, 1);
+});
+
+test('M1153-R2 non-configurable non-writable data properties still validate (proxy invariant)', () => {
+  // A non-configurable, non-writable data property must return its exact
+  // value through the proxy get trap; returning a wrapper throws the
+  // engine TypeError. Such properties are served (and memoized) raw
+  // instead — pinned here for both an entry object and a slot map so the
+  // exception stays deliberate and narrow.
+  const child = { templateId: 't', mode: 'ir', slots: ['s'] };
+  const comps = {};
+  Object.defineProperty(comps, 'w', { enumerable: true, configurable: false, writable: false, value: child });
+  const out = validateOptInConfig({ enabled: true, enabledGames: ['boxhead'], components: comps });
+  assert.deepEqual([...out.components.w.slots.map((s) => s.name)], ['s']);
+
+  const map = { on: 1 };
+  const slot = { name: 's', type: 'state' };
+  Object.defineProperty(slot, 'stateMap', { enumerable: true, configurable: false, writable: false, value: map });
+  const out2 = validateOptInConfig(slotConfig(slot));
+  assert.equal(out2.components.w.slots[0].stateMap.on, 1);
+});
+
+test('M1153-R2 foreign TypeError sentinels never escape validateOptInConfig (options surface)', () => {
+  // Round-1 review P1-2: assertOptionsKeys/normalizeAllowedGames rethrew
+  // any TypeError unchanged, so a TypeError sentinel from an options getter
+  // escaped by identity. Only errors this module minted may pass verbatim.
+  const boom = new TypeError('SENTINEL_OPTS_TYPE');
+  const opts = withGetter({}, 'allowedGames', () => { throw boom; });
+  assert.throws(
+    () => validateOptInConfig({ enabled: true, enabledGames: ['boxhead'], components: {} }, opts),
+    (err) => err instanceof TypeError && err !== boom && !err.message.includes('SENTINEL_OPTS_TYPE'),
+  );
+
+  const nestedBoom = new TypeError('SENTINEL_NESTED_TYPE');
+  const entry = { templateId: 't', slots: [] };
+  Object.defineProperty(entry, 'mode', { enumerable: true, configurable: true, get() { throw nestedBoom; } });
+  assert.throws(
+    () => validateOptInConfig({ enabled: true, enabledGames: ['boxhead'], components: { w: entry } }),
+    (err) => err instanceof TypeError && err !== nestedBoom && !err.message.includes('SENTINEL_NESTED_TYPE'),
+  );
+
+  // The module's own domain errors still surface with their exact types.
+  assert.throws(
+    () => validateOptInConfig({ version: 2, enabledGames: ['boxhead'], components: {} }),
+    (err) => err instanceof RangeError && err.message.includes('opt-in config version must be 1'),
+  );
+  assert.throws(
+    () => validateOptInConfig({ bogus: 1 }),
+    (err) => err instanceof Error && err.message.includes("unknown root key 'bogus'"),
+  );
+});
+
+test('M1153-R2 pre-wrap proxy trap sentinels never escape (ownKeys / getPrototypeOf)', () => {
+  // Round-1 review P1-2: assertPlainObject/looksLikeConfigRoot ran on the
+  // raw config before wrapping, leaking whatever a throwing ownKeys or
+  // getPrototypeOf trap threw. Root and options are now wrapped (and the
+  // wrapability probe contained) before any sampling.
+  const ownBoom = new Error('SENTINEL_OWNKEYS');
+  const pOwn = new Proxy(
+    { enabled: true, enabledGames: ['boxhead'], components: {} },
+    { ownKeys() { throw ownBoom; } },
+  );
+  assert.throws(
+    () => validateOptInConfig(pOwn),
+    (err) => err instanceof TypeError && err !== ownBoom && !err.message.includes('SENTINEL_OWNKEYS'),
+  );
+
+  const protoBoom = new Error('SENTINEL_PROTO');
+  const pProto = new Proxy(
+    { enabled: true, enabledGames: ['boxhead'], components: {} },
+    { getPrototypeOf() { throw protoBoom; } },
+  );
+  assert.throws(
+    () => validateOptInConfig(pProto),
+    (err) => err instanceof TypeError && err !== protoBoom && !err.message.includes('SENTINEL_PROTO'),
+  );
+
+  const optsBoom = new TypeError('SENTINEL_OPTS_PROTO');
+  const pOpts = new Proxy({}, { getPrototypeOf() { throw optsBoom; } });
+  assert.throws(
+    () => validateOptInConfig({ enabled: true, enabledGames: ['boxhead'], components: {} }, pOpts),
+    (err) => err instanceof TypeError && err !== optsBoom && !err.message.includes('SENTINEL_OPTS_PROTO'),
+  );
+
+  const good = { enabled: true, enabledGames: ['boxhead'], components: { w: { templateId: 't', mode: 'ir', slots: ['s'] } } };
+  assert.equal(resolveComponentOptIn(good, 'boxhead', 'w', pOpts).engaged, false);
+  assert.equal(isOptInEnabledForGame(good, 'boxhead', pOpts), false);
+});
+
+test('M1153-R2 allowedGames elements are sampled once (validated id is the whitelisted id)', () => {
+  // Round-1 review P1-2: normalizeAllowedGames read list[i] twice (assert,
+  // then Set.add), so a flipping element getter could smuggle a second id
+  // into the whitelist set than the one that was validated.
+  let reads = 0;
+  const list = [];
+  Object.defineProperty(list, '0', {
+    enumerable: true,
+    configurable: true,
+    get() { reads += 1; return reads <= 1 ? 'boxhead' : 'metro-dash'; },
+  });
+  list.length = 1;
+  const cfg = { enabled: true, enabledGames: ['boxhead'], components: { w: { templateId: 't', mode: 'ir', slots: ['s'] } } };
+  const out = validateOptInConfig(cfg, { allowedGames: list });
+  assert.equal(out.components.w.mode, 'ir');
+  assert.equal(reads, 1);
+  // resolve() consults the options list twice (its own normalize, then the
+  // isOptInEnabledForGame re-check) with a fresh wrapper each time; each
+  // call samples the element exactly once into its whitelist. The sampled
+  // id is now 'metro-dash', so the boxhead config fails closed — the
+  // double-read smuggle would have needed two divergent reads in one call.
+  assert.equal(resolveComponentOptIn(cfg, 'boxhead', 'w', { allowedGames: list }).engaged, false);
+  assert.equal(reads, 3);
+
+  // First sample is the bad id: validation must reject on that sample even
+  // though a later read would return a whitelisted id.
+  let badReads = 0;
+  const badList = [];
+  Object.defineProperty(badList, '0', {
+    enumerable: true,
+    configurable: true,
+    get() { badReads += 1; return badReads <= 1 ? 'evil-game' : 'boxhead'; },
+  });
+  badList.length = 1;
+  assert.throws(
+    () => validateOptInConfig(cfg, { allowedGames: badList }),
+    (err) => err instanceof Error && err.message.includes("unknown game id 'evil-game'") === false
+      && err.message.includes("unknown game id 'boxhead'"),
+  );
+  assert.equal(badReads, 1);
+});
+
+test('M1153-R2 secondary slot map gets the full plain-object, value-type and u32 validation', () => {
+  // Round-1 review P1-3: only the first present map was type-checked, so
+  // valueMap:{b:<object>} beside a valid stateMap was admitted, referenced
+  // by the snapshot, and frozen in place — a shape the forged-parity
+  // checker (isNormalizedOptInConfig) rejects. Both maps are now checked.
+  const callerObj = { nested: 1 };
+  assert.throws(
+    () => validateOptInConfig(slotConfig({
+      name: 's', type: 'state', stateMap: { a: 1 }, valueMap: { b: callerObj },
+    })),
+    (err) => err instanceof TypeError && err.message.includes('valueMap.b')
+      && err.message.includes('must be a non-negative integer, string or boolean'),
+  );
+  assert.equal(Object.isFrozen(callerObj), false, 'rejected caller object must not be frozen');
+
+  assert.throws(
+    () => validateOptInConfig(slotConfig({
+      name: 's', type: 'state', stateMap: { a: 1 }, valueMap: [1, 2],
+    })),
+    (err) => err instanceof TypeError && err.message.includes('valueMap must be a plain object'),
+  );
+  for (const badValue of [null, undefined, [], {}]) {
+    assert.throws(
+      () => validateOptInConfig(slotConfig({
+        name: 's', type: 'state', stateMap: { a: 1 }, valueMap: { b: badValue },
+      })),
+      (err) => err instanceof TypeError && err.message.includes('valueMap.b'),
+    );
+  }
+  class FakeMap { constructor() { this.on = 1; } }
+  assert.throws(
+    () => validateOptInConfig(slotConfig({
+      name: 's', type: 'state', stateMap: { a: 1 }, valueMap: new FakeMap(),
+    })),
+    (err) => err instanceof TypeError && err.message.includes('valueMap must be a plain object'),
+  );
+  assert.throws(
+    () => validateOptInConfig(slotConfig({
+      name: 's', type: 'text', stateMap: { a: 1 }, valueMap: { b: 0x100000000 },
+    })),
+    (err) => err instanceof RangeError && err.message.includes('valueMap.b'),
+  );
+
+  // A legitimate secondary map (string/boolean scalars, -0 normalized)
+  // stays admitted on a state slot alongside a valid primary map.
+  const out = validateOptInConfig(slotConfig({
+    name: 's', type: 'state', stateMap: { a: 1 }, valueMap: { label: 'x', flag: true, zero: -0 },
+  }));
+  assert.equal(out.components.w.slots[0].valueMap.label, 'x');
+  assert.equal(out.components.w.slots[0].valueMap.flag, true);
+  assert.equal(Object.is(out.components.w.slots[0].valueMap.zero, -0), false);
+});
