@@ -349,3 +349,111 @@ test('M1508: mutation teeth - wrong-slot or object-stringifying serializers fail
     assert.ok(extras && extras.clipPath && extras.clipPath.type === 'inset');
   } finally { host.dispose(); }
 });
+
+test('M1508 R1 P2-1: multi-value border-color replicates per CSS 4-value rules, never leaks raw text', () => {
+  const { doc, host } = makeHost(
+    '.d { border-color: red blue; border-style: solid; border-width: 1px; }'
+    + '.t { border-color: red green blue; border-style: solid; border-width: 2px; }'
+    + '.o { border-color: red; border-style: solid; border-width: 1px; border-top-color: green; }',
+    '<div id="d" class="d"></div><div id="t" class="t"></div><div id="o" class="o"></div>',
+  );
+  try {
+    const win = host.window;
+    const d = win.getComputedStyle(doc.getElementById('d'));
+    noObjectLeak(d.borderTopColor);
+    assert.equal(d.borderTopColor, 'rgb(255, 0, 0)');
+    assert.equal(d.borderRightColor, 'rgb(0, 0, 255)');
+    assert.equal(d.borderBottomColor, 'rgb(255, 0, 0)');
+    assert.equal(d.borderLeftColor, 'rgb(0, 0, 255)');
+    assert.equal(d.borderColor, 'rgb(255, 0, 0) rgb(0, 0, 255)');
+    assert.equal(d.borderTop, '1px solid rgb(255, 0, 0)');
+    assert.equal(d.border, '', 'non-uniform colors: border shorthand is empty');
+    assert.ok(!d.borderTop.includes('red blue'), 'raw multi-token text must not leak into a side');
+
+    const t = win.getComputedStyle(doc.getElementById('t'));
+    assert.equal(t.borderTopColor, 'rgb(255, 0, 0)');
+    assert.equal(t.borderRightColor, 'rgb(0, 128, 0)');
+    assert.equal(t.borderBottomColor, 'rgb(0, 0, 255)');
+    assert.equal(t.borderLeftColor, 'rgb(0, 128, 0)');
+    assert.equal(t.borderColor, 'rgb(255, 0, 0) rgb(0, 128, 0) rgb(0, 0, 255)');
+
+    const o = win.getComputedStyle(doc.getElementById('o'));
+    assert.equal(o.borderTopColor, 'rgb(0, 128, 0)', 'explicit per-side longhand wins over shorthand replication');
+    assert.equal(o.borderRightColor, 'rgb(255, 0, 0)');
+    assert.equal(o.borderColor, 'rgb(0, 128, 0) rgb(255, 0, 0) rgb(255, 0, 0)');
+  } finally { host.dispose(); }
+});
+
+test('M1508 R1 P2-1: multi-value border-width and border-style replicate per side', () => {
+  const { doc, host } = makeHost(
+    '.e { border-width: 1px 3px; border-style: solid dashed; border-color: red; }',
+    '<div id="e" class="e"></div>',
+  );
+  try {
+    const s = host.window.getComputedStyle(doc.getElementById('e'));
+    noObjectLeak(s.borderTop);
+    assert.equal(s.borderTopWidth, '1px');
+    assert.equal(s.borderRightWidth, '3px');
+    assert.equal(s.borderBottomWidth, '1px');
+    assert.equal(s.borderLeftWidth, '3px');
+    assert.equal(s.borderTopStyle, 'solid');
+    assert.equal(s.borderRightStyle, 'dashed');
+    assert.equal(s.borderBottomStyle, 'solid');
+    assert.equal(s.borderLeftStyle, 'dashed');
+    assert.equal(s.getPropertyValue('border-width'), '1px 3px');
+    assert.equal(s.borderStyle, 'solid dashed');
+    assert.equal(s.borderTop, '1px solid rgb(255, 0, 0)');
+    assert.equal(s.borderRight, '3px dashed rgb(255, 0, 0)');
+    assert.equal(s.border, '', 'non-uniform sides: border shorthand is empty');
+  } finally { host.dispose(); }
+});
+
+test('M1508 R1 P2-2: border-color shorthand derives via collapse4, top color never leaks alone', () => {
+  const { doc, host } = makeHost(
+    '.b { border: 2px solid rgb(10,20,30); border-top: 5px dashed red; }'
+    + '.a { border: 2px solid rgb(10,20,30); }',
+    '<div id="b" class="b"></div><div id="a" class="a"></div>',
+  );
+  try {
+    const win = host.window;
+    const b = win.getComputedStyle(doc.getElementById('b'));
+    assert.equal(b.borderTopColor, 'rgb(255, 0, 0)');
+    assert.equal(b.borderRightColor, 'rgb(10, 20, 30)');
+    assert.equal(
+      b.borderColor,
+      'rgb(255, 0, 0) rgb(10, 20, 30) rgb(10, 20, 30)',
+      'collapse4(top, right, bottom, left): top-only color must not become the shorthand',
+    );
+    assert.notEqual(b.borderColor, b.borderTopColor);
+    assert.equal(b.border, '');
+
+    const a = win.getComputedStyle(doc.getElementById('a'));
+    assert.equal(a.borderColor, 'rgb(10, 20, 30)', 'uniform sides collapse to the single color');
+  } finally { host.dispose(); }
+});
+
+test('M1508 R1 neighbor: border none/hidden computes width 0px (CSS 2.1 computed border-width)', () => {
+  const { doc, host } = makeHost(
+    '.n { border: none; } .h { border: 2px hidden red; } .s { border: 2px solid red; }',
+    '<div id="n" class="n"></div><div id="h" class="h"></div><div id="s" class="s"></div>',
+  );
+  try {
+    const win = host.window;
+    const n = win.getComputedStyle(doc.getElementById('n'));
+    assert.equal(n.borderTopStyle, 'none');
+    assert.equal(n.borderTopWidth, '0px');
+    assert.equal(n.borderRightWidth, '0px');
+    assert.equal(n.borderTop, '0px none rgb(0, 0, 0)');
+    assert.equal(n.border, '0px none rgb(0, 0, 0)');
+    assert.equal(n.getPropertyValue('border-width'), '0px');
+
+    const h = win.getComputedStyle(doc.getElementById('h'));
+    assert.equal(h.borderTopStyle, 'hidden');
+    assert.equal(h.borderTopWidth, '0px');
+    assert.equal(h.borderTop, '0px hidden rgb(255, 0, 0)');
+
+    const s = win.getComputedStyle(doc.getElementById('s'));
+    assert.equal(s.borderTopWidth, '2px', 'solid sides keep their declared width');
+    assert.equal(s.borderTop, '2px solid rgb(255, 0, 0)');
+  } finally { host.dispose(); }
+});

@@ -44,7 +44,14 @@
  * - `border` / `border-top` / `border-right` / `border-bottom` /
  *   `border-left` and `outline` compose `<width> <style> <color>` from the
  *   cascaded longhands (`border` requires uniform sides; per-side values
- *   join only when every side shares them). `outline-width` resolves
+ *   join only when every side shares them). The `border-color` /
+ *   `border-width` / `border-style` shorthands apply CSS 4-value
+ *   replication (1→all, 2→vertical/horizontal, 3→top, horizontal, bottom,
+ *   4→each side) token-by-token so a multi-token list never leaks verbatim
+ *   onto a single side, and each shorthand re-derives from `collapse4` of
+ *   its per-side longhands. A side whose computed border style is `none`
+ *   or `hidden` computes `border-*-width` to `0px` (CSS 2.1 computed
+ *   border-width rule). `outline-width` resolves
  *   thin/medium/thick to px (`outline-style: none|hidden` forces `0px`,
  *   mirroring Chrome), `outline-color` uses the shared color serializer
  *   (`invert`/`currentcolor` preserved), and `outline-offset` resolves to
@@ -759,6 +766,15 @@ function parseOutlineShorthandText(raw, currentColor) {
     style: style === null ? 'none' : style,
     color: color === null ? 'currentcolor' : color,
   };
+}
+
+function replicateFourValues(values) {
+  if (!Array.isArray(values) || values.length < 1 || values.length > 4) return undefined;
+  const [a, b, c, d] = values;
+  if (values.length === 1) return [a, a, a, a];
+  if (values.length === 2) return [a, b, a, b];
+  if (values.length === 3) return [a, b, c, b];
+  return [a, b, c, d];
 }
 
 function borderKeywordWidthPx(keyword) {
@@ -1508,7 +1524,8 @@ function buildSnapshotValues(input) {
     const override = colorCss(prop);
     if (override !== undefined) values[prop] = override;
   }
-  for (const side of ['top', 'right', 'bottom', 'left']) {
+  const borderSides = ['top', 'right', 'bottom', 'left'];
+  for (const side of borderSides) {
     const styleProp = `border-${side}-style`;
     const styleRaw = effTrim(styleProp);
     if (styleRaw !== undefined) {
@@ -1520,28 +1537,66 @@ function buildSnapshotValues(input) {
       }
     }
   }
+  const borderStyleRawAll = effTrim('border-style');
+  if (borderStyleRawAll !== undefined) {
+    const lowAll = borderStyleRawAll.toLowerCase().trim();
+    if (!BORDER_STYLE_ONLY_KEYWORDS.has(lowAll) && lowAll !== 'inherit' && lowAll !== 'initial' && lowAll !== 'unset') {
+      let styleTokens = null;
+      try {
+        styleTokens = splitValueTokens(borderStyleRawAll);
+      } catch {
+        styleTokens = null;
+      }
+      const replicatedStyles = styleTokens
+        ? replicateFourValues(styleTokens.map((tok) => String(tok).toLowerCase().trim()))
+        : undefined;
+      if (replicatedStyles && replicatedStyles.every((tok) => BORDER_STYLE_ONLY_KEYWORDS.has(tok))) {
+        borderSides.forEach((side, index) => {
+          if (effTrim(`border-${side}-style`) === undefined) {
+            values[`border-${side}-style`] = replicatedStyles[index];
+          }
+        });
+      }
+    }
+  }
   values['border-style'] = collapse4([
     values['border-top-style'],
     values['border-right-style'],
     values['border-bottom-style'],
     values['border-left-style'],
   ]);
-  const borderColorOverride = colorCss('border-color');
-  if (borderColorOverride !== undefined) {
-    // A `border-color` shorthand already expanded into every per-side
-    // longhand by the resolver (effective map): only fill sides the
-    // per-side loop did not just set, so `border-top-color: red` after
-    // `border: ... rgb(10,20,30)` keeps its own color.
-    const hasAnySideColor = ['top', 'right', 'bottom', 'left']
-      .some((side) => effTrim(`border-${side}-color`) !== undefined);
-    if (!hasAnySideColor) {
-      values['border-top-color'] = borderColorOverride;
-      values['border-right-color'] = borderColorOverride;
-      values['border-bottom-color'] = borderColorOverride;
-      values['border-left-color'] = borderColorOverride;
+  const borderColorRawAll = effTrim('border-color');
+  if (borderColorRawAll !== undefined) {
+    const lowColorAll = borderColorRawAll.toLowerCase().trim();
+    if (lowColorAll !== 'inherit' && lowColorAll !== 'initial' && lowColorAll !== 'unset') {
+      let colorTokens = null;
+      try {
+        colorTokens = splitValueTokens(borderColorRawAll);
+      } catch {
+        colorTokens = null;
+      }
+      const replicatedColors = colorTokens
+        ? replicateFourValues(colorTokens.map((tok) => {
+          if (String(tok).toLowerCase().trim() === 'currentcolor') return fmtColor(color);
+          const parsedTok = parseColor(tok, color);
+          return parsedTok ? fmtColor(parsedTok) : null;
+        }))
+        : undefined;
+      if (replicatedColors && replicatedColors.every((tok) => tok !== null)) {
+        borderSides.forEach((side, index) => {
+          if (effTrim(`border-${side}-color`) === undefined) {
+            values[`border-${side}-color`] = replicatedColors[index];
+          }
+        });
+      }
     }
-    values['border-color'] = values['border-top-color'];
   }
+  values['border-color'] = collapse4([
+    values['border-top-color'],
+    values['border-right-color'],
+    values['border-bottom-color'],
+    values['border-left-color'],
+  ]);
 
   for (const prop of [
     'background-image',
@@ -2024,7 +2079,7 @@ function buildSnapshotValues(input) {
     if (resolved !== undefined) values[prop] = resolved;
   }
 
-  for (const side of ['top', 'right', 'bottom', 'left']) {
+  for (const side of borderSides) {
     const widthProp = `border-${side}-width`;
     const widthRaw = effTrim(widthProp);
     if (widthRaw !== undefined) {
@@ -2041,6 +2096,57 @@ function buildSnapshotValues(input) {
       }
     }
   }
+  const borderWidthRawAll = effTrim('border-width');
+  if (borderWidthRawAll !== undefined) {
+    const lowWidthAll = borderWidthRawAll.toLowerCase().trim();
+    if (lowWidthAll !== 'inherit' && lowWidthAll !== 'initial' && lowWidthAll !== 'unset') {
+      let widthTokens = null;
+      try {
+        widthTokens = splitValueTokens(borderWidthRawAll);
+      } catch {
+        widthTokens = null;
+      }
+      const replicatedWidths = widthTokens
+        ? replicateFourValues(widthTokens.map((tok) => {
+          const kwTok = borderKeywordWidthPx(tok);
+          if (kwTok !== null) return kwTok;
+          const lenTok = parseLength(tok);
+          if (!lenTok || lenTok.unit === '%' || lenTok.unit === 'auto' || lenTok.unit === 'none') return null;
+          const pxTok = resolveLength(lenTok, visualLengthCtx);
+          return pxTok === null ? null : fmtPx(pxTok);
+        }))
+        : undefined;
+      if (replicatedWidths && replicatedWidths.every((tok) => tok !== null)) {
+        borderSides.forEach((side, index) => {
+          if (effTrim(`border-${side}-width`) === undefined) {
+            values[`border-${side}-width`] = replicatedWidths[index];
+          }
+        });
+      }
+    }
+  }
+  // CSS 2.1 computed border-width: `border: none` (and any side whose
+  // style longhand was explicitly declared none/hidden) computes its
+  // width to 0px. A side that merely kept the initial `none` style while
+  // declaring only a width (e.g. `border-left-width: 2px` alone) keeps
+  // that width — the host's box-size consumers subtract declared border
+  // widths regardless of style, and Chrome's used-value path agrees.
+  const borderNoneAlone = (effTrim('border') || '').toLowerCase().trim() === 'none';
+  for (const side of borderSides) {
+    const sideStyle = String(values[`border-${side}-style`] || '').toLowerCase().trim();
+    const sideStyleDeclared = effTrim(`border-${side}-style`) !== undefined
+      || effTrim('border-style') !== undefined
+      || effTrim('border') !== undefined;
+    if ((sideStyle === 'none' || sideStyle === 'hidden') && (borderNoneAlone || sideStyleDeclared)) {
+      values[`border-${side}-width`] = '0px';
+    }
+  }
+  values['border-width'] = collapse4([
+    values['border-top-width'],
+    values['border-right-width'],
+    values['border-bottom-width'],
+    values['border-left-width'],
+  ]);
   values['border-top'] = borderSideToCss(
     values['border-top-width'],
     values['border-top-style'],
@@ -2079,7 +2185,12 @@ function buildSnapshotValues(input) {
     }
   }
   if (values['border-color'] === undefined || values['border-color'] === '') {
-    values['border-color'] = values['border-top-color'] || '';
+    values['border-color'] = collapse4([
+      values['border-top-color'] || 'rgba(0, 0, 0, 0)',
+      values['border-right-color'] || 'rgba(0, 0, 0, 0)',
+      values['border-bottom-color'] || 'rgba(0, 0, 0, 0)',
+      values['border-left-color'] || 'rgba(0, 0, 0, 0)',
+    ]);
   }
   if (values['border-style'] === undefined || values['border-style'] === '') {
     values['border-style'] = values['border-top-style'] || 'none';
