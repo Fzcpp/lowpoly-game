@@ -14,6 +14,38 @@ export const DEFAULT_VIEWPORT = Object.freeze({ width: 800, height: 600, dpr: 1 
 
 const PLATFORM_EXTRA_METHODS = Object.freeze(['publishDiagnostics', 'readDiagnostics']);
 
+const UNREADABLE_FIELD = Symbol('platform-view.unreadable-field');
+
+function safeField(obj, key) {
+  try {
+    return obj[key];
+  } catch {
+    return UNREADABLE_FIELD;
+  }
+}
+
+function safeNumber(value) {
+  if (value === UNREADABLE_FIELD) return NaN;
+  try {
+    return Number(value);
+  } catch {
+    return NaN;
+  }
+}
+
+function safeFieldNumber(obj, key) {
+  return safeNumber(safeField(obj, key));
+}
+
+function safeString(value) {
+  if (value === UNREADABLE_FIELD) return '<unreadable>';
+  try {
+    return String(value);
+  } catch {
+    return '<unprintable>';
+  }
+}
+
 /**
  * Normalize a loose viewport-ish value (live platform readings) with fallbacks.
  * Each field that is missing, non-finite, or <= 0 falls back to the corresponding
@@ -22,19 +54,20 @@ const PLATFORM_EXTRA_METHODS = Object.freeze(['publishDiagnostics', 'readDiagnos
  */
 export function normalizeViewportLoose(raw, fallback = DEFAULT_VIEWPORT) {
   const fallbackObj = fallback && typeof fallback === 'object' ? fallback : DEFAULT_VIEWPORT;
-  const fallbackWidth = Number(fallbackObj.width);
-  const fallbackHeight = Number(fallbackObj.height);
-  const fallbackDpr = Number(fallbackObj.dpr);
+  const fallbackWidth = safeFieldNumber(fallbackObj, 'width');
+  const fallbackHeight = safeFieldNumber(fallbackObj, 'height');
+  const fallbackDpr = safeFieldNumber(fallbackObj, 'dpr');
   const base = {
     width: Number.isFinite(fallbackWidth) && fallbackWidth > 0 ? fallbackWidth : DEFAULT_VIEWPORT.width,
     height: Number.isFinite(fallbackHeight) && fallbackHeight > 0 ? fallbackHeight : DEFAULT_VIEWPORT.height,
     dpr: Number.isFinite(fallbackDpr) && fallbackDpr > 0 ? fallbackDpr : DEFAULT_VIEWPORT.dpr,
   };
   const src = raw && typeof raw === 'object' ? raw : {};
-  const w = Number(src.width);
-  const h = Number(src.height);
-  const dprMissing = src.dpr === undefined || src.dpr === null;
-  const dprRaw = dprMissing ? 1 : Number(src.dpr);
+  const w = safeFieldNumber(src, 'width');
+  const h = safeFieldNumber(src, 'height');
+  const dprValue = safeField(src, 'dpr');
+  const dprMissing = dprValue === undefined || dprValue === null || dprValue === UNREADABLE_FIELD;
+  const dprRaw = dprMissing ? 1 : safeNumber(dprValue);
   const width = Number.isFinite(w) && w > 0 ? w : base.width;
   const height = Number.isFinite(h) && h > 0 ? h : base.height;
   const dpr = !dprMissing && Number.isFinite(dprRaw) && dprRaw > 0 ? dprRaw : base.dpr;
@@ -77,19 +110,22 @@ export function resolveViewportOption(platform, option) {
       'createAir1RuntimeAssembly: viewport must be an object { width, height, dpr } or a function returning one',
     );
   }
-  const width = Number(raw.width);
-  const height = Number(raw.height);
-  const dprRaw = raw.dpr === undefined || raw.dpr === null ? 1 : Number(raw.dpr);
+  const widthValue = safeField(raw, 'width');
+  const heightValue = safeField(raw, 'height');
+  const dprValue = safeField(raw, 'dpr');
+  const width = safeNumber(widthValue);
+  const height = safeNumber(heightValue);
+  const dprRaw = dprValue === undefined || dprValue === null ? 1 : safeNumber(dprValue);
   if (!Number.isFinite(width) || width <= 0 || !Number.isFinite(height) || height <= 0) {
     throw airAssemblyError(
       AIR_ASSEMBLY_ERROR.INVALID_OPTIONS,
-      `createAir1RuntimeAssembly: viewport width/height must be positive finite numbers, got ${String(raw.width)}x${String(raw.height)}`,
+      `createAir1RuntimeAssembly: viewport width/height must be positive finite numbers, got ${safeString(widthValue)}x${safeString(heightValue)}`,
     );
   }
   if (!Number.isFinite(dprRaw) || dprRaw <= 0) {
     throw airAssemblyError(
       AIR_ASSEMBLY_ERROR.INVALID_OPTIONS,
-      `createAir1RuntimeAssembly: viewport dpr must be a positive finite number, got ${String(raw.dpr)}`,
+      `createAir1RuntimeAssembly: viewport dpr must be a positive finite number, got ${safeString(dprValue)}`,
     );
   }
   return { width, height, dpr: dprRaw };
