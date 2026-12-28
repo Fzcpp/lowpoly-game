@@ -10207,6 +10207,11 @@ export function packRenderPlan(plan, options = {}) {
   }
   const useSuppliedTableOnly = clipInputs !== null && suppliedClipTable !== null && explicitClipBuilder === null && !clipInputsHaveShapes;
   let clipBuilder = explicitClipBuilder;
+  // P3-1: when options is frozen and the plan carries no ancestry carrier
+  // (nodeClipShapes / nodeParentIds), spread clones of that frozen options
+  // object cannot share this builder across clones; production runtime
+  // segment/draw views always carry the shared plan ancestry maps, which is
+  // the contract that keeps slots consistent there.
   const ensureClipBuilder = () => {
     if (clipBuilder !== null) return clipBuilder;
     if (clipOptions !== null) {
