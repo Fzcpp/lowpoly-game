@@ -646,6 +646,69 @@ test('M996 transforms (P2-3): strips stay welded to the box under rotation with 
   }
 });
 
+test('M996 transforms (P2-1): non-zero band offsets stay welded under rotation (boxMat1 * (dx,dy) pinned)', () => {
+  // Left-only [0,0,0,3] has dx=dy=0 for its strip, so it cannot catch a
+  // forgotten rotation of the band offset. Bottom/right bands have
+  // dx/dy != 0 and detach by tens of px under matrix [0,1,-1,0] if the
+  // offset is added unrotated (e.g. [0,6,5,0] bottom dy=35).
+  const boxRect = [30, 40, 100, 40];
+  const [, , bw, bh] = boxRect;
+  for (const borderWidths of [[4, 2, 5, 0], [0, 6, 5, 0], [1, 2, 3, 4]]) {
+    const [topW, rightW, bottomW, leftW] = borderWidths;
+    const label = `borderWidths=${JSON.stringify(borderWidths)}`;
+    const spec = {
+      kind: RENDER_KIND.BOX,
+      rect: boxRect.slice(),
+      radius: [0, 0, 0, 0],
+      matrix: [0, 1, -1, 0],
+      origin: { x: '50%', y: '50%' },
+      borderWidths,
+      borderWidth: Math.max(...borderWidths),
+      color: [0.2, 0.2, 0.2, 1],
+      borderColor: [0, 0, 1, 1],
+      extra: [Math.max(...borderWidths), 0, 0, 0],
+    };
+    const expanded = expandPerSideBorderSpecs(spec);
+    const packed = groupInstances([spec]);
+    assert.equal(packed.count, expanded.length, label);
+    const fill = inst(packed.instances, 0);
+    // Direct pin: packed strip pos.xy = fill pos.xy + fillMat1 * (dx, dy),
+    // where (dx, dy) is the strip rect offset from the box rect top-left.
+    for (let i = 1; i < expanded.length; i += 1) {
+      const strip = inst(packed.instances, i);
+      const dx = expanded[i].rect[0] - boxRect[0];
+      const dy = expanded[i].rect[1] - boxRect[1];
+      if (dx === 0 && dy === 0) continue; // top band: offset trivially zero
+      closeArray(
+        strip.pos.slice(0, 2),
+        [fill.pos[0] + fill.mat1[0] * dx + fill.mat1[2] * dy,
+          fill.pos[1] + fill.mat1[1] * dx + fill.mat1[3] * dy],
+        1e-6, `${label} strip ${i} packed pos (dx=${dx},dy=${dy})`,
+      );
+    }
+    // Pixel weld: strip centers sampled in box-local coords via the fill
+    // transform must render solid blue; the box center stays fill grey.
+    const topBand = Math.min(topW, bh);
+    const bottomBand = Math.max(0, Math.min(bottomW, bh - topBand));
+    const sideH = Math.max(0, bh - topBand - bottomBand);
+    const sideY = topBand + sideH / 2;
+    const points = [];
+    if (topW > 0) points.push([bw / 2, topW / 2]);
+    if (bottomW > 0) points.push([bw / 2, bh - bottomW / 2]);
+    if (leftW > 0) points.push([leftW / 2, sideY]);
+    if (rightW > 0) points.push([bw - rightW / 2, sideY]);
+    assert.ok(points.length >= 2, label);
+    for (const [lx, ly] of points) {
+      const [sx, sy] = mapLocalToScreen(fill, lx, ly);
+      closeArray(renderInstancesOver(packed.instances, packed.count, sx, sy, 1, [1, 1, 1, 1]),
+        [0, 0, 1, 1], 1e-5, `${label} strip center (${lx},${ly})`);
+    }
+    const [cx, cy] = mapLocalToScreen(fill, bw / 2, bh / 2);
+    closeArray(renderInstancesOver(packed.instances, packed.count, cx, cy, 1, [1, 1, 1, 1]),
+      [0.2, 0.2, 0.2, 1], 1e-5, `${label} box center stays fill`);
+  }
+});
+
 test('M996 rounded corners (P2-2): documented band approximation — outer radii carried and sdRoundedBox-clamped to band, no ring hole', () => {
   // Documented approximation (see expandPerSideBorderSpecs header comment):
   // strip radii carry outer corner radii on that band's outer corners and 0
