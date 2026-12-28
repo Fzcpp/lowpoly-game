@@ -386,7 +386,7 @@ import { createLayoutFeedback } from './layout.mjs';
 import { createDocumentSync } from './doc-sync.mjs';
 import { installGlSourceUnwrap } from './gl-sources.mjs';
 import { INSTANCE_STRIDE_FLOATS } from '../air-contracts/instance-layout.mjs';
-import { collectRootNodeIds, fullViewportVeilCount, planPresentSplit, rootBackgroundPrefixCount, sliceDrawPlanView } from './present-split.mjs';
+import { collectRootNodeIds, fullViewportVeilCount, planCumulativeTailRange, planPresentSplit, rootBackgroundPrefixCount, sliceDrawPlanView } from './present-split.mjs';
 import {
   createBootClock,
   createFrameQueue,
@@ -4039,7 +4039,7 @@ export function createAirGameBoot(input = {}) {
     // own UI, never the root backdrop) paint above the scene; segment-local
     // buffers (count < items.length after the segment offset) keep the
     // legacy fallback. Fail closed to the legacy path on any other shape.
-    function bufferedSegmentSplit(planArg, rootIds) {
+    function bufferedSegmentSplit(planArg, rootIds, packedArg) {
       try {
         if (!planArg || typeof planArg !== 'object') return null;
         const items = Array.isArray(planArg.items) ? planArg.items : null;
@@ -4053,13 +4053,14 @@ export function createAirGameBoot(input = {}) {
           : Math.floor(instances.length / INSTANCE_STRIDE_FLOATS);
         if (!Number.isInteger(buffered) || buffered <= 0 || buffered >= total) return null;
         if (instances.length < buffered * INSTANCE_STRIDE_FLOATS) return null;
-        const meta = Array.isArray(planArg.meta) ? planArg.meta : null;
-        if (meta && meta.length >= buffered) {
-          let aligned = true;
-          for (let i = 0; i < buffered; i += 1) {
-            if (!meta[i] || meta[i] !== items[i]) { aligned = false; break; }
+        for (const meta of [Array.isArray(planArg.meta) ? planArg.meta : null, packedArg && Array.isArray(packedArg.meta) ? packedArg.meta : null]) {
+          if (meta && meta.length >= buffered) {
+            let aligned = true;
+            for (let i = 0; i < buffered; i += 1) {
+              if (!meta[i] || meta[i] !== items[i]) { aligned = false; break; }
+            }
+            if (!aligned) return null;
           }
-          if (!aligned) return null;
         }
         const rootPrefix = rootBackgroundPrefixCount(items, rootIds);
         const veil = fullViewportVeilCount(items, rootIds, instances);
@@ -4071,24 +4072,21 @@ export function createAirGameBoot(input = {}) {
       }
     }
 
-    // M971 (M957 sheep): cumulative-replay segments reuse one packed buffer
-    // whose leading instances were already emitted by earlier segments of
-    // the same tick — segment 0 alone paints [0..seg0Buffered) (below-insert
-    // prefix, then the drain, then its post-drain suffix) and segment 1's
-    // pack replays ALL of it. Skipping only the below-insert prefix on
-    // segment >= 1 double-draws [prefix..seg0Buffered): sheep's translucent
-    // `.menu-screen` overlay (item 2, seg0Buffered=3, prefix=2) painted
-    // twice, darkening the outer scene. Track how many leading plan items
-    // this tick has actually emitted (segment 0 only — the only segment
-    // whose payload is a leading plan prefix; later segments replay it) and
-    // clamp the later-segment skip to that count, never below the M933
-    // prefix and never past the current plan. A tick whose segment 0 took
-    // the legacy fallback emitted everything it buffered, so its buffered
-    // count is the emitted count too. Any other shape keeps the legacy
-    // prefix skip. Never throws in the frame loop.
+    // Cumulative-replay segments carry the full `items` array while each
+    // segment's packed buffer holds only `count` instances matching
+    // `items[0..count)` in order (M1066 verified 0-float-diff against
+    // packRenderPlan(items[0..count))). Segment 0 paints [0..seg0Buffered)
+    // (below-insert prefix, game drain, then its buffered tail); every
+    // later segment k>=1 must paint ONLY the not-yet-drawn packed tail
+    // [drawnSoFar..count), never the root background [0..prefix) (which
+    // would cover the 3D scene while the drain is a no-op — clash #06090e)
+    // and never re-draw [prefix..drawnSoFar) (M971 double-compositing).
+    // Advance `seg0DrawnCount` to track the running emitted lead within the
+    // tick, and only trust it while segment 0's own meta matched items[0..N).
     let seg0DrawnCount = 0;
     let seg0DrawnPlanItems = null;
     let seg0FullPlanItems = null;
+    let segChainTrusted = false;
     let lastSegmentZeroTimestamp = null;
     function leadingBufferedCount(planArg) {
       try {
@@ -4098,22 +4096,32 @@ export function createAirGameBoot(input = {}) {
         const instances = ArrayBuffer.isView(planArg.instances) ? planArg.instances : null;
         if (!instances) return 0;
         const declared = planArg.count !== undefined ? planArg.count : planArg.instanceCount;
-        const buffered = Number.isInteger(declared) && declared >= 0 && declared <= items.length
-          ? declared
-          : Math.floor(instances.length / INSTANCE_STRIDE_FLOATS);
-        if (!Number.isInteger(buffered) || buffered <= 0) return 0;
-        if (instances.length < buffered * INSTANCE_STRIDE_FLOATS) return 0;
-        return buffered >= items.length ? items.length : buffered;
+        const declaredValid = Number.isInteger(declared) && declared >= 0 && declared <= items.length;
+        const raw = declaredValid ? declared : Math.floor(instances.length / INSTANCE_STRIDE_FLOATS);
+        const buffered = Math.min(items.length, raw, Math.floor(instances.length / INSTANCE_STRIDE_FLOATS));
+        return buffered > 0 ? buffered : 0;
       } catch {
         return 0;
       }
     }
-    function noteSegmentZeroDrawn(planArg, splitFired) {
+    function metaMatchesLead(meta, items, count) {
+      if (!Array.isArray(meta)) return true;
+      if (meta.length < count) return false;
+      for (let i = 0; i < count; i += 1) {
+        if (meta[i] !== items[i]) return false;
+      }
+      return true;
+    }
+    function noteSegmentZeroDrawn(planArg, packedArg, splitFired) {
       try {
         const buffered = leadingBufferedCount(planArg);
         const items = planArg && Array.isArray(planArg.items) ? planArg.items : null;
         seg0DrawnCount = buffered;
         seg0DrawnPlanItems = buffered > 0 && items ? items.slice(0, buffered) : null;
+        segChainTrusted = !items || buffered === 0 || (
+          metaMatchesLead(planArg.meta, items, buffered)
+          && metaMatchesLead(packedArg && packedArg.meta, items, buffered)
+        );
         // Only a split-miss fallback emits `planArg.items` verbatim, so only
         // then does a later segment on the same array have nothing left to
         // paint. A fired split emitted just its buffered lead (recorded
@@ -4123,12 +4131,14 @@ export function createAirGameBoot(input = {}) {
         seg0DrawnCount = 0;
         seg0DrawnPlanItems = null;
         seg0FullPlanItems = null;
+        segChainTrusted = false;
       }
     }
     function resetSegmentZeroDrawn() {
       seg0DrawnCount = 0;
       seg0DrawnPlanItems = null;
       seg0FullPlanItems = null;
+      segChainTrusted = false;
     }
     function laterSegmentSkip(planArg, rootIds) {
       try {
@@ -4137,29 +4147,39 @@ export function createAirGameBoot(input = {}) {
         if (!items || items.length === 0) return null;
         const total = items.length;
         const instances = ArrayBuffer.isView(planArg.instances) ? planArg.instances : null;
-        if (!instances || instances.length < total * INSTANCE_STRIDE_FLOATS) return null;
-        const declared = planArg.count !== undefined ? planArg.count : planArg.instanceCount;
-        if (declared !== undefined && declared !== total) return null;
+        if (!instances) return null;
+        const buffered = leadingBufferedCount(planArg);
+        if (buffered <= 0) return null;
         const prefix = rootBackgroundPrefixCount(items, rootIds)
           + fullViewportVeilCount(items, rootIds, instances);
-        if (prefix >= total) return null;
-        // M971: the segment-0 emitted lead extends (or, when the split
-        // missed entirely and prefix is 0, supplies) the skip — but only
-        // when THIS tick's segment-0 payload is a verified leading prefix
-        // of THIS later plan: same item objects in the same positions and
-        // strictly shorter than the whole plan. A fresh plan (new tick) or
-        // a hostile/foreign shape keeps the exact M933 behavior.
-        let lead = 0;
-        if (seg0DrawnCount > 0 && seg0DrawnPlanItems && seg0DrawnPlanItems.length === seg0DrawnCount
-          && seg0DrawnCount < total) {
-          let aligned = true;
-          for (let i = 0; i < seg0DrawnCount; i += 1) {
-            if (seg0DrawnPlanItems[i] !== items[i]) { aligned = false; break; }
+        // M1066: with a verified cumulative lead from this tick's segment 0,
+        // draw only the packed range [start..buffered) not yet emitted. The
+        // slice end is `buffered` (never items.length when buffered < total),
+        // so intermediate segments neither replay root backgrounds nor read
+        // past their packed instances.
+        if (segChainTrusted && seg0DrawnCount > 0 && seg0DrawnPlanItems) {
+          let aligned = seg0DrawnCount <= total;
+          if (aligned) {
+            for (let i = 0; i < seg0DrawnCount; i += 1) {
+              if (seg0DrawnPlanItems[i] !== items[i]) { aligned = false; break; }
+            }
           }
-          if (aligned) lead = seg0DrawnCount;
+          if (aligned) {
+            const tail = planCumulativeTailRange(planArg, rootIds, seg0DrawnCount);
+            if (!tail) return null;
+            if (tail.end - tail.start > 0) {
+              seg0DrawnCount = tail.end;
+              seg0DrawnPlanItems = items.slice(0, tail.end);
+            }
+            return { start: tail.start, end: tail.end };
+          }
+          return null;
         }
-        if (prefix > 0) return Math.max(prefix, lead);
-        return lead > 0 ? lead : null;
+        if (instances.length < total * INSTANCE_STRIDE_FLOATS) return null;
+        const declared = planArg.count !== undefined ? planArg.count : planArg.instanceCount;
+        if (declared !== undefined && declared !== total) return null;
+        if (prefix >= total) return null;
+        return { start: prefix, end: total };
       } catch {
         return null;
       }
@@ -4211,21 +4231,42 @@ export function createAirGameBoot(input = {}) {
       // below-insert prefix over the scene (see bufferedSegmentSplit above).
       // Segment 0 / segment-less draws keep the full split behaviour.
       if (needsSplitDrain && segmentIndex !== null && segmentIndex >= 1) {
+        if (leadingBufferedCount(planArg) === 0 && planArg && Array.isArray(planArg.items) && planArg.items.length > 0) {
+          return { drawCalls: 0, instanceCount: 0 };
+        }
         const skip = rootIds.size > 0 ? laterSegmentSkip(planArg, rootIds) : null;
         if (skip !== null) {
-          const view = sliceDrawPlanView(planArg, packedArg, skip, planArg.items.length);
           stats.segmentPrefixSkips += 1;
-          stats.segmentPrefixSkippedInstances += skip;
+          stats.segmentPrefixSkippedInstances += Math.max(0, skip.start);
+          if (skip.start >= skip.end) return { drawCalls: 0, instanceCount: 0 };
+          const view = sliceDrawPlanView(planArg, packedArg, skip.start, skip.end);
           return originalDrawPlan.call(this, view.plan, view.packed, ctxArg);
+        }
+        // M1066: even an unverified later segment never repaints the opaque
+        // root background prefix over the already-presented 3D frame, and
+        // never draws past its packed instance count. Its drain is consumed
+        // for the tick, so only the non-prefix packed tail can still paint.
+        if (planArg && Array.isArray(planArg.items) && planArg.items.length > 0) {
+          const buffered = leadingBufferedCount(planArg);
+          const instances = ArrayBuffer.isView(planArg.instances) ? planArg.instances : null;
+          if (buffered > 0 && instances) {
+            const prefix = rootBackgroundPrefixCount(planArg.items, rootIds)
+              + fullViewportVeilCount(planArg.items, rootIds, instances);
+            if (buffered <= prefix) return { drawCalls: 0, instanceCount: 0 };
+            if (buffered < planArg.items.length || prefix > 0) {
+              const view = sliceDrawPlanView(planArg, packedArg, prefix, buffered);
+              return originalDrawPlan.call(this, view.plan, view.packed, ctxArg);
+            }
+          }
         }
       }
       let split = rootIds.size > 0 ? planPresentSplit(planArg, rootIds) : null;
       if (!split && needsSplitDrain && rootIds.size > 0) {
-        split = bufferedSegmentSplit(planArg, rootIds);
+        split = bufferedSegmentSplit(planArg, rootIds, packedArg);
       }
       // M971: record segment 0's emitted lead BEFORE any drain callback can
       // re-enter drawPlan (a game callback may draw or dispose mid-drain).
-      if (segmentIndex === 0) noteSegmentZeroDrawn(planArg, split !== null);
+      if (segmentIndex === 0) noteSegmentZeroDrawn(planArg, packedArg, split !== null);
       if (split) {
         const prefix = sliceDrawPlanView(planArg, packedArg, 0, split.prefix);
         const prefixResult = originalDrawPlan.call(this, prefix.plan, prefix.packed, ctxArg);
