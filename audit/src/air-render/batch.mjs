@@ -211,9 +211,12 @@ import {
   TEXTURE_UNIT_GRAD,
   TEXTURE_UNIT_CLIP,
   MAX_CLIP_POLYGON_POINTS,
+  DEFAULT_CLIP_POLYGON_CAPACITY,
   CLIP_SHAPE_KIND,
   CLIP_FILL_RULE,
+  CLIP_TABLE_LAYOUT,
   CLIP_TABLE_WIDTH,
+  clipTableWidthTexelsForMaxPoints,
   OUTLINE_STYLE,
 } from './shaders.mjs';
 import { parseColor as parseCanonicalColor } from '../air-style/values.mjs';
@@ -4484,19 +4487,42 @@ function emptyClipShape() {
   return { type: 'circle', center: EMPTY_CLIP_CENTER.slice(), radius: 0 };
 }
 
+// M1473: structured error code carried by the RangeError thrown when a
+// polygon clip-path exceeds the 3..MAX_CLIP_POLYGON_POINTS domain (the same
+// 4,096-point domain as air-contracts/side-records.mjs and
+// air-assembly/clip-path.mjs). Upstream contract validation rejects these
+// shapes before they reach the renderer; if one still arrives, packing,
+// interning and CPU coverage all fail fast with this code instead of
+// silently dropping to unclipped paint.
+export const CLIP_POLYGON_POINTS_EXCEEDED = 'CLIP_POLYGON_POINTS_EXCEEDED';
+
+function clipPolygonOverflowError(pointCount) {
+  const error = new RangeError(
+    `clip polygon has ${pointCount} points, exceeding the supported domain limit ${MAX_CLIP_POLYGON_POINTS}`,
+  );
+  error.code = CLIP_POLYGON_POINTS_EXCEEDED;
+  error.pointCount = pointCount;
+  error.limit = MAX_CLIP_POLYGON_POINTS;
+  return error;
+}
+
 // Normalize one resolved clip shape into the CPU reference form shared by
 // the table builder and clipShapeCoveragePx. Returns null for absent /
-// unsupported / non-finite / over-bound geometry (fail closed: callers
-// paint unclipped rather than from partial geometry). Valid degenerate
-// shapes (negative-size inset, zero radius) normalize to the empty shape
-// above instead of null (P2-2).
+// unsupported / non-finite geometry (fail closed: callers paint unclipped
+// rather than from partial geometry). Polygons with 3..MAX_CLIP_POLYGON_POINTS
+// (4096) vertices are always accepted in full (M1473: no 64-point cap);
+// polygons above the domain ceiling throw RangeError with code
+// CLIP_POLYGON_POINTS_EXCEEDED (fail fast, never silently unclipped). Valid
+// degenerate shapes (negative-size inset, zero radius) normalize to the empty
+// shape above instead of null (P2-2).
 export function normalizeResolvedClipShape(shape) {
   if (!shape || typeof shape !== 'object' || Array.isArray(shape) || ArrayBuffer.isView(shape)) return null;
   try {
     if (shape.type === 'polygon') {
       const rawPoints = shape.points;
       if (!Array.isArray(rawPoints) && !ArrayBuffer.isView(rawPoints)) return null;
-      if (rawPoints.length < 3 || rawPoints.length > MAX_CLIP_POLYGON_POINTS) return null;
+      if (rawPoints.length < 3) return null;
+      if (rawPoints.length > MAX_CLIP_POLYGON_POINTS) throw clipPolygonOverflowError(rawPoints.length);
       if (shape.fillRule !== undefined && shape.fillRule !== null
         && shape.fillRule !== 'evenodd' && shape.fillRule !== 'nonzero') return null;
       const points = [];
@@ -4599,6 +4625,7 @@ export function normalizeResolvedClipShape(shape) {
     }
     return null;
   } catch (_e) {
+    if (_e && _e.code === CLIP_POLYGON_POINTS_EXCEEDED) throw _e;
     return null;
   }
 }
@@ -4663,25 +4690,44 @@ export function clipShapeCoveragePx(shape, x, y) {
 // M1415: stable per-builder identity stamped (non-enumerable) on every
 // ClipShapeTableBuilder descriptor. Renderer GL-state caches key on this
 // token instead of the backing `_data` array reference, which is replaced
-// when the builder grows (16->32 rows) and is shared/mutated when one
-// builder is reused across draw slices.
+// when the builder grows (16->32 rows, or a wider polygon capacity bucket)
+// and is shared/mutated when one builder is reused across draw slices.
 const CLIP_TABLE_OWNER = Symbol('air-render.clipTableOwner');
 
+// M1473: dynamic clip polygon table. Layout (RGBA32F, NEAREST):
+// - row `slot` starts at float offset slot * width * 4;
+// - texel (0, slot) = [kind, fillRule, pointCount, 0] header texel;
+// - polygon vertex i lives at texel (1 + 2i, slot) = [x, y, 0, 0], with the
+//   paired texel (2 + 2i, slot) reserved and zeroed (same shader texelFetch
+//   column formula as before, so widened rows never change vertex columns);
+// - row width `width` = clipTableWidthTexelsForMaxPoints(maxPoints) =
+//   1 + 2 * capacityPoints where capacityPoints is the power-of-two bucket
+//   >= max(largest polygon in table, DEFAULT_CLIP_POLYGON_CAPACITY = 64),
+//   growing up to MAX_CLIP_POLYGON_POINTS = 4096 (widths 129, 257, 513, 1025,
+//   2049, 4097, 8193 texels).
+// The capacity bucket is grow-only: reset() keeps the grown width so a frame
+// with smaller polygons never reallocates a narrower table, and a polygon
+// needing a bigger bucket re-lays out every populated row to the new stride
+// and bumps `version` so the uploader refreshes the texture (allocating a
+// fresh immutable texture once the allocated width grows).
 export class ClipShapeTableBuilder {
   constructor(options = {}) {
     const initialRows = Math.max(1, Math.round(finiteOr(options.initialRows, 16)));
-    this._data = new Float32Array(nextPowerOfTwo(initialRows) * CLIP_TABLE_WIDTH * 4);
+    this._capacityRows = nextPowerOfTwo(initialRows);
+    this._capacityPoints = DEFAULT_CLIP_POLYGON_CAPACITY;
+    this._width = clipTableWidthTexelsForMaxPoints(this._capacityPoints);
+    this._data = new Float32Array(this._capacityRows * this._width * 4);
     this._map = new Map();
     this._shapeCount = 0;
     this.version = 1;
     this._descriptor = {
       data: this._data,
-      width: CLIP_TABLE_WIDTH,
+      width: this._width,
       height: 0,
       usedRows: 0,
       shapeCount: 0,
       version: this.version,
-      maxPolygonPoints: MAX_CLIP_POLYGON_POINTS,
+      maxPolygonPoints: this._capacityPoints,
     };
     Object.defineProperty(this._descriptor, CLIP_TABLE_OWNER, { value: this, enumerable: false });
   }
@@ -4691,7 +4737,12 @@ export class ClipShapeTableBuilder {
   }
 
   get capacityRows() {
-    return this._data.length / (CLIP_TABLE_WIDTH * 4);
+    return this._capacityRows;
+  }
+
+  // Current row-width capacity bucket in polygon points (grow-only).
+  get capacityPoints() {
+    return this._capacityPoints;
   }
 
   get data() {
@@ -4699,6 +4750,9 @@ export class ClipShapeTableBuilder {
   }
 
   reset() {
+    // Grow-only width/rows: keep `_width`, `_capacityPoints` and
+    // `_capacityRows` so a frame with smaller polygons reuses the grown row
+    // stride (and the same GL texture) instead of shrinking every frame.
     this._map.clear();
     this._shapeCount = 0;
     this.version += 1;
@@ -4709,11 +4763,12 @@ export class ClipShapeTableBuilder {
   _sync() {
     const d = this._descriptor;
     d.data = this._data;
-    d.width = CLIP_TABLE_WIDTH;
+    d.width = this._width;
     d.height = Math.max(1, this._shapeCount);
     d.usedRows = this._shapeCount;
     d.shapeCount = this._shapeCount;
     d.version = this.version;
+    d.maxPolygonPoints = this._capacityPoints;
   }
 
   _shapeKey(normalized) {
@@ -4729,24 +4784,53 @@ export class ClipShapeTableBuilder {
     return `e|${normalized.center[0]},${normalized.center[1]}|${normalized.radiusX},${normalized.radiusY}`;
   }
 
+  // Grow the row-width bucket to cover `pointCount` vertices and re-lay out
+  // every populated row from the old stride to the new one (texel columns
+  // 0..oldWidth-1 keep identical coordinates; the new columns stay zero).
+  _ensurePolygonCapacity(pointCount) {
+    const nextWidth = clipTableWidthTexelsForMaxPoints(pointCount);
+    if (nextWidth <= this._width) return;
+    const oldRowFloats = this._width * 4;
+    const newRowFloats = nextWidth * 4;
+    const nextData = new Float32Array(this._capacityRows * nextWidth * 4);
+    for (let row = 0; row < this._shapeCount; row += 1) {
+      const srcBase = row * oldRowFloats;
+      nextData.set(this._data.subarray(srcBase, srcBase + oldRowFloats), row * newRowFloats);
+    }
+    this._data = nextData;
+    this._width = nextWidth;
+    this._capacityPoints = Math.floor(
+      (nextWidth - CLIP_TABLE_LAYOUT.TEXELS_PER_HEADER) / CLIP_TABLE_LAYOUT.POLYGON_TEXELS_PER_POINT,
+    );
+    this.version += 1;
+  }
+
+  _ensureRowCapacity() {
+    if (this._shapeCount < this._capacityRows) return;
+    const nextCap = this._capacityRows * 2;
+    const nextData = new Float32Array(nextCap * this._width * 4);
+    nextData.set(this._data);
+    this._data = nextData;
+    this._capacityRows = nextCap;
+  }
+
   // Intern one resolved shape; returns its row slot, or -1 when the shape
-  // is absent / unsupported / over the polygon bound (fail closed).
+  // is absent / unsupported / non-finite (fail closed). Polygon shapes with
+  // 3..MAX_CLIP_POLYGON_POINTS vertices are always packed in full; polygons
+  // above the domain ceiling throw RangeError (CLIP_POLYGON_POINTS_EXCEEDED).
   addShape(shape) {
     const normalized = normalizeResolvedClipShape(shape);
     if (normalized === null) return -1;
     const key = this._shapeKey(normalized);
     const cached = this._map.get(key);
     if (cached !== undefined) return cached;
-    if (this._shapeCount >= this.capacityRows) {
-      const nextCap = this.capacityRows * 2;
-      const nextData = new Float32Array(nextCap * CLIP_TABLE_WIDTH * 4);
-      nextData.set(this._data);
-      this._data = nextData;
-    }
+    if (normalized.type === 'polygon') this._ensurePolygonCapacity(normalized.points.length);
+    this._ensureRowCapacity();
     const slot = this._shapeCount;
-    const rowBase = slot * CLIP_TABLE_WIDTH * 4;
+    const rowFloats = this._width * 4;
+    const rowBase = slot * rowFloats;
     const data = this._data;
-    data.fill(0, rowBase, rowBase + CLIP_TABLE_WIDTH * 4);
+    data.fill(0, rowBase, rowBase + rowFloats);
     if (normalized.type === 'polygon') {
       const points = normalized.points;
       data[rowBase] = CLIP_SHAPE_KIND.POLYGON;
@@ -4811,6 +4895,10 @@ export function normalizeClipTableInput(table) {
     resolved = resolved.build();
   }
   if (ArrayBuffer.isView(resolved)) {
+    // M1473: a raw Float32Array carries no row-width metadata, so it is
+    // decoded at the base CLIP_TABLE_WIDTH (64-point bucket); dynamic tables
+    // (including wider polygon rows) must pass the ClipShapeTableBuilder
+    // descriptor or `{ data, width, height }`.
     const floats = resolved instanceof Float32Array
       ? resolved
       : new Float32Array(resolved.buffer, resolved.byteOffset, resolved.length);
@@ -5097,6 +5185,18 @@ function queryTableTextureBinding(gl) {
   }
 }
 
+// M1473: query MAX_TEXTURE_SIZE for the clip table allocation check. Returns
+// null when the context/mock cannot report a positive finite limit.
+function queryMaxTextureSize(gl) {
+  if (!gl || typeof gl.getParameter !== 'function') return null;
+  try {
+    const value = gl.getParameter(gl.MAX_TEXTURE_SIZE !== undefined ? gl.MAX_TEXTURE_SIZE : 0x0d33);
+    return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : null;
+  } catch (_e) {
+    return null;
+  }
+}
+
 // M1462 upload-side borrow/restore: switch ACTIVE_TEXTURE only when it is not
 // already the table unit (restore once at the end), and release the borrowed
 // unit without rebinding a texture it already holds or one this call deleted.
@@ -5147,13 +5247,17 @@ export function ensureClipTableGLTexture(gl, table, state) {
     return { texture: norm.texture || null, uploaded: false, uploadBytes: 0, width: 0, height: 0 };
   }
 
-  const allocW = nextPowerOfTwo(Math.max(2, norm.width));
+  // M1473: the row width is already bucketed (1 + 2 * capacityPoints texels)
+  // and sampled with texelFetch/NEAREST/CLAMP_TO_EDGE, so the immutable
+  // texture is allocated at the exact row width instead of rounding to a
+  // power of two (129 -> 129, not 256; 8193 -> 8193, not 16384).
+  const allocW = Math.max(2, norm.width);
   // M1415: allocate for the table's full backing capacity (the clip builder
   // pads rows to a power of two), not just the current height. Mid-frame
   // slice height changes (1->2->...) then refresh rows inside the SAME
   // texture instead of deleting/recreating it between slices; recreation
   // only happens when the backing capacity grows (e.g. 16->32 rows for 17
-  // shapes) or on first use.
+  // shapes, or a wider M1473 polygon bucket) or on first use.
   const capacityRows = Math.max(norm.height, Math.floor(norm.data.length / Math.max(1, norm.width * 4)));
   const allocH = nextPowerOfTwo(Math.max(1, capacityRows));
   let needNewTexture = !state.texture || state.allocatedWidth !== allocW || state.allocatedHeight !== allocH;
@@ -5185,6 +5289,23 @@ export function ensureClipTableGLTexture(gl, table, state) {
   try {
     unpackSaved = pinTableUnpackState(gl);
     if (needNewTexture) {
+      // M1473: explicit resource-exhaustion handling. A 4096-point polygon
+      // row needs 8193 texels; when the context's MAX_TEXTURE_SIZE cannot
+      // hold the required allocation, fail fast with a structured RangeError
+      // instead of issuing an invalid texStorage2D that would leave draws
+      // sampling stale/empty data. Checked before deleting the previous
+      // texture so the old table stays intact and the call is retryable.
+      const maxTextureSize = queryMaxTextureSize(gl);
+      if (maxTextureSize !== null && (allocW > maxTextureSize || allocH > maxTextureSize)) {
+        const error = new RangeError(
+          `clip table texture ${allocW}x${allocH} exceeds MAX_TEXTURE_SIZE ${maxTextureSize} (row width ${norm.width} texels)`,
+        );
+        error.code = 'CLIP_TABLE_TEXTURE_TOO_LARGE';
+        error.allocatedWidth = allocW;
+        error.allocatedHeight = allocH;
+        error.maxTextureSize = maxTextureSize;
+        throw error;
+      }
       const previous = state.texture;
       if (previous && typeof gl.deleteTexture === 'function') {
         gl.deleteTexture(previous);
