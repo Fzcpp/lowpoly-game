@@ -2624,6 +2624,20 @@ export function createAirGameBoot(input = {}) {
   // mapping. Renderer is notified through the normal resize path only when
   // the mapping itself changes — see applyScreenCanvasSizing.
   function onVirtualCanvasSizeWrite(el) {
+    if (el && el !== letterboxOwner) {
+      // M1338: an isolated WebGL2 record renders into its own host-native
+      // canvas; mirror Chrome's canvas.width/height drawing-buffer resize so
+      // the game's first frame after setSize draws at full resolution instead
+      // of being cleared later by the presenter's upload-time sync.
+      try {
+        if (backend && typeof backend.isWebGL2Isolated === 'function'
+          && backend.isWebGL2Isolated(el) === true
+          && typeof backend.syncElement === 'function') {
+          backend.syncElement(el);
+        }
+      } catch { /* fail soft: upload-time sync still reconciles the backing */ }
+      return;
+    }
     if (!el || el !== letterboxOwner) return;
     const canvas = boot.screenCanvas;
     if (!canvas || typeof canvas !== 'object') return;
@@ -4217,14 +4231,17 @@ export function createAirGameBoot(input = {}) {
     return created;
   }
 
-  // M1220: a live WebGL2 binding on a CONNECTED canvas (the main game
-  // canvas) means the game renders in 3D even when that binding is an
-  // isolated context (stats.webgl2Passthroughs stays 0) — presenting it
-  // as canvas2d leaves the stage black while HUD overlays fine
-  // (boxhead M1214). Detached bindings (probeSoftwareRenderer) and
-  // 2d-bound main canvases never promote the page: fruit-ninja /
-  // brick-breaker stay canvas2d. Fail-soft: any backend shape problem
-  // simply means "no promotion".
+  // M1220 + M1338: a live WebGL2 binding on a CONNECTED main canvas proves
+  // the page is WebGL2-primary, but only a SHARED passthrough binding (the
+  // game drawing on the screen GL) may promote to webgl2-3d: that mode
+  // skips upload/present and expects the game to paint on the shared
+  // buffer. An ISOLATED binding (boxhead's detached-at-getContext renderer
+  // canvas, M1314) renders into its own hidden native canvas and must stay
+  // on the canvas2d presenter path so that native canvas is uploaded and
+  // composited under the HUD every frame. Detached bindings
+  // (probeSoftwareRenderer) and 2d-bound main canvases never promote:
+  // fruit-ninja / brick-breaker stay canvas2d. Fail-soft: any backend shape
+  // problem simply means "no promotion".
   function hasConnectedWebGL2Binding() {
     try {
       if (!backend || typeof backend.getStats !== 'function') return false;
@@ -4241,6 +4258,9 @@ export function createAirGameBoot(input = {}) {
       const gl = main.getContext('webgl2');
       if (!gl || (typeof gl !== 'object' && typeof gl !== 'function')) return false;
       if (typeof gl.isContextLost === 'function' && gl.isContextLost()) return false;
+      if (typeof backend.isWebGL2Isolated === 'function' && backend.isWebGL2Isolated(main) === true) {
+        return false;
+      }
       return true;
     } catch {
       return false;
@@ -4350,7 +4370,13 @@ export function createAirGameBoot(input = {}) {
       // physical unit 1 while map sampler 0 sampled the AIR atlas).
       const midFrameReback = Boolean(renderer && typeof renderer === 'object' && renderer._inFrame === true);
       if (!midFrameReback && supportsExternalGlHandoff(renderer)) snapshotSharedExternalGl(renderer, true);
-      return original.call(this, merged);
+      // M1338: beginFrame's renderer `_applyRenderState` sets AIR's own
+      // full-viewport viewport/scissor and marks `_stateReadyThisFrame`, so
+      // the split prefix drawPlan skips re-applying it. That call belongs to
+      // AIR, not the game — bypass the letterbox proxy exactly like
+      // drawPlan/endFrame or the prefix paints shifted/clipped by the
+      // letterbox offset. Nested helper preserves any outer bypass state.
+      return withViewportProxyBypassed(() => original.call(this, merged));
     };
     renderer.beginFrame = wrapped;
     rendererHookRecord.wrappedBegin = wrapped;
@@ -4388,7 +4414,9 @@ export function createAirGameBoot(input = {}) {
         const merged = { ...frameInput };
         if (noClear) merged.clear = false;
         if (clearColor) merged.color = clearColor;
-        const out = original.call(this, merged);
+        // M1338: AIR's beginFrame viewport/scissor must bypass the letterbox
+        // proxy (same rule as the drawPlan-coupled wrapper above).
+        const out = withViewportProxyBypassed(() => original.call(this, merged));
         if (presentSuspended === 0 && needsPresent) {
           const ts = typeof frameInput.timestamp === 'number' && Number.isFinite(frameInput.timestamp)
             ? frameInput.timestamp
@@ -5083,13 +5111,46 @@ export function createAirGameBoot(input = {}) {
     };
   }
 
+  function isIsolatedMainWebGL2Canvas(canvas) {
+    try {
+      return Boolean(canvas && typeof backend === 'object' && backend
+        && typeof backend.isWebGL2Isolated === 'function'
+        && backend.isWebGL2Isolated(canvas) === true);
+    } catch {
+      return false;
+    }
+  }
+
+  // M1338: present rect for an isolated WebGL2 main canvas. Unlike a 2d
+  // canvas, the game renders into its own host-native backing at the
+  // element's box; composite that texture at the element's layout rect so
+  // letterboxed 3D (boxhead 4:3 inside a wider viewport) lands where Chrome
+  // puts the canvas instead of stretching to the full viewport. Caller
+  // options.presentRect still wins when explicitly supplied.
+  function isolatedMainCanvasPresentRect() {
+    if (options.presentRect !== undefined) return null;
+    if (resolvedMode !== 'canvas2d') return null;
+    const canvas = resolveMainCanvas();
+    if (!isIsolatedMainWebGL2Canvas(canvas)) return null;
+    const rect = readVirtualLayoutRect(canvas);
+    if (!rect) return null;
+    return [rect.x, rect.y, rect.width, rect.height];
+  }
+
   function uploadMainCanvas() {
     if (disposed) return { uploaded: false, reason: 'disposed' };
     if (resolvedMode !== 'canvas2d' || !presenter) return { uploaded: false, reason: 'mode' };
     const canvas = resolveMainCanvas();
     if (!canvas) return { uploaded: false, reason: 'no-canvas' };
     stats.uploadCalls += 1;
-    const result = presenter.upload(canvas, { backend });
+    const uploadOptions = { backend };
+    if (isIsolatedMainWebGL2Canvas(canvas)) {
+      // M1338: an isolated WebGL2 context draws straight into its native
+      // canvas without 2d ops bumping the backend dirty version; force a
+      // fresh upload of the current pixels every presented frame.
+      uploadOptions.dirty = true;
+    }
+    const result = presenter.upload(canvas, uploadOptions);
     if (result && result.uploaded === true) stats.uploadedFrames += 1;
     return result || { uploaded: false };
   }
@@ -5139,6 +5200,8 @@ export function createAirGameBoot(input = {}) {
       stats.presentedFrames += 1;
       return { presented: true, via: 'hook', result };
     }
+    const layoutPresentRect = isolatedMainCanvasPresentRect();
+    const presentRect = layoutPresentRect !== null ? layoutPresentRect : options.presentRect;
     const ready = info ? info.ready === true : Boolean(typeof presenter.drawReady === 'function' && presenter.drawReady());
     const drawFn = typeof options.drawGameTexture === 'function'
       ? options.drawGameTexture
@@ -5148,7 +5211,7 @@ export function createAirGameBoot(input = {}) {
       const result = presenter.draw({
         drawFn,
         renderer: handle ? handle.renderer : null,
-        rect: options.presentRect,
+        rect: presentRect,
         uvRect: options.presentUvRect,
         timestamp,
       });
@@ -5160,7 +5223,7 @@ export function createAirGameBoot(input = {}) {
       stats.presentCalls += 1;
       const result = presenter.draw({
         renderer,
-        rect: options.presentRect,
+        rect: presentRect,
         uvRect: options.presentUvRect,
         timestamp: ctx.timestamp,
       });
@@ -5174,7 +5237,20 @@ export function createAirGameBoot(input = {}) {
     // presentSkipped accounting below.
     if (ready && ctx.gl && presenterHasBuiltInDraw()) {
       stats.presentCalls += 1;
-      const result = presenter.draw(ctx);
+      let drawCtx = ctx;
+      if (layoutPresentRect !== null) {
+        // M1338: pass the layout rect (top-left CSS px) and let the
+        // presenter map it into the surface; omit the full-viewport object
+        // because the presenter prefers it over `rect`.
+        const dpr = typeof viewport.dpr === 'number' && Number.isFinite(viewport.dpr) && viewport.dpr > 0 ? viewport.dpr : 1;
+        drawCtx = {
+          ...ctx,
+          rect: layoutPresentRect,
+          viewport: undefined,
+          surfaceHeight: Math.max(1, Math.round(viewport.height * dpr)),
+        };
+      }
+      const result = presenter.draw(drawCtx);
       stats.presentedFrames += 1;
       return { presented: true, via: 'builtIn', result };
     }

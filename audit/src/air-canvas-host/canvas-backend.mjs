@@ -2575,6 +2575,21 @@ export function createCanvasBackend(options = {}) {
     return gl;
   }
 
+  // M1338: true when this canvas element's live WebGL2 binding is an
+  // ISOLATED context (detached-at-getContext probe/main canvas or a
+  // non-primary element), i.e. it renders into its own host-native canvas
+  // and never draws on the shared screen GL. Boot uses this to keep such
+  // pages on the presenter upload/present pipeline instead of treating
+  // them as shared webgl2-3d passthrough.
+  function isWebGL2Isolated(canvasEl) {
+    assertUsable('isWebGL2Isolated');
+    if (!isObjectLike(canvasEl)) return false;
+    const rec = lookupRecord(canvasEl);
+    if (!rec || rec.context2d || !rec.webgl2Context) return false;
+    if (rec.webgl2Isolated !== true) return false;
+    return !isContextLostGl(rec.webgl2Context);
+  }
+
   function getContext(canvasEl, kind, attrs) {
     assertUsable('getContext');
     getContextCalls += 1;
@@ -3091,6 +3106,7 @@ export function createCanvasBackend(options = {}) {
 
   const api = {
     getContext,
+    isWebGL2Isolated,
     toDataURL,
     getHostCanvas,
     getOrCreateHostCanvas,
