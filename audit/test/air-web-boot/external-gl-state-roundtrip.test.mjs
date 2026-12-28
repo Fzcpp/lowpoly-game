@@ -577,18 +577,31 @@ test('P1-1 invalid external captures always re-read the current VAO (no frozen f
   try {
     const vaoA = gl.createVertexArray();
     const vaoB = gl.createVertexArray();
-    gl.getParameter = () => { throw new Error('mock getParameter unavailable'); };
+    // Selective failure: every getParameter throws EXCEPT the VAO binding
+    // read, so the full _snapshotContextState() still fails (invalid marker)
+    // while the fallback's live VAO re-read returns the currently bound VAO.
+    // An all-param throwing mock would record null on both captures and pass
+    // identically under the frozen-first-VAO gate — this variant does not.
+    const delegateGetParameter = gl.getParameter;
+    gl.getParameter = (pname) => {
+      if (pname === gl.VERTEX_ARRAY_BINDING) return delegateGetParameter(pname);
+      throw new Error('mock getParameter unavailable');
+    };
     gl.bindVertexArray(vaoA);
     // Not inside a frame: each invalid capture re-reads live GL.
     assert.equal(r.captureExternalGlState(), true);
     assert.equal(r._externalGlState.valid, false, 'precondition: snapshot failed, invalid marker recorded');
-    assert.equal(r._externalGlState.vao, null, 'unreadable VAO recorded as null on first invalid capture');
+    assert.equal(gl.state.boundVao, vaoA, 'precondition: vaoA is live at first capture');
+    assert.equal(r._externalGlState.vao, vaoA, 'first invalid capture records the live VAO vaoA');
     gl.bindVertexArray(vaoB);
+    assert.equal(gl.state.boundVao, vaoB, 'precondition: vaoB is live at second capture');
     assert.equal(r.captureExternalGlState(), true);
-    assert.equal(r._externalGlState.vao, null, 'repeated invalid capture re-reads live GL instead of replaying the first recorded VAO');
+    assert.equal(r._externalGlState.valid, false, 'precondition: snapshot still fails on second capture');
+    assert.equal(r._externalGlState.vao, vaoB, 'repeated invalid capture re-reads live GL (vaoB) instead of replaying the first recorded VAO (vaoA)');
     // Restore from the invalid mirror binds its current VAO (never the AIR VAO).
+    gl.bindVertexArray(r.vao);
     assert.equal(r.restoreExternalGlState(), true);
-    assert.equal(gl.state.boundVao, null, 'restoreExternalGlState from invalid mirror binds the re-read VAO');
+    assert.equal(gl.state.boundVao, vaoB, 'restoreExternalGlState from invalid mirror binds the re-read VAO (vaoB)');
     assert.notEqual(gl.state.boundVao, r.vao, 'never leaves AIR VAO bound');
   } finally {
     r.dispose();
