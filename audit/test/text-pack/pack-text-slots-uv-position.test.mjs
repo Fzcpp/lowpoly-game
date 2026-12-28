@@ -477,3 +477,46 @@ test('space at end of line keeps the next line glyph at its line baseline and or
   assert.equal(res.view[bb + T_INDEX.Y1], 46);
   assert.equal(res.view[bb + T_INDEX.A], 1);
 });
+
+test('target-less pack with localByteOffset > 0 packs all glyphs at that offset (allocation includes the head)', () => {
+  const provider = makeProvider({
+    advances: new Map([[65, 10], [66, 11]]),
+    glyphs: new Map([[65, simpleGlyph(10)], [66, simpleGlyph(11)]]),
+  });
+
+  // Regression: the per-call target-less allocation used only
+  // startInstanceIndex (forced to 0 for an explicit byte offset), so a
+  // 512-byte offset collapsed capacityByView to 0 and silently dropped
+  // every glyph with overflow:'instance-capacity-exceeded'.
+  const A = packTextRun({ text: 'AB', x: 0, y: 10, fontSizePx: 12 }, provider, { localByteOffset: 512 });
+  assert.equal(A.count, 2, 'both glyphs packed, none dropped');
+  assert.equal(A.overflow, false);
+  assert.equal(A.reason, 'ok');
+  assert.equal(A.startFloatIndex, 128, '512 bytes / 4 = 128 floats');
+  assert.equal(A.byteBase, 512);
+  assert.equal(A.view.length, 2 * TEX_FLOATS);
+  assert.ok(A.f32.length >= 128 + 2 * TEX_FLOATS, 'pool covers head offset plus glyph capacity');
+  assert.deepEqual(Array.from(A.codePointsView), [65, 66]);
+  // A: x0 = 0 + pen(0) + bearingX(1.5); B: x0 = pen(10) + bearingX(1.5).
+  assert.equal(A.view[T_INDEX.X0], 1.5);
+  assert.equal(A.view[TEX_FLOATS + T_INDEX.X0], 11.5);
+  assert.ok(A.f32.subarray(0, 128).every((v) => v === 0), 'head floats before the offset stay untouched');
+
+  // The spec-field form of the same explicit offset takes the same head path.
+  const viaSpec = packTextRun({ text: 'AB', x: 0, y: 10, localByteOffset: 512, fontSizePx: 12 }, provider);
+  assert.equal(viaSpec.count, 2);
+  assert.equal(viaSpec.overflow, false);
+  assert.equal(viaSpec.view[TEX_FLOATS + T_INDEX.X0], 11.5);
+
+  // A/B isolation still holds for offset calls: a later plain target-less
+  // call owns a different pool and cannot overwrite A's returned arrays.
+  const aView = A.view.slice();
+  const aSnapshot = A.valuesSnapshot.slice();
+  const B = packTextRun({ text: 'AB', x: 90, y: 200, fontSizePx: 12 }, provider);
+  assert.equal(B.count, 2);
+  assert.notEqual(A.f32, B.f32);
+  assert.notEqual(A.view.buffer, B.view.buffer);
+  assert.deepEqual(Array.from(A.view), Array.from(aView), 'A.view unchanged after B');
+  assert.deepEqual(Array.from(A.valuesSnapshot), Array.from(aSnapshot), 'A.valuesSnapshot unchanged after B');
+  assert.equal(A.view[T_INDEX.X0], 1.5);
+});

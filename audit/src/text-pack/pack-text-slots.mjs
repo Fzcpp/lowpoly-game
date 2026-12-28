@@ -949,8 +949,14 @@ export function packTextRun(spec = {}, glyphProvider, options = {}) {
     const desiredCap = Math.min(totalCodePoints || DEFAULT_MIN_POOL_INSTANCES, Number.isFinite(maxGlyphs) ? maxGlyphs : Math.max(DEFAULT_MIN_POOL_INSTANCES, totalCodePoints));
     // Each target-less call owns its backing pool: a shared default pool lets a
     // later call overwrite the earlier result's f32/view and carries stale
-    // prevInstanceCount/tail-clear state across unrelated calls.
-    targetF32 = new Float32Array((startInstanceIndex + Math.max(1, desiredCap)) * TEX_FLOATS);
+    // prevInstanceCount/tail-clear state across unrelated calls. The head
+    // must cover an explicit localByteOffset (startFloat), not only the
+    // instance-index path, or capacityByView collapses and drops all glyphs.
+    const headFloats = Math.max(
+      startInstanceIndex * TEX_FLOATS,
+      explicitLocalByte !== undefined ? Math.floor(explicitLocalByte / 4) : 0,
+    );
+    targetF32 = new Float32Array(headFloats + Math.max(1, desiredCap) * TEX_FLOATS);
   }
 
   const startFloat = explicitLocalByte !== undefined ? Math.floor(explicitLocalByte / 4) : startInstanceIndex * TEX_FLOATS;
