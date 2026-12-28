@@ -4,23 +4,33 @@ import assert from 'node:assert/strict';
 import {
   Lk2EncodeError,
   buildDeltaFrame,
+  buildDeltaInsertTemplate,
   buildFullFrame,
   compileDeltaFrame,
   compileFullFrame,
   encodeFullFrameFromState,
   encodeLk2Header,
+  encodeNodeRecord,
+  encodeNormalizedStyleRecord,
+  encodeNormalizedTextBundle,
   encodeStyleRecord,
+  encodeTextBundle,
+  isAlreadyNormalizedBundleForMount,
   normalizeDeltaOp,
+  normalizeDeltaOps,
   normalizeFirstLineText,
   normalizeFontMetrics,
   normalizeFrameFlags,
+  normalizeFullPayload,
   normalizeNodeRecord,
   normalizeStyle,
   normalizeTextBundle,
   normalizeTextMetrics,
   normalizeViewport,
   styleContentKey,
+  styleContentKeyNormalized,
   styleFontMetricsCacheKey,
+  textBundleContentKey,
 } from '../../src/lk2/frame.mjs';
 
 const VIEWPORT = { width: 800, height: 600, dpr: 1 };
@@ -316,4 +326,127 @@ test('valid documented behavior is preserved (smoke of happy paths)', () => {
     nodes: [{ id: 1, parentId: null, styleId: 1, textRef: 1, tag: 'div' }],
   });
   assert.ok(bytes instanceof Uint8Array);
+});
+
+test('throwing value getters fail closed as Lk2EncodeError on every normalize entry point (M1156 round-1 P2)', () => {
+  const throwing = (obj, key, msg) => {
+    Object.defineProperty(obj, key, {
+      enumerable: true,
+      configurable: true,
+      get() { throw new Error(msg); },
+    });
+    return obj;
+  };
+  const base = { id: 1, styleId: 1, textRef: 1, tag: 'div' };
+  const cases = [
+    ['normalizeViewport.width', () => normalizeViewport(throwing({ height: 1, dpr: 1 }, 'width', 'vp width exploded'))],
+    ['normalizeViewport.proxy-gopd', () => normalizeViewport(new Proxy({}, { getOwnPropertyDescriptor() { throw new Error('vp gopd exploded'); } }))],
+    ['normalizeStyle.filter-read', () => normalizeStyle(throwing({ b: 2 }, 'a', 'style filter exploded'))],
+    ['normalizeStyle.__proto__', () => {
+      const o = throwing({}, '__proto__', 'style proto exploded');
+      defineOwn(o, 'b', 2);
+      return normalizeStyle(o);
+    }],
+    ['styleContentKey.filter-read', () => styleContentKey(throwing({}, 'a', 'sck exploded'))],
+    ['styleContentKeyNormalized.fast-read', () => styleContentKeyNormalized(throwing({}, 'a', 'sckn exploded'))],
+    ['styleContentKey.proxy-ownKeys', () => styleContentKey(new Proxy({ a: 1 }, { ownKeys() { throw new Error('sck ownKeys exploded'); } }))],
+    ['styleContentKeyNormalized.proxy-ownKeys', () => styleContentKeyNormalized(new Proxy({ a: 1 }, { ownKeys() { throw new Error('sckn ownKeys exploded'); } }))],
+    ['normalizeNodeRecord.id', () => normalizeNodeRecord(throwing({ styleId: 1, textRef: 1, tag: 'div' }, 'id', 'id exploded'))],
+    ['normalizeNodeRecord.order', () => normalizeNodeRecord(throwing({ ...base }, 'order', 'order exploded'))],
+    ['normalizeNodeRecord.tag', () => normalizeNodeRecord(throwing({ id: 1, styleId: 1, textRef: 1 }, 'tag', 'tag exploded'))],
+    ['encodeLk2Header.kind', () => encodeLk2Header(throwing({ viewport: VIEWPORT, treeKey: 't' }, 'kind', 'kind exploded'))],
+    ['encodeLk2Header.flags', () => encodeLk2Header(throwing({ viewport: VIEWPORT, treeKey: 't' }, 'flags', 'flags exploded'))],
+    ['encodeLk2Header.treeKey', () => encodeLk2Header(throwing({ viewport: VIEWPORT }, 'treeKey', 'treeKey exploded'))],
+    ['normalizeFontMetrics.ascent', () => normalizeFontMetrics(throwing({}, 'ascent', 'fm ascent exploded'))],
+    ['normalizeTextMetrics.width', () => normalizeTextMetrics(throwing({}, 'width', 'tm width exploded'))],
+    ['normalizeFirstLineText.width', () => normalizeFirstLineText(throwing({}, 'width', 'fl width exploded'))],
+    ['normalizeTextBundle.text', () => normalizeTextBundle(throwing({}, 'text', 'tb text exploded'))],
+    ['normalizeTextBundle.inline-width', () => normalizeTextBundle({ inline: [throwing({ kind: 'text' }, 'width', 'inline width exploded')] })],
+    ['normalizeTextBundle.advances-el', () => {
+      const adv = [1];
+      Object.defineProperty(adv, '0', { enumerable: true, configurable: true, get() { throw new Error('advances el exploded'); } });
+      return normalizeTextBundle({ inline: [{ kind: 'text', advances: adv }] });
+    }],
+    ['normalizeDeltaOp.op', () => normalizeDeltaOp(throwing({}, 'op', 'op exploded'))],
+    ['normalizeDeltaOps.element', () => normalizeDeltaOps([throwing({}, 'op', 'ops el exploded')])],
+    ['textBundleContentKey.text', () => textBundleContentKey(throwing({}, 'text', 'tbck text exploded'))],
+    ['textBundleContentKey.inline-width', () => textBundleContentKey({ inline: [throwing({ kind: 'text' }, 'width', 'tbck width exploded')] })],
+    ['normalizeFullPayload.flags', () => normalizeFullPayload(throwing({ roots: [], styles: [], texts: [], nodes: [], treeKey: 't', w: 1, h: 1, dpr: 1 }, 'flags', 'full flags exploded'))],
+    ['compileFullFrame.nodes-el', () => compileFullFrame({ viewport: VIEWPORT, treeKey: 't', roots: [], styles: [], texts: [], nodes: [throwing({}, 'id', 'node id exploded')] })],
+    ['compileDeltaFrame.ops-el', () => compileDeltaFrame({ viewport: VIEWPORT, treeKey: 't', ops: [throwing({}, 'op', 'delta op exploded')] })],
+    ['encodeFullFrameFromState.header.flags', () => encodeFullFrameFromState(
+      { roots: [], styles: new Map(), texts: new Map(), nodes: new Map() },
+      throwing({ viewport: VIEWPORT, treeKey: 't' }, 'flags', 'header flags exploded'),
+    )],
+    ['encodeStyleRecord.options.fontMetricsId', () => encodeStyleRecord({ a: 1 }, throwing({}, 'fontMetricsId', 'opts fmid exploded'))],
+    ['encodeNormalizedStyleRecord.style', () => encodeNormalizedStyleRecord(throwing({}, 'a', 'ensr exploded'))],
+    ['buildDeltaInsertTemplate.parentLocalIndex', () => buildDeltaInsertTemplate({ viewport: VIEWPORT, treeKey: 't', nodes: [throwing({ id: 9, styleId: 1, textRef: 1, tag: 'div' }, 'parentLocalIndex', 'pli exploded')] })],
+    ['encodeTextBundle.text', () => encodeTextBundle(throwing({}, 'text', 'etb text exploded'))],
+    ['encodeNodeRecord.id', () => encodeNodeRecord(throwing({ styleId: 1, textRef: 1, tag: 'div' }, 'id', 'enc id exploded'))],
+    ['buildFullFrame.nodes-el', () => buildFullFrame({ viewport: VIEWPORT, treeKey: 't', roots: [], styles: [], texts: [], nodes: [throwing({}, 'id', 'bf node exploded')] })],
+    ['buildDeltaFrame.ops-el', () => buildDeltaFrame({ viewport: VIEWPORT, treeKey: 't', ops: [throwing({}, 'op', 'bdf op exploded')] })],
+  ];
+  for (const [name, fn] of cases) {
+    assert.throws(fn, (error) => {
+      assert.ok(
+        error instanceof Lk2EncodeError,
+        `${name}: expected Lk2EncodeError, got ${error?.constructor?.name}: ${error?.message}`,
+      );
+      assert.equal(typeof error.code, 'string', `${name}: code must be a string`);
+      assert.notEqual(error.code.length, 0, `${name}: code must be non-empty`);
+      return true;
+    }, `${name} must throw Lk2EncodeError`);
+  }
+});
+
+test('throwing value getters preserve documented read counts and fail closed (non-throwing reads unchanged)', () => {
+  // normalizeStyle 2-read accessor semantics: first read returns, second throws.
+  let reads = 0;
+  const secondThrows = {};
+  Object.defineProperty(secondThrows, 'a', {
+    enumerable: true,
+    configurable: true,
+    get() {
+      reads += 1;
+      if (reads === 1) return 1;
+      throw new Error('second read exploded');
+    },
+  });
+  assertLk2Error(() => normalizeStyle(secondThrows), 'INVALID_TYPE');
+  assert.equal(reads, 2, 'normalizeStyle must perform exactly the documented 2 reads');
+
+  // Non-throwing accessor behavior is unchanged.
+  let okReads = 0;
+  const okStyle = {};
+  Object.defineProperty(okStyle, 'a', {
+    enumerable: true,
+    configurable: true,
+    get() { okReads += 1; return okReads === 1 ? 1 : 2; },
+  });
+  assert.deepEqual(normalizeStyle(okStyle), { a: 2 });
+  assert.equal(okReads, 2);
+
+  // normalizeViewport: a defined first alias wins; the later alias is never read.
+  const vp = { width: 800, height: 600, dpr: 1 };
+  Object.defineProperty(vp, 'w', {
+    enumerable: true,
+    configurable: true,
+    get() { throw new Error('w must never be read when width is defined'); },
+  });
+  assert.deepEqual(normalizeViewport(vp), { width: 800, height: 600, dpr: 1 });
+
+  // isAlreadyNormalizedBundleForMount stays a pure predicate: hostile inputs return false.
+  const hostile = {};
+  Object.defineProperty(hostile, 'text', {
+    enumerable: true,
+    configurable: true,
+    get() { throw new Error('sniff text exploded'); },
+  });
+  assert.equal(isAlreadyNormalizedBundleForMount(hostile), false);
+
+  // encodeNormalized* fast paths reject garbage with Lk2EncodeError, never raw TypeError.
+  assertLk2Error(
+    () => encodeNormalizedTextBundle({ text: 5, inline: null, textMetrics: null, fontMetrics: null, metricsRev: 0 }),
+    'INVALID_TYPE',
+  );
 });

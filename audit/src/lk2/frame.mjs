@@ -111,6 +111,15 @@ function fail(code, message, path) {
   throw new Lk2EncodeError(message, code, path);
 }
 
+function guardedPublic(label, fn) {
+  try {
+    return fn();
+  } catch (error) {
+    if (error instanceof Lk2EncodeError) throw error;
+    fail('INVALID_TYPE', `${label}: input could not be processed safely: ${safeErrorText(error?.message ?? error)}`);
+  }
+}
+
 function isPlainObject(value) {
   if (value === null || typeof value !== 'object') return false;
   try {
@@ -121,16 +130,27 @@ function isPlainObject(value) {
   }
 }
 
+function guardedRead(source, key) {
+  try {
+    return source[key];
+  } catch (error) {
+    if (error instanceof Lk2EncodeError) throw error;
+    fail('INVALID_TYPE', `value could not be read for key '${safeErrorText(key)}': ${safeErrorText(error?.message ?? error)}`);
+  }
+}
+
 function pick(source, keys) {
   for (const key of keys) {
-    if (Object.prototype.hasOwnProperty.call(source, key) && source[key] !== undefined) return source[key];
+    if (Object.prototype.hasOwnProperty.call(source, key)) {
+      if (guardedRead(source, key) !== undefined) return guardedRead(source, key);
+    }
   }
   return undefined;
 }
 
 function hasAny(source, keys) {
   for (const key of keys) {
-    if (Object.prototype.hasOwnProperty.call(source, key) && source[key] !== undefined) return true;
+    if (Object.prototype.hasOwnProperty.call(source, key) && guardedRead(source, key) !== undefined) return true;
   }
   return false;
 }
@@ -219,6 +239,10 @@ function normalizeOpcode(value) {
 }
 
 export function normalizeFrameFlags(flags) {
+  return guardedPublic('normalizeFrameFlags', () => normalizeFrameFlagsImpl(flags));
+}
+
+function normalizeFrameFlagsImpl(flags) {
   const value = flags === undefined ? LK2_DEFAULT_FLAGS : flags;
   if (!Number.isInteger(value) || value < 0 || value > 0xff) {
     fail('OUT_OF_RANGE', `flags: expected u8, got ${typeof value === 'number' ? value : typeof value}`);
@@ -236,6 +260,10 @@ export function normalizeFrameFlags(flags) {
 }
 
 export function normalizeViewport(input) {
+  return guardedPublic('normalizeViewport', () => normalizeViewportImpl(input));
+}
+
+function normalizeViewportImpl(input) {
   if (!isPlainObject(input)) fail('INVALID_TYPE', 'viewport: expected object { width, height, dpr }');
   const widthRaw = pick(input, ['width', 'w']);
   const heightRaw = pick(input, ['height', 'h']);
@@ -271,6 +299,10 @@ function writeFrameHeader(w, kindCode, flags, frameId, viewport, treeKey) {
 }
 
 export function encodeLk2Header(options = {}) {
+  return guardedPublic('encodeLk2Header', () => encodeLk2HeaderImpl(options));
+}
+
+function encodeLk2HeaderImpl(options = {}) {
   if (!isPlainObject(options)) fail('INVALID_TYPE', 'encodeLk2Header: expected options object');
   const kind = normalizeFrameKind(options.kind);
   const flags = normalizeFrameFlags(options.flags);
@@ -283,6 +315,10 @@ export function encodeLk2Header(options = {}) {
 }
 
 export function normalizeStyle(input = {}) {
+  return guardedPublic('normalizeStyle', () => normalizeStyleImpl(input));
+}
+
+function normalizeStyleImpl(input = {}) {
   if (input == null) return {};
   if (!isPlainObject(input)) fail('INVALID_TYPE', 'style: expected plain object');
   let ownKeys;
@@ -293,13 +329,13 @@ export function normalizeStyle(input = {}) {
   }
   const keys = [];
   for (const key of ownKeys) {
-    if (input[key] !== undefined) keys.push(key);
+    if (guardedRead(input, key) !== undefined) keys.push(key);
   }
   keys.sort();
   const out = {};
   for (const key of keys) {
     if (typeof key !== 'string' || key.length === 0) fail('INVALID_STYLE_KEY', `style: invalid key '${key}'`);
-    const value = input[key];
+    const value = guardedRead(input, key);
     let normalized;
     if (value === null) {
       normalized = null;
@@ -327,19 +363,20 @@ function escapeContentToken(value) {
 }
 
 function ownContentField(source, key) {
-  return contentKeyHasOwn.call(source, key) && source[key] !== undefined ? source[key] : undefined;
+  if (!contentKeyHasOwn.call(source, key)) return undefined;
+  return guardedRead(source, key) !== undefined ? guardedRead(source, key) : undefined;
 }
 
 function pickContentField2(source, keyA, keyB) {
-  if (contentKeyHasOwn.call(source, keyA) && source[keyA] !== undefined) return source[keyA];
-  if (contentKeyHasOwn.call(source, keyB) && source[keyB] !== undefined) return source[keyB];
+  if (contentKeyHasOwn.call(source, keyA) && guardedRead(source, keyA) !== undefined) return guardedRead(source, keyA);
+  if (contentKeyHasOwn.call(source, keyB) && guardedRead(source, keyB) !== undefined) return guardedRead(source, keyB);
   return undefined;
 }
 
 function pickContentField3(source, keyA, keyB, keyC) {
-  if (contentKeyHasOwn.call(source, keyA) && source[keyA] !== undefined) return source[keyA];
-  if (contentKeyHasOwn.call(source, keyB) && source[keyB] !== undefined) return source[keyB];
-  if (contentKeyHasOwn.call(source, keyC) && source[keyC] !== undefined) return source[keyC];
+  if (contentKeyHasOwn.call(source, keyA) && guardedRead(source, keyA) !== undefined) return guardedRead(source, keyA);
+  if (contentKeyHasOwn.call(source, keyB) && guardedRead(source, keyB) !== undefined) return guardedRead(source, keyB);
+  if (contentKeyHasOwn.call(source, keyC) && guardedRead(source, keyC) !== undefined) return guardedRead(source, keyC);
   return undefined;
 }
 
@@ -360,8 +397,17 @@ function sortContentKeys(keys, count) {
 }
 
 export function styleContentKeyNormalized(style) {
+  return guardedPublic('styleContentKeyNormalized', () => styleContentKeyNormalizedImpl(style));
+}
+
+function styleContentKeyNormalizedImpl(style) {
   if (!isPlainObject(style)) return styleContentKey(style);
-  const keys = Object.keys(style);
+  let keys;
+  try {
+    keys = Object.keys(style);
+  } catch {
+    return styleContentKey(style);
+  }
   const keyCount = keys.length;
   if (keyCount === 0) return '';
   let prevKey = '';
@@ -370,7 +416,7 @@ export function styleContentKeyNormalized(style) {
     if (key.length === 0 || key === '__proto__') return styleContentKey(style);
     if (i > 0 && !(prevKey < key)) return styleContentKey(style);
     prevKey = key;
-    const value = style[key];
+    const value = guardedRead(style, key);
     if (value === null || typeof value === 'string' || typeof value === 'boolean') continue;
     if (typeof value === 'number' && Number.isFinite(value) && !Object.is(value, -0)) continue;
     return styleContentKey(style);
@@ -382,7 +428,7 @@ export function styleContentKeyNormalized(style) {
   let bits = 1;
   for (let i = 0; i < keyCount; i += 1) {
     const key = keys[i];
-    const value = style[key];
+    const value = guardedRead(style, key);
     let tag;
     let token;
     if (value === null) {
@@ -412,14 +458,23 @@ export function styleContentKeyNormalized(style) {
 }
 
 export function styleContentKey(styleInput = {}) {
+  return guardedPublic('styleContentKey', () => styleContentKeyImpl(styleInput));
+}
+
+function styleContentKeyImpl(styleInput = {}) {
   if (styleInput == null) return '';
   if (!isPlainObject(styleInput)) fail('INVALID_TYPE', 'style: expected plain object');
-  const keys = Object.keys(styleInput);
+  let keys;
+  try {
+    keys = Object.keys(styleInput);
+  } catch {
+    fail('INVALID_TYPE', 'style: expected plain object');
+  }
   let keyCount = 0;
   let emitCount = 0;
   for (let i = 0; i < keys.length; i += 1) {
     const key = keys[i];
-    if (styleInput[key] !== undefined) {
+    if (guardedRead(styleInput, key) !== undefined) {
       if (key !== '__proto__') emitCount += 1;
       keys[keyCount] = key;
       keyCount += 1;
@@ -438,7 +493,7 @@ export function styleContentKey(styleInput = {}) {
   for (let i = 0; i < keyCount; i += 1) {
     const key = keys[i];
     if (key.length === 0) fail('INVALID_STYLE_KEY', `style: invalid key '${key}'`);
-    const value = styleInput[key];
+    const value = guardedRead(styleInput, key);
     let tag;
     let token;
     if (value === null) {
@@ -562,6 +617,10 @@ function encodeStyleRecordBytes(style, fontMetricsId) {
 }
 
 export function encodeStyleRecord(styleInput = {}, options = {}) {
+  return guardedPublic('encodeStyleRecord', () => encodeStyleRecordImpl(styleInput, options));
+}
+
+function encodeStyleRecordImpl(styleInput = {}, options = {}) {
   const style = normalizeStyle(styleInput);
   const computed = computeFontMetricsId(style);
   let fontMetricsId;
@@ -593,6 +652,10 @@ export function encodeStyleRecord(styleInput = {}, options = {}) {
 // Fast path for callers that already hold normalizeStyle() output: skips re-normalization and trusts
 // a precomputed fontMetricsId (e.g. cached by styleFontMetricsCacheKey) when provided.
 export function encodeNormalizedStyleRecord(style, fontMetricsId) {
+  return guardedPublic('encodeNormalizedStyleRecord', () => encodeNormalizedStyleRecordImpl(style, fontMetricsId));
+}
+
+function encodeNormalizedStyleRecordImpl(style, fontMetricsId) {
   if (!isPlainObject(style)) fail('INVALID_TYPE', 'style: expected plain object');
   const resolved = fontMetricsId === undefined
     ? computeFontMetricsId(style)
@@ -601,6 +664,10 @@ export function encodeNormalizedStyleRecord(style, fontMetricsId) {
 }
 
 export function normalizeFontMetrics(input, label = 'fontMetrics') {
+  return guardedPublic('normalizeFontMetrics', () => normalizeFontMetricsImpl(input, label));
+}
+
+function normalizeFontMetricsImpl(input, label = 'fontMetrics') {
   label = safeLabelText(label, 'fontMetrics');
   if (input == null) return null;
   if (!isPlainObject(input)) fail('INVALID_TYPE', `${label}: expected object or null`);
@@ -636,6 +703,10 @@ function writeFontMetrics(w, metrics) {
 }
 
 export function normalizeTextMetrics(input, label = 'textMetrics') {
+  return guardedPublic('normalizeTextMetrics', () => normalizeTextMetricsImpl(input, label));
+}
+
+function normalizeTextMetricsImpl(input, label = 'textMetrics') {
   label = safeLabelText(label, 'textMetrics');
   if (input == null) return null;
   if (!isPlainObject(input)) fail('INVALID_TYPE', `${label}: expected object or null`);
@@ -674,6 +745,10 @@ function normalizeOptF32Array(input, label) {
 }
 
 export function normalizeFirstLineText(input, label = 'firstLine') {
+  return guardedPublic('normalizeFirstLineText', () => normalizeFirstLineTextImpl(input, label));
+}
+
+function normalizeFirstLineTextImpl(input, label = 'firstLine') {
   label = safeLabelText(label, 'firstLine');
   if (input == null) return null;
   if (!isPlainObject(input)) fail('INVALID_TYPE', `${label}: expected object or null`);
@@ -970,7 +1045,11 @@ function sniffCanonicalBundle(input) {
 }
 
 export function isAlreadyNormalizedBundleForMount(input) {
-  return sniffCanonicalBundle(input) !== null;
+  try {
+    return sniffCanonicalBundle(input) !== null;
+  } catch {
+    return false;
+  }
 }
 
 function normalizeInlineAdvanceOnly(raw, label) {
@@ -1058,6 +1137,10 @@ function writeInlineEntry(w, entry) {
 }
 
 export function normalizeTextBundle(input = {}) {
+  return guardedPublic('normalizeTextBundle', () => normalizeTextBundleImpl(input));
+}
+
+function normalizeTextBundleImpl(input = {}) {
   if (input == null) input = {};
   if (!isPlainObject(input)) fail('INVALID_TYPE', 'textBundle: expected plain object');
   // M327 R3: no descriptor sniff pre-pass on this path (see the sniff block
@@ -1156,6 +1239,10 @@ function growContentParts(parts, p, extra) {
 }
 
 export function textBundleContentKey(input = {}) {
+  return guardedPublic('textBundleContentKey', () => textBundleContentKeyImpl(input));
+}
+
+function textBundleContentKeyImpl(input = {}) {
   if (input == null) input = EMPTY_BUNDLE_INPUT;
   if (!isPlainObject(input)) fail('INVALID_TYPE', 'textBundle: expected plain object');
   const textRaw = ownContentField(input, 'text');
@@ -1318,16 +1405,28 @@ function encodeTextBundleBytes(bundle) {
 }
 
 export function encodeTextBundle(bundleInput = {}) {
+  return guardedPublic('encodeTextBundle', () => encodeTextBundleImpl(bundleInput));
+}
+
+function encodeTextBundleImpl(bundleInput = {}) {
   return encodeTextBundleBytes(normalizeTextBundle(bundleInput));
 }
 
 // Fast path for callers that already hold normalizeTextBundle() output (skips re-normalization).
 export function encodeNormalizedTextBundle(bundle) {
+  return guardedPublic('encodeNormalizedTextBundle', () => encodeNormalizedTextBundleImpl(bundle));
+}
+
+function encodeNormalizedTextBundleImpl(bundle) {
   if (!isPlainObject(bundle)) fail('INVALID_TYPE', 'textBundle: expected plain object');
   return encodeTextBundleBytes(bundle);
 }
 
 export function normalizeNodeRecord(input, path = 'node') {
+  return guardedPublic('normalizeNodeRecord', () => normalizeNodeRecordImpl(input, path));
+}
+
+function normalizeNodeRecordImpl(input, path = 'node') {
   path = safeLabelText(path, 'node');
   if (!isPlainObject(input)) fail('INVALID_TYPE', `${path}: expected NodeRecord object`);
   const id = assertNodeId(pick(input, ['id', 'nodeId', 'node_id']), `${path}.id`);
@@ -1407,6 +1506,10 @@ function writeNodeRecordTail(w, record) {
 }
 
 export function encodeNodeRecord(input) {
+  return guardedPublic('encodeNodeRecord', () => encodeNodeRecordImpl(input));
+}
+
+function encodeNodeRecordImpl(input) {
   const record = normalizeNodeRecord(input);
   const w = new ByteWriter(64);
   w.varint(record.id);
@@ -1454,6 +1557,10 @@ function normalizeIdEntries(input, label) {
 }
 
 export function normalizeFullPayload(payload = {}) {
+  return guardedPublic('normalizeFullPayload', () => normalizeFullPayloadImpl(payload));
+}
+
+function normalizeFullPayloadImpl(payload = {}) {
   if (!isPlainObject(payload)) fail('INVALID_TYPE', 'full frame: expected payload object');
   const flags = normalizeFrameFlags(payload.flags);
   const frameId = payload.frameId === undefined ? 0 : assertU32(payload.frameId, 'frameId');
@@ -1570,6 +1677,10 @@ export function normalizeFullPayload(payload = {}) {
 }
 
 export function encodeFullFrameFromState(state, header = {}) {
+  return guardedPublic('encodeFullFrameFromState', () => encodeFullFrameFromStateImpl(state, header));
+}
+
+function encodeFullFrameFromStateImpl(state, header = {}) {
   if (header == null || typeof header !== 'object') fail('INVALID_TYPE', 'encodeFullFrameFromState: expected header object');
   if (!isPlainObject(state) || !Array.isArray(state.roots) || !(state.styles instanceof Map)
     || !(state.texts instanceof Map) || !(state.nodes instanceof Map)) {
@@ -1599,6 +1710,10 @@ export function encodeFullFrameFromState(state, header = {}) {
 }
 
 export function compileFullFrame(payload = {}) {
+  return guardedPublic('compileFullFrame', () => compileFullFrameImpl(payload));
+}
+
+function compileFullFrameImpl(payload = {}) {
   const normalized = normalizeFullPayload(payload);
   const bytes = encodeFullFrameFromState(normalized.state, {
     frameId: normalized.frameId,
@@ -1617,10 +1732,18 @@ export function compileFullFrame(payload = {}) {
 }
 
 export function buildFullFrame(payload = {}) {
+  return guardedPublic('buildFullFrame', () => buildFullFrameImpl(payload));
+}
+
+function buildFullFrameImpl(payload = {}) {
   return compileFullFrame(payload).bytes;
 }
 
 export function normalizeDeltaOp(input, index = 0) {
+  return guardedPublic('normalizeDeltaOp', () => normalizeDeltaOpImpl(input, index));
+}
+
+function normalizeDeltaOpImpl(input, index = 0) {
   const path = `ops[${safeErrorText(index)}]`;
   if (!isPlainObject(input)) fail('INVALID_TYPE', `${path}: expected delta op object`);
   const rawCode = pick(input, ['op', 'opcode', 'type']);
@@ -1739,6 +1862,10 @@ function deltaOpRank(op) {
 }
 
 export function normalizeDeltaOps(rawOps, options = {}) {
+  return guardedPublic('normalizeDeltaOps', () => normalizeDeltaOpsImpl(rawOps, options));
+}
+
+function normalizeDeltaOpsImpl(rawOps, options = {}) {
   if (!Array.isArray(rawOps)) fail('INVALID_TYPE', 'delta frame: ops must be an array');
   const ops = new Array(rawOps.length);
   for (let index = 0; index < rawOps.length; index += 1) {
@@ -1868,6 +1995,10 @@ function writeDeltaOp(w, op) {
 }
 
 export function compileDeltaFrame(payload = {}) {
+  return guardedPublic('compileDeltaFrame', () => compileDeltaFrameImpl(payload));
+}
+
+function compileDeltaFrameImpl(payload = {}) {
   if (!isPlainObject(payload)) fail('INVALID_TYPE', 'delta frame: expected payload object');
   const flags = normalizeFrameFlags(payload.flags);
   const frameId = payload.frameId === undefined ? 0 : assertU32(payload.frameId, 'frameId');
@@ -1886,10 +2017,18 @@ export function compileDeltaFrame(payload = {}) {
 }
 
 export function buildDeltaFrame(payload = {}) {
+  return guardedPublic('buildDeltaFrame', () => buildDeltaFrameImpl(payload));
+}
+
+function buildDeltaFrameImpl(payload = {}) {
   return compileDeltaFrame(payload).bytes;
 }
 
 export function buildDeltaInsertTemplate(payload = {}) {
+  return guardedPublic('buildDeltaInsertTemplate', () => buildDeltaInsertTemplateImpl(payload));
+}
+
+function buildDeltaInsertTemplateImpl(payload = {}) {
   if (!isPlainObject(payload)) fail('INVALID_TYPE', 'buildDeltaInsertTemplate: expected payload object');
   if (!Array.isArray(payload.nodes)) fail('INVALID_TYPE', 'buildDeltaInsertTemplate: nodes must be an array');
   const flags = normalizeFrameFlags(payload.flags);
