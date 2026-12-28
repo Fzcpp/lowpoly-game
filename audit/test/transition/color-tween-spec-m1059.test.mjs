@@ -247,6 +247,26 @@ test('M1059 named colors (all 148 CSS named colors), transparent, and currentCol
   assert.throws(() => parseCssColor('currentColor', ''), RangeError);
   assert.throws(() => parseCssColor('currentColor', 'currentColor'), RangeError);
 
+  // Object-form currentColor context wrappers must hit the same documented
+  // cyclic/depth RangeErrors as the string path, never a stack overflow.
+  const selfCyclicCtx = {};
+  selfCyclicCtx.currentColor = selfCyclicCtx;
+  assert.throws(() => parseCssColor('currentColor', selfCyclicCtx), RangeError);
+  assert.throws(() => parseCssColor('currentColor', selfCyclicCtx), /cyclic or unresolved currentColor reference/);
+  const mutualA = {};
+  const mutualB = { color: mutualA };
+  mutualA.currentColorRaw = mutualB;
+  assert.throws(() => parseCssColor('currentColor', mutualA), /cyclic or unresolved currentColor reference/);
+  assert.deepEqual(
+    parseCssColor('currentcolor', { currentColor: { color: { currentColorRaw: 'blue' } } }),
+    [0, 0, 1, 1],
+    'shallow object-form wrapper chain still resolves',
+  );
+  let deepCtx = 'red';
+  for (let i = 0; i < 20000; i += 1) deepCtx = { currentColor: deepCtx };
+  assert.throws(() => parseCssColor('currentColor', deepCtx), RangeError);
+  assert.throws(() => parseCssColor('currentColor', deepCtx), /currentColor resolution depth exceeded/);
+
   // Out-of-scope CSS keywords and malformed strings are rejected.
   for (const bad of [
     '', '   ', 'none', 'inherit', 'initial', 'unset', 'not-a-color', 'darkblurple',

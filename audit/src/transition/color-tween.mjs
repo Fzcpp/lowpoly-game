@@ -201,14 +201,23 @@ function colorComponentFromRgbaLike(input, label) {
 }
 
 function resolveCurrentColor(currentColor, label, seen) {
+  // Unwrap object-form context wrappers iteratively (not recursively) so cyclic
+  // or arbitrarily deep `{ currentColor: ... }` chains hit the same documented
+  // depth/cycle RangeErrors as the string path instead of overflowing the stack.
+  while (isPlainObjectLike(currentColor) && !('r' in currentColor) && !('g' in currentColor) && !('b' in currentColor)
+    && ('currentColor' in currentColor || 'currentColorRaw' in currentColor || 'color' in currentColor)) {
+    if (seen.has(currentColor)) {
+      throw new RangeError(`${label}: cyclic or unresolved currentColor reference`);
+    }
+    if (seen.size >= CSS_CURRENT_COLOR_MAX_DEPTH) {
+      throw new RangeError(`${label}: currentColor resolution depth exceeded`);
+    }
+    seen.add(currentColor);
+    currentColor = currentColor.currentColor !== undefined ? currentColor.currentColor
+      : (currentColor.currentColorRaw !== undefined ? currentColor.currentColorRaw : currentColor.color);
+  }
   if (currentColor === undefined || currentColor === null) {
     throw new RangeError(`${label}: currentColor requires a currentColor context value`);
-  }
-  if (isPlainObjectLike(currentColor) && !('r' in currentColor) && !('g' in currentColor) && !('b' in currentColor)
-    && ('currentColor' in currentColor || 'currentColorRaw' in currentColor || 'color' in currentColor)) {
-    const inner = currentColor.currentColor !== undefined ? currentColor.currentColor
-      : (currentColor.currentColorRaw !== undefined ? currentColor.currentColorRaw : currentColor.color);
-    return resolveCurrentColor(inner, label, seen);
   }
   if (typeof currentColor === 'string') {
     const t = stripCssComments(currentColor.replace(/\r\n?/g, '\n')).trim();
