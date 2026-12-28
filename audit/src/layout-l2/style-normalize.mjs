@@ -522,7 +522,21 @@ export function buildTextBundle(input = {}, options = {}) {
   const tm = ownMetrics || est.textMetrics;
   if (width === undefined) width = est.width;
   const inline = [textEntryFromMetrics(text, 0, width, advances || est.advances, tm, fontMetrics)];
-  const fallbackTextMetrics = { ...est.textMetrics, width: finiteF32(width) ?? est.width };
+  // Missing fields on a partial ownMetrics resolve against the sanitized
+  // caller fontMetrics (mirroring the mixed-inline computed fallback), not
+  // the estimate — otherwise single-text and mixed-inline disagree, and the
+  // top-level textMetrics diverges from the inline entry's own ascent.
+  // xHeight has no fontMetrics counterpart, so it comes from the estimate.
+  const fallbackTextMetrics = {
+    width: finiteF32(width) ?? est.width,
+    ascent: fontMetrics.ascent,
+    descent: fontMetrics.descent,
+    normalLineHeight: fontMetrics.normalLineHeight,
+    xHeight: est.textMetrics.xHeight,
+    strutAscent: fontMetrics.strutAscent,
+    lineAscent: fontMetrics.lineAscent,
+    lineBoxHeight: fontMetrics.lineBoxHeight,
+  };
   const textMetrics = sanitizeTextMetricsLike(ownMetrics, fallbackTextMetrics);
   return normalizeTextBundle({ text, inline, textMetrics, fontMetrics, metricsRev });
 }

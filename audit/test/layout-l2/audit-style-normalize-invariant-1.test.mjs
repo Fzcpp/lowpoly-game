@@ -497,6 +497,52 @@ test('M1170-R1 buildTextBundle tolerates throwing metrics getters and preserves 
   });
 });
 
+test('M1170-R2 buildTextBundle single/mixed parity for partial caller metrics', () => {
+  const fontMetrics = {
+    ascent: 7, descent: 2, strutAscent: 7, normalLineHeight: 11,
+    lineAscent: 7, lineBoxHeight: 11, primaryNormalLineHeight: 11, primaryLineAscent: 7,
+  };
+  const partialTextMetrics = { width: 99 };
+  const single = buildTextBundle({ text: 'AB', fontMetrics, textMetrics: partialTextMetrics });
+  const mixed = buildTextBundle({
+    text: 'AB',
+    inline: [{ kind: 'element', nodeId: 3 }, { text: 'AB' }],
+    fontMetrics,
+    textMetrics: partialTextMetrics,
+  });
+  // Fields missing on textMetrics resolve from the sanitized caller
+  // fontMetrics on both paths (xHeight has no fontMetrics counterpart and
+  // comes from the estimate, 8 for the default 16px font size).
+  const expected = {
+    width: 99, ascent: 7, descent: 2, normalLineHeight: 11,
+    xHeight: 8, strutAscent: 7, lineAscent: 7, lineBoxHeight: 11,
+  };
+  assert.deepEqual(single.textMetrics, expected);
+  assert.deepEqual(mixed.textMetrics, expected);
+  assert.deepEqual(single.textMetrics, mixed.textMetrics);
+  // The single-text inline entry agrees with the top-level textMetrics.
+  assert.equal(single.inline[0].ascent, single.textMetrics.ascent);
+  assert.equal(single.inline[0].descent, single.textMetrics.descent);
+  assert.equal(single.inline[0].lineBoxHeight, single.textMetrics.lineBoxHeight);
+
+  // Without own textMetrics the two paths still agree (width from the
+  // respective inline sum / estimate, fields from fontMetrics).
+  const singleNoOwn = buildTextBundle({ text: 'AB', fontMetrics });
+  const mixedNoOwn = buildTextBundle({
+    text: 'AB',
+    inline: [{ kind: 'element', nodeId: 3 }, { text: 'AB' }],
+    fontMetrics,
+  });
+  assert.deepEqual(singleNoOwn.textMetrics, mixedNoOwn.textMetrics);
+
+  // Fully-specified caller textMetrics are preserved exactly on single too.
+  const full = {
+    width: 99, ascent: 9, descent: 3, normalLineHeight: 12,
+    xHeight: 4, strutAscent: 9, lineAscent: 9, lineBoxHeight: 12,
+  };
+  assert.deepEqual(buildTextBundle({ text: 'AB', fontMetrics, textMetrics: full }).textMetrics, full);
+});
+
 test('PAINT_ONLY_STYLE_KEYS remains a frozen sorted array', () => {
   assert.ok(Object.isFrozen(PAINT_ONLY_STYLE_KEYS));
   assert.deepEqual([...PAINT_ONLY_STYLE_KEYS], [...PAINT_ONLY_STYLE_KEYS].sort());
