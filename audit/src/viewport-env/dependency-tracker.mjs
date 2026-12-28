@@ -1328,36 +1328,49 @@ export class EnvDependencyRegistry {
         syncPatch = null;
       }
     }
+    // Bind is atomic w.r.t. the scheduler/binding pair: the scheduler is
+    // assigned before the sync so sync forwarding reaches it, and any
+    // failure below restores the previous pair before rethrowing. (The
+    // sync's env commit itself follows applyEnvChange semantics.)
+    const previousScheduler = this.scheduler;
+    const previousBinding = this.schedulerBinding;
     this.scheduler = scheduler;
-    for (const info of this.instances.values()) {
-      this._applyInstanceDependenciesToScheduler(info);
-    }
-    if (shouldSync && syncPatch) {
-      this.applyEnvChange(syncPatch, { schedulerOptions: { invalidateAll: false } });
-    }
+    try {
+      for (const info of this.instances.values()) {
+        this._applyInstanceDependenciesToScheduler(info);
+      }
+      if (shouldSync && syncPatch) {
+        this.applyEnvChange(syncPatch, { schedulerOptions: { invalidateAll: false } });
+      }
 
-    const binding = {
-      scheduler,
-      registry: this,
-      applyEnvChange: (partial, callOpts) => this.applyEnvChange(partial, callOpts),
-      setViewport: (w, h, rootPx, callOpts) => {
-        if (w !== null && (typeof w === 'object' || typeof w === 'function')) return this.applyEnvChange(w, h || {});
-        if (typeof w === 'symbol' || typeof w === 'bigint') {
-          throw new TypeError('applyEnvChange: expected an object patch');
-        }
-        const partial = { width: w, height: h };
-        if (rootPx !== undefined) partial.rootPx = rootPx;
-        return this.applyEnvChange(partial, callOpts || {});
-      },
-      setRootPx: (px) => this.setRootPx(px),
-      getActions: () => (this.lastResult ? this.lastResult.actions.slice() : []),
-      suggestActions: () => (this.lastResult ? this.lastResult.actions.slice() : []),
-      unbind: () => {
-        if (this.scheduler === scheduler) this.scheduler = null;
-      },
-    };
-    this.schedulerBinding = binding;
-    return binding;
+      const binding = {
+        scheduler,
+        registry: this,
+        applyEnvChange: (partial, callOpts) => this.applyEnvChange(partial, callOpts),
+        setViewport: (w, h, rootPx, callOpts) => {
+          if (w !== null && (typeof w === 'object' || typeof w === 'function')) return this.applyEnvChange(w, h || {});
+          if (typeof w === 'symbol' || typeof w === 'bigint') {
+            throw new TypeError('applyEnvChange: expected an object patch');
+          }
+          const partial = { width: w, height: h };
+          if (rootPx !== undefined) partial.rootPx = rootPx;
+          return this.applyEnvChange(partial, callOpts || {});
+        },
+        setRootPx: (px) => this.setRootPx(px),
+        getActions: () => (this.lastResult ? this.lastResult.actions.slice() : []),
+        suggestActions: () => (this.lastResult ? this.lastResult.actions.slice() : []),
+        unbind: () => {
+          if (this.scheduler === scheduler) this.scheduler = null;
+          if (this.schedulerBinding === binding) this.schedulerBinding = null;
+        },
+      };
+      this.schedulerBinding = binding;
+      return binding;
+    } catch (error) {
+      this.scheduler = previousScheduler;
+      this.schedulerBinding = previousBinding;
+      throw error;
+    }
   }
 
   getActions() {

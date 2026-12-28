@@ -492,3 +492,99 @@ test('M1146 valid-behavior anchors: normal register/apply/instance/scheduler flo
   // DependencyTracker alias still exported and identical.
   assert.equal(DependencyTracker, EnvDependencyRegistry);
 });
+
+test('M1146-R2 bindLayoutScheduler: invalid sync viewport (BigInt width) throws TypeError and leaves scheduler/binding null', () => {
+  const reg = newRegistry();
+  reg.registerTemplate('tpl-w', { mediaQueries: ['(min-width: 600px)'] });
+  const sched = {
+    viewport: { width: 10n, height: 600, dpr: 1, rootPx: 16, initialized: true },
+    setViewport() { return { changed: false }; },
+  };
+  assertTypeError(() => reg.bindLayoutScheduler(sched));
+  assert.equal(reg.scheduler, null, 'failed sync leaves scheduler unassigned');
+  assert.equal(reg.schedulerBinding, null, 'failed sync leaves binding unassigned');
+  assert.equal(reg.envState.width, 800, 'invalid sync patch rolled back by applyEnvChange');
+  // A later valid bind still succeeds (rollback leaves no poisoned state).
+  const good = {
+    viewport: { width: 800, height: 600, dpr: 1, rootPx: 16, initialized: true },
+    setViewport() { return { changed: false }; },
+  };
+  const binding = reg.bindLayoutScheduler(good);
+  assert.equal(reg.scheduler, good);
+  assert.equal(reg.schedulerBinding, binding);
+});
+
+test('M1146-R2 bindLayoutScheduler: scheduler.setViewport throwing during sync restores scheduler/binding to null', () => {
+  const reg = newRegistry();
+  reg.registerTemplate('tpl-w', { mediaQueries: ['(min-width: 600px)'] });
+  reg.registerInstance('i-w', { templateId: 'tpl-w' });
+  const sched = {
+    viewport: { width: 900, height: 600, dpr: 1, rootPx: 16, initialized: true },
+    setViewport() { throw new Error('sched sync boom'); },
+  };
+  assert.throws(() => reg.bindLayoutScheduler(sched), /sched sync boom/);
+  assert.equal(reg.scheduler, null, 'failed sync leaves scheduler unassigned');
+  assert.equal(reg.schedulerBinding, null, 'failed sync leaves binding unassigned');
+  // Env commit precedes scheduler forwarding in applyEnvChange; the bind
+  // rollback covers the scheduler/binding pointers, not the env commit.
+  assert.equal(reg.envState.width, 900);
+  assert.equal(reg.lastResult, null, 'lastResult not yet assigned when forwarding throws');
+});
+
+test('M1146-R2 bindLayoutScheduler: onEnvChange throwing during sync surfaces TypeError with cause and restores null pointers', () => {
+  const reg = new EnvDependencyRegistry({
+    envState: { width: 800, height: 600, rootPx: 16 },
+    onEnvChange() { throw new Error('listener boom'); },
+  });
+  reg.registerTemplate('tpl-w', { mediaQueries: ['(min-width: 600px)'] });
+  const sched = {
+    viewport: { width: 900, height: 600, dpr: 1, rootPx: 16, initialized: true },
+    setViewport() { return { changed: false }; },
+  };
+  let caught = null;
+  try {
+    reg.bindLayoutScheduler(sched);
+  } catch (err) {
+    caught = err;
+  }
+  assert.ok(caught instanceof TypeError, `expected TypeError, got ${caught?.constructor?.name}`);
+  assert.equal(caught.cause?.message, 'listener boom');
+  assert.equal(reg.scheduler, null, 'failed sync leaves scheduler unassigned');
+  assert.equal(reg.schedulerBinding, null, 'failed sync leaves binding unassigned');
+  assert.equal(reg.envState.width, 900, 'env change committed before onEnvChange fired');
+  assert.ok(reg.lastResult && (reg.lastResult.changedEnvBits & ENV_W));
+});
+
+test('M1146-R2 bindLayoutScheduler: failed rebind restores the previous scheduler/binding pair', () => {
+  const reg = newRegistry();
+  reg.registerTemplate('tpl-w', { mediaQueries: ['(min-width: 600px)'] });
+  const schedA = {
+    viewport: { width: 800, height: 600, dpr: 1, rootPx: 16, initialized: true },
+    setViewport() { return { changed: false }; },
+  };
+  const bindingA = reg.bindLayoutScheduler(schedA);
+  assert.equal(reg.scheduler, schedA);
+  assert.equal(reg.schedulerBinding, bindingA);
+  const schedB = {
+    viewport: { width: 10n, height: 600, dpr: 1, rootPx: 16, initialized: true },
+    setViewport() { return { changed: false }; },
+  };
+  assertTypeError(() => reg.bindLayoutScheduler(schedB));
+  assert.equal(reg.scheduler, schedA, 'failed rebind restores previous scheduler');
+  assert.equal(reg.schedulerBinding, bindingA, 'failed rebind restores previous binding');
+});
+
+test('M1146-R2 bindLayoutScheduler unbind clears both scheduler and schedulerBinding', () => {
+  const reg = newRegistry();
+  reg.registerTemplate('tpl-w', { mediaQueries: ['(min-width: 600px)'] });
+  const sched = {
+    viewport: { width: 800, height: 600, dpr: 1, rootPx: 16, initialized: true },
+    setViewport() { return { changed: false }; },
+  };
+  const binding = reg.bindLayoutScheduler(sched);
+  assert.equal(reg.scheduler, sched);
+  assert.equal(reg.schedulerBinding, binding);
+  binding.unbind();
+  assert.equal(reg.scheduler, null);
+  assert.equal(reg.schedulerBinding, null, 'unbind does not leave a stale binding behind');
+});
