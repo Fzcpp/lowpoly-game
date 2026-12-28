@@ -1,0 +1,426 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+import { RENDER_KIND } from '../../src/air-contracts/index.mjs';
+import { buildRenderPlan } from '../../src/air-runtime/render-plan.mjs';
+import { scanRenderPlanAnomalies } from '../../src/air-runtime/render-anomaly-probe.mjs';
+
+function glyphItem({ nodeId, text, rect, color = [0, 0, 0, 1], opacity = 1, ...extra } = {}) {
+  const item = {
+    kind: RENDER_KIND.GLYPH,
+    role: 'glyph',
+    rect: rect.slice(),
+    radius: [0, 0, 0, 0],
+    color: color.slice(),
+    borderColor: [0, 0, 0, 0],
+    borderWidth: 0,
+    matrix: [1, 0, 0, 1, 0, 0],
+    clipRect: null,
+    textureRef: 0,
+    texOrAtlasPage: 0,
+    glyphUvs: [0, 0, 1, 1],
+    uvRect: null,
+    auxHandle: -1,
+    flags: 0,
+    opacity,
+    extra: [0, 0, 0, 0],
+    fontSize: 16,
+    letterSpacing: 0,
+  };
+  if (nodeId !== undefined) item.nodeId = nodeId;
+  if (text !== undefined) item.text = text;
+  return Object.assign(item, extra);
+}
+
+function boxItem({ nodeId, rect, text, role = 'background', color = [0, 0, 0, 1], opacity = 1, placeholder, ...extra } = {}) {
+  const item = {
+    kind: RENDER_KIND.BOX,
+    role,
+    rect: rect.slice(),
+    radius: [0, 0, 0, 0],
+    color: color.slice(),
+    borderColor: [0, 0, 0, 0],
+    borderWidth: 0,
+    matrix: [1, 0, 0, 1, 0, 0],
+    clipRect: null,
+    textureRef: null,
+    texOrAtlasPage: 0,
+    glyphUvs: null,
+    uvRect: null,
+    auxHandle: -1,
+    flags: 0,
+    opacity,
+    extra: [0, 0, 0, 0],
+  };
+  if (nodeId !== undefined) item.nodeId = nodeId;
+  if (text !== undefined) item.text = text;
+  if (placeholder !== undefined) item.placeholder = placeholder;
+  return Object.assign(item, extra);
+}
+
+// One run of `text` as consecutive glyph items laid side by side from (x, y).
+function glyphRun({ nodeId, text, x, y, glyphW = 10, glyphH = 16, color, opacity, stride, ...rest } = {}) {
+  const step = stride !== undefined ? stride : glyphW;
+  const chars = Array.from(text);
+  return chars.map((_, i) => glyphItem({
+    nodeId,
+    text,
+    rect: [x + i * step, y, glyphW, glyphH],
+    color,
+    opacity,
+    ...rest,
+  }));
+}
+
+function planOf(items, extra = {}) {
+  return { items, itemCount: items.length, boxes: [], textRuns: [], images: [], ...extra };
+}
+
+function codesOf(result) {
+  return result.anomalies.map((a) => a.code);
+}
+
+function findByCode(result, code) {
+  return result.anomalies.filter((a) => a.code === code);
+}
+
+// Minimal real-builder scene: root > divA > textA, divB > textB, with
+// test-local style/layout stubs (no shared fixtures).
+function buildRealPlan({ aText = 'Hi', bText = 'Yo', aRect = [12, 12, 20, 16], bRect = [60, 12, 20, 16] } = {}) {
+  const textA = { nodeType: 3, nodeId: 10, textContent: aText };
+  const textB = { nodeType: 3, nodeId: 20, textContent: bText };
+  const divA = { nodeId: 2, tagName: 'DIV', childNodes: [textA] };
+  const divB = { nodeId: 3, tagName: 'DIV', childNodes: [textB] };
+  const root = { nodeId: 1, tagName: 'DIV', childNodes: [divA, divB] };
+  const rects = new Map([
+    [root, { x: 0, y: 0, width: 200, height: 120 }],
+    [divA, { x: 10, y: 10, width: 60, height: 20 }],
+    [divB, { x: 10, y: 40, width: 60, height: 20 }],
+    [textA, { x: aRect[0], y: aRect[1], width: aRect[2], height: aRect[3] }],
+    [textB, { x: bRect[0], y: bRect[1], width: bRect[2], height: bRect[3] }],
+  ]);
+  const styles = new Map([
+    [root, { bgColor: [1, 1, 1, 1] }],
+    [divA, { bgColor: [0, 0, 1, 1], color: [1, 1, 0, 1] }],
+    [divB, { bgColor: [0, 0.5, 0, 1], color: [0, 0, 0, 1] }],
+  ]);
+  const runFor = (rect, text) => ({
+    runs: [{
+      text,
+      rect,
+      glyphs: [
+        { rect: [rect[0], rect[1], rect[2] / 2, rect[3]], uvs: [0, 0, 0.5, 1], textureRef: 3 },
+        { rect: [rect[0] + rect[2] / 2, rect[1], rect[2] / 2, rect[3]], uvs: [0.5, 0, 1, 1], textureRef: 3 },
+      ],
+    }],
+  });
+  return buildRenderPlan({
+    root,
+    styleOf: (node) => styles.get(node) || null,
+    layoutOf: (node) => rects.get(node) || null,
+    textRunsProvider: (node) => {
+      if (node === textA) return runFor(aRect, aText);
+      if (node === textB) return runFor(bRect, bText);
+      return null;
+    },
+    viewport: { width: 200, height: 120 },
+  });
+}
+
+test('clean menu plan -> ok:true with no anomalies', () => {
+  const items = [
+    boxItem({ nodeId: 1, rect: [0, 0, 200, 120], color: [0.1, 0.1, 0.2, 1] }),
+    ...glyphRun({ nodeId: 10, text: '开始游戏', x: 20, y: 20 }),
+    ...glyphRun({ nodeId: 11, text: '设置', x: 20, y: 50 }),
+    ...glyphRun({ nodeId: 12, text: '帮助', x: 120, y: 50 }),
+  ];
+  const result = scanRenderPlanAnomalies(planOf(items));
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.anomalies, []);
+});
+
+test('real buildRenderPlan clean sample -> ok:true', () => {
+  const plan = buildRealPlan({});
+  assert.ok(plan.items.some((i) => i.kind === RENDER_KIND.GLYPH), 'sample must contain glyphs');
+  const result = scanRenderPlanAnomalies(plan);
+  assert.equal(result.ok, true, JSON.stringify(result.anomalies));
+  assert.deepEqual(result.anomalies, []);
+});
+
+test('legit multi-glyph line from one owner does not self-overlap (clustering)', () => {
+  // Italic/kern overhang: neighbouring glyph rects overlap by half the smaller
+  // glyph area. A naive per-glyph pair scan would flag its own run; clustered
+  // line boxes from a single owner must not.
+  const items = glyphRun({ nodeId: 10, text: 'HELLO', x: 10, y: 10, glyphW: 20, glyphH: 16, stride: 10 });
+  const result = scanRenderPlanAnomalies(planOf(items));
+  assert.equal(result.ok, true, JSON.stringify(result.anomalies));
+});
+
+test('two runs from the same owner painted over each other -> no TEXT_OVERLAP', () => {
+  const items = [
+    ...glyphRun({ nodeId: 10, text: 'ABCD', x: 10, y: 10 }),
+    ...glyphRun({ nodeId: 10, text: 'WXYZ', x: 10, y: 10 }),
+  ];
+  const result = scanRenderPlanAnomalies(planOf(items));
+  assert.equal(findByCode(result, 'TEXT_OVERLAP').length, 0, JSON.stringify(result.anomalies));
+});
+
+test('overlapping label/value boxes from different owners -> TEXT_OVERLAP', () => {
+  // Two 20px-wide label lines at [10..30] and [25..45]: intersection
+  // 5x16 of a 20x16 min area = 0.25 — below the default 0.35 threshold,
+  // so widen the second run to start at 20 for a 10x16 intersection (0.5).
+  const items = [
+    ...glyphRun({ nodeId: 20, text: '卡组', x: 10, y: 10, glyphW: 10 }),
+    ...glyphRun({ nodeId: 21, text: '8张', x: 20, y: 10, glyphW: 10 }),
+  ];
+  const result = scanRenderPlanAnomalies(planOf(items));
+  assert.equal(result.ok, false);
+  const overlaps = findByCode(result, 'TEXT_OVERLAP');
+  assert.equal(overlaps.length, 1, JSON.stringify(result.anomalies));
+  assert.deepEqual([...overlaps[0].indices].sort((a, b) => a - b), [0, 1, 2, 3]);
+  assert.equal(typeof overlaps[0].detail, 'string');
+  assert.ok(overlaps[0].detail.length > 0);
+});
+
+test('overlap at or below the default ratio threshold -> no TEXT_OVERLAP', () => {
+  // Intersection 4x16, min area 20x16 -> ratio 0.2 <= 0.35.
+  const items = [
+    ...glyphRun({ nodeId: 20, text: '卡组', x: 10, y: 10 }),
+    ...glyphRun({ nodeId: 21, text: '8张', x: 26, y: 10 }),
+  ];
+  const result = scanRenderPlanAnomalies(planOf(items));
+  assert.equal(findByCode(result, 'TEXT_OVERLAP').length, 0, JSON.stringify(result.anomalies));
+});
+
+test('custom overlap threshold option is honored', () => {
+  const items = [
+    ...glyphRun({ nodeId: 20, text: '卡组', x: 10, y: 10 }),
+    ...glyphRun({ nodeId: 21, text: '8张', x: 10, y: 10 }),
+  ];
+  const strict = scanRenderPlanAnomalies(planOf(items), { overlapRatioThreshold: 1 });
+  assert.equal(findByCode(strict, 'TEXT_OVERLAP').length, 0);
+  const loose = scanRenderPlanAnomalies(planOf(items), { overlapRatioThreshold: 0.1 });
+  assert.equal(findByCode(loose, 'TEXT_OVERLAP').length, 1);
+});
+
+test('near-transparent text over visible text -> no TEXT_OVERLAP (alpha gate)', () => {
+  const byColor = [
+    ...glyphRun({ nodeId: 20, text: '卡组', x: 10, y: 10 }),
+    ...glyphRun({ nodeId: 21, text: '8张', x: 10, y: 10, color: [0, 0, 0, 0.1] }),
+  ];
+  assert.equal(findByCode(scanRenderPlanAnomalies(planOf(byColor)), 'TEXT_OVERLAP').length, 0);
+
+  const byOpacity = [
+    ...glyphRun({ nodeId: 20, text: '卡组', x: 10, y: 10 }),
+    ...glyphRun({ nodeId: 21, text: '8张', x: 10, y: 10, opacity: 0.1 }),
+  ];
+  assert.equal(findByCode(scanRenderPlanAnomalies(planOf(byOpacity)), 'TEXT_OVERLAP').length, 0);
+});
+
+test('parent metadata suppresses overlap between parent and child owners', () => {
+  const items = [
+    ...glyphRun({ nodeId: 31, text: '父级', x: 10, y: 10 }),
+    ...glyphRun({ nodeId: 30, text: '子级', x: 10, y: 10, parentId: 31 }),
+  ];
+  const result = scanRenderPlanAnomalies(planOf(items));
+  assert.equal(findByCode(result, 'TEXT_OVERLAP').length, 0, JSON.stringify(result.anomalies));
+
+  const viaOption = [
+    ...glyphRun({ nodeId: 31, text: '父级', x: 10, y: 10 }),
+    ...glyphRun({ nodeId: 30, text: '子级', x: 10, y: 10 }),
+  ];
+  const withMap = scanRenderPlanAnomalies(planOf(viaOption), { parentOf: new Map([[30, 31]]) });
+  assert.equal(findByCode(withMap, 'TEXT_OVERLAP').length, 0, JSON.stringify(withMap.anomalies));
+});
+
+test('missing owner metadata falls back to the spatial heuristic', () => {
+  const items = [
+    ...glyphRun({ text: '卡组', x: 10, y: 10 }),
+    ...glyphRun({ text: '8张', x: 10, y: 10 }),
+  ];
+  const result = scanRenderPlanAnomalies(planOf(items));
+  assert.equal(findByCode(result, 'TEXT_OVERLAP').length, 1, JSON.stringify(result.anomalies));
+});
+
+test('placeholder pseudo-content boxes from different owners -> TEXT_OVERLAP', () => {
+  const items = [
+    boxItem({ nodeId: 40, rect: [10, 10, 80, 20], text: '标签', role: 'pseudo-content', placeholder: true }),
+    boxItem({ nodeId: 41, rect: [20, 10, 80, 20], text: '数值', role: 'pseudo-content', placeholder: true }),
+  ];
+  const result = scanRenderPlanAnomalies(planOf(items));
+  const overlaps = findByCode(result, 'TEXT_OVERLAP');
+  assert.equal(overlaps.length, 1, JSON.stringify(result.anomalies));
+  assert.deepEqual([...overlaps[0].indices].sort((a, b) => a - b), [0, 1]);
+});
+
+test('3 stacked identical labels -> DUPLICATE_TEXT', () => {
+  const items = [
+    ...glyphRun({ nodeId: 50, text: '当前卡组', x: 10, y: 10 }),
+    ...glyphRun({ nodeId: 51, text: '当前卡组', x: 10, y: 10 }),
+    ...glyphRun({ nodeId: 52, text: '当前卡组', x: 10, y: 10 }),
+  ];
+  const result = scanRenderPlanAnomalies(planOf(items));
+  const dups = findByCode(result, 'DUPLICATE_TEXT');
+  assert.equal(dups.length, 1, JSON.stringify(result.anomalies));
+  assert.deepEqual(
+    [...dups[0].indices].sort((a, b) => a - b),
+    [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
+  );
+});
+
+test('duplicate detection normalizes whitespace and case', () => {
+  const items = [
+    boxItem({ nodeId: 60, rect: [10, 10, 60, 16], text: 'Deck' }),
+    boxItem({ nodeId: 61, rect: [10, 10, 60, 16], text: '  deck ' }),
+    boxItem({ nodeId: 62, rect: [10, 10, 60, 16], text: 'DECK' }),
+  ];
+  const result = scanRenderPlanAnomalies(planOf(items));
+  assert.equal(findByCode(result, 'DUPLICATE_TEXT').length, 1, JSON.stringify(result.anomalies));
+});
+
+test('only two copies at the same spot -> no DUPLICATE_TEXT', () => {
+  const items = [
+    ...glyphRun({ nodeId: 50, text: '当前卡组', x: 10, y: 10 }),
+    ...glyphRun({ nodeId: 50, text: '当前卡组', x: 10, y: 10 }),
+  ];
+  const result = scanRenderPlanAnomalies(planOf(items));
+  assert.equal(findByCode(result, 'DUPLICATE_TEXT').length, 0, JSON.stringify(result.anomalies));
+});
+
+test('legit list rows with the same text at distinct y positions -> ok', () => {
+  const items = [
+    ...glyphRun({ nodeId: 70, text: '项目一', x: 10, y: 10 }),
+    ...glyphRun({ nodeId: 70, text: '项目一', x: 10, y: 50 }),
+    ...glyphRun({ nodeId: 70, text: '项目一', x: 10, y: 90 }),
+  ];
+  const result = scanRenderPlanAnomalies(planOf(items));
+  assert.equal(result.ok, true, JSON.stringify(result.anomalies));
+});
+
+test('NaN in rect x -> NON_FINITE_GEOMETRY for that item only', () => {
+  const items = [
+    boxItem({ nodeId: 1, rect: [0, 0, 100, 80] }),
+    glyphItem({ nodeId: 10, text: '坏', rect: [Number.NaN, 10, 10, 16] }),
+    ...glyphRun({ nodeId: 11, text: '好', x: 50, y: 10 }),
+  ];
+  const result = scanRenderPlanAnomalies(planOf(items));
+  const bad = findByCode(result, 'NON_FINITE_GEOMETRY');
+  assert.equal(bad.length, 1, JSON.stringify(result.anomalies));
+  assert.deepEqual(bad[0].indices, [1]);
+});
+
+test('Infinity in matrix -> NON_FINITE_GEOMETRY', () => {
+  const items = [
+    glyphItem({ nodeId: 10, text: '坏', rect: [10, 10, 10, 16], matrix: [1, 0, 0, 1, Number.POSITIVE_INFINITY, 0] }),
+  ];
+  const result = scanRenderPlanAnomalies(planOf(items));
+  const bad = findByCode(result, 'NON_FINITE_GEOMETRY');
+  assert.equal(bad.length, 1, JSON.stringify(result.anomalies));
+  assert.deepEqual(bad[0].indices, [0]);
+});
+
+test('visible zero-size paint -> ZERO_SIZE_PAINT; invisible zero-size is ignored', () => {
+  const items = [
+    boxItem({ nodeId: 1, rect: [10, 10, 0, 20] }),
+    glyphItem({ nodeId: 10, text: '空', rect: [30, 10, 10, 0] }),
+    boxItem({ nodeId: 2, rect: [50, 10, 0, 20], color: [0, 0, 0, 0] }),
+  ];
+  const result = scanRenderPlanAnomalies(planOf(items));
+  const zero = findByCode(result, 'ZERO_SIZE_PAINT');
+  assert.deepEqual(zero.flatMap((a) => a.indices).sort((x, y) => x - y), [0, 1], JSON.stringify(result.anomalies));
+});
+
+test('malformed plans never throw and return the result shape', () => {
+  const inputs = [
+    null,
+    undefined,
+    42,
+    'plan',
+    {},
+    { items: null },
+    { items: 'nope' },
+    { items: [null, undefined, 42, 'x', {}, [], { rect: 'bad', kind: 'GLYPH', text: 'x' }] },
+    [],
+  ];
+  for (const input of inputs) {
+    let result;
+    assert.doesNotThrow(() => { result = scanRenderPlanAnomalies(input); }, `input: ${String(input)}`);
+    assert.equal(typeof result.ok, 'boolean');
+    assert.ok(Array.isArray(result.anomalies));
+    assert.equal(result.ok, result.anomalies.length === 0);
+  }
+  assert.deepEqual(scanRenderPlanAnomalies(null), { ok: true, anomalies: [] });
+});
+
+test('malformed options fall back to defaults without throwing', () => {
+  const items = [
+    ...glyphRun({ nodeId: 20, text: '卡组', x: 10, y: 10 }),
+    ...glyphRun({ nodeId: 21, text: '8张', x: 10, y: 10 }),
+  ];
+  for (const options of [null, undefined, 42, { overlapRatioThreshold: Number.NaN }, { minAlpha: 'x' }]) {
+    const result = scanRenderPlanAnomalies(planOf(items), options);
+    assert.equal(findByCode(result, 'TEXT_OVERLAP').length, 1, `options: ${JSON.stringify(options)}`);
+  }
+});
+
+test('scanner is pure: it does not mutate the plan', () => {
+  const items = [
+    ...glyphRun({ nodeId: 20, text: '卡组', x: 10, y: 10 }),
+    ...glyphRun({ nodeId: 21, text: '8张', x: 10, y: 10 }),
+  ];
+  const plan = planOf(items);
+  for (const item of plan.items) Object.freeze(item);
+  Object.freeze(plan.items);
+  Object.freeze(plan);
+  const before = JSON.stringify(plan);
+  const result = scanRenderPlanAnomalies(plan);
+  assert.equal(findByCode(result, 'TEXT_OVERLAP').length, 1);
+  assert.equal(JSON.stringify(plan), before);
+});
+
+test('real buildRenderPlan overlapping glyphs from different owners -> TEXT_OVERLAP', () => {
+  const plan = buildRealPlan({ aRect: [12, 12, 40, 16], bRect: [20, 12, 40, 16] });
+  const result = scanRenderPlanAnomalies(plan);
+  const overlaps = findByCode(result, 'TEXT_OVERLAP');
+  assert.equal(overlaps.length, 1, JSON.stringify(result.anomalies));
+});
+
+test('textRuns-only plan (no glyph items) still scans overlap', () => {
+  const plan = {
+    items: [],
+    textRuns: [
+      { text: '标签', rect: [10, 10, 40, 16], glyphCount: 2, instanceIndex: 0, nodeId: 80 },
+      { text: '数值', rect: [15, 10, 40, 16], glyphCount: 2, instanceIndex: 2, nodeId: 81 },
+    ],
+  };
+  const result = scanRenderPlanAnomalies(plan);
+  assert.equal(findByCode(result, 'TEXT_OVERLAP').length, 1, JSON.stringify(result.anomalies));
+});
+
+test('non-text paint items never trigger text anomalies', () => {
+  const items = [
+    boxItem({ nodeId: 1, rect: [0, 0, 100, 100], color: [1, 0, 0, 1] }),
+    boxItem({ nodeId: 2, rect: [0, 0, 100, 100], color: [0, 1, 0, 1] }),
+    { kind: RENDER_KIND.TEXTURE_QUAD, role: 'image', nodeId: 3, rect: [0, 0, 100, 100], color: [1, 1, 1, 1], opacity: 1, matrix: [1, 0, 0, 1, 0, 0] },
+  ];
+  const result = scanRenderPlanAnomalies(planOf(items));
+  assert.equal(result.ok, true, JSON.stringify(result.anomalies));
+});
+
+test('every anomaly carries code/detail/indices and ok mirrors emptiness', () => {
+  const items = [
+    glyphItem({ nodeId: 10, text: '坏', rect: [Number.NaN, 0, 10, 10] }),
+    ...glyphRun({ nodeId: 20, text: '卡组', x: 10, y: 10 }),
+    ...glyphRun({ nodeId: 21, text: '8张', x: 10, y: 10 }),
+  ];
+  const result = scanRenderPlanAnomalies(planOf(items));
+  assert.equal(result.ok, false);
+  assert.ok(result.anomalies.length >= 2);
+  for (const anomaly of result.anomalies) {
+    assert.equal(typeof anomaly.code, 'string');
+    assert.ok(anomaly.code.length > 0);
+    assert.equal(typeof anomaly.detail, 'string');
+    assert.ok(Array.isArray(anomaly.indices));
+    assert.ok(anomaly.indices.every((i) => Number.isInteger(i) && i >= 0));
+  }
+});

@@ -1,0 +1,617 @@
+/**
+ * Pure post-plan anomaly scanner for AIR render plans.
+ *
+ * `scanRenderPlanAnomalies(plan, options = {})` inspects the `plan.items`
+ * emitted by `buildRenderPlan` (see `render-plan.mjs`; GLYPH items carry
+ * `kind: RENDER_KIND.GLYPH` = 5 with `rect: [x, y, w, h]`, `color` RGBA,
+ * `opacity`, `nodeId` and the run `text`; placeholder pseudo labels are BOX
+ * items with `text` + `placeholder: true`) and reports paint anomalies that
+ * games have shipped silently: label/value text painted on top of each
+ * other, the same background label row painted several times over itself,
+ * and non-finite or zero-size geometry handed to the GPU.
+ *
+ * Checks:
+ *   - `TEXT_OVERLAP`: line boxes (see clustering below) owned by different
+ *     nodes (or anonymous when no owner metadata exists) whose rects
+ *     intersect with `intersectionArea / min(areaA, areaB)` > threshold
+ *     (default 0.35) while both carry effective alpha > minAlpha (default
+ *     0.2). A pair declared ancestor/descendant via `parentId` /
+ *     `parentNodeId` / `ownerId` metadata on the items, or via the
+ *     `options.parentOf` map (owner id -> parent owner id), is not flagged.
+ *   - `DUPLICATE_TEXT`: the same normalized (trimmed, whitespace-collapsed,
+ *     lower-cased) non-empty string painted at >= 3 overlapping positions.
+ *     Scans line boxes and `plan.textRuns`; rows at distinct y positions are
+ *     legitimate lists and never group.
+ *   - `NON_FINITE_GEOMETRY`: NaN/Infinity in an item's `rect`, `bounds`,
+ *     `matrix` (all 6 coeffs when present), `clipRect` (only real w/h
+ *     clips; the `[0, 0, -1, 0]` no-clip sentinel is fine) or scalar
+ *     position/size carriers (`x`/`y`/`w`/`h`/`width`/`height`/`left`/`top`).
+ *     `radius`/`color`/`extra`/UV slots are shader parameters, not geometry,
+ *     and are not scanned.
+ *   - `ZERO_SIZE_PAINT`: a visible (effective alpha > 0) item with a finite
+ *     rect whose width === 0 or height === 0, where the item is a non-empty
+ *     paint (text-carrying, TEXTURE_QUAD/GLYPH or a BOX with a visible fill,
+ *     border or shadow). BACKDROP_BLUR / LAYER_QUAD composite inputs and
+ *     other transparent plumbing items are exempt.
+ *
+ * Clustering: consecutive GLYPH items (same `nodeId`, same exact run text,
+ * vertically overlapping, non-decreasing x) merge into one line box before
+ * the overlap comparison, so a legit multi-glyph line — whose neighbouring
+ * glyph rects may overhang each other under italic/kern advances — never
+ * flags itself. GLYPH items whose run text is missing each stand alone.
+ * Non-consecutive glyphs of the same run (interleaved with other paint)
+ * stay separate, matching the "consecutive" paint-order contract.
+ *
+ * Options (all optional; malformed values fall back to defaults):
+ *   - `overlapRatioThreshold` (alias `overlapThreshold`): ratio in (0, 1],
+ *     default 0.35.
+ *   - `minAlpha` (alias `alphaThreshold`): effective-alpha floor, default 0.2.
+ *     Effective alpha = `clamp01(color[3]) * clamp01(opacity)` per item;
+ *     a cluster's alpha is the max over its items.
+ *   - `duplicateMinCount`: copies needed for DUPLICATE_TEXT, default 3.
+ *   - `parentOf`: Map or plain object mapping owner id -> parent owner id,
+ *     for suppression of declared ancestor/descendant overlaps.
+ *
+ * Pure: never mutates the plan, allocates fresh result objects, and never
+ * throws — malformed plans/items simply yield fewer (or no) candidates.
+ * Returns `{ ok, anomalies }` where `ok === (anomalies.length === 0)` and
+ * every anomaly is `{ code, detail, indices }`. `indices` are positions in
+ * `plan.items` (for textRuns-sourced duplicates, the reported
+ * `instanceIndex`); empty when no item index can be attributed.
+ */
+import { RENDER_KIND } from '../air-contracts/instance-layout.mjs';
+
+export const ANOMALY_CODES = Object.freeze({
+  TEXT_OVERLAP: 'TEXT_OVERLAP',
+  DUPLICATE_TEXT: 'DUPLICATE_TEXT',
+  NON_FINITE_GEOMETRY: 'NON_FINITE_GEOMETRY',
+  ZERO_SIZE_PAINT: 'ZERO_SIZE_PAINT',
+});
+
+const DEFAULT_OVERLAP_RATIO = 0.35;
+const DEFAULT_MIN_ALPHA = 0.2;
+const DEFAULT_DUPLICATE_MIN_COUNT = 3;
+
+function clamp01(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return 1;
+  if (n < 0) return 0;
+  if (n > 1) return 1;
+  return n;
+}
+
+function readField(holder, key) {
+  try {
+    return holder !== null && holder !== undefined ? holder[key] : undefined;
+  } catch (_readError) {
+    return undefined;
+  }
+}
+
+function readFinite(holder, key) {
+  const value = readField(holder, key);
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+}
+
+function optionNumber(options, keys, fallback, { min, max }) {
+  for (const key of keys) {
+    const value = readField(options, key);
+    if (typeof value === 'number' && Number.isFinite(value) && value >= min && value <= max) {
+      return value;
+    }
+  }
+  return fallback;
+}
+
+function optionCount(options, keys, fallback) {
+  for (const key of keys) {
+    const value = readField(options, key);
+    if (typeof value === 'number' && Number.isFinite(value) && value >= 2) {
+      return Math.floor(value);
+    }
+  }
+  return fallback;
+}
+
+// Owner identity: explicit `nodeId` wins; `ownerId` only counts when it is a
+// defined non-negative id, so the -1 "no node" sentinel never groups items.
+function ownerOf(item) {
+  const candidates = [
+    readField(item, 'nodeId'),
+    readField(item, 'ownerId'),
+    readField(item, 'owner'),
+  ];
+  for (const candidate of candidates) {
+    if (typeof candidate === 'number' && Number.isFinite(candidate) && candidate >= 0) {
+      return candidate;
+    }
+    if (typeof candidate === 'string' && candidate !== '') return candidate;
+    if (candidate !== null && typeof candidate === 'object') {
+      const nested = ownerOf(candidate);
+      if (nested !== undefined) return nested;
+    }
+  }
+  return undefined;
+}
+
+function parentOfItem(item) {
+  const candidates = [
+    readField(item, 'parentId'),
+    readField(item, 'parentNodeId'),
+    readField(item, 'parentNode'),
+    readField(item, 'parent'),
+  ];
+  for (const candidate of candidates) {
+    if (typeof candidate === 'number' && Number.isFinite(candidate) && candidate >= 0) return candidate;
+    if (candidate !== null && typeof candidate === 'object') {
+      const nested = ownerOf(candidate);
+      if (nested !== undefined) return nested;
+    }
+  }
+  return undefined;
+}
+
+function resolveOptions(options) {
+  const source = options !== null && typeof options === 'object' ? options : {};
+  let parentMap = null;
+  try {
+    const provided = readField(source, 'parentOf');
+    if (provided instanceof Map) parentMap = provided;
+    else if (provided !== null && typeof provided === 'object') {
+      parentMap = new Map(Object.entries(provided));
+    }
+  } catch (_parentError) {
+    parentMap = null;
+  }
+  return {
+    overlapRatioThreshold: optionNumber(
+      source, ['overlapRatioThreshold', 'overlapThreshold'], DEFAULT_OVERLAP_RATIO, { min: 0, max: 1 },
+    ),
+    minAlpha: optionNumber(
+      source, ['minAlpha', 'alphaThreshold'], DEFAULT_MIN_ALPHA, { min: 0, max: 1 },
+    ),
+    duplicateMinCount: optionCount(source, ['duplicateMinCount'], DEFAULT_DUPLICATE_MIN_COUNT),
+    parentMap,
+  };
+}
+
+// Effective painted alpha: color alpha times accumulated opacity. A missing
+// color/opacity channel assumes 1 (buildRenderPlan always emits both; only
+// hand-built plans may omit them, and assuming opaque is the safe side for
+// an anomaly probe).
+function effectiveAlpha(item) {
+  let colorAlpha = 1;
+  try {
+    const color = readField(item, 'color');
+    if (Array.isArray(color) || ArrayBuffer.isView(color)) {
+      if (color.length >= 4 && typeof color[3] === 'number' && Number.isFinite(color[3])) {
+        colorAlpha = clamp01(color[3]);
+      }
+    } else if (color !== null && typeof color === 'object') {
+      const a = color.a !== undefined ? color.a : color.alpha;
+      if (typeof a === 'number' && Number.isFinite(a)) colorAlpha = clamp01(a);
+    }
+  } catch (_alphaError) {
+    colorAlpha = 1;
+  }
+  let opacity = 1;
+  const rawOpacity = readField(item, 'opacity');
+  if (typeof rawOpacity === 'number' && Number.isFinite(rawOpacity)) opacity = clamp01(rawOpacity);
+  return colorAlpha * opacity;
+}
+
+function rectOf(item) {
+  try {
+    for (const key of ['rect', 'bounds']) {
+      const raw = readField(item, key);
+      if (Array.isArray(raw) || ArrayBuffer.isView(raw)) {
+        if (raw.length < 4) continue;
+        const x = Number(raw[0]);
+        const y = Number(raw[1]);
+        const w = Number(raw[2]);
+        const h = Number(raw[3]);
+        if ([x, y, w, h].every(Number.isFinite)) return { x, y, w, h };
+        return null;
+      }
+      if (raw !== null && typeof raw === 'object') {
+        const x = raw.x !== undefined ? raw.x : raw.left;
+        const y = raw.y !== undefined ? raw.y : raw.top;
+        const w = raw.width !== undefined ? raw.width : raw.w;
+        const h = raw.height !== undefined ? raw.height : raw.h;
+        if ([x, y, w, h].every((n) => typeof n === 'number' && Number.isFinite(n))) {
+          return { x, y, w, h };
+        }
+        return null;
+      }
+    }
+    const x = readFinite(item, 'x');
+    const y = readFinite(item, 'y');
+    const wRaw = readField(item, 'width');
+    const hRaw = readField(item, 'height');
+    const w = typeof wRaw === 'number' && Number.isFinite(wRaw) ? wRaw : undefined;
+    const h = typeof hRaw === 'number' && Number.isFinite(hRaw) ? hRaw : undefined;
+    if (x !== undefined && y !== undefined && w !== undefined && h !== undefined) {
+      return { x, y, w, h };
+    }
+  } catch (_rectError) {
+    return null;
+  }
+  return null;
+}
+
+function isGlyphKind(kind) {
+  return kind === RENDER_KIND.GLYPH || kind === 'GLYPH' || kind === 'glyph';
+}
+
+// Text-bearing items: GLYPH quads, BOX placeholders (`text` + glyph role /
+// `placeholder: true`), and any other item that carries a `text` string.
+function textOfItem(item) {
+  const text = readField(item, 'text');
+  return typeof text === 'string' ? text : null;
+}
+
+function isTextBearing(item) {
+  const kind = readField(item, 'kind');
+  if (isGlyphKind(kind)) return true;
+  const role = readField(item, 'role');
+  if (role === 'glyph' || role === 'pseudo-content' || role === 'text') return true;
+  if (readField(item, 'placeholder') === true) return true;
+  return textOfItem(item) !== null;
+}
+
+function normalizeText(value) {
+  if (typeof value !== 'string') return '';
+  return value.trim().replace(/\s+/g, ' ').toLowerCase();
+}
+
+// Non-finite geometry carriers. `rect`/`bounds` already yielded null above
+// when non-finite, so probe the raw slots again to attribute the bad item.
+function hasNonFiniteGeometry(item) {
+  try {
+    for (const key of ['rect', 'bounds']) {
+      const raw = readField(item, key);
+      if (Array.isArray(raw) || ArrayBuffer.isView(raw)) {
+        for (let i = 0; i < raw.length && i < 4; i++) {
+          const n = Number(raw[i]);
+          if (!Number.isFinite(n)) return `item.${key}[${i}] (${String(raw[i])})`;
+        }
+      } else if (raw !== null && typeof raw === 'object') {
+        for (const sub of ['x', 'y', 'w', 'h', 'width', 'height', 'left', 'top']) {
+          const value = raw[sub];
+          if (value !== undefined && !(typeof value === 'number' && Number.isFinite(value))) {
+            return `item.${key}.${sub} (${String(value)})`;
+          }
+        }
+      }
+    }
+    const matrix = readField(item, 'matrix');
+    if (Array.isArray(matrix) || ArrayBuffer.isView(matrix)) {
+      for (let i = 0; i < matrix.length && i < 6; i++) {
+        const n = Number(matrix[i]);
+        if (!Number.isFinite(n)) return `item.matrix[${i}] (${String(matrix[i])})`;
+      }
+    } else if (matrix !== null && typeof matrix === 'object') {
+      for (const sub of ['a', 'b', 'c', 'd', 'tx', 'ty', 'e', 'f']) {
+        const value = matrix[sub];
+        if (value !== undefined && !(typeof value === 'number' && Number.isFinite(value))) {
+          return `item.matrix.${sub} (${String(value)})`;
+        }
+      }
+    }
+    const clip = readField(item, 'clipRect');
+    if (Array.isArray(clip) || ArrayBuffer.isView(clip)) {
+      // [0, 0, -1, 0] is the packRenderPlan no-clip sentinel, not an anomaly.
+      const isSentinel = clip.length >= 4
+        && Number(clip[0]) === 0 && Number(clip[1]) === 0
+        && Number(clip[2]) === -1 && Number(clip[3]) === 0;
+      if (!isSentinel) {
+        for (let i = 0; i < clip.length && i < 4; i++) {
+          const n = Number(clip[i]);
+          if (!Number.isFinite(n)) return `item.clipRect[${i}] (${String(clip[i])})`;
+        }
+      }
+    }
+    for (const key of ['x', 'y', 'w', 'h', 'width', 'height', 'left', 'top']) {
+      const value = readField(item, key);
+      if (value !== undefined && !(typeof value === 'number' && Number.isFinite(value))) {
+        return `item.${key} (${String(value)})`;
+      }
+    }
+  } catch (_geometryError) {
+    return null;
+  }
+  return null;
+}
+
+function hasVisiblePaint(item, alpha) {
+  if (!(alpha > 0)) return false;
+  const kind = readField(item, 'kind');
+  if (kind === RENDER_KIND.BACKDROP_BLUR || kind === RENDER_KIND.LAYER_QUAD
+    || kind === 'BACKDROP_BLUR' || kind === 'LAYER_QUAD') {
+    return false;
+  }
+  if (isTextBearing(item)) return true;
+  if (kind === RENDER_KIND.TEXTURE_QUAD || kind === 'TEXTURE_QUAD') return true;
+  if (kind === RENDER_KIND.BOX || kind === 'BOX' || kind === undefined || kind === null) {
+    // A BOX only paints when its fill, its border or its shadow is visible;
+    // a fully transparent box with no border/shadow is plumbing, not paint.
+    const borderWidth = readField(item, 'borderWidth');
+    const borderColor = readField(item, 'borderColor');
+    let borderAlpha = 0;
+    try {
+      if (Array.isArray(borderColor) || ArrayBuffer.isView(borderColor)) {
+        if (borderColor.length >= 4) borderAlpha = clamp01(Number(borderColor[3]));
+      }
+    } catch (_borderError) {
+      borderAlpha = 0;
+    }
+    const hasBorder = typeof borderWidth === 'number' && borderWidth > 0 && borderAlpha > 0;
+    const hasShadow = readField(item, 'shadow') !== undefined && readField(item, 'shadow') !== null;
+    const hasFill = alpha > 0;
+    const role = readField(item, 'role');
+    if (hasFill && (role === 'background' || role === 'border' || role === 'box')) return true;
+    return hasBorder || hasShadow;
+  }
+  return true;
+}
+
+function intersectionArea(a, b) {
+  const w = Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x);
+  const h = Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y);
+  return w > 0 && h > 0 ? w * h : 0;
+}
+
+function verticallyOverlaps(a, b) {
+  return Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y) > 0;
+}
+
+function horizontalGap(a, b) {
+  if (a.x + a.w <= b.x) return b.x - (a.x + a.w);
+  if (b.x + b.w <= a.x) return a.x - (b.x + b.w);
+  return 0;
+}
+
+// Merge consecutive glyph items of one run (same owner, same exact run text,
+// same baseline band, non-decreasing x) into a line box. Items of other
+// kinds or other owners break the run — paint order is the grouping signal.
+function buildLineBoxes(records) {
+  const boxes = [];
+  let open = null;
+  const close = () => { open = null; };
+  for (const record of records) {
+    const item = record.item;
+    if (!record.isText || !record.rect || record.rect.w <= 0 || record.rect.h <= 0) {
+      close();
+      continue;
+    }
+    if (record.isGlyph && record.text) {
+      const prev = open;
+      if (prev
+        && prev.owner === record.owner
+        && prev.text === record.text
+        && record.rect.x >= prev.rect.x - 1e-9
+        && horizontalGap(prev.rect, record.rect) <= Math.max(prev.rect.h, record.rect.h)
+        && verticallyOverlaps(prev.rect, record.rect)) {
+        prev.rect.x = Math.min(prev.rect.x, record.rect.x);
+        prev.rect.y = Math.min(prev.rect.y, record.rect.y);
+        prev.rect.w = Math.max(prev.rect.x + prev.rect.w, record.rect.x + record.rect.w) - prev.rect.x;
+        prev.rect.h = Math.max(prev.rect.y + prev.rect.h, record.rect.y + record.rect.h) - prev.rect.y;
+        prev.alpha = Math.max(prev.alpha, record.alpha);
+        prev.indices.push(record.index);
+        continue;
+      }
+    }
+    const box = {
+      rect: { ...record.rect },
+      owner: record.owner,
+      parent: record.parent,
+      text: record.text,
+      normalized: normalizeText(record.text),
+      alpha: record.alpha,
+      indices: [record.index],
+    };
+    boxes.push(box);
+    open = record.isGlyph && record.text ? box : null;
+  }
+  return boxes;
+}
+
+function isAncestorPair(a, b, parentMap) {
+  if (a.owner !== undefined && b.owner !== undefined && a.owner === b.owner) return true;
+  if (a.parent !== undefined && b.owner !== undefined && a.parent === b.owner) return true;
+  if (b.parent !== undefined && a.owner !== undefined && b.parent === a.owner) return true;
+  if (parentMap) {
+    try {
+      if (a.owner !== undefined && b.owner !== undefined) {
+        if (parentMap.get(a.owner) === b.owner || parentMap.get(b.owner) === a.owner) return true;
+      }
+    } catch (_mapError) {
+      parentMap = null;
+    }
+  }
+  return false;
+}
+
+function scanTextOverlap(boxes, options, anomalies) {
+  const visible = boxes.filter((box) => box.rect.w > 0 && box.rect.h > 0 && box.alpha > options.minAlpha);
+  for (let i = 0; i < visible.length; i++) {
+    for (let j = i + 1; j < visible.length; j++) {
+      const a = visible[i];
+      const b = visible[j];
+      if (a.owner !== undefined && b.owner !== undefined && a.owner === b.owner) continue;
+      if (isAncestorPair(a, b, options.parentMap)) continue;
+      const area = intersectionArea(a.rect, b.rect);
+      if (!(area > 0)) continue;
+      const ratio = area / Math.min(a.rect.w * a.rect.h, b.rect.w * b.rect.h);
+      if (!(ratio > options.overlapRatioThreshold)) continue;
+      anomalies.push({
+        code: ANOMALY_CODES.TEXT_OVERLAP,
+        detail: `text boxes overlap: ${ratio.toFixed(3)} of the smaller box`
+          + ` (threshold ${options.overlapRatioThreshold})`
+          + ` owners ${String(a.owner)} / ${String(b.owner)}`
+          + ` texts ${JSON.stringify(a.text)} / ${JSON.stringify(b.text)}`,
+        indices: [...a.indices, ...b.indices].sort((x, y) => x - y),
+      });
+    }
+  }
+}
+
+// Texts painted >= duplicateMinCount times, grouped by overlapping position:
+// two copies group when their rects intersect at all (area > 0). Legit list
+// rows stacked at distinct y never intersect, so they never group.
+function scanDuplicateText(boxes, textRuns, options, anomalies, itemCount = 0) {
+  const candidates = [];
+  for (const box of boxes) {
+    if (!box.normalized) continue;
+    candidates.push({
+      normalized: box.normalized,
+      text: box.text,
+      rect: box.rect,
+      indices: [...box.indices],
+    });
+  }
+  // textRuns whose first glyph already contributed a line box are skipped
+  // (the `boxes` pass covers them); orphan runs become candidates here.
+  for (const run of textRuns) {
+    const normalized = normalizeText(readField(run, 'text'));
+    if (!normalized) continue;
+    const instanceIndex = readField(run, 'instanceIndex');
+    if (Number.isInteger(instanceIndex) && instanceIndex >= 0 && instanceIndex < itemCount) continue;
+    const rect = rectOf(run);
+    if (!rect || rect.w <= 0 || rect.h <= 0) continue;
+    candidates.push({
+      normalized,
+      text: readField(run, 'text'),
+      rect,
+      indices: [Number.isInteger(instanceIndex) && instanceIndex >= 0 ? instanceIndex : -1],
+    });
+  }
+  const byText = new Map();
+  for (const candidate of candidates) {
+    const list = byText.get(candidate.normalized);
+    if (list) list.push(candidate);
+    else byText.set(candidate.normalized, [candidate]);
+  }
+  for (const [normalized, list] of byText) {
+    if (list.length < options.duplicateMinCount) continue;
+    // Union copies whose rects touch; report each maximal overlapping group
+    // that reaches the minimum count.
+    const used = new Array(list.length).fill(false);
+    for (let i = 0; i < list.length; i++) {
+      if (used[i]) continue;
+      const group = [list[i]];
+      used[i] = true;
+      const queue = [i];
+      while (queue.length > 0) {
+        const current = queue.shift();
+        for (let k = 0; k < list.length; k++) {
+          if (used[k]) continue;
+          if (intersectionArea(list[current].rect, list[k].rect) > 0) {
+            used[k] = true;
+            group.push(list[k]);
+            queue.push(k);
+          }
+        }
+      }
+      if (group.length < options.duplicateMinCount) continue;
+      const indices = group.flatMap((entry) => entry.indices)
+        .filter((index) => Number.isInteger(index) && index >= 0)
+        .sort((x, y) => x - y);
+      anomalies.push({
+        code: ANOMALY_CODES.DUPLICATE_TEXT,
+        detail: `text ${JSON.stringify(normalized)} painted ${group.length} times at overlapping positions`,
+        indices,
+      });
+    }
+  }
+}
+
+function readItems(plan) {
+  try {
+    if (plan === null || typeof plan !== 'object') return [];
+    const items = readField(plan, 'items');
+    if (Array.isArray(items)) return items;
+    if (ArrayBuffer.isView(items) || Array.isArray(items)) return Array.from(items);
+  } catch (_itemsError) {
+    return [];
+  }
+  return [];
+}
+
+function readTextRuns(plan) {
+  try {
+    const runs = readField(plan, 'textRuns');
+    if (Array.isArray(runs)) return runs;
+  } catch (_runsError) {
+    return [];
+  }
+  return [];
+}
+
+export function scanRenderPlanAnomalies(plan, options = {}) {
+  const anomalies = [];
+  try {
+    const resolved = resolveOptions(options);
+    const items = readItems(plan);
+
+    const records = [];
+    for (let index = 0; index < items.length; index++) {
+      const item = items[index];
+      if (item === null || typeof item !== 'object') continue;
+      const badGeometry = hasNonFiniteGeometry(item);
+      if (badGeometry) {
+        anomalies.push({
+          code: ANOMALY_CODES.NON_FINITE_GEOMETRY,
+          detail: `non-finite geometry at ${badGeometry}`,
+          indices: [index],
+        });
+        continue;
+      }
+      const rect = rectOf(item);
+      const alpha = effectiveAlpha(item);
+      records.push({
+        index,
+        item,
+        rect,
+        alpha,
+        isText: isTextBearing(item),
+        isGlyph: isGlyphKind(readField(item, 'kind')),
+        text: textOfItem(item),
+        owner: ownerOf(item),
+        parent: parentOfItem(item),
+      });
+      if (rect && (rect.w === 0 || rect.h === 0) && hasVisiblePaint(item, alpha)) {
+        anomalies.push({
+          code: ANOMALY_CODES.ZERO_SIZE_PAINT,
+          detail: `visible paint item with zero-size rect [${rect.x}, ${rect.y}, ${rect.w}, ${rect.h}]`,
+          indices: [index],
+        });
+      }
+    }
+
+    const boxes = buildLineBoxes(records);
+    const textRuns = readTextRuns(plan);
+    for (const run of textRuns) {
+      const instanceIndex = readField(run, 'instanceIndex');
+      if (Number.isInteger(instanceIndex) && instanceIndex >= 0 && instanceIndex < items.length) continue;
+      const rect = rectOf(run);
+      if (!rect || rect.w <= 0 || rect.h <= 0) continue;
+      const text = textOfItem(run);
+      boxes.push({
+        rect,
+        owner: ownerOf(run),
+        parent: parentOfItem(run),
+        text,
+        normalized: normalizeText(text),
+        alpha: effectiveAlpha(run),
+        indices: [Number.isInteger(instanceIndex) && instanceIndex >= 0 ? instanceIndex : -1],
+      });
+    }
+    scanTextOverlap(boxes, resolved, anomalies);
+    scanDuplicateText(boxes, textRuns, resolved, anomalies, items.length);
+  } catch (_scanError) {
+    // Defensive contract: never throw. Anomalies gathered before an
+    // unexpected failure are still returned.
+  }
+  return { ok: anomalies.length === 0, anomalies };
+}
