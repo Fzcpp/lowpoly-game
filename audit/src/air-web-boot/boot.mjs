@@ -313,11 +313,21 @@
  *
  * Shared-context presentation: `webgl2-3d` frames request a render-only redraw
  * (`runtime.markRenderOnlyDirty(reason)`, M547) so the AIR1 DOM UI overlay is rebuilt and
- * redrawn over the game's 3D pass each presented frame without re-running style resolution or
- * layout; `canvas2d` frames do the same whenever the game rAF ran or a new canvas texture
- * uploaded. When the assembly runtime does not expose `markRenderOnlyDirty()`, the previous
- * STYLE-only root dirty mark (`runtime.handleDirty` with `DIRTY.STYLE` and no mask widening) is
- * used as the fallback. Inside the wrapped drawPlan the canvas2d present hook runs between the
+ * redrawn over the game's 3D pass without re-running style resolution or layout; `canvas2d`
+ * frames do the same whenever the game rAF ran or a new canvas texture uploaded. M1414 gates
+ * the `webgl2-3d` request to actual redraw need — the first presented frame, overlay state
+ * changes flushed this tick (live doc/docSync dirty records, media-ready, layout/viewport
+ * refresh, auto-mode switch) or queued game rAF callbacks that will repaint the shared 3D
+ * buffer — so truly idle ticks skip the mark (runtime clean shortcut, planBuilds/layout flat)
+ * while `assembly.renderFrame()` still runs every tick and active CSS animations advance
+ * through the runtime's own animation gate. The live document is synchronized at most once
+ * per tick (a second sync runs only when the game drain or a new live dirty record appeared
+ * between the two call sites). `getBoundingClientRect()` reads on a dirty live document run
+ * one bounded synchronous geometry flush per dirty generation (`layout.mjs` `flushGeometry`
+ * option) unless a frame pass is already in progress. When the assembly runtime does not
+ * expose `markRenderOnlyDirty()`, the previous STYLE-only root dirty mark
+ * (`runtime.handleDirty` with `DIRTY.STYLE` and no mask widening) is used as the fallback
+ * whenever the overlay must redraw. Inside the wrapped drawPlan the canvas2d present hook runs between the
  * root-prefix draw and the remaining UI draw; its GL state changes are isolated by invalidating
  * the renderer's per-frame state caches so the next drawPlan re-applies
  * viewport/blend/caps/VAO/program/uniforms/textures (and endFrame restores the pre-frame
@@ -1059,6 +1069,8 @@ export function createAirGameBoot(input = {}) {
   let bootClock = null;
   let lastVirtualStyleTick = null;
   let rendering = false;
+  let geometryFlushActive = false;
+  let mediaViewportChangedFlag = false;
   let lastRenderTimestamp = null;
   // M701 R6: resize deferred while a frame (or a deferred resize flush) is in flight.
   let pendingResize = null;
@@ -4159,6 +4171,7 @@ export function createAirGameBoot(input = {}) {
     }
     if (key === lastMediaViewportKey) return;
     lastMediaViewportKey = key;
+    mediaViewportChangedFlag = true;
     svgRefreshNeeded = true;
     const resolver = handle && handle.styleResolver && typeof handle.styleResolver === 'object'
       ? handle.styleResolver
@@ -4202,6 +4215,33 @@ export function createAirGameBoot(input = {}) {
       if (flushedRecordsMayChangeMediaBase(result.records)) invalidateMediaBaseUrlCache();
     }
     return result;
+  }
+
+  function docHasPendingDirty() {
+    if (!doc) return false;
+    try {
+      if (typeof doc.hasPendingDirty === 'function') return doc.hasPendingDirty() === true;
+    } catch {
+      return false;
+    }
+    return false;
+  }
+
+  function syncRecordCount(result) {
+    return result && Array.isArray(result.records) ? result.records.length : 0;
+  }
+
+  function gameFramesPending() {
+    if (!gameFrameQueue) return false;
+    try {
+      if (typeof gameFrameQueue.size === 'function') {
+        const size = gameFrameQueue.size();
+        return typeof size === 'number' && size > 0;
+      }
+    } catch {
+      return false;
+    }
+    return false;
   }
 
   function ensurePresenter() {
@@ -5518,6 +5558,43 @@ export function createAirGameBoot(input = {}) {
     return true;
   }
 
+  // M1414: bounded synchronous geometry flush for dirty getBoundingClientRect reads.
+  // Runs the same live sync + layout/render pass as the resize refresh so a dirty DOM read
+  // observes fresh boxes without waiting for the next rAF tick. Never nests inside an
+  // active frame (renderFrame, drawPlan/drain or deferred resize flush): reentrant reads
+  // get `false` and the layout provider keeps serving the current map.
+  function flushGeometryForRead() {
+    if (disposed || !handle) return false;
+    // Before the first render() the boot has not laid the page out in dom-ui mode
+    // (and canvas modes already ran the direct initial layout); keep the pre-first-frame
+    // "no layout boxes yet" contract instead of rendering a frame from a geometry read.
+    if (renderCalls === 0) return false;
+    if (rendering || resizeFlushActive || geometryFlushActive) return false;
+    if (typeof handle.renderFrame !== 'function') return false;
+    geometryFlushActive = true;
+    try {
+      const syncResult = syncLiveDocument();
+      if (syncRecordCount(syncResult) === 0) markRootDirty();
+      presentSuspended += 1;
+      try {
+        const result = handle.renderFrame(nowMs());
+        if (result && result.rendered === true) {
+          if (docSync && typeof docSync.markStylesResolved === 'function') docSync.markStylesResolved();
+          return true;
+        }
+        if (result && result.reason === 'clean') return true;
+        return false;
+      } catch (err) {
+        pushError({ phase: 'geometry-flush', message: errorMessage(err) });
+        return false;
+      } finally {
+        presentSuspended -= 1;
+      }
+    } finally {
+      geometryFlushActive = false;
+    }
+  }
+
   // Initial layout pass for canvas pipeline modes (M558): scripts running during init see
   // `canvas.clientWidth === 0` because the AIR1 assembly only lays out on the first rendered
   // frame, so a top-level `resize()` sizes the game canvas backing to 1x1. Run the layout
@@ -5795,8 +5872,20 @@ export function createAirGameBoot(input = {}) {
         const aborted = buildAbortedFrameResult(frameIndex, ts, 0, uploadResult, 'disposed');
         return publishLastFrame(aborted, null, tickStartMs);
       }
-      syncLiveDocument();
+      // M1414: record whether this tick starts with live dirty state, then flush once.
+      // The post-drain sync below only runs when the drain or a new mutation produced
+      // dirty state between the two call sites; overlay redraw marking is gated on this
+      // flag plus the other real state changes collected during the tick.
+      const docDirtyBeforeSync = docHasPendingDirty();
+      const firstSyncResult = syncLiveDocument();
+      const firstSyncRecords = syncRecordCount(firstSyncResult);
+      let overlayStateDirtyThisTick = docDirtyBeforeSync || firstSyncRecords > 0;
+      let overlayMarkedThisTick = false;
       refreshMediaResources();
+      if (mediaViewportChangedFlag) {
+        mediaViewportChangedFlag = false;
+        overlayStateDirtyThisTick = true;
+      }
       const mediaPendingCount = currentMediaPending();
       const mediaGate = evaluateMediaGate(mediaPendingCount);
       if (mediaGate.timedOut) {
@@ -5878,6 +5967,8 @@ export function createAirGameBoot(input = {}) {
       }
       if (mediaReadyDirty) {
         mediaReadyDirty = false;
+        overlayStateDirtyThisTick = true;
+        overlayMarkedThisTick = true;
         markOverlayDirty('media-ready');
       }
       // M669: the game frame queue drains only on presented ticks (after the media
@@ -5912,7 +6003,9 @@ export function createAirGameBoot(input = {}) {
         drain = gameFrameQueue ? gameFrameQueue.drain(ts) : { invoked: 0, errors: 0 };
         gameDrainConsumedInTick = drain;
       }
-      if (cfg.mode === 'auto') syncAutoMode();
+      let modeSwitchedThisTick = false;
+      if (cfg.mode === 'auto') modeSwitchedThisTick = syncAutoMode() === true;
+      if (modeSwitchedThisTick) overlayStateDirtyThisTick = true;
       // M810: an auto-mode switch out of webgl2-3d consumes the deferred
       // drain immediately so the game loop cannot skip a tick when the
       // split-drain wrapper is replaced by the canvas2d present wrapper; a
@@ -5922,7 +6015,15 @@ export function createAirGameBoot(input = {}) {
         drain = gameFrameQueue ? gameFrameQueue.drain(ts) : { invoked: 0, errors: 0 };
         gameDrainConsumedInTick = drain;
       }
-      syncLiveDocument();
+      // M1414: the pre-drain sync already flushed live dirty state. Re-sync only
+      // when the drain ran (game rAF callbacks can mutate the DOM before the
+      // assembly frame) or new live dirty records appeared in between, so an
+      // idle tick syncs at most once without losing dirty records.
+      const docDirtyAfterDrain = docHasPendingDirty();
+      if (drain.invoked > 0 || docDirtyAfterDrain) {
+        const secondSyncResult = syncLiveDocument();
+        if (docDirtyAfterDrain || syncRecordCount(secondSyncResult) > 0) overlayStateDirtyThisTick = true;
+      }
       if (resolvedMode === 'canvas2d') uploadResult = uploadMainCanvas();
       if (disposed || !handle) {
         const aborted = buildAbortedFrameResult(frameIndex, ts, drain.invoked, uploadResult, 'disposed');
@@ -5942,6 +6043,8 @@ export function createAirGameBoot(input = {}) {
         // runs on any instant change - forward or rewind (M640 r1); an
         // identical-instant idle frame stays clean.
         if (lastVirtualStyleTick === null || ts !== lastVirtualStyleTick) {
+          overlayStateDirtyThisTick = true;
+          overlayMarkedThisTick = true;
           markRootDirty();
         }
         lastVirtualStyleTick = ts;
@@ -5951,11 +6054,22 @@ export function createAirGameBoot(input = {}) {
         // presented even when the DOM UI is unchanged; the runtime render-only request
         // bypasses the clean-frame shortcut without re-running style resolution or layout.
         markOverlayDirty('canvas2d-present');
+        overlayMarkedThisTick = true;
       } else if (resolvedMode === 'webgl2-3d') {
-        // Shared WebGL2-3D canvas: the game redraws its 3D pass every frame while the AIR1 UI
-        // overlay lives in the same buffer, so the UI pass is re-rendered on every presented
-        // frame instead of short-circuiting on `reason: "clean"`.
-        markOverlayDirty('webgl2-3d-overlay');
+        // Shared WebGL2-3D canvas: the game redraws its 3D pass on the same buffer, so the
+        // AIR1 UI overlay must be re-composited above it whenever a new 3D frame is pending
+        // (queued game rAF callbacks), on the first presented frame, or when overlay state
+        // changed this tick (live doc/docSync dirty records, media/viewport refresh, mode
+        // switch). Truly idle ticks skip the render-only request so the runtime clean
+        // shortcut keeps planBuilds/layout flat while assembly.renderFrame still runs each
+        // tick; active CSS animations advance through the runtime's own animation gate.
+        const gameRedrawPending = gameFramesPending();
+        const firstPresentedFrame = renderedFrames === 0;
+        if (!overlayMarkedThisTick
+          && (firstPresentedFrame || overlayStateDirtyThisTick || gameRedrawPending || gameRan)) {
+          markOverlayDirty('webgl2-3d-overlay');
+          overlayMarkedThisTick = true;
+        }
       }
       presentError = null;
       let assemblyResult;
@@ -6440,6 +6554,7 @@ export function createAirGameBoot(input = {}) {
       fallback: options.getLayoutOf || deps.getLayoutOf || options.layoutProvider || null,
       resolveNode: (node) => (docSync ? docSync.resolveAssemblyNode(node) : null),
       getPairedCount: () => (docSync ? docSync.pairedCount() : 0),
+      flushGeometry: () => flushGeometryForRead(),
     });
     layoutFeedback.attach();
     boot.layout = layoutFeedback;
