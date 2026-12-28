@@ -125,9 +125,11 @@
 // caught (including autoplay NotAllowedError) so fire-and-forget game calls
 // never emit unhandledRejection; host play/start/stop/resume failures are
 // recorded as bounded structured audio errors (getAudioErrors()). resume()
-// dedupes concurrent in-flight calls and only flips suspended -> running once
-// the host/native resume promise fulfills (state stays suspended on rejection
-// and a later gesture can retry). Injected decodeAudioData hooks support both
+// dedupes concurrent in-flight calls in the same state epoch (suspend()/close()
+// invalidate the slot so a post-suspend gesture starts a fresh host resume)
+// and only flips suspended -> running once the host/native resume promise
+// fulfills (state stays suspended on rejection or resumeTimeoutMs timeout,
+// recorded via getAudioErrors(), and a later gesture can retry). Injected decodeAudioData hooks support both
 // promise-style (data, context) and legacy callback-style (data, success,
 // error) signatures with a settle-once guard so callback+promise doubles never
 // double-settle, double-count or double-notify. HTMLAudioElementShim.play()
@@ -152,6 +154,7 @@ const MAX_TRACKED_NODES = 2048;
 const MAX_DECODE_WRAP_FRAMES = 2 ** 31 - 1;
 const MAX_AUDIO_ERRORS = 64;
 const DEFAULT_CALLBACK_DECODE_TIMEOUT_MS = 5000;
+const DEFAULT_RESUME_TIMEOUT_MS = 5000;
 const NODE_KINDS = new Set([
   'destination', 'gain', 'oscillator', 'buffer-source', 'biquad-filter',
   'dynamics-compressor', 'stereo-panner', 'panner', 'wave-shaper', 'convolver',
@@ -2014,12 +2017,13 @@ export class AudioContextShim {
       p.catch(() => {});
       return p;
     }
-    if (this._resumeInFlight) {
-      this._resumeInFlight.catch(() => {});
-      return this._resumeInFlight;
+    const epochNow = this._stateEpoch || 0;
+    if (this._resumeInFlight && this._resumeInFlight.epoch === epochNow) {
+      this._resumeInFlight.promise.catch(() => {});
+      return this._resumeInFlight.promise;
     }
     if (this._state === 'suspended' || this._state === 'interrupted') {
-      const epochAtCall = this._stateEpoch || 0;
+      const epochAtCall = epochNow;
       let hostCall;
       try {
         hostCall = this._runHostControl('resume');
@@ -2027,27 +2031,63 @@ export class AudioContextShim {
         hostCall = Promise.reject(cause);
       }
       if (hostCall) {
-        // State updates ONLY when the host resume promise fulfills. On
-        // autoplay rejection the context stays suspended so the next user
-        // gesture can retry; fire-and-forget callers are protected from
-        // unhandledRejection via the internal .catch branch.
-        const p = hostCall.then(() => {
-          if (this._resumeInFlight === p) this._resumeInFlight = null;
-          if (this._state !== 'closed'
-            && (this._stateEpoch || 0) === epochAtCall
-            && (this._state === 'suspended' || this._state === 'interrupted')) {
-            this._setState('running');
+        const timeoutRaw = this._deps.resumeTimeoutMs !== undefined
+          ? this._deps.resumeTimeoutMs
+          : (this._deps.env && isObjectLike(this._deps.env)
+            ? safeGet(this._deps.env, 'resumeTimeoutMs') : undefined);
+        const timeoutMs = typeof timeoutRaw === 'number' && Number.isFinite(timeoutRaw) && timeoutRaw > 0
+          ? timeoutRaw : DEFAULT_RESUME_TIMEOUT_MS;
+        const record = { promise: null, epoch: epochAtCall, timer: null };
+        let settled = false;
+        const clearTimer = () => {
+          if (record.timer !== null) {
+            try { clearTimeout(record.timer); } catch { /* ignore */ }
+            record.timer = null;
           }
-          return undefined;
-        }, (cause) => {
-          if (this._resumeInFlight === p) this._resumeInFlight = null;
-          this._recordAudioError('resume', cause);
-          if (cause && safeGet(cause, 'name') === 'AirAudioError') throw cause;
-          const wrapped = toStructuredAudioError(cause, CODES.INVALID_STATE, 'resume');
-          try { wrapped.causeName = errorCauseName(cause) || 'Error'; } catch { /* ignore */ }
-          throw wrapped;
+        };
+        // State updates ONLY when the host resume promise fulfills in the
+        // same state epoch. On autoplay rejection or timeout the context
+        // stays suspended so the next user gesture can retry; fire-and-forget
+        // callers are protected from unhandledRejection via .catch branch.
+        const p = new Promise((resolve, reject) => {
+          const settleResolve = () => {
+            if (settled) return;
+            settled = true;
+            clearTimer();
+            if (this._resumeInFlight === record) this._resumeInFlight = null;
+            if (this._state !== 'closed'
+              && (this._stateEpoch || 0) === epochAtCall
+              && (this._state === 'suspended' || this._state === 'interrupted')) {
+              this._setState('running');
+            }
+            resolve(undefined);
+          };
+          const settleReject = (cause) => {
+            if (settled) return;
+            settled = true;
+            clearTimer();
+            if (this._resumeInFlight === record) this._resumeInFlight = null;
+            this._recordAudioError('resume', cause);
+            if (cause && safeGet(cause, 'name') === 'AirAudioError') {
+              reject(cause);
+              return;
+            }
+            const wrapped = toStructuredAudioError(cause, CODES.INVALID_STATE, 'resume');
+            try { wrapped.causeName = errorCauseName(cause) || 'Error'; } catch { /* ignore */ }
+            reject(wrapped);
+          };
+          try {
+            record.timer = setTimeout(() => {
+              const timeoutCause = new Error('resume timed out after ' + timeoutMs + 'ms without host settlement');
+              try { timeoutCause.name = 'TimeoutError'; } catch { /* ignore */ }
+              settleReject(timeoutCause);
+            }, timeoutMs);
+            if (record.timer && typeof record.timer.unref === 'function') record.timer.unref();
+          } catch { record.timer = null; }
+          Promise.resolve(hostCall).then(settleResolve, settleReject);
         });
-        this._resumeInFlight = p;
+        record.promise = p;
+        this._resumeInFlight = record;
         p.catch(() => {});
         return p;
       }
@@ -2074,12 +2114,12 @@ export class AudioContextShim {
     } catch (cause) {
       hostCall = Promise.reject(cause);
     }
+    this._stateEpoch = (this._stateEpoch || 0) + 1;
+    this._resumeInFlight = null;
     if (!hostCall) {
-      this._stateEpoch = (this._stateEpoch || 0) + 1;
       if (this._state === 'running') this._setState('suspended');
       return Promise.resolve();
     }
-    this._stateEpoch = (this._stateEpoch || 0) + 1;
     const p = hostCall.then(() => {
       if (this._state === 'running') this._setState('suspended');
     }, (cause) => {
@@ -2092,6 +2132,8 @@ export class AudioContextShim {
 
   close() {
     if (this._state === 'closed') return Promise.resolve();
+    this._stateEpoch = (this._stateEpoch || 0) + 1;
+    this._resumeInFlight = null;
     let hostCall = null;
     try {
       hostCall = this._runHostControl('close');
@@ -2678,6 +2720,8 @@ export class AudioContextShim {
   // disconnect() closed-context guard so close/dispose always notify sinks
   // and clean peer graph state even after close() already ran.
   _dispose() {
+    this._stateEpoch = (this._stateEpoch || 0) + 1;
+    this._resumeInFlight = null;
     teardownConnections(this);
     this._nodes.clear();
     this._buffers.length = 0;

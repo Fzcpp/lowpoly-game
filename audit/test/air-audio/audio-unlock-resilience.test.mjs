@@ -817,3 +817,142 @@ test('M1061 sfx end-to-end: suspend -> concurrent ensure/unlock -> callback deco
     assert.doesNotThrow(() => sfx.playHit(), 'after dispose, sfx must no-op cleanly on closed context');
   });
 });
+
+test('M1061 P1-1 never-settling host resume() times out and later user gestures retry host resume()', async () => {
+  await withUnhandledTracker(async (unhandled) => {
+    let hostCalls = 0;
+    const host = {
+      state: 'suspended',
+      resume() {
+        hostCalls += 1;
+        if (hostCalls === 1) return new Promise(() => {});
+        this.state = 'running';
+        return Promise.resolve();
+      },
+    };
+    const ctx = new AudioContextShim({
+      env: { nativeAudioContext: host },
+      initialState: 'suspended',
+      resumeTimeoutMs: 40,
+    });
+
+    const p1 = ctx.resume();
+    assert.equal(hostCalls, 1);
+    assert.equal(ctx._resumeInFlight && ctx._resumeInFlight.promise, p1);
+    await assert.rejects(withTimeout(p1, 500, 'hung host resume timeout'),
+      (err) => err && err.code === CODES.INVALID_STATE && err.causeName === 'TimeoutError');
+    assert.equal(ctx.state, 'suspended', 'timed-out resume must not flip state to running');
+    assert.equal(ctx._resumeInFlight, null, 'timed-out resume must clear _resumeInFlight slot');
+    assert.ok(ctx.getAudioErrors().some((e) => e.operation === 'resume' && e.causeName === 'TimeoutError' && /timed out/.test(e.message)),
+      'timeout recorded as structured resume error');
+
+    const p2 = ctx.resume();
+    assert.equal(hostCalls, 2, 'later user gesture must call host resume() again after timeout');
+    await withTimeout(p2, 500, 'second gesture resume');
+    assert.equal(ctx.state, 'running');
+    await delay(60);
+    assert.equal(ctx.state, 'running');
+    assert.deepEqual(unhandled, []);
+    ctx._dispose();
+  });
+});
+
+test('M1061 P1-1 resume -> suspend -> resume race starts fresh host resume and ignores stale epoch fulfillment', async () => {
+  await withUnhandledTracker(async (unhandled) => {
+    const first = deferred();
+    const second = deferred();
+    let hostCalls = 0;
+    let suspendCalls = 0;
+    const host = {
+      state: 'suspended',
+      resume() {
+        hostCalls += 1;
+        return hostCalls === 1 ? first.promise : second.promise;
+      },
+      suspend() {
+        suspendCalls += 1;
+        this.state = 'suspended';
+        return Promise.resolve();
+      },
+    };
+    const ctx = new AudioContextShim({ env: { nativeAudioContext: host }, initialState: 'suspended' });
+
+    const p1 = ctx.resume();
+    const p1Duplicate = ctx.resume();
+    assert.equal(hostCalls, 1);
+    assert.equal(p1, p1Duplicate);
+
+    await ctx.suspend();
+    assert.equal(suspendCalls, 1);
+    assert.equal(ctx._resumeInFlight, null, 'suspend() must clear _resumeInFlight');
+
+    const p2 = ctx.resume();
+    assert.equal(hostCalls, 2, 'post-suspend resume must call host resume() again, not dedupe to stale promise');
+    assert.notEqual(p2, p1);
+    assert.equal(ctx.state, 'suspended');
+
+    first.resolve();
+    await withTimeout(p1, 200, 'first resume settles');
+    await flushTicks(4);
+    assert.equal(ctx.state, 'suspended', 'stale epoch fulfillment must not flip state to running');
+
+    host.state = 'running';
+    second.resolve();
+    await withTimeout(p2, 200, 'second resume settles');
+    await flushTicks(4);
+    assert.equal(ctx.state, 'running', 'new-epoch host resume fulfillment unlocks the context');
+    assert.deepEqual(unhandled, []);
+    ctx._dispose();
+  });
+});
+
+test('M1061 P1-1 never-settling host resume followed immediately by suspend -> resume without waiting settles cleanly', async () => {
+  await withUnhandledTracker(async (unhandled) => {
+    let hostCalls = 0;
+    const host = {
+      state: 'suspended',
+      resume() {
+        hostCalls += 1;
+        if (hostCalls === 1) return new Promise(() => {});
+        this.state = 'running';
+        return Promise.resolve();
+      },
+    };
+    const ctx = new AudioContextShim({ env: { nativeAudioContext: host }, initialState: 'suspended' });
+    void ctx.resume();
+    await delay(5);
+    await ctx.suspend();
+    assert.equal(ctx.state, 'suspended');
+    await withTimeout(ctx.resume(), 500, 'post-suspend gesture resume');
+    assert.equal(ctx.state, 'running');
+    assert.equal(hostCalls, 2, 'host resume retried on post-suspend gesture even though first never settled');
+    ctx._dispose();
+  });
+});
+
+test('M1061 P1-1 close() invalidates in-flight resume epoch so late fulfillment cannot reopen closed context', async () => {
+  await withUnhandledTracker(async (unhandled) => {
+    const gate = deferred();
+    let resumeCalls = 0;
+    const host = {
+      state: 'suspended',
+      resume() {
+        resumeCalls += 1;
+        return gate.promise;
+      },
+    };
+    const ctx = new AudioContextShim({ env: { nativeAudioContext: host }, initialState: 'suspended' });
+    const p1 = ctx.resume();
+    await ctx.close();
+    assert.equal(ctx.state, 'closed');
+    assert.equal(ctx._resumeInFlight, null);
+    gate.resolve();
+    await p1;
+    await flushTicks(4);
+    assert.equal(ctx.state, 'closed', 'late resume fulfillment after close() must not change closed state');
+    await assert.rejects(ctx.resume(), (err) => err.code === CODES.CLOSED);
+    assert.equal(resumeCalls, 1);
+    assert.deepEqual(unhandled, []);
+    ctx._dispose();
+  });
+});
