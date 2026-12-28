@@ -364,6 +364,173 @@ function normalizeFamilyKey(value) {
   return raw.toLowerCase();
 }
 
+const GENERIC_FAMILY_KEYS = new Set([
+  'serif', 'sans-serif', 'monospace', 'cursive', 'fantasy', 'system-ui',
+  'ui-serif', 'ui-sans-serif', 'ui-monospace', 'ui-rounded', 'math', 'emoji', 'fangsong',
+]);
+
+function isGenericFamilyKey(key) {
+  return GENERIC_FAMILY_KEYS.has(key);
+}
+
+// Splits a CSS font-family list into normalized tokens, honouring quoted tokens
+// that themselves contain commas (e.g. `"Foo, Bar", sans-serif`).
+function parseFamilyList(value) {
+  if (Array.isArray(value)) {
+    const out = [];
+    for (const entry of value) {
+      for (const token of parseFamilyList(entry)) {
+        if (token !== '') out.push(token);
+      }
+    }
+    return out;
+  }
+  const raw = String(value == null ? '' : value);
+  const tokens = [];
+  let current = '';
+  let quote = null;
+  let started = false;
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i];
+    if (quote) {
+      if (ch === quote) quote = null;
+      else current += ch;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      started = true;
+      continue;
+    }
+    if (ch === ',') {
+      const token = current.trim().toLowerCase();
+      if (token !== '' || started) tokens.push(token);
+      current = '';
+      started = false;
+      continue;
+    }
+    current += ch;
+  }
+  const tail = current.trim().toLowerCase();
+  if (tail !== '' || started) tokens.push(tail);
+  return tokens.filter((token) => token !== '');
+}
+
+const RELATIVE_WEIGHT_BOLDER = new Map([
+  [100, 400], [200, 400], [300, 400], [400, 700], [500, 700],
+  [600, 900], [700, 900], [800, 900], [900, 900],
+]);
+const RELATIVE_WEIGHT_LIGHTER = new Map([
+  [100, 100], [200, 100], [300, 100], [400, 100], [500, 100],
+  [600, 400], [700, 400], [800, 700], [900, 700],
+]);
+
+function relativeWeightStep(inheritedWeight, table) {
+  let bestKey = 100;
+  let bestDistance = Infinity;
+  for (const key of table.keys()) {
+    const distance = Math.abs(key - inheritedWeight);
+    if (distance < bestDistance || (distance === bestDistance && key < bestKey)) {
+      bestDistance = distance;
+      bestKey = key;
+    }
+  }
+  return table.get(bestKey);
+}
+
+// Absolute weight for a request: numbers are clamped to [1,1000], 'normal' is 400,
+// 'bold' is 700; 'bolder'/'lighter' step from the inherited (fallback) weight per the
+// CSS Fonts relative-weight table. Unknown values yield the fallback weight.
+function normalizeRequestedWeight(value, fallbackWeight = 400) {
+  const fallback = Number.isFinite(Number(fallbackWeight)) && Number(fallbackWeight) > 0
+    ? Math.min(1000, Math.floor(Number(fallbackWeight)))
+    : 400;
+  if (value === undefined || value === null) return fallback;
+  if (typeof value === 'number') {
+    return Number.isFinite(value) ? Math.min(1000, Math.max(1, Math.floor(value))) : fallback;
+  }
+  const text = String(value).trim().toLowerCase();
+  if (text === '') return fallback;
+  if (text === 'normal') return 400;
+  if (text === 'bold') return 700;
+  if (text === 'bolder') return relativeWeightStep(fallback, RELATIVE_WEIGHT_BOLDER);
+  if (text === 'lighter') return relativeWeightStep(fallback, RELATIVE_WEIGHT_LIGHTER);
+  const numeric = Number(text);
+  return Number.isFinite(numeric) ? Math.min(1000, Math.max(1, Math.floor(numeric))) : fallback;
+}
+
+// CSS Fonts weight matching order for a target weight against the distinct
+// available weights (MDN fallback weights): 400..500 checks [target..500] ascending,
+// then below-target descending, then above-500 ascending; below 400 checks below
+// descending then above ascending; above 500 checks above ascending then below
+// descending. Exact matches always come first.
+function weightPreferenceOrder(availableWeights, targetWeight) {
+  const weights = Array.from(new Set(availableWeights
+    .map((w) => (typeof w === 'number' && Number.isFinite(w) ? w : NaN))
+    .filter((w) => w > 0)));
+  const target = normalizeRequestedWeight(targetWeight, 400);
+  const ascending = (list) => list.slice().sort((a, b) => a - b);
+  const descending = (list) => list.slice().sort((a, b) => b - a);
+  let ordered;
+  if (target >= 400 && target <= 500) {
+    ordered = [
+      ...ascending(weights.filter((w) => w >= target && w <= 500)),
+      ...descending(weights.filter((w) => w < target)),
+      ...ascending(weights.filter((w) => w > 500)),
+    ];
+  } else if (target < 400) {
+    ordered = [
+      ...descending(weights.filter((w) => w < target)),
+      ...ascending(weights.filter((w) => w >= target)),
+    ];
+  } else {
+    ordered = [
+      ...ascending(weights.filter((w) => w >= target)),
+      ...descending(weights.filter((w) => w < target)),
+    ];
+  }
+  return ordered;
+}
+
+// Style preference groups for the requested fontStyle: exact style first, then the
+// sibling slanted style (italic <-> oblique), then normal. Oblique angle parsing is
+// normalized to the plain 'oblique' group.
+function normalizeRequestedStyle(value) {
+  if (value === undefined || value === null) return 'normal';
+  const text = String(value).trim().toLowerCase();
+  if (text === 'italic') return 'italic';
+  if (text.startsWith('oblique')) return 'oblique';
+  return 'normal';
+}
+
+function stylePreferenceOrder(requestedStyle) {
+  if (requestedStyle === 'italic') return ['italic', 'oblique', 'normal'];
+  if (requestedStyle === 'oblique') return ['oblique', 'italic', 'normal'];
+  return ['normal', 'oblique', 'italic'];
+}
+
+function resolveFaceWeight(face, specWeight) {
+  if (specWeight !== undefined && specWeight !== null) {
+    const normalized = normalizeRequestedWeight(specWeight, 400);
+    if (normalized > 0) return normalized;
+  }
+  const fingerprintWeight = face && face.fingerprint ? face.fingerprint.weightClass : null;
+  if (typeof fingerprintWeight === 'number' && Number.isFinite(fingerprintWeight) && fingerprintWeight > 0) {
+    return Math.min(1000, Math.max(1, Math.floor(fingerprintWeight)));
+  }
+  return 400;
+}
+
+function resolveFaceStyle(face) {
+  if (face && face.fingerprint && face.fingerprint.isItalic === true) return 'italic';
+  const fsSelection = face && face.fingerprint ? face.fingerprint.fsSelection : null;
+  if (typeof fsSelection === 'number') {
+    if ((fsSelection & 0x0001) !== 0) return 'italic';
+    if ((fsSelection & 0x0020) !== 0) return 'oblique';
+  }
+  return 'normal';
+}
+
 function indexFaceAliases(map, faceEntry, fontKey, fontFamily) {
   const aliases = new Set();
   if (fontKey !== undefined && fontKey !== null && String(fontKey) !== '') aliases.add(String(fontKey));
@@ -963,6 +1130,14 @@ export class FontMetricsAuthority {
       prevFace ? prevFace.fontKey : `font-${fingerprint.fontHash.toString(16)}`,
     );
 
+    const faceFontWeight = resolveFaceWeight(
+      { fingerprint },
+      spec.fontWeight !== undefined ? spec.fontWeight : (prevFace ? prevFace.fontWeight : undefined),
+    );
+    const faceFontStyle = spec.fontStyle !== undefined && spec.fontStyle !== null && String(spec.fontStyle).trim() !== ''
+      ? normalizeRequestedStyle(spec.fontStyle)
+      : (prevFace && prevFace.fontStyle ? prevFace.fontStyle : resolveFaceStyle({ fingerprint }));
+
     const hasLigaInfo = mergeHasLigaResolution(
       spec.hasLiga !== undefined ? spec.hasLiga : (prevFace ? prevFace.hasLiga : undefined),
       fontBytesCopy || (prevFace && prevFace.fontBytes),
@@ -988,6 +1163,8 @@ export class FontMetricsAuthority {
       faceIndex,
       fontKey,
       fontKeyId,
+      fontWeight: faceFontWeight,
+      fontStyle: faceFontStyle,
       fontFamily: spec.fontFamily || (prevFace && prevFace.fontFamily) || fingerprint.familyName || fontKey,
       unitsPerEm: openMeta.unitsPerEm || fingerprint.unitsPerEm || 1000,
       ascenderPx: openMeta.ascenderPx,
@@ -1052,6 +1229,8 @@ export class FontMetricsAuthority {
       letterSpacingPx,
       fontKerning,
       metricAlgoVersion,
+      fontWeight: faceFontWeight,
+      fontStyle: faceFontStyle,
       lineHeight: spec.lineHeight,
       glyphProvider: spec.glyphProvider || spec.glyphTable || spec.atlas || null,
       makeActive: spec.makeActive !== false,
@@ -1071,6 +1250,8 @@ export class FontMetricsAuthority {
       fontSizePx,
       letterSpacingPx,
       fontKerning,
+      fontWeight: faceFontWeight,
+      fontStyle: faceFontStyle,
       metricAlgoVersion,
       fontKey: faceEntry.fontKey,
       fontKeyId: faceEntry.fontKeyId,
@@ -1151,6 +1332,8 @@ export class FontMetricsAuthority {
       fontSizePx: spec.fontSizePx,
       letterSpacingPx: spec.letterSpacingPx,
       fontKerning: spec.fontKerning,
+      fontWeight: spec.fontWeight !== undefined ? spec.fontWeight : (faceEntry.fontWeight !== undefined ? faceEntry.fontWeight : resolveFaceWeight(faceEntry)),
+      fontStyle: spec.fontStyle !== undefined ? spec.fontStyle : (faceEntry.fontStyle || resolveFaceStyle(faceEntry)),
       metricAlgoVersion: spec.metricAlgoVersion,
       fontProfileHash: faceEntry.fontProfileHash,
       environmentTag: self.options.environmentTag || '',
@@ -2223,22 +2406,41 @@ export class FontMetricsAuthority {
       return { error: m };
     }
 
-    const candidateFaceFromSpec = () => {
-      if (spec.fontKeyId !== undefined) return this._facesByFontKeyId.get(spec.fontKeyId) || null;
-      if (opts.fontKeyId !== undefined) return this._facesByFontKeyId.get(opts.fontKeyId) || null;
-      if (spec.fontKey !== undefined) return this._findFaceByExactKey(spec.fontKey) || this._findFaceByFamily(spec.fontKey) || null;
-      if (spec.fontFamily !== undefined) {
-        return this._findFaceByFamily(spec.fontFamily) || this._findFaceByExactKey(spec.fontFamily) || null;
+    const famList = spec.fontFamily !== undefined ? parseFamilyList(spec.fontFamily) : [];
+    const fallbackFace = this._activeFace && !this._activeFace.retired ? this._activeFace : null;
+    const fallbackWeight = fallbackFace ? resolveFaceWeight(fallbackFace) : 400;
+
+    const familyFaceChain = () => {
+      if (spec.fontKeyId !== undefined) return [this._facesByFontKeyId.get(spec.fontKeyId) || null];
+      if (opts.fontKeyId !== undefined) return [this._facesByFontKeyId.get(opts.fontKeyId) || null];
+      if (spec.fontKey !== undefined) return [this._findFaceByExactKey(spec.fontKey) || this._findFaceByFamily(spec.fontKey) || null];
+      if (famList.length > 0) {
+        const chain = famList.map((token) => this._findFaceByFamily(token) || this._findFaceByExactKey(token) || null);
+        const wanted = normalizeRequestedWeight(
+          spec.fontWeight !== undefined ? spec.fontWeight : 400,
+          fallbackWeight,
+        );
+        const wantedStyle = normalizeRequestedStyle(spec.fontStyle);
+        for (let i = 0; i < famList.length; i += 1) {
+          if (chain[i]) continue;
+          if (!isGenericFamilyKey(famList[i])) continue;
+          const selected = this._selectFaceByWeightStyle(this._facesOfFamily(fallbackFace), wanted, wantedStyle)
+            || this._selectFaceByWeightStyle(Array.from(this._faces.values()), wanted, wantedStyle);
+          if (selected) chain[i] = selected;
+          else break;
+        }
+        return chain;
       }
-      return null;
+      return [null];
     };
 
     const hasIdentityConstraint = spec.fontKeyId !== undefined || spec.fontKey !== undefined || spec.fontFamily !== undefined;
-    const targetFace = candidateFaceFromSpec();
+    const targetChain = familyFaceChain();
+    const targetFace = targetChain.find((face) => face && !face.retired) || null;
 
     if (targetFace) {
-      const candidates = this._bindingsByFontKeyId.get(targetFace.fontKeyId) || [];
-      const match = this._pickMatchingBinding(candidates, spec, opts, targetFace.fontKeyId, targetFace);
+      const candidates = this._facesOfFamily(targetFace).flatMap((face) => this._bindingsByFontKeyId.get(face.fontKeyId) || []);
+      const match = this._pickMatchingBinding(candidates, spec, opts, undefined, null, true);
       if (match) return { binding: match };
       const derived = this._tryDeriveBinding({ ...spec, fontKeyId: targetFace.fontKeyId }, targetFace);
       if (derived) return { binding: derived };
@@ -2317,8 +2519,14 @@ export class FontMetricsAuthority {
       const byFontKey = this._findFaceByExactKey(spec.fontKey) || this._findFaceByFamily(spec.fontKey);
       if (byFontKey) derivedFace = byFontKey;
     } else if (spec.fontFamily !== undefined) {
-      const byFamily = this._findFaceByFamily(spec.fontFamily) || this._findFaceByExactKey(spec.fontFamily);
-      if (byFamily) derivedFace = byFamily;
+      const tokens = parseFamilyList(spec.fontFamily);
+      for (const token of tokens) {
+        const byFamily = this._findFaceByFamily(token) || this._findFaceByExactKey(token);
+        if (byFamily) {
+          derivedFace = byFamily;
+          break;
+        }
+      }
     }
 
     if (parsedFace.value !== undefined) {
@@ -2441,18 +2649,76 @@ export class FontMetricsAuthority {
     };
   }
 
+  _bindingFaceWeight(binding) {
+    if (binding && typeof binding.fontWeight === 'number' && Number.isFinite(binding.fontWeight) && binding.fontWeight > 0) {
+      return binding.fontWeight;
+    }
+    return resolveFaceWeight(binding && binding.face ? binding.face : null);
+  }
+
+  _bindingFaceStyle(binding) {
+    if (binding && typeof binding.fontStyle === 'string' && binding.fontStyle !== '') {
+      return normalizeRequestedStyle(binding.fontStyle);
+    }
+    return resolveFaceStyle(binding && binding.face ? binding.face : null);
+  }
+
+  _facesOfFamily(face) {
+    if (!face) return [];
+    const familyKey = face.fontFamily !== undefined && face.fontFamily !== null
+      ? normalizeFamilyKey(face.fontFamily)
+      : '';
+    const out = [];
+    for (const candidate of this._faces.values()) {
+      if (candidate.retired) continue;
+      const candidateKey = candidate.fontFamily !== undefined && candidate.fontFamily !== null
+        ? normalizeFamilyKey(candidate.fontFamily)
+        : '';
+      const sameFamily = familyKey !== '' && candidateKey === familyKey;
+      const sameFontKey = candidate.fontKey !== undefined && face.fontKey !== undefined
+        && String(candidate.fontKey) === String(face.fontKey);
+      if (sameFamily || sameFontKey) out.push(candidate);
+    }
+    return out;
+  }
+
+  _selectFaceByWeightStyle(faces, targetWeight, targetStyle) {
+    const live = (faces || []).filter((face) => face && !face.retired);
+    if (live.length === 0) return null;
+    const styleOrder = stylePreferenceOrder(targetStyle);
+    for (const style of styleOrder) {
+      const group = live.filter((face) => resolveFaceStyle(face) === style);
+      if (group.length === 0) continue;
+      const orderedWeights = weightPreferenceOrder(group.map((face) => resolveFaceWeight(face)), targetWeight);
+      for (const weight of orderedWeights) {
+        const matches = group.filter((face) => resolveFaceWeight(face) === weight);
+        if (matches.length === 0) continue;
+        matches.sort((a, b) => Number(a.faceIndex || 0) - Number(b.faceIndex || 0));
+        return matches[0];
+      }
+    }
+    return live.slice().sort((a, b) => Number(a.faceIndex || 0) - Number(b.faceIndex || 0))[0] || null;
+  }
+
   _pickMatchingBinding(candidates, spec, opts, fontKeyId, targetFace, allowCrossKey = false) {
     const active = this._activeBinding;
-    let best = null;
-    let bestScore = -Infinity;
+    const parsedFace = parseRequestFaceIndex(spec.faceIndex);
+    if (!parsedFace.ok) return null;
     const allowSizeMismatch = opts.allowSizeMismatch === true;
     const allowLsMismatch = opts.allowLetterSpacingMismatch === true;
+    const familyFaces = targetFace ? this._facesOfFamily(targetFace) : [];
+    const fallbackFace = this._activeFace && !this._activeFace.retired ? this._activeFace : null;
+    const fallbackWeight = fallbackFace ? resolveFaceWeight(fallbackFace) : 400;
+    const wantedWeight = spec.fontWeight !== undefined
+      ? normalizeRequestedWeight(spec.fontWeight, fallbackWeight)
+      : null;
+    const wantedStyle = normalizeRequestedStyle(spec.fontStyle);
+    const eligible = [];
     for (const b of candidates) {
-      if (b.retired) continue;
-      if (targetFace && b.face !== targetFace) continue;
+      if (!b || b.retired) continue;
+      if (targetFace && b.face !== targetFace && !familyFaces.includes(b.face)) continue;
       if (!allowCrossKey && fontKeyId !== undefined && b.fontKeyId !== fontKeyId) continue;
-      const parsedFace = parseRequestFaceIndex(spec.faceIndex);
-      if (!parsedFace.ok || (parsedFace.value !== undefined && parsedFace.value !== b.faceIndex)) continue;
+      if (parsedFace.value !== undefined && parsedFace.value !== b.faceIndex) continue;
       if (spec.fontHash !== undefined && spec.fontHash !== null && !hashValuesEqual(spec.fontHash, b.fontHash)) continue;
       const reqFaceDigest = this._requestFaceDigest(spec);
       if (reqFaceDigest !== null && !this._requestDigestMatches(spec, this._bindingDigest(b))) continue;
@@ -2461,7 +2727,6 @@ export class FontMetricsAuthority {
       const reqSizeRaw = spec.fontSizePx !== undefined ? spec.fontSizePx : spec.fontSize;
       const coercedSize = reqSizeRaw !== undefined ? coerceRequestFontSizePx(reqSizeRaw) : undefined;
       if (reqSizeRaw !== undefined && !allowSizeMismatch && (!coercedSize.ok || Math.abs(coercedSize.value - b.fontSizePx) >= 1e-4)) continue;
-      const reqSize = coercedSize && coercedSize.ok ? coercedSize.value : undefined;
       if (spec.letterSpacingPx !== undefined || spec.letterSpacing !== undefined) {
         if (!allowLsMismatch) {
           const lsPx = letterSpacingInPx(resolveLetterSpacingRaw(spec, 0), b.fontSizePx);
@@ -2472,16 +2737,26 @@ export class FontMetricsAuthority {
         const reqKern = normalizeFontKerningInput(spec, b.fontKerning);
         if (reqKern !== b.fontKerning) continue;
       }
-
-      let score = b === active ? 20 : 0;
-      if (targetFace && b.face === targetFace) score += 15;
-      if (reqSize !== undefined) score += 5;
-      if (bestScore < score) {
-        bestScore = score;
-        best = b;
-      }
+      eligible.push(b);
     }
-    return best;
+    if (eligible.length === 0) return null;
+    if (wantedWeight === null) {
+      return eligible.find((b) => b === active) || eligible[0];
+    }
+    const styleOrder = stylePreferenceOrder(wantedStyle);
+    const weightOrder = weightPreferenceOrder(eligible.map((b) => this._bindingFaceWeight(b)), wantedWeight);
+    const compareBindings = (a, b) => {
+      const styleDelta = styleOrder.indexOf(this._bindingFaceStyle(a)) - styleOrder.indexOf(this._bindingFaceStyle(b));
+      if (styleDelta !== 0) return styleDelta;
+      const weightDelta = weightOrder.indexOf(this._bindingFaceWeight(a)) - weightOrder.indexOf(this._bindingFaceWeight(b));
+      if (weightDelta !== 0) return weightDelta;
+      const faceDelta = Number((a.face && a.face.faceIndex) || 0) - Number((b.face && b.face.faceIndex) || 0);
+      if (faceDelta !== 0) return faceDelta;
+      const activeDelta = (b === active ? 1 : 0) - (a === active ? 1 : 0);
+      if (activeDelta !== 0) return activeDelta;
+      return 0;
+    };
+    return eligible.slice().sort(compareBindings)[0] || null;
   }
 
   get authorityDescriptor() {
