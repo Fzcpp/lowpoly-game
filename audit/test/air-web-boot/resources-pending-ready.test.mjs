@@ -23,10 +23,16 @@ function deferred() {
   return { promise, resolve, reject };
 }
 
-function tick(times = 6) {
+async function tick(times = 6) {
   let p = Promise.resolve();
   for (let i = 0; i < times; i += 1) p = p.then(() => undefined);
-  return p;
+  await p;
+  await new Promise((r) => setTimeout(r, 0));
+}
+
+async function holdLoop(promise, maxMs = 2000) {
+  const t = setTimeout(() => {}, maxMs);
+  try { return await promise; } finally { clearTimeout(t); }
 }
 
 async function flushUnhandledTurns() {
@@ -157,7 +163,7 @@ test('(2) duplicate URLs dedup the underlying load after resolution canonicaliza
   await tick(12);
   assert.equal(calls, 1);
   gate.resolve(new Uint8Array([7]));
-  const faces = await batch;
+  const faces = await holdLoop(batch);
   assert.equal(faces.length, 2);
   assert.notEqual(faces[0].bytes.buffer, faces[1].bytes.buffer, 'deduped faces keep independent buffers');
 
@@ -245,7 +251,7 @@ test('(3) one failing optional resource neither hangs nor drops already-loaded s
       fetchText: async () => { throw new Error('gone'); },
     });
     loader.fetchText('https://cdn.test/missing.txt'); // intentionally un-awaited
-    const ready = await loader.whenReady({ timeoutMs: 200 });
+    const ready = await holdLoop(loader.whenReady({ timeoutMs: 200 }));
     assert.deepEqual(ready, { timedOut: false, pending: 0 });
 
     await flushUnhandledTurns();
@@ -266,7 +272,7 @@ test('(4) loader pending tracking: whenReady resolves after tracked loads settle
   });
 
   // Idle loader is ready immediately.
-  assert.deepEqual(await loader.whenReady(), { timedOut: false, pending: 0 });
+  assert.deepEqual(await holdLoop(loader.whenReady()), { timedOut: false, pending: 0 });
   assert.equal(loader.getPending(), 0);
 
   const p1 = loader.fetchBytes('https://cdn.test/one.bin');
@@ -280,14 +286,14 @@ test('(4) loader pending tracking: whenReady resolves after tracked loads settle
   assert.equal(readySettled, false, 'whenReady waits for pending tracked loads');
 
   gates.get('https://cdn.test/one.bin').resolve(new Uint8Array([1]));
-  await p1;
+  await holdLoop(p1);
   await tick(8);
   assert.equal(readySettled, false, 'still waiting on the second load');
   assert.equal(loader.getPending(), 1);
 
   gates.get('https://cdn.test/two.bin').resolve(new Uint8Array([2]));
-  await p2;
-  const ready = await readyPromise;
+  await holdLoop(p2);
+  const ready = await holdLoop(readyPromise);
   assert.equal(readySettled, true);
   assert.deepEqual(ready, { timedOut: false, pending: 0 });
   assert.equal(loader.getPending(), 0);
@@ -296,7 +302,7 @@ test('(4) loader pending tracking: whenReady resolves after tracked loads settle
   // hanging readiness forever.
   const hanging = createResourceLoader({ fetchBytes: () => new Promise(() => {}) });
   hanging.fetchBytes('https://cdn.test/never.bin'); // intentionally un-awaited
-  const timedOut = await hanging.whenReady({ timeoutMs: 30 });
+  const timedOut = await holdLoop(hanging.whenReady({ timeoutMs: 30 }));
   assert.equal(timedOut.timedOut, true);
   assert.equal(timedOut.pending, 1, 'timeout reports the still-pending count');
 
@@ -306,7 +312,7 @@ test('(4) loader pending tracking: whenReady resolves after tracked loads settle
     readyTimeoutMs: 30,
   });
   capped.fetchBytes('https://cdn.test/never2.bin');
-  const cappedReady = await capped.whenReady();
+  const cappedReady = await holdLoop(capped.whenReady());
   assert.equal(cappedReady.timedOut, true);
   assert.equal(cappedReady.pending, 1);
 });
@@ -337,15 +343,15 @@ test('(4) loader.track() registers external batches (fonts/images) in the same r
   assert.equal(settled, false);
 
   imageGate.resolve(new Uint8Array([2]));
-  const imgs = await batch;
+  const imgs = await holdLoop(batch);
   assert.equal(imgs.length, 2);
   await tick(8);
   assert.equal(settled, false, 'font batch still pending');
 
   fontGate.resolve(new Uint8Array([3]));
-  const faces = await fontBatch;
+  const faces = await holdLoop(fontBatch);
   assert.equal(faces.length, 1);
-  const ready = await readyPromise;
+  const ready = await holdLoop(readyPromise);
   assert.equal(settled, true);
   assert.deepEqual(ready, { timedOut: false, pending: 0 });
 });
@@ -365,10 +371,10 @@ test('(4) batch timeoutMs fails optional items open with RESOURCE_TIMEOUT instea
     };
 
     const t0 = Date.now();
-    const faces = await loadFontFaces([
+    const faces = await holdLoop(loadFontFaces([
       { family: 'Fast', url: 'https://cdn.test/fast.ttf' },
       { family: 'Hang', url: 'https://cdn.test/hang.ttf' },
-    ], { fetchBytes: slowFetch, timeoutMs: 40, cache: false });
+    ], { fetchBytes: slowFetch, timeoutMs: 40, cache: false }));
     const elapsed = Date.now() - t0;
     assert.ok(elapsed < 500, `batch must not hang on the stuck fetch (got ${elapsed}ms)`);
     assert.deepEqual(faces.map((f) => f.family), ['Fast']);
@@ -378,35 +384,35 @@ test('(4) batch timeoutMs fails optional items open with RESOURCE_TIMEOUT instea
 
     // A late-settling abandoned fetch resolves quietly (no unhandled
     // rejection, no delivered face).
-    const late = await loadFontFaces(
+    const late = await holdLoop(loadFontFaces(
       [{ family: 'Late', url: 'https://cdn.test/late.ttf' }],
       { fetchBytes: slowFetch, timeoutMs: 20, cache: false },
-    );
+    ));
     assert.equal(late.length, 0);
     assert.equal(late.errors[0].code, 'RESOURCE_TIMEOUT');
     await new Promise((r) => setTimeout(r, 120));
     assert.equal(late.length, 0, 'late bytes are not delivered after timeout');
 
-    const imgs = await loadImageBatch(
+    const imgs = await holdLoop(loadImageBatch(
       ['https://cdn.test/fast.png', 'https://cdn.test/hang.png'],
       { fetchBytes: slowFetch, timeoutMs: 40, cache: false, settle: true },
-    );
+    ));
     assert.deepEqual(imgs.map((r) => r.ok), [true, false]);
     assert.equal(imgs[1].error.code, 'RESOURCE_TIMEOUT');
 
     // required: true still fails closed on timeout.
     await assert.rejects(
-      loadFontFaces(
+      holdLoop(loadFontFaces(
         [{ family: 'Must', url: 'https://cdn.test/hang.ttf' }],
         { fetchBytes: slowFetch, timeoutMs: 30, required: true, cache: false },
-      ),
+      )),
       (err) => err && err.code === 'RESOURCE_TIMEOUT',
     );
     await assert.rejects(
-      loadImageBatch(
+      holdLoop(loadImageBatch(
         ['https://cdn.test/hang.png'],
         { fetchBytes: slowFetch, timeoutMs: 30, required: true, cache: false },
-      ),
+      )),
       (err) => err && err.code === 'RESOURCE_TIMEOUT',
     );
 
@@ -469,10 +475,10 @@ test('M1291 regression: descriptor without bytes or URL is missing-source; state
       : Promise.resolve(new Uint8Array([4]))),
     timeoutMs: 30,
   });
-  const viaLoader = await stateful.loadFontFaces([
+  const viaLoader = await holdLoop(stateful.loadFontFaces([
     { family: 'Ok', url: 'https://cdn.test/ok.ttf' },
     { family: 'Hang', url: 'https://cdn.test/hang.ttf' },
-  ]);
+  ]));
   assert.deepEqual(viaLoader.map((f) => f.family), ['Ok']);
   assert.equal(viaLoader.errors[0].code, 'RESOURCE_TIMEOUT');
 });
