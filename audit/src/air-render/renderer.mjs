@@ -1674,8 +1674,14 @@ export class WebGL2InstancedRenderer {
       && state.uploadedVersion === norm.version) {
       return state.texture;
     }
+    // M1313: ensureGradientTableGLTexture borrows TEXTURE_UNIT_GRAD and
+    // restores whatever the unit held (M1312) — e.g. a foreign Three icon /
+    // shadow texture. The table is therefore NOT guaranteed to remain bound
+    // when the call returns, so never record it in the frame cache here.
+    // Invalidate instead; the _bindGradTexture call immediately after this
+    // lookup rebinds the table and re-seeds the cache for steady-state hits.
+    this._frameGradTexture = UNKNOWN;
     const res = ensureGradientTableGLTexture(this.gl, norm, state);
-    if (state.texture) this._frameGradTexture = state.texture;
     if (res.uploaded) {
       this._stats.textureUploads += 1;
       this._stats.textureUploadBytes += res.uploadBytes;
@@ -1750,8 +1756,11 @@ export class WebGL2InstancedRenderer {
       && state.uploadedVersion === norm.version) {
       return state.texture;
     }
+    // M1313: see _gradTextureFor — the M1312 ensure restores the borrowed
+    // TEXTURE_UNIT_CLIP binding (foreign shadow map etc.), so drop the frame
+    // cache so _bindClipTexture always binds the table before the draw.
+    this._frameClipTexture = UNKNOWN;
     const res = ensureClipTableGLTexture(this.gl, norm, state);
-    if (state.texture) this._frameClipTexture = state.texture;
     if (res.uploaded) {
       this._stats.textureUploads += 1;
       this._stats.textureUploadBytes += res.uploadBytes;
