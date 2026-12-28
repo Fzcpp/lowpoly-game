@@ -228,6 +228,47 @@ test('buildFullDescriptorFromState tolerates null snapshot/context/options and i
   assert.ok(built.init.nodeRecords.every((rec) => Number.isInteger(rec.id) && rec.id >= 1));
 });
 
+test('diffForChanges text path uses sanitized kernel ids and never throws Lk2EncodeError on invalid baseline ids', () => {
+  const { ctx, init } = makeContextWithBaseline();
+  const badBaseline = {
+    ...init,
+    localToKernel: undefined,
+    nodeIdsByLocal: new Map([[1, 'bad']]),
+  };
+  delete badBaseline.localToKernel;
+  assert.doesNotThrow(() => ctx.diffForChanges(badBaseline, [{ index: 1, text: 'changed' }]));
+  const textResult = ctx.diffForChanges(badBaseline, [{ index: 1, text: 'changed' }]);
+  assert.equal(textResult.needsFull, false);
+  assert.ok(textResult.ops.some((op) => op.nodeId === 2));
+  assert.ok(textResult.ops.every((op) => op.nodeId === undefined || (Number.isInteger(op.nodeId) && op.nodeId >= 1 && op.nodeId <= 0xfffffffe)));
+  const slotBaseline = {
+    ...init,
+    localToKernel: undefined,
+    nodeIdsByLocal: new Map([[0, 'bad'], [1, NaN], [2, -1]]),
+  };
+  delete slotBaseline.localToKernel;
+  assert.doesNotThrow(() => ctx.diffForChanges(slotBaseline, [{ name: 'label', value: 'changed' }]));
+  const slotResult = ctx.diffForChanges(slotBaseline, [{ name: 'label', value: 'changed' }]);
+  assert.equal(slotResult.needsFull, false);
+  assert.ok(slotResult.ops.every((op) => op.nodeId === undefined || (Number.isInteger(op.nodeId) && op.nodeId >= 1 && op.nodeId <= 0xfffffffe)));
+});
+
+test('buildInitialTree and buildFullDescriptorFromState drop garbage hand-built rootLocalIndices from descriptor.roots', () => {
+  const plan = makePlan();
+  const handPlan = { ...plan, rootLocalIndices: ['x', -1, 0, NaN, 0.5, null, 999, 2] };
+  const ctx = createTemplateDescriptorContext(handPlan);
+  const initial = ctx.buildInitialTree();
+  const isValidKernelId = (id) => Number.isInteger(id) && id >= 1 && id <= 0xfffffffe;
+  assert.ok(initial.descriptor.roots.length > 0);
+  assert.ok(initial.descriptor.roots.every(isValidKernelId));
+  assert.deepEqual(initial.descriptor.roots, [1, 3]);
+  const full = buildFullDescriptorFromState(handPlan, {});
+  assert.ok(full.descriptor.roots.length > 0);
+  assert.ok(full.descriptor.roots.every(isValidKernelId));
+  assert.deepEqual(full.descriptor.roots, [1, 3]);
+  assert.ok(full.init.nodeRecords.every((rec) => isValidKernelId(rec.id)));
+});
+
 test('valid documented behavior still works end to end', () => {
   const { ctx, init } = makeContextWithBaseline();
   const result = ctx.diffForChanges(init, [{ name: 'w', value: '150px' }]);

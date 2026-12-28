@@ -1193,12 +1193,13 @@ export function createTemplateDescriptorContext(templatePlan, options = {}) {
       nodeRecords.push(rec);
     }
 
-    const rootIds = planRootIndices.map((li) => {
+    const rootIds = [];
+    for (const li of planRootIndices) {
       const rootLocal = sanitizeLocalIndex(li);
-      if (rootLocal === null) return li + 1;
+      if (rootLocal === null || rootLocal >= planNodes.length) continue;
       const rootNode = planNodes[rootLocal] && typeof planNodes[rootLocal] === 'object' ? planNodes[rootLocal] : {};
-      return resolveKernelIdForLocal(rootLocal, ctx, rootNode);
-    });
+      rootIds.push(resolveKernelIdForLocal(rootLocal, ctx, rootNode));
+    }
     const descriptor = {
       treeKey: safeGet(ctx, 'treeKey') || safeGet(ctxOptions, 'treeKey'),
       viewport,
@@ -1250,16 +1251,20 @@ export function createTemplateDescriptorContext(templatePlan, options = {}) {
     let localToKernel = new Map();
     const suppliedMap = safeGet(current, 'localToKernel') || safeGet(current, 'nodeIdsByLocal');
     if (suppliedMap instanceof Map) {
-      for (const [localKey, kernelValue] of suppliedMap) {
-        const local = sanitizeLocalIndex(localKey);
-        const kernel = validKernelId(kernelValue);
-        if (local !== null && kernel !== undefined) localToKernel.set(local, kernel);
+      try {
+        for (const [localKey, kernelValue] of suppliedMap) {
+          const local = sanitizeLocalIndex(localKey);
+          const kernel = validKernelId(kernelValue);
+          if (local !== null && kernel !== undefined) localToKernel.set(local, kernel);
+        }
+      } catch {
+        // A hostile map iterator keeps whatever valid entries were read so far.
       }
     }
-    if (localToKernel.size === 0) {
-      for (let i = 0; i < nodesLength; i += 1) localToKernel.set(i, i + 1);
+    for (let i = 0; i < nodesLength; i += 1) {
+      if (!localToKernel.has(i)) localToKernel.set(i, i + 1);
     }
-    const nodeIdsByLocal = suppliedMap instanceof Map ? suppliedMap : localToKernel;
+    const nodeIdsByLocal = localToKernel;
     let nextStyleId = safeGet(current, 'nextStyleId');
     if (!Number.isInteger(nextStyleId) || nextStyleId < 1) nextStyleId = Math.max(...styleIdsByNode.filter((id) => Number.isInteger(id)), 0) + 1;
     let nextTextId = safeGet(current, 'nextTextId');
@@ -1497,14 +1502,11 @@ export function createTemplateDescriptorContext(templatePlan, options = {}) {
       if (local === null || local >= planNodes.length) continue;
       let kernelId;
       try {
-        kernelId = coerced.nodeIdsByLocal instanceof Map ? coerced.nodeIdsByLocal.get(local) : coerced.localToKernel.get(local);
+        kernelId = validKernelId(coerced.localToKernel instanceof Map ? coerced.localToKernel.get(local) : undefined);
       } catch {
         kernelId = undefined;
       }
-      if (!kernelId) {
-        try { kernelId = coerced.localToKernel.get(local); } catch { kernelId = undefined; }
-      }
-      if (!kernelId) continue;
+      if (kernelId === undefined) continue;
       const style = nextStyles[local] || {};
       let bundle;
       try {
@@ -1754,12 +1756,13 @@ export function buildFullDescriptorFromState(templateContext, stateSnapshot, con
   }
 
   const planRoots = Array.isArray(safeGet(plan, 'rootLocalIndices')) ? safeGet(plan, 'rootLocalIndices') : [];
-  const rootIds = planRoots.map((li) => {
+  const rootIds = [];
+  for (const li of planRoots) {
     const rootLocal = sanitizeLocalIndex(li);
-    if (rootLocal === null) return li + 1;
+    if (rootLocal === null || rootLocal >= planNodes.length) continue;
     const rootNode = planNodes[rootLocal] && typeof planNodes[rootLocal] === 'object' ? planNodes[rootLocal] : {};
-    return resolveKernelIdForLocal(rootLocal, ctx, rootNode);
-  });
+    rootIds.push(resolveKernelIdForLocal(rootLocal, ctx, rootNode));
+  }
 
   const descriptor = {
     viewport: safeGet(ctx, 'viewport'),
