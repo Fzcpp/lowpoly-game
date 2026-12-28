@@ -291,11 +291,23 @@ test('M1391 GLSL BOX branch masks only the border ring for dashed/dotted and kee
     'outC = combineFillAndBorder(toPremul(vColor), covOuter, covInner, borderW, vBorderColor) * clipCov;',
   ), 'solid border path stays combineFillAndBorder');
 
-  // Mask scales ring coverage only; the fill keeps covInner.
+  // Mask scales ring coverage only; the fill is painted under the border over
+  // the full outer coverage so dash gaps / zero-width bands show the element
+  // background (rev-m1391-dpqhd3 P2: crossy banners have same-item backgrounds).
   assert.ok(MAIN_FRAGMENT_SHADER.includes(
     'float ringCov = clamp(covOuter - covInner, 0.0, 1.0) * clamp(ringMask, 0.0, 1.0);',
   ));
-  assert.ok(MAIN_FRAGMENT_SHADER.includes('vec4 fillPart = (unitPremulFill * covInner) * (1.0 - ringA);'));
+  assert.ok(MAIN_FRAGMENT_SHADER.includes('vec4 fillPart = (unitPremulFill * covOuter) * (1.0 - ringA);'));
+  assert.equal(
+    MAIN_FRAGMENT_SHADER.split('vec4 fillPart = (unitPremulFill * covOuter) * (1.0 - ringA);').length - 1,
+    1,
+    'only combineFillAndBorderMasked paints fill over covOuter (solid combine stays covInner)',
+  );
+  assert.ok(MAIN_FRAGMENT_SHADER.includes('vec4 fillPart = (unitPremulFill * covInner) * (1.0 - ringA);'),
+    'solid combineFillAndBorder keeps its covInner fill shape');
+  assert.ok(MAIN_FRAGMENT_SHADER.includes('unitPremulFill * covOuter) * (1.0 - ringA)') ||
+    MAIN_FRAGMENT_SHADER.includes('unitPremulFill * covOuter'),
+    'masked combine fill base reaches the outer edge (comment documents under-border fill)');
 
   // Period cannot be zero (no division-by-zero / giant-period-solid degeneracy).
   assert.ok(MAIN_FRAGMENT_SHADER.includes('float period = max(dashLen + gapLen, 0.0001);'));
@@ -455,4 +467,69 @@ test('M1391 rework non-uniform dashed/dotted BOX borders keep the uniform shader
   });
   assert.deepEqual(manualFields.aUVRect, [2, 0, 2, 0]);
   assert.equal(manualFields.aExtra[1], BORDER_STYLE.DASHED);
+});
+
+// CPU mirror of the exact GLSL arithmetic in combineFillAndBorderMasked
+// (audit/src/air-render/shaders.mjs): fill is premultiplied by covOuter and
+// composited under the (possibly masked) ring, never tinted away in the ring.
+function combineFillAndBorderMaskedMirror(fill, covOuter, covInner, ringMask, borderW, bCol) {
+  if (borderW <= 0 || bCol[3] <= 0) return fill.map((c) => c * covOuter);
+  const ringCov = Math.min(1, Math.max(0, covOuter - covInner)) * Math.min(1, Math.max(0, ringMask));
+  const ringA = bCol[3] * ringCov;
+  return [
+    bCol[0] * ringA + fill[0] * covOuter * (1 - ringA),
+    bCol[1] * ringA + fill[1] * covOuter * (1 - ringA),
+    bCol[2] * ringA + fill[2] * covOuter * (1 - ringA),
+    ringA + fill[3] * covOuter * (1 - ringA),
+  ];
+}
+
+test('M1391 masked combine: dash gaps and zero-width bands expose the same-item background, not transparency', () => {
+  const fill = [1, 0.96, 0.78, 1]; // #fff5c8 premultiplied (a=1)
+  const bCol = [0.78, 0.6, 0.09, 1]; // #c89a18 opaque border
+
+  // Dashed ring pixel in a gap: covOuter=1, covInner=0, ringMask=0 -> bg, not 0.
+  const gap = combineFillAndBorderMaskedMirror(fill, 1, 0, 0, 2, bCol);
+  assert.ok(gap[3] > 0.99, `dash-gap alpha must be the fill alpha, got ${gap[3]}`);
+  close(gap[0], fill[0], 1e-9, 'dash-gap red is the element background');
+  close(gap[1], fill[1], 1e-9, 'dash-gap green is the element background');
+  close(gap[2], fill[2], 1e-9, 'dash-gap blue is the element background');
+
+  // Non-uniform zero-width side band: same ring geometry for left/right bands.
+  const zeroBand = combineFillAndBorderMaskedMirror(fill, 1, 0, 0, 2, bCol);
+  assert.ok(zeroBand[3] > 0.99, 'zero-width band shows the fill like the solid strip path');
+
+  // Dash-on pixel: ring wins, fill is covered underneath.
+  const on = combineFillAndBorderMaskedMirror(fill, 1, 0, 1, 2, bCol);
+  close(on[3], 1, 1e-9, 'dash-on alpha saturates');
+  close(on[0], bCol[0], 1e-9, 'dash-on red is the border color');
+  close(on[2], bCol[2], 1e-9, 'dash-on blue is the border color');
+
+  // Inner pixel (inside covInner): fill shows, ring does not leak in.
+  const inner = combineFillAndBorderMaskedMirror(fill, 1, 1, 0, 2, bCol);
+  close(inner[0], fill[0], 1e-9, 'inner red untouched');
+  close(inner[3], 1, 1e-9, 'inner alpha untouched');
+
+  // Translucent same-item background (e.g. rgba(255,255,255,.45)): gap keeps it.
+  const translucent = combineFillAndBorderMaskedMirror([0.45, 0.45, 0.45, 0.45], 1, 0, 0, 2, bCol);
+  close(translucent[3], 0.45, 1e-9, 'translucent bg alpha preserved in dash gap');
+
+  // Source contract: masked helper pins covOuter fill; solid helper stays covInner.
+  assert.ok(MAIN_FRAGMENT_SHADER.includes('vec4 fillPart = (unitPremulFill * covOuter) * (1.0 - ringA);'));
+  assert.ok(MAIN_FRAGMENT_SHADER.includes('vec4 fillPart = (unitPremulFill * covInner) * (1.0 - ringA);'));
+
+  // The crossy fixture that motivated M1391 carries a same-item background and
+  // the pattern: the plan item keeps both bgColor and borderPattern together.
+  const { sideTables, styleOf } = resolveStyle({
+    border: '2px dashed #c89a18',
+    borderRadius: '12px',
+    background: '#fff5c8',
+  });
+  const plan = planForStyle(styleOf, { sideTables });
+  const item = plan.items[0];
+  assert.equal(item.borderStyle, BORDER_STYLE.DASHED);
+  close(item.color[0], 1, 1e-6, 'same-item bg red');
+  close(item.color[1], 245 / 255, 1e-6, 'same-item bg green');
+  close(item.color[2], 200 / 255, 1e-6, 'same-item bg blue');
+  close(item.color[3], 1, 1e-6, 'same-item bg alpha');
 });
