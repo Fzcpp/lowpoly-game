@@ -209,6 +209,7 @@ test('invariant m1126: throwing sameComputed/sameInherited hooks degrade to "cha
     _selfStyleInvalid: true,
     inheritRev: 5,
   };
+  const prev = node._computed;
   const out = getComputedStyleBridged(
     node,
     () => ({ color: 'red', fontSize: '16px' }),
@@ -216,7 +217,7 @@ test('invariant m1126: throwing sameComputed/sameInherited hooks degrade to "cha
   );
   assert.equal(out.color, 'red');
   // Equal values were NOT trusted from a throwing hook: fresh object chosen.
-  assert.notEqual(out, node._computed === out ? {} : out);
+  assert.notEqual(out, prev);
 
   const node2 = {
     _computed: { color: 'red' },
@@ -319,6 +320,103 @@ test('invariant m1126: scoped invalidation terminates on cyclic child graphs', (
   assert.equal(res2.visited, 2);
   assert.equal(res2.affected.filter((n) => n === c1).length, 1);
   assert.equal(res2.affected.filter((n) => n === c2).length, 1);
+});
+
+test('invariant m1126-r1: throwing pseudoElement accessor still ensures ancestor freshness (no stale child)', () => {
+  const parent = {
+    _computed: { color: 'red' },
+    _selfStyleInvalid: true,
+    _computedTouched: true,
+    _computedRuleRev: 1,
+    inheritRev: 0,
+    _children: [],
+  };
+  const child = {
+    _computed: { color: 'red' },
+    _computedTouched: true,
+    _computedRuleRev: 1,
+    inheritRev: 0,
+    _computedInheritRev: 0,
+    parentElement: parent,
+    _children: [],
+  };
+  parent._children.push(child);
+  const opts = { ruleRev: 1 };
+  Object.defineProperty(opts, 'pseudoElement', {
+    enumerable: true,
+    get() { throw new Error('boom-pseudo'); },
+  });
+  let parentServed = false;
+  const out = getComputedStyleBridged(child, (n) => {
+    if (n === parent) {
+      parentServed = true;
+      return { color: 'blue', _vars: { '--c': 'blue' } };
+    }
+    // Child host resolution inherits from whatever the parent cache now holds.
+    const inheritedVars = parent._computed && parent._computed._vars;
+    return { color: inheritedVars ? inheritedVars['--c'] : 'red', _vars: inheritedVars };
+  }, opts);
+  // The unreadable pseudoElement degrades to the normal element path, and the
+  // normal path includes ensuring ancestors are fresh before the child check:
+  // the dirty parent must be resolved (bumping its inheritRev) so the child
+  // can no longer look fresh against stale inherited values.
+  assert.equal(parentServed, true);
+  assert.equal(parent._computed.color, 'blue');
+  assert.notEqual(parent.inheritRev, 0);
+  assert.equal(out.color, 'blue', 'child must follow the refreshed parent, not serve stale red');
+});
+
+test('invariant m1126-r1: revoked-proxy varNames degrades instead of leaking a foreign TypeError', () => {
+  const root = { _computed: { color: 'r' }, _computedTouched: true, inheritRev: 0, _children: [] };
+  const revoked = revocableComputed(['--x']);
+  const res = invalidateComputedScoped(root, { variable: '--x', varNames: revoked });
+  assert.equal(res.visited, 1);
+  assert.equal(res.invalidated, 1);
+  assert.equal(root._selfStyleInvalid, true);
+  assert.equal(root._inheritDirtyCandidate, true, 'variable fallback still marks the var dimension');
+
+  // A spec whose varNames accessor throws funnels to the same degradation.
+  const root2 = { _computed: { color: 'r' }, _computedTouched: true, inheritRev: 0, _children: [] };
+  const spec = { variable: '--y' };
+  Object.defineProperty(spec, 'varNames', {
+    enumerable: true,
+    get() { throw new Error('boom-varnames'); },
+  });
+  assert.doesNotThrow(() => invalidateComputedScoped(root2, spec));
+});
+
+test('invariant m1126-r1: function-typed invalidateComputedSelf detail still invalidates', () => {
+  for (const key of ['forceFlag', 'reason', 'affectsInherited', 'hasVar']) {
+    const node = { _computed: { color: 'r' }, _computedTouched: true, inheritRev: 0 };
+    const detail = {};
+    detail[key] = () => 'fn';
+    assert.equal(invalidateComputedSelf(node, detail), true, `${key} fn-value must not no-op`);
+    assert.equal(node._selfStyleInvalid, true);
+    assert.equal(node._computedInvalid, true);
+    assert.equal(node._computedInvalidReason, 'self', 'non-string reason coerces to self');
+  }
+  const node = { _computed: { color: 'r' }, _computedTouched: true, inheritRev: 0 };
+  assert.equal(invalidateComputedSelf(node, { affectsInherited: () => true }), true);
+  assert.equal(node._inheritDirtyCandidate, true, 'function flag follows normal truthiness');
+});
+
+test('invariant m1126-r1: changes.reason must not re-scope an explicit string reason argument', () => {
+  const root = {
+    _computed: { color: 'r' }, _computedTouched: true, inheritRev: 0, _computedMediaEpoch: 1, _children: [],
+  };
+  const child = {
+    _computed: { color: 'r' }, _computedTouched: true, inheritRev: 0, _computedMediaEpoch: 1, _children: [], parentElement: root,
+  };
+  root._children.push(child);
+  const res = invalidateComputedScoped(root, 'media', { reason: 'rules', mediaEpoch: 2 });
+  assert.equal(res.reason, 'media', 'explicit string argument wins over the changes bag');
+  assert.equal(child._selfStyleInvalid, true);
+  assert.equal(child._computedInvalidReason, 'media');
+
+  // Object-form reason still derives its label from the spec bag itself.
+  const root2 = { _computed: { color: 'r' }, _computedTouched: true, inheritRev: 0, _children: [] };
+  const res2 = invalidateComputedScoped(root2, { reason: 'rules', ruleRev: 2 });
+  assert.equal(res2.reason, 'rules');
 });
 
 test('invariant m1126: var-scoped invalidation survives throwing style/_vars accessors', () => {

@@ -66,6 +66,9 @@ const STAMP_FIELDS = Object.freeze({
 // cache was stored.
 
 const UNREADABLE = Symbol('computed-cache:unreadable-value');
+// Depth cap for ancestor freshness walks (see ensureAncestorsFresh): past
+// this many ancestors we stop resolving and rely on the caller's own
+// freshness check; bounded termination beats an unbounded stack walk.
 const MAX_ANCESTOR_DEPTH = 512;
 const MAX_VALUE_COMPARE_DEPTH = 32;
 
@@ -748,9 +751,12 @@ export function getComputedStyleBridged(target, hostResolveComputedStyle, option
   }
   const opts = safeOptions(options);
   // A throwing pseudoElement accessor degrades to "no pseudo-element" (the
-  // normal element path), never a leaked accessor exception.
+  // normal element path), never a leaked accessor exception. The normal path
+  // includes ensuring ancestors are fresh, so freshness must be decided
+  // independently of pseudoElement readability: coupling them would serve a
+  // stale child whose own stamps still match while its parent is dirty.
   const pseudoElement = safeGet(opts, 'pseudoElement');
-  const ensureFresh = pseudoElement !== UNREADABLE && safeGet(opts, 'ensureParentFresh') !== false;
+  const ensureFresh = safeGet(opts, 'ensureParentFresh') !== false;
 
   // Pseudo-elements (::before/::after/::first-line) do not live in `_computed` on tree.js
   // (shim.js:503-517 handles them separately); pass straight through to the host.
@@ -784,11 +790,11 @@ export function getComputedStyleBridged(target, hostResolveComputedStyle, option
 
 export function invalidateComputedSelf(node, detail = {}) {
   if (!node || (typeof node !== 'object' && typeof node !== 'function')) return false;
+  // Function-typed detail fields are not hostile accessors (accessors throw;
+  // they do not return functions), so they follow normal JS semantics here:
+  // truthy flags mark the node, and a non-string reason coerces to 'self' at
+  // :800. Bail-out on function values would silently lose the invalidation.
   const bag = safeOptions(detail);
-  if (typeof safeGet(bag, 'forceFlag') === 'function' || typeof safeGet(bag, 'reason') === 'function'
-    || typeof safeGet(bag, 'affectsInherited') === 'function' || typeof safeGet(bag, 'hasVar') === 'function') {
-    return false;
-  }
   const computed = safeGet(node, '_computed');
   if (computed === null && !safeGet(node, '_computedTouched')) {
     // Never materialized: nothing cached to invalidate.
@@ -877,16 +883,18 @@ function normalizeScopedSpec(reason, changes) {
     if (changes && typeof changes === 'object') spec = shallowCopyOptions(changes);
     else if (changes !== undefined && (label === 'context' || label === 'contextSignature')) spec.contextSignature = changes;
   }
-  if (!reasonIsObject && changes && typeof changes === 'object') {
-    const nReason = safeGet(spec, 'reason');
-    const nKind = safeGet(spec, 'kind');
-    const nType = safeGet(spec, 'type');
-    if (typeof nReason === 'string' && nReason !== '') label = nReason;
-    else if (typeof nKind === 'string' && nKind !== '') label = nKind;
-    else if (typeof nType === 'string' && nType !== '') label = nType;
+  // A reason/kind/type field inside the changes bag is diagnostics only: the
+  // caller's explicit string argument already fixed the label (base behavior),
+  // so it must never re-scope an invalidation away from that argument. Only a
+  // default 'scoped' label may still adopt the bag's reason.
+  if (label === 'scoped') {
+    const bagLabel = safeGet(spec, 'reason');
+    const bagKind = safeGet(spec, 'kind');
+    const bagType = safeGet(spec, 'type');
+    if (typeof bagLabel === 'string' && bagLabel !== '') label = bagLabel;
+    else if (typeof bagKind === 'string' && bagKind !== '') label = bagKind;
+    else if (typeof bagType === 'string' && bagType !== '') label = bagType;
   }
-  const specLabel = safeGet(spec, 'reason');
-  if (typeof specLabel === 'string' && specLabel !== '' && label === 'scoped') label = specLabel;
 
   switch (label) {
     case 'rules':
@@ -974,15 +982,21 @@ export function invalidateComputedScoped(root, reason = 'scoped', changes = unde
 
   const varNames = [];
   const rawVarNames = safeGet(spec, 'varNames');
+  // A revoked-proxy varNames bag throws on ANY property read (including the
+  // Symbol.iterator probe below), so the whole collection stays inside one
+  // guard and degrades to spec.variable/varName instead of leaking.
   const collectVarNames = () => {
-    if (safeIsArray(rawVarNames)) {
-      for (const v of rawVarNames) varNames.push(safeString(v));
-    } else if (rawVarNames && typeof rawVarNames[Symbol.iterator] === 'function') {
-      try {
+    try {
+      if (safeIsArray(rawVarNames)) {
         for (const v of rawVarNames) varNames.push(safeString(v));
-      } catch {
-        // Non-enumerable var bag: degrade to spec.variable/varName below.
+      } else if (rawVarNames) {
+        const iteratorFn = safeGet(rawVarNames, Symbol.iterator);
+        if (typeof iteratorFn === 'function') {
+          for (const v of rawVarNames) varNames.push(safeString(v));
+        }
       }
+    } catch {
+      // Non-enumerable var bag: degrade to spec.variable/varName below.
     }
   };
   collectVarNames();
@@ -1069,6 +1083,8 @@ export function invalidateComputedScoped(root, reason = 'scoped', changes = unde
     if (safeIsArray(children)) {
       const snapshot = [];
       try {
+        // Snapshot cap: hostile/degenerate child lists are truncated rather
+        // than materialized without bound; traversal then covers a prefix.
         const count = Math.min(safeGet(children, 'length') || 0, 1000000);
         for (let i = 0; i < count; i += 1) snapshot.push(safeGet(children, i));
       } catch {
