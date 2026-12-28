@@ -138,6 +138,17 @@ export function collectEntriesFromOps(ops, label = 'statePatch.ops') {
       throw new Error(`${itemLabel}: unknown slot opcode ${String(code)}`);
     }
 
+    // An entry-shaped object (valueType/valueTypeCode/kind present, no op/opcode)
+    // carries its value type in `type`; resolving `type` as an opcode first would
+    // collide PATCH_VALUE_TYPES.U8=5 with SET_VISIBLE=5 and drop the explicit
+    // valueType entirely, diverging from patch-entry position / applySlotOps'
+    // APPLY_STATE_PATCH entry branch. Bare numeric `type` without a value-type
+    // field still resolves as an opcode (applySlotOps parity).
+    if (item.op === undefined && item.opcode === undefined
+      && (item.valueType !== undefined || item.valueTypeCode !== undefined || item.kind !== undefined)) {
+      out.push(normalizeEntryObject(item, itemLabel));
+      continue;
+    }
     const code = item.op !== undefined ? item.op : item.opcode !== undefined ? item.opcode : item.type;
     if (code === APPLY_STATE_PATCH) {
       const table = item.patches !== undefined ? item.patches
@@ -145,8 +156,12 @@ export function collectEntriesFromOps(ops, label = 'statePatch.ops') {
           : item.table !== undefined ? item.table : item.patch;
       if (table !== undefined) {
         if (!table || typeof table === 'string' || typeof table[Symbol.iterator] !== 'function') throw new TypeError(`${itemLabel}: APPLY_STATE_PATCH patches must be iterable`);
+        // Base aliases mirror extractApplyStatePatchOperand (runtime/templates.mjs):
+        // instanceByteOffset / baseByteOffset / byteOffsetInPool / offset.
         const base = item.instanceByteOffset !== undefined ? item.instanceByteOffset
-          : item.baseByteOffset !== undefined ? item.baseByteOffset : 0;
+          : item.baseByteOffset !== undefined ? item.baseByteOffset
+            : item.byteOffsetInPool !== undefined ? item.byteOffsetInPool
+              : item.offset !== undefined ? item.offset : 0;
         assertNonNegInt(base, `${itemLabel} APPLY_STATE_PATCH basePoolOffset`);
         for (const entry of table) {
           const normalized = Array.isArray(entry) ? normalizeTupleEntry(entry, itemLabel) : normalizeEntryObject(entry, itemLabel);
