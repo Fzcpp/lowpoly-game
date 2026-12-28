@@ -28,6 +28,19 @@
 // - Steady-state frames with no new glyph pixels issue ZERO texSubImage2D calls
 //   and report textureUploads: 0. Glyph atlases always use filter:'linear'
 //   (M934 LINEAR preserved) and textureManager's M908 live-bind verification.
+// - GL state hygiene (M1080): flush()/ensurePage()/draw hooks snapshot caller
+//   UNPACK_* pixelStorei flags and ACTIVE_TEXTURE before uploading and restore
+//   them in a finally (also on texSubImage2D false-return or throw, and on
+//   pixelStorei pin throw). Draw hooks also save/restore unit 0's live
+//   TEXTURE_BINDING_2D so the draw samples the caller's bound texture. Direct
+//   flush/ensurePage leave unit 0 bound to the last uploaded atlas, matching
+//   textureManager.updateSubTexture / flushAtlasUploads.
+// - Failure & lifecycle hygiene (M1080): texSubImage2D returning false is a
+//   failure (never marks shadow/bookkeeping clean; unsent rects/full-page dirty
+//   flags stay pending for exact retry). Failed createTexture on replacement
+//   never leaves pagesEntries aliasing a released texId; vanished pages and
+//   their dirty keys are always released/cleaned deterministically even when
+//   another page fails, and pages flush in ascending pageIndex order.
 
 import { createTextureManager } from './texture-manager.mjs';
 import { coalesceDirtyRects } from './atlas-dirty.mjs';
@@ -178,15 +191,30 @@ export function createGlyphAtlasUploader(options = {}) {
     return Number.isInteger(page.pageIndex) && page.pageIndex >= 0 ? page.pageIndex : 0;
   }
 
+  function queueFullDirtyToManager(entry) {
+    if (!entry || !hasManagerQueue) return false;
+    let res;
+    try {
+      res = manager.queueAtlasUpdate(entry.texId, {
+        full: true,
+        page: pagePixelsSource(entry),
+      });
+    } catch (_err) {
+      return false;
+    }
+    return res !== false;
+  }
+
   function markPageFullDirty(pageIndex) {
     if (!Number.isInteger(pageIndex) || pageIndex < 0) return;
     const entry = pagesEntries.get(pageIndex);
     if (entry && hasManagerQueue) {
-      // Full dirty with page pixels reference replaces coalesced sub-rects
-      // inside textureManager's batcher immediately.
-      manager.queueAtlasUpdate(entry.texId, { full: true, page: pagePixelsSource(entry) });
+      if (queueFullDirtyToManager(entry)) {
+        fallbackRectsByPage.delete(pageIndex);
+        explicitFullPages.delete(pageIndex);
+        return;
+      }
     }
-    fallbackRectsByPage.delete(pageIndex);
     explicitFullPages.add(pageIndex);
   }
 
@@ -250,6 +278,12 @@ export function createGlyphAtlasUploader(options = {}) {
     if (!Number.isFinite(rawW) || !Number.isFinite(rawH) || x1 <= x0 || y1 <= y0) return;
     const clipped = { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
 
+    const list = fallbackRectsByPage.get(pageIndex);
+    if (list && list.length > 0) {
+      list.push(clipped);
+      return;
+    }
+
     if (hasManagerQueue) {
       const pageSrc = pagePixelsSource(entry);
       const bytes = pageBytes(pageSrc);
@@ -259,28 +293,41 @@ export function createGlyphAtlasUploader(options = {}) {
       if (bytes && entry.shadow) {
         const pr = { x: clipped.x, y: clipped.y, w: clipped.w, h: clipped.h };
         if (sameBytesInRect(bytes, entry.width, entry.shadow, entry.width, pr, bpp)) return;
-        // Manager's queue now owns this dirty rect and holds its exact bytes
-        // in its staging mirror; keep shadow in lockstep with queued bytes so
-        // duplicate notifications don't enqueue twice.
-        copyRectInto(entry.shadow, entry.width, bytes, entry.width, pr, bpp);
       }
-      manager.queueAtlasUpdate(entry.texId, {
-        x: clipped.x,
-        y: clipped.y,
-        w: clipped.w,
-        h: clipped.h,
-        page: pageSrc,
-      });
-      updateBookkeeping(entry, pageSrc);
+      let queued;
+      try {
+        queued = manager.queueAtlasUpdate(entry.texId, {
+          x: clipped.x,
+          y: clipped.y,
+          w: clipped.w,
+          h: clipped.h,
+          page: pageSrc,
+        });
+      } catch (err) {
+        fallbackRectsByPage.set(pageIndex, [clipped]);
+        throw err;
+      }
+      if (queued === false) {
+        fallbackRectsByPage.set(pageIndex, [clipped]);
+        return;
+      }
+      // Manager's queue now owns this dirty rect and holds its exact bytes
+      // in its staging mirror; keep shadow in lockstep with queued bytes so
+      // duplicate notifications don't enqueue twice. Only mutate shadow AFTER
+      // the queue accepted the rect (never mark clean before queueing).
+      if (bytes && entry.shadow) {
+        copyRectInto(entry.shadow, entry.width, bytes, entry.width, clipped, bpp);
+      }
+      if (pageSrc) updateBookkeeping(entry, pageSrc);
       return;
     }
 
-    let list = fallbackRectsByPage.get(pageIndex);
-    if (!list) {
-      list = [];
-      fallbackRectsByPage.set(pageIndex, list);
+    let target = fallbackRectsByPage.get(pageIndex);
+    if (!target) {
+      target = [];
+      fallbackRectsByPage.set(pageIndex, target);
     }
-    list.push(clipped);
+    target.push(clipped);
   }
 
   // Wrap atlas mutating methods so glyph raster/pack placements accumulate
@@ -314,10 +361,10 @@ export function createGlyphAtlasUploader(options = {}) {
       const pageSrc = pagePixelsSource(entry);
       if (pageWasResetOrEvicted(pageSrc, entry)) {
         // Eviction replaced the page in-place: full upload replaces pending rects.
+        // Mark explicitFullPages until the upload actually succeeds so a failed
+        // flush still retries a full replacement on the next flush.
         explicitFullPages.add(loc.pageIndex);
-        if (hasManagerQueue) {
-          manager.queueAtlasUpdate(entry.texId, { full: true, page: pageSrc });
-        }
+        queueFullDirtyToManager(entry);
         updateBookkeeping(entry, pageSrc);
         return;
       }
@@ -369,6 +416,22 @@ export function createGlyphAtlasUploader(options = {}) {
     return [];
   }
 
+  function isTextureAlive(entry) {
+    if (!entry) return false;
+    if (typeof manager.has === 'function') {
+      try { return manager.has(entry.texId) === true; } catch (_err) { return false; }
+    }
+    if (typeof manager.getTextureHandle === 'function') {
+      try {
+        const h = manager.getTextureHandle(entry.texId);
+        return h !== null && h !== undefined;
+      } catch (_err) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   function releaseEntry(entry) {
     if (!entry) return;
     if (typeof manager.release === 'function') {
@@ -380,10 +443,23 @@ export function createGlyphAtlasUploader(options = {}) {
     }
   }
 
+  function discardEntry(pageIndex, entry) {
+    if (pagesEntries.get(pageIndex) === entry) pagesEntries.delete(pageIndex);
+    fallbackRectsByPage.delete(pageIndex);
+    explicitFullPages.delete(pageIndex);
+    releaseEntry(entry);
+  }
+
+  function consumeAllocatorDirtyOrEscalate(pageSrc) {
+    if (pageSrc && typeof pageSrc.consumeDirtyRects === 'function') {
+      try { pageSrc.consumeDirtyRects(); } catch (_err) { /* best-effort */ }
+    }
+  }
+
   function uploadFullPageImmediate(entry, pageSrc, reason) {
     const bytes = pageBytes(pageSrc);
     if (!bytes) return 0;
-    manager.updateSubTexture(entry.texId, {
+    const res = manager.updateSubTexture(entry.texId, {
       x: 0,
       y: 0,
       width: entry.width,
@@ -393,9 +469,20 @@ export function createGlyphAtlasUploader(options = {}) {
       // upload exact full page in one call, replacing pending sub-rects.
       coalesce: false,
     });
-    if (pageSrc && typeof pageSrc.consumeDirtyRects === 'function') {
-      try { pageSrc.consumeDirtyRects(); } catch (_err) { /* best-effort */ }
+    if (res === false) {
+      const err = new Error('atlas-texture-uploader: updateSubTexture returned false during full-page upload');
+      err.code = 'ERR_AIR_ATLAS_UPLOAD_FAILED';
+      throw err;
     }
+    // Drain any custom-manager queue entries that updateSubTexture did not
+    // supersede; only after both succeed is the page considered clean.
+    if (hasManagerQueue && typeof manager.flushAtlasUploads === 'function') {
+      manager.flushAtlasUploads(entry.texId);
+    }
+    consumeAllocatorDirtyOrEscalate(pageSrc);
+    // Clear pending uploader bookkeeping ONLY after the full upload succeeded.
+    explicitFullPages.delete(entry.pageIndex);
+    fallbackRectsByPage.delete(entry.pageIndex);
     totalFullUploads += 1;
     entry.lastReason = reason || 'full';
     entry.shadow = new Uint8Array(bytes.subarray(0, entry.byteLength));
@@ -406,69 +493,100 @@ export function createGlyphAtlasUploader(options = {}) {
 
   function syncExistingEntry(entry, pageSrc) {
     const pageIndex = entry.pageIndex;
+    if (!isTextureAlive(entry)) {
+      throw new Error(`atlas-texture-uploader: texture for page ${pageIndex} is no longer alive`);
+    }
     // Also honor allocator dirty rects (e.g. dirtyFull after clear/reset or
     // blits performed via an unwrapped reference captured before uploader).
     let allocatorFullDirty = false;
-    if (pageSrc && typeof pageSrc.consumeDirtyRects === 'function' && typeof manager.flushAtlasUploads === 'function') {
+    if (!explicitFullPages.has(pageIndex) && pageSrc && typeof pageSrc.consumeDirtyRects === 'function') {
       allocatorFullDirty = consumePageAllocatorDirty(entry, pageSrc);
     }
     const fullRequested = explicitFullPages.has(pageIndex) || allocatorFullDirty || pageWasResetOrEvicted(pageSrc, entry);
     if (fullRequested) {
-      explicitFullPages.delete(pageIndex);
-      fallbackRectsByPage.delete(pageIndex);
+      // Persist full-dirty in explicitFullPages until uploadFullPageImmediate
+      // succeeds (allocator consumeDirtyRects already drained its dirtyFull flag).
+      explicitFullPages.add(pageIndex);
       fullPageReplaces += 1;
       return uploadFullPageImmediate(entry, pageSrc, 'full-replace');
     }
 
     if (hasManagerQueue) {
-      // Queued rects live in manager's batcher. Flush them now; count GL uploads.
+      // Flush queued rects for THIS texture first so failed rects never get
+      // silently bypassed by later rects on the same texture.
       const res = manager.flushAtlasUploads(entry.texId);
       const uploaded = res && Number.isInteger(res.uploaded) ? res.uploaded : 0;
       const bytes = res && Number.isFinite(res.bytes) ? res.bytes : 0;
       if (uploaded > 0) {
         const bytesCpu = pageBytes(pageSrc);
         if (bytesCpu) {
-          // Refresh shadow over current dirty rects? Queued rects were coalesced
-          // inside manager, so simply refresh shadow across page (or flushed rects).
-          // Cheapest exact option: copy full page into shadow ONLY on upload frames.
           entry.shadow = new Uint8Array(bytesCpu.subarray(0, entry.byteLength));
         }
         noteStatUploads(uploaded, bytes);
         totalRectsUploaded += uploaded;
         entry.lastReason = 'dirty-rects';
       }
+      flushFallbackRects(entry, pageSrc);
       updateBookkeeping(entry, pageSrc);
       return uploaded;
     }
 
-    const list = fallbackRectsByPage.get(pageIndex) || [];
-    fallbackRectsByPage.delete(pageIndex);
-    if (list.length === 0) {
+    return flushFallbackRects(entry, pageSrc);
+  }
+
+  function flushFallbackRects(entry, pageSrc) {
+    const pageIndex = entry.pageIndex;
+    const list = fallbackRectsByPage.get(pageIndex);
+    if (!list || list.length === 0) {
+      fallbackRectsByPage.delete(pageIndex);
       updateBookkeeping(entry, pageSrc);
       return 0;
     }
+    // Keep the full unsent list in fallbackRectsByPage until uploads succeed
+    // (and re-add any rects that failed part-way through).
     const coalesced = coalesceDirtyRects(list, { width: entry.width, height: entry.height, maxRects, unionAreaRatio });
     const bpp = entry.bytesPerPixel;
     const bytes = pageBytes(pageSrc);
+    if (!bytes) return 0;
+    const rectsToSend = coalesced.map((r) => ({ ...r }));
+    fallbackRectsByPage.set(pageIndex, rectsToSend.map((r) => ({ ...r })));
     let count = 0;
-    for (const r of coalesced) {
+    let sentBytes = 0;
+    for (let i = 0; i < rectsToSend.length; i += 1) {
+      const r = rectsToSend[i];
       const tight = new Uint8Array(r.w * r.h * bpp);
       const rowBytes = r.w * bpp;
       for (let row = 0; row < r.h; row += 1) {
         const srcStart = ((r.y + row) * entry.width + r.x) * bpp;
         tight.set(bytes.subarray(srcStart, srcStart + rowBytes), row * rowBytes);
       }
-      manager.updateSubTexture(entry.texId, { x: r.x, y: r.y, width: r.w, height: r.h, data: tight });
+      let ok = false;
+      try {
+        const res = manager.updateSubTexture(entry.texId, { x: r.x, y: r.y, width: r.w, height: r.h, data: tight });
+        ok = res !== false;
+      } catch (err) {
+        fallbackRectsByPage.set(pageIndex, rectsToSend.slice(i).map((x) => ({ ...x })));
+        throw err;
+      }
+      if (!ok) {
+        fallbackRectsByPage.set(pageIndex, rectsToSend.slice(i).map((x) => ({ ...x })));
+        const err = new Error('atlas-texture-uploader: updateSubTexture returned false during dirty-rect upload');
+        err.code = 'ERR_AIR_ATLAS_UPLOAD_FAILED';
+        throw err;
+      }
       count += 1;
+      sentBytes += r.w * r.h * bpp;
     }
+    // Everything sent: clear fallback list and refresh shadow/bookkeeping.
+    fallbackRectsByPage.delete(pageIndex);
     entry.shadow = new Uint8Array(bytes.subarray(0, entry.byteLength));
     totalRectsUploaded += count;
     updateBookkeeping(entry, pageSrc);
-    noteStatUploads(count, coalesced.reduce((s, r) => s + r.w * r.h * bpp, 0));
+    noteStatUploads(count, sentBytes);
     return count;
   }
 
-  function ensurePage(page, pageIndex) {
+  function ensurePageImpl(page, pageIndex) {
     if (!page || typeof page !== 'object') return null;
     const width = Number(page.width);
     const height = Number(page.height);
@@ -476,86 +594,158 @@ export function createGlyphAtlasUploader(options = {}) {
     const format = mapPageFormat(page.format);
     const bytes = pageBytes(page);
     if (!bytes) return null;
+    const idx = Number.isInteger(pageIndex) && pageIndex >= 0 ? pageIndex : pageIndexOfPage(page);
 
-    let entry = pagesEntries.get(pageIndex);
-    if (entry && (entry.width !== width || entry.height !== height || entry.format !== format || entry.sourceRef !== page)) {
-      // Page object replaced (atlas.clear() + repack, preset reload, resize):
-      // release old texture and recreate full from current page pixels.
-      fallbackRectsByPage.delete(pageIndex);
-      explicitFullPages.delete(pageIndex);
-      releaseEntry(entry);
-      entry = null;
+    const existing = pagesEntries.get(idx);
+    if (existing) {
+      const replaceNeeded = existing.width !== width
+        || existing.height !== height
+        || existing.format !== format
+        || existing.sourceRef !== page
+        || !isTextureAlive(existing);
+      if (!replaceNeeded) {
+        existing.pageView = page;
+        syncExistingEntry(existing, page);
+        return existing;
+      }
+      // Page object replaced / resized / texture externally lost: detach and
+      // release the old entry FIRST (removing its key before createTexture) so a
+      // failing createTexture can never leave pagesEntries aliasing a released
+      // texId, and never resurrect old dirty rects on the fresh texture.
+      discardEntry(idx, existing);
     }
-    if (!entry) {
-      const texId = manager.createTexture({
-        width,
-        height,
-        format,
-        filter: 'linear',
-        wrap: 'clamp',
-        data: bytes,
-      });
-      const byteLength = width * height * bytesPerPixelFor(format);
-      entry = {
-        pageIndex,
-        texId,
-        width,
-        height,
-        format,
-        byteLength,
-        bytesPerPixel: bytesPerPixelFor(format),
-        sourceRef: page,
-        pageView: page,
-        shelfRef: page.shelf || null,
-        lastShelfCursor: page.shelf
-          ? { cursorX: page.shelf.cursorX, cursorY: page.shelf.cursorY }
-          : null,
-        lastGlyphCount: Number.isInteger(page.glyphCount) ? page.glyphCount : 0,
-        dataRef: page.data || null,
-        shadow: new Uint8Array(bytes.subarray(0, byteLength)),
-      };
-      pagesEntries.set(pageIndex, entry);
-      fallbackRectsByPage.delete(pageIndex);
-      explicitFullPages.delete(pageIndex);
-      totalFullUploads += 1;
-      totalRectsUploaded += 1;
-      noteStatUploads(1, byteLength);
-      return entry;
+
+    // Any dirty marks for a key with no live entry are for page content that
+    // will be uploaded in full right now (or belonged to a vanished page).
+    fallbackRectsByPage.delete(idx);
+    explicitFullPages.delete(idx);
+
+    const texId = manager.createTexture({
+      width,
+      height,
+      format,
+      filter: 'linear',
+      wrap: 'clamp',
+      data: bytes,
+    });
+    if (texId === undefined || texId === null || texId === false) {
+      throw new Error(`atlas-texture-uploader: createTexture returned no texId for page ${idx}`);
     }
-    entry.pageView = page;
-    syncExistingEntry(entry, page);
+    const byteLength = width * height * bytesPerPixelFor(format);
+    const entry = {
+      pageIndex: idx,
+      texId,
+      width,
+      height,
+      format,
+      byteLength,
+      bytesPerPixel: bytesPerPixelFor(format),
+      sourceRef: page,
+      pageView: page,
+      shelfRef: page.shelf || null,
+      lastShelfCursor: page.shelf
+        ? { cursorX: page.shelf.cursorX, cursorY: page.shelf.cursorY }
+        : null,
+      lastGlyphCount: Number.isInteger(page.glyphCount) ? page.glyphCount : 0,
+      dataRef: page.data || null,
+      shadow: new Uint8Array(bytes.subarray(0, byteLength)),
+      lastReason: 'create',
+    };
+    pagesEntries.set(idx, entry);
+    totalFullUploads += 1;
+    totalRectsUploaded += 1;
+    noteStatUploads(1, byteLength);
+    if (page && typeof page.consumeDirtyRects === 'function') {
+      consumeAllocatorDirtyOrEscalate(page);
+    }
     return entry;
+  }
+
+  function ensurePage(page, pageIndex) {
+    const state = captureUploadGLState();
+    try {
+      return ensurePageImpl(page, pageIndex);
+    } finally {
+      restoreUploadGLState(state);
+    }
   }
 
   function flush() {
     if (disposed) return { textureUploads: 0, uploaded: 0, bytes: 0 };
     lastFlushUploads = 0;
     lastFlushBytes = 0;
-    const pages = currentPages();
-    const live = new Set();
-    for (let i = 0; i < pages.length; i += 1) {
-      const page = pages[i];
-      if (!page) continue;
-      const idx = Number.isInteger(page.pageIndex) ? page.pageIndex : (singlePage ? 0 : i);
-      live.add(idx);
-      ensurePage(page, idx);
-    }
-    for (const [pageIndex, entry] of Array.from(pagesEntries.entries())) {
-      if (live.has(pageIndex)) continue;
-      fallbackRectsByPage.delete(pageIndex);
-      explicitFullPages.delete(pageIndex);
-      releaseEntry(entry);
-      pagesEntries.delete(pageIndex);
-    }
-    // Flush any rects queued directly through textureManager.queueAtlasUpdate
-    // for atlas textures not tracked by a page entry.
-    if (hasManagerQueue) {
-      const extra = manager.flushAtlasUploads();
-      if (extra && extra.uploaded) {
-        noteStatUploads(extra.uploaded, extra.bytes || 0);
+    const state = captureUploadGLState();
+    let pendingError = null;
+    let hasPendingError = false;
+    try {
+      const pages = currentPages();
+      const indexed = [];
+      for (let i = 0; i < pages.length; i += 1) {
+        const page = pages[i];
+        if (!page || typeof page !== 'object') continue;
+        const idx = Number.isInteger(page.pageIndex) && page.pageIndex >= 0
+          ? page.pageIndex
+          : (singlePage ? pageIndexOfPage(singlePage) : i);
+        indexed.push({ page, idx });
       }
+      // Deterministic ascending pageIndex order regardless of getPages() array order.
+      indexed.sort((a, b) => a.idx - b.idx);
+
+      const live = new Set();
+      for (const item of indexed) {
+        live.add(item.idx);
+        try {
+          ensurePageImpl(item.page, item.idx);
+        } catch (err) {
+          // Record first failure, keep syncing remaining live pages and ALWAYS
+          // run vanished-page teardown below so a single bad page neither leaks
+          // vanished textures nor starves surviving pages of their uploads.
+          if (!hasPendingError) {
+            hasPendingError = true;
+            pendingError = err;
+          }
+        }
+      }
+
+      const staleIndices = [];
+      for (const pageIndex of pagesEntries.keys()) {
+        if (!live.has(pageIndex)) staleIndices.push(pageIndex);
+      }
+      staleIndices.sort((a, b) => a - b);
+      for (const pageIndex of staleIndices) {
+        discardEntry(pageIndex, pagesEntries.get(pageIndex));
+      }
+      // Never leave dirty keys behind for pages that are no longer present.
+      for (const key of Array.from(explicitFullPages)) {
+        if (!live.has(key)) explicitFullPages.delete(key);
+      }
+      for (const key of Array.from(fallbackRectsByPage.keys())) {
+        if (!live.has(key)) fallbackRectsByPage.delete(key);
+      }
+
+      // Flush any rects queued directly through textureManager.queueAtlasUpdate
+      // for atlas textures not tracked by a page entry. Skip the unfiltered
+      // catch-all when a page failed above so failed rects (restored into the
+      // manager batcher) are not silently retried inside the same failed flush.
+      if (hasManagerQueue && !hasPendingError) {
+        try {
+          const extra = manager.flushAtlasUploads();
+          if (extra && extra.uploaded) {
+            noteStatUploads(extra.uploaded, extra.bytes || 0);
+          }
+        } catch (err) {
+          if (!hasPendingError) {
+            hasPendingError = true;
+            pendingError = err;
+          }
+        }
+      }
+
+      if (hasPendingError) throw pendingError;
+      return { textureUploads: lastFlushUploads, uploaded: lastFlushUploads, bytes: lastFlushBytes };
+    } finally {
+      restoreUploadGLState(state);
     }
-    return { textureUploads: lastFlushUploads, uploaded: lastFlushUploads, bytes: lastFlushBytes };
   }
 
   function resolvePageIndex(pageOrIndex) {
@@ -624,6 +814,7 @@ export function createGlyphAtlasUploader(options = {}) {
     flush,
     flushBeforeDraw: flush,
     flushPendingUploads: flush,
+    ensurePage,
     bindTexture,
     bindTextureHandle,
     getTexture,
@@ -666,11 +857,14 @@ export function createGlyphAtlasUploader(options = {}) {
       return adapter.onContextLost();
     },
     getStats() {
-      let pendingDirtyPages = explicitFullPages.size;
+      const localDirty = new Set(explicitFullPages);
+      for (const [k, list] of fallbackRectsByPage) {
+        if (list && list.length > 0) localDirty.add(k);
+      }
+
+      let pendingDirtyPages = localDirty.size;
       if (hasManagerQueue && typeof manager.getAtlasDirtyStats === 'function') {
         pendingDirtyPages = Math.max(pendingDirtyPages, manager.getAtlasDirtyStats().pendingTextures);
-      } else {
-        pendingDirtyPages += fallbackRectsByPage.size;
       }
       return {
         glyphPages: pagesEntries.size,
@@ -779,7 +973,167 @@ export function createGlyphAtlasUploader(options = {}) {
     }
   }
 
+  function readPropSafe(obj, name) {
+    try { return obj ? obj[name] : undefined; } catch (_err) { return undefined; }
+  }
+
+  function glEnumSafe(gl, name, fallback) {
+    const v = readPropSafe(gl, name);
+    return typeof v === 'number' && Number.isFinite(v) ? v : fallback;
+  }
+
+  const UNPACK_STATE_NAMES = Object.freeze([
+    ['UNPACK_SKIP_PIXELS', 0x0cf4],
+    ['UNPACK_SKIP_ROWS', 0x0cf6],
+    ['UNPACK_FLIP_Y_WEBGL', 0x9240],
+    ['UNPACK_PREMULTIPLY_ALPHA_WEBGL', 0x9241],
+    ['UNPACK_ALIGNMENT', 0x0cf5],
+  ]);
+
+  function readBindingOnUnitSafe(gl, getParameter, bindingEnum) {
+    if (readPropSafe(gl, 'TEXTURE_BINDING_2D') === undefined || !getParameter) {
+      return { known: false, handle: null };
+    }
+    try {
+      const h = getParameter.call(gl, bindingEnum);
+      if (h === null || typeof h === 'object' || typeof h === 'function') return { known: true, handle: h };
+      return { known: false, handle: null };
+    } catch (_err) {
+      return { known: false, handle: null };
+    }
+  }
+
+  // Snapshot caller GL state (5 UNPACK_* pixelStorei flags, ACTIVE_TEXTURE,
+  // unit 0 and pre-upload active unit TEXTURE_BINDING_2D) before running any
+  // uploader/manager GL work, and restore it in `finally`. Direct flush/ensurePage
+  // restore UNPACK flags + ACTIVE_TEXTURE (leaving unit 0 bound to the last
+  // uploaded atlas, matching textureManager.updateSubTexture / flushAtlasUploads);
+  // draw hooks pass restoreUnitZero=true so a draw always samples the texture
+  // the caller bound before the draw. Works with both the built-in
+  // createTextureManager and minimal injected mock managers.
+  function captureUploadGLState() {
+    const gl = (glRef && (typeof glRef === 'object' || typeof glRef === 'function')) ? glRef : null;
+    if (!gl) return null;
+    const getParameter = readPropSafe(gl, 'getParameter');
+    const activeTexture = readPropSafe(gl, 'activeTexture');
+    const canQuery = typeof getParameter === 'function';
+    const canSwitch = typeof activeTexture === 'function';
+    const texture0 = glEnumSafe(gl, 'TEXTURE0', 0x84c0);
+    const activeTexEnum = glEnumSafe(gl, 'ACTIVE_TEXTURE', 0x84e0);
+    const binding2dEnum = glEnumSafe(gl, 'TEXTURE_BINDING_2D', 0x8069);
+    const texture2dEnum = glEnumSafe(gl, 'TEXTURE_2D', 0x0de1);
+
+    const unpack = [];
+    if (canQuery) {
+      for (const [name, fallback] of UNPACK_STATE_NAMES) {
+        const pname = glEnumSafe(gl, name, fallback);
+        try {
+          const value = getParameter.call(gl, pname);
+          if (typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value))) {
+            unpack.push([pname, value]);
+          }
+        } catch (_err) { /* unreadable flag skipped, never guessed */ }
+      }
+    }
+
+    let savedActiveUnit = null;
+    if (canQuery) {
+      try {
+        const v = getParameter.call(gl, activeTexEnum);
+        if (typeof v === 'number' && Number.isFinite(v)) savedActiveUnit = v;
+      } catch (_err) { /* unknown active unit */ }
+    }
+
+    const activeBinding = readBindingOnUnitSafe(gl, getParameter, binding2dEnum);
+    let unit0Binding = { known: false, handle: null };
+    if (savedActiveUnit !== null && canSwitch) {
+      let switched = false;
+      try {
+        if (savedActiveUnit !== texture0) {
+          activeTexture.call(gl, texture0);
+          switched = true;
+        }
+        unit0Binding = readBindingOnUnitSafe(gl, getParameter, binding2dEnum);
+      } catch (_err) {
+        unit0Binding = { known: false, handle: null };
+      } finally {
+        if (switched) {
+          try { activeTexture.call(gl, savedActiveUnit); } catch (_err) { savedActiveUnit = null; }
+        }
+      }
+    }
+
+    return {
+      gl,
+      unpack,
+      texture2dEnum,
+      texture0,
+      savedActiveUnit,
+      activeBinding,
+      unit0Binding,
+      pixelStorei: readPropSafe(gl, 'pixelStorei'),
+      bindTexture: readPropSafe(gl, 'bindTexture'),
+      activeTexture: canSwitch ? activeTexture : null,
+    };
+  }
+
+  function restoreUploadGLState(state, restoreUnitZero = false) {
+    if (!state) return;
+    const { gl } = state;
+    let unit0HandledByManager = false;
+    if (restoreUnitZero && state.unit0Binding.known) {
+      const restorePrimary = readPropSafe(manager, 'restorePrimaryBinding');
+      if (typeof restorePrimary === 'function') {
+        try {
+          restorePrimary.call(manager, { known: true, handle: state.unit0Binding.handle });
+          unit0HandledByManager = true;
+        } catch (_err) {
+          unit0HandledByManager = false;
+        }
+      }
+    }
+
+    if (restoreUnitZero && !unit0HandledByManager && state.unit0Binding.known && typeof state.bindTexture === 'function') {
+      try {
+        if (state.activeTexture) {
+          state.activeTexture.call(gl, state.texture0);
+          state.bindTexture.call(gl, state.texture2dEnum, state.unit0Binding.handle);
+        } else if (state.savedActiveUnit === null || state.savedActiveUnit === state.texture0) {
+          state.bindTexture.call(gl, state.texture2dEnum, state.unit0Binding.handle);
+        }
+      } catch (_err) { /* best-effort */ }
+    }
+
+    if (restoreUnitZero && !state.unit0Binding.known) {
+      const invalidateUnit0 = readPropSafe(manager, 'invalidateUnitZeroBindingCache');
+      if (typeof invalidateUnit0 === 'function') {
+        try { invalidateUnit0.call(manager); } catch (_err) { /* best-effort */ }
+      }
+    }
+
+    // Restore pre-upload active unit (and its binding when restoring for draw).
+    if (state.activeTexture && state.savedActiveUnit !== null) {
+      try {
+        state.activeTexture.call(gl, state.savedActiveUnit);
+        if (restoreUnitZero && state.activeBinding.known && typeof state.bindTexture === 'function'
+          && (state.savedActiveUnit !== state.texture0 || !unit0HandledByManager)) {
+          state.bindTexture.call(gl, state.texture2dEnum, state.activeBinding.handle);
+        }
+      } catch (_err) { /* best-effort */ }
+    }
+
+    // Restore UNPACK_* flags last so nothing (manager or raw bind) can
+    // overwrite caller flags after restore.
+    if (typeof state.pixelStorei === 'function') {
+      for (const [pname, value] of state.unpack) {
+        try { state.pixelStorei.call(gl, pname, value); } catch (_err) { /* best-effort */ }
+      }
+    }
+  }
+
   function saveUnitZeroForDraw() {
+    const state = captureUploadGLState();
+    if (state) return { mode: 'full', state };
     if (typeof manager.saveUploadContextForDraw === 'function') {
       try { return { mode: 'ctx', saved: manager.saveUploadContextForDraw() }; } catch (_err) { /* fall through */ }
     }
@@ -791,6 +1145,10 @@ export function createGlyphAtlasUploader(options = {}) {
 
   function restoreUnitZeroForDraw(token) {
     if (!token) return;
+    if (token.mode === 'full') {
+      restoreUploadGLState(token.state, true);
+      return;
+    }
     if (token.mode === 'ctx' && typeof manager.restoreUploadContextForDraw === 'function') {
       manager.restoreUploadContextForDraw(token.saved);
       return;
