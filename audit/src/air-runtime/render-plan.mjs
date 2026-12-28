@@ -543,18 +543,55 @@ export const INSTANCE_FLAGS = Object.freeze({
   GLYPH_STROKE: 64,
 });
 
+// CSS `text-shadow` declaration strings (`0 0 36px rgba(255, 203, 99, .18)`,
+// `0 0 28px rgba(...), 0 4px 0 rgba(...)`, `none`) normalize through
+// air-style's shadow parser. The static normalizer has no layout context, so
+// only px lengths resolve (relative units reject the declaration), matching
+// the animated endpoint parser. Spread/inset reject the declaration (CSS
+// text-shadow has neither). Layered `{ x, y, blur, color }` output keeps the
+// blur radius intact for glyph items and the renderer repack.
+function parseTextShadowCssString(raw) {
+  const text = String(raw).trim();
+  if (!text || text.toLowerCase() === 'none') return [];
+  let parsed = null;
+  try {
+    parsed = parseShadowList(text, { currentColor: { r: 0, g: 0, b: 0, a: 1 } });
+  } catch (_e) {
+    return [];
+  }
+  if (!Array.isArray(parsed) || shadowHasPercentageLength(text)) return [];
+  const out = [];
+  for (const layer of parsed) {
+    if (!layer || typeof layer !== 'object') return [];
+    if (layer.inset === true || (Number.isFinite(layer.spread) && layer.spread !== 0)) return [];
+    const x = Number(layer.offsetX);
+    const y = Number(layer.offsetY);
+    const blur = Number(layer.blur);
+    if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(blur) || blur < 0) continue;
+    const c = layer.color;
+    const color = c && typeof c === 'object'
+      ? [clamp01(Number(c.r)), clamp01(Number(c.g)), clamp01(Number(c.b)), clamp01(Number(c.a))]
+      : null;
+    if (!color || !color.every(Number.isFinite) || !(color[3] > 0)) continue;
+    out.push({ x, y, blur, color });
+  }
+  return out;
+}
+
 // M700 (M684 F6): normalize one static `text-shadow` layer list into the
 // runtime form `[{ x, y, blur, color: [r,g,b,a] }]` (spread/inset dropped:
 // neither exists for text-shadow). Accepts resolver shapes
 // (`{ offsetX, offsetY, blur, color: {r,g,b,a} }`), runtime shapes
 // (`{ x, y, blur, color: [r,g,b,a] }`), flat tuples
-// `[x, y, blur, spread, color]`, and grouped side-table entries
-// (`{ textShadow: [...] }`). Colors read through normalizeColor4 (string
-// colors rejected, like normalizeTextStrokeRecord). Returns [] for
-// absent/malformed input; layers with non-finite geometry or a fully
-// transparent/unparseable color are dropped. Never throws.
+// `[x, y, blur, spread, color]`, grouped side-table entries
+// (`{ textShadow: [...] }`), and CSS declaration strings. Colors read through
+// normalizeColor4 (string colors rejected inside layer objects, like
+// normalizeTextStrokeRecord). Returns [] for absent/malformed input; layers
+// with non-finite geometry or a fully transparent/unparseable color are
+// dropped. Never throws.
 export function normalizeTextShadowLayers(raw) {
   if (raw === null || raw === undefined) return [];
+  if (typeof raw === 'string') return parseTextShadowCssString(raw);
   const toLayer = (layer) => {
     try {
       if (!layer || typeof layer !== 'object') return null;
@@ -3625,7 +3662,10 @@ export function sampleAnimatedStyle(input = {}) {
         raw = null;
       }
       if (raw === null) {
-        raw = style.textShadow !== undefined ? style.textShadow : style.textShadows;
+        const ref = style.textShadowRef;
+        raw = Array.isArray(ref) && ref.length > 0
+          ? ref
+          : (style.textShadow !== undefined ? style.textShadow : style.textShadows);
       }
       try {
         return normalizeTextShadowLayers(raw);
