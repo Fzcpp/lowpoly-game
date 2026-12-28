@@ -71,8 +71,36 @@ function ensureAirErrorCode(err) {
   return typeof readProp(err, 'code') === 'string';
 }
 
-function materializeBytes(source) {
-  const copy = new Uint8Array(source);
+const TYPED_ARRAY_PROTO = Object.getPrototypeOf(Uint8Array.prototype);
+const GET_BUFFER = Object.getOwnPropertyDescriptor(TYPED_ARRAY_PROTO, 'buffer').get;
+const GET_BYTE_OFFSET = Object.getOwnPropertyDescriptor(TYPED_ARRAY_PROTO, 'byteOffset').get;
+const GET_BYTE_LENGTH = Object.getOwnPropertyDescriptor(TYPED_ARRAY_PROTO, 'byteLength').get;
+const DV_GET_BUFFER = Object.getOwnPropertyDescriptor(DataView.prototype, 'buffer').get;
+const DV_GET_BYTE_OFFSET = Object.getOwnPropertyDescriptor(DataView.prototype, 'byteOffset').get;
+const DV_GET_BYTE_LENGTH = Object.getOwnPropertyDescriptor(DataView.prototype, 'byteLength').get;
+
+function materializeBytes(source, label) {
+  if (source instanceof ArrayBuffer) {
+    const copy = new Uint8Array(source).slice();
+    return { bytes: copy, byteLength: copy.byteLength };
+  }
+  const isView = typeof ArrayBuffer !== 'undefined' && ArrayBuffer.isView(source);
+  if (!(source instanceof Uint8Array) && !isView) {
+    throw airError(AIR_ERROR_CODES.BAD_INPUT, `${label} must be a Uint8Array, ArrayBuffer, or typed-array view`);
+  }
+  let buffer;
+  let byteOffset;
+  let byteLength;
+  if (source instanceof DataView) {
+    buffer = DV_GET_BUFFER.call(source);
+    byteOffset = DV_GET_BYTE_OFFSET.call(source);
+    byteLength = DV_GET_BYTE_LENGTH.call(source);
+  } else {
+    buffer = GET_BUFFER.call(source);
+    byteOffset = GET_BYTE_OFFSET.call(source);
+    byteLength = GET_BYTE_LENGTH.call(source);
+  }
+  const copy = new Uint8Array(buffer, byteOffset, byteLength).slice();
   return { bytes: copy, byteLength: copy.byteLength };
 }
 
@@ -156,7 +184,7 @@ function sectionEntriesFromInput(input) {
         try {
           const view = toByteView(readSectionField(s, 'bytes', i), `sections[${i}].bytes`);
           const snapshotted = view.slice();
-          const materialized = materializeBytes(snapshotted);
+          const materialized = materializeBytes(snapshotted, `sections[${i}].bytes`);
           bytes = materialized.bytes;
           byteLength = materialized.byteLength;
         } catch (err) {
@@ -219,9 +247,9 @@ export function encodeAirPackage(input) {
       const view = toByteView(e.bytes, `sections[${i}].bytes`);
       let materialized;
       if (byteLength === undefined) {
-        materialized = materializeBytes(view.slice());
+        materialized = materializeBytes(view.slice(), `sections[${i}].bytes`);
       } else {
-        materialized = materializeBytes(view);
+        materialized = materializeBytes(view, `sections[${i}].bytes`);
       }
       bytes = materialized.bytes;
       if (byteLength === undefined) byteLength = materialized.byteLength;
