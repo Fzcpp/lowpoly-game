@@ -71,8 +71,11 @@ function checkFixedStrideSection(container, sec, expectedStride, label, name) {
 
 function checkExpectedHashes(container, options, label) {
   const opts = options || {};
-  const expected = opts.expected || {};
-  if (typeof expected !== 'object') throw new TypeError(`${label}: options.expected must be an object`);
+  const rawExpected = opts.expected;
+  if (rawExpected !== null && rawExpected !== undefined && typeof rawExpected !== 'object') {
+    throw new TypeError(`${label}: options.expected must be an object`);
+  }
+  const expected = rawExpected === null || rawExpected === undefined ? {} : rawExpected;
 
   const pairs = [
     ['schemaHash', expected.schemaHash !== undefined ? expected.schemaHash : opts.schemaHash],
@@ -126,9 +129,6 @@ function internalValidatePackage(source, options, label) {
   if (!IS_LITTLE_ENDIAN) throw new Error(`${label}: host must be little-endian for TypedArray views`);
 
   const opts = options || {};
-  if (opts.expected !== null && opts.expected !== undefined && typeof opts.expected !== 'object') {
-    throw new TypeError(`${label}: options.expected must be an object`);
-  }
   const expectedVersion = opts.expectedVersion === undefined ? undefined : opts.expectedVersion;
   const container = openContainer(source, expectedVersion === undefined ? {} : { expectedVersion });
   const bytes = container.bytes;

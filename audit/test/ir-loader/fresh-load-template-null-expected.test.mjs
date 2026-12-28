@@ -8,11 +8,11 @@ import {
   validatePackage,
 } from '../../src/ir-loader/index.mjs';
 
-// options.expected: null is the JavaScript idiom for "no expectation".
-// checkExpectedHashes already treats null as absent (opts.expected || {}),
-// but internalValidatePackage read opts.expected before that guard and
-// crashed with "Cannot read properties of null". The fresh-open, validated
-// (createValidatedContext) and token-reuse paths must all accept null.
+// options.expected: null/undefined mean "no expectation" on every path
+// (fresh open, createValidatedContext, token reuse). Any other non-object
+// value — including the falsy 0/false/'' — is rejected with the same
+// TypeError by checkExpectedHashes, the single checker used by both the
+// fresh and token paths, so neither path silently skips the expectation.
 
 function fixture() {
   return buildTemplatePackage({
@@ -36,11 +36,34 @@ test('expected: null behaves as no expectation on the token paths', () => {
   assert.equal(openTemplatePackage(bytes, { validatedContext: token, expected: null }).templateIndex, 0);
 });
 
-test('non-object expected is still rejected honestly (no silent skip)', () => {
+test('non-object expected is rejected identically on fresh and token paths', () => {
   const bytes = fixture();
-  assert.throws(() => validatePackage(bytes, { expected: 42 }), /options\.expected must be an object/i);
-  assert.throws(() => validatePackage(bytes, { expected: 'x' }), /options\.expected must be an object/i);
-  assert.equal(isValidPackage(bytes, { expected: 42 }), false);
+  const token = createValidatedContext(bytes);
+  for (const bad of [42, 'x', 0, false, '']) {
+    assert.throws(
+      () => validatePackage(bytes, { expected: bad }),
+      /options\.expected must be an object/i,
+      `fresh path must reject expected=${String(bad)}`,
+    );
+    assert.throws(
+      () => validatePackage(bytes, { validatedContext: token, expected: bad }),
+      /options\.expected must be an object/i,
+      `token path must reject expected=${String(bad)}`,
+    );
+    assert.throws(
+      () => openTemplatePackage(bytes, { validatedContext: token, expected: bad }),
+      /options\.expected must be an object/i,
+      `token openTemplatePackage must reject expected=${String(bad)}`,
+    );
+    assert.equal(isValidPackage(bytes, { expected: bad }), false);
+  }
+});
+
+test('expected: undefined behaves as no expectation on fresh and token paths', () => {
+  const bytes = fixture();
+  const token = createValidatedContext(bytes, { expected: undefined });
+  assert.equal(validatePackage(bytes, { expected: undefined }).valid, true);
+  assert.equal(validatePackage(bytes, { validatedContext: token, expected: undefined }).valid, true);
 });
 
 test('object expected still binds hashes; wrong value still rejected', () => {
