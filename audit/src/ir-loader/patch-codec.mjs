@@ -90,6 +90,18 @@ function normalizeEntryObject(entry, label) {
   if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
     throw new TypeError(`${label}: patch entry must be an array or object`);
   }
+  // An object carrying both an entry shape (valueType/value) and a patch
+  // table is ambiguous: applySlotOps reads bare `type` as an opcode
+  // (type=APPLY_STATE_PATCH applies the table), so preferring the entry
+  // here would silently drop patches the runtime reader would apply.
+  // Fail closed instead of dropping either half.
+  const tableField = entry.patches !== undefined ? 'patches'
+    : entry.patchTable !== undefined ? 'patchTable'
+      : entry.table !== undefined ? 'table'
+        : entry.patch !== undefined ? 'patch' : null;
+  if (tableField !== null) {
+    throw new Error(`${label}: ambiguous patch object carries both an entry (valueType/value) and a '${tableField}' patch table; split it into a plain entry or an APPLY_STATE_PATCH op`);
+  }
   const rawOffset = entry.slotByteOffsetInPool !== undefined ? entry.slotByteOffsetInPool
     : entry.byteOffsetInPool !== undefined ? entry.byteOffsetInPool
       : entry.byteOffset !== undefined ? entry.byteOffset : entry.offset;
@@ -99,6 +111,19 @@ function normalizeEntryObject(entry, label) {
         : entry.kind;
   const valueTypeCode = normalizePatchValueType(rawType);
   if (valueTypeCode === null) throw new Error(`${label}: unsupported patch valueType ${String(rawType)}`);
+  // Bare numeric `type` is an opcode only in ops position; in patch-entry
+  // position it names the value type (normalizePatchEntryOrOp routes here).
+  // collectEntriesFromOps resolves the opcode reading BEFORE delegating, so
+  // reaching this function from ops position already means the entry reading
+  // won the pre-check (explicit valueType present, no table) — the only
+  // remaining divergence is the symmetric hybrid: a SET_* numeric `type`
+  // (1/2/3) contradicting an explicit valueType, which applySlotOps would
+  // write with the opcode's type. That hybrid is rejected in ops position
+  // (see the SET_* branch guard in collectEntriesFromOps); patch-entry
+  // position keeps the documented entry precedence (explicit valueType
+  // wins over `type`) pinned by the invariants tests. Agreeing numerics
+  // and type=5 (SET_VISIBLE vs U8) with an explicit valueType are
+  // unambiguous in both positions and unaffected.
   return validatePatchWrite(valueTypeCode, rawOffset, entry.value, label);
 }
 
@@ -143,9 +168,28 @@ export function collectEntriesFromOps(ops, label = 'statePatch.ops') {
     // collide PATCH_VALUE_TYPES.U8=5 with SET_VISIBLE=5 and drop the explicit
     // valueType entirely, diverging from patch-entry position / applySlotOps'
     // APPLY_STATE_PATCH entry branch. Bare numeric `type` without a value-type
-    // field still resolves as an opcode (applySlotOps parity).
-    if (item.op === undefined && item.opcode === undefined
+    // field still resolves as an opcode (applySlotOps parity). A table field
+    // makes the object an APPLY op instead (type=APPLY_STATE_PATCH applies the
+    // table in applySlotOps); normalizeEntryObject rejects that hybrid as
+    // ambiguous rather than silently dropping the table.
+    const hasTableField = item.patches !== undefined || item.patchTable !== undefined
+      || item.table !== undefined || item.patch !== undefined;
+    if (item.op === undefined && item.opcode === undefined && !hasTableField
       && (item.valueType !== undefined || item.valueTypeCode !== undefined || item.kind !== undefined)) {
+      // Symmetric hybrid: numeric `type` 1/2/3 is a SET_* opcode to
+      // applySlotOps. When an explicit value-type field contradicts it, the
+      // entry reading taken here would write a different type than the
+      // runtime reader — reject instead of silently picking one. Agreeing
+      // codes and type=5 (SET_VISIBLE vs U8) are unambiguous and pass.
+      if (typeof item.type === 'number'
+        && (item.type === SET_F32 || item.type === SET_U32 || item.type === SET_I32)) {
+        const explicitRaw = item.valueType !== undefined ? item.valueType
+          : item.valueTypeCode !== undefined ? item.valueTypeCode : item.kind;
+        const explicitCode = normalizePatchValueType(explicitRaw);
+        if (explicitCode !== null && explicitCode !== item.type) {
+          throw new Error(`${itemLabel}: ambiguous patch object: type ${item.type} is the SET_* opcode but explicit valueType ${String(explicitRaw)} resolves to code ${explicitCode}; remove the conflicting field`);
+        }
+      }
       out.push(normalizeEntryObject(item, itemLabel));
       continue;
     }
@@ -156,8 +200,24 @@ export function collectEntriesFromOps(ops, label = 'statePatch.ops') {
           : item.table !== undefined ? item.table : item.patch;
       if (table !== undefined) {
         if (!table || typeof table === 'string' || typeof table[Symbol.iterator] !== 'function') throw new TypeError(`${itemLabel}: APPLY_STATE_PATCH patches must be iterable`);
+        // A bare-`type` APPLY op that also carries entry fields (valueType/
+        // value/offset) is the ambiguous hybrid normalizeEntryObject rejects;
+        // an explicit op/opcode APPLY is unambiguous — extra fields are ignored
+        // by applySlotOps too, so the table wins there as before.
+        if (item.op === undefined && item.opcode === undefined
+          && (item.valueType !== undefined || item.valueTypeCode !== undefined || item.kind !== undefined
+            || item.value !== undefined)) {
+          throw new Error(`${itemLabel}: ambiguous patch object carries both an entry (valueType/value) and a patch table; split it into a plain entry or an APPLY_STATE_PATCH op`);
+        }
         // Base aliases mirror extractApplyStatePatchOperand (runtime/templates.mjs):
         // instanceByteOffset / baseByteOffset / byteOffsetInPool / offset.
+        // NOTE: applySlotOps (ir/slots.mjs) and delta-probe honor only
+        // instanceByteOffset/baseByteOffset as the APPLY base; byteOffsetInPool/
+        // offset bases are builder-only aliases. Collected entries carry
+        // absolute offsets into SEC_STATE_PATCH_OPS, so runtime readers never
+        // re-read the builder input — the divergence only matters if the same
+        // object is handed to both readers, which no in-repo producer does
+        // (load-template emits instanceByteOffset/baseByteOffset).
         const base = item.instanceByteOffset !== undefined ? item.instanceByteOffset
           : item.baseByteOffset !== undefined ? item.baseByteOffset
             : item.byteOffsetInPool !== undefined ? item.byteOffsetInPool
@@ -169,10 +229,32 @@ export function collectEntriesFromOps(ops, label = 'statePatch.ops') {
         }
         continue;
       }
+      // No table: parse as a plain entry. normalizeEntryObject rejects a
+      // valueType that contradicts a SET_* numeric `type` (that numeric is
+      // an opcode to applySlotOps, so the hybrid would decode differently
+      // per reader); agreeing numerics and type=5-with-valueType pass.
       out.push(normalizeEntryObject(item, itemLabel));
       continue;
     }
     if (code === SET_F32 || code === SET_U32 || code === SET_I32) {
+      // Symmetric hybrid (round-1 P2-1 residual): a bare numeric `type`
+      // 1/2/3 with an explicit valueType contradicting it. applySlotOps
+      // reads `type` as the SET_* opcode; the entry reading would use the
+      // valueType. Reject instead of silently picking one. Agreeing pairs
+      // (code == value-type code) and explicit op/opcode are unambiguous.
+      // Patch-entry position is unaffected: explicit valueType precedence
+      // over `type` there is the documented entry contract.
+      if (item.op === undefined && item.opcode === undefined) {
+        const explicitRaw = item.valueType !== undefined ? item.valueType
+          : item.valueTypeCode !== undefined ? item.valueTypeCode
+            : item.kind !== undefined ? item.kind : undefined;
+        if (explicitRaw !== undefined) {
+          const explicitCode = normalizePatchValueType(explicitRaw);
+          if (explicitCode !== null && explicitCode !== code) {
+            throw new Error(`${itemLabel}: ambiguous patch object: type ${code} is the SET_* opcode but explicit valueType ${String(explicitRaw)} resolves to code ${explicitCode}; remove the conflicting field`);
+          }
+        }
+      }
       const valueType = code === SET_F32 ? PATCH_VALUE_TYPES.F32 : code === SET_U32 ? PATCH_VALUE_TYPES.U32 : PATCH_VALUE_TYPES.I32;
       const bpe = PATCH_VALUE_SPEC[valueType].alignment;
       const byteOffset = item.byteOffset !== undefined ? item.byteOffset : item.offset !== undefined ? item.offset
