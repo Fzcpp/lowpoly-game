@@ -28,6 +28,9 @@
 //      postStepsVirtualTarget + virtualTimeline consistently.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 
 import { createAirGameBoot } from '../../src/air-web-boot/index.mjs';
 import {
@@ -55,11 +58,13 @@ import {
 } from '../../tools/air-sample-runner/step-clock.mjs';
 import {
   executeRunnerSteps,
+  runSample,
   sanitizeSteps,
   parseSampleArgs,
   buildRunnerUrl,
   buildSampleReport,
   resolveFrozenTimelineOptions,
+  resolveEffectiveMinFrames,
   parseAdvanceMsArg,
   parseVirtualStepMsArg,
   parsePostStepsVirtualTargetArg,
@@ -73,7 +78,15 @@ import {
   buildAirArmOptions,
   captureAirSampleScreenshot,
 } from '../../tools/air-visual-diff/capture.mjs';
-import { createFakePageGlobals, makePassingSample } from './fixtures.mjs';
+import {
+  createFakePageGlobals,
+  createFakeSampleServer,
+  createFakeSlot,
+  makeGameDirFiles,
+  makePassingProbe,
+  makePassingSample,
+  makePassingScreenshotBytes,
+} from './fixtures.mjs';
 
 const HARNESS_HTML = '<html><body><button id="play">play</button><script>window.__m1485Script = true;</script></body></html>';
 
@@ -85,14 +98,20 @@ async function bootFrozenHarness({ seed = 1000, minFrames = 1, minGameAgeMs } = 
   const fakeHost = createFakeHost({ startTime: 9000 });
   const fakeEnv = createFakeEnv();
   let hookedWin = null;
-  const game = { ticks: [], world: 'menu', clicks: [], timers: [] };
+  const game = { ticks: [], world: 'menu', clicks: [], timers: [], lastTs: null };
   const recording = createRecordingEvaluator({
     before(record) {
       if (!record.win || hookedWin) return;
       hookedWin = record.win;
       const w = record.win;
       const loop = (ts) => {
-        game.ticks.push({ ts, perfNow: w.performance.now(), world: game.world });
+        game.ticks.push({
+          ts,
+          perfNow: w.performance.now(),
+          world: game.world,
+          dt: game.lastTs === null ? null : ts - game.lastTs,
+        });
+        game.lastTs = ts;
         w.requestAnimationFrame(loop);
       };
       w.requestAnimationFrame(loop);
@@ -389,13 +408,25 @@ test('m1485 readiness horizon: tiny targets 16 and 0 stay within one 16ms frame 
   }
   const at0 = await bootFrozenHarness({ seed: 0, minFrames: 1, minGameAgeMs: 0 });
   try {
-    // Legacy frame-count readiness: one rendered frame + syncBootClock scrubs
-    // to the next tick instant (seed + 16) — at most one frame step.
-    assert.ok(at0.sample.gameAgeMs <= 16, `gameAge ${at0.sample.gameAgeMs} <= 16`);
-    assert.ok(at0.boot.now() <= 16);
+    // M1485 P1-1: the readiness loop no longer scrubs the boot clock to the
+    // next lattice instant after a host frame, so a single seed frame at
+    // minFrames=1 leaves boot.now() exactly at the seed (age 0).
+    assert.equal(at0.sample.gameAgeMs, 0, 'seed frame at minFrames=1 leaves game age exactly 0');
+    assert.equal(at0.boot.now(), 0);
     assert.equal(at0.sample.gameAgePumpedFrames, 0, 'minGameAgeMs 0 never pumps extra ticks');
   } finally {
     at0.boot.dispose();
+  }
+  // Legacy explicit minFrames=3 keeps rendering three seed-lattice frames
+  // before readiness (seed, seed+16, seed+32) without the removed +16 scrub.
+  const legacy3 = await bootFrozenHarness({ seed: 0, minFrames: 3, minGameAgeMs: 0 });
+  try {
+    assert.equal(legacy3.sample.frameCount >= 3, true);
+    assert.equal(legacy3.boot.now(), 32, 'three presented frames leave the clock at seed + 32 (no next-tick scrub)');
+    assert.equal(legacy3.sample.gameAgeMs, 32);
+    assert.equal(legacy3.sample.gameAgePumpedFrames, 0);
+  } finally {
+    legacy3.boot.dispose();
   }
 });
 
@@ -404,7 +435,7 @@ test('m1485 page pump hook: exact chunking, batched yields, host loop pause/resu
   try {
     const { win, boot, game } = harness;
     const startNow = boot.now();
-    assert.equal(startNow, 1016, 'minFrames 1 readiness leaves boot.now at seed + 16');
+    assert.equal(startNow, 1000, 'minFrames 1 readiness leaves boot.now at the seed (last presented frame)');
     assert.equal(pageNow(win), startNow);
     assert.equal(typeof win.__airSamplePumpFrozen, 'function');
     assert.equal(typeof win.__airSamplePauseFrozen, 'function');
@@ -432,8 +463,10 @@ test('m1485 page pump hook: exact chunking, batched yields, host loop pause/resu
     assert.equal(pumpedTicks.length, 57, 'one game rAF callback per 16ms/remainder chunk');
     assert.equal(pumpedTicks[0].ts, startNow + 16);
     assert.equal(pumpedTicks[0].perfNow, startNow + 16);
+    assert.equal(pumpedTicks[0].dt, 16, 'first pump step delivers a 16ms dt from the seed frame (not 32ms)');
     assert.equal(pumpedTicks[56].ts, startNow + 900);
     assert.equal(pumpedTicks[56].ts - pumpedTicks[55].ts, 4, 'final 4ms remainder chunk');
+    assert.equal(pumpedTicks[56].dt, 4);
     for (let i = 1; i < 56; i += 1) {
       assert.equal(pumpedTicks[i].ts - pumpedTicks[i - 1].ts, 16, `16ms chunk at ${i}`);
     }
@@ -461,6 +494,21 @@ test('m1485 page pump hook: exact chunking, batched yields, host loop pause/resu
     await new Promise((resolve) => { setTimeout(resolve, 30); });
     assert.equal(pageNow(win), startNow + 900, 'paused loop did not host-tick during wall time');
 
+    // M1485 P1-2 defensive re-pause: if the boot loop is somehow running while
+    // the paused flag is still set, calling pause again must actually stop it
+    // again (not return a stale already-paused result).
+    const rogueStart = boot.start();
+    if (rogueStart && typeof rogueStart.then === 'function') await rogueStart.catch(() => {});
+    assert.equal(boot.started, true, 'boot loop restarted for the defensive re-pause probe');
+    assert.ok(win.__airSampleFrozenState().driver.pending >= 1, 'host rAF registration live after rogue start');
+    const repause = win.__airSamplePauseFrozen();
+    assert.equal(repause.ok, true);
+    assert.equal(repause.stopped, true, 're-pause actually stops the running loop');
+    assert.equal(repause.alreadyPaused, false);
+    assert.equal(boot.started, false);
+    assert.equal(win.__airSampleFrozenState().driver.pending, 0, 're-pause cancels the pending host rAF');
+    assert.equal(pageNow(win), startNow + 900, 're-pause does not move the virtual clock');
+
     const resume = win.__airSampleResumeFrozen();
     assert.equal(resume.ok, true);
     assert.equal(resume.paused, false);
@@ -476,11 +524,35 @@ test('m1485 page pump hook: exact chunking, batched yields, host loop pause/resu
 // 3. Scenario 1: world transitions at click, post-click virtual pump (crossy)
 // ---------------------------------------------------------------------------
 
-test('m1485 scenario: click then wait 900 pumps post-click virtual frames (crossy-like world change)', async () => {
-  const harness = await bootFrozenHarness({ seed: 1000, minFrames: 1, minGameAgeMs: 0 });
+test('m1485 P1-1 scenario (default config, no minFrames passed): click @ exact seed 1000, wait 900 -> 1900, post 2000 -> 3900, first post-click rAF 1016 dt 16', async () => {
+  const brickSteps = [
+    { type: 'click', selector: '#play' },
+    { type: 'wait', ms: 900 },
+  ];
+  // DEFAULT capture path: buildAirArmOptions supplies minFrames=1 for frozen
+  // step-bearing cells when the caller passes no minFrames.
+  const armOpts = buildAirArmOptions({
+    gameId: 'brick-breaker',
+    frozenClockMs: 1000,
+    advanceMs: 2000,
+    virtualStepMs: 16,
+    steps: brickSteps,
+  });
+  assert.equal(armOpts.minFrames, 1, 'frozen step-bearing cells default minFrames to 1');
+  assert.equal(armOpts.minGameAgeMs, 0);
+  assert.equal(armOpts.postStepsVirtualTarget, 3900);
+  const harness = await bootFrozenHarness({
+    seed: 1000,
+    minFrames: armOpts.minFrames,
+    minGameAgeMs: armOpts.minGameAgeMs,
+  });
   try {
     const { win, boot, game } = harness;
     const startNow = boot.now();
+    assert.equal(startNow, 1000, 'minFrames=1 readiness leaves the clock at the seed (last presented frame)');
+    assert.equal(pageNow(win), 1000);
+    assert.equal(harness.sample.gameAgeMs, 0, 'no virtual pre-roll beyond the seed frame');
+    assert.equal(harness.sample.frameCount, 1, 'exactly the seed frame rendered before steps');
     const clickEvents = [];
     let hookedWindow = null;
     // Click transition: world flips to playing and a 500ms virtual timer is
@@ -498,10 +570,7 @@ test('m1485 scenario: click then wait 900 pumps post-click virtual frames (cross
         game.timers.push({ kind: 'click+500', firedAt: hookedWindow.performance.now(), world: game.world });
       }, 500);
     };
-    const steps = sanitizeSteps([
-      { type: 'click', selector: '#play' },
-      { type: 'wait', ms: 900 },
-    ]);
+    const steps = sanitizeSteps(brickSteps);
     const plan = planFrozenStepsTimeline({ seedMs: 1000, advanceMs: 2000, steps, virtualStepMs: 16 });
     assert.deepEqual(plan, {
       preStepsTargetVirtualMs: 1000,
@@ -509,12 +578,11 @@ test('m1485 scenario: click then wait 900 pumps post-click virtual frames (cross
       expectedTotalVirtualMs: 3900,
       perStepPumpsMs: [0, 900],
     });
+    assert.equal(armOpts.virtualTimeline.preStepsTargetVirtualMs, 1000);
+    assert.equal(startNow, plan.preStepsTargetVirtualMs, 'runtime start instant equals planner preStepsTargetVirtualMs');
     const t0 = game.ticks.length;
     const preClickTicks = game.ticks.slice();
-    const { out, sleeps } = await runFrozenSteps(harness, [
-      { type: 'click', selector: '#play' },
-      { type: 'wait', ms: 900 },
-    ], {
+    const { out, sleeps } = await runFrozenSteps(harness, brickSteps, {
       enabled: true,
       seedMs: 1000,
       postStepsVirtualTarget: plan.postStepsTargetVirtualMs,
@@ -527,53 +595,63 @@ test('m1485 scenario: click then wait 900 pumps post-click virtual frames (cross
     assert.deepEqual(sleeps, [], 'wait step must pump the frozen clock, never wall-sleep');
     assert.equal(clickEvents.length, 1);
     assert.equal(clickEvents[0].type, 'pointerup');
-    assert.equal(clickEvents[0].now, startNow, 'click occurs at the pre-steps seed readiness instant');
+    assert.equal(clickEvents[0].now, 1000, 'default config click runs at EXACT seed 1000 (offset 0ms vs original)');
+    assert.equal(clickEvents[0].now, startNow);
 
-    // Before the click only the readiness idle frame ran (world = menu).
-    assert.ok(preClickTicks.length >= 1);
-    assert.ok(preClickTicks.every((t) => t.world === 'menu'));
-    assert.equal(preClickTicks.every((t) => t.ts <= startNow), true);
+    // Before the click only the single seed frame ran (world = menu, ts 1000).
+    assert.equal(preClickTicks.length, 1, 'exactly one seed frame pre-click (like original zero + AIR ready frame)');
+    assert.equal(preClickTicks[0].ts, 1000);
+    assert.equal(preClickTicks[0].dt, null, 'first game rAF callback has no previous timestamp');
+    assert.equal(preClickTicks[0].world, 'menu');
 
     // After the click the full post-click virtual budget ran:
-    // wait 900 = 57 chunks -> 1916; post target 3900 - 1916 = 1984 = 124 x 16
-    // chunks -> 3900; plus presenting renders at 1916 and 3900 (zero-dt).
+    // wait 900 = 56x16 + 4 -> 1900; post target 3900 - 1900 = 2000 = 125 x 16
+    // chunks -> 3900; plus presenting renders at 1900 and 3900 (zero-dt).
     const postClickTicks = game.ticks.slice(t0);
     assert.ok(postClickTicks.length > 0, 'post-click rAF callbacks actually ran');
     assert.ok(postClickTicks.every((t) => t.world === 'playing'), 'every post-click frame sees the transitioned world');
     assert.ok(postClickTicks.every((t) => t.ts >= startNow && t.ts <= 3900));
-    assert.equal(postClickTicks[0].ts, startNow + 16, 'first post-click frame at click + 16ms');
-    assert.equal(postClickTicks[0].perfNow, startNow + 16);
+    assert.equal(postClickTicks[0].ts, 1016, 'first post-click frame at click + 16ms (seed 1000 -> 1016)');
+    assert.equal(postClickTicks[0].perfNow, 1016);
+    assert.equal(postClickTicks[0].dt, 16, 'first post-click game dt is 16ms (not 32ms)');
     assert.equal(postClickTicks[postClickTicks.length - 1].ts, 3900, 'last post-click frame at the exact final horizon');
-    // 57 wait chunks + 124 post chunks + 2 zero-delta presents (after wait, final).
-    assert.equal(postClickTicks.length, 57 + 124 + 2);
+    // 57 wait chunks + 125 post chunks + 2 zero-delta presents (after wait, final).
+    assert.equal(postClickTicks.length, 57 + 125 + 2);
+    assert.equal(postClickTicks[56].ts, 1900);
+    assert.equal(postClickTicks[56].dt, 4, 'wait final remainder chunk is 4ms');
+    assert.equal(postClickTicks[57].ts, 1900, 'wait-step present tick is zero-delta');
+    assert.equal(postClickTicks[58].ts, 1916);
+    assert.equal(postClickTicks[58].dt, 16);
     const uniqueTs = [...new Set(postClickTicks.map((t) => t.ts))];
-    // Unique pump instants: every 16ms from click+16 to 3900 inclusive, plus
-    // the shortened 4ms remainder is still on the 16ms sequence? 1016+900=1916
-    // which is 56*16+? 1916-1016=900 -> 1916 is NOT on the 1016+16k grid
-    // (1016+56*16=1912). The 4ms remainder lands at 1916, then post-pump
-    // chunks resume 16ms from 1916 (1932..3900, 124 chunks).
+    // Unique pump instants: 56 full 16ms wait chunks (1016..1896), the 4ms
+    // remainder at 1900, then 125 post chunks 16ms apart (1916..3900).
     const expectedUnique = [
-      ...Array.from({ length: 56 }, (_, i) => startNow + 16 * (i + 1)), // 1032..1912
-      1916,
-      ...Array.from({ length: 124 }, (_, i) => 1916 + 16 * (i + 1)), // 1932..3900
+      ...Array.from({ length: 56 }, (_, i) => startNow + 16 * (i + 1)), // 1016..1896
+      1900,
+      ...Array.from({ length: 125 }, (_, i) => 1900 + 16 * (i + 1)), // 1916..3900
     ];
     assert.deepEqual(uniqueTs, expectedUnique, 'virtual rAF timestamps match the exact original chunk timeline relative to click');
-    assert.equal(uniqueTs.length, 56 + 1 + 124);
+    assert.equal(uniqueTs.length, 56 + 1 + 125);
     // Virtual timer armed at click for +500ms: fires at the first pump step
-    // boundary >= deadline (click 1016 + 500 = 1516 -> next chunk 1528,
-    // i.e. click + 512 = click + 500 rounded up to the 16ms pump step).
+    // boundary >= deadline (click 1000 + 500 = 1500 -> next chunk 1512;
+    // 1000+31*16=1496 < 1500, so click + 512).
     assert.equal(game.timers.length, 1);
     assert.equal(game.timers[0].world, 'playing');
     assert.equal(game.timers[0].firedAt, startNow + 512);
+    assert.equal(game.timers[0].firedAt, 1512);
     assert.ok(game.timers[0].firedAt >= startNow + 500 && game.timers[0].firedAt < startNow + 500 + 16);
 
     // Resume timeline evidence: loop paused through the run, exact final.
     const vt = out.virtualTimeline;
     assert.equal(vt.enabled, true);
     assert.equal(vt.loopPaused, true);
-    assert.equal(vt.startVirtualMs, startNow);
-    assert.equal(vt.afterStepsVirtualMs, startNow + 900);
-    assert.equal(vt.postStepsPumpedMs, 3900 - (startNow + 900));
+    assert.equal(vt.startVirtualMs, 1000);
+    assert.equal(vt.startVirtualMs, plan.preStepsTargetVirtualMs, 'reported startVirtualMs equals planner preStepsTarget');
+    assert.equal(vt.preStepsTargetVirtualMs, plan.preStepsTargetVirtualMs, 'reported preStepsTarget matches planner target');
+    assert.equal(vt.preStepsTargetVirtualMs, 1000);
+    assert.equal(vt.preStepsTargetVirtualMs, vt.startVirtualMs, 'planner preStepsTarget === runtime startVirtualMs');
+    assert.equal(vt.afterStepsVirtualMs, 1900);
+    assert.equal(vt.postStepsPumpedMs, 2000, 'post pump equals original advanceMs (no readiness-offset loss)');
     assert.equal(vt.finalVirtualMs, 3900);
     assert.equal(vt.overshootMs, 0);
     assert.equal(vt.withinOneFrame, true);
@@ -581,7 +659,56 @@ test('m1485 scenario: click then wait 900 pumps post-click virtual frames (cross
     assert.equal(vt.present.ok, true);
     assert.equal(vt.present.virtualNowMs, 3900);
     assert.equal(win.__airSampleFrozenState().paused, true, 'loop stays paused for the final screenshot');
+    assert.equal(win.__airSampleFrozenState().driver.pending, 0, 'no host rAF registration pending during steps/screenshot');
+    assert.equal(boot.started, false, 'boot loop stays stopped');
     assert.equal(pageNow(win), 3900);
+  } finally {
+    harness.boot.dispose();
+  }
+});
+
+test('m1485 P1-1 legacy explicit minFrames=3: three seed-lattice frames pre-roll (click 1032), first post-click dt still 16, wait -> 1932, post 1968 -> 3900 exact', async () => {
+  const harness = await bootFrozenHarness({ seed: 1000, minFrames: 3, minGameAgeMs: 0 });
+  try {
+    const { win, boot, game } = harness;
+    assert.equal(boot.now(), 1032, 'three seed-lattice frames leave the clock at the last presented 1032 (no next-tick scrub)');
+    assert.equal(pageNow(win), 1032);
+    assert.equal(harness.sample.gameAgeMs, 32, 'three frames (1000/1016/1032) -> age 32, not 48');
+    assert.equal(harness.sample.frameCount >= 3, true);
+    assert.deepEqual(
+      game.ticks.slice(0, 3).map((t) => [t.ts, t.dt]),
+      [[1000, null], [1016, 16], [1032, 16]],
+      'explicit minFrames=3 keeps three readiness frames with exact 16ms lattice deltas',
+    );
+    const clickEvents = [];
+    const onClick = (ev) => {
+      clickEvents.push({ type: ev.type, now: pageNow(win) });
+      game.world = 'playing';
+    };
+    const rawSteps = [{ type: 'click', selector: '#play' }, { type: 'wait', ms: 900 }];
+    const plan = planFrozenStepsTimeline({ seedMs: 1000, advanceMs: 2000, steps: sanitizeSteps(rawSteps), virtualStepMs: 16 });
+    const startNow = boot.now();
+    const t0 = game.ticks.length;
+    const { out, sleeps } = await runFrozenSteps(harness, rawSteps, {
+      enabled: true,
+      seedMs: 1000,
+      postStepsVirtualTarget: plan.postStepsTargetVirtualMs,
+      expectedTotalVirtualMs: plan.expectedTotalVirtualMs,
+      preStepsMinGameAgeMs: 0,
+      perStepPumpsMs: plan.perStepPumpsMs,
+    }, onClick);
+    assert.equal(out.stepsPass, true, JSON.stringify(out.steps));
+    assert.deepEqual(sleeps, []);
+    assert.equal(clickEvents[0].now, 1032, 'explicit legacy minFrames=3 pre-roll click offset is seed + 32ms (documented)');
+    const postClickTicks = game.ticks.slice(t0);
+    assert.equal(postClickTicks[0].ts, 1048, 'first post-click frame at click + 16ms');
+    assert.equal(postClickTicks[0].dt, 16, 'first post-click dt stays 16ms even with explicit minFrames=3');
+    const vt = out.virtualTimeline;
+    assert.equal(vt.startVirtualMs, 1032);
+    assert.equal(vt.afterStepsVirtualMs, 1932);
+    assert.equal(vt.postStepsPumpedMs, 1968);
+    assert.equal(vt.finalVirtualMs, 3900);
+    assert.equal(vt.overshootMs, 0);
   } finally {
     harness.boot.dispose();
   }
@@ -596,9 +723,11 @@ test('m1485 scenario: wait 900 + post target 3134 (advance 1234) lands exactly o
   try {
     const { win, boot, game } = harness;
     const startNow = boot.now();
+    assert.equal(startNow, 1000);
     const steps = sanitizeSteps([{ type: 'wait', ms: 900 }]);
     const plan = planFrozenStepsTimeline({ seedMs: 1000, advanceMs: 1234, steps, virtualStepMs: 16 });
     assert.equal(plan.preStepsTargetVirtualMs, 1000);
+    assert.equal(startNow, plan.preStepsTargetVirtualMs);
     assert.equal(plan.postStepsTargetVirtualMs, 1000 + 900 + 1234);
     assert.equal(plan.expectedTotalVirtualMs, 3134);
     const t0 = game.ticks.length;
@@ -613,22 +742,24 @@ test('m1485 scenario: wait 900 + post target 3134 (advance 1234) lands exactly o
     assert.equal(out.stepsPass, true, JSON.stringify(out.steps));
     assert.deepEqual(sleeps, []);
     const vt = out.virtualTimeline;
-    assert.equal(vt.afterStepsVirtualMs, startNow + 900);
-    // Post delta: 3134 - 1916 = 1218 = 76 x 16 + 2 (exact final remainder).
-    assert.equal(vt.postStepsPumpedMs, 1218);
-    assert.equal(frozenVirtualPumpDeltas(1218, 16).length, 77);
-    assert.equal(frozenVirtualPumpDeltas(1218, 16)[76], 2);
+    assert.equal(vt.startVirtualMs, 1000);
+    assert.equal(vt.afterStepsVirtualMs, 1900);
+    // Post delta: 3134 - 1900 = 1234 = 77 x 16 + 2 (exact final remainder).
+    assert.equal(vt.postStepsPumpedMs, 1234);
+    assert.equal(frozenVirtualPumpDeltas(1234, 16).length, 78);
+    assert.equal(frozenVirtualPumpDeltas(1234, 16)[77], 2);
     assert.equal(vt.finalVirtualMs, 3134, 'final virtual horizon exact');
     assert.equal(vt.overshootMs, 0, '0ms overshoot beyond the target');
     assert.equal(vt.withinOneFrame, true);
     assert.equal(pageNow(win), 3134);
-    // Tick timeline: 57 wait chunks -> zero-dt wait present at 1916 -> 77 post
-    // chunks (76 x 16 + final 2ms remainder at 3134) -> zero-dt final present.
+    // Tick timeline: 57 wait chunks -> zero-dt wait present at 1900 -> 78 post
+    // chunks (77 x 16 + final 2ms remainder at 3134) -> zero-dt final present.
     const ticks = game.ticks.slice(t0);
-    assert.equal(ticks.length, 57 + 1 + 77 + 1);
-    assert.equal(ticks[56].ts, startNow + 900);
-    assert.equal(ticks[57].ts, startNow + 900, 'wait-step present tick is zero-delta at 1916');
-    assert.equal(ticks[58].ts, startNow + 900 + 16);
+    assert.equal(ticks.length, 57 + 1 + 78 + 1);
+    assert.equal(ticks[56].ts, 1900);
+    assert.equal(ticks[56].dt, 4, 'wait final chunk is the 4ms remainder');
+    assert.equal(ticks[57].ts, 1900, 'wait-step present tick is zero-delta at 1900');
+    assert.equal(ticks[58].ts, 1916);
     assert.equal(ticks[ticks.length - 2].ts, 3134, 'last pumped tick sits on the exact target');
     assert.equal(ticks[ticks.length - 1].ts, 3134, 'final present tick is zero-delta at target');
     assert.equal(ticks[ticks.length - 2].ts - ticks[ticks.length - 3].ts, 2, 'post-pump final remainder 2ms');
@@ -665,10 +796,13 @@ test('m1485 scenario: wait 2000 then click then wait 1200 (random-dice order) pu
     assert.equal(out.stepsPass, true, JSON.stringify(out.steps));
     assert.deepEqual(sleeps, []);
     assert.equal(clickAt.length, 1);
-    assert.equal(clickAt[0], startNow + 2000, 'click happens after the first wait pump, at the exact virtual instant');
+    assert.equal(startNow, 1000);
+    assert.equal(clickAt[0], 3000, 'click happens after the first wait pump at the exact original instant (seed + 2000)');
+    assert.equal(clickAt[0], startNow + 2000);
     const vt = out.virtualTimeline;
-    assert.equal(vt.afterStepsVirtualMs, startNow + 2000 + 1200);
-    assert.equal(vt.postStepsPumpedMs, 6200 - (startNow + 3200));
+    assert.equal(vt.startVirtualMs, 1000);
+    assert.equal(vt.afterStepsVirtualMs, 4200);
+    assert.equal(vt.postStepsPumpedMs, 2000, 'post pump equals original advanceMs (6200 - 4200)');
     assert.equal(vt.finalVirtualMs, 6200);
     assert.equal(vt.overshootMs, 0);
     assert.deepEqual(vt.appliedStepPumpsMs, [2000, 0, 1200]);
@@ -723,11 +857,12 @@ test('m1485 scenario: zero-step cells keep preSteps == final identity; no frozen
   }
 });
 
-test('m1485 scenario: advance step inside steps pumps itself and is not double-added by the post-steps pump', async () => {
+test('m1485 P1-2 scenario: advance step + wait keeps the host loop stopped (boot.started false, zero pending host rAF) and cannot drift after the pump', async () => {
   const harness = await bootFrozenHarness({ seed: 1000, minFrames: 1, minGameAgeMs: 0 });
   try {
     const { win, boot, game } = harness;
     const startNow = boot.now();
+    assert.equal(startNow, 1000);
     const rawSteps = [
       { type: 'advance', ms: 900, frameMs: 16 },
       { type: 'wait', ms: 900 },
@@ -749,14 +884,18 @@ test('m1485 scenario: advance step inside steps pumps itself and is not double-a
     assert.deepEqual(sleeps, []);
     assert.equal(out.steps[0].type, 'advance');
     assert.equal(out.steps[0].framesRun, 57, 'advance ms 900 at 16ms/frame = 57 frames (last shortened to 4ms)');
-    assert.equal(out.steps[0].simNowMs, startNow + 900, 'advance step exact virtual total (no 912 overshoot)');
+    assert.equal(out.steps[0].simNowMs, 1900, 'advance step exact virtual total (seed 1000 + 900, no 912 overshoot)');
     assert.equal(out.steps[0].untilMet, false);
+    assert.equal(out.steps[0].loopPaused, false, 'advance step did not pause a running loop (already stopped by frozen steps)');
+    assert.equal(out.steps[0].loopRestarted, false, 'advance step did not restart the frozen-paused host loop');
+    assert.equal(out.steps[0].loopWasStarted, false, 'advance step saw the loop already stopped');
     const vt = out.virtualTimeline;
-    // Advance took startNow (1016) -> 1916; wait 900 -> 2816; post target 4800
-    // -> delta 1984 = 124 x 16 (NOT 4800 - advance again: no double-pump).
+    // Advance took 1000 -> 1900; wait 900 -> 2800; post target 4800 -> delta
+    // 2000 = 125 x 16 (NOT 4800 - advance again: no double-pump).
+    assert.equal(vt.startVirtualMs, 1000);
+    assert.equal(vt.afterStepsVirtualMs, 2800);
     assert.equal(vt.afterStepsVirtualMs, startNow + 1800);
-    assert.equal(vt.afterStepsVirtualMs, 2816);
-    assert.equal(vt.postStepsPumpedMs, 1984);
+    assert.equal(vt.postStepsPumpedMs, 2000);
     assert.equal(vt.finalVirtualMs, 4800, 'final virtual horizon exact, advance pump counted once');
     assert.equal(vt.overshootMs, 0);
     assert.notEqual(vt.finalVirtualMs, 4800 + 900, 'advance step was not double-pumped');
@@ -764,9 +903,147 @@ test('m1485 scenario: advance step inside steps pumps itself and is not double-a
     const ticks = game.ticks.slice(t0);
     assert.equal(ticks[ticks.length - 1].ts, 4800);
     assert.equal(pageNow(win), 4800);
+
+    // P1-2 invariants: the host loop must actually be stopped (not just a
+    // stale paused boolean) with zero pending host rAF registrations, and
+    // firing/draining host callbacks must not move the virtual clock or
+    // invoke any game frame outside the pump.
+    assert.equal(boot.started, false, 'boot loop is actually stopped after executeRunnerSteps');
     assert.equal(win.__airSampleFrozenState().paused, true);
+    assert.equal(win.__airSampleFrozenState().driver.pending, 0, 'zero pending host rAF registrations');
+    const ticksAfterRun = game.ticks.length;
+    harness.drainRaf(99991);
+    harness.drainRaf(99992);
+    harness.fakeHost.drainFrames(77777);
+    await new Promise((resolve) => { setTimeout(resolve, 25); });
+    assert.equal(pageNow(win), 4800, 'pageNow does not drift after the run');
+    assert.equal(game.ticks.length, ticksAfterRun, 'no host-driven or extra game frame ran outside the pump');
+    assert.equal(boot.started, false);
+    assert.equal(win.__airSampleFrozenState().driver.pending, 0);
   } finally {
     harness.boot.dispose();
+  }
+});
+
+test('m1485 P1-2: non-paused (live) advance step still restores the host loop it stopped (wasStarted=true)', async () => {
+  const harness = await bootFrozenHarness({ seed: 1000, minFrames: 1, minGameAgeMs: 0 });
+  try {
+    const { win, boot } = harness;
+    assert.equal(boot.started, true, 'ready boot loop is running before a non-frozen advance step');
+    const startNow = boot.now();
+    const out = await executeRunnerSteps({
+      cdp: createPageCdp({ win }),
+      sessionId: 's-live-advance',
+      width: 1000,
+      height: 900,
+      outDir: null,
+      sleep: async () => {},
+      // No frozenPump: frozenStepsActive is false, loop is NOT pre-paused.
+    }, sanitizeSteps([{ type: 'advance', frames: 5, frameMs: 16 }]), Date.now());
+    await new Promise((resolve) => { setTimeout(resolve, 0); });
+    assert.equal(out.stepsPass, true, JSON.stringify(out.steps));
+    assert.equal(out.steps[0].type, 'advance');
+    assert.equal(out.steps[0].framesRun, 5);
+    assert.equal(out.steps[0].simNowMs, startNow + 80);
+    assert.equal(out.steps[0].loopPaused, true);
+    assert.equal(out.steps[0].loopRestarted, true);
+    assert.equal(out.steps[0].loopWasStarted, true, 'advance step recorded that it stopped a running loop');
+    assert.equal(boot.started, true, 'advance step restarted the loop it stopped (wasStarted=true)');
+    assert.equal(win.__airSampleFrozenState().paused, false);
+    assert.ok(win.__airSampleFrozenState().driver.pending >= 1, 'host rAF registration live again after the restart');
+  } finally {
+    harness.boot.dispose();
+  }
+});
+
+test('m1485 P1-1 run-sample defaults: resolveEffectiveMinFrames + buildRunnerUrl min-frames fallback for frozen step timelines', () => {
+  const steps = sanitizeSteps([{ type: 'click', selector: '#play' }, { type: 'wait', ms: 900 }]);
+  const stepTimeline = resolveFrozenTimelineOptions({ frozenClockMs: 1000, advanceMs: 2000 }, steps);
+  const zeroTimeline = resolveFrozenTimelineOptions({ frozenClockMs: 1000, advanceMs: 2000 }, []);
+  assert.equal(resolveEffectiveMinFrames({}, stepTimeline), 1);
+  assert.equal(resolveEffectiveMinFrames({ minFrames: undefined }, stepTimeline), 1);
+  assert.equal(resolveEffectiveMinFrames({ minFrames: null }, stepTimeline), 1);
+  assert.equal(resolveEffectiveMinFrames({ minFrames: 3 }, stepTimeline), 3, 'explicit minFrames wins');
+  assert.equal(resolveEffectiveMinFrames({ minFrames: 2 }, stepTimeline), 2);
+  assert.equal(resolveEffectiveMinFrames({}, zeroTimeline), 3, 'zero-step timeline keeps legacy default 3');
+  assert.equal(resolveEffectiveMinFrames({}, null), 3);
+  assert.equal(resolveEffectiveMinFrames({ minFrames: 0 }, stepTimeline), 3, 'junk minFrames falls back to legacy default');
+  const base = {
+    gameId: 'brick-breaker',
+    width: 1000,
+    height: 900,
+    frozenClockMs: 1000,
+    advanceMs: 2000,
+    virtualStepMs: 16,
+  };
+  const urlSteps = buildRunnerUrl('http://127.0.0.1:9', {
+    ...base,
+    steps: [{ type: 'click', selector: '#play' }, { type: 'wait', ms: 900 }],
+  });
+  assert.ok(urlSteps.includes('min-frames=1'), urlSteps);
+  const urlZero = buildRunnerUrl('http://127.0.0.1:9', { ...base, steps: [] });
+  assert.ok(urlZero.includes('min-frames=3'), urlZero);
+  const urlExplicit = buildRunnerUrl('http://127.0.0.1:9', {
+    ...base,
+    minFrames: 3,
+    steps: [{ type: 'click', selector: '#play' }, { type: 'wait', ms: 900 }],
+  });
+  assert.ok(urlExplicit.includes('min-frames=3'), urlExplicit);
+});
+
+test('m1485 P1-1 runSample default: frozen advanceMs + steps with no explicit minFrames builds runner URL min-frames=1', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'm1485-minframes-'));
+  try {
+    const gameDir = path.join(tmpDir, 'site');
+    fs.mkdirSync(gameDir, { recursive: true });
+    for (const [name, content] of Object.entries(makeGameDirFiles())) {
+      fs.writeFileSync(path.join(gameDir, name), content, 'utf8');
+    }
+    const reportPath = path.join(tmpDir, 'out', 'report.json');
+    const server = createFakeSampleServer({ gameDir });
+    const slot = createFakeSlot();
+    let seenUrl = null;
+    let seenMinFrames = null;
+    const result = await runSample({
+      gameId: 'brick-breaker',
+      gameDir,
+      reportPath,
+      ignoreBrowserLocks: true,
+      existsSync: () => true,
+      statSync: () => ({ isFile: () => true }),
+      env: {},
+      frozenClockMs: 1000,
+      advanceMs: 2000,
+      virtualStepMs: 16,
+      steps: [{ type: 'click', selector: '#play' }, { type: 'wait', ms: 900 }],
+    }, {
+      startServerFn: async () => server,
+      acquireBrowserSlot: async () => slot,
+      captureFn: async (opts) => {
+        seenUrl = opts.url;
+        seenMinFrames = opts.minFrames;
+        return {
+          chromePath: 'C:/fake/chrome.exe',
+          chromeVersion: 'Chrome/159.0',
+          sample: makePassingSample(),
+          probe: makePassingProbe(),
+          screenshotBytes: makePassingScreenshotBytes(),
+          consoleMessages: [],
+          pageErrors: [],
+          timedOut: false,
+          steps: [],
+          checkpoints: [],
+        };
+      },
+    });
+    assert.ok(seenUrl && seenUrl.includes('min-frames=1'), `runner URL must default min-frames=1 for frozen step-bearing runs: ${seenUrl}`);
+    assert.equal(seenUrl.includes('min-game-age-ms'), false, 'preStepsMinGameAgeMs 0 stays implicit (no min-game-age-ms param)');
+    assert.equal(seenMinFrames, 1);
+    assert.equal(result.report.runnerConfig.minFrames, 1);
+    assert.equal(result.report.runnerConfig.postStepsVirtualTarget, 3900);
+    assert.equal(result.report.runnerConfig.preStepsMinGameAgeMs, 0);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
 
@@ -789,6 +1066,7 @@ test('m1485 capture builder: buildAirArmOptions maps frozen advanceMs + steps to
   assert.equal(multi.minGameAgeMs, 0, 'boot readiness pumps only to the pre-steps seed target');
   assert.equal(multi.preStepsMinGameAgeMs, 0);
   assert.equal(multi.postStepsVirtualTarget, 3900);
+  assert.equal(multi.minFrames, 1, 'M1485 P1-1: frozen step-bearing cells default minFrames to 1 when caller omits it');
   assert.deepEqual(multi.virtualTimeline, {
     preStepsTargetVirtualMs: 1000,
     postStepsTargetVirtualMs: 3900,
@@ -809,6 +1087,28 @@ test('m1485 capture builder: buildAirArmOptions maps frozen advanceMs + steps to
   assert.equal(zeroStep.virtualTimeline.preStepsTargetVirtualMs, 3000);
   assert.equal(zeroStep.virtualTimeline.postStepsTargetVirtualMs, 3000);
   assert.equal(zeroStep.virtualTimeline.preStepsTargetVirtualMs, zeroStep.virtualTimeline.postStepsTargetVirtualMs);
+  assert.equal('minFrames' in zeroStep, false, 'zero-step cells keep legacy minFrames handling');
+  // An explicit caller minFrames is always honored (never silently lowered).
+  const explicitFrames = buildAirArmOptions({
+    gameId: 'brick-breaker',
+    frozenClockMs: 1000,
+    advanceMs: 2000,
+    virtualStepMs: 16,
+    steps: brickSteps,
+    minFrames: 3,
+  });
+  assert.equal(explicitFrames.minFrames, 3, 'explicit caller minFrames wins over the frozen step default');
+  assert.equal(explicitFrames.minGameAgeMs, 0);
+  assert.equal(explicitFrames.postStepsVirtualTarget, 3900);
+  const explicitFramesNull = buildAirArmOptions({
+    gameId: 'brick-breaker',
+    frozenClockMs: 1000,
+    advanceMs: 2000,
+    virtualStepMs: 16,
+    steps: brickSteps,
+    minFrames: null,
+  });
+  assert.equal(explicitFramesNull.minFrames, 1, 'null minFrames counts as unset');
 
   const boxhead = buildAirArmOptions({ gameId: 'boxhead', frozenClockMs: 1000, advanceMs: 6000, virtualStepMs: 16, steps: [] });
   assert.equal(boxhead.minGameAgeMs, 6000);
@@ -879,6 +1179,7 @@ test('m1485 capture builder: captureAirSampleScreenshot forwards the computed ti
   assert.equal(seen.minGameAgeMs, 0);
   assert.equal(seen.preStepsMinGameAgeMs, 0);
   assert.equal(seen.postStepsVirtualTarget, 3900);
+  assert.equal(seen.minFrames, 1, 'M1485 P1-1: step-bearing AIR arm gets default minFrames 1');
   assert.equal(seen.virtualTimeline.expectedTotalVirtualMs, 3900);
   assert.deepEqual(seen.virtualTimeline.perStepPumpsMs, [0, 900]);
   assert.equal(seen.advanceMs, 2000, 'original option keys preserved');

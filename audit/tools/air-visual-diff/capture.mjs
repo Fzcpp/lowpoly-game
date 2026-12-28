@@ -2329,7 +2329,10 @@ export async function captureOriginalScreenshot(options = {}, deps = {}) {
  *     click settle / screenshot settle pumps its exact virtual ms);
  *   - `postStepsVirtualTarget` = absolute final virtual instant
  *     `seedMs + sum(perStepPumpsMs) + advanceMs` pumped after the steps;
- *   - `virtualTimeline` = the pure planner result for evidence/tests.
+ *   - `virtualTimeline` = the pure planner result for evidence/tests;
+ *   - `minFrames` = 1 default for frozen step-bearing cells (caller minFrames
+ *     unset) so the seed frame is presented and the first scripted click
+ *     runs at the seed virtual instant (zero-step cells unchanged).
  * Without `advanceMs` / `postStepsVirtualTarget` / `virtualTimeline` the
  * options pass through untouched (bare `frozenClockMs` keeps legacy
  * minFrames readiness exactly; legacy `--min-game-age-ms` keeps its meaning).
@@ -2454,6 +2457,16 @@ export function buildAirArmOptions(options = {}) {
     expectedTotalVirtualMs: plan.expectedTotalVirtualMs,
     perStepPumpsMs: plan.perStepPumpsMs.slice(),
   };
+  // M1485 P1-1: frozen step-bearing cells default minFrames to 1 when the
+  // caller did not set it. The original frozen capture clicks at seed with
+  // zero game frames pre-rendered; rendering only the seed frame (minFrames=1,
+  // with the readiness loop leaving the clock at the just-presented instant)
+  // lets AIR's first click land at seed too. Zero-step cells keep the legacy
+  // minFrames behavior (advanceMs-driven readiness pump), and an explicit
+  // caller minFrames is always honored.
+  if (steps.length > 0 && (opts.minFrames === undefined || opts.minFrames === null)) {
+    out.minFrames = 1;
+  }
   return out;
 }
 

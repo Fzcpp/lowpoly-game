@@ -55,7 +55,14 @@
  * a 900ms wait after 56 x 16ms steps), and `minGameAgeMs` is pumped with
  * exact remaining-distance chunks so `gameAgeMs` lands on the target with
  * 0ms overshoot (no lattice rounding, and no extra host rAF tick after the
- * target is reached). When a frozen clock is pinned the page also exposes
+ * target is reached). The frozen readability loop no longer scrubs the boot
+ * clock to the NEXT lattice instant after a host frame: the clock stays at
+ * the just-presented frame timestamp, so a minFrames=1 frozen readiness ends
+ * with `boot.now() === seed` and a scripted click runs at the seed instant
+ * (matching the original capture; first pump step -> seed + 16 with dt 16ms).
+ * `window.__airSamplePauseFrozen()` re-stops a running boot loop if it was
+ * somehow restarted while the paused flag was set. When a frozen clock is
+ * pinned the page also exposes
  * `window.__airSamplePauseFrozen()` / `__airSampleResumeFrozen()`,
  * `window.__airSamplePumpFrozen(ms, options)` (exact 16ms + remainder chunks
  * draining `boot.frameQueue` at each instant, microtask flush per step,
@@ -2444,7 +2451,12 @@ export async function bootSampleInPage(options = {}) {
       win.__airSamplePauseFrozen = function () {
         const driver = liveFrozenDriver();
         if (!driver) return { ok: false, error: 'frozen-driver-unavailable' };
-        if (frozenLoopState.paused) return { ok: true, paused: true, alreadyPaused: true };
+        // M1485 P1-2 defensive re-pause: if the boot loop is somehow running
+        // again (e.g. boot.started === true) while our paused flag is still
+        // set, stop it again instead of returning a stale already-paused
+        // result that leaves a live host rAF registration drifting the clock.
+        const bootRunning = !!(boot && boot.started === true);
+        if (frozenLoopState.paused && !bootRunning) return { ok: true, paused: true, alreadyPaused: true };
         let stopped = false;
         try {
           if (boot && typeof boot.stop === 'function') stopped = boot.stop() !== false;
@@ -2452,7 +2464,7 @@ export async function bootSampleInPage(options = {}) {
           stopped = false;
         }
         frozenLoopState.paused = true;
-        return { ok: true, paused: true, stopped };
+        return { ok: true, paused: true, stopped, alreadyPaused: false, wasRunning: bootRunning };
       };
       win.__airSampleResumeFrozen = function () {
         const driver = liveFrozenDriver();
@@ -2685,13 +2697,16 @@ export async function bootSampleInPage(options = {}) {
         );
       }
       await new Promise((resolve) => { requestFrame(() => resolve()); });
-      // Keep the pinned game clock on the frozen sequence between frames:
-      // the next synthesized tick timestamp is the instant games presenting
-      // right now (and the screenshot settling on this frame) must read.
-      if (frozenDriver) {
-        frozenDriver.syncBootClock(boot);
-        refreshFrozenClockStats();
-      }
+      // M1485 P1-1: do NOT scrub the boot clock to the NEXT frozen lattice
+      // instant after a host frame. The just-presented frame already left
+      // `boot.now()` / the shared clock at its exact timestamp (`seed + n *
+      // stepMs`), so breaking the readiness loop here leaves the game-visible
+      // instant at the last PRESENTED frame (with minFrames=1: exactly the
+      // seed). This lets scripted steps start at seed like the original
+      // frozen capture (click @ seed) and lets the first frozen pump step
+      // advance seed -> seed + 16 with a 16ms game dt instead of skipping the
+      // scrubbed-to-next instant and delivering a doubled 32ms dt.
+      if (frozenDriver) refreshFrozenClockStats();
       refreshGameAge();
     }
     refreshGameAge();

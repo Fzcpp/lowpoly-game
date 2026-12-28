@@ -393,13 +393,17 @@ export function resolveAdvancePlan(raw = {}) {
  *      (CDP/GC/host progress only; never advances game time). Microtask
  *      stretches between yields cannot be interleaved by host rAF tasks.
  *
- * Around the loop the pump pauses the boot frame loop (`boot.stop()` /
- * `boot.start()`) so host ticks cannot interleave extra drains, and calls
- * `boot.resyncFrozenDriver(finalNowMs)` when exposed (see the module-level
- * frozen-driver limitation note; `driverResynced` records the outcome).
- * The pump deliberately never calls `boot.render(...)`: a presenting
- * render would drain the pending registration once more and break the
- * exact count — the restarted loop's next tick presents the pumped pose.
+ * Around the loop the pump pauses the boot frame loop (`boot.stop()`) so host
+ * ticks cannot interleave extra drains, and restarts it (`boot.start()`)
+ * ONLY when this pump actually stopped a running loop (M1485 P1-2: a boot
+ * loop already paused by `executeRunnerSteps` via `__airSamplePauseFrozen`
+ * stays stopped; `loopWasStarted` records whether the loop was running before
+ * `boot.stop()`). It calls `boot.resyncFrozenDriver(finalNowMs)` when exposed
+ * (see the module-level frozen-driver limitation note; `driverResynced`
+ * records the outcome). The pump deliberately never calls `boot.render(...)`:
+ * a presenting render would drain the pending registration once more and
+ * break the exact count — the restarted loop's next tick presents the pumped
+ * pose.
  *
  * `until` verdicts are SYNC only (M998 r2): a thenable verdict is an
  * `untilError`, never awaited — awaiting real timers would stop at a
@@ -414,9 +418,9 @@ export function resolveAdvancePlan(raw = {}) {
  *
  * Returns (via CDP `returnByValue`, no JSON.stringify — the IIFE is async):
  * `{ ok, framesRun, simNowMs, startNowMs, frameMs, untilMet, scrubbed,
- *    drainedFrames, loopPaused, loopRestarted, driverResynced, yields,
- *    untilError }`. Page exceptions degrade to `ok:false` records, never
- * a throw across the CDP boundary.
+ *    drainedFrames, loopPaused, loopRestarted, loopWasStarted, driverResynced,
+ *    yields, untilError }`. Page exceptions degrade to `ok:false` records,
+ * never a throw across the CDP boundary.
  */
 export const STEP_ADVANCE_EXPRESSION = [
   '(async () => {',
@@ -462,30 +466,46 @@ export const STEP_ADVANCE_EXPRESSION = [
   '  let drainedFrames = 0;',
   '  let loopPaused = false;',
   '  let loopRestarted = false;',
+  '  let loopWasStarted = false;',
   '  let driverResynced = false;',
   '  let yields = 0;',
   '  // Pause the boot host loop for the whole pump: a host tick firing on a',
   '  // yield would drain the same frame queue and consume the game pending',
   '  // registration, silently breaking the exact frame count (M998 r1 P1-1).',
-  '  // Best-effort: boots without stop/start keep the batched-yield defence.',
+  '  // M1485 P1-2: record whether this pump actually stopped a RUNNING loop.',
+  '  // When executeRunnerSteps already paused the loop for frozen steps, boot',
+  '  // is stopped (boot.started === false and boot.stop() returns false); the',
+  '  // pump must then leave it stopped and finish() must NOT call boot.start(),',
+  '  // otherwise a live host rAF registration drifts the frozen clock past the',
+  '  // post-steps target. Minimal/fake boots without a started flag keep the',
+  '  // legacy stop()/start() behaviour.',
   '  try {',
   '    if (boot && typeof boot.stop === "function") {',
-  '      try { boot.stop(); loopPaused = true; } catch (e) { loopPaused = false; }',
+  '      try {',
+  '        const startedBefore = boot.started === true;',
+  '        let stopResult;',
+  '        try { stopResult = boot.stop(); } catch (e) { stopResult = undefined; }',
+  '        const alreadyStopped = startedBefore === false && stopResult === false;',
+  '        loopWasStarted = !alreadyStopped;',
+  '        loopPaused = loopWasStarted;',
+  '      } catch (e) { loopPaused = false; loopWasStarted = false; }',
   '    }',
   '  } catch (e) { /* hostile boot: batched yields still bound interleave */ }',
   '  function finish(extra) {',
   '    // Restart the paused host loop exactly once, on every exit path, so',
-  '    // the next host tick can present the pumped pose. Never render here:',
-  '    // a presenting render would drain the pending registration again.',
+  '    // the next host tick can present the pumped pose — but ONLY when this',
+  '    // pump was the one that stopped a running loop (M1485 P1-2). Never',
+  '    // render here: a presenting render would drain the pending registration',
+  '    // again.',
   '    let restarted = loopRestarted;',
-  '    if (loopPaused && !restarted && boot && typeof boot.start === "function") {',
+  '    if (loopWasStarted && loopPaused && !restarted && boot && typeof boot.start === "function") {',
   '      try { boot.start(); restarted = true; } catch (e) { restarted = false; }',
   '    }',
   '    let resynced = driverResynced;',
   '    if (!resynced && boot && typeof boot.resyncFrozenDriver === "function") {',
   '      try { boot.resyncFrozenDriver(readNow()); resynced = true; } catch (e) { resynced = false; }',
   '    }',
-  '    const base = { ok: false, framesRun, simNowMs: readNow(), startNowMs, frameMs, untilMet, scrubbed, drainedFrames, loopPaused, loopRestarted: restarted, driverResynced: resynced, yields, untilError };',
+  '    const base = { ok: false, framesRun, simNowMs: readNow(), startNowMs, frameMs, untilMet, scrubbed, drainedFrames, loopPaused, loopRestarted: restarted, loopWasStarted, driverResynced: resynced, yields, untilError };',
   '    return Object.assign(base, extra || {});',
   '  }',
   '  try {',

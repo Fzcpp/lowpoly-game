@@ -37,7 +37,7 @@
  *     SwiftShader wall render speed; records `framesRun`/`simNowMs`/
  *     `untilMet` plus the r2 degradation evidence `scrubbed` (live boots
  *     cannot scrub the clock — `simNowMs` is then a wall reading),
- *     `drainedFrames`, `loopPaused`/`loopRestarted`/`driverResynced`;
+ *     `drainedFrames`, `loopPaused`/`loopRestarted`/`loopWasStarted`/`driverResynced`;
  *     pauses the boot host loop during the pump with batched macrotask
  *     yields so host ticks cannot interleave extra frames; the M938
  *     frozen-driver lattice resync needs a browser-boot hook and is a
@@ -63,8 +63,19 @@
  *     postStepsPumpedMs, finalVirtualMs, overshootMs, withinOneFrame }`.
  *     `advance` steps inside the sequence keep their own explicit pump and
  *     are accounted for by reading the page's current virtual instant before
- *     the post-steps pump (no double-add). Legacy `--min-game-age-ms` keeps
- *     its documented boot-readiness meaning (pre-steps gate only).
+ *     the post-steps pump (no double-add); `STEP_ADVANCE_EXPRESSION` only
+ *     restarts a host loop it actually stopped (`loopWasStarted`) and
+ *     `executeRunnerSteps` defensively re-pauses after an advance step while
+ *     frozen steps are active, so the boot loop stays stopped (`boot.started
+ *     === false`, driver pending host rAF registrations === 0) through the
+ *     final screenshot. Frozen step-bearing timeline runs default
+ *     `minFrames` to 1 when the caller leaves it unset
+ *     (`resolveEffectiveMinFrames`; runner URL `min-frames=1`), so only the
+ *     seed frame renders before the steps and the first scripted click runs
+ *     at the exact seed virtual instant (explicit caller `minFrames` is
+ *     honored; zero-step cells keep the legacy default). Legacy
+ *     `--min-game-age-ms` keeps its documented boot-readiness meaning
+ *     (pre-steps gate only).
  *     M1412 strict hard gate: `report.pass` is true IFF every hard gate holds — the
  *     existing readiness/script/diagnostics/runtime/zeroDom/console gates are
  *     reason/failure-free, `report.screenshot.present === true` with non-empty bytes
@@ -1088,8 +1099,9 @@ export function shapeStepResult(entry = {}) {
   // M998 r2 additive: degradation/process evidence from the pump. `scrubbed`
   // distinguishes a virtual-clock scrub from a live (non-virtual) boot where
   // `simNowMs` is a wall-clock reading and can disagree with the last drain
-  // timestamp; `loopPaused`/`loopRestarted`/`driverResynced` show whether
-  // the host loop was paused around the pump and whether the frozen-driver
+  // timestamp; `loopPaused`/`loopRestarted`/`loopWasStarted`/`driverResynced`
+  // show whether the host loop was paused around the pump (and only restarted
+  // when it was actually running beforehand), whether the frozen-driver
   // resync hook (browser-boot follow-up, see step-clock.mjs) was present.
   if (typeof e.scrubbed === 'boolean') out.scrubbed = e.scrubbed;
   if (typeof e.drainedFrames === 'number' && Number.isFinite(e.drainedFrames) && e.drainedFrames >= 0) {
@@ -1097,6 +1109,7 @@ export function shapeStepResult(entry = {}) {
   }
   if (typeof e.loopPaused === 'boolean') out.loopPaused = e.loopPaused;
   if (typeof e.loopRestarted === 'boolean') out.loopRestarted = e.loopRestarted;
+  if (typeof e.loopWasStarted === 'boolean') out.loopWasStarted = e.loopWasStarted;
   if (typeof e.driverResynced === 'boolean') out.driverResynced = e.driverResynced;
   // M1412 additive: explicit assertion verdict fields (when a caller records
   // them) so buildSampleReport's hard gate can fail an ok:true step whose
@@ -1415,6 +1428,25 @@ export function resolveFrozenTimelineOptions(options = {}, stepsInput = null) {
     expectedTotalVirtualMs: plan.expectedTotalVirtualMs,
     perStepPumpsMs: plan.perStepPumpsMs,
   };
+}
+
+/**
+ * M1485 P1-1: effective `minFrames` for one runner request. An explicit
+ * valid positive-integer `minFrames` always wins. When the caller did not set
+ * it (undefined/null), frozen step-bearing timeline runs default to 1 (only
+ * the seed frame is rendered so the first scripted click runs at the seed
+ * virtual instant, matching the original frozen capture); zero-step cells
+ * and legacy runs keep the default of 3.
+ */
+export function resolveEffectiveMinFrames(options = {}, timeline = null) {
+  const opts = isObjectLike(options) ? options : {};
+  if (Number.isInteger(opts.minFrames) && opts.minFrames >= 1) return opts.minFrames;
+  const unset = opts.minFrames === undefined || opts.minFrames === null;
+  const timelineHasSteps = isObjectLike(timeline)
+    && Array.isArray(timeline.perStepPumpsMs)
+    && timeline.perStepPumpsMs.length > 0;
+  if (unset && timelineHasSteps) return 1;
+  return DEFAULT_MIN_FRAMES;
 }
 
 export function parseSampleArgs(argv = process.argv.slice(2)) {
@@ -2251,6 +2283,7 @@ function shapeFrozenTimelineEvidence(raw) {
     enabled: r.enabled === true,
     seedMs: numOrNull(r.seedMs),
     preStepsMinGameAgeMs: numOrNull(r.preStepsMinGameAgeMs),
+    preStepsTargetVirtualMs: numOrNull(r.preStepsTargetVirtualMs),
     postStepsVirtualTarget: numOrNull(r.postStepsVirtualTarget),
     expectedTotalVirtualMs: numOrNull(r.expectedTotalVirtualMs),
     appliedStepPumpsMs: Array.isArray(r.appliedStepPumpsMs)
@@ -3284,7 +3317,10 @@ function stepButtonsFor(actionType, button, explicitButtons) {
  * remainder, microtask flush per step, `GAME_AGE_PUMP_BATCH`-frame batched
  * yields) instead of wall-sleeping, each pumped step presents a frame at the
  * reached instant, `advance` steps keep their own explicit pump (recorded in
- * `appliedStepPumpsMs`), and after the loop the exact remaining delta to
+ * `appliedStepPumpsMs`; the advance expression only restarts a loop it
+ * actually stopped (`loopWasStarted`) so an already-paused frozen loop stays
+ * stopped, and a defensive re-pause follows every advance step while frozen
+ * steps are active), and after the loop the exact remaining delta to
  * `postStepsVirtualTarget` is pumped from the page's current virtual instant
  * (advance steps are therefore accounted for, never double-added), followed
  * by one presenting `boot.render` at the target. The loop stays paused for
@@ -3371,11 +3407,16 @@ export async function executeRunnerSteps(ctx = {}, sanitizedSteps = [], startedA
       frozenStepsActive = true;
       const postTarget = sanitizePostStepsVirtualTarget(frozenPump.postStepsVirtualTarget);
       const expectedTarget = sanitizePostStepsVirtualTarget(frozenPump.expectedTotalVirtualMs);
+      const seedMs = typeof frozenPump.seedMs === 'number' && Number.isFinite(frozenPump.seedMs) ? frozenPump.seedMs : null;
+      const preStepsMinGameAgeMs = typeof frozenPump.preStepsMinGameAgeMs === 'number' && Number.isFinite(frozenPump.preStepsMinGameAgeMs)
+        ? frozenPump.preStepsMinGameAgeMs
+        : null;
       frozenTimeline = {
         enabled: true,
-        seedMs: typeof frozenPump.seedMs === 'number' && Number.isFinite(frozenPump.seedMs) ? frozenPump.seedMs : null,
-        preStepsMinGameAgeMs: typeof frozenPump.preStepsMinGameAgeMs === 'number' && Number.isFinite(frozenPump.preStepsMinGameAgeMs)
-          ? frozenPump.preStepsMinGameAgeMs
+        seedMs,
+        preStepsMinGameAgeMs,
+        preStepsTargetVirtualMs: seedMs !== null && preStepsMinGameAgeMs !== null
+          ? seedMs + preStepsMinGameAgeMs
           : null,
         postStepsVirtualTarget: postTarget,
         expectedTotalVirtualMs: expectedTarget,
@@ -3803,8 +3844,9 @@ export async function executeRunnerSteps(ctx = {}, sanitizedSteps = [], startedA
           ? Math.trunc(advValue.drainedFrames) : 0;
         const loopPaused = advValue.loopPaused === true;
         const loopRestarted = advValue.loopRestarted === true;
+        const loopWasStarted = advValue.loopWasStarted === true;
         const driverResynced = advValue.driverResynced === true;
-        const evidence = { scrubbed, drainedFrames, loopPaused, loopRestarted, driverResynced };
+        const evidence = { scrubbed, drainedFrames, loopPaused, loopRestarted, loopWasStarted, driverResynced };
         const detail = `advanced ${framesRun} frame(s) x ${plan.frameMs}ms`
           + (untilMet ? ' (until met)' : '')
           + (scrubbed ? '' : ' (clock not scrubbed)');
@@ -3826,6 +3868,19 @@ export async function executeRunnerSteps(ctx = {}, sanitizedSteps = [], startedA
             error: untilError || (typeof advValue.error === 'string' ? advValue.error : 'advance pump failed'),
             detail, framesRun, simNowMs, untilMet, ...evidence, elapsedMs: elapsed(),
           });
+        }
+        // M1485 P1-2 defensive re-pause: an advance step must never leave
+        // the host loop running while frozen steps are active (the expression
+        // itself only restarts a loop it stopped; this covers any boot that
+        // somehow reports a running loop after the pump).
+        if (frozenStepsActive && frozenTimeline) {
+          const rePause = await pauseFrozenLoopInPage(cdp, sessionId);
+          if (rePause && rePause.ok === true && rePause.stopped === true) {
+            frozenTimeline.rePausedAfterAdvance = (frozenTimeline.rePausedAfterAdvance || 0) + 1;
+          } else if (rePause && rePause.ok === false && typeof rePause.error === 'string'
+            && rePause.error !== 'frozen-pause-unavailable' && rePause.error !== 'frozen-driver-unavailable') {
+            frozenTimeline.error = frozenTimeline.error || `frozen re-pause failed: ${rePause.error}`;
+          }
         }
       } else {
         finishStep(index, step.type, false, { error: `unsupported step type ${step.type}`, elapsedMs: elapsed() });
@@ -4369,7 +4424,12 @@ export function buildRunnerUrl(serverUrl, options) {
   params.set('width', String(positiveInt(options.width, DEFAULT_RUNNER_VIEWPORT.width)));
   params.set('height', String(positiveInt(options.height, DEFAULT_RUNNER_VIEWPORT.height)));
   params.set('dpr', String(positiveNumber(options.dpr, DEFAULT_RUNNER_VIEWPORT.dpr)));
-  params.set('min-frames', String(positiveInt(options.minFrames, DEFAULT_MIN_FRAMES)));
+  // M1485 P1-1: frozen step-bearing timeline runs default min-frames to 1
+  // when the caller left minFrames unset (explicit minFrames always wins).
+  const urlTimeline = isObjectLike(options.__frozenTimeline)
+    ? options.__frozenTimeline
+    : resolveFrozenTimelineOptions(options, Array.isArray(options.__sanitizedSteps) ? options.__sanitizedSteps : null);
+  params.set('min-frames', String(resolveEffectiveMinFrames(options, urlTimeline)));
   params.set('timeout-ms', String(positiveInt(options.timeoutMs, DEFAULT_RUNNER_TIMEOUT_MS)));
   params.set('script-errors', options.scriptErrors === 'record' ? 'record' : 'throw');
   params.set('preserve-drawing-buffer', options.preserveDrawingBuffer === false ? '0' : '1');
@@ -4464,6 +4524,11 @@ export async function runSample(options = {}, deps = {}) {
     effectiveOptions.preStepsMinGameAgeMs = resolvedFrozenTimeline.preStepsMinGameAgeMs;
     effectiveOptions.minGameAgeMs = resolvedFrozenTimeline.preStepsMinGameAgeMs;
     effectiveOptions.postStepsVirtualTarget = resolvedFrozenTimeline.postStepsVirtualTarget;
+    // M1485 P1-1: frozen step-bearing cells default minFrames to 1 when the
+    // caller did not set it (seed frame only -> first click at seed).
+    if (effectiveOptions.minFrames === undefined || effectiveOptions.minFrames === null) {
+      effectiveOptions.minFrames = resolveEffectiveMinFrames(effectiveOptions, resolvedFrozenTimeline);
+    }
   }
 
   const writeOutputs = (report, screenshotBytes) => {
