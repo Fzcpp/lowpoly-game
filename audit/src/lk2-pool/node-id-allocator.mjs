@@ -5,14 +5,77 @@ export const MAX_NODE_ID = ROOT_SENTINEL - 1;
 export const DEFAULT_NODE_ID_ALIGN = 1;
 export const DEFAULT_NODE_ID_BLOCK_SIZE = 256;
 
+function describeValue(value) {
+  try {
+    if (typeof value === 'string') return JSON.stringify(value);
+    if (typeof value === 'symbol') return 'symbol';
+    if (typeof value === 'bigint') return `${value}n`;
+    if (typeof value === 'number' && Object.is(value, -0)) return '-0';
+    if (value === null) return 'null';
+    if (value === undefined) return 'undefined';
+    return typeof value;
+  } catch {
+    return typeof value;
+  }
+}
+
+function readOwnField(source, key) {
+  let descriptor;
+  try {
+    descriptor = Object.getOwnPropertyDescriptor(source, key);
+  } catch {
+    return { ok: false, value: undefined };
+  }
+  if (descriptor === undefined) return { ok: true, value: undefined };
+  if ('value' in descriptor) return { ok: true, value: descriptor.value };
+  if (typeof descriptor.get === 'function') {
+    try {
+      return { ok: true, value: descriptor.get.call(source) };
+    } catch {
+      return { ok: false, value: undefined };
+    }
+  }
+  return { ok: true, value: undefined };
+}
+
+function readInheritedField(source, key) {
+  try {
+    return { ok: true, value: source[key] };
+  } catch {
+    return { ok: false, value: undefined };
+  }
+}
+
+function readOptionField(source, key, label) {
+  const own = readOwnField(source, key);
+  if (own.ok && own.value !== undefined) return own.value;
+  if (!own.ok) {
+    throw new TypeError(`${label}: ${key} could not be read`);
+  }
+  const inherited = readInheritedField(source, key);
+  if (!inherited.ok) {
+    throw new TypeError(`${label}: ${key} could not be read`);
+  }
+  return inherited.value;
+}
+
+function readErrorInfo(info, key) {
+  if (info === null || (typeof info !== 'object' && typeof info !== 'function')) return undefined;
+  try {
+    return info[key];
+  } catch {
+    return undefined;
+  }
+}
+
 export class NodeIdRangeExhaustedError extends RangeError {
   constructor(message, info = {}) {
     super(message);
     this.name = 'NodeIdRangeExhaustedError';
     this.code = 'NODE_ID_RANGE_EXHAUSTED';
-    this.nodeCount = info.nodeCount;
-    this.alignTo = info.alignTo;
-    this.availableSpan = info.availableSpan;
+    this.nodeCount = readErrorInfo(info, 'nodeCount');
+    this.alignTo = readErrorInfo(info, 'alignTo');
+    this.availableSpan = readErrorInfo(info, 'availableSpan');
   }
 }
 
@@ -21,7 +84,8 @@ export class StaleBlockError extends Error {
     super(message);
     this.name = 'StaleBlockError';
     this.code = 'STALE_NODE_BLOCK';
-    if (info.baseId !== undefined) this.baseId = info.baseId;
+    const baseId = readErrorInfo(info, 'baseId');
+    if (baseId !== undefined) this.baseId = baseId;
   }
 }
 
@@ -34,7 +98,7 @@ function alignUp(value, align) {
 
 function normalizePositiveInt(value, label, min, max) {
   if (!Number.isInteger(value) || value < min || value > max) {
-    throw new RangeError(`${label}: expected integer in [${min}, ${max}], got ${value}`);
+    throw new RangeError(`${label}: expected integer in [${min}, ${max}], got ${describeValue(value)}`);
   }
   return value;
 }
@@ -46,7 +110,7 @@ function isValidOwnerId(ownerId) {
 
 function assertOwnerId(ownerId, label) {
   if (!isValidOwnerId(ownerId)) {
-    throw new TypeError(`${label}: ownerId must be a non-empty string or a non-negative safe integer, got ${String(ownerId)}`);
+    throw new TypeError(`${label}: ownerId must be a non-empty string or a non-negative safe integer, got ${describeValue(ownerId)}`);
   }
   return ownerId;
 }
@@ -65,7 +129,7 @@ function snapshotOfRecord(record, allocator) {
   };
   Object.defineProperty(snapshot, SNAPSHOT_TOKEN, { value: record._snapshotToken, enumerable: false });
   Object.defineProperty(snapshot, SNAPSHOT_OWNER, { value: allocator, enumerable: false });
-  return snapshot;
+  return Object.freeze(snapshot);
 }
 
 function makeHandle(ownerId, baseId, nodeCount, span, alignTo, record, allocator) {
@@ -101,29 +165,52 @@ function makeHandle(ownerId, baseId, nodeCount, span, alignTo, record, allocator
 }
 
 function isHandleLike(value) {
-  return typeof value === 'object' && value !== null && value[HANDLE_BRAND] === true;
+  if (typeof value !== 'object' || value === null) return false;
+  try {
+    return value[HANDLE_BRAND] === true;
+  } catch {
+    return false;
+  }
+}
+
+function isPlainOptionsObject(value) {
+  if (value === null || typeof value !== 'object') return false;
+  try {
+    if (Array.isArray(value)) return false;
+  } catch {
+    return false;
+  }
+  let tag;
+  try {
+    tag = Object.prototype.toString.call(value);
+  } catch {
+    return false;
+  }
+  return tag === '[object Object]';
 }
 
 export class NodeIdAllocator {
   constructor(options = {}) {
-    if (
-      options === null
-      || typeof options !== 'object'
-      || Array.isArray(options)
-      || Object.prototype.toString.call(options) !== '[object Object]'
-    ) {
+    if (!isPlainOptionsObject(options)) {
       throw new TypeError('createNodeIdAllocator: options must be an object');
     }
-    const alignTo = options.alignTo === undefined ? DEFAULT_NODE_ID_ALIGN : options.alignTo;
+    const alignRaw = readOptionField(options, 'alignTo', 'createNodeIdAllocator');
+    const alignTo = alignRaw === undefined ? DEFAULT_NODE_ID_ALIGN : alignRaw;
     normalizePositiveInt(alignTo, 'alignTo', 1, MAX_NODE_ID);
 
-    const minBaseId = options.minBaseId !== undefined ? options.minBaseId : 1;
+    const minRaw = readOptionField(options, 'minBaseId', 'createNodeIdAllocator');
+    const minBaseId = minRaw === undefined ? 1 : minRaw;
     normalizePositiveInt(minBaseId, 'minBaseId', 1, MAX_NODE_ID);
     const firstBaseId = alignUp(minBaseId, alignTo);
 
-    const maxNodeId = options.maxNodeId !== undefined
-      ? options.maxNodeId
-      : (options.maxNodeBaseId !== undefined ? options.maxNodeBaseId : MAX_NODE_ID);
+    const maxRaw = readOptionField(options, 'maxNodeId', 'createNodeIdAllocator');
+    let maxNodeId;
+    if (maxRaw !== undefined) {
+      maxNodeId = maxRaw;
+    } else {
+      const baseRaw = readOptionField(options, 'maxNodeBaseId', 'createNodeIdAllocator');
+      maxNodeId = baseRaw === undefined ? MAX_NODE_ID : baseRaw;
+    }
     normalizePositiveInt(maxNodeId, 'maxNodeId', 1, MAX_NODE_ID);
     if (minBaseId > maxNodeId) {
       throw new RangeError(`createNodeIdAllocator: minBaseId ${minBaseId} exceeds maxNodeId ${maxNodeId}`);
@@ -134,9 +221,10 @@ export class NodeIdAllocator {
     this._firstBaseId = firstBaseId;
     this._maxNodeId = maxNodeId;
     this._endExclusive = maxNodeId + 1;
-    this._defaultBlockSize = options.defaultBlockSize === undefined ? 0 : options.defaultBlockSize;
+    const defaultRaw = readOptionField(options, 'defaultBlockSize', 'createNodeIdAllocator');
+    this._defaultBlockSize = defaultRaw === undefined ? 0 : defaultRaw;
     if (!Number.isInteger(this._defaultBlockSize) || this._defaultBlockSize < 0) {
-      throw new RangeError(`createNodeIdAllocator: defaultBlockSize must be a non-negative integer, got ${options.defaultBlockSize}`);
+      throw new RangeError(`createNodeIdAllocator: defaultBlockSize must be a non-negative integer, got ${describeValue(this._defaultBlockSize)}`);
     }
     if (this._defaultBlockSize > 0) {
       normalizePositiveInt(this._defaultBlockSize, 'defaultBlockSize', 1, maxNodeId);
@@ -183,12 +271,22 @@ export class NodeIdAllocator {
     let exactSpan = false;
     if (typeof options === 'number') {
       alignTo = options;
-    } else if (
-      options === undefined
-      || (options !== null && typeof options === 'object' && !Array.isArray(options))
-    ) {
-      if (options !== undefined && options.alignTo !== undefined) alignTo = options.alignTo;
-      exactSpan = options !== undefined && options.exactSpan === true;
+    } else if (options === undefined) {
+      // use pool defaults
+    } else if (options !== null && typeof options === 'object') {
+      let isArray = false;
+      try {
+        isArray = Array.isArray(options);
+      } catch {
+        isArray = false;
+      }
+      if (isArray) {
+        throw new TypeError('allocateBlock: options must be an object or alignTo integer');
+      }
+      const optAlign = readOptionField(options, 'alignTo', 'allocateBlock');
+      if (optAlign !== undefined) alignTo = optAlign;
+      const optExact = readOptionField(options, 'exactSpan', 'allocateBlock');
+      exactSpan = optExact === true;
     } else {
       throw new TypeError('allocateBlock: options must be an object or alignTo integer');
     }
@@ -244,16 +342,27 @@ export class NodeIdAllocator {
       throw new TypeError('freeBlock: pass either the handle object or positional owner/baseId arguments, not both');
     }
     if (typeof ownerIdOrHandle === 'object' && ownerIdOrHandle !== null) {
-      ownerId = ownerIdOrHandle.ownerId;
-      baseId = ownerIdOrHandle.baseId;
+      const ownerField = readOwnField(ownerIdOrHandle, 'ownerId');
+      const baseField = readOwnField(ownerIdOrHandle, 'baseId');
+      if (!ownerField.ok || !baseField.ok) {
+        throw new TypeError('freeBlock: handle fields could not be read');
+      }
+      ownerId = ownerField.value;
+      baseId = baseField.value;
       if (isHandleLike(ownerIdOrHandle)) {
         handleIdentity = ownerIdOrHandle;
-      } else if (
-        Object.prototype.hasOwnProperty.call(ownerIdOrHandle, 'nodeCount')
-        || Object.prototype.hasOwnProperty.call(ownerIdOrHandle, 'span')
-        || Object.prototype.hasOwnProperty.call(ownerIdOrHandle, 'alignTo')
-      ) {
-        handleIdentity = ownerIdOrHandle;
+      } else {
+        let hasShape = false;
+        try {
+          hasShape = Object.prototype.hasOwnProperty.call(ownerIdOrHandle, 'nodeCount')
+            || Object.prototype.hasOwnProperty.call(ownerIdOrHandle, 'span')
+            || Object.prototype.hasOwnProperty.call(ownerIdOrHandle, 'alignTo');
+        } catch {
+          throw new TypeError('freeBlock: handle fields could not be read');
+        }
+        if (hasShape) {
+          handleIdentity = ownerIdOrHandle;
+        }
       }
     } else {
       ownerId = ownerIdOrHandle;
@@ -261,31 +370,56 @@ export class NodeIdAllocator {
     }
     assertOwnerId(ownerId, 'freeBlock');
     if (!Number.isInteger(baseId) || baseId < 1 || baseId > this._maxNodeId) {
-      throw new RangeError(`freeBlock: baseId must be an integer in [1, ${this._maxNodeId}], got ${baseId}`);
+      throw new RangeError(`freeBlock: baseId must be an integer in [1, ${this._maxNodeId}], got ${describeValue(baseId)}`);
     }
 
     const record = this._blocks.get(baseId);
     if (!record || record.ownerId !== ownerId) {
-      throw new StaleBlockError(`freeBlock: block [baseId=${baseId}] is not owned by owner ${String(ownerId)} or was already freed`, { baseId });
+      throw new StaleBlockError(`freeBlock: block [baseId=${baseId}] is not owned by owner ${describeValue(ownerId)} or was already freed`, { baseId });
     }
     if (handleIdentity !== null) {
       let identityOk = true;
       if (isHandleLike(handleIdentity)) {
-        identityOk = handleIdentity._owner === this
-          && handleIdentity.ownerId === record.ownerId
-          && handleIdentity.baseId === record.baseId
-          && handleIdentity.nodeCount === record.nodeCount
-          && handleIdentity.span === record.span
-          && handleIdentity.alignTo === record.alignTo
-          && handleIdentity._record === record;
+        const ownerRec = readOwnField(handleIdentity, '_owner');
+        const recField = readOwnField(handleIdentity, '_record');
+        const f = {
+          ownerId: readOwnField(handleIdentity, 'ownerId'),
+          baseId: readOwnField(handleIdentity, 'baseId'),
+          nodeCount: readOwnField(handleIdentity, 'nodeCount'),
+          span: readOwnField(handleIdentity, 'span'),
+          alignTo: readOwnField(handleIdentity, 'alignTo'),
+        };
+        identityOk = ownerRec.ok && recField.ok
+          && ownerRec.value === this
+          && f.ownerId.ok && f.ownerId.value === record.ownerId
+          && f.baseId.ok && f.baseId.value === record.baseId
+          && f.nodeCount.ok && f.nodeCount.value === record.nodeCount
+          && f.span.ok && f.span.value === record.span
+          && f.alignTo.ok && f.alignTo.value === record.alignTo
+          && recField.value === record;
       } else {
-        identityOk = handleIdentity[SNAPSHOT_OWNER] === this
-          && handleIdentity.ownerId === record.ownerId
-          && handleIdentity.baseId === record.baseId
-          && handleIdentity.nodeCount === record.nodeCount
-          && handleIdentity.span === record.span
-          && handleIdentity.alignTo === record.alignTo
-          && handleIdentity[SNAPSHOT_TOKEN] === record._snapshotToken;
+        const snapOwner = readOwnField(handleIdentity, SNAPSHOT_OWNER);
+        const snapToken = readOwnField(handleIdentity, SNAPSHOT_TOKEN);
+        const f = {
+          ownerId: readOwnField(handleIdentity, 'ownerId'),
+          baseId: readOwnField(handleIdentity, 'baseId'),
+          nodeCount: readOwnField(handleIdentity, 'nodeCount'),
+          span: readOwnField(handleIdentity, 'span'),
+          alignTo: readOwnField(handleIdentity, 'alignTo'),
+        };
+        identityOk = snapOwner.ok && snapToken.ok
+          && snapOwner.value === this
+          && f.ownerId.ok && f.ownerId.value === record.ownerId
+          && f.baseId.ok && f.baseId.value === record.baseId
+          && f.nodeCount.ok && f.nodeCount.value === record.nodeCount
+          && f.span.ok && f.span.value === record.span
+          && f.alignTo.ok && f.alignTo.value === record.alignTo
+          && snapToken.value === record._snapshotToken;
+        if (!identityOk) {
+          // A snapshot minted by this allocator carries the token/owner
+          // fields; without them the shape is hand-built and must not free.
+          // (A plain descriptor-read failure also lands here and fails closed.)
+        }
       }
       if (!identityOk) {
         throw new StaleBlockError(`freeBlock: handle [baseId=${baseId}] does not match the live block identity`, { baseId });
@@ -333,7 +467,11 @@ export class NodeIdAllocator {
 
   owns(ownerId, nodeId) {
     assertOwnerId(ownerId, 'owns');
-    if (typeof nodeId === 'object' && nodeId !== null) nodeId = nodeId.nodeId;
+    if (typeof nodeId === 'object' && nodeId !== null) {
+      const field = readOwnField(nodeId, 'nodeId');
+      if (!field.ok) return false;
+      nodeId = field.value;
+    }
     if (!Number.isInteger(nodeId) || nodeId < this._minBaseId || nodeId > this._maxNodeId) return false;
     const record = this._recordForNodeId(nodeId);
     return Boolean(record) && record.ownerId === ownerId && (nodeId - record.baseId) < record.nodeCount;
@@ -431,7 +569,14 @@ export function createNodeIdAllocator(options = {}) {
 }
 
 export function writeNodeIdsSlot(buf5, slotByteOffset, nodeId) {
-  writeVarint5At(asUint8Array(buf5), slotByteOffset, nodeId);
+  const bytes = asUint8Array(buf5);
+  if (!Number.isInteger(nodeId) || nodeId < 0 || nodeId > 0xffffffff) {
+    throw new RangeError(`writeNodeIdsSlot: nodeId must be an integer in [0, 4294967295], got ${describeValue(nodeId)}`);
+  }
+  if (!Number.isInteger(slotByteOffset) || slotByteOffset < 0 || slotByteOffset + 5 > bytes.byteLength) {
+    throw new RangeError(`writeNodeIdsSlot: slotByteOffset ${describeValue(slotByteOffset)} out of bounds (byteLength=${bytes.byteLength})`);
+  }
+  writeVarint5At(bytes, slotByteOffset, nodeId);
   return buf5;
 }
 
