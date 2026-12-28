@@ -4,7 +4,13 @@
 // radial (rowKind 0x02, docs/03 §3.4): slots 6..7=center (normalized [0..1] fractions),
 // 8..9=radii (CSS px), 10=originOffsetY slot reused (0), 11=repeat (normalized last-stop
 // fraction for repeating-*, else 0), 12=stopCount, stops at 13.. as [r,g,b,a,pos] where
-// pos is the normalized elliptical distance (0..1; px stops pre-divided by rx).
+// pos is the normalized elliptical distance t (0..1; percent stops exact, px/calc stops
+// pre-divided by rx — exact for circles, approximate on y-extremes for ellipses since a
+// px ray length maps to t direction-dependently; consumers must read pos as t).
+// Consumer status (M1255 R1): the batch prototype shaders still read 0x02 rows as linear
+// (slots 6..7 dir, 8 len, stops in px) and the prototype decodeGradientRow throws on
+// 0x02. decodeGradientRow here (re-export below) dispatches 0x02 to the radial decoder;
+// style-to-slots gates radial emission behind ctx.gradientConsumerSupportsRadial.
 
 import {
   PARAM_ROW_FLOATS,
@@ -14,9 +20,10 @@ import {
   MAX_GRADIENT_STOPS,
   buildGradientSpec,
   encodeGradientRow,
-  decodeGradientRow,
+  decodeGradientRow as decodeLinearGradientRow,
 } from '../../prototypes/batch/param-table.mjs';
 import {
+  NAMED_COLORS,
   normalizeNewlines,
   extractFunctionCall,
   splitTopLevel,
@@ -36,7 +43,6 @@ export {
   MAX_GRADIENT_STOPS,
   buildGradientSpec,
   encodeGradientRow,
-  decodeGradientRow,
 };
 
 const ANGLE_RE = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(deg|turn|rad|grad)$/i;
@@ -583,6 +589,13 @@ const RADIAL_EXTENTS = new Set(['closest-side', 'farthest-side', 'closest-corner
 const RADIAL_POSITION_KEYWORDS = new Set(['left', 'right', 'top', 'bottom', 'center']);
 const RADIAL_SIZE_PCT_RE = new RegExp(`^(${STOP_NUM_SRC})%$`, 'i');
 const RADIAL_SIZE_PX_RE = new RegExp(`^(${STOP_NUM_SRC})px$`, 'i');
+// Leading tokens that are unambiguously a color stop, never a preamble:
+// mirroring extractLeadingColorToken, a leading color function / hex /
+// currentColor keyword short-circuits the preamble probe (probe-and-throw
+// misclassified `currentColor 0%` as a preamble when no ctx.currentColor
+// was supplied, unlike linear which defers via needsCurrentColor).
+const RADIAL_COLOR_START_RE = /^(?:#|currentcolor\b|transparent\b|rgb[a]?\s*\(|hsl[a]?\s*\(|hwb\s*\(|oklch\s*\(|oklab\s*\(|lab\s*\(|lch\s*\(|color\s*\(|color-mix\s*\(|var\s*\()/i;
+const RADIAL_COLOR_FN_WORDS = new Set(['rgb', 'rgba', 'hsl', 'hsla', 'hwb', 'oklch', 'oklab', 'lab', 'lch', 'color', 'color-mix', 'var']);
 
 function parseRadialSizeToken(token, label) {
   const t = token.trim();
@@ -688,12 +701,22 @@ export function parseRadialGradient(css, ctx) {
   let centerPx = [null, null];
   let stopParts = rawParts;
   const firstWords = splitTopLevelWords(rawParts[0].trim());
-  const firstLower = rawParts[0].trim().toLowerCase();
-  const isPreamble = firstWords.some((w) => {
+  const firstToken = (extractLeadingColorToken(rawParts[0], `${label}.stops[0]`).colorToken || '').trim();
+  const firstTokenLower = firstToken.toLowerCase();
+  const firstIsColorFn = RADIAL_COLOR_FN_WORDS.has(firstTokenLower.replace(/\(.*$/, '').trim())
+    || /^(?:rgb|rgba|hsl|hsla|hwb|oklch|oklab|lab|lch|color|color-mix|var)\s*\(/i.test(firstToken);
+  const startsWithColor = firstToken.startsWith('#')
+    || firstTokenLower === 'currentcolor'
+    || firstTokenLower === 'transparent'
+    || firstIsColorFn
+    || RADIAL_COLOR_START_RE.test(rawParts[0].trim())
+    || Object.prototype.hasOwnProperty.call(NAMED_COLORS, firstTokenLower);
+  const isPreamble = !startsWithColor && firstWords.some((w) => {
     const l = w.toLowerCase();
     return RADIAL_SHAPES.has(l) || RADIAL_EXTENTS.has(l) || l === 'at' || RADIAL_POSITION_KEYWORDS.has(l) || /^[+-]?(?:\d+\.?\d*|\.\d+)(?:%|px)$/i.test(w);
-  }) && !/^(?:#|rgb|hsl|oklch|oklab|lab|lch|color-mix)\b/i.test(rawParts[0].trim())
-    && (() => { try { parseColor(firstWords[0], { ...(ctx || {}), label: 'probe' }); return false; } catch { return true; } })();
+  }) && (() => {
+    try { parseColor(firstWords[0], { ...(ctx || {}), label: 'probe' }); return false; } catch { return true; }
+  })();
   if (isPreamble) {
     const preambleWords = splitTopLevelWords(rawParts[0].trim());
     const atIdx = preambleWords.findIndex((w) => w.toLowerCase() === 'at');
@@ -975,6 +998,22 @@ export function decodeRadialGradientRow(row) {
     stopCount,
     stops,
   };
+}
+
+// Field-mapper decode dispatch (P2-1): the prototype decodeGradientRow only
+// accepts rowKind 0x01 and throws on radial rows. This wrapper keeps the
+// linear contract byte-identical (delegates to the prototype decoder) and
+// routes 0x02 rows to decodeRadialGradientRow, so consumers re-exported from
+// field-mapper/index.mjs never get a garbled linear projection or a throw for
+// a well-formed radial row. Unknown kinds still throw via the linear path.
+export function decodeGradientRow(row) {
+  if (!row || row.length !== PARAM_ROW_FLOATS) {
+    throw new RangeError(`decodeGradientRow: expected Float32Array(${PARAM_ROW_FLOATS})`);
+  }
+  if (row[GRADIENT_SLOTS.rowKind] === PARAM_ROW_KIND.GRADIENT_RADIAL) {
+    return decodeRadialGradientRow(row);
+  }
+  return decodeLinearGradientRow(row);
 }
 
 export function packGradientRow(cssGradient, prevColorResolver, options) {
