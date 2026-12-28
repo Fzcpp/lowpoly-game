@@ -704,3 +704,73 @@ test('orphan box-only identical pairs stay clean and duplicates keep exact indic
   assert.equal(dups.length, 1, JSON.stringify(flagged.anomalies));
   assert.deepEqual(dups[0].indices, [500, 501, 502]);
 });
+
+test('orphan textRuns with no instanceIndex: 2 copies stay clean, 3 copies report exactly 3', () => {
+  // Runs without a valid instanceIndex become orphan boxes with sentinel
+  // index -1; scanDuplicateText must not re-add them as second candidates.
+  const two = scanRenderPlanAnomalies({
+    items: [],
+    textRuns: [
+      { text: 'rr', rect: [10, 10, 40, 16] },
+      { text: 'rr', rect: [10, 10, 40, 16] },
+    ],
+  });
+  assert.deepEqual(
+    two.anomalies.filter((a) => a.code === 'DUPLICATE_TEXT'),
+    [],
+    JSON.stringify(two.anomalies),
+  );
+  const three = scanRenderPlanAnomalies({
+    items: [],
+    textRuns: [
+      { text: 'rr', rect: [10, 10, 40, 16] },
+      { text: 'rr', rect: [10, 10, 40, 16] },
+      { text: 'rr', rect: [10, 10, 40, 16] },
+    ],
+  });
+  const dups = three.anomalies.filter((a) => a.code === 'DUPLICATE_TEXT');
+  assert.equal(dups.length, 1, JSON.stringify(three.anomalies));
+  assert.ok(dups[0].detail.includes('painted 3 times'), dups[0].detail);
+  assert.deepEqual(dups[0].indices, []);
+});
+
+test('orphan textRuns with invalid instanceIndex and mixed indexed copies count exactly', () => {
+  // Invalid/negative instanceIndex also maps to the -1 sentinel; mixed
+  // indexed + sentinel copies of one text must count real copies only.
+  const invalid = scanRenderPlanAnomalies({
+    items: [],
+    textRuns: [
+      { text: 'rr', rect: [10, 10, 40, 16], instanceIndex: -2 },
+      { text: 'rr', rect: [10, 10, 40, 16], instanceIndex: 'x' },
+    ],
+  });
+  assert.deepEqual(
+    invalid.anomalies.filter((a) => a.code === 'DUPLICATE_TEXT'),
+    [],
+    JSON.stringify(invalid.anomalies),
+  );
+  const mixed = scanRenderPlanAnomalies({
+    items: [],
+    textRuns: [
+      { text: 'rr', rect: [10, 10, 40, 16], instanceIndex: 500 },
+      { text: 'rr', rect: [10, 10, 40, 16] },
+    ],
+  });
+  assert.deepEqual(
+    mixed.anomalies.filter((a) => a.code === 'DUPLICATE_TEXT'),
+    [],
+    JSON.stringify(mixed.anomalies),
+  );
+  const mixedThree = scanRenderPlanAnomalies({
+    items: [],
+    textRuns: [
+      { text: 'rr', rect: [10, 10, 40, 16], instanceIndex: 500 },
+      { text: 'rr', rect: [10, 10, 40, 16] },
+      { text: 'rr', rect: [10, 10, 40, 16] },
+    ],
+  });
+  const dups = mixedThree.anomalies.filter((a) => a.code === 'DUPLICATE_TEXT');
+  assert.equal(dups.length, 1, JSON.stringify(mixedThree.anomalies));
+  assert.ok(dups[0].detail.includes('painted 3 times'), dups[0].detail);
+  assert.deepEqual(dups[0].indices, [500]);
+});
