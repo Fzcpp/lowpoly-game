@@ -223,6 +223,12 @@ function snapshotSafeAreaInputValue(value) {
   return out;
 }
 
+function snapshotSafeAreaInput(value) {
+  if (!value || typeof value !== 'object') return value;
+  if (Array.isArray(value)) return value;
+  return snapshotSafeAreaInputValue(value);
+}
+
 const ENV_STATE_OPTION_KEYS = [
   'width', 'height', 'dpr', 'devicePixelRatio', 'rootPx', 'rootFontPx',
   'aspectRatio', 'aspect-ratio', 'hover', 'pointer', 'pointerCoarse', 'pointer-coarse',
@@ -747,7 +753,13 @@ class EnvState {
    * @returns {number} changed-bits mask (one bit per changed edge)
    */
   setSafeAreaInsets(input) {
-    const next = normalizeSafeAreaInsetsInput(input, { width: this.width, height: this.height });
+    let snapshotted;
+    try {
+      snapshotted = snapshotSafeAreaInput(input);
+    } catch (err) {
+      throwDeclaredTrap(err, 'setSafeAreaInsets', 'safeAreaInsets');
+    }
+    const next = normalizeSafeAreaInsetsInput(snapshotted, { width: this.width, height: this.height });
     let mask = 0;
     for (const edge of SAFE_AREA_EDGES) {
       if (next[edge] !== this.safeAreaInsets[edge]) mask |= SAFE_AREA_EDGE_BITS[edge];

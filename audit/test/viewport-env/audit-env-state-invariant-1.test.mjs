@@ -217,6 +217,42 @@ test('trap classification is by key, not message text, and agrees between entry 
   assert.equal(env.width, 800);
 });
 
+test('setSafeAreaInsets traps fail closed with TypeError and keep prior insets', () => {
+  const makeSaTrap = (edge, err) => {
+    const o = {};
+    Object.defineProperty(o, edge, {
+      enumerable: true, configurable: true,
+      get() { throw err; },
+    });
+    return o;
+  };
+  const env = createEnvState({ width: 800, height: 600, safeAreaInsets: { top: 3 } });
+  const assertAtomicTypeError = (input) => {
+    assert.throws(() => env.setSafeAreaInsets(input), TypeError);
+    assert.equal(env.width, 800);
+    assert.equal(env.height, 600);
+    assert.deepEqual({ ...env.safeAreaInsets }, { top: 3, right: 0, bottom: 0, left: 0 });
+  };
+  assertAtomicTypeError(makeSaTrap('top', new Error('ssi trap')));
+  assertAtomicTypeError({ insets: makeSaTrap('top', new Error('ssi trap')) });
+  assertAtomicTypeError({ safeArea: makeSaTrap('top', new Error('ssi trap')) });
+  assertAtomicTypeError(makeSaTrap('safeArea', new Error('ssi trap')));
+  assertAtomicTypeError(makeSaTrap('insets', new Error('ssi trap')));
+  assertAtomicTypeError(throwingDescriptorProxy);
+  assertAtomicTypeError(makeSaTrap('top', 'string-thrown'));
+
+  const declaredType = new TypeError('declared TE');
+  assert.throws(() => env.setSafeAreaInsets(makeSaTrap('top', declaredType)), (err) => err === declaredType);
+  const declaredRange = new RangeError('declared RE');
+  assert.throws(() => env.setSafeAreaInsets(makeSaTrap('top', declaredRange)), (err) => err === declaredRange);
+  assert.deepEqual({ ...env.safeAreaInsets }, { top: 3, right: 0, bottom: 0, left: 0 });
+
+  env.setSafeAreaInsets({ top: 5, right: 6 });
+  assert.deepEqual({ ...env.safeAreaInsets }, { top: 5, right: 6, bottom: 0, left: 0 });
+  env.setSafeAreaInsets({ safeArea: { left: 10, top: 20, right: 790, bottom: 590 } });
+  assert.deepEqual({ ...env.safeAreaInsets }, { top: 20, right: 10, bottom: 10, left: 10 });
+});
+
 test('snapshot masks stay within ENV_ALL and every bit maps to a frozen name', () => {
   const env = createEnvState({ width: 800, height: 600 });
   const bits = env.setViewport({ width: 900, height: 700, dpr: 2, rootPx: 20 });
