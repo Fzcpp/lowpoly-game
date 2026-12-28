@@ -25,6 +25,19 @@ function primGetProxy() {
   });
 }
 
+function revokedProxy() {
+  const { proxy, revoke } = Proxy.revocable({}, {});
+  revoke();
+  return proxy;
+}
+
+function throwingToStringTag() {
+  return {
+    [Symbol.toPrimitive]() { throw new Error('prim boom'); },
+    get [Symbol.toStringTag]() { throw new Error('tag get'); },
+  };
+}
+
 test('invariant: Symbol count/code throw RangeError with a diagnostic instead of a conversion TypeError (M1173-1)', () => {
   const m = createMetrics();
   assert.throws(() => m.recordSlotWrite(Symbol('count')), RangeError);
@@ -143,6 +156,42 @@ test('invariant: exported reason tables stay consistent and frozen (M1173-11)', 
   }
   assert.ok(Object.isFrozen(FALLBACK_REASON_CODES));
   assert.ok(Object.isFrozen(FALLBACK_REASON_KEYS));
+});
+
+test('invariant: revoked proxy count/code throw RangeError with [unprintable] sentinel (M1173-13)', () => {
+  const m = createMetrics();
+  const revoked = revokedProxy();
+  for (const call of [
+    () => m.recordSlotWrite(revoked),
+    () => m.recordKernelStep(revoked),
+    () => m.recordMeasureText(revoked),
+    () => m.recordFallback(revoked),
+    () => m.recordFallback(1, revoked),
+  ]) {
+    assert.throws(call, RangeError);
+    assert.throws(call, /\[unprintable\]/);
+  }
+  assert.equal(m.slotWrites, 0);
+  assert.equal(m.tierCounts.kernelSteps, 0);
+  assert.equal(m.tierCounts.measureTextCalls, 0);
+  assert.deepEqual(m.snapshot().fallbackCounts, new Array(FALLBACK_REASON_COUNT).fill(0));
+});
+
+test('invariant: throwing Symbol.toStringTag count/code throw RangeError with [unprintable] sentinel (M1173-14)', () => {
+  const m = createMetrics();
+  const evil = throwingToStringTag();
+  for (const call of [
+    () => m.recordSlotWrite(evil),
+    () => m.recordKernelStep(evil),
+    () => m.recordMeasureText(evil),
+    () => m.recordFallback(evil),
+    () => m.recordFallback(1, evil),
+  ]) {
+    assert.throws(call, RangeError);
+    assert.throws(call, /\[unprintable\]/);
+  }
+  assert.equal(m.slotWrites, 0);
+  assert.deepEqual(m.snapshot().fallbackCounts, new Array(FALLBACK_REASON_COUNT).fill(0));
 });
 
 test('invariant: reset zeroes every counter and returns the same metrics object (M1173-12)', () => {
