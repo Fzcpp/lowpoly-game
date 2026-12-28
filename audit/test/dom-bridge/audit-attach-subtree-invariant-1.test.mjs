@@ -456,6 +456,99 @@ test('invariant m1183 r3: attach refuses a shared one-shot iterable reused by tw
   assert.equal(fmt(parent4), 'DIV:SPAN | DIV:SPAN', 'repeatable iterable reuse is not one-shot reuse');
 });
 
+test('invariant m1183 r4: attach refuses delegated/shared-cursor one-shot iterables reused by two specs', () => {
+  const env = createFakeDomEnv();
+  const factory = mkFactory(env);
+  const fmt = (p) => p._children.map((c) => `${c.tagName}:${c._children.map((x) => x.tagName).join(',')}`).join(' | ');
+  const named = { name: 'TypeError', message: /same one-shot iterable children collection is reused/ };
+
+  const assertRejectedAttach = (parent, home) => {
+    assert.equal(parent._children.length, 0, 'rejected shared-cursor attach must not link anything');
+    assert.equal(parent.parentElement, home, 'parent keeps its previous parent');
+    assert.equal(parent.parentNode, home);
+    assert.equal(home._children.length, 1);
+    assert.equal(home._children[0], parent);
+  };
+  const housedParent = () => {
+    const home = plain('HOME');
+    const parent = plain('PARENT');
+    home._children.push(parent);
+    parent.parentElement = home;
+    parent.parentNode = home;
+    return { home, parent };
+  };
+
+  // Delegating wrapper: Symbol.iterator() does NOT return the wrapper itself
+  // (it returns the one shared generator), so the r3 self-return check
+  // misses it. The first drain exhausts the generator; a second drain
+  // yields [] and must raise the same named TypeError, never a silent
+  // `DIV: | DIV:` build with the parent linked.
+  {
+    const { home, parent } = housedParent();
+    const sharedGen = (function* () { yield { tag: 'span' }; }());
+    const wrapper = { [Symbol.iterator]() { return sharedGen; } };
+    assert.throws(
+      () => attachCompiledSubtree(parent, [{ tag: 'div', children: wrapper }, { tag: 'div', children: wrapper }], { factory }),
+      named,
+      'delegating wrapper over one shared generator must throw the named TypeError',
+    );
+    assertRejectedAttach(parent, home);
+  }
+
+  // Fresh iterator objects, shared cursor: each Symbol.iterator() call
+  // builds a new {next} object, but all of them advance ONE counter, so
+  // the second drain is shorter than the first and must throw the same
+  // named TypeError (length-difference arm).
+  {
+    const { home, parent } = housedParent();
+    let cursor = 0;
+    const kids = [{ tag: 'span' }];
+    const sharedCursor = {
+      [Symbol.iterator]() {
+        return {
+          next() {
+            if (cursor >= kids.length) return { done: true, value: undefined };
+            const value = kids[cursor];
+            cursor += 1;
+            return { done: false, value };
+          },
+        };
+      },
+    };
+    assert.throws(
+      () => attachCompiledSubtree(parent, [{ tag: 'div', children: sharedCursor }, { tag: 'div', children: sharedCursor }], { factory }),
+      named,
+      'fresh-iterator/shared-cursor iterable must throw the named TypeError',
+    );
+    assertRejectedAttach(parent, home);
+  }
+
+  // Control: a wrapper over a generator FUNCTION is genuinely repeatable —
+  // each Symbol.iterator() call starts a fresh generator — so both specs
+  // keep their SPAN child.
+  {
+    const parent = plain();
+    function* spanGen() { yield { tag: 'span' }; }
+    const repeatableWrapper = { [Symbol.iterator]() { return spanGen(); } };
+    attachCompiledSubtree(parent, [{ tag: 'div', children: repeatableWrapper }, { tag: 'div', children: repeatableWrapper }], { factory });
+    assert.equal(fmt(parent), 'DIV:SPAN | DIV:SPAN', 'wrapper over a generator function builds both children');
+  }
+
+  // Control via _children: the same delegated wrapper reached through the
+  // second child-list field is the same reuse.
+  {
+    const { home, parent } = housedParent();
+    const sharedGen = (function* () { yield { tag: 'span' }; }());
+    const wrapper = { [Symbol.iterator]() { return sharedGen; } };
+    assert.throws(
+      () => attachCompiledSubtree(parent, [{ tag: 'div', _children: wrapper }, { tag: 'div', _children: wrapper }], { factory }),
+      named,
+      'delegating wrapper shared via _children must throw the named TypeError',
+    );
+    assertRejectedAttach(parent, home);
+  }
+});
+
 test('invariant m1183 r3: iterable drains are bounded so an infinite generator fails fast', () => {
   const env = createFakeDomEnv();
   const factory = mkFactory(env);

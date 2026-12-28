@@ -464,7 +464,7 @@ function oversizedIterableError(context) {
   return new TypeError(`${context}: iterable children exceed the maximum of ${MAX_ITERABLE_CHILDREN} elements`);
 }
 
-function drainIterableChildren(iterable, iteratorFn, context) {
+function drainIterableChildrenWithIterator(iterable, iteratorFn, context) {
   const iterator = iteratorFn.call(iterable);
   const elements = [];
   while (true) {
@@ -476,7 +476,11 @@ function drainIterableChildren(iterable, iteratorFn, context) {
     }
     elements.push(step.value);
   }
-  return elements;
+  return { elements, iterator };
+}
+
+function drainIterableChildren(iterable, iteratorFn, context) {
+  return drainIterableChildrenWithIterator(iterable, iteratorFn, context).elements;
 }
 
 function isOneShotIterable(iterable) {
@@ -491,6 +495,10 @@ function isOneShotIterable(iterable) {
     } catch { return false; }
   } catch { return false; }
   return false;
+}
+
+function sharedOneShotIterableError() {
+  return new TypeError('attachCompiledSubtree: the same one-shot iterable children collection is reused by more than one spec in a single attach');
 }
 
 function isSlotKey(value) {
@@ -1097,6 +1105,7 @@ export function attachCompiledSubtree(parent, irChildren, adapter = {}) {
       return false;
     };
     const claimedOneShotIterables = new Set();
+    const iterableDrainClaims = new Map();
     const specTreeContains = (spec) => {
       const stack = [spec];
       const seen = new Set();
@@ -1127,13 +1136,32 @@ export function attachCompiledSubtree(parent, irChildren, adapter = {}) {
             // supply both builds (the first drain exhausts it; replaying
             // the snapshot into a second twin would silently duplicate or
             // drop children), so the second claim is a named TypeError.
-            if (isOneShotIterable(rawKids)) {
+            // The self-return check (iterator === iterable) alone misses
+            // delegated wrappers ({[Symbol.iterator]() { return sharedGen; }})
+            // and fresh-iterator/shared-cursor iterables, so every drain in
+            // this attach records (iterator, element count) per iterable
+            // identity: a second drain whose iterator is identical to the
+            // first, or whose length differs, proves the cursor is shared
+            // and the second build would silently drop children. Genuinely
+            // repeatable collections (Set/array/Map.values(), wrappers over
+            // a generator function) hand out a fresh iterator with an
+            // equal-length drain and stay allowed.
+            const priorClaim = iterableDrainClaims.get(rawKids);
+            if (priorClaim === undefined && isOneShotIterable(rawKids)) {
               if (claimedOneShotIterables.has(rawKids)) {
-                throw new TypeError('attachCompiledSubtree: the same one-shot iterable children collection is reused by more than one spec in a single attach');
+                throw sharedOneShotIterableError();
               }
               claimedOneShotIterables.add(rawKids);
             }
-            const elements = drainIterableChildren(rawKids, iteratorFn, 'attachCompiledSubtree: spec children');
+            const drained = drainIterableChildrenWithIterator(rawKids, iteratorFn, 'attachCompiledSubtree: spec children');
+            const elements = drained.elements;
+            if (priorClaim !== undefined) {
+              if (drained.iterator === priorClaim.iterator || elements.length !== priorClaim.length) {
+                throw sharedOneShotIterableError();
+              }
+            } else {
+              iterableDrainClaims.set(rawKids, { iterator: drained.iterator, length: elements.length });
+            }
             try { iteratedChildrenSnapshots.set(rawKids, elements); } catch { /* revoked/hostile iterable */ }
             for (let i = elements.length - 1; i >= 0; i -= 1) stack.push(elements[i]);
           } else {
