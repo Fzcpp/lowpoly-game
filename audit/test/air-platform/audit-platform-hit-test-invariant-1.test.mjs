@@ -341,6 +341,92 @@ test('hitTest invalid clipRect prunes the subtree instead of disabling clipping'
   assert.equal(hitTest({ root, layout: layout2, x: 50, y: 50 }), null);
 });
 
+test('hitTest invalid descendant clipRect under valid ancestor clip leaks no hit (review repro)', () => {
+  const leaf = node('SPAN');
+  const inner = node('DIV', [leaf]);
+  const outer = node('DIV', [inner]);
+  const root = node('#DOCUMENT', [outer]);
+  // 祖先已有合法裁剪 {0,0,100,100}，点 (50,50) 在祖先裁剪内；
+  // outer 自身盒只有 0..10 不含该点，故合法的内层裁剪被剪后整棵子树无命中应为 null，
+  // 内层非法裁剪携带字符串 x 时不得退化为「只剩祖先裁剪」放行叶子。
+  const layout = new Map([
+    [outer, { x: 0, y: 0, width: 10, height: 10, clipRect: { x: 0, y: 0, width: 100, height: 100 } }],
+    [inner, { x: 0, y: 0, width: 200, height: 200, clipRect: { x: '0', y: 0, width: 10, height: 10 } }],
+    [leaf, { x: 0, y: 0, width: 200, height: 200 }],
+  ]);
+  assert.equal(hitTest({ root, layout, x: 50, y: 50 }), null);
+  // 配对的合法内层裁剪必须能命中叶子，证明结构本身可达（剪枝不误伤合法输入）
+  const okLayout = new Map(layout);
+  okLayout.set(inner, { x: 0, y: 0, width: 200, height: 200, clipRect: { x: 0, y: 0, width: 100, height: 100 } });
+  assert.equal(hitTest({ root, layout: okLayout, x: 50, y: 50 }).target, leaf);
+});
+
+test('hitTest nested invalid clipRect variants prune under valid ancestor clip', () => {
+  const throwingWidth = { x: 0, y: 0, height: 10 };
+  Object.defineProperty(throwingWidth, 'width', { get() { throw new Error('boom'); } });
+  const variants = [
+    { x: '0', y: 0, width: 10, height: 10 },
+    { x: NaN, y: 0, width: 10, height: 10 },
+    { x: 0, y: 0, width: -5, height: 10 },
+    { x: 0, y: 0, width: 10n, height: 10 },
+    { x: 1e308, y: 0, width: 1e308, height: 10 },
+    ['0', 0, 10, 10],
+    '',
+    hostile(),
+    throwingWidth,
+  ];
+  for (const clipRect of variants) {
+    const leaf = node('SPAN');
+    const inner = node('DIV', [leaf]);
+    const outer = node('DIV', [inner]);
+    const root = node('#DOCUMENT', [outer]);
+    const layout = new Map([
+      [outer, { x: 0, y: 0, width: 200, height: 200, clipRect: { x: 0, y: 0, width: 100, height: 100 } }],
+      [inner, { x: 0, y: 0, width: 200, height: 200, clipRect }],
+      [leaf, { x: 0, y: 0, width: 200, height: 200 }],
+    ]);
+    const hit = hitTest({ root, layout, x: 50, y: 50 });
+    // 子树被剪后回落祖先自身（与合法内层裁剪排除点时的既有语义一致），叶子/内层不得命中
+    assert.equal(hit && hit.target, outer);
+    assert.equal(hit.path.includes(leaf), false);
+    assert.equal(hit.path.includes(inner), false);
+  }
+});
+
+test('hitTest invalid clipRect on front subtree falls through to underlying sibling', () => {
+  const under = node('DIV');
+  const frontLeaf = node('SPAN');
+  const front = node('DIV', [frontLeaf]);
+  const outer = node('DIV', [under, front]);
+  const root = node('#DOCUMENT', [outer]);
+  const layout = new Map([
+    [outer, { x: 0, y: 0, width: 200, height: 200, clipRect: { x: 0, y: 0, width: 100, height: 100 } }],
+    [under, { x: 0, y: 0, width: 200, height: 200 }],
+    [front, { x: 0, y: 0, width: 200, height: 200, clipRect: { x: '0', y: 0, width: 10, height: 10 } }],
+    [frontLeaf, { x: 0, y: 0, width: 200, height: 200 }],
+  ]);
+  const hit = hitTest({ root, layout, x: 50, y: 50 });
+  assert.equal(hit.target, under);
+  assert.deepEqual(hit.path, [root, outer, under]);
+});
+
+test('hitTest valid nested clipRects still intersect and hit leaf', () => {
+  const leaf = node('SPAN');
+  const inner = node('DIV', [leaf]);
+  const outer = node('DIV', [inner]);
+  const root = node('#DOCUMENT', [outer]);
+  const layout = new Map([
+    [outer, { x: 0, y: 0, width: 200, height: 200, clipRect: { x: 0, y: 0, width: 100, height: 100 } }],
+    [inner, { x: 0, y: 0, width: 200, height: 200, clipRect: { x: 0, y: 0, width: 10, height: 10 } }],
+    [leaf, { x: 0, y: 0, width: 200, height: 200 }],
+  ]);
+  assert.equal(hitTest({ root, layout, x: 5, y: 5 }).target, leaf);
+  // 点在祖先裁剪内、内层合法裁剪外：叶子被排除，回落祖先自身
+  assert.equal(hitTest({ root, layout, x: 50, y: 50 }).target, outer);
+  // 点在祖先裁剪外：整棵子树不命中
+  assert.equal(hitTest({ root, layout, x: 150, y: 150 }), null);
+});
+
 // ---- buildEventPath ----
 
 test('buildEventPath rejects primitive targets and parents', () => {

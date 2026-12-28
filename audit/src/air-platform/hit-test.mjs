@@ -285,6 +285,11 @@ export function hitTest(input) {
     const clipRaw = box ? safeGet(box, 'clipRect') : undefined;
     if (clipRaw !== undefined && clipRaw !== null) {
       const ownClip = normalizeRect(clipRaw);
+      if (!ownClip) {
+        path.pop();
+        ancestors.delete(node);
+        return null;
+      }
       clip = intersectRects(clip, ownClip);
       if (!clip || !rectContainsPoint(clip, x, y)) {
         path.pop();
