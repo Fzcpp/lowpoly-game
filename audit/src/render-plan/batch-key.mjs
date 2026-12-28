@@ -906,13 +906,25 @@ function asFailClosedTypeError(prefix, err) {
 // re-normalizing a fixed forwarded-field subset of raw (blendMode, blendState, textureSet,
 // texBinding, auxTexId, samplerMode, ...), so the alias spellings resolved here (textureId,
 // atlasPage, auxTextureId, compositeOperation, gradRef, gradient, stopBase, ...) never
-// reach normalizeBatchKey through that caller. To keep the grouping boundary honest without
-// editing order.mjs, canonicalizeStyleState projects the resolved canonical values back
-// onto the input as non-enumerable own properties when the canonical spelling is absent
-// (so Object.keys/JSON output of the item is unchanged), letting the forwarded subset carry
-// them. Items with canonical spellings are untouched. Non-extensible items using canonical
-// spellings need no projection and still work; non-extensible items carrying an alias
-// spelling fail closed instead of silently coalescing into a neighbouring batch.
+// reach normalizeBatchKey through that caller, and no gradient field is forwarded at all.
+// To keep the grouping boundary honest without editing order.mjs, canonicalizeStyleState
+// projects the resolved canonical values back onto the input as non-enumerable own
+// properties when the canonical spelling is absent (alias-only items keep their own
+// visible keys, so Object.keys/JSON output is unchanged), letting the forwarded subset
+// carry them. Because the forwarded subset never includes gradient identity, gradient items
+// always project the resolved gradient fingerprint (stored by normalizeBatchKey in
+// normalized.texBinding/auxTexId) through non-enumerable textureSet and any
+// present-but-zero texBinding/auxTexId overrides: otherwise a gradient item carrying the
+// canonical zero texture spelling that in-tree producers emit (textureSet [0,0]/0/{},
+// texBinding:0, auxTexId:0) either coalesces with plain/different-gradient items or throws
+// a spurious textureSet/texBinding mismatch. Those overrides replace existing zero texture
+// spellings non-enumerably (the zero spelling is omitted from Object.keys/JSON instead of
+// exposing the fingerprint as a texture binding), so a second canonicalizeStyleState call
+// (which spreads only enumerable own keys) re-derives the same fingerprint, keeping the
+// projection idempotent.
+// Items with canonical spellings need no projection and still work; non-extensible items
+// carrying any alias spelling fail closed instead of silently coalescing into a
+// neighbouring batch.
 const PROJECTION_ALIAS_KEYS = [
   'textureId', 'texId', 'imageId', 'imageResourceId', 'resourceId', 'resId',
   'atlasPage', 'atlasPageId', 'page', 'pageIndex', 'texPage', 'textureRef',
@@ -924,7 +936,13 @@ const PROJECTION_ALIAS_KEYS = [
 
 function projectCanonicalStyleForGrouping(input, normalized) {
   const writes = [];
-  if (input.textureSet === undefined) writes.push(['textureSet', [normalized.texBinding, normalized.auxTexId]]);
+  if (canonicalGradientFingerprint(input) !== null) {
+    writes.push(['textureSet', [normalized.texBinding, normalized.auxTexId]]);
+    if (input.texBinding !== undefined) writes.push(['texBinding', normalized.texBinding]);
+    if (input.auxTexId !== undefined) writes.push(['auxTexId', normalized.auxTexId]);
+  } else if (input.textureSet === undefined) {
+    writes.push(['textureSet', [normalized.texBinding, normalized.auxTexId]]);
+  }
   if (input.samplerMode === undefined) writes.push(['samplerMode', normalized.samplerMode]);
   if (input.blendMode === undefined && input.blendState === undefined) writes.push(['blendState', normalized.blendState]);
   if (writes.length === 0) return;

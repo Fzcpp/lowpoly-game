@@ -237,3 +237,65 @@ test('projection fails closed on non-extensible alias items; canonical frozen it
   canonicalizeStyleState(item);
   assert.deepEqual(Object.keys(item), ['id', 'slotId', 'textureId']);
 });
+
+test('buildDrawPlan splits gradient items carrying explicit zero texture bindings', () => {
+  const zeroSpellings = [
+    { textureSet: [0, 0] },
+    { textureSet: 0 },
+    { textureSet: {} },
+    { texBinding: 0 },
+    { auxTexId: 0 },
+  ];
+  for (let i = 0; i < zeroSpellings.length; i += 1) {
+    const zeroTex = zeroSpellings[i];
+    const cmds = drawCommands(buildDrawPlan([
+      planItem({ id: 'a', slotId: 1, programFamily: 'vec-a', gradRef: 1, ...zeroTex }),
+      planItem({ id: 'b', slotId: 2, programFamily: 'vec-a' }),
+    ]));
+    assert.equal(cmds.length, 2, `gradRef with ${JSON.stringify(zeroTex)} must split from a plain item`);
+    assert.deepEqual(cmds.map((c) => c.count), [1, 1]);
+  }
+
+  const twoGrads = drawCommands(buildDrawPlan([
+    planItem({ id: 'a', slotId: 1, programFamily: 'vec-a', gradRef: 1, textureSet: [0, 0] }),
+    planItem({ id: 'b', slotId: 2, programFamily: 'vec-a', gradRef: 2, textureSet: [0, 0] }),
+  ]));
+  assert.equal(twoGrads.length, 2, 'gradRef 1 vs 2 with textureSet:[0,0] must produce 2 draw commands');
+  assert.deepEqual(twoGrads.map((c) => c.count), [1, 1]);
+
+  const nestedGrad = drawCommands(buildDrawPlan([
+    planItem({ id: 'a', slotId: 1, programFamily: 'vec-a', gradient: { stopBase: 0 }, textureSet: [0, 0] }),
+    planItem({ id: 'b', slotId: 2, programFamily: 'vec-a' }),
+  ]));
+  assert.equal(nestedGrad.length, 2, 'nested gradient stopBase with textureSet:[0,0] must split from a plain item');
+
+  assert.throws(
+    () => buildDrawPlan([planItem({ id: 'a', slotId: 1, programFamily: 'vec-a', gradRef: 1, textureSet: [5, 0] })]),
+    RangeError,
+    'gradient identity with a non-zero texture binding still fails closed',
+  );
+});
+
+test('buildDrawPlan coalesces identical gradient items across zero texture spellings and is idempotent', () => {
+  const same = drawCommands(buildDrawPlan([
+    planItem({ id: 'a', slotId: 1, programFamily: 'vec-a', gradRef: 3, textureSet: [0, 0] }),
+    planItem({ id: 'b', slotId: 2, programFamily: 'vec-a', gradRef: 3, textureSet: 0 }),
+    planItem({ id: 'c', slotId: 3, programFamily: 'vec-a', gradientRef: 3, texBinding: 0 }),
+  ]));
+  assert.equal(same.length, 1);
+  assert.equal(same[0].count, 3);
+
+  const item = planItem({ id: 'a', slotId: 1, programFamily: 'vec-a', gradRef: 4, textureSet: [0, 0] });
+  const first = drawCommands(buildDrawPlan([item]));
+  const second = drawCommands(buildDrawPlan([item]));
+  assert.equal(first.length, 1);
+  assert.equal(second.length, 1);
+  assert.deepEqual(first[0].batchKeyWords, second[0].batchKeyWords);
+
+  const rawGrad = { gradRef: 1, textureSet: [0, 0] };
+  const canon1 = canonicalizeStyleState(rawGrad);
+  const canon2 = canonicalizeStyleState(rawGrad);
+  assert.deepEqual(canon1.words, canon2.words);
+  assert.equal(canon1.normalized.texBinding, canon2.normalized.texBinding);
+  assert.equal(canon1.normalized.auxTexId, canon2.normalized.auxTexId);
+});
