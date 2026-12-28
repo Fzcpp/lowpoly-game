@@ -673,6 +673,10 @@ function normalizeBatchKeyInner(input) {
     blendState = normalizeBlendState(input.blendMode);
   } else if (hasBlendState) {
     blendState = requireInteger(input.blendState, 0, 3, 'blendState');
+  } else if (compState !== undefined) {
+    // A caller carrying only compositeOperation/globalCompositeOperation (string or
+    // numeric) adopts its mapped blendState instead of colliding with the default.
+    blendState = compState;
   } else {
     blendState = BLEND_STATE.STRAIGHT_ALPHA;
   }
@@ -755,6 +759,12 @@ function normalizeBatchKeyInner(input) {
     if (outTexBinding !== 0 || outAuxTexId !== 0) {
       throw new RangeError('normalizeBatchKey: gradient identity and texture binding cannot share the texBinding/auxTexId words of the 3-word key (explicit non-coalescing: split the batch upstream)');
     }
+    // FROZEN-LAYOUT TRADE-OFF: the 3-word key has no dedicated gradient slot, so gradient
+    // identity is packed into the texBinding (16b) / auxTexId (8b) words, with the
+    // 0x00/0x00 fingerprint escaped to auxTexId 0xff. For gradient items the unpacked
+    // texBinding / auxTexId (and batchKey.textureSet) hold that gradient fingerprint and
+    // must NOT be consumed as a texture binding (consumers must branch on gradient identity
+    // before binding textures; a gradient item never carries a non-zero texture binding).
     outTexBinding = gradientFingerprint & 0xffff;
     outAuxTexId = (gradientFingerprint >>> 16) & 0xff;
     if (outTexBinding === 0 && outAuxTexId === 0) outAuxTexId = 0xff;
@@ -892,6 +902,56 @@ function asFailClosedTypeError(prefix, err) {
   return new TypeError(`${prefix} (${detail})`);
 }
 
+// order.mjs buildDrawPlan keys entries by calling canonicalizeStyleState(raw) and then
+// re-normalizing a fixed forwarded-field subset of raw (blendMode, blendState, textureSet,
+// texBinding, auxTexId, samplerMode, ...), so the alias spellings resolved here (textureId,
+// atlasPage, auxTextureId, compositeOperation, gradRef, gradient, stopBase, ...) never
+// reach normalizeBatchKey through that caller. To keep the grouping boundary honest without
+// editing order.mjs, canonicalizeStyleState projects the resolved canonical values back
+// onto the input as non-enumerable own properties when the canonical spelling is absent
+// (so Object.keys/JSON output of the item is unchanged), letting the forwarded subset carry
+// them. Items with canonical spellings are untouched. Non-extensible items using canonical
+// spellings need no projection and still work; non-extensible items carrying an alias
+// spelling fail closed instead of silently coalescing into a neighbouring batch.
+const PROJECTION_ALIAS_KEYS = [
+  'textureId', 'texId', 'imageId', 'imageResourceId', 'resourceId', 'resId',
+  'atlasPage', 'atlasPageId', 'page', 'pageIndex', 'texPage', 'textureRef',
+  'primary', 'texture0', 'binding', 'auxTextureId', 'auxTex', 'secondary',
+  'texture1', 'auxBinding', 'aux',
+  'compositeOperation', 'globalCompositeOperation',
+  'gradRef', 'gradientRef', 'gradientId', 'gradId', 'gradient', 'stopBase', 'stopCount',
+];
+
+function projectCanonicalStyleForGrouping(input, normalized) {
+  const writes = [];
+  if (input.textureSet === undefined) writes.push(['textureSet', [normalized.texBinding, normalized.auxTexId]]);
+  if (input.samplerMode === undefined) writes.push(['samplerMode', normalized.samplerMode]);
+  if (input.blendMode === undefined && input.blendState === undefined) writes.push(['blendState', normalized.blendState]);
+  if (writes.length === 0) return;
+  let extensible = false;
+  try {
+    extensible = Object.isExtensible(input);
+  } catch (_) {
+    extensible = false;
+  }
+  if (!extensible) {
+    let hasAlias = false;
+    for (const key of PROJECTION_ALIAS_KEYS) {
+      if (input[key] !== undefined) {
+        hasAlias = true;
+        break;
+      }
+    }
+    if (hasAlias) {
+      throw new TypeError('canonicalizeStyleState: non-extensible input carries alias spellings that must be canonicalized on the item');
+    }
+    return;
+  }
+  for (const [key, value] of writes) {
+    Object.defineProperty(input, key, { value, enumerable: false, configurable: true, writable: true });
+  }
+}
+
 export function canonicalizeStyleState(input, opts = {}) {
   if (!input || typeof input !== 'object') throw new TypeError('canonicalizeStyleState: expected an object');
   let interner;
@@ -941,6 +1001,11 @@ export function canonicalizeStyleState(input, opts = {}) {
     // descriptor, never leak the raw getter error type.
     if (err instanceof RangeError || err instanceof TypeError) throw err;
     throw asFailClosedTypeError('canonicalizeStyleState: unreadable style state', err);
+  }
+  try {
+    projectCanonicalStyleForGrouping(input, normalized);
+  } catch (err) {
+    throw asFailClosedTypeError('canonicalizeStyleState: cannot project canonical style state onto input', err);
   }
   const packed = packBatchKey(normalized);
   return Object.freeze({

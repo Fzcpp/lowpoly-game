@@ -10,6 +10,7 @@ import {
   canonicalizeStyleState,
   createClipSetInterner,
 } from '../../src/render-plan/batch-key.mjs';
+import { buildDrawPlan } from '../../src/render-plan/order.mjs';
 
 // M1293: batchKey must separate texture resource, blend/composite and
 // gradient identity. Two items identical in colour/position but with a
@@ -134,4 +135,105 @@ test('canonicalizeStyleState honours texture/composite aliases and rejects addit
   const chain = [{ rect: [0, 0, 10, 10] }];
   const withChain = canonicalizeStyleState({ clipChain: chain, textureId: 5 }, { clipInterner: interner });
   assert.ok(withChain.clipSetId > 0);
+});
+
+test('numeric composite ops map to their blendState standalone and split/share correctly', () => {
+  for (const [op, state] of [[1, 1], [2, 2], ['premult-over', 2], ['premult-accumulate', 1], ['straight-alpha', 0]]) {
+    assert.equal(normalizeBatchKey({ compositeOperation: op }).blendState, state, `compositeOperation=${String(op)}`);
+  }
+  assert.equal(normalizeBatchKey({ globalCompositeOperation: 1 }).blendState, 1);
+  assert.equal(normalizeBatchKey({ compositeOperation: 1 }).blendState, normalizeBlendState({ compositeOperation: 1 }));
+  assert.equal(batchKeyEquals({ compositeOperation: 2 }, { blendMode: 'premult-over' }), true);
+  assert.equal(batchKeyEquals({ compositeOperation: 1 }, { compositeOperation: 0 }), false);
+  assert.equal(batchKeyEquals({ compositeOperation: 1 }, { blendState: 1 }), true);
+  assert.throws(() => normalizeBatchKey({ compositeOperation: 1, blendState: 0 }), RangeError);
+  assert.throws(() => normalizeBatchKey({ compositeOperation: 1, blendMode: 'straight-alpha' }), RangeError);
+  assert.throws(() => normalizeBatchKey({ compositeOperation: 4 }), RangeError);
+  assert.equal(canonicalizeStyleState({ compositeOperation: 1 }).normalized.blendState, 1);
+});
+
+function planItem(overrides) {
+  return {
+    id: overrides.id,
+    slotId: overrides.slotId,
+    orderPath: [overrides.slotId],
+    positioned: false,
+    zClass: 'zero',
+    programFamily: 'tex-b',
+    primitiveKind: 'rect',
+    primMode: 0,
+    visible: true,
+    ...overrides,
+  };
+}
+
+function drawCommands(plan) {
+  return plan.commands.filter((cmd) => Array.isArray(cmd.items) && cmd.kind !== 'barrier');
+}
+
+test('buildDrawPlan separates texture/gradient/composite aliases at the grouping boundary', () => {
+  const tex = drawCommands(buildDrawPlan([
+    planItem({ id: 'a', slotId: 1, textureId: 5 }),
+    planItem({ id: 'b', slotId: 2, textureId: 6 }),
+  ]));
+  assert.equal(tex.length, 2, 'textureId 5 vs 6 must produce 2 draw commands');
+  assert.deepEqual(tex.map((c) => c.count), [1, 1]);
+
+  const aliasSplit = drawCommands(buildDrawPlan([
+    planItem({ id: 'a', slotId: 1, textureId: 5 }),
+    planItem({ id: 'b', slotId: 2, texBinding: 6 }),
+  ]));
+  assert.equal(aliasSplit.length, 2, 'textureId vs texBinding spelling of different ids must split');
+
+  const atlas = drawCommands(buildDrawPlan([
+    planItem({ id: 'a', slotId: 1, atlasPage: 3 }),
+    planItem({ id: 'b', slotId: 2, atlasPage: 4 }),
+  ]));
+  assert.equal(atlas.length, 2, 'atlasPage 3 vs 4 must split');
+
+  const grads = drawCommands(buildDrawPlan([
+    planItem({ id: 'a', slotId: 1, programFamily: 'vec-a', gradRef: 1 }),
+    planItem({ id: 'b', slotId: 2, programFamily: 'vec-a', gradRef: 2 }),
+  ]));
+  assert.equal(grads.length, 2, 'gradRef 1 vs 2 must split');
+
+  const gradStops = drawCommands(buildDrawPlan([
+    planItem({ id: 'a', slotId: 1, programFamily: 'vec-a', gradient: { stopBase: 0 } }),
+    planItem({ id: 'b', slotId: 2, programFamily: 'vec-a', stopBase: 5 }),
+  ]));
+  assert.equal(gradStops.length, 2, 'gradient stopBase mismatch must split');
+
+  const composite = drawCommands(buildDrawPlan([
+    planItem({ id: 'a', slotId: 1, programFamily: 'vec-a', compositeOperation: 2 }),
+    planItem({ id: 'b', slotId: 2, programFamily: 'vec-a', compositeOperation: 'source-over' }),
+  ]));
+  assert.equal(composite.length, 2, 'compositeOperation numeric vs source-over must split');
+  assert.throws(() => buildDrawPlan([planItem({ id: 'a', slotId: 1, compositeOperation: 'lighter' })]), RangeError);
+});
+
+test('buildDrawPlan still coalesces identical alias-bearing items (batching stays effective)', () => {
+  const sameTex = drawCommands(buildDrawPlan([
+    planItem({ id: 'a', slotId: 1, textureId: 5 }),
+    planItem({ id: 'b', slotId: 2, texBinding: 5 }),
+    planItem({ id: 'c', slotId: 3, textureId: 5 }),
+  ]));
+  assert.equal(sameTex.length, 1);
+  assert.equal(sameTex[0].count, 3);
+
+  const sameGrad = drawCommands(buildDrawPlan([
+    planItem({ id: 'a', slotId: 1, programFamily: 'vec-a', gradRef: 3 }),
+    planItem({ id: 'b', slotId: 2, programFamily: 'vec-a', gradientRef: 3 }),
+  ]));
+  assert.equal(sameGrad.length, 1);
+  assert.equal(sameGrad[0].count, 2);
+});
+
+test('projection fails closed on non-extensible alias items; canonical frozen items still work', () => {
+  assert.throws(() => canonicalizeStyleState(Object.freeze({ textureId: 5 })), TypeError);
+  const frozen = Object.freeze({ texBinding: 5, textureSet: [5, 0], blendMode: 'straight-alpha', samplerMode: 'texture-2d' });
+  assert.equal(canonicalizeStyleState(frozen).normalized.texBinding, 5);
+  // Non-enumerable projection leaves the item's own visible keys untouched.
+  const item = { id: 'a', slotId: 1, textureId: 5 };
+  canonicalizeStyleState(item);
+  assert.deepEqual(Object.keys(item), ['id', 'slotId', 'textureId']);
 });
