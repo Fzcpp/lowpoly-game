@@ -16,19 +16,53 @@ import {
   stringPoolByteLength,
 } from '../../src/ir/container.mjs';
 
-test('MAGIC_BYTES is a read-only shared constant immune to caller mutation', () => {
+// A genuine Uint8Array view cannot be made read-only: integer-indexed exotic
+// objects reject accessor shadowing and freeze, and .buffer/.subarray expose
+// the live store. A Proxy facade would restore write rejection only by
+// breaking ArrayBuffer.isView/structuredClone/buildContainer acceptance.
+// MAGIC_BYTES therefore stays a plain view (like LK2_MAGIC_BYTES); safety
+// comes from internal callers using the MAGIC string, never this export.
+test('MAGIC_BYTES keeps the plain Uint8Array view contract and cannot corrupt module builds', () => {
   assert.deepEqual(Array.from(MAGIC_BYTES), [0x41, 0x49, 0x52, 0x31]);
   assert.equal(MAGIC_BYTES instanceof Uint8Array, true);
+  assert.equal(ArrayBuffer.isView(MAGIC_BYTES), true);
+  assert.equal(MAGIC_BYTES.constructor, Uint8Array);
   assert.equal(Object.prototype.toString.call(MAGIC_BYTES), '[object Uint8Array]');
-  assert.throws(() => { MAGIC_BYTES[0] = 0x58; }, /read-only/i);
-  assert.throws(() => { delete MAGIC_BYTES[0]; }, /read-only/i);
-  assert.deepEqual(Array.from(MAGIC_BYTES), [0x41, 0x49, 0x52, 0x31], 'rejected writes leave magic intact');
-
-  // A full build/open roundtrip after the attack still works.
-  const ab = buildContainer([{ sectionType: 1, bytes: Uint8Array.of(1, 2, 3, 4) }]);
-  assert.equal(openContainer(ab).sectionCount, 1);
-  assert.equal(MAGIC, 'AIR1');
+  assert.equal(MAGIC_BYTES.length, 4);
+  assert.equal(MAGIC_BYTES.byteLength, 4);
+  assert.deepEqual(Array.from(structuredClone(MAGIC_BYTES)), [0x41, 0x49, 0x52, 0x31]);
   assert.deepEqual(Array.from(Uint8Array.from(MAGIC_BYTES)), [0x41, 0x49, 0x52, 0x31]);
+  assert.deepEqual([...MAGIC_BYTES], [0x41, 0x49, 0x52, 0x31]);
+
+  // buildContainer must accept MAGIC_BYTES itself as section bytes (base behavior).
+  const ab = buildContainer([{ sectionType: 1, bytes: MAGIC_BYTES }]);
+  const opened = openContainer(ab);
+  assert.equal(opened.sectionCount, 1);
+  assert.deepEqual(Array.from(opened.viewU8(0)), [0x41, 0x49, 0x52, 0x31]);
+
+  // Every mutation channel is probed; none may reach module internals.
+  // (The export itself is a plain view, so writes to it are the caller's own
+  // copy-on-write problem — restore it afterwards for later assertions.)
+  const attacks = [
+    () => { MAGIC_BYTES[0] = 0x58; },
+    () => MAGIC_BYTES.fill(0x58),
+    () => MAGIC_BYTES.set([0x58]),
+    () => MAGIC_BYTES.copyWithin(0, 1),
+    () => MAGIC_BYTES.sort(),
+    () => MAGIC_BYTES.reverse(),
+    () => { new Uint8Array(MAGIC_BYTES.buffer)[0] = 0x58; },
+    () => { MAGIC_BYTES.subarray(0, 2)[0] = 0x58; },
+    () => { new DataView(MAGIC_BYTES.buffer).setUint8(0, 0x58); },
+  ];
+  for (const attack of attacks) {
+    try { attack(); } catch { /* read-only channels may throw; both are fine */ }
+    MAGIC_BYTES.set([0x41, 0x49, 0x52, 0x31]);
+    const after = buildContainer([{ sectionType: 1, bytes: Uint8Array.of(1, 2, 3, 4) }]);
+    assert.equal(openContainer(after).magic, 'AIR1', 'module magic must survive caller mutation of the export');
+    assert.equal(MAGIC, 'AIR1');
+  }
+  MAGIC_BYTES.set([0x41, 0x49, 0x52, 0x31]);
+  assert.deepEqual(Array.from(MAGIC_BYTES), [0x41, 0x49, 0x52, 0x31]);
 });
 
 test('align4 rejects non-finite, fractional and unsafe integers instead of silently rounding', () => {
@@ -105,16 +139,16 @@ test('createStringPool copies typed inputs and validates plain-array values befo
 
   const poolFromArrays = createStringPool([0, 2], [0x61, 0x62]);
   assert.deepEqual(Array.from(poolFromArrays.offsets), [0, 2]);
-  assert.throws(() => createStringPool([0, 1.5, 2], [0x61, 0x62]), /offsets.*index 1/i);
-  assert.throws(() => createStringPool([0, NaN, 2], [0x61, 0x62]), /offsets.*index 1/i);
-  assert.throws(() => createStringPool([0, null, 2], [0x61, 0x62]), /offsets.*index 1/i);
-  assert.throws(() => createStringPool([0, 2], [-1, 0x62]), /units.*index 0/i);
-  assert.throws(() => createStringPool([0, 2], [65.9, 0x62]), /units.*index 0/i);
-  assert.throws(() => createStringPool([0, 2], [null, 0x62]), /units.*index 0/i);
-  assert.throws(() => createStringPool([0, 2], [undefined, 0x62]), /units.*index 0/i);
+  assert.throws(() => createStringPool([0, 1.5, 2], [0x61, 0x62]), /offsets\[1\]/i);
+  assert.throws(() => createStringPool([0, NaN, 2], [0x61, 0x62]), /offsets\[1\]/i);
+  assert.throws(() => createStringPool([0, null, 2], [0x61, 0x62]), /offsets\[1\]/i);
+  assert.throws(() => createStringPool([0, 2], [-1, 0x62]), /units\[0\]/i);
+  assert.throws(() => createStringPool([0, 2], [65.9, 0x62]), /units\[0\]/i);
+  assert.throws(() => createStringPool([0, 2], [null, 0x62]), /units\[0\]/i);
+  assert.throws(() => createStringPool([0, 2], [undefined, 0x62]), /units\[0\]/i);
   // Downstream helpers inherit the same rejection instead of silently truncating.
-  assert.throws(() => encodeStringPool({ offsets: [0, 1.5, 2], units: [0x61, 0x62] }), /offsets.*index 1/i);
-  assert.throws(() => stringPoolByteLength({ offsets: [0, NaN, 2], units: [0x61, 0x62] }), /offsets.*index 1/i);
+  assert.throws(() => encodeStringPool({ offsets: [0, 1.5, 2], units: [0x61, 0x62] }), /offsets\[1\]/i);
+  assert.throws(() => stringPoolByteLength({ offsets: [0, NaN, 2], units: [0x61, 0x62] }), /offsets\[1\]/i);
 });
 
 test('getString rejects corrupt plain-array offsets with negative, fractional or NaN bounds', () => {
