@@ -913,37 +913,61 @@ function normalizeLocalRect(localRect, label) {
   return Object.freeze([lx, ly, lw, lh]);
 }
 
-// Mirror of order.mjs normalizeZInfo/requireBoolean for the sort fields the
-// anchored plan handoff overwrites: validate before neutralizing so an
-// invalid value injected via extraItemFields fails closed instead of being
-// silently replaced. A finite zIndex takes precedence over zClass in
-// order.mjs, so zClass is only checked when no usable zIndex is present.
-function validatePlanSortFields(item) {
+// Single shared mirror of order.mjs normalizeZInfo spellings/precedence for
+// every builder-side z validation site (template registration, the resolved
+// extraItemFields merge in _buildPlanItem). If order.mjs ever adds a spelling
+// these sets are the one place to extend; there is no fourth partial copy.
+const ZCLASS_NEGATIVE_KEYS = new Set(['negative', 'neg', 'negative-z', '-1']);
+const ZCLASS_ZERO_KEYS = new Set(['zero', 'normal', 'flow', '0']);
+const ZCLASS_POSITIVE_KEYS = new Set(['positive', 'pos', 'positive-z', '1']);
+const ZCLASS_TEXTPASS_KEYS = new Set(['textpass', 'text-pass', 'text_pass', 'text-pass-only', 'textpassonly']);
+
+// Validate a (zIndex, zClass) pair with order.mjs normalizeZInfo precedence:
+// a present zIndex must be a finite number and makes zClass inert (never
+// inspected); otherwise zClass must be null/undefined, a finite number, or
+// one of the accepted string spellings. Any other type is a TypeError.
+function validateZFields(zIndex, zClass, label) {
+  if (zIndex !== undefined && zIndex !== null) {
+    requireFiniteNumber(zIndex, `${label}.zIndex`);
+    return;
+  }
+  if (zClass === undefined || zClass === null) return;
+  if (typeof zClass === 'number') {
+    requireFiniteNumber(zClass, `${label}.zClass`);
+    return;
+  }
+  if (typeof zClass === 'string') {
+    const key = zClass.trim().toLowerCase();
+    if (ZCLASS_NEGATIVE_KEYS.has(key) || ZCLASS_ZERO_KEYS.has(key)
+      || ZCLASS_POSITIVE_KEYS.has(key) || ZCLASS_TEXTPASS_KEYS.has(key)) return;
+    throw new RangeError(`${label}: unsupported zClass ${JSON.stringify(zClass)}`);
+  }
+  throw new TypeError(`${label}: unsupported zClass ${String(zClass)}`);
+}
+
+// Numeric z for one template, derived through the same spelling sets
+// validateZFields accepts (order.mjs normalizeZInfo values: negative -1,
+// zero/textPass 0, positive 1, numeric zClass as-is).
+function zIndexFromZClass(zIndex, zClass) {
+  if (zIndex !== undefined && zIndex !== null) return zIndex;
+  if (typeof zClass === 'number') return zClass;
+  if (typeof zClass === 'string') {
+    const key = zClass.trim().toLowerCase();
+    if (ZCLASS_NEGATIVE_KEYS.has(key)) return -1;
+    if (ZCLASS_POSITIVE_KEYS.has(key)) return 1;
+  }
+  return 0;
+}
+
+// Validate the resolved sort fields of a finished plan item (template fields
+// after the extraItemFields merge) exactly as order.mjs normalizeZInfo /
+// requireBoolean would see them.
+function validateResolvedPlanItemSortFields(item) {
   const label = `plan item ${String(item && item.id)}`;
   if (typeof item.positioned !== 'boolean') {
     throw new TypeError(`${label}.positioned: expected boolean, got ${typeof item.positioned}`);
   }
-  if (item.zIndex !== undefined && item.zIndex !== null) {
-    requireFiniteNumber(item.zIndex, `${label}.zIndex`);
-    return;
-  }
-  const zc = item.zClass;
-  if (zc === undefined || zc === null) return;
-  if (typeof zc === 'number') {
-    requireFiniteNumber(zc, `${label}.zClass`);
-    return;
-  }
-  if (typeof zc === 'string') {
-    const key = zc.trim().toLowerCase();
-    const ok = key === 'negative' || key === 'neg' || key === 'negative-z' || key === '-1'
-      || key === 'zero' || key === 'normal' || key === 'flow' || key === '0'
-      || key === 'positive' || key === 'pos' || key === 'positive-z' || key === '1'
-      || key === 'textpass' || key === 'text-pass' || key === 'text_pass'
-      || key === 'text-pass-only' || key === 'textpassonly';
-    if (!ok) throw new RangeError(`${label}: unsupported zClass ${JSON.stringify(zc)}`);
-    return;
-  }
-  throw new TypeError(`${label}: unsupported zClass ${String(zc)}`);
+  validateZFields(item.zIndex, item.zClass, label);
 }
 
 function normalizeTemplateItem(raw, index, templateId) {
@@ -998,22 +1022,11 @@ function normalizeTemplateItem(raw, index, templateId) {
   const templateZIndex = raw.zIndex !== undefined && raw.zIndex !== null
     ? requireFiniteNumber(raw.zIndex, `${label}.zIndex`)
     : undefined;
+  // Fall back to the raw zIndex so the emitted plan item carries a numeric
+  // zClass mirroring the template's own z; without it a bogus extraItemFields
+  // zClass would be masked by the emitted zIndex: 0.
   const templateZClassRaw = raw.zClass !== undefined ? raw.zClass : (raw.zIndex !== undefined ? raw.zIndex : 'zero');
-  if (templateZIndex === undefined) {
-    if (typeof templateZClassRaw === 'number') {
-      requireFiniteNumber(templateZClassRaw, `${label}.zClass`);
-    } else if (typeof templateZClassRaw === 'string') {
-      const key = templateZClassRaw.trim().toLowerCase();
-      const zKeyOk = key === 'negative' || key === 'neg' || key === 'negative-z' || key === '-1'
-        || key === 'zero' || key === 'normal' || key === 'flow' || key === '0'
-        || key === 'positive' || key === 'pos' || key === 'positive-z' || key === '1'
-        || key === 'textpass' || key === 'text-pass' || key === 'text_pass'
-        || key === 'text-pass-only' || key === 'textpassonly';
-      if (!zKeyOk) throw new RangeError(`${label}: unsupported zClass ${JSON.stringify(templateZClassRaw)}`);
-    } else if (templateZClassRaw !== undefined && templateZClassRaw !== null) {
-      throw new TypeError(`${label}: unsupported zClass ${String(templateZClassRaw)}`);
-    }
-  }
+  validateZFields(templateZIndex, templateZClassRaw, label);
 
   let passIsland = raw.passIsland !== undefined ? raw.passIsland : null;
   let itemGroupChain = raw.renderGroupChain !== undefined && raw.renderGroupChain !== null
@@ -2133,53 +2146,34 @@ export class SceneBuilder {
         : undefined;
     }
     if (t.extraItemFields) {
-      // extraItemFields land on the plan item unchecked; fail closed on the
-      // sort fields order.mjs validates (mirroring normalizeZInfo /
-      // requireBoolean) so an override cannot slip past commitFrame. A
-      // finite override zIndex still takes precedence over zClass there.
       if (Object.prototype.hasOwnProperty.call(t.extraItemFields, 'positioned')
         && typeof t.extraItemFields.positioned !== 'boolean') {
         throw new TypeError(`plan item ${String(item.id)}.positioned: expected boolean, got ${typeof t.extraItemFields.positioned}`);
       }
-      const extraZIndex = t.extraItemFields.zIndex;
-      const extraZClass = t.extraItemFields.zClass;
-      const extraHasZIndex = Object.prototype.hasOwnProperty.call(t.extraItemFields, 'zIndex')
-        && extraZIndex !== undefined && extraZIndex !== null;
-      if (extraHasZIndex) {
-        requireFiniteNumber(extraZIndex, `plan item ${String(item.id)}.zIndex`);
-      } else if (Object.prototype.hasOwnProperty.call(t.extraItemFields, 'zClass')
-        && extraZClass !== undefined && extraZClass !== null) {
-        if (typeof extraZClass === 'number') {
-          requireFiniteNumber(extraZClass, `plan item ${String(item.id)}.zClass`);
-        } else if (typeof extraZClass === 'string') {
-          const key = extraZClass.trim().toLowerCase();
-          const ok = key === 'negative' || key === 'neg' || key === 'negative-z' || key === '-1'
-            || key === 'zero' || key === 'normal' || key === 'flow' || key === '0'
-            || key === 'positive' || key === 'pos' || key === 'positive-z' || key === '1'
-            || key === 'textpass' || key === 'text-pass' || key === 'text_pass'
-            || key === 'text-pass-only' || key === 'textpassonly';
-          if (!ok) throw new RangeError(`plan item ${String(item.id)}: unsupported zClass ${JSON.stringify(extraZClass)}`);
-        } else {
-          throw new TypeError(`plan item ${String(item.id)}: unsupported zClass ${String(extraZClass)}`);
-        }
-      }
       Object.assign(itemOut, t.extraItemFields);
+      // Validate the resolved merge through the shared order.mjs mirror.
+      // Precedence is taken from the override stack, not the emitted fields:
+      // the builder-emitted zIndex (derived, default 0) must never mask an
+      // injected bogus zClass, while a finite template zIndex (or a finite
+      // extraItemFields zIndex) makes a bogus zClass inert exactly as
+      // normalizeZInfo would, and an extra zIndex of null re-exposes it.
+      // On the anchored path an invalid merge therefore fails closed here
+      // instead of being neutralized away in commitFrame.
+      const extraHas = (key) => Object.prototype.hasOwnProperty.call(t.extraItemFields, key);
+      validateZFields(
+        extraHas('zIndex') ? itemOut.zIndex : t.zIndex,
+        extraHas('zClass') ? itemOut.zClass : t.zClass,
+        `plan item ${String(item.id)}`,
+      );
     }
     if (progressValue !== undefined) itemOut.progress = progressValue;
     return itemOut;
   }
 
   _itemZIndex(comp, t) {
-    if (t.zIndex !== undefined && t.zIndex !== null) return t.zIndex;
-    const zc = t.zClass;
-    if (typeof zc === 'number') return zc;
-    if (typeof zc === 'string') {
-      const k = zc.trim().toLowerCase();
-      if (k === 'negative' || k === 'neg' || k === '-1') return -1;
-      if (k === 'positive' || k === 'pos' || k === '1') return 1;
-    }
-    // Item's zClass phase is derived; component's zIndex already orders compOrder at depth 0.
-    return 0;
+    // Derived from the same spelling sets validateZFields accepts; the
+    // component's zIndex already orders compOrder at depth 0.
+    return zIndexFromZClass(t.zIndex, t.zClass);
   }
 
   commitFrame(viewportRect, options = {}) {
@@ -2350,10 +2344,11 @@ export class SceneBuilder {
       && (it.liveBarrier === true || it.canvasBarrier === true));
     const planItems = hasCanvasSplit
       ? itemsForPlan.map((it) => {
-        // Template items were validated at registration, but extraItemFields
-        // overrides land on the plan item unchecked; validate the resolved
-        // sort fields before neutralizing so invalid values cannot fail open.
-        validatePlanSortFields(it);
+        // Template items were validated at registration and _buildPlanItem
+        // validated the resolved extraItemFields merge; re-validate the
+        // resolved sort fields before neutralizing so an invalid value can
+        // never fail open on this path.
+        validateResolvedPlanItemSortFields(it);
         const isTextPassItem = it.textPass === true
           || (typeof it.zClass === 'string' && it.zClass.trim().toLowerCase().startsWith('text'));
         if (isTextPassItem) {

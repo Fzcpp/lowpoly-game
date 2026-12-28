@@ -22,8 +22,10 @@
 // sort fields before `buildDrawPlan`, which must not fail-open on invalid
 // `zClass`/`zIndex` values that `order.mjs` rejects with RangeError/TypeError
 // (previously a bogus zClass only threw on the unanchored path). Registration
-// now validates those fields up front, and the neutralization copy validates
-// any `extraItemFields`-injected overrides before overwriting them. Barrier
+// validates template fields up front and `_buildPlanItem` validates the
+// resolved `extraItemFields` merge (all through one shared helper mirroring
+// `order.mjs` normalizeZInfo precedence, incl. template-zIndex winning over
+// an extra bogus zClass and `negative-z`/`positive-z` spellings). Barrier
 // flag registration errors and the pinned order.mjs semantics that survive
 // neutralization (textPass host linkage, dfsIndex sequence order, hidden
 // anchors not triggering neutralization) are pinned alongside.
@@ -404,4 +406,50 @@ test('hidden canvas anchor does not trigger neutralization or draw (pinned)', ()
   assert.deepEqual(planItemIds(frame.plan), ['s1::bg', 's1::hud']);
   assert.equal(frame.stats.hiddenCount, 1);
   assert.equal(frame.stats.canvasBarrierCount, 0);
+});
+
+// --- M1265 P2-1 cleanup: single shared validator, order.mjs precedence strictly ---
+
+test('template zIndex takes precedence over extraItemFields bogus zClass (order.mjs parity, anchored and unanchored)', () => {
+  // order.mjs lets a finite zIndex win over zClass on the final plan item,
+  // so a bogus extra zClass alongside a template zIndex must be accepted --
+  // previously _buildPlanItem validated the extra zClass in isolation and
+  // threw fail-closed-but-stricter-than-order.mjs on both paths.
+  const anchored = anchoredBuilder({ zIndex: 5, extraItemFields: { zClass: 'bogus' } });
+  assert.deepEqual(planItemIds(anchored.commitFrame(VP).plan), ['s1::bg', 's1::canvas', 's1::bogus']);
+
+  const builder = createSceneBuilder();
+  builder.registerTemplateDrawItems('scene', [
+    { id: 'a', localRect: overlappingRect(0, 0, 800, 600), programFamily: 'vec-a', subOrder: 0, positioned: false },
+    { id: 'b', localRect: overlappingRect(10, 10, 120, 40), programFamily: 'vec-a', subOrder: 1, positioned: false, zIndex: 5, extraItemFields: { zClass: 'bogus' } },
+  ]);
+  builder.addComponent({ componentId: 's1', templateId: 'scene' });
+  const frame = builder.commitFrame(VP);
+  assert.ok(planItemIds(frame.plan).includes('s1::b'));
+});
+
+test('extraItemFields zIndex:null re-exposes a bogus extra zClass to validation (precedence fall-through)', () => {
+  const builder = anchoredBuilder({ zIndex: 5, extraItemFields: { zIndex: null, zClass: 'bogus' } });
+  assert.throws(
+    () => builder.commitFrame(VP),
+    (err) => err instanceof RangeError && /zClass/.test(err.message),
+  );
+});
+
+test("zClass 'negative-z'/'positive-z' spellings derive the same numeric z as order.mjs (negative phase first under an anchor)", () => {
+  const builder = createSceneBuilder();
+  builder.registerTemplateDrawItems('scene', [
+    { id: 'zero', localRect: overlappingRect(0, 0, 800, 600), programFamily: 'vec-a', subOrder: 0, positioned: false },
+    { id: 'canvas', localRect: overlappingRect(0, 0, 800, 600), programFamily: 'vec-a', subOrder: 1, positioned: true, canvasBarrier: true },
+    { id: 'negZ', localRect: overlappingRect(10, 10, 120, 40), programFamily: 'vec-a', subOrder: 2, positioned: false, zClass: 'negative-z' },
+    { id: 'posZ', localRect: overlappingRect(10, 80, 200, 24), programFamily: 'vec-a', subOrder: 3, positioned: false, zClass: 'positive-z' },
+  ]);
+  builder.addComponent({ componentId: 's1', templateId: 'scene' });
+  const frame = builder.commitFrame(VP);
+  // Negative-z flow paints in the negative segment ahead of zero flow even
+  // though its subOrder is higher; the anchor splices after the negative
+  // segment at its subOrder seam among the remaining flow items.
+  assert.deepEqual(planItemIds(frame.plan), ['s1::negZ', 's1::zero', 's1::canvas', 's1::posZ']);
+  assert.equal(frame.items.find((it) => it.id === 's1::negZ').zIndex, -1);
+  assert.equal(frame.items.find((it) => it.id === 's1::posZ').zIndex, 1);
 });
