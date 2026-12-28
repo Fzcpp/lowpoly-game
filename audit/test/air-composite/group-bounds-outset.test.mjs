@@ -469,3 +469,158 @@ test('m1045 P2-5: hostile top-level filter/children/clipRect getters do not leak
   assert.equal(acquireSizes.length, 2, 'only the two degraded legacy groups acquired FBOs');
   assert.deepEqual(env.errors, []);
 });
+
+test('m1045 r2 P2-1: color-first drop-shadow(rgba()/rgb()/hsl()) parses full inner args and expands', () => {
+  for (const color of ['rgba(0,0,0,0.5)', 'rgb(0,0,0)', 'hsl(120, 50%, 40%)', 'hsla(0, 50%, 50%, 0.5)']) {
+    const reach = parseShadowOutset(`${color} 0 10px 30px`);
+    assert.equal(reach, 55, `${color} first -> outset 55`);
+
+    const viaFilter = computeGroupPaintBounds(PARENT, [{
+      bounds: [100, 50, 80, 40],
+      filter: `drop-shadow(${color} 0 10px 30px)`,
+    }]);
+    assert.deepEqual(viaFilter, { x: 45, y: -5, width: 190, height: 150 }, `child filter ${color}`);
+
+    const { comp, pool, env } = setup();
+    const own = comp.beginGroup({
+      opacity: 0.5,
+      bounds: [100, 50, 80, 40],
+      filter: `drop-shadow(${color} 0 10px 30px)`,
+    });
+    assert.deepEqual(own.layerRect, { x: 45, y: -5, width: 190, height: 150 }, `opts.filter ${color}`);
+    assert.notEqual(own.quadSizePx, null);
+    comp.endGroup(own);
+
+    const child = comp.beginGroup({
+      opacity: 0.5,
+      bounds: [100, 50, 80, 40],
+      children: [{ bounds: [100, 50, 80, 40], filter: `drop-shadow(${color} 0 10px 30px)` }],
+    });
+    assert.deepEqual(child.layerRect, { x: 45, y: -5, width: 190, height: 150 }, `child filter beginGroup ${color}`);
+    comp.endGroup(child);
+    assert.equal(pool.getStats().inUse, 0);
+    assert.deepEqual(env.errors, []);
+  }
+
+  // Mixed chain: blur(20px) + color-first drop-shadow must include drop-shadow's 55px reach.
+  const { comp, pool, env } = setup();
+  const chain = comp.beginGroup({
+    opacity: 0.5,
+    bounds: [100, 50, 80, 40],
+    filter: 'blur(20px) drop-shadow(rgba(0,0,0,0.5) 0 10px 30px)',
+  });
+  assert.deepEqual(chain.layerRect, { x: 45, y: -5, width: 190, height: 150 });
+  assert.ok(chain.layerRect.y + chain.layerRect.height - (50 + 40) >= 10 + 45,
+    'drop-shadow bottom reach (dy 10 + 3*sigma 45) is covered, not just blur');
+  comp.endGroup(chain);
+  assert.equal(pool.getStats().inUse, 0);
+  assert.deepEqual(env.errors, []);
+});
+
+test('m1045 r2 P2-2: CSS Color 4 space-separated rgb()/hsl() never contribute shadow lengths', () => {
+  assert.equal(parseShadowOutset('rgb(0 0 0 / 50%) 0 10px 30px', { boxShadow: true }), 55);
+  assert.equal(parseShadowOutset('0 10px 30px rgb(0 0 0 / 50%)', { boxShadow: true }), 55);
+  assert.equal(parseShadowOutset('hsl(120 50% 40% / 0.5) 5px 8px 20px'), parseShadowOutset('5px 8px 20px'));
+
+  const shifted = parseShadowOutsetInput('rgb(10 20 30) 5px 8px 20px');
+  assert.deepEqual(shifted, { offsetX: 5, offsetY: 8, blur: 20, spread: 0 });
+
+  const { comp, pool, env } = setup();
+  const first = comp.beginGroup({
+    opacity: 0.5,
+    bounds: [100, 50, 80, 40],
+    children: [{ bounds: [100, 50, 80, 40], boxShadow: 'rgb(0 0 0 / 50%) 0 10px 30px' }],
+  });
+  assert.deepEqual(first.layerRect, { x: 45, y: -5, width: 190, height: 150 });
+  assert.ok(first.layerRect.y + first.layerRect.height >= 90 + 55,
+    'shadow bottom reach down to y=145 is inside the layer');
+  comp.endGroup(first);
+
+  const last = comp.beginGroup({
+    opacity: 0.5,
+    bounds: [100, 50, 80, 40],
+    children: [{ bounds: [100, 50, 80, 40], boxShadow: '0 10px 30px rgb(0 0 0 / 50%)' }],
+  });
+  assert.deepEqual(last.layerRect, { x: 45, y: -5, width: 190, height: 150 });
+  comp.endGroup(last);
+
+  assert.equal(pool.getStats().inUse, 0);
+  assert.deepEqual(env.errors, []);
+});
+
+test('m1045 r2 P2-3: clipRect in page space aligns with localMatrix quad footprint and clipScissor', () => {
+  const { env, pool, comp, acquireSizes } = setup();
+
+  // 1) Full containment: page clip [100,10,120,80] contains translated placement [110,20,100,60].
+  const full = comp.beginGroup({
+    opacity: 0.5,
+    bounds: [10, 20, 100, 60],
+    matrix: [1, 0, 0, 1, 100, 0],
+    clipRect: [100, 10, 120, 80],
+  });
+  assert.deepEqual(full.layerRect, { x: 10, y: 20, width: 100, height: 60 },
+    'local capture rect stays [10,20,100,60] (not intersected with page-space clip as if local)');
+  const fullParams = comp.endGroup(full);
+  assert.deepEqual(fullParams.placementRect, [110, 20, 100, 60]);
+  assert.equal(fullParams.quadMatrix[6], 110);
+  assert.equal(fullParams.quadMatrix[7], 20);
+  assert.deepEqual(fullParams.clipScissor, [100, 510, 120, 80], 'window scissor x 100..220, y 510..590');
+
+  // 2) Partial cut: clip [200,30,100,60] overlaps translated content [200,0,100,40] in y 30..40.
+  const partial = comp.beginGroup({
+    opacity: 0.5,
+    bounds: [0, 0, 100, 40],
+    matrix: [1, 0, 0, 1, 200, 0],
+    children: [{ bounds: [0, 0, 100, 40], filter: 'drop-shadow(0 10px 30px red)' }],
+    clipRect: [200, 30, 100, 60],
+  });
+  assert.deepEqual(partial.layerRect, { x: 0, y: 30, width: 100, height: 60 },
+    'inv(localMatrix) maps clip to local [0,30,100,60]; expanded local target is [-55,-5,190,150]');
+  const partialParams = comp.endGroup(partial);
+  assert.deepEqual(partialParams.contentOffsetPx, [0, -30]);
+  // Drawn quad covers page localMatrix * layerRect = [200,30,100,60]; content pixels captured
+  // from local (x, y) land at localMatrix * (x, y), so content [200,30,100,10] is drawn inside
+  // the clip and the scissor [200, 600-90=510, 100, 60] clips everything outside y 30..90.
+  assert.equal(partialParams.quadMatrix[6], 200);
+  assert.equal(partialParams.quadMatrix[7], 30);
+  assert.deepEqual(partialParams.clipScissor, [200, 510, 100, 60],
+    'scissor window box x 200..300, GL y = 600-90=510 .. 600-30=570');
+  const pDraw = env.lastDraw();
+  assert.equal(pDraw.scissorTest, true);
+  assert.ok(env.callsTo('scissor').some((c) => c.args[0] === 200 && c.args[1] === 510 && c.args[2] === 100 && c.args[3] === 60));
+
+  // 3) Truly disjoint page clip still fails closed with zero acquires.
+  const beforeAcquires = acquireSizes.length;
+  assert.throws(() => comp.beginGroup({
+    opacity: 0.5,
+    bounds: [0, 0, 100, 40],
+    matrix: [1, 0, 0, 1, 200, 0],
+    clipRect: [0, 0, 100, 40],
+  }), /does not intersect/);
+  assert.equal(acquireSizes.length, beforeAcquires);
+
+  // 4) Scaled + translated matrix with child halo: partial clip matches quad window footprint.
+  const scaled = comp.beginGroup({
+    opacity: 0.5,
+    bounds: [0, 0, 50, 40],
+    matrix: [2, 0, 0, 2, 100, 50],
+    children: [{ bounds: [0, 0, 50, 40], filter: 'blur(10px)' }],
+    clipRect: [120, 60, 80, 60],
+  });
+  // Expanded local target: blur 10px -> outset 15 -> local [-15, -15, 80, 70].
+  // Page-space clip [120,60,80,60] -> inv([2,0,0,2,100,50]) -> local [10,5,40,30].
+  // Intersection: [10,5,40,30]. Quad window footprint: localMatrix * ([10,5]..[50,35]) = x 120..200, y 60..120.
+  assert.deepEqual(scaled.layerRect, { x: 10, y: 5, width: 40, height: 30 });
+  const scaledParams = comp.endGroup(scaled);
+  const qx = scaledParams.quadMatrix[0] * 0 + scaledParams.quadMatrix[6];
+  const qy = scaledParams.quadMatrix[7];
+  const qw = scaledParams.quadMatrix[0] * scaledParams.quadSizePx[0];
+  const qh = scaledParams.quadMatrix[4] * scaledParams.quadSizePx[1];
+  assert.deepEqual([qx, qy, qw, qh], [120, 60, 80, 60]);
+  const [, , sw, sh] = scaledParams.clipScissor;
+  assert.deepEqual(scaledParams.clipScissor, [120, 480, 80, 60]);
+  assert.ok(qx === 120 && qw === sw && qh === sh, 'quad window footprint matches scissor box');
+
+  assert.equal(pool.getStats().inUse, 0);
+  assert.deepEqual(env.errors, []);
+});

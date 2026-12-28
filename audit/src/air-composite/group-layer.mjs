@@ -141,6 +141,40 @@ export function multiplyAffine2D(m, n) {
   ];
 }
 
+function invertAffine2D(m) {
+  const [a, b, c, d, tx, ty] = m;
+  const det = a * d - b * c;
+  if (!Number.isFinite(det) || Math.abs(det) < 1e-12) return null;
+  const invDet = 1 / det;
+  return [
+    d * invDet,
+    -b * invDet,
+    -c * invDet,
+    a * invDet,
+    (c * ty - d * tx) * invDet,
+    (b * tx - a * ty) * invDet,
+  ];
+}
+
+function transformRectAABB(rect, matrix) {
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const [u, v] of [[0, 0], [1, 0], [0, 1], [1, 1]]) {
+    const px = rect.x + u * rect.width;
+    const py = rect.y + v * rect.height;
+    const qx = matrix[0] * px + matrix[2] * py + matrix[4];
+    const qy = matrix[1] * px + matrix[3] * py + matrix[5];
+    if (qx < minX) minX = qx;
+    if (qx > maxX) maxX = qx;
+    if (qy < minY) minY = qy;
+    if (qy > maxY) maxY = qy;
+  }
+  if (![minX, minY, maxX, maxY].every(Number.isFinite)) return null;
+  return { x: minX, y: minY, width: maxX - minX, height: maxY - minY };
+}
+
 const SUPPORTED_BLEND_ALIASES = Object.freeze(Object.assign(Object.create(null), {
   'premult-over': 'premult-over',
   premultiplied: 'premult-over',
@@ -505,8 +539,8 @@ export function parseShadowOutsetInput(value) {
   }
   if (typeof value !== 'string') return null;
   const lengths = [];
-  for (const token of value.trim().split(/\s+/)) {
-    if (token === '') continue;
+  for (const token of splitTopLevelWhitespace(value)) {
+    if (token === '' || token.includes('(') || token.includes(')')) continue;
     const n = parseCssPxLength(token);
     if (n !== null) lengths.push(n);
   }
@@ -544,9 +578,16 @@ function splitTopLevelCommas(text) {
   const parts = [];
   let start = 0;
   let depth = 0;
+  let quote = null;
   for (let i = 0; i < text.length; i += 1) {
     const ch = text[i];
-    if (ch === '(') depth += 1;
+    if (quote) {
+      if (ch === '\\') i += 1;
+      else if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") quote = ch;
+    else if (ch === '(') depth += 1;
     else if (ch === ')') depth = Math.max(0, depth - 1);
     else if (ch === ',' && depth === 0) {
       parts.push(text.slice(start, i));
@@ -557,9 +598,85 @@ function splitTopLevelCommas(text) {
   return parts;
 }
 
+function splitTopLevelWhitespace(text) {
+  const tokens = [];
+  let start = -1;
+  let depth = 0;
+  let quote = null;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (quote) {
+      if (ch === '\\') i += 1;
+      else if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      if (start < 0) start = i;
+      quote = ch;
+      continue;
+    }
+    if (ch === '(') depth += 1;
+    else if (ch === ')') depth = Math.max(0, depth - 1);
+    if (depth === 0 && /\s/.test(ch)) {
+      if (start >= 0) {
+        tokens.push(text.slice(start, i));
+        start = -1;
+      }
+    } else if (start < 0) {
+      start = i;
+    }
+  }
+  if (start >= 0) tokens.push(text.slice(start));
+  return tokens;
+}
+
 function hasInsetKeyword(part) {
-  const stripped = part.replace(/\([^)]*\)/g, ' ');
-  return stripped.trim().split(/\s+/).some((token) => token.toLowerCase() === 'inset');
+  return splitTopLevelWhitespace(part).some((token) => token.toLowerCase() === 'inset');
+}
+
+// Paren- and quote-aware CSS filter function splitter (same scanning rules as
+// `tokenizeFunctions` in filters.mjs) so `drop-shadow(rgba(...) 0 10px 30px)`
+// yields the complete inner argument instead of stopping at the color's `)`.
+function tokenizeFilterFunctions(source) {
+  const tokens = [];
+  let i = 0;
+  const n = source.length;
+  while (i < n) {
+    while (i < n && /\s/.test(source[i])) i += 1;
+    if (i >= n) break;
+    const nameStart = i;
+    while (i < n && /[a-zA-Z0-9_-]/.test(source[i])) i += 1;
+    if (i === nameStart) {
+      i += 1;
+      continue;
+    }
+    const name = source.slice(nameStart, i);
+    while (i < n && /\s/.test(source[i])) i += 1;
+    if (i >= n || source[i] !== '(') continue;
+    i += 1;
+    const argsStart = i;
+    let depth = 1;
+    let quote = null;
+    while (i < n && depth > 0) {
+      const ch = source[i];
+      if (quote) {
+        if (ch === '\\') i += 1;
+        else if (ch === quote) quote = null;
+      } else if (ch === '"' || ch === "'") {
+        quote = ch;
+      } else if (ch === '(') {
+        depth += 1;
+      } else if (ch === ')') {
+        depth -= 1;
+        if (depth === 0) break;
+      }
+      i += 1;
+    }
+    if (depth !== 0) break;
+    tokens.push({ name: name.toLowerCase(), value: source.slice(argsStart, i).trim() });
+    i += 1;
+  }
+  return tokens;
 }
 
 // M1045: union child rects with their shadow/filter outsets. Children are
@@ -674,10 +791,8 @@ function filterOutsetsFor(child) {
     }
   };
   if (typeof filter === 'string') {
-    const re = /(blur|drop-shadow)\(([^)]*)\)/gi;
-    let m;
-    while ((m = re.exec(filter)) !== null) {
-      walk({ name: m[1], value: m[2].trim() });
+    for (const fn of tokenizeFilterFunctions(filter)) {
+      walk(fn);
     }
     return outsets;
   }
@@ -1820,11 +1935,14 @@ export function createLayerCompositor(options = {}) {
     // with boxShadow/textShadow/filter drop-shadow()/blur(), or the
     // group's own `opts.filter` blur/drop-shadow) so the layer FBO covers
     // the full halo instead of hard-clipping at the parent border-box.
-    // `opts.clipRect` (ancestor overflow / element clip) bounds the backing
-    // store to `paintBounds ∩ clipRect` AND is enforced at composite time
-    // via `entry.clipScissor` (GL scissor in parent-target window coords),
-    // so a cut content edge never paints outside the clip. A clip that
-    // fails to intersect the content rect fails closed before any acquire.
+    // `opts.clipRect` (ancestor overflow / element clip) is a page-space rect in
+    // the parent target (same space as `placementRect` = localMatrix * rect and
+    // `backdropRect`). For backing-store sizing it is mapped into local capture
+    // space via inv(localMatrix) so `layerRect` stays a local-space capture window
+    // (matching `layerQuadMatrix(layerRect, localMatrix)`), and is also enforced
+    // at composite time via `entry.clipScissor` (GL scissor in parent-target
+    // window coords). A clip that fails to intersect the placed content fails
+    // closed before any acquire.
     // Explicit `extent` always wins for layer sizing. Huge finite outsets
     // are capped to `GROUP_LAYER_MAX_DIMENSION` and to `fboPool` max dims
     // (when known) per axis, anchored at the content origin so the layer
@@ -1833,6 +1951,7 @@ export function createLayerCompositor(options = {}) {
     // `opts.clipRect` fails closed with RangeError (never silently unclipped).
     let paintBounds = layerRect;
     let clipRectBounds = null;
+    let clipLocalBounds = null;
     {
       let childList;
       try {
@@ -1874,14 +1993,29 @@ export function createLayerCompositor(options = {}) {
         }
       }
       if (clipRectBounds) {
-        const cx0 = Math.max(clipRectBounds.x, rect.x);
-        const cy0 = Math.max(clipRectBounds.y, rect.y);
-        const cx1 = Math.min(clipRectBounds.x + clipRectBounds.width, rect.x + rect.width);
-        const cy1 = Math.min(clipRectBounds.y + clipRectBounds.height, rect.y + rect.height);
-        if (!(cx1 > cx0 && cy1 > cy0)) {
-          throw new RangeError(
-            `beginGroup: clipRect [${clipRectBounds.x}, ${clipRectBounds.y}, ${clipRectBounds.width}, ${clipRectBounds.height}] does not intersect content rect [${rect.x}, ${rect.y}, ${rect.width}, ${rect.height}]`,
-          );
+        const placedContent = transformRectAABB(rect, localMatrix);
+        if (placedContent) {
+          const pcx0 = Math.max(clipRectBounds.x, placedContent.x);
+          const pcy0 = Math.max(clipRectBounds.y, placedContent.y);
+          const pcx1 = Math.min(clipRectBounds.x + clipRectBounds.width, placedContent.x + placedContent.width);
+          const pcy1 = Math.min(clipRectBounds.y + clipRectBounds.height, placedContent.y + placedContent.height);
+          if (!(pcx1 > pcx0 && pcy1 > pcy0)) {
+            throw new RangeError(
+              `beginGroup: clipRect [${clipRectBounds.x}, ${clipRectBounds.y}, ${clipRectBounds.width}, ${clipRectBounds.height}] does not intersect content rect [${rect.x}, ${rect.y}, ${rect.width}, ${rect.height}]`,
+            );
+          }
+        }
+        const invLocal = invertAffine2D(localMatrix);
+        const localClip = invLocal ? transformRectAABB(clipRectBounds, invLocal) : null;
+        if (localClip) {
+          const lx0 = Math.floor(localClip.x);
+          const ly0 = Math.floor(localClip.y);
+          clipLocalBounds = {
+            x: lx0,
+            y: ly0,
+            width: Math.max(1, Math.ceil(localClip.x + localClip.width) - lx0),
+            height: Math.max(1, Math.ceil(localClip.y + localClip.height) - ly0),
+          };
         }
       }
       if (sawSources && !hasExtent && !hasContentOffset) {
@@ -1917,17 +2051,18 @@ export function createLayerCompositor(options = {}) {
           ? { x: wx0, y: wy0, width: wx1 - wx0, height: wy1 - wy0 }
           : { x: rect.x, y: rect.y, width: rect.width, height: rect.height };
 
-        if (clipRectBounds) {
-          const ix0 = Math.max(target.x, clipRectBounds.x);
-          const iy0 = Math.max(target.y, clipRectBounds.y);
-          const ix1 = Math.min(target.x + target.width, clipRectBounds.x + clipRectBounds.width);
-          const iy1 = Math.min(target.y + target.height, clipRectBounds.y + clipRectBounds.height);
+        if (clipLocalBounds) {
+          const ix0 = Math.max(target.x, clipLocalBounds.x);
+          const iy0 = Math.max(target.y, clipLocalBounds.y);
+          const ix1 = Math.min(target.x + target.width, clipLocalBounds.x + clipLocalBounds.width);
+          const iy1 = Math.min(target.y + target.height, clipLocalBounds.y + clipLocalBounds.height);
           target = { x: ix0, y: iy0, width: ix1 - ix0, height: iy1 - iy0 };
         }
         paintBounds = target;
       }
-      const differs = paintBounds.x !== rect.x || paintBounds.y !== rect.y
-        || paintBounds.width !== rect.width || paintBounds.height !== rect.height;
+      const differs = !hasExtent && !hasContentOffset
+        && (paintBounds.x !== rect.x || paintBounds.y !== rect.y
+          || paintBounds.width !== rect.width || paintBounds.height !== rect.height);
       if (differs && paintBounds.width > 0 && paintBounds.height > 0) {
         layerRect = { x: paintBounds.x, y: paintBounds.y, width: paintBounds.width, height: paintBounds.height };
         contentOffsetPx = [rect.x - layerRect.x, rect.y - layerRect.y];
