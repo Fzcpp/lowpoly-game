@@ -450,8 +450,12 @@ function backdropWinningRuleValue(recoveredRules, node, pseudo, viewport) {
     const wanted = pseudo ? pseudo.trim().toLowerCase() : null;
     let winner = null;
     for (const entry of recoveredRules) {
-      if (!entry || typeof entry !== 'object' || typeof entry.selector !== 'string') continue;
-      const selector = entry.selector.trim();
+      if (!entry || typeof entry !== 'object') continue;
+      // Recovered rules carry either the compiled selector string (text path)
+      // or the decoded selector AST whose list `text` keeps the source
+      // selector text (precompiled path); resolve both through one accessor.
+      const selector = ruleSelectorTextOf(entry);
+      if (!selector) continue;
       // Pseudo-element and element selectors live in separate worlds: a rule
       // only wins for the pseudo it names (or for elements when it names none).
       const isPseudoRule = /::?(?:before|after)\s*$/i.test(selector);
@@ -807,8 +811,12 @@ function clipDeclarationFromRecoveredRules(recoveredRules, resolver, node, pseud
     const wanted = pseudo ? pseudo.trim().toLowerCase() : null;
     let winner = null;
     for (const entry of recoveredRules) {
-      if (!entry || typeof entry !== 'object' || typeof entry.selector !== 'string') continue;
-      const selector = entry.selector.trim();
+      if (!entry || typeof entry !== 'object') continue;
+      // Recovered rules carry either the compiled selector string (text path)
+      // or the decoded selector AST whose list `text` keeps the source
+      // selector text (precompiled path); resolve both through one accessor.
+      const selector = ruleSelectorTextOf(entry);
+      if (!selector) continue;
       // Pseudo-element and element selectors live in separate worlds: a rule
       // only wins for the pseudo it names (or for elements when it names none).
       const isPseudoRule = /::?(?:before|after)\s*$/i.test(selector);

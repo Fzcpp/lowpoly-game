@@ -68,7 +68,7 @@ function queryViewportOf(viewport) {
   return { width: viewport.width, height: viewport.height };
 }
 
-function buildAssembly({ html, cssTexts = [], precompiledRules, viewport = VIEWPORT_WIDE }) {
+function buildAssembly({ html, cssTexts = [], precompiledRules, viewport = VIEWPORT_WIDE, composite }) {
   const platform = createFakePlatform({
     gl: createMockGL2({}),
     viewport: { width: viewport.width, height: viewport.height, dpr: viewport.dpr },
@@ -82,8 +82,19 @@ function buildAssembly({ html, cssTexts = [], precompiledRules, viewport = VIEWP
     viewport: { width: viewport.width, height: viewport.height, dpr: viewport.dpr },
   };
   if (precompiledRules !== undefined) options.precompiledRules = precompiledRules;
+  if (composite !== undefined) options.composite = composite;
   const handle = createAir1RuntimeAssembly(options);
   return { handle, doc, platform };
+}
+
+function capturePlans(handle) {
+  const plans = [];
+  const original = handle.renderer.drawPlan;
+  handle.renderer.drawPlan = function captureDrawPlan(input, packed, ctx) {
+    plans.push(input);
+    return original.call(handle.renderer, input, packed, ctx);
+  };
+  return plans;
 }
 
 function resolveRecord(handle, node, viewport) {
@@ -1138,6 +1149,219 @@ test('M1469 assembly decoder accepts tables with diagnostic and bucket flags (co
     assert.equal(cssStats.precompiledDiagnosticsCount, 1, 'diagnostics flag surfaced in css stats');
   } finally {
     handle.dispose();
+  }
+});
+
+// ---- 11. P1 regression: global env.fetch Response-like payloads ----------
+
+test('M1469 R1 P1 regression: precompiledRulesUrl works through global env.fetch Response-like payloads', async () => {
+  const bytes = await bakeCssTextsToPrecompiled(['.x { color: #00ff00; width: 42px; }']);
+  const html = '<html><head><style>.x { color: #ff0000; width: 999px; }</style></head><body><div class="x">x</div></body></html>';
+  const ruleBytes = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+  const envBundle = createFakeEnv({
+    fetch: async (url) => {
+      if (url === RULES_URL) {
+        return {
+          ok: true,
+          status: 200,
+          arrayBuffer: async () => ruleBytes.slice(0),
+          text: async () => '',
+        };
+      }
+      if (url === BOOT_BASE) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () => html,
+        };
+      }
+      return { ok: false, status: 404, text: async () => '', arrayBuffer: async () => new ArrayBuffer(0) };
+    },
+  });
+  // No fetchText/fetchBytes injected: boot's only loader is global env.fetch
+  // returning Response-like objects (the default browser boot path).
+  const boot = createAirGameBoot({
+    env: envBundle.env,
+    baseUrl: BOOT_BASE,
+    shaperWasmBytes: WASM,
+    options: { precompiledRulesUrl: RULES_URL },
+  });
+  try {
+    await boot.init();
+    const node = boot.doc.querySelector('.x');
+    const rec = boot.runtimeHandle.styleResolver.resolveNode(node, { viewport: { width: 640, height: 480 } });
+    assertColorClose(colorOf(rec, STYLE_U32.COLOR_R), [0, 1, 0, 1], 'Response-like APR1 body applies precompiled color');
+    assertClose(readStyleF32(rec, STYLE_U32.WIDTH_V), 42, 'Response-like APR1 body applies precompiled width');
+    const cssStats = boot.runtimeHandle.getStats().css;
+    assert.equal(cssStats.precompiled, true);
+    assert.equal(cssStats.ruleCount, 1);
+    assert.equal(cssStats.sourceCount, 0, 'inline <style> text not compiled on precompiled path');
+  } finally {
+    boot.dispose();
+  }
+
+  // Response-like failure (ok:false / status 404) still fails closed before
+  // the assembly is created.
+  const failingEnv = createFakeEnv({
+    fetch: async (url) => {
+      if (url === BOOT_BASE) return { ok: true, status: 200, text: async () => html };
+      return { ok: false, status: 404, text: async () => '', arrayBuffer: async () => new ArrayBuffer(0) };
+    },
+  });
+  const stub = createStubAssemblyFactory({});
+  const failingBoot = createAirGameBoot({
+    env: failingEnv.env,
+    baseUrl: BOOT_BASE,
+    options: { precompiledRulesUrl: RULES_URL, deps: { createAssembly: stub } },
+  });
+  try {
+    await assert.rejects(
+      failingBoot.init(),
+      (err) => {
+        assert.equal(err.name, 'AirWebBootError');
+        assert.equal(err.code, 'AIR_WEB_BOOT_CSS_LOAD_FAILED');
+        assert.match(err.message, /precompiled rules/);
+        return true;
+      },
+    );
+    assert.equal(stub.instances.length, 0, 'assembly never created when Response-like rules fetch fails');
+  } finally {
+    failingBoot.dispose();
+  }
+});
+
+// ---- 12. P2 regression: clip-path / backdrop recovery parity -------------
+
+test('M1469 R1 P2 regression: precompiled path preserves M915 clip-path recovery on elements and pseudos', async () => {
+  const viewport = { width: 300, height: 200, dpr: 1 };
+  const cases = [
+    {
+      label: 'padding-box inset()',
+      html: '<div class="card"></div>',
+      css: ['.card { width:100px; height:40px; border-width:5px; padding:10px 20px; background:#ff0000; clip-path:padding-box inset(2px); }'],
+      expectType: 'inset',
+      expectRect: { x: 7, y: 7, w: 136, h: 56 },
+      expectClipBox: { x: 5, y: 5, w: 140, h: 60 },
+    },
+    {
+      label: 'xywh()',
+      html: '<div class="card"></div>',
+      css: ['.card { width:100px; height:40px; background:#ff0000; clip-path:xywh(10px 10px 50px 20px); }'],
+      expectType: 'xywh',
+      expectRect: { x: 10, y: 10, w: 50, h: 20 },
+      expectClipBox: { x: 0, y: 0, w: 100, h: 40 },
+    },
+    {
+      label: 'rect()',
+      html: '<div class="card"></div>',
+      css: ['.card { width:100px; height:40px; background:#ff0000; clip-path:rect(5px 95px 35px 15px); }'],
+      expectType: 'rect',
+      expectRect: { x: 15, y: 5, w: 80, h: 30 },
+      expectClipBox: { x: 0, y: 0, w: 100, h: 40 },
+    },
+  ];
+  for (const testCase of cases) {
+    const bytes = await bakeCssTextsToPrecompiled(testCase.css);
+    const baseline = buildAssembly({ html: testCase.html, cssTexts: testCase.css, viewport });
+    const precompiled = buildAssembly({ html: testCase.html, cssTexts: testCase.css, precompiledRules: bytes, viewport });
+    try {
+      assert.equal((await baseline.handle.ready).ok, true, testCase.label);
+      assert.equal((await precompiled.handle.ready).ok, true, testCase.label);
+      const plansA = capturePlans(baseline.handle);
+      const plansB = capturePlans(precompiled.handle);
+      assert.equal(baseline.handle.renderFrame(10).rendered, true, testCase.label);
+      assert.equal(precompiled.handle.renderFrame(10).rendered, true, testCase.label);
+      const itemA = plansA[0].items.find((entry) => entry.role === 'background');
+      const itemB = plansB[0].items.find((entry) => entry.role === 'background');
+      assert.ok(itemA, `${testCase.label}: baseline item`);
+      assert.ok(itemB, `${testCase.label}: precompiled item`);
+      assert.equal(itemB.clipPath && itemB.clipPath.type, testCase.expectType, `${testCase.label}: recovered clipPath type`);
+      assert.deepEqual(itemB.resolvedClipPath.rect, testCase.expectRect, `${testCase.label}: recovered clip rect`);
+      assert.deepEqual(itemB.clipBox, testCase.expectClipBox, `${testCase.label}: recovered clipBox`);
+      assert.deepEqual(itemB.clipPath, itemA.clipPath, `${testCase.label}: clipPath parity`);
+      assert.deepEqual(itemB.resolvedClipPath, itemA.resolvedClipPath, `${testCase.label}: resolvedClipPath parity`);
+      assert.deepEqual(itemB.clipBox, itemA.clipBox, `${testCase.label}: clipBox parity`);
+    } finally {
+      baseline.handle.dispose();
+      precompiled.handle.dispose();
+    }
+  }
+
+  const pseudoCss = [
+    '.card { width: 120px; height: 60px; background: #334455; }',
+    '.card::before { content: ""; display: block; width: 100px; height: 30px; background: #ff0000; clip-path: rect(5px 10px 20px 15px); }',
+  ];
+  const pseudoBytes = await bakeCssTextsToPrecompiled(pseudoCss);
+  const pseudoBaseline = buildAssembly({ html: '<div class="card"></div>', cssTexts: pseudoCss, viewport });
+  const pseudoPrecompiled = buildAssembly({
+    html: '<div class="card"></div>',
+    cssTexts: pseudoCss,
+    precompiledRules: pseudoBytes,
+    viewport,
+  });
+  try {
+    assert.equal((await pseudoBaseline.handle.ready).ok, true);
+    assert.equal((await pseudoPrecompiled.handle.ready).ok, true);
+    const plansA = capturePlans(pseudoBaseline.handle);
+    const plansB = capturePlans(pseudoPrecompiled.handle);
+    assert.equal(pseudoBaseline.handle.renderFrame(10).rendered, true);
+    assert.equal(pseudoPrecompiled.handle.renderFrame(10).rendered, true);
+    const pseudoA = plansA[0].items.find((entry) => entry.pseudo === '::before');
+    const pseudoB = plansB[0].items.find((entry) => entry.pseudo === '::before');
+    assert.ok(pseudoA && pseudoB, 'pseudo ::before items emitted');
+    assert.equal(pseudoB.clipPath.type, 'rect');
+    assert.deepEqual(pseudoB.resolvedClipPath.rect, { x: 15, y: 5, w: 0, h: 15 });
+    assert.deepEqual(pseudoB.clipBox, { x: 0, y: 0, w: 100, h: 30 });
+    assert.deepEqual(pseudoB.clipPath, pseudoA.clipPath, 'pseudo clipPath parity');
+    assert.deepEqual(pseudoB.resolvedClipPath, pseudoA.resolvedClipPath, 'pseudo resolvedClipPath parity');
+    assert.deepEqual(pseudoB.clipBox, pseudoA.clipBox, 'pseudo clipBox parity');
+  } finally {
+    pseudoBaseline.handle.dispose();
+    pseudoPrecompiled.handle.dispose();
+  }
+});
+
+test('M1469 R1 P2 regression: precompiled path preserves M1002 stylesheet backdrop-filter fallback recovery', async () => {
+  const css = ['.screen { backdrop-filter: blur(5px); }'];
+  const bytes = await bakeCssTextsToPrecompiled(css);
+  const html = '<section class="screen" style="width:60px;height:40px;background:#102030"></section>';
+  const noopComposite = { composite() {} };
+  for (const [label, precompiledRules] of [['baseline', undefined], ['precompiled', bytes]]) {
+    const assembly = buildAssembly({ html, cssTexts: css, precompiledRules, viewport: VIEWPORT_WIDE, composite: noopComposite });
+    try {
+      assert.equal((await assembly.handle.ready).ok, true, label);
+      const plans = capturePlans(assembly.handle);
+      assert.equal(assembly.handle.renderFrame(10).rendered, true, label);
+      const initial = plans[0].items.find((entry) => entry.role === 'background');
+      assert.deepEqual(initial.backdropFilter, [{ type: 'blur', value: 5 }], `${label}: happy-path blur`);
+
+      // Delete the resolver side entry and make the missing-entry refresh
+      // throw: only the stylesheet declaration recovery
+      // (backdropWinningRuleValue over recoveredBackdropRules) can surface
+      // the chain at paint time.
+      const resolver = assembly.handle.styleResolver;
+      const el = assembly.doc.querySelector('.screen');
+      resolver._cache.delete(el);
+      const originalResolve = resolver.resolveNode;
+      resolver.resolveNode = () => { throw new Error('refresh unavailable'); };
+      try {
+        assembly.handle.runtime.markRenderOnlyDirty('m1469-r1-p2-backdrop');
+        plans.length = 0;
+        const frame = assembly.handle.runtime.renderFrame(20);
+        assert.equal(frame.rendered, true, label);
+        const recovered = plans[0].items.find((entry) => entry.role === 'background');
+        assert.ok(recovered, `${label}: background item`);
+        assert.deepEqual(
+          recovered.backdropFilter,
+          [{ type: 'blur', value: 5 }],
+          `${label}: stylesheet fallback chain surfaces through recovered rules`,
+        );
+      } finally {
+        resolver.resolveNode = originalResolve;
+      }
+    } finally {
+      assembly.handle.dispose();
+    }
   }
 });
 

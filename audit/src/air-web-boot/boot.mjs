@@ -165,7 +165,8 @@
  * forwarded verbatim to `createAir1RuntimeAssembly` as
  * `assemblyOptions.precompiledRules`. `options.precompiledRulesUrl` fetches
  * the APR1 asset through the boot resource loader before assembly creation and
- * forwards the resulting bytes; the two options are mutually exclusive. An
+ * forwards the resulting bytes (Response-like results from global `env.fetch`
+ * are unwrapped via `arrayBuffer()`); the two options are mutually exclusive. An
  * explicitly requested asset that fails to fetch or yields no bytes fails
  * closed with `AIR_WEB_BOOT_CSS_LOAD_FAILED` (never a silent fallback to
  * compiled CSS text). With neither option the boot path is unchanged (static
@@ -736,6 +737,30 @@ function normalizePrecompiledRulesOption(value) {
   if (ArrayBuffer.isView(value)) return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
   if (Array.isArray(value)) return Uint8Array.from(value, (byte) => Number(byte) & 0xff);
   return null;
+}
+
+function isPrecompiledResponseLike(value) {
+  return isObjectLike(value)
+    && (typeof value.arrayBuffer === 'function' || typeof value.text === 'function');
+}
+
+// `loader.fetchBytes` passes Response-like results through unchanged (global
+// `env.fetch` / native fetch return a Response with `.arrayBuffer()`), while
+// injected `fetchBytes` callers normally return bytes directly. Unwrap
+// Response-like payloads here so both loader shapes resolve to APR1 bytes;
+// failures reject (caller wraps as CSS_LOAD_FAILED) instead of falling back.
+async function resolveFetchedPrecompiledRules(value, url) {
+  let payload = value;
+  if (isPrecompiledResponseLike(payload)) {
+    const status = payload.status;
+    if (payload.ok === false || (typeof status === 'number' && Number.isFinite(status) && status >= 400)) {
+      const detail = status !== undefined && status !== null && status !== '' ? ` (${status})` : '';
+      throw new Error(`request failed${detail} for ${url}`);
+    }
+    if (typeof payload.arrayBuffer !== 'function') return null;
+    payload = await payload.arrayBuffer();
+  }
+  return normalizePrecompiledRulesOption(payload);
 }
 
 function validateFactoryInput(input) {
@@ -6997,7 +7022,17 @@ export function createAirGameBoot(input = {}) {
         );
       }
       checkDisposed('precompiled-rules');
-      resolvedPrecompiledRules = normalizePrecompiledRulesOption(fetched);
+      try {
+        resolvedPrecompiledRules = await resolveFetchedPrecompiledRules(fetched, rulesUrl);
+      } catch (err) {
+        if (isAirWebBootError(err)) throw err;
+        throw airWebBootError(
+          CODES.CSS_LOAD_FAILED,
+          `air-web-boot: failed to load precompiled rules from ${rulesUrl}: ${errorMessage(err)}`,
+          { url: rulesUrl, cause: err },
+        );
+      }
+      checkDisposed('precompiled-rules');
       if (resolvedPrecompiledRules === null) {
         throw airWebBootError(
           CODES.CSS_LOAD_FAILED,
