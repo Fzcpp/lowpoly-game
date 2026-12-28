@@ -6,7 +6,7 @@ import {
   encodeAirHeader,
   encodeDirEntry,
 } from '../air-contracts/abi.mjs';
-import { airError, AIR_ERROR_CODES, AirFormatError } from './errors.mjs';
+import { airError, AIR_ERROR_CODES, AirFormatError, isValueTrapError, messageReadThrows, plainDetailText } from './errors.mjs';
 import { toByteView } from './strings.mjs';
 import { encodeSection } from './sections.mjs';
 
@@ -104,8 +104,33 @@ function materializeBytes(source, label) {
   return { bytes: copy, byteLength: copy.byteLength };
 }
 
-function rethrowAirError(err, fallbackCode, wrapLabel, fallbackDetail) {
+function rethrowAirError(err, fallbackCode, wrapLabel, fallbackDetail, opts) {
+  const bytesPath = !!(opts && opts.bytesPath);
+  // Hostile traps / value-trap-marked errors and genuine codeless
+  // AirFormatErrors thrown from inside a section value or meta become
+  // BAD_VALUE here; a genuine protocol code (BAD_JSON, BAD_UTF8,
+  // UNKNOWN_KIND, ...) and container-boundary BAD_INPUT pass through.
+  if (isValueTrapError(err)) {
+    const detail = safeMessage(err, fallbackDetail);
+    throw airError(AIR_ERROR_CODES.BAD_VALUE, `${wrapLabel}: ${detail}`);
+  }
+  if (messageReadThrows(err)) {
+    throw airError(AIR_ERROR_CODES.BAD_VALUE, `${wrapLabel}: ${safeMessage(err, fallbackDetail)}`);
+  }
   if (isAirFormatError(err) && ensureAirErrorCode(err)) {
+    const code = readProp(err, 'code');
+    if (code === AIR_ERROR_CODES.BAD_INPUT && bytesPath && opts && opts.proxyBytes) {
+      const detail = plainDetailText(err) || safeMessage(err, fallbackDetail);
+      throw airError(AIR_ERROR_CODES.BAD_VALUE, `${wrapLabel}: ${detail}`);
+    }
+    if (code === AIR_ERROR_CODES.BAD_INPUT && !bytesPath) {
+      // A BAD_INPUT raised inside a section value/meta means the value's
+      // contents are bad (element traps, hostile traps), not the package
+      // container: upgrade to BAD_VALUE. On the raw-bytes path BAD_INPUT is
+      // the documented mistyped-bytes code and passes through.
+      const detail = plainDetailText(err) || safeMessage(err, fallbackDetail);
+      throw airError(AIR_ERROR_CODES.BAD_VALUE, `${wrapLabel}: ${detail}`);
+    }
     throw err;
   }
   const detail = safeMessage(err, fallbackDetail);
@@ -124,6 +149,31 @@ function readSectionField(section, key, index) {
     return section[key];
   } catch {
     throw airError(AIR_ERROR_CODES.BAD_INPUT, `sections[${index}].${key} must be readable`);
+  }
+}
+
+function isProxyLike(value) {
+  // A Proxy wrapping a genuine typed-array view fails the intrinsic view
+  // test (ArrayBuffer.isView is false) because the slots live on the
+  // target, not the proxy. Reading the intrinsic %TypedArray% buffer
+  // accessor on such a proxy forwards the get trap yet still throws the
+  // incompatible-receiver TypeError naming the target's tag, whereas a
+  // plain object simply has no buffer (undefined). That TypeError shape
+  // is the discriminator between a proxy-wrapped view (BAD_VALUE on the
+  // package bytes path) and a mistyped plain value (BAD_INPUT).
+  try {
+    if (value === null || (typeof value !== 'object' && typeof value !== 'function')) return false;
+    if (ArrayBuffer.isView(value)) return false;
+    try {
+      void value.buffer;
+      return false;
+    } catch (e) {
+      let msg = '';
+      try { msg = e && e.message; } catch { return false; }
+      return typeof msg === 'string' && msg.includes('incompatible receiver');
+    }
+  } catch {
+    return false;
   }
 }
 
@@ -181,14 +231,17 @@ function sectionEntriesFromInput(input) {
         const kind = readSectionField(s, 'kind', i);
         let bytes;
         let byteLength;
+        let proxyBytes = false;
         try {
-          const view = toByteView(readSectionField(s, 'bytes', i), `sections[${i}].bytes`);
+          const bytesSource = readSectionField(s, 'bytes', i);
+          proxyBytes = isProxyLike(bytesSource);
+          const view = toByteView(bytesSource, `sections[${i}].bytes`);
           const snapshotted = view.slice();
           const materialized = materializeBytes(snapshotted, `sections[${i}].bytes`);
           bytes = materialized.bytes;
           byteLength = materialized.byteLength;
         } catch (err) {
-          rethrowAirError(err, AIR_ERROR_CODES.BAD_VALUE, `sections[${i}].bytes must be a readable byte view`, 'unreadable section bytes');
+          rethrowAirError(err, AIR_ERROR_CODES.BAD_VALUE, `sections[${i}].bytes must be a readable byte view`, 'unreadable section bytes', { bytesPath: true, proxyBytes });
         }
         const itemCountRaw = readSectionField(s, 'itemCount', i);
         const auxRaw = readSectionField(s, 'aux', i);
@@ -254,7 +307,7 @@ export function encodeAirPackage(input) {
       bytes = materialized.bytes;
       if (byteLength === undefined) byteLength = materialized.byteLength;
     } catch (err) {
-      rethrowAirError(err, AIR_ERROR_CODES.BAD_VALUE, `sections[${i}].bytes must be a readable byte view`, 'unreadable section bytes');
+      rethrowAirError(err, AIR_ERROR_CODES.BAD_VALUE, `sections[${i}].bytes must be a readable byte view`, 'unreadable section bytes', { bytesPath: true });
     }
     e.bytes = bytes;
     e.byteLength = byteLength;
