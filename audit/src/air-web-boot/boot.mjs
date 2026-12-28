@@ -7897,9 +7897,7 @@ export function createAirGameBoot(input = {}) {
       timing: buildTimingSummary(null),
       errors: boot.errors.slice(),
       teardownErrors: teardownErrors.slice(),
-      documentSync: boot.documentSync && typeof boot.documentSync.getStats === 'function'
-        ? safeCall(() => boot.documentSync.getStats(), null)
-        : null,
+      documentSync: null,
       screenCanvas: boot.screenCanvasSize ? { ...boot.screenCanvasSize } : null,
       modeSwitches: stats.modeSwitches,
       initialLayout: initialLayoutInfo ? { ...initialLayoutInfo } : null,

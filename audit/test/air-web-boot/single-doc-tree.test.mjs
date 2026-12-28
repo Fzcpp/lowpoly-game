@@ -553,6 +553,50 @@ test('single-doc detached geometry: removing a node drops its layout box and re-
 });
 
 // ---------------------------------------------------------------------------
+// Boot init timing: early game-script getComputedStyle (before assembly step)
+// ---------------------------------------------------------------------------
+
+test('single-doc boot timing: getComputedStyle inside an init-time game script sees the <style> cascade before the assembly exists', async () => {
+  const css = '#s { display: flex; width: 50px; height: 30px; color: rgb(10, 20, 30); }';
+  const seen = [];
+  const { boot } = await createRealBoot(css, '<div id="s">probe</div><script>probe</script>', {
+    run(record) {
+      const win = record.win;
+      const el = win.document.getElementById('s');
+      const cs = win.getComputedStyle(el);
+      seen.push({
+        display: cs.display,
+        width: cs.width,
+        height: cs.height,
+        color: cs.color,
+        colorProp: cs.getPropertyValue('color'),
+      });
+    },
+  });
+  try {
+    assert.equal(seen.length, 1, 'game script ran during init (before the assembly is created)');
+    assert.deepEqual(seen[0], {
+      display: 'flex',
+      width: '50px',
+      height: '30px',
+      color: 'rgb(10, 20, 30)',
+      colorProp: 'rgb(10, 20, 30)',
+    });
+
+    // After init the same live node resolves through the shared assembly resolver.
+    const el = boot.doc.getElementById('s');
+    const after = boot.window.getComputedStyle(el);
+    assert.equal(after.display, 'flex');
+    assert.equal(after.width, '50px');
+    assert.equal(after.height, '30px');
+    assert.equal(after.color, 'rgb(10, 20, 30)');
+    assert.equal(boot.runtimeHandle.doc, boot.doc, 'single tree throughout init and steady state');
+  } finally {
+    boot.dispose();
+  }
+});
+
+// ---------------------------------------------------------------------------
 // (8) Hover / pseudo state via _pseudo on the same tree
 // ---------------------------------------------------------------------------
 

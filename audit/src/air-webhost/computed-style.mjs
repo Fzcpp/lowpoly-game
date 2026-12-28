@@ -1727,7 +1727,8 @@ export function createComputedStyleService(options = {}) {
   let borrowedResolver = options.resolver && typeof options.resolver === 'object' ? options.resolver : null;
   const getResolverFn = typeof options.getResolver === 'function' ? options.getResolver : null;
   const flushStylesIfDirtyFn = typeof options.flushStylesIfDirty === 'function' ? options.flushStylesIfDirty : null;
-  let detachedResolver = null;
+  let manualResolver = null;
+  let preAttachResolver = null;
   let hasDetached = false;
 
   // Lazy borrowed resolver (M991): boot owns the assembly resolver only after
@@ -1735,14 +1736,14 @@ export function createComputedStyleService(options = {}) {
   // supplied through `options.getResolver()` is adopted on first use and
   // re-checked whenever its identity changes. The service never builds or
   // replaces a rule set: it resolves on the single shared document through
-  // that one resolver.
+  // that one resolver. A manually attached resolver (`attachResolver`) wins
+  // over the supplier until `detachResolver` restores the pre-attach one.
   function pollBorrowedResolver() {
+    if (manualResolver) return manualResolver;
     if (!getResolverFn) return borrowedResolver;
     try {
       const supplied = getResolverFn();
       if (supplied && typeof supplied === 'object' && supplied !== borrowedResolver) {
-        detachedResolver = null;
-        hasDetached = false;
         borrowedResolver = supplied;
       }
     } catch {
@@ -2099,19 +2100,21 @@ export function createComputedStyleService(options = {}) {
   function attachResolver(resolver, mapper) {
     void mapper;
     if (!resolver || typeof resolver !== 'object') return false;
-    detachedResolver = borrowedResolver;
+    preAttachResolver = borrowedResolver;
     hasDetached = true;
+    manualResolver = resolver;
     borrowedResolver = resolver;
     return true;
   }
 
   function detachResolver() {
+    manualResolver = null;
     if (!hasDetached) {
       borrowedResolver = null;
       return;
     }
-    borrowedResolver = detachedResolver;
-    detachedResolver = null;
+    borrowedResolver = preAttachResolver;
+    preAttachResolver = null;
     hasDetached = false;
   }
 
@@ -2120,7 +2123,8 @@ export function createComputedStyleService(options = {}) {
   }
 
   function dispose() {
-    detachedResolver = null;
+    manualResolver = null;
+    preAttachResolver = null;
     hasDetached = false;
   }
 
