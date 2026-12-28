@@ -53,7 +53,7 @@ import {
   computeBackdropBlurRegion,
   createBackdropBlurPass,
 } from '../../src/air-composite/backdrop-blur-pass.mjs';
-import { computeBackdropMaskCoverage } from '../../src/air-composite/blur.mjs';
+import { computeBackdropRoundedRectCoverage } from '../../src/air-composite/blur.mjs';
 import { buildFilterState } from '../../src/air-composite/filters.mjs';
 import { createFboPool } from '../../src/air-composite/fbo-pool.mjs';
 import { createCanvasTexturePresenter } from '../../src/air-canvas-host/texture-presenter.mjs';
@@ -600,7 +600,7 @@ test('M1492 inner border radii shave horizontal by left/right width and vertical
 // (6) radiusY consumers: backdrop blur mask, element filter mask, presenter
 // ---------------------------------------------------------------------------
 
-test('M1492 backdrop-blur pass routes elliptical radiusY into blur.mjs inset mask verticalRadii', () => {
+test('M1492 backdrop-blur pass routes elliptical radiusY into native verticalRadii / shapeRect (u_radiusY)', () => {
   const item = {
     kind: RENDER_KIND.BACKDROP_BLUR,
     role: 'backdrop-blur',
@@ -614,34 +614,40 @@ test('M1492 backdrop-blur pass routes elliptical radiusY into blur.mjs inset mas
     clipRect: null,
   };
   const geo = computeBackdropBlurRegion(item, { viewport: [0, 0, 400, 300] });
-  assert.equal(geo.maskType, 'inset');
-  assert.ok(geo.mask && geo.mask.round, 'elliptical radiusY synthesizes an inset mask');
-  assert.equal(geo.mask.round.radii.length, 4);
-  assert.deepEqual(geo.verticalRadii, [10, 10, 10, 10]);
-  assert.deepEqual(geo.mask.round.verticalRadii, [10, 10, 10, 10], 'vertical radii reach mask.round.verticalRadii in TRBL order');
-  assert.deepEqual(Array.from(geo.mask.round.radii), Array.from(geo.radii));
+  assert.equal(geo.mask, null, 'plain elliptical border-radius stays on the rounded-rect mask path');
+  assert.equal(geo.maskType, 'rounded-rect');
+  assert.deepEqual(geo.radii, [60, 60, 60, 60], 'horizontal rx normalized against width (<= w/2)');
+  assert.deepEqual(geo.verticalRadii, [10, 10, 10, 10], 'vertical ry from item.radiusY normalized against height');
+  assert.deepEqual(geo.shapeRect, [10, 10, 200, 80], 'SDF evaluated over unclipped scaled bounds');
 
-  // The synthesized mask draws an ellipse: a point on the rx=60/ry=10 ellipse
-  // corner boundary is ~half covered, outside/inside scale as expected.
-  const rx = geo.mask.round.radii[0];
-  const ry = geo.mask.round.verticalRadii[0];
-  const cx = geo.mask.rect[0] + rx;
-  const cy = geo.mask.rect[1] + ry;
+  // Native M1489 rounded-box SDF (u_shapeRect/u_radius/u_radiusY): a point on
+  // the TL rx=60/ry=10 ellipse boundary is half covered, outside/inside scale.
+  const [sx, sy] = geo.shapeRect;
+  const rx = geo.radii[0];
+  const ry = geo.verticalRadii[0];
+  const cx = sx + rx;
+  const cy = sy + ry;
   const theta = 0.8;
-  const boundary = computeBackdropMaskCoverage(geo.mask, cx - rx * Math.cos(theta), cy - ry * Math.sin(theta));
-  const outside = computeBackdropMaskCoverage(geo.mask, cx - 1.2 * rx * Math.cos(theta), cy - 1.2 * ry * Math.sin(theta));
-  const inside = computeBackdropMaskCoverage(geo.mask, cx - 0.8 * rx * Math.cos(theta), cy - 0.8 * ry * Math.sin(theta));
+  const cov = (scale) => computeBackdropRoundedRectCoverage(
+    geo.shapeRect,
+    geo.radii,
+    cx - scale * rx * Math.cos(theta),
+    cy - scale * ry * Math.sin(theta),
+    { verticalRadii: geo.verticalRadii },
+  );
+  const boundary = cov(1);
   assert.ok(boundary > 0.4 && boundary < 0.6, `ellipse boundary coverage ${boundary} stays near AA midpoint`);
-  assert.equal(outside, 0);
-  assert.equal(inside, 1);
+  assert.equal(cov(1.2), 0);
+  assert.equal(cov(0.8), 1);
 
-  // Legacy circular item (no radiusY) keeps the rounded-rect u_radius route.
+  // Legacy circular item (no radiusY) keeps verticalRadii mirrored to radii.
   const circleGeo = computeBackdropBlurRegion({ ...item, radiusY: undefined }, { viewport: [0, 0, 400, 300] });
   assert.equal(circleGeo.mask, null);
   assert.equal(circleGeo.maskType, 'rounded-rect');
-  assert.equal(Object.prototype.hasOwnProperty.call(circleGeo, 'verticalRadii'), false);
+  assert.deepEqual(circleGeo.radii, [40, 40, 40, 40], 'circular radius keeps min(w,h)/2 clamp');
+  assert.deepEqual(circleGeo.verticalRadii, circleGeo.radii, 'circular vertical quad mirrors horizontal');
 
-  // Pass-level: custom blur executor receives the mask with round.verticalRadii.
+  // Pass-level: custom blur executor receives top-level verticalRadii + shapeRect.
   const env = createCompositeMockGL({ defaultViewportWidth: 320, defaultViewportHeight: 240 });
   const pool = createFboPool({ gl: env.gl, maxWidth: 1024, maxHeight: 1024 });
   let captured = null;
@@ -656,9 +662,22 @@ test('M1492 backdrop-blur pass routes elliptical radiusY into blur.mjs inset mas
   const res = pass.apply({ items: [item] }, { viewport: { width: 400, height: 300, dpr: 1 } });
   assert.equal(res.ok, true);
   assert.equal(res.appliedCount, 1);
-  assert.ok(captured && captured.mask && captured.mask.round, 'executor received inset mask');
-  assert.equal(captured.maskType, 'inset');
-  assert.deepEqual(captured.mask.round.verticalRadii, [10, 10, 10, 10]);
+  assert.deepEqual(captured.radii, [60, 60, 60, 60]);
+  assert.deepEqual(captured.verticalRadii, [10, 10, 10, 10], 'blur executor receives vertical radii quad');
+  assert.deepEqual(captured.shapeRect, [10, 10, 200, 80]);
+  assert.equal(captured.mask, null);
+  assert.deepEqual(env.errors, []);
+
+  // Default blur.mjs executor uploads the vertical quad to the composite shader.
+  const defaultPass = createBackdropBlurPass({ gl: env.gl, fboPool: pool });
+  const defaultRes = defaultPass.apply({ items: [item] }, { viewport: { width: 400, height: 300, dpr: 1 } });
+  assert.equal(defaultRes.ok, true);
+  const backdropDraws = env.state.drawHistory.filter((d) => d.uniforms && d.uniforms.u_radiusY !== undefined);
+  assert.ok(backdropDraws.length >= 1, 'default pass uploaded u_radiusY');
+  const backdropDraw = backdropDraws[backdropDraws.length - 1];
+  assert.deepEqual(Array.from(backdropDraw.uniforms.u_radius), [60, 60, 60, 60]);
+  assert.deepEqual(Array.from(backdropDraw.uniforms.u_radiusY), [10, 10, 10, 10]);
+  assert.deepEqual(Array.from(backdropDraw.uniforms.u_shapeRect), [10, 10, 200, 80]);
   assert.deepEqual(env.errors, []);
 });
 
