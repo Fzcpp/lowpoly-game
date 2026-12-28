@@ -3202,21 +3202,22 @@ export function createFragmentPipeline(options = {}) {
 
     const pinned = circuitIsPinned(host);
     noteHostAttrNamesFromHtml(host, [strHtml]);
-    let desc;
-    try {
-      desc = describeInnerHTMLInput(html, wOpts.slotData, wOpts);
-    } catch (err) {
-      // Describe-stage failure (e.g. a hostile writeOptions.slotData getter):
-      // later stages of this run are skipped. Degrade to honest L3 so the
-      // counted write is accounted by an execution bucket instead of
-      // stranding totalWrites; if even L3 cannot run, account suppressed.
-      if (commitQueue.hasPending(hostId)) supersedePendingQueueForHost(host, 'describe-error-immediate');
-      const msg = 'describe-error:' + (err && err.message ? String(err.message) : String(err));
+
+    // Any failure after totalWrites is bumped must be accounted exactly once
+    // (execution bucket or suppressed) so the ledger identity keeps holding
+    // and the next run is not poisoned. runStagesDegradedToL3 degrades the
+    // aborted run to an honest L3 execution; if even L3 cannot run it
+    // accounts the write as suppressed and returns an l3 decision.
+    const runStagesDegradedToL3 = (err, stageLabel) => {
+      if (commitQueue.hasPending(hostId)) supersedePendingQueueForHost(host, `${stageLabel}-immediate`);
+      const detail = err && err.message ? String(err.message) : String(err);
+      const msg = `${stageLabel}-error:${detail}`;
       try {
         const d = runL3Path(host, strHtml, wOpts, {
           reason: msg,
-          reasonCode: FALLBACK_REASON_CODES.BRIDGE_REJECT,
-          extraReasons: ['describe-stage-fell-back-l3'],
+          reasonCode: pinned ? FALLBACK_REASON_CODES.CIRCUIT_OPEN : FALLBACK_REASON_CODES.BRIDGE_REJECT,
+          pinned: pinned === true,
+          extraReasons: [`${stageLabel}-stage-fell-back-l3`],
         });
         host.lastRequestedHtml = strHtml;
         return d;
@@ -3226,20 +3227,37 @@ export function createFragmentPipeline(options = {}) {
         host.lastRequestedHtml = strHtml;
         return finishDecision(host, {
           route: 'l3',
-          reasons: [msg, 'describe-error-unrecoverable'],
+          reasons: [msg, `${stageLabel}-error-unrecoverable`],
           slotDetails: [],
           noop: false,
           action: 'fallback-l3',
           error: msg,
+          pinnedWrite: pinned === true,
           domWriteCount: 0,
           kernelStepCalls: 0,
         }, host._decisionPlanStart);
       }
+    };
+
+    let desc;
+    try {
+      desc = describeInnerHTMLInput(html, wOpts.slotData, wOpts);
+    } catch (err) {
+      // Describe-stage failure (e.g. a hostile writeOptions.slotData getter):
+      // later stages of this run are skipped.
+      return runStagesDegradedToL3(err, 'describe');
     }
 
-    const isCoalesced = wOpts.coalesce !== undefined
-      ? wOpts.coalesce === true
-      : (wOpts.immediate === true ? false : (options.coalesce === true || options.deferCommit === true));
+    let isCoalesced;
+    try {
+      isCoalesced = wOpts.coalesce !== undefined
+        ? wOpts.coalesce === true
+        : (wOpts.immediate === true ? false : (options.coalesce === true || options.deferCommit === true));
+    } catch (err) {
+      // Hostile coalesce/immediate getter: read before any branch executes,
+      // so the whole run degrades to immediate honest L3.
+      return runStagesDegradedToL3(err, 'options');
+    }
 
     if (pinned) {
       if (commitQueue.hasPending(hostId)) supersedePendingQueueForHost(host, 'pinned-immediate');
@@ -3256,7 +3274,42 @@ export function createFragmentPipeline(options = {}) {
 
     if (desc.handled === true && (desc.kind === 'textOnly' || desc.kind === 'emptyClear')) {
       if (commitQueue.hasPending(hostId)) supersedePendingQueueForHost(host, 'fast-path-supersedes-pending');
-      const d = executeTextFastPath(host, desc, strHtml, wOpts);
+      let d;
+      try {
+        d = executeTextFastPath(host, desc, strHtml, wOpts);
+      } catch (err) {
+        // Fast-path executor failure (e.g. a WeakMap custom adapter whose
+        // setText/removeChild throws mid-executor): later stages of this run
+        // are skipped and the write degrades to honest L3, which converges
+        // the (possibly partially mutated) DOM to the requested text. The
+        // counted write is accounted by an execution bucket instead of
+        // stranding totalWrites; if even L3 cannot run, account suppressed.
+        const msg = 'fast-path-error:' + (err && err.message ? String(err.message) : String(err));
+        try {
+          const l3 = runL3Path(host, strHtml, wOpts, {
+            reason: msg,
+            reasonCode: FALLBACK_REASON_CODES.BRIDGE_REJECT,
+            extraReasons: ['fast-path-fell-back-l3'],
+          });
+          host.lastRequestedHtml = strHtml;
+          return l3;
+        } catch {
+          bump(host, 'coalescedSuppressedCount', 1);
+          bump(host, 'coalescedSupersededCount', 1);
+          host.lastRequestedHtml = strHtml;
+          return finishDecision(host, {
+            route: 'l3',
+            reasons: [msg, 'fast-path-unrecoverable'],
+            slotDetails: [],
+            noop: false,
+            action: 'fallback-l3',
+            fastPath: true,
+            error: msg,
+            domWriteCount: 0,
+            kernelStepCalls: 0,
+          }, host._decisionPlanStart);
+        }
+      }
       host.lastRequestedHtml = strHtml;
       return patchDecision(host, d, { lastCommittedHtml: host.lastCommittedHtml });
     }

@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { createFragmentPipeline } from '../../src/fragment-pipeline/pipeline.mjs';
 import { createDomAdapter } from '../../src/fragment-pipeline/dom-adapter.mjs';
 import { planReconcile as defaultPlan } from '../../src/reconcile/reconcile.mjs';
-import { createTestDom, assertDomMatchesHtml } from './helpers.mjs';
+import { createTestDom, assertDomMatchesHtml, createWeakMapAttrAdapter } from './helpers.mjs';
 
 // M1325 stage-order / once-only / duplicate-registration contract for
 // src/fragment-pipeline/pipeline.mjs. The pipeline runs a fixed stage chain
@@ -66,7 +66,10 @@ test('ORDER-1: immediate patch-slots write classifies and executes exactly once,
   assert.equal(st.slotPatchL2TextCount, 1, 'slot patch executed exactly once');
   assert.equal(st.totalWrites, 1);
   assertDomMatchesHtml(dom, root, '<div class="c1"><span>v1</span></div>');
-  void planCalls;
+  // The direct patch-slots path classifies without the keyed planner:
+  // planReconcile must run at most once per immediate write (0 here), and the
+  // slot-patch executor stage above ran exactly once.
+  assert.ok(planCalls <= 1, `planReconcile ran ${planCalls} times for one immediate write (must be <= 1)`);
 });
 
 test('ORDER-2: coalesced flush commits exactly once per batch; repeated flush is a no-op', () => {
@@ -140,6 +143,7 @@ test('ERROR-1: throwing executor on immediate write prevents later stages, accou
   assert.equal(st1.totalWrites, 1);
   assert.equal(st1.l3FallbackCount, 1, 'aborted write accounted exactly once by the L3 execution bucket');
   assert.equal(st1.executionBucketSum, 1, 'no execution bucket double-counts the aborted write');
+  assertDomMatchesHtml(dom, root, '<div>b</div>');
 
   failSetText = false;
   const d2 = pipe.writeHtml('h', '<div>c</div>');
@@ -163,6 +167,7 @@ test('ERROR-2: hostile writeOptions (throwing slotData getter) prevents later st
   const st1 = assertHostLedger(pipe, 'h', 'ERROR-2 after hostile options');
   assert.equal(st1.totalWrites, 1);
   assert.equal(st1.l3FallbackCount, 1, 'describe-stage failure accounted once by L3');
+  assertDomMatchesHtml(dom, root, '<div>b</div>');
 
   const d2 = pipe.writeHtml('h', '<div>c</div>');
   assert.equal(d2.route, 'slot-l2-text', 'host usable immediately after the hostile call');
@@ -250,6 +255,148 @@ test('DUP-1: duplicate host registration replaces once; stale pending writes nev
   assertDomMatchesHtml(dom, root2, '<div>10</div>');
   assertHostLedger(pipe, 'h', 'DUP-1 new host');
   assert.equal(pipe.getGlobalStats().ledgerBalanced, true);
+});
+
+test('ERROR-5: WeakMap fast-path executor failures degrade to honest L3 and keep the ledger balanced', () => {
+  // textOnly: custom-adapter executeCustomAdapterTextFastPath calls setText.
+  {
+    const adapter = createWeakMapAttrAdapter();
+    let failSetText = true;
+    const origSetText = adapter.setText.bind(adapter);
+    adapter.setText = (node, value) => {
+      if (failSetText) throw new Error('weak-setText-boom');
+      return origSetText(node, value);
+    };
+    const pipe = createFragmentPipeline({ domAdapter: adapter });
+    const root = adapter.createElement('div');
+    pipe.registerFragmentHost('h', { rootNode: root, htmlInitial: 'init' });
+
+    const d = pipe.writeHtml('h', 'next');
+    assert.equal(d.route, 'l3', 'fast-path executor failure degrades to honest L3');
+    const st1 = assertHostLedger(pipe, 'h', 'ERROR-5 textOnly after failure');
+    assert.equal(st1.totalWrites, 1);
+    assert.equal(st1.l3FallbackCount, 1, 'aborted fast-path write accounted exactly once by L3');
+    assert.equal(adapter.getText(root), 'next', 'DOM converges to target after L3 degrade');
+
+    failSetText = false;
+    const d2 = pipe.writeHtml('h', 'again');
+    assert.notEqual(d2.route, 'l3', 'next run after fast-path failure executes normally');
+    assert.equal(adapter.getText(root), 'again');
+    assertHostLedger(pipe, 'h', 'ERROR-5 textOnly after recovery');
+  }
+
+  // emptyClear: multiple children -> removeChild loop; throw on the first child.
+  {
+    const adapter = createWeakMapAttrAdapter();
+    let failRemoveChild = true;
+    const origRemoveChild = adapter.removeChild.bind(adapter);
+    adapter.removeChild = (parent, child) => {
+      if (failRemoveChild) throw new Error('weak-removeChild-boom');
+      return origRemoveChild(parent, child);
+    };
+    const pipe = createFragmentPipeline({ domAdapter: adapter });
+    const root = adapter.createElement('div');
+    pipe.registerFragmentHost('h', { rootNode: root, htmlInitial: 'a' });
+    // Give the root two children so emptyClear must go through removeChild.
+    const extra = adapter.createTextNode('b');
+    adapter.insertBefore(root, extra, null);
+    assert.equal(adapter.getText(root), 'ab');
+
+    const d = pipe.writeHtml('h', '');
+    assert.equal(d.route, 'l3', 'emptyClear executor failure degrades to honest L3');
+    const st1 = assertHostLedger(pipe, 'h', 'ERROR-5 emptyClear after failure');
+    assert.equal(st1.totalWrites, 1);
+    // The WeakMap setInnerHTML fallback goes through the throwing removeChild
+    // too, so the L3 degrade is itself unrecoverable and the write is
+    // accounted exactly once in the suppressed bucket instead of L3.
+    assert.ok(st1.l3FallbackCount + st1.coalescedSuppressedCount >= 1, 'aborted emptyClear write accounted once (L3 or suppressed)');
+    assert.equal(st1.executionBucketSum + st1.coalescedSuppressedCount, st1.totalWrites, 'aborted write accounted exactly once');
+    // The adapter refuses every removal while the flag is on, so the DOM
+    // cannot converge yet; the fail flag is restored before the next write.
+    assert.equal(adapter.getText(root), 'ab', 'DOM unchanged while adapter refuses removals');
+
+    failRemoveChild = false;
+    pipe.writeHtml('h', 'filled');
+    assert.equal(adapter.getText(root), 'filled');
+    assertHostLedger(pipe, 'h', 'ERROR-5 emptyClear after recovery');
+  }
+});
+
+test('ERROR-6: hostile writeOptions getters read after describe (coalesce/immediate/slotName) do not strand totalWrites', () => {
+  const cases = [
+    {
+      label: 'coalesce getter',
+      field: 'coalesce',
+      html: '<div>b</div>',
+      // A coalesce getter that throws must degrade to immediate honest L3;
+      // the write must never be left pending in the queue.
+      following: '<div>c</div>',
+    },
+    {
+      label: 'immediate getter',
+      field: 'immediate',
+      html: '<div>b</div>',
+      following: '<div>c</div>',
+    },
+    {
+      label: 'slotName getter',
+      field: 'slotName',
+      // textOnly html so slotName is read on the fast-path branch.
+      html: 'b',
+      following: 'c',
+    },
+  ];
+  for (const c of cases) {
+    const dom = createTestDom();
+    const pipe = createFragmentPipeline({ domAdapter: dom });
+    const root = registerSimple(pipe, dom, 'h', '<div>a</div>');
+
+    const hostile = {};
+    Object.defineProperty(hostile, c.field, { get() { throw new Error(`${c.field}-boom`); } });
+
+    const d = pipe.writeHtml('h', c.html, hostile);
+    assert.equal(d.route, 'l3', `${c.label}: hostile read degrades to honest L3`);
+    const st1 = assertHostLedger(pipe, 'h', `ERROR-6 ${c.label} after hostile call`);
+    assert.equal(st1.totalWrites, 1);
+    assert.equal(st1.l3FallbackCount, 1, `${c.label}: aborted write accounted exactly once by L3`);
+    assert.equal(pipe.commitQueue.hasPending('h'), false, `${c.label}: nothing left pending after degrade`);
+    assertDomMatchesHtml(dom, root, c.html);
+
+    const d2 = pipe.writeHtml('h', c.following);
+    assert.notEqual(d2.route, 'l3', `${c.label}: host usable immediately after the hostile call`);
+    assertDomMatchesHtml(dom, root, c.following);
+    assertHostLedger(pipe, 'h', `ERROR-6 ${c.label} after recovery`);
+  }
+});
+
+test('ERROR-7: describe-stage failure on an already-pinned host stays a pinned write', () => {
+  const dom = createTestDom();
+  const pipe = createFragmentPipeline({ domAdapter: dom });
+  const root = registerSimple(pipe, dom, 'h', '<div>a</div>');
+
+  // Pin the host circuit with repeated honest L3 fallbacks (unknown skeletons).
+  for (let i = 0; i < 6; i += 1) {
+    pipe.writeHtml('h', `<table><tbody><tr><td>${i}</td></tr></tbody></table>`);
+  }
+  assert.equal(pipe.getHostState('h').pinned, true, 'host circuit pinned');
+  const before = pipe.getHostStats('h');
+  assert.equal(before.pinnedFallbackCount, 0);
+
+  const hostile = {};
+  Object.defineProperty(hostile, 'slotData', { get() { throw new Error('slotData-boom'); } });
+  const d = pipe.writeHtml('h', '<div>b</div>', hostile);
+  assert.equal(d.route, 'l3');
+  assert.equal(d.pinnedWrite, true, 'pinned host describe failure keeps pinnedWrite=true');
+  const after = pipe.getHostStats('h');
+  assertHostLedger(pipe, 'h', 'ERROR-7 after pinned describe failure');
+  assert.equal(after.pinnedFallbackCount, before.pinnedFallbackCount + 1, 'pinned fallback bucket accounts the write');
+  assert.equal(after.l3FallbackCount, before.l3FallbackCount + 1);
+  assert.equal(after.circuitOpenCount, before.circuitOpenCount, 'circuitRecordL3 must not re-fire for an already-pinned write');
+  assertDomMatchesHtml(dom, root, '<div>b</div>');
+
+  pipe.writeHtml('h', '<div>c</div>');
+  assertDomMatchesHtml(dom, root, '<div>c</div>');
+  assertHostLedger(pipe, 'h', 'ERROR-7 after recovery');
 });
 
 test('DUP-2: duplicate slot identity in one host spec resolves to one slot patched exactly once', () => {
