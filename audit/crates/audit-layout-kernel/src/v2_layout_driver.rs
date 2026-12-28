@@ -334,6 +334,16 @@ impl V2StyleTableCache {
         self.decode_count
     }
 
+    /// 当前已同步的各 style_id 内容代次（与输入 `style_gens` 对齐）。
+    pub(crate) fn style_gens(&self) -> &[u64] {
+        &self.gens
+    }
+
+    /// 当前已同步的各 style_id 128-word 记录内容哈希（与输入表对齐）。
+    pub(crate) fn style_hashes(&self) -> &[u64] {
+        &self.hashes
+    }
+
     /// 同步基础样式到 `styles[0..style_gens.len()]`。
     ///
     /// - 每个 style_id 每笔至多调用一次 `style_from_typed_words`；缓存命中直接复用
@@ -782,6 +792,40 @@ impl<'a> LayoutSource<'a> for V2Source<'a> {
     }
 }
 
+/// 同一行 9 列（parent/style_id/flags/text_run_id/intrinsic_w/h/col_span/row_span/
+/// external_node_id）按 bit 精确相等；`-0.0` 与 `+0.0` 视为不同（与 `v2_session` 同口径）。
+fn row_columns_bit_equal(
+    previous: &V2OwnedTreeColumns,
+    current: &V2OwnedTreeColumns,
+    row: usize,
+) -> bool {
+    if row >= previous.parent_index.len() || row >= current.parent_index.len() {
+        return false;
+    }
+    previous.parent_index[row] == current.parent_index[row]
+        && previous.style_id[row] == current.style_id[row]
+        && previous.flags[row] == current.flags[row]
+        && previous.text_run_id[row] == current.text_run_id[row]
+        && previous.intrinsic_w[row].to_bits() == current.intrinsic_w[row].to_bits()
+        && previous.intrinsic_h[row].to_bits() == current.intrinsic_h[row].to_bits()
+        && previous.col_span[row] == current.col_span[row]
+        && previous.row_span[row] == current.row_span[row]
+        && previous.external_node_id[row] == current.external_node_id[row]
+}
+
+/// 指定 style_id 的 `(style_gen, 128-word 内容哈希)` 签名是否一致；缺失槽位视为不一致。
+fn style_signature_match(
+    previous_gens: &[u64],
+    previous_hashes: &[u64],
+    current_gens: &[u64],
+    current_hashes: &[u64],
+    style_id: u32,
+) -> bool {
+    let index = style_id as usize;
+    previous_gens.get(index) == current_gens.get(index)
+        && previous_hashes.get(index) == current_hashes.get(index)
+}
+
 // ---------------------------------------------------------------------------
 // Driver
 // ---------------------------------------------------------------------------
@@ -790,8 +834,15 @@ impl<'a> LayoutSource<'a> for V2Source<'a> {
 ///
 /// 跨调用保持：typed StyleTable 解码缓存、引擎持久子树缓存（`LayoutCache` 的
 /// `entries` + `CacheScratch`）、上次运行的 viewport / 行身份（`external_node_id`
-/// 序列）/ `node_gen` / 文本输入，用于推导增量脏行集合。输出仍是每次引擎求值后的
-/// 全量最新行（`out_boxes` 逐槽位提取），不手写局部盒缓存。
+/// 序列）/ `node_gen` / 9 列快照 / StyleTable 签名 / 文本输入，用于推导增量脏行集合。
+///
+/// 引擎 `LayoutCache` 按 slot 下标 + 上下文键缓存，不含节点自身样式与子结构；同一会话
+/// 内这些变化会推进引用行 `node_gen`，driver 再做祖先闭包。跨 `V2Session` 复用一个 driver
+/// 时两个新会话的 `node_gen` 都从 1 开始，因此增量分支还做**血缘碰撞检测**：若某行
+/// `node_gen` 与上次相同、但该行 9 列或引用 style 的 `(style_gen, 记录哈希)` 与上次不同，
+/// 则判定上次运行来自别的会话状态并强制全量失效（全脏行 + 清空引擎缓存/scratch；
+/// 已解码样式缓存保留）。结构边变化（parent_index 改写）还会显式标脏旧父行。输出仍是
+/// 每次引擎求值后的全量最新行（`out_boxes` 逐槽位提取），不手写局部盒缓存。
 pub struct V2LayoutDriver {
     style_cache: V2StyleTableCache,
     /// 连续样式切片：`0..style_count` 为基础解码样式，尾部为 flags 覆盖样式。
@@ -806,6 +857,11 @@ pub struct V2LayoutDriver {
     last_viewport_bits: (u32, u32),
     last_row_external: Vec<u32>,
     last_node_gen: Vec<u64>,
+    /// 上次成功运行的 9 列快照（bit 比较），用于跨会话血缘碰撞与旧父行标脏。
+    last_columns: V2OwnedTreeColumns,
+    /// 上次成功运行同步后的 StyleTable 签名 `(style_gen[], 记录哈希[])`。
+    last_style_gens: Vec<u64>,
+    last_style_hashes: Vec<u64>,
     last_text_inputs: Vec<Option<V2TextInput>>,
     layout_run_count: u64,
 }
@@ -829,6 +885,9 @@ impl V2LayoutDriver {
             last_viewport_bits: (0, 0),
             last_row_external: Vec::new(),
             last_node_gen: Vec::new(),
+            last_columns: V2OwnedTreeColumns::default(),
+            last_style_gens: Vec::new(),
+            last_style_hashes: Vec::new(),
             last_text_inputs: Vec::new(),
             layout_run_count: 0,
         }
@@ -836,6 +895,8 @@ impl V2LayoutDriver {
 
     /// 丢弃引擎子树缓存与代次/文本记录（下次 `run` 按首帧全量重排；已解码样式缓存保留）。
     pub fn reset(&mut self) {
+        // 覆盖样式依赖上次的 flags 组合，清空映射时一并截掉尾部覆盖槽，避免遗留无人引用的样式。
+        self.styles.truncate(self.style_cache.cached_len());
         self.override_map.clear();
         self.cache_entries.clear();
         self.cache_scratch = CacheScratch::default();
@@ -843,6 +904,9 @@ impl V2LayoutDriver {
         self.last_viewport_bits = (0, 0);
         self.last_row_external.clear();
         self.last_node_gen.clear();
+        self.last_columns = V2OwnedTreeColumns::default();
+        self.last_style_gens.clear();
+        self.last_style_hashes.clear();
         self.last_text_inputs.clear();
     }
 
@@ -1015,8 +1079,43 @@ impl V2LayoutDriver {
                 .zip(columns.external_node_id.iter())
                 .all(|(previous, current)| previous == current);
         let viewport_same = self.has_last_run && self.last_viewport_bits == viewport_bits;
-        let full = !self.has_last_run || !viewport_same || !row_identity_same;
+        let current_style_gens: Vec<u64> = self.style_cache.style_gens().to_vec();
+        let current_style_hashes: Vec<u64> = self.style_cache.style_hashes().to_vec();
         let node_gen = session.node_gen();
+
+        // 跨会话血缘碰撞检测：同一会话里列/引用样式任何变化都会推进该行 node_gen；若某行
+        // node_gen 与上次相同、但自身 9 列或引用 style 的 (style_gen, 记录哈希) 变了，说明
+        // 上次运行不是同一会话状态（两个新会话 node_gen 恒为 1），引擎按 slot 建键的缓存
+        // 不可复用 → 强制整树全量失效（样式解码缓存仍保留）。
+        let mut stale_lineage = false;
+        if self.has_last_run && viewport_same && row_identity_same {
+            if self.last_columns.parent_index.len() != n {
+                stale_lineage = true;
+            } else {
+                for row in 0..n {
+                    let same_gen = self.last_node_gen.get(row).copied() == Some(node_gen[row]);
+                    if !same_gen {
+                        continue;
+                    }
+                    if !row_columns_bit_equal(&self.last_columns, columns, row) {
+                        stale_lineage = true;
+                        break;
+                    }
+                    let style_id = columns.style_id[row];
+                    if !style_signature_match(
+                        &self.last_style_gens,
+                        &self.last_style_hashes,
+                        &current_style_gens,
+                        &current_style_hashes,
+                        style_id,
+                    ) {
+                        stale_lineage = true;
+                        break;
+                    }
+                }
+            }
+        }
+        let full = !self.has_last_run || !viewport_same || !row_identity_same || stale_lineage;
         let mut dirty_set: FxHashSet<usize> = FxHashSet::default();
         if full {
             dirty_set.extend(0..n);
@@ -1028,8 +1127,24 @@ impl V2LayoutDriver {
                 let node_changed =
                     self.last_node_gen.get(row).copied() != Some(node_gen[row]);
                 let text_changed = self.last_text_inputs.get(row) != Some(&current_text_inputs[row]);
-                if node_changed || text_changed {
+                let columns_changed = !row_columns_bit_equal(&self.last_columns, columns, row);
+                let style_changed = !style_signature_match(
+                    &self.last_style_gens,
+                    &self.last_style_hashes,
+                    &current_style_gens,
+                    &current_style_hashes,
+                    columns.style_id[row],
+                );
+                if node_changed || text_changed || columns_changed || style_changed {
                     roots_to_mark.push(row);
+                }
+                // 结构边变化：旧父行的直接子集合改变（新父行会经祖先闭包标脏），旧父行必须显式标脏。
+                if self.last_columns.parent_index.len() == n {
+                    let old_parent = self.last_columns.parent_index[row];
+                    let new_parent = columns.parent_index[row];
+                    if old_parent != new_parent && old_parent >= 0 && (old_parent as usize) < n {
+                        roots_to_mark.push(old_parent as usize);
+                    }
                 }
             }
             for &row in request.dirty_rows {
@@ -1170,6 +1285,9 @@ impl V2LayoutDriver {
         self.last_viewport_bits = viewport_bits;
         self.last_row_external = columns.external_node_id.clone();
         self.last_node_gen = node_gen.to_vec();
+        self.last_columns = columns.clone();
+        self.last_style_gens = current_style_gens;
+        self.last_style_hashes = current_style_hashes;
         self.last_text_inputs = current_text_inputs;
         self.has_last_run = true;
         self.layout_run_count = self.layout_run_count.saturating_add(1);
@@ -2528,6 +2646,7 @@ mod tests {
         let out_a = run_layout(&mut driver, &session_a, 200.0, 100.0, &[]);
         assert_box_close(box_row(&out_a, 100), [0.0, 0.0, 50.0, 40.0], "session A");
         let out_b = run_layout(&mut driver, &session_b, 200.0, 100.0, &[]);
+        assert!(out_b.stats.full, "cross-session style change with same node_gen forces full");
         assert_eq!(out_b.stats.styles_decoded, 1, "different words re-decode despite same gen");
         assert_eq!(driver.style_decode_count(), 2);
         assert_box_close(box_row(&out_b, 100), [0.0, 0.0, 90.0, 40.0], "session B");
@@ -2545,5 +2664,330 @@ mod tests {
         let second = run_layout(&mut driver, &session, 100.0, 50.0, &[]);
         assert!(!second.stats.full);
         assert!(second.boxes.is_empty());
+    }
+
+    // -----------------------------------------------------------------
+    // 9. Cross-session incremental validity (P1 regression: stale Engine cache)
+    // -----------------------------------------------------------------
+
+    #[test]
+    fn cross_session_style_word_change_forces_full_relayout_matches_oracle() {
+        // Reviewer repro 1: two fresh same-shape sessions, BFC root, style 1 width changes.
+        let session_a = session_from(
+            vec![bfc_block(300.0, 200.0), block(100.0, 40.0)],
+            &[plain(-1, 0, 100), plain(0, 1, 101)],
+        );
+        let session_b = session_from(
+            vec![bfc_block(300.0, 200.0), block(150.0, 40.0)],
+            &[plain(-1, 0, 100), plain(0, 1, 101)],
+        );
+        assert_eq!(session_a.node_gen(), session_b.node_gen());
+        assert_eq!(session_a.columns().external_node_id, session_b.columns().external_node_id);
+
+        let mut driver = V2LayoutDriver::new();
+        let first = run_layout(&mut driver, &session_a, 400.0, 400.0, &[]);
+        assert_box_close(box_row(&first, 101), [0.0, 0.0, 100.0, 40.0], "session A child");
+        let second = run_layout(&mut driver, &session_b, 400.0, 400.0, &[]);
+        assert!(
+            second.stats.full,
+            "same node_gen + different referenced style content must invalidate cache"
+        );
+        assert_eq!(second.stats.styles_decoded, 1);
+        assert_eq!(second.stats.dirty_rows, 2);
+        assert_box_close(box_row(&second, 101), [0.0, 0.0, 150.0, 40.0], "session B child");
+        let mut fresh = V2LayoutDriver::new();
+        let oracle = run_layout(&mut fresh, &session_b, 400.0, 400.0, &[]);
+        assert_outputs_close(&second, &oracle, 1e-3, "cross-session style change vs full oracle");
+    }
+
+    #[test]
+    fn cross_session_root_only_style_change_matches_oracle() {
+        // Reviewer repro 2: single BFC root, style words differ, both node_gen = [1].
+        let session_a = build_session(vec![bfc_block(50.0, 40.0)], &[-1], &[0]);
+        let session_b = build_session(vec![bfc_block(90.0, 40.0)], &[-1], &[0]);
+        assert_eq!(session_a.node_gen(), session_b.node_gen());
+
+        let mut driver = V2LayoutDriver::new();
+        let first = run_layout(&mut driver, &session_a, 400.0, 400.0, &[]);
+        assert_box_close(box_row(&first, 100), [0.0, 0.0, 50.0, 40.0], "session A root");
+        let second = run_layout(&mut driver, &session_b, 400.0, 400.0, &[]);
+        assert!(second.stats.full);
+        assert_eq!(second.stats.styles_decoded, 1);
+        assert_eq!(second.stats.dirty_rows, 1);
+        assert_box_close(box_row(&second, 100), [0.0, 0.0, 90.0, 40.0], "session B root");
+        let mut fresh = V2LayoutDriver::new();
+        let oracle = run_layout(&mut fresh, &session_b, 400.0, 400.0, &[]);
+        assert_outputs_close(&second, &oracle, 1e-3, "cross-session root style vs full oracle");
+    }
+
+    #[test]
+    fn cross_session_structure_change_under_same_node_gen_matches_oracle() {
+        // Reviewer repro 3: same ext ids / style table / node_gen, row 2 reparented 0 -> 1.
+        let styles = vec![flex_column(200.0, 100.0), block(100.0, 40.0), block(100.0, 20.0)];
+        let session_a = session_from(
+            styles.clone(),
+            &[plain(-1, 0, 100), plain(0, 1, 101), plain(0, 2, 102)],
+        );
+        let session_b = session_from(
+            styles,
+            &[plain(-1, 0, 100), plain(0, 1, 101), plain(1, 2, 102)],
+        );
+        assert_eq!(session_a.node_gen(), session_b.node_gen());
+
+        let mut driver = V2LayoutDriver::new();
+        let first = run_layout(&mut driver, &session_a, 200.0, 100.0, &[]);
+        assert_box_close(box_row(&first, 101), [0.0, 0.0, 100.0, 40.0], "A row 1");
+        assert_box_close(box_row(&first, 102), [0.0, 40.0, 100.0, 20.0], "A row 2 sibling");
+        let second = run_layout(&mut driver, &session_b, 200.0, 100.0, &[]);
+        assert!(second.stats.full, "same node_gen + parent_index change forces full");
+        assert_eq!(second.stats.dirty_rows, 3);
+        assert_box_close(box_row(&second, 101), [0.0, 0.0, 100.0, 40.0], "B row 1");
+        assert_box_close(box_row(&second, 102), [0.0, 0.0, 100.0, 20.0], "B row 2 child");
+        let mut fresh = V2LayoutDriver::new();
+        let oracle = run_layout(&mut fresh, &session_b, 200.0, 100.0, &[]);
+        assert_outputs_close(&second, &oracle, 1e-3, "cross-session structure vs full oracle");
+    }
+
+    #[test]
+    fn cross_session_node_gen_advance_uses_incremental_dirty_path_matches_oracle() {
+        // Same shape as repro 1 but style 1 changed through a session delta (gen advances),
+        // so lineage collision does not trigger full and dirty propagation must stay sound.
+        let session_a = session_from(
+            vec![bfc_block(300.0, 200.0), block(100.0, 40.0)],
+            &[plain(-1, 0, 100), plain(0, 1, 101)],
+        );
+        let mut session_b = session_from(
+            vec![bfc_block(300.0, 200.0), block(100.0, 40.0)],
+            &[plain(-1, 0, 100), plain(0, 1, 101)],
+        );
+        session_b
+            .apply_delta(V2SessionDelta {
+                style_updates: vec![(1, block(150.0, 40.0))],
+                ..Default::default()
+            })
+            .expect("style delta");
+        assert_eq!(session_b.node_gen(), &[1, 2]);
+
+        let mut driver = V2LayoutDriver::new();
+        let first = run_layout(&mut driver, &session_a, 400.0, 400.0, &[]);
+        assert_box_close(box_row(&first, 101), [0.0, 0.0, 100.0, 40.0], "session A child");
+        let second = run_layout(&mut driver, &session_b, 400.0, 400.0, &[]);
+        assert!(!second.stats.full, "node_gen advance marks the changed row, not full");
+        assert_eq!(second.stats.dirty_rows, 2, "row 1 + root ancestor 0");
+        assert_box_close(box_row(&second, 101), [0.0, 0.0, 150.0, 40.0], "session B child");
+        let mut fresh = V2LayoutDriver::new();
+        let oracle = run_layout(&mut fresh, &session_b, 400.0, 400.0, &[]);
+        assert_outputs_close(&second, &oracle, 1e-3, "cross-session delta vs full oracle");
+    }
+
+    #[test]
+    fn cross_session_intrinsic_column_change_same_styles_matches_oracle() {
+        // Identical style table/hashes and node_gen; only row 1 intrinsic_w column differs.
+        let styles = vec![
+            flex_row(300.0, 100.0),
+            { let mut target = words(); set_height(&mut target, 20.0); target },
+            flex_grow_item(1.0, 20.0),
+        ];
+        let session_a = session_from(
+            styles.clone(),
+            &[
+                plain(-1, 0, 100),
+                Spec {
+                    parent: 0,
+                    style_id: 1,
+                    external: 101,
+                    flags: V2NodeFlags::REPLACED_INTRINSIC,
+                    intrinsic: Some((40.0, 20.0)),
+                },
+                plain(0, 2, 102),
+            ],
+        );
+        let session_b = session_from(
+            styles,
+            &[
+                plain(-1, 0, 100),
+                Spec {
+                    parent: 0,
+                    style_id: 1,
+                    external: 101,
+                    flags: V2NodeFlags::REPLACED_INTRINSIC,
+                    intrinsic: Some((100.0, 20.0)),
+                },
+                plain(0, 2, 102),
+            ],
+        );
+        assert_eq!(session_a.node_gen(), session_b.node_gen());
+
+        let mut driver = V2LayoutDriver::new();
+        let first = run_layout(&mut driver, &session_a, 300.0, 100.0, &[]);
+        assert_box_close(box_row(&first, 101), [0.0, 0.0, 40.0, 20.0], "A item");
+        assert_box_close(box_row(&first, 102), [40.0, 0.0, 260.0, 20.0], "A grow");
+        let second = run_layout(&mut driver, &session_b, 300.0, 100.0, &[]);
+        assert!(second.stats.full, "same node_gen + column change forces full");
+        assert_eq!(second.stats.styles_decoded, 0);
+        assert_eq!(second.stats.styles_reused, 3);
+        assert_eq!(second.stats.dirty_rows, 3);
+        assert_box_close(box_row(&second, 101), [0.0, 0.0, 100.0, 20.0], "B item");
+        assert_box_close(box_row(&second, 102), [100.0, 0.0, 200.0, 20.0], "B grow");
+        let mut fresh = V2LayoutDriver::new();
+        let oracle = run_layout(&mut fresh, &session_b, 300.0, 100.0, &[]);
+        assert_outputs_close(&second, &oracle, 1e-3, "cross-session intrinsic vs full oracle");
+    }
+
+    #[test]
+    fn cross_session_display_none_flag_change_matches_oracle() {
+        // Identical styles/columns except row 1 flags gain DISPLAY_NONE, same node_gen.
+        let styles = vec![bfc_block(300.0, 200.0), block(100.0, 40.0), block(100.0, 20.0)];
+        let session_a = session_from(
+            styles.clone(),
+            &[plain(-1, 0, 100), plain(0, 1, 101), plain(0, 2, 102)],
+        );
+        let session_b = session_from(
+            styles,
+            &[
+                plain(-1, 0, 100),
+                Spec {
+                    parent: 0,
+                    style_id: 1,
+                    external: 101,
+                    flags: V2NodeFlags::DISPLAY_NONE,
+                    intrinsic: None,
+                },
+                plain(0, 2, 102),
+            ],
+        );
+        assert_eq!(session_a.node_gen(), session_b.node_gen());
+
+        let mut driver = V2LayoutDriver::new();
+        let first = run_layout(&mut driver, &session_a, 300.0, 200.0, &[]);
+        assert_box_close(box_row(&first, 102), [0.0, 40.0, 100.0, 20.0], "A row 2");
+        let second = run_layout(&mut driver, &session_b, 300.0, 200.0, &[]);
+        assert!(second.stats.full, "same node_gen + flags change forces full");
+        assert_eq!(second.stats.override_styles_decoded, 1);
+        assert_eq!(box_row(&second, 101).box_flags, 0, "flag override hides row 1");
+        assert_box_close(box_row(&second, 102), [0.0, 0.0, 100.0, 20.0], "B row 2 pulled up");
+        let mut fresh = V2LayoutDriver::new();
+        let oracle = run_layout(&mut fresh, &session_b, 300.0, 200.0, &[]);
+        assert_outputs_close(&second, &oracle, 1e-3, "cross-session flag change vs full oracle");
+    }
+
+    #[test]
+    fn identical_content_across_sessions_reuses_engine_cache_safely() {
+        // Same columns/style signatures/text/viewport => cache reuse is mathematically sound
+        // and must stay incremental (no spurious full invalidation).
+        let styles = vec![flex_row(300.0, 100.0), block(50.0, 40.0), block(80.0, 60.0)];
+        let session_a = build_session(styles.clone(), &[-1, 0, 0], &[0, 1, 2]);
+        let session_b = build_session(styles, &[-1, 0, 0], &[0, 1, 2]);
+        let mut driver = V2LayoutDriver::new();
+        let first = run_layout(&mut driver, &session_a, 300.0, 100.0, &[]);
+        let second = run_layout(&mut driver, &session_b, 300.0, 100.0, &[]);
+        assert!(!second.stats.full, "identical content must not force full");
+        assert_eq!(second.stats.dirty_rows, 0);
+        assert_eq!(second.stats.styles_decoded, 0);
+        assert_eq!(second.stats.styles_reused, 3);
+        assert!(second.stats.cache_hits >= 1, "engine cache hit is sound here: {second:?}");
+        let mut fresh = V2LayoutDriver::new();
+        let oracle = run_layout(&mut fresh, &session_b, 300.0, 100.0, &[]);
+        assert_outputs_bit_equal(&second, &oracle, "identical cross-session vs fresh");
+        assert_outputs_bit_equal(&first, &second, "identical cross-session boxes stable");
+    }
+
+    #[test]
+    fn cross_session_reparent_with_advanced_child_gen_marks_old_parent_dirty() {
+        // 4 rows: root(0) -> row1(1), row2(2); row3 moves from old parent row2 (in A) to new
+        // parent row1 (in B). row3 node_gen advances (incremental path, not full) while old
+        // parent row2's node_gen stays 1 and row2 is not an ancestor of the new chain: the
+        // old parent row2 must be explicitly dirtied so its cached subtree cannot leak stale
+        // row3 geometry.
+        let styles = vec![
+            flex_column(200.0, 100.0),
+            flex_column(100.0, 40.0),
+            flex_column(100.0, 30.0),
+            block(20.0, 10.0),
+        ];
+        let session_a = session_from(
+            styles.clone(),
+            &[
+                plain(-1, 0, 100),
+                plain(0, 1, 101),
+                plain(0, 2, 102),
+                plain(2, 3, 103),
+            ],
+        );
+        let mut session_b = session_from(
+            styles,
+            &[
+                plain(-1, 0, 100),
+                plain(0, 1, 101),
+                plain(0, 2, 102),
+                plain(1, 3, 103),
+            ],
+        );
+        session_b
+            .apply_delta(V2SessionDelta {
+                node_patches: vec![V2NodePatch::at_row(3).with_intrinsic_h(1.0)],
+                ..Default::default()
+            })
+            .expect("intrinsic column patch");
+        assert_eq!(session_b.node_gen(), &[1, 1, 1, 2]);
+
+        let mut driver = V2LayoutDriver::new();
+        let first = run_layout(&mut driver, &session_a, 200.0, 100.0, &[]);
+        assert_box_close(box_row(&first, 101), [0.0, 0.0, 100.0, 40.0], "A row 1");
+        assert_box_close(box_row(&first, 102), [0.0, 40.0, 100.0, 30.0], "A row 2");
+        assert_box_close(box_row(&first, 103), [0.0, 40.0, 20.0, 10.0], "A row 3 inside row 2");
+        let second = run_layout(&mut driver, &session_b, 200.0, 100.0, &[]);
+        assert!(
+            !second.stats.full,
+            "child node_gen advanced so lineage collision does not force full"
+        );
+        assert_eq!(
+            second.stats.dirty_rows, 4,
+            "row 3, new parent 1, old parent 2, root 0"
+        );
+        assert_box_close(box_row(&second, 102), [0.0, 40.0, 100.0, 30.0], "B row 2 empty");
+        assert_box_close(box_row(&second, 103), [0.0, 0.0, 20.0, 10.0], "B row 3 inside row 1");
+        let mut fresh = V2LayoutDriver::new();
+        let oracle = run_layout(&mut fresh, &session_b, 200.0, 100.0, &[]);
+        assert_outputs_close(&second, &oracle, 1e-3, "cross-session reparent vs full oracle");
+    }
+
+    #[test]
+    fn reset_truncates_override_styles_and_preserves_decoded_base_cache() {
+        let styles = vec![bfc_block(300.0, 200.0), block(100.0, 40.0), block(100.0, 20.0)];
+        let session = session_from(
+            styles,
+            &[
+                plain(-1, 0, 100),
+                Spec {
+                    parent: 0,
+                    style_id: 1,
+                    external: 101,
+                    flags: V2NodeFlags::DISPLAY_NONE,
+                    intrinsic: None,
+                },
+                plain(0, 2, 102),
+            ],
+        );
+        let mut driver = V2LayoutDriver::new();
+        let first = run_layout(&mut driver, &session, 300.0, 200.0, &[]);
+        assert_eq!(first.stats.styles_decoded, 3);
+        assert_eq!(first.stats.override_styles_decoded, 1);
+        assert_eq!(driver.cached_style_slot_count(), 4, "3 base + 1 override");
+
+        driver.reset();
+        assert_eq!(
+            driver.cached_style_slot_count(),
+            3,
+            "reset must truncate orphaned override styles"
+        );
+        let second = run_layout(&mut driver, &session, 300.0, 200.0, &[]);
+        assert!(second.stats.full);
+        assert_eq!(second.stats.styles_decoded, 0, "decoded base styles stay cached");
+        assert_eq!(second.stats.styles_reused, 3);
+        assert_eq!(second.stats.override_styles_decoded, 1, "override rebuilt after reset");
+        assert_eq!(driver.cached_style_slot_count(), 4);
+        assert_eq!(box_row(&second, 101).box_flags, 0);
+        assert_box_close(box_row(&second, 102), [0.0, 0.0, 100.0, 20.0], "row 2 after reset");
     }
 }
