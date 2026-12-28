@@ -206,3 +206,84 @@ test('M1130-21 (P2-4): frozen id removal (stuck _id) reports applied:false; live
   assert.equal(rmId.oldValue, 'main');
   assert.equal(live._id, '');
 });
+
+test('M1130-22 (P2-4 class arm): frozen raw class storage survives honestly, with no observer hooks', () => {
+  const hooks = [];
+  const ctx = {
+    recordMutation: () => hooks.push('recordMutation'),
+    markDirty: () => hooks.push('markDirty'),
+    styleDirty: [],
+    layoutDirty: [],
+  };
+  const frozenClass = {
+    tagName: 'DIV',
+    attrs: { class: 'a b' },
+    _id: '',
+    _classes: new Set(['a', 'b']),
+    _classAttr: 'a b',
+  };
+  Object.freeze(frozenClass.attrs);
+  Object.freeze(frozenClass);
+  const r = removeAttributeGuarded(frozenClass, 'class', ctx);
+  assert.equal(r.changed, false, 'surviving raw class storage must not report a phantom change');
+  assert.equal(r.dirty, 'none');
+  assert.equal(r.applied, false);
+  assert.equal(r.reason, 'not-applied');
+  assert.equal(r.value, undefined);
+  assert.equal(r.oldValue, 'a b');
+  assert.equal(frozenClass._classAttr, 'a b', 'frozen _classAttr genuinely survives');
+  assert.equal(frozenClass.attrs.class, 'a b', 'frozen attrs.class genuinely survives');
+  assert.equal(hooks.length, 0, 'no recordMutation/markDirty may fire for a removal that never landed');
+  assert.equal(ctx.styleDirty.length, 0);
+});
+
+test('M1130-23 (P2-4 class arm): surviving attrs.class behind an emptied token set is honest; live class removal aligns extras', () => {
+  const hooks = [];
+  // Token Set empties (best-effort clear lands) but the raw attrs.class
+  // entry survives behind a frozen attrs bag: getAttribute('class') would
+  // still read 'active', so the removal did not land as an attribute removal.
+  const stuckRaw = {
+    tagName: 'DIV',
+    attrs: { class: 'active' },
+    _id: '',
+    _classes: new Set(['active']),
+    _classAttr: undefined,
+  };
+  Object.freeze(stuckRaw.attrs);
+  const rStuck = removeAttributeGuarded(stuckRaw, 'class', {
+    recordMutation: () => hooks.push('recordMutation'),
+    markDirty: () => hooks.push('markDirty'),
+  });
+  assert.equal(rStuck.changed, false, 'surviving attrs.class must not report a phantom change');
+  assert.equal(rStuck.dirty, 'none');
+  assert.equal(rStuck.applied, false);
+  assert.equal(rStuck.reason, 'not-applied');
+  assert.equal(rStuck.value, undefined);
+  assert.equal(rStuck.oldValue, 'active');
+  assert.equal(stuckRaw.attrs.class, 'active', 'raw attrs.class genuinely survives');
+  assert.equal(hooks.length, 0, 'no observer hooks fire for the surviving-entry class removal');
+
+  // Live removal: same applied/reason/value extras as the generic branch.
+  const live = {
+    tagName: 'DIV',
+    attrs: {},
+    _id: '',
+    _classes: new Set(['a', 'b']),
+    _classAttr: 'a b',
+  };
+  const rLive = removeAttributeGuarded(live, 'class', {});
+  assert.equal(rLive.changed, true);
+  assert.equal(rLive.applied, true, 'live class removal reports applied:true like generic removals (was undefined)');
+  assert.equal(rLive.reason, 'changed');
+  assert.equal(rLive.value, undefined);
+  assert.equal(rLive.oldValue, 'a b');
+  assert.deepEqual(rLive.removed, ['a', 'b']);
+  assert.equal(live._classes.size, 0);
+  assert.equal(live._classAttr, undefined, 'live _classAttr clears on removal');
+
+  // Absent class: reason-only shape on every branch (no applied key).
+  const rAbsent = removeAttributeGuarded(live, 'class', {});
+  assert.equal(rAbsent.changed, false);
+  assert.equal(rAbsent.reason, 'absent');
+  assert.equal(rAbsent.applied, undefined, 'absent early return carries no applied key (documented header contract)');
+});

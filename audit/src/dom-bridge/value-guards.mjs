@@ -17,6 +17,15 @@
 // never calls node.markDirty (routes effects through ctx hooks or dirty lists), and
 // classifies layout impact from an explicit resolved CSS property dependency table
 // (layoutProps set / exact prop mapping / candidate rule matching), never LAYOUT_CLASSES.
+//
+// removeAttributeGuarded result contract (all branches, incl. class):
+// - landed removal: changed:true + applied:true + reason:'changed' +
+//   value:undefined (non-enumerable extras via makeResult), oldValue preserved.
+// - removal that could not land (frozen/non-configurable storage survived
+//   the best-effort delete): changed:false / dirty:'none' / applied:false /
+//   reason:'not-applied', and no observer/native hooks fire for it (M1130-22/23).
+// - attribute absent before the call: changed:false + reason:'absent' only —
+//   the reason-only unchangedResult shape carries no applied key on any branch.
 
 function makeGuardedPropSet(values) {
   // Object.freeze() on a Set does not seal the Set protocol (add/delete/clear
@@ -1328,6 +1337,79 @@ function applyClassesDirect(node, tokens) {
 // actually gone. On a frozen bag/node the best-effort delete silently
 // survives, and a result claiming `changed:true` would mislead host-storage
 // and mutation-observer consumers into believing a mutation landed.
+//
+// Landability probe for the class-removal honesty gate (M1130 class arm).
+// True when the removal write can move every raw storage the entry lives
+// in: a live _classes Set clears in place even when frozen (freeze does
+// not seal the Set protocol), a live attrs bag deletes its class key, a
+// live node takes _classAttr=undefined, and the native ClassList.value
+// path is left to applyClassChange (its own write is the landed effect).
+// False only when a raw survivor is already certain: a non-configurable
+// own attrs.class, or an entry whose every storage write is frozen out.
+function classRemovalCanLand(node, prevSet) {
+  // Every storage the class entry can live in, probed INDEPENDENTLY:
+  // the removal lands iff each storage that currently HOLDS class state
+  // can move. (A single stuck storage that holds nothing is harmless —
+  // e.g. a frozen attrs bag without a class key, or a frozen node whose
+  // _classAttr is already undefined and whose token Set clears in place.)
+  const isFrozenSafe = (o) => {
+    try {
+      return !!(Object.isFrozen && Object.isFrozen(o));
+    } catch {
+      return false;
+    }
+  };
+  // 1) attrs.class present and undeletable.
+  const attrs = tryReadField(node, 'attrs');
+  if (attrs && (typeof attrs === 'object' || typeof attrs === 'function') && hasOwnAttr(node, 'class')) {
+    let ownDesc;
+    try {
+      ownDesc = Object.getOwnPropertyDescriptor(attrs, 'class');
+    } catch {
+      ownDesc = undefined;
+    }
+    if (ownDesc && !ownDesc.configurable) return false;
+    if (isFrozenSafe(attrs)) return false;
+  }
+  // 2) Raw _classAttr present and unwritable (accessor/data descriptor or
+  //    frozen shell). An accessor WITHOUT a setter is unwritable for our
+  //    purposes; a data descriptor needs writable:true. When the node is
+  //    frozen the assignment is a no-op in sloppy hosts and swallowed by
+  //    writeClassAttrStorage's try/catch in strict ones — either way the
+  //    raw value would survive.
+  if (hasClassAttrStorage(node)) {
+    const rawVal = tryReadField(node, '_classAttr');
+    if (rawVal !== undefined && rawVal !== null && tryString(rawVal) !== '') {
+      let ownDesc;
+      try {
+        ownDesc = Object.getOwnPropertyDescriptor(node, '_classAttr');
+      } catch {
+        ownDesc = undefined;
+      }
+      if (ownDesc) {
+        if ('value' in ownDesc && !ownDesc.writable) return false;
+        if ('get' in ownDesc && typeof ownDesc.set !== 'function') return false;
+      }
+      if (isFrozenSafe(node)) return false;
+    }
+  }
+  // 3) Token view present but neither clearable in place nor replaceable.
+  if (prevSet.size > 0) {
+    const liveClasses = tryReadField(node, '_classes');
+    if (!(liveClasses instanceof Set)) {
+      let ownDesc;
+      try {
+        ownDesc = Object.getOwnPropertyDescriptor(node, '_classes');
+      } catch {
+        ownDesc = undefined;
+      }
+      const replaceable = !!(ownDesc && 'value' in ownDesc && ownDesc.writable) || !isFrozenSafe(node);
+      if (!replaceable) return false;
+    }
+  }
+  return true;
+}
+
 function attrEntryGoneAfterRemove(node, key) {
   if (key === 'class') {
     return currentClassSet(node).size === 0 && !hasClassAttrValue(node);
@@ -1514,6 +1596,18 @@ function notifyVarEdge(ctx, key, oldVal, newVal) {
   if (typeof fn === 'function') {
     safeHook(() => fn(key, newVal === undefined ? '' : newVal));
   }
+}
+
+// Successful-removal extras shared by every removeAttributeGuarded branch
+// (generic / style / class): applied:true + reason:'changed' + value:undefined
+// (+ the old class value for the class branch). The absent-attribute early
+// return keeps its reason-only shape on every branch; applied/reason/value
+// extras only describe an attempted removal that landed or did not.
+function withRemovalExtras(result, name, oldValue) {
+  for (const [k, v] of [['applied', true], ['reason', 'changed'], ['value', undefined], ['name', name], ['oldValue', oldValue]]) {
+    Object.defineProperty(result, k, { value: v, writable: true, configurable: true, enumerable: false });
+  }
+  return result;
 }
 
 function makeResult(core, extra) {
@@ -1866,9 +1960,63 @@ export function removeAttributeGuarded(node, name, ctx = {}) {
       if (prevSet.size === 0 && !hasClassAttrValue(node)) {
         return unchangedResult('absent');
       }
+      // P2-4 (class arm): the removal write is best-effort. The honesty
+      // re-read must precede class observer/native effects, but not by
+      // pre-clearing the token set: on the native path the ONE host
+      // ClassList.value='' write is the landed mutation that emits the
+      // MO/layout records and drops _computed (review-r2 native gate
+      // expects removeAttribute('class') === one native value write).
+      // So probe landability first on RAW storage only (frozen node /
+      // frozen _classAttr / frozen attrs bag / non-configurable
+      // attrs.class): those are exactly the surviving-entry variants —
+      // a frozen _classes Set still clears in place (Object.freeze does
+      // not seal the Set protocol), and a live attrs bag deletes. Only
+      // when raw storage cannot move AND tokens/raw state say an entry
+      // would survive do we short-circuit before any hook; otherwise
+      // the normal applyClassChange write runs (native value write or
+      // direct clear), then the post-write honesty re-read guards any
+      // residual survivor (e.g. a hostile classList.value setter).
+      const prevClassString = prevSet.size > 0 ? Array.from(prevSet).join(' ') : null;
+      if (!classRemovalCanLand(node, prevSet) && !attrEntryGoneAfterRemove(node, 'class')) {
+        return makeResult(
+          { changed: false, dirty: 'none', reloaded: false },
+          {
+            oldValue: prevClassString,
+            value: undefined,
+            name: 'class',
+            cssProps: [],
+            layoutProps: [],
+            applied: false,
+            reason: 'not-applied',
+            added: [],
+            removed: [],
+            classes: Array.from(currentClassSet(node)),
+          },
+        );
+      }
       const res = applyClassChange(node, [], new Set(), { added: [], removed: Array.from(prevSet) }, ctx);
       writeClassAttrStorage(node, undefined);
-      return res;
+      if (!attrEntryGoneAfterRemove(node, 'class')) {
+        // Residual survivor (hostile setter/bag left state behind): the
+        // write already ran, but the result must not claim a landed
+        // removal the caller can immediately observe did not happen.
+        return makeResult(
+          { changed: false, dirty: 'none', reloaded: false },
+          {
+            oldValue: prevClassString,
+            value: undefined,
+            name: 'class',
+            cssProps: [],
+            layoutProps: [],
+            applied: false,
+            reason: 'not-applied',
+            added: [],
+            removed: [],
+            classes: Array.from(currentClassSet(node)),
+          },
+        );
+      }
+      return withRemovalExtras(res, 'class', prevClassString);
     });
   }
 
