@@ -84,6 +84,7 @@ mod inline;
 mod intrinsic;
 mod multicol;
 mod positioning;
+pub(crate) mod pseudo_box;
 mod table;
 mod text;
 
