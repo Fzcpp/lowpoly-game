@@ -38,7 +38,11 @@
  *     `snapshot(ctx)` + present run with `{ phase: 'pre-draw-snapshot', backdropHover: 'pre-draw',
  *     backdropItems, backdropBlurs }` before later segments (the backdrop subtree) paint — so the blur
  *     reads only content painted beneath the backdrop element. Hooks without `snapshot` (including
- *     `createCompositePipeline` today) keep the legacy single draw + post composite;
+ *     `createCompositePipeline` today) keep the legacy single draw + post composite; M1474: plans with
+ *     CSS group boundaries (`plan.groups`: `blendMode`/`mixBlendMode` keyword, group `opacity`, `isolated`,
+ *     bounds, item range) expose `groups` on every composite/snapshot ctx and are executed through the
+ *     hook's optional `applyGroups(ctx)` (alias `compositeGroups(ctx)`); executable groups (non-normal
+ *     blend or opacity < 1) fail closed with `RenderContractError` when the hook has no group executor;
  *   - `deps.platform` (optional): `{ getViewport?, now?, requestFrame?, cancelFrame? }`;
  *   - `deps.boxExtrasOf(node)` / `deps.getBoxExtras(node)` or `deps.styleResolver.getBoxExtras(node)`
  *     (optional): box-extras side record (`objectFit`, `objectPosition`, structured `clipPath`, `filter` /
@@ -185,6 +189,7 @@
  */
 import { INSTANCE_STRIDE_FLOATS, RENDER_KIND } from '../air-contracts/instance-layout.mjs';
 import { DISPLAY, FLEX_DIRECTION, OVERFLOW, STYLE_U32, readStyleF32, readStyleU32 } from '../air-contracts/style-contract.mjs';
+import { RenderContractError } from '../air-contracts/scene-validate.mjs';
 import { parseAnimationShorthand } from '../air-style/values.mjs';
 import { attachResolvedClipPath } from '../air-assembly/clip-path.mjs';
 import { createDiagnosticsCollector } from './diagnostics.mjs';
@@ -195,6 +200,7 @@ import {
   createDrawRenderPlan,
   isBackdropBlurRenderItem,
   isFilterRenderItem,
+  isGroupRenderItem,
   createGradientTableBuilder,
   createGlyphsUnavailableError,
   formatFontFamilyList,
@@ -211,6 +217,16 @@ import { createFrameScheduler } from './scheduler.mjs';
 // wires them into the render pass without mutating base layout boxes.
 function stickyFinite(value) {
   return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
+// M1474: compact value summary for RenderContractError entries raised when a
+// plan group needs group-FBO execution but the composite hook cannot run it.
+function describeGroupValueSummary(group) {
+  const mode = typeof group.mixBlendMode === 'string'
+    ? group.mixBlendMode
+    : (typeof group.blendMode === 'string' ? group.blendMode : 'normal');
+  const opacity = typeof group.opacity === 'number' && Number.isFinite(group.opacity) ? group.opacity : 1;
+  return `blend=${mode}, opacity=${opacity}`;
 }
 
 function stickyNormZero(value) {
@@ -545,6 +561,7 @@ function cloneCachedPlanForFrame(base) {
   if (Array.isArray(base.images)) clone.images = base.images.slice();
   if (Array.isArray(base.backdropBlurs)) clone.backdropBlurs = base.backdropBlurs.slice();
   if (Array.isArray(base.filters)) clone.filters = base.filters.slice();
+  if (Array.isArray(base.groups)) clone.groups = base.groups.slice();
   if (Array.isArray(base.backgroundLayers)) clone.backgroundLayers = base.backgroundLayers.slice();
   if (Array.isArray(base.textDecorations)) clone.textDecorations = base.textDecorations.slice();
   if (Array.isArray(base.selectionHighlights)) clone.selectionHighlights = base.selectionHighlights.slice();
@@ -601,6 +618,13 @@ export function planBackdropDrawSegments(plan) {
       current.filterItems.push({ item, itemIndex: i });
       continue;
     }
+    if (isGroupRenderItem(item)) {
+      // M1474: group boundary markers are composite-pass inputs like filter
+      // items — never draw items and never a segment boundary. The group
+      // descriptor mirror (`plan.groups`, full-plan indices) rides every
+      // segment's composite ctx through `compositeCtx.groups`.
+      continue;
+    }
     if (inBackdropRun) {
       segments.push(current);
       current = { drawItems: [], backdropItems: [], filterItems: [] };
@@ -633,11 +657,14 @@ export function planBackdropDrawSegments(plan) {
 // the renderer pack either.
 export function createSegmentDrawPlan(plan, segment, fullIndexToDrawIndex) {
   if (!plan || typeof plan !== 'object' || !segment || !Array.isArray(segment.drawItems)) return null;
-  // Defensive (M851 r2): filter items in drawItems degrade to filterItems.
+  // Defensive (M851 r2): filter items in drawItems degrade to filterItems;
+  // group boundary markers (M1474) are never draw items either.
   const smuggledFilters = [];
   const effectiveDrawItems = [];
   for (const entry of segment.drawItems) {
-    if (entry && isFilterRenderItem(entry.item)) smuggledFilters.push(entry);
+    if (!entry) continue;
+    if (isFilterRenderItem(entry.item)) smuggledFilters.push(entry);
+    else if (isGroupRenderItem(entry.item)) continue;
     else effectiveDrawItems.push(entry);
   }
   const drawItems = effectiveDrawItems.map((d) => d.item);
@@ -956,6 +983,37 @@ export function createAirRuntime(deps) {
   let boxExtrasProvider = directBoxExtrasOf;
   if (!boxExtrasProvider && styleResolver && typeof styleResolver === 'object' && typeof styleResolver.getBoxExtras === 'function') {
     boxExtrasProvider = (node) => styleResolver.getBoxExtras(node);
+  }
+  // M1474: CSS `mix-blend-mode` / `isolation` live only in the style resolver's
+  // side-table `effective` map (air-style values.mjs MIX_BLEND_MODE_PROPS /
+  // ISOLATION_PROPS) — the packed StyleRecord has no slot and getBoxExtras()
+  // does not surface them. Read them through the resolver's side entry (the
+  // same read-only peek air-assembly uses) and fold them into a COPY of the
+  // extras record handed to buildRenderPlan, so the plan's normalized style
+  // carries both keywords without mutating the resolver-owned cached record.
+  function readResolverSideEffective(node, pseudo, prop) {
+    if (!styleResolver || typeof styleResolver !== 'object' || typeof styleResolver._lookupSideEntry !== 'function') return undefined;
+    try {
+      const entry = pseudo ? styleResolver._lookupSideEntry(node, pseudo) : styleResolver._lookupSideEntry(node);
+      const effective = entry && entry.effective;
+      if (!effective || typeof effective.get !== 'function') return undefined;
+      const value = effective.get(prop);
+      return value === undefined || value === null || value === '' ? undefined : value;
+    } catch (_sideEffectiveError) {
+      return undefined;
+    }
+  }
+
+  function withBlendIsolationExtras(node, pseudo, extras) {
+    const mixBlendMode = readResolverSideEffective(node, pseudo, 'mix-blend-mode');
+    const isolation = readResolverSideEffective(node, pseudo, 'isolation');
+    if (mixBlendMode === undefined && isolation === undefined) return extras;
+    const base = extras && typeof extras === 'object' && !Array.isArray(extras) ? { ...extras } : {};
+    if (mixBlendMode !== undefined && base.mixBlendMode === undefined && base['mix-blend-mode'] === undefined) {
+      base.mixBlendMode = mixBlendMode;
+    }
+    if (isolation !== undefined && base.isolation === undefined) base.isolation = isolation;
+    return base;
   }
   const directBackgroundLayersOf = typeof deps.backgroundLayersOf === 'function'
     ? deps.backgroundLayersOf
@@ -1474,6 +1532,7 @@ export function createAirRuntime(deps) {
     } catch (_boxExtrasError) {
       value = null;
     }
+    value = withBlendIsolationExtras(node, null, value);
     if (value && value.clipPath) {
       const box = readLayoutBoxOf(node);
       if (box) value = attachClipResolution(value, { node, rect: box });
@@ -1501,6 +1560,7 @@ export function createAirRuntime(deps) {
     } catch (_pseudoBoxExtrasError) {
       value = null;
     }
+    value = withBlendIsolationExtras(node, pseudo, value);
     if (value && value.clipPath) {
       const pseudoBox = readPseudoLayoutBoxOf(node, pseudo);
       if (pseudoBox) value = attachClipResolution(value, { node, rect: pseudoBox });
@@ -3769,7 +3829,12 @@ export function createAirRuntime(deps) {
       // there is no composite hook able to blur (or no renderer/cooperative
       // composite): with no blur the snapshot ordering is unobservable, and
       // with no hook there is nothing to present between segments.
+      // M1474: expose plan group descriptors (`plan.groups`: blendMode /
+      // mixBlendMode keyword, group opacity, isolated flag, full-plan item
+      // range) on every composite/snapshot ctx when the plan has groups.
+      const planGroups = Array.isArray(plan.groups) ? plan.groups : [];
       const compositeCtx = { viewport, plan, packed, timestamp };
+      if (planGroups.length > 0) compositeCtx.groups = planGroups;
       let drawSegments = null;
       if (compositePresentFn && compositeSnapshotFn && hasCompositeSnapshot()) {
         drawSegments = planBackdropDrawSegments(plan);
@@ -4004,7 +4069,7 @@ export function createAirRuntime(deps) {
 
       phase = 'composite';
       if (composite) {
-        if (!drawSegments) {
+        if (!drawSegments && compositePresentFn) {
           // M866 G1: legacy/post-draw present must fail closed on a composite
           // failure result, matching the segmented path above. Classic void
           // hooks (undefined result) and `{ ok: true }` stay successful.
@@ -4012,6 +4077,39 @@ export function createAirRuntime(deps) {
           if (compositeResult && typeof compositeResult === 'object' && compositeResult.ok === false) {
             throw compositeResult.error
               || new Error(`air-runtime: composite failed${typeof compositeResult.code === 'string' ? ` (${compositeResult.code})` : ''}`);
+          }
+        }
+      }
+      // M1474: group-FBO execution handoff. A composite hook that executes
+      // group boundaries exposes `applyGroups(ctx)` (alias
+      // `compositeGroups(ctx)`); ctx carries `groups` with the blend/opacity/
+      // bounds options group-layer `beginGroup({ opacity, mixBlendMode,
+      // isolated, bounds })` consumes. Groups requiring execution (non-normal
+      // mix-blend-mode or group opacity < 1) fail closed with a typed
+      // RenderContractError when the hook has no group executor — the property
+      // is never silently dropped.
+      if (planGroups.length > 0) {
+        const groupExecutor = composite && typeof composite.applyGroups === 'function'
+          ? (ctx) => composite.applyGroups(ctx)
+          : (composite && typeof composite.compositeGroups === 'function' ? (ctx) => composite.compositeGroups(ctx) : null);
+        const executableGroups = planGroups.filter((g) => g && typeof g === 'object'
+          && ((typeof g.mixBlendMode === 'string' && g.mixBlendMode !== 'normal')
+            || (typeof g.blendMode === 'string' && g.blendMode !== 'normal')
+            || (typeof g.opacity === 'number' && Number.isFinite(g.opacity) && g.opacity < 1)));
+        if (executableGroups.length > 0 && !groupExecutor) {
+          throw new RenderContractError(executableGroups.map((g) => ({
+            index: null,
+            nodeId: g.nodeId === undefined || g.nodeId === null || g.nodeId < 0 ? null : g.nodeId,
+            field: 'mix-blend-mode',
+            reason: `plan group requires group-FBO execution (mix-blend-mode '${typeof g.mixBlendMode === 'string' ? g.mixBlendMode : 'normal'}', group opacity ${String(g.opacity)}) but composite hook exposes neither applyGroups(ctx) nor compositeGroups(ctx)`,
+            valueSummary: describeGroupValueSummary(g),
+          })), planGroups.length);
+        }
+        if (groupExecutor) {
+          const groupResult = groupExecutor(compositeCtx);
+          if (groupResult && typeof groupResult === 'object' && groupResult.ok === false) {
+            throw groupResult.error
+              || new Error(`air-runtime: group composite failed${typeof groupResult.code === 'string' ? ` (${groupResult.code})` : ''}`);
           }
         }
       }
