@@ -335,6 +335,35 @@ test('border-spacing calc() validation uses interval sign without ctx and exact 
   // Percentage terms are rejected even when their computed value is non-negative.
   assert.equal(parseBorderSpacing('calc(10% + 1px)', wideShort), null);
 
+  // Unitless exponents inside calc() (P2-1): the trailing 'e' must not be
+  // captured as a unit. These match evaluateCalc + the strict side-record
+  // validator and must be accepted both without and with a lengthCtx.
+  const unitlessExponents = [
+    'calc(2px * 1e2)',
+    'calc(3vh / 1e2)',
+    'calc(1.5e1 * 0.5vw)',
+    'calc(10px / 1e1)',
+    'calc(2px * 1e+2)',
+    'calc(2px * 1E2)',
+    'calc(1e2px)',
+    'calc(.5e1px)',
+    'min(1e2px, 2px)',
+  ];
+  for (const value of unitlessExponents) {
+    assert.deepEqual(parseBorderSpacing(value), [value], `no-ctx accepts ${value}`);
+    assert.deepEqual(parseBorderSpacing(value, wideShort), [value], `ctx accepts ${value}`);
+    assert.equal(isValidTableStyleValue('border-spacing', value), true, `isValid ${value}`);
+    const rec = buildTableStyle(new Map([['border-spacing', value]]), new Set(['border-spacing']));
+    assert.equal(rec.borderSpacing, value, `buildTableStyle keeps ${value}`);
+    assertStrictTableRecord(rec.borderSpacing);
+  }
+
+  // Exponent-looking forms with a real bad unit stay rejected on every path.
+  for (const value of ['calc(2px * 1e2px)', 'calc(2px * 1e2ch)', 'calc(2px * 1e)', 'calc(2px * 1ch)']) {
+    assert.equal(parseBorderSpacing(value), null, `no-ctx rejects ${value}`);
+    assert.equal(parseBorderSpacing(value, wideShort), null, `ctx rejects ${value}`);
+  }
+
   // buildTableStyle honors lengthCtx for the effective value as well.
   const recNeg = buildTableStyle(new Map([['border-spacing', 'calc(1em - 20px) 3px']]), new Set(['border-spacing']), smallFont);
   assert.equal(recNeg.borderSpacing, '0px');

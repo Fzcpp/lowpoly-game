@@ -153,7 +153,7 @@ export function parseBorderSpacing(text, lengthCtx) {
 }
 
 const SPACING_LITERAL_LENGTH_RE = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:px|em|rem|vw|vh)?$/i;
-const MATH_NUMBER_UNIT_RE = /(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?([a-zA-Z%]+)/g;
+const MATH_NUMBER_UNIT_RE = /[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?([a-zA-Z%]*)/g;
 const SPACING_MATH_UNITS = new Set(['px', 'em', 'rem', 'vw', 'vh']);
 const SPACING_MATH_TOKEN_RE = /^(?:calc|min|max|clamp)\(/i;
 const MAX_SPACING_CALC_LENGTH = 4096;
@@ -190,7 +190,8 @@ function isBorderSpacingMathToken(token, expression, lengthCtx) {
   if (/(?:^|[^A-Za-z0-9_-])env\s*\(/i.test(token)) return false;
   if (!isSingleMathFunctionToken(token)) return false;
   for (const m of token.matchAll(MATH_NUMBER_UNIT_RE)) {
-    if (!SPACING_MATH_UNITS.has(m[1].toLowerCase())) return false;
+    const unit = m[1].toLowerCase();
+    if (unit !== '' && !SPACING_MATH_UNITS.has(unit)) return false;
   }
   return isNonNegativeCalc(expression, lengthCtx);
 }
