@@ -147,16 +147,20 @@ function sectionEntriesFromInput(input) {
       if (hasSectionBytes(s, i)) {
         const kind = readSectionField(s, 'kind', i);
         let bytes;
+        let byteLength;
         try {
-          bytes = toByteView(readSectionField(s, 'bytes', i), `sections[${i}].bytes`).slice();
+          const view = toByteView(readSectionField(s, 'bytes', i), `sections[${i}].bytes`);
+          bytes = view.slice();
+          byteLength = bytes.byteLength;
         } catch (err) {
-          rethrowAirError(err, AIR_ERROR_CODES.BAD_INPUT, `sections[${i}].bytes must be a readable byte view`, 'unreadable section bytes');
+          rethrowAirError(err, AIR_ERROR_CODES.BAD_VALUE, `sections[${i}].bytes must be a readable byte view`, 'unreadable section bytes');
         }
         const itemCountRaw = readSectionField(s, 'itemCount', i);
         const auxRaw = readSectionField(s, 'aux', i);
         entries.push({
           kind,
           bytes,
+          byteLength,
           itemCount: itemCountRaw ?? 0,
           aux: auxRaw ?? 0,
         });
@@ -203,15 +207,18 @@ export function encodeAirPackage(input) {
     }
     seen.add(e.kind);
     let bytes;
+    let byteLength = e.byteLength;
     try {
       bytes = toByteView(e.bytes, `sections[${i}].bytes`);
+      if (byteLength === undefined) byteLength = bytes.byteLength;
     } catch (err) {
-      rethrowAirError(err, AIR_ERROR_CODES.BAD_INPUT, `sections[${i}].bytes must be a readable byte view`, 'unreadable section bytes');
+      rethrowAirError(err, AIR_ERROR_CODES.BAD_VALUE, `sections[${i}].bytes must be a readable byte view`, 'unreadable section bytes');
     }
     e.bytes = bytes;
+    e.byteLength = byteLength;
     assertUint32(e.itemCount, `sections[${i}].itemCount`, AIR_ERROR_CODES.BAD_VALUE);
     assertUint32(e.aux, `sections[${i}].aux`, AIR_ERROR_CODES.BAD_VALUE);
-    assertUint32(bytes.byteLength, `sections[${i}].byteLength`, AIR_ERROR_CODES.BAD_VALUE);
+    assertUint32(byteLength, `sections[${i}].byteLength`, AIR_ERROR_CODES.BAD_VALUE);
   }
 
   let flags = 0;
@@ -231,7 +238,7 @@ export function encodeAirPackage(input) {
   for (const e of entries) {
     cursor = alignUp(cursor, AIR_SECTION_ALIGN);
     e.offset = cursor;
-    cursor += e.bytes.byteLength;
+    cursor += e.byteLength;
   }
   const total = entries.length === 0 ? dirEnd : cursor;
 
@@ -245,7 +252,7 @@ export function encodeAirPackage(input) {
         encodeDirEntry({
           kind: e.kind,
           offset: e.offset,
-          byteLength: e.bytes.byteLength,
+          byteLength: e.byteLength,
           itemCount: e.itemCount,
           aux: e.aux,
         }),
