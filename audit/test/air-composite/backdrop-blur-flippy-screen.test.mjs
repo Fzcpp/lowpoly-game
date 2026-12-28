@@ -293,12 +293,15 @@ test('shader sources: copy pass premultiplies straight snapshot once; blur passe
   assert.ok(copyCode.includes('outColor = texture(u_texture, uv);'), 'non-premultiplied fallback keeps the filtered verbatim copy');
 
   const composite = shaderSources.backdropCompositeFragment;
+  const compositeCode = stripGlslComments(composite);
   assert.match(composite, /uniform\s+int\s+u_premultiplyBg\s*;/, 'BACKDROP_COMPOSITE_FRAGMENT declares u_premultiplyBg');
-  assert.match(
-    stripGlslComments(composite),
-    /if\s*\(\s*u_premultiplyBg\s*==\s*1\s*\)\s*bg\s*=\s*vec4\(\s*bg\.rgb\s*\*\s*bg\.a\s*,\s*bg\.a\s*\)\s*;/,
-    'blur(0) composite path converts the raw straight bg once before the premultiplied tint mix',
-  );
+  // blur(0) skips the copy pass: the composite must premultiply each straight
+  // texel BEFORE its bilinear weights (per-texel texelFetch), never multiply
+  // the hardware-filtered straight sample after filtering.
+  assert.match(compositeCode, /texelFetch\(\s*u_texture\s*,/, 'blur(0) composite fetches raw texels for premultiplied filtering');
+  assert.match(compositeCode, /fetchPremultipliedBg\(\s*p\s*,/, 'each fetched texel is premultiplied before weighting');
+  assert.ok(!/bg\s*=\s*vec4\(\s*bg\.rgb\s*\*\s*bg\.a\s*,\s*bg\.a\s*\)/.test(compositeCode), 'no post-filter bg.rgb * bg.a multiply (the dark-halo bug)');
+  assert.ok(compositeCode.includes('vec4 bg = texture(u_texture, uv);'), 'pinned straight sample line retained for the u_premultiplyBg == 0 path');
 
   // Intermediate blur passes sample already-premultiplied textures: they must
   // stay linear weighted sums and never multiply rgb by alpha a second time.
@@ -350,9 +353,107 @@ test('runBackdropPass wiring: blur(0) skips the copy pass so the composite conve
     assert.deepEqual(env.errors, []);
     assert.deepEqual(res.passes.map((p) => p.kind), ['composite'], 'zero blur still emits a single composite draw');
     const comp = env.state.drawHistory[env.state.drawHistory.length - 1];
-    assert.equal(comp.uniforms.u_premultiplyBg, 1, `${useSourceTexture ? 'sourceTexture' : 'snapshot'} + blur(0): composite premultiplies raw straight bg`);
+    assert.equal(comp.uniforms.u_premultiplyBg, 1, `${useSourceTexture ? 'sourceTexture' : 'snapshot'} + blur(0): composite premultiplies each straight texel before filtering`);
     assert.equal(pool.getStats().inUse, 0);
   }
+});
+
+test('review P2-1: blur(0) translucent edge texel near transparent black stays white (premultiply before filtering, never after)', () => {
+  const { blurPremultipliedSample, unpremultiplyRgba, premultiplyRgba } = requirePremultipliedHelpers();
+  // Translucent-white texel (1,1,1,0.5) adjacent to transparent black, sampled
+  // at the shared edge (50/50 weights — the blur(0) bilinear midpoint).
+  const taps = [
+    { rgba: [1, 1, 1, 0.5], weight: 0.5 },
+    { rgba: [0, 0, 0, 0], weight: 0.5 },
+  ];
+  const correct = blurPremultipliedSample(taps);
+  approxArray(correct, [0.25, 0.25, 0.25, 0.25], 1e-12, 'per-texel premultiplied bilinear: rgb == alpha == 0.25');
+  assert.ok(Math.abs(correct[0] - correct[3]) < 1e-12, 'premultiplied rgb equals alpha (white stays white)');
+  approxArray(unpremultiplyRgba(correct), [1, 1, 1, 0.25], 1e-12, 'edge unpremultiplies to white, not darkened grey');
+
+  // The old blur(0) mistake: hardware LINEAR mixes straight texels first, then
+  // the composite multiplies by the already-filtered alpha -> rgb 0.125.
+  const straightLerp = straightBlurNaive(taps);
+  approxArray(straightLerp, [0.5, 0.5, 0.5, 0.25], 1e-12, 'hardware LINEAR straight mix');
+  const oldPath = premultiplyRgba(straightLerp);
+  approxArray(oldPath, [0.125, 0.125, 0.125, 0.25], 1e-12, 'premultiply-after-filter reference (dark halo)');
+  assert.ok(correct[0] > oldPath[0] + 0.1, 'blur(0) path must yield premult rgb == alpha (0.25), not 0.125');
+
+  // GLSL contract: the blur(0) branch fetches per-texel premultiplied and never
+  // uses filtered texture() before the weights.
+  const code = stripGlslComments(shaderSources.backdropCompositeFragment);
+  assert.match(code, /texelFetch\(\s*u_texture\s*,/, 'composite blur(0) branch uses texelFetch');
+  assert.match(code, /fetchPremultipliedBg\(\s*p\s*,/, 'composite premultiplies each fetched texel before weighting');
+  assert.ok(!/bg\s*=\s*vec4\(\s*bg\.rgb\s*\*\s*bg\.a/.test(code), 'no post-filter bg.rgb * bg.a multiply remains');
+  const branch = code.slice(code.indexOf('if (u_premultiplyBg == 1)'), code.indexOf('float t = u_tintColor.a;'));
+  assert.ok(branch.length > 0, 'premultiplied branch present');
+  assert.ok(!/texture\(\s*u_texture/.test(branch), 'premultiplied branch must not use filtered texture() before alpha weighting');
+});
+
+test('review P2-2: empty/clipped region result does not claim premultiplied conversion (honest provenance)', () => {
+  const env = createMockGL({ defaultViewportWidth: 320, defaultViewportHeight: 240 });
+  env.gl.viewport(0, 0, 320, 240);
+  const pool = createFboPool({ gl: env.gl, maxWidth: 1024, maxHeight: 1024 });
+
+  const outside = runBackdropPass({ gl: env.gl, fboPool: pool, region: [1000, 1000, 50, 50], blurPx: 5 });
+  assert.equal(outside.skipped, true);
+  assert.equal(outside.premultipliedAlpha, false, 'nothing sampled/converted => no premultiplied claim');
+  assert.equal(outside.bgPremultipliedByComposite, false);
+  assert.deepEqual(outside.passes, []);
+  assert.equal(env.state.drawHistory.length, 0, 'no pass ran for the empty region');
+
+  const zeroSize = runBackdropPass({ gl: env.gl, fboPool: pool, region: [20, 20, 0, 40], blurPx: 0 });
+  assert.equal(zeroSize.skipped, true);
+  assert.equal(zeroSize.premultipliedAlpha, false, 'zero-size region converts nothing');
+
+  const ranZero = runBackdropPass({ gl: env.gl, fboPool: pool, region: [20, 20, 80, 60], blurPx: 0 });
+  assert.equal(ranZero.skipped, false);
+  assert.equal(ranZero.premultipliedAlpha, true, 'blur(0) composite conversion executed');
+  assert.equal(ranZero.bgPremultipliedByComposite, true);
+
+  const ranBlur = runBackdropPass({ gl: env.gl, fboPool: pool, region: [20, 20, 80, 60], blurPx: 5 });
+  assert.equal(ranBlur.skipped, false);
+  assert.equal(ranBlur.premultipliedAlpha, true, 'copy-pass conversion executed');
+  assert.equal(ranBlur.bgPremultipliedByComposite, false);
+  assert.deepEqual(env.errors, []);
+  assert.equal(pool.getStats().inUse, 0);
+});
+
+test('review P2-3: dropped u_premultiplyBg upload fails closed instead of drawing straight (blur(0)), handles released', () => {
+  const env = createMockGL({ defaultViewportWidth: 320, defaultViewportHeight: 240 });
+  env.gl.viewport(0, 0, 320, 240);
+  const pool = createFboPool({ gl: env.gl, maxWidth: 1024, maxHeight: 1024 });
+  // Stub that drops every uniform1i upload but still reports read-back state
+  // (like a partial/mock GL): the pass must throw, not draw with GL default 0.
+  const realUniform1i = env.gl.uniform1i.bind(env.gl);
+  env.gl.uniform1i = () => {};
+  env.gl.getUniform = () => 0;
+  assert.throws(
+    () => runBackdropPass({ gl: env.gl, fboPool: pool, region: [20, 20, 160, 120], blurPx: 0 }),
+    /u_premultiplyBg/,
+    'dropped upload must fail closed before the composite draw',
+  );
+  env.gl.uniform1i = realUniform1i;
+  delete env.gl.getUniform;
+  assert.equal(pool.getStats().inUse, 0, 'snapshot handle released after the fail-closed throw');
+});
+
+test('review P2-3: dropped u_premultiply upload fails closed before the copy draw (blurPx > 0)', () => {
+  const env = createMockGL({ defaultViewportWidth: 320, defaultViewportHeight: 240 });
+  env.gl.viewport(0, 0, 320, 240);
+  const pool = createFboPool({ gl: env.gl, maxWidth: 1024, maxHeight: 1024 });
+  const realUniform1i = env.gl.uniform1i.bind(env.gl);
+  env.gl.uniform1i = () => {};
+  env.gl.getUniform = () => 0;
+  assert.throws(
+    () => runBackdropPass({ gl: env.gl, fboPool: pool, region: [20, 20, 160, 120], blurPx: 5 }),
+    /uniform u_premultiply upload failed/,
+    'dropped copy-pass upload must fail closed, not fall back to the straight verbatim copy',
+  );
+  assert.equal(env.state.drawHistory.length, 0, 'no pass drew with the GL-default straight state');
+  env.gl.uniform1i = realUniform1i;
+  delete env.gl.getUniform;
+  assert.equal(pool.getStats().inUse, 0, 'handles released after the fail-closed throw');
 });
 
 test('runBackdropPass wiring: explicit sourceTexture with blurPx > 0 premultiplies through its copy pass and composite does not double-multiply', () => {
@@ -408,7 +509,7 @@ test('flippy .screen wrapper: blur(5px) + rgba(12,22,32,.72) tint drives the pre
   assert.equal(zeroRes.ok, true);
   assert.deepEqual(zeroRes.items[0].result.passes.map((p) => p.kind), ['composite']);
   const zeroComp = env.state.drawHistory[env.state.drawHistory.length - 1];
-  assert.equal(zeroComp.uniforms.u_premultiplyBg, 1, 'zero blur: composite premultiplies the raw straight snapshot');
+  assert.equal(zeroComp.uniforms.u_premultiplyBg, 1, 'zero blur: composite premultiplies each straight texel before filtering');
   approxArray(zeroComp.uniforms.u_tintColor, FLIPPY_SCREEN_TINT_START, 1e-9);
   assert.equal(pool.getStats().inUse, 0);
   assert.deepEqual(env.errors, []);

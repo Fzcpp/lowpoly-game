@@ -33,8 +33,9 @@
  *   in `blur.mjs` COPY_FRAGMENT), so the weighted gaussian / dual-kawase sums
  *   keep premultiplied rgb and alpha scaled together and the composite consumes
  *   premultiplied bg (`u_premultiplyBg = 0`). Items with `blur == 0` skip the
- *   copy pass and the composite converts the raw straight sample once
- *   (`u_premultiplyBg = 1`). Straight `tintColor` is premultiplied by its alpha
+ *   copy pass and the composite premultiplies each straight texel before its
+ *   bilinear weights (same 4-tap texelFetch fetch, `u_premultiplyBg = 1`).
+ *   Straight `tintColor` is premultiplied by its alpha
  *   inside the composite; premultiplied RGBA is never multiplied by alpha twice.
  *   Resolved clip geometry is in layout (absolute, unscrolled) coords while
  *   `bounds` is the scroll-subtracted screen rect (M769 P2-1): geometry is

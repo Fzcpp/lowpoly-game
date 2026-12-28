@@ -735,7 +735,9 @@ function strictRgbaChannels(rgba, label) {
  * premultiplied space (rgb and alpha scale together, transparent texels
  * contribute zero to both), and the composite consumes the blurred sample as
  * premultiplied. When blur(0) skips the copy pass, BACKDROP_COMPOSITE_FRAGMENT
- * converts the raw straight sample once instead (`u_premultiplyBg = 1`).
+ * fetches the raw straight snapshot with the same per-texel premultiplied
+ * 4-tap texelFetch bilinear (`u_premultiplyBg = 1`) before its weights, so the
+ * blur(0) path premultiplies before filtering too — never after.
  *
  * `premultiplyRgba` / `unpremultiplyRgba` clamp channels to [0,1] and fail
  * closed (TypeError on shape, RangeError on non-finite) like the composite
@@ -1144,8 +1146,9 @@ uniform float u_opacity;
 // M1263 premultiplied-alpha contract: bg is premultiplied RGBA. The blur
 // chain's copy pass converts the straight snapshot once (u_premultiply), so
 // u_premultiplyBg stays 0; when blur(0) skips the copy pass the composite
-// samples the raw straight snapshot and u_premultiplyBg = 1 premultiplies it
-// here once before the premultiplied tint mix.
+// fetches the raw straight snapshot with the same per-texel premultiplied
+// 4-tap texelFetch bilinear (u_premultiplyBg = 1) before its weights, so the
+// blur(0) path premultiplies before filtering — never after.
 uniform int u_premultiplyBg;
 // M769 clip-mask uniforms. u_maskType: 0 = rounded-rect (plain radii),
 // 1 = polygon, 2 = inset (rounded), 3 = circle, 4 = ellipse. All geometry is
@@ -1158,6 +1161,12 @@ uniform int u_maskFillRule;   // polygon: 0 = nonzero, 1 = evenodd
 uniform int u_maskPointCount;
 uniform vec2 u_maskPoints[64];
 out vec4 outColor;
+
+vec4 fetchPremultipliedBg(ivec2 p, ivec2 hi) {
+  ivec2 q = ivec2(min(max(p.x, 0), hi.x), min(max(p.y, 0), hi.y));
+  vec4 c = texelFetch(u_texture, q, 0);
+  return vec4(c.rgb * c.a, c.a);
+}
 
 float roundedBoxSdf(vec2 p, vec2 halfSize, float r) {
   vec2 q = abs(p) - (halfSize - vec2(r));
@@ -1272,7 +1281,23 @@ void main() {
   vec2 windowUv = vec2((frag.x - u_window.x) / u_window.z, 1.0 - (frag.y - u_window.y) / u_window.w);
   vec2 uv = u_uvRect.xy + clamp(windowUv, 0.0, 1.0) * (u_uvRect.zw - u_uvRect.xy);
   vec4 bg = texture(u_texture, uv);
-  if (u_premultiplyBg == 1) bg = vec4(bg.rgb * bg.a, bg.a);
+  if (u_premultiplyBg == 1) {
+    // blur(0) skipped the copy pass: premultiply each straight texel BEFORE
+    // the bilinear weights (4-tap texelFetch fetch, mirroring COPY_FRAGMENT)
+    // so translucent edges keep rgb == alpha instead of darkening toward
+    // black through the hardware LINEAR mix of straight RGB.
+    ivec2 size = textureSize(u_texture, 0);
+    ivec2 hi = size - ivec2(1);
+    vec2 texel = uv * vec2(size) - 0.5;
+    vec2 base = floor(texel);
+    vec2 f = texel - base;
+    ivec2 p = ivec2(base);
+    vec4 c00 = fetchPremultipliedBg(p, hi);
+    vec4 c10 = fetchPremultipliedBg(p + ivec2(1, 0), hi);
+    vec4 c01 = fetchPremultipliedBg(p + ivec2(0, 1), hi);
+    vec4 c11 = fetchPremultipliedBg(p + ivec2(1, 1), hi);
+    bg = mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
+  }
   float t = u_tintColor.a;
   vec3 srcPremultRgb = u_tintColor.rgb * t + bg.rgb * (1.0 - t);
   float srcA = t + bg.a * (1.0 - t);
@@ -1657,6 +1682,24 @@ function setUniform1i(gl, programs, key, name, v) {
   if (loc !== null && loc !== undefined) gl.uniform1i(loc, v);
 }
 
+// Fail-closed variant for the M1263 premultiply switches: the GLSL default 0
+// is the old buggy straight-sample path, so a missing location or a dropped
+// upload must throw instead of silently drawing straight RGBA. When the
+// driver exposes getUniform, the uploaded value is read back and verified.
+function setUniform1iRequired(gl, programs, key, name, v) {
+  if (!programs) throw new Error(`blur: program '${key}' is unavailable for required uniform ${name}`);
+  if (!gl || typeof gl.uniform1i !== 'function') throw new Error(`blur: gl.uniform1i is required to upload uniform ${name}`);
+  const loc = uniformLoc(gl, programs, key, name);
+  if (loc === null || loc === undefined) throw new Error(`blur: uniform ${name} is missing on program '${key}'`);
+  gl.uniform1i(loc, v);
+  if (typeof gl.getUniform === 'function') {
+    const readback = gl.getUniform(programs[key], loc);
+    if (readback !== undefined && readback !== v) {
+      throw new Error(`blur: uniform ${name} upload failed (expected ${v}, read back ${String(readback)})`);
+    }
+  }
+}
+
 function setUniform2fv(gl, programs, key, name, v) {
   if (!programs || typeof gl.uniform2fv !== 'function') return;
   const loc = uniformLoc(gl, programs, key, name);
@@ -1820,9 +1863,15 @@ function drawQuad(gl, state, count = 4) {
  *   (COPY_FRAGMENT converts each texel once with `vec4(c.rgb * c.a, c.a)`) so the gaussian /
  *   dual-kawase weighted sums operate on premultiplied samples and the composite consumes
  *   premultiplied bg (`u_premultiplyBg = 0`). With `blurPx = 0` no copy pass runs, so the
- *   composite samples the raw straight snapshot and uploads `u_premultiplyBg = 1` to premultiply
- *   it once before the tint mix. `result.premultipliedAlpha` is always true, and
- *   `result.bgPremultipliedByComposite` reports which branch converted the snapshot.
+ *   composite fetches the raw straight snapshot with the same per-texel premultiplied
+ *   4-tap texelFetch bilinear (`u_premultiplyBg = 1`) before its weights — never a
+ *   post-filter multiply of the hardware-filtered straight sample.
+ *   `result.premultipliedAlpha` is per-call provenance: false when nothing ran
+ *   (empty region), true once the copy pass or the blur(0) composite conversion
+ *   executed; `result.bgPremultipliedByComposite` reports which branch converted
+ *   the snapshot. The `u_premultiply` / `u_premultiplyBg` uploads are fail-closed
+ *   (required setter): a missing location or a dropped upload throws instead of
+ *   silently falling back to the GL default 0 (straight sample).
  */
 export function runBackdropPass(options = {}) {
   const {
@@ -1904,7 +1953,7 @@ export function runBackdropPass(options = {}) {
     liveCanvas: !sourceTexture,
     snapshotFlushed: false,
     snapshotSource: sourceTexture ? 'sourceTexture' : 'live-canvas',
-    premultipliedAlpha: true,
+    premultipliedAlpha: false,
     bgPremultipliedByComposite: false,
   };
 
@@ -1978,7 +2027,7 @@ export function runBackdropPass(options = {}) {
       }
       if (uniforms.offset !== undefined) setUniform1f(gl, programs, programKey, 'u_offset', uniforms.offset);
       if (uniforms.premultiply !== undefined) {
-        setUniform1i(gl, programs, programKey, 'u_premultiply', uniforms.premultiply);
+        setUniform1iRequired(gl, programs, programKey, 'u_premultiply', uniforms.premultiply);
       }
       if (uniforms.weights) {
         setUniform1fv(gl, programs, programKey, 'u_weights', uniforms.weights);
@@ -2145,7 +2194,10 @@ export function runBackdropPass(options = {}) {
         uniforms.offset = step.offset;
       }
       drawPassTo(programKey, dst, step.width, step.height, working.texture, uniforms);
-      if (step.kind === 'copy') chainPremultiplied = true;
+      if (step.kind === 'copy') {
+        chainPremultiplied = true;
+        result.premultipliedAlpha = true;
+      }
       result.passCount += 1;
       result.passes.push({
         kind: step.kind,
@@ -2243,9 +2295,11 @@ export function runBackdropPass(options = {}) {
     setUniform4f(gl, programs, 'composite', 'u_tintColor', result.tintColor);
     setUniform1f(gl, programs, 'composite', 'u_opacity', opacity);
     // M1263: blurred chain output is premultiplied; blur(0) skips the copy pass
-    // so the composite converts the raw straight snapshot once instead.
+    // so the composite fetches the raw straight snapshot per-texel premultiplied
+    // instead. Fail closed if either upload is dropped (GL default 0 = straight).
+    setUniform1iRequired(gl, programs, 'composite', 'u_premultiplyBg', chainPremultiplied ? 0 : 1);
     result.bgPremultipliedByComposite = !chainPremultiplied;
-    setUniform1i(gl, programs, 'composite', 'u_premultiplyBg', chainPremultiplied ? 0 : 1);
+    result.premultipliedAlpha = true;
     // M769 clip-mask uniforms (rounded-rect default: type 0 + zeroed data keeps
     // the pre-existing composite behavior byte-identical). Polygon points are
     // uploaded as a flat Float32Array of [x0, y0, x1, y1, ...] page coords.
