@@ -382,8 +382,17 @@ export function createLayoutEngine(options = {}) {
     'textOverflow', 'text-overflow', 'alignSelf', 'align-self', 'alignContent', 'align-content',
     'order', 'tableLayout', 'table-layout', 'borderCollapse', 'border-collapse', 'borderSpacing',
     'border-spacing', 'captionSide', 'caption-side', 'emptyCells', 'empty-cells',
+    'margin',
     ...MARGIN_ALIAS_KEYS,
   ];
+  const MARGIN_LOWER_KEYS = new Set([
+    'margin', 'marginall',
+    'top', 'mt', 'margintop', 'margin-top',
+    'right', 'mr', 'marginright', 'margin-right',
+    'bottom', 'mb', 'marginbottom', 'margin-bottom',
+    'left', 'ml', 'marginleft', 'margin-left',
+    'block-start', 'block-end', 'inline-start', 'inline-end',
+  ]);
   function styleFieldsParts(source, sink, depth) {
     if (source == null || depth > 3) return;
     if (typeof source === 'string') {
@@ -399,10 +408,9 @@ export function createLayoutEngine(options = {}) {
       }
       const css = source.cssText;
       if (typeof css === 'string') {
-        // Full cssText comparison is exact and needs zero substring allocation
-        // (and cssText serializes all CSSOM longhands — no getPropertyValue calls).
         if (css) sink.push('#css', css);
-      } else if (typeof source.getPropertyValue === 'function') {
+      }
+      if (typeof source.getPropertyValue === 'function') {
         const gp = source.getPropertyValue;
         for (let i = 0; i < GP_PROPS.length; i++) {
           const prop = GP_PROPS[i];
@@ -412,6 +420,15 @@ export function createLayoutEngine(options = {}) {
           } catch (_e) { /* ignore */ }
         }
       }
+      try {
+        const keys = Object.keys(source);
+        for (let i = 0; i < keys.length; i++) {
+          const key = keys[i];
+          if (!MARGIN_LOWER_KEYS.has(key.trim().toLowerCase())) continue;
+          const val = fieldValue(source[key]);
+          if (val !== null && val !== undefined && val !== '') sink.push(key, val);
+        }
+      } catch (_e) { /* ignore */ }
       const margins = source.margins;
       if (margins && typeof margins === 'object' && margins !== source) {
         styleFieldsParts(margins, sink, depth + 1);
@@ -472,12 +489,18 @@ export function createLayoutEngine(options = {}) {
         const maps = [node._attrs, node.attributes];
         for (let m = 0; m < 2; m++) {
           const map = maps[m];
-          if (!map || typeof map !== 'object' || (map.size === 0)) continue;
+          if (!map || typeof map !== 'object') continue;
           try {
             if (map instanceof Map || typeof map.keys === 'function') {
               for (const k of map.keys()) {
                 const lk = String(k).toLowerCase();
                 if (lk === 'viewbox' || lk === 'width' || lk === 'height') parts.push('#sm', lk, map.get(k));
+              }
+            } else {
+              const oks = Object.keys(map);
+              for (let oi = 0; oi < oks.length; oi++) {
+                const lk = String(oks[oi]).toLowerCase();
+                if (lk === 'viewbox' || lk === 'width' || lk === 'height') parts.push('#sm', lk, map[oks[oi]]);
               }
             }
           } catch (_e) { /* ignore */ }
@@ -704,15 +727,12 @@ export function createLayoutEngine(options = {}) {
         const oldFn = cached.hookFnIds[h];
         const newFn = fresh.hookFnIds[h];
         if (oldFn === newFn) continue;
+        if (!oldFn || !newFn) return false;
         const log = recorded[h];
+        if (!log) return false;
         if (log.size === 0) {
-          // Hook never consulted last pass. Safe only if still equivalent
-          // role-wise; if a non-null hook replaced null on a channel js-layout
-          // conditionally consults, conservatively relayout.
-          if (!oldFn || !newFn) return false;
           continue;
         }
-        if (!oldFn || !newFn) return false;
         if (!replayLogMatches(newFn, log)) return false;
       }
     }
@@ -727,7 +747,11 @@ export function createLayoutEngine(options = {}) {
       for (let i = 0; i < 80; i++) {
         try { if (readStyleU32(a, i) !== readStyleU32(b, i)) return false; } catch (_e) { return false; }
       }
-      return true;
+      const pa = [];
+      const pb = [];
+      styleFieldsParts(a, pa, 0);
+      styleFieldsParts(b, pb, 0);
+      return fieldsEqual(pa, pb);
     }
     if (Array.isArray(a) || Array.isArray(b)) {
       if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
