@@ -71,6 +71,11 @@ function ensureAirErrorCode(err) {
   return typeof readProp(err, 'code') === 'string';
 }
 
+function materializeBytes(source) {
+  const copy = new Uint8Array(source);
+  return { bytes: copy, byteLength: copy.byteLength };
+}
+
 function rethrowAirError(err, fallbackCode, wrapLabel, fallbackDetail) {
   if (isAirFormatError(err) && ensureAirErrorCode(err)) {
     throw err;
@@ -150,8 +155,10 @@ function sectionEntriesFromInput(input) {
         let byteLength;
         try {
           const view = toByteView(readSectionField(s, 'bytes', i), `sections[${i}].bytes`);
-          bytes = view.slice();
-          byteLength = bytes.byteLength;
+          const snapshotted = view.slice();
+          const materialized = materializeBytes(snapshotted);
+          bytes = materialized.bytes;
+          byteLength = materialized.byteLength;
         } catch (err) {
           rethrowAirError(err, AIR_ERROR_CODES.BAD_VALUE, `sections[${i}].bytes must be a readable byte view`, 'unreadable section bytes');
         }
@@ -209,8 +216,15 @@ export function encodeAirPackage(input) {
     let bytes;
     let byteLength = e.byteLength;
     try {
-      bytes = toByteView(e.bytes, `sections[${i}].bytes`);
-      if (byteLength === undefined) byteLength = bytes.byteLength;
+      const view = toByteView(e.bytes, `sections[${i}].bytes`);
+      let materialized;
+      if (byteLength === undefined) {
+        materialized = materializeBytes(view.slice());
+      } else {
+        materialized = materializeBytes(view);
+      }
+      bytes = materialized.bytes;
+      if (byteLength === undefined) byteLength = materialized.byteLength;
     } catch (err) {
       rethrowAirError(err, AIR_ERROR_CODES.BAD_VALUE, `sections[${i}].bytes must be a readable byte view`, 'unreadable section bytes');
     }
