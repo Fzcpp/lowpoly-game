@@ -152,13 +152,12 @@
  *   也可用扁平 `outlineStyle`），或在填充 item 上携带 `outline` 对象（`{ width|
  *   outlineWidth, color|outlineColor, offset|outlineOffset, style }`，扁平 outlineWidths
  *   同理），renderer 的 repack（`planItemHasOutline`）与本模块的组合展开保证它落屏。
- * - 颜色函数（M700，M685 G11；M772 补命名色）：`parseColor` 接受
- *   hsl/hsla、hwb、lab/lch、oklab/oklch 与 color(srgb …)，与
- *   air-style/values.mjs 同口径（逗号与空格/斜杠形态、`none` 取初始值、
- *   Lab/OKLab 转 sRGB 并钳制）；畸形现代形态抛 RangeError，非颜色字符串仍抛
- *   TypeError。M772 起另接受全部 148 个 CSS 命名颜色（air-style
- *   NAMED_COLORS 的 47 个常用名是本表的子集且数值一致）；`currentColor` 仍抛 TypeError（裸 spec 无计算色可取，
- *   阴影归一化层按不透明黑降级，见 resolveShadowLayerColor）。
+ * - 颜色函数（M1446 收敛）：`parseColor` 的字符串解析委托 air-style/values.mjs
+ *   正典 `parseColor`（唯一事实源，含 color-mix 与命名色子集），仅保留
+ *   数组/`{r,g,b,a}` 入参透传与本层抛错契约（畸形颜色形态抛 RangeError、
+ *   非颜色输入抛 TypeError）；`currentColor` 在裸 spec 无计算色时仍抛
+ *   TypeError（显式传入第二参 currentColor 时按正典解析），阴影归一化层按
+ *   不透明黑降级（见 resolveShadowLayerColor）。
  * - 原生表单控件（M873，M836 G16/G23）：裸 spec 携带 `formControl` 声明
  *   `{ kind: 'range'|'checkbox'|'radio', fraction|checked|indeterminate|
  *   dotScale, accentColor|color, trackColor|baseColor, borderColor,
@@ -217,6 +216,7 @@ import {
   CLIP_TABLE_WIDTH,
   OUTLINE_STYLE,
 } from './shaders.mjs';
+import { parseColor as parseCanonicalColor } from '../air-style/values.mjs';
 
 function attribOffset(name) {
   const found = INSTANCE_ATTRIBS.find((a) => a.name === name);
@@ -307,69 +307,10 @@ function clamp01(v) {
   return v < 0 ? 0 : (v > 1 ? 1 : v);
 }
 
-// M772: CSS named colors — the full CSS Color 4 keyword set (148 names,
-// 0..255 sRGB triplets). air-style/values.mjs NAMED_COLORS carries only a
-// 47-name common subset, so this table is a superset of it (every shared
-// name has identical values; verified by the m772 parity test against both
-// tables). air-render parseColor historically threw TypeError on bare
-// names, so a shadow layer written `color: 'red'` silently degraded to
-// opaque black in the normalizers below while the style resolver painted
-// red. parseColor now accepts the keyword set; `currentColor` stays
-// unsupported here (it needs the element's computed color, which a bare
-// spec does not carry) and still throws TypeError so callers keep their
-// degrade-to-black fallback.
-const NAMED_COLORS_255 = Object.freeze({
-  aliceblue: [240, 248, 255], antiquewhite: [250, 235, 215], aqua: [0, 255, 255],
-  aquamarine: [127, 255, 212], azure: [240, 255, 255], beige: [245, 245, 220],
-  bisque: [255, 228, 196], black: [0, 0, 0], blanchedalmond: [255, 235, 205],
-  blue: [0, 0, 255], blueviolet: [138, 43, 226], brown: [165, 42, 42],
-  burlywood: [222, 184, 135], cadetblue: [95, 158, 160], chartreuse: [127, 255, 0],
-  chocolate: [210, 105, 30], coral: [255, 127, 80], cornflowerblue: [100, 149, 237],
-  cornsilk: [255, 248, 220], crimson: [220, 20, 60], cyan: [0, 255, 255],
-  darkblue: [0, 0, 139], darkcyan: [0, 139, 139], darkgoldenrod: [184, 134, 11],
-  darkgray: [169, 169, 169], darkgreen: [0, 100, 0], darkgrey: [169, 169, 169],
-  darkkhaki: [189, 183, 107], darkmagenta: [139, 0, 139], darkolivegreen: [85, 107, 47],
-  darkorange: [255, 140, 0], darkorchid: [153, 50, 204], darkred: [139, 0, 0],
-  darksalmon: [233, 150, 122], darkseagreen: [143, 188, 143], darkslateblue: [72, 61, 139],
-  darkslategray: [47, 79, 79], darkslategrey: [47, 79, 79], darkturquoise: [0, 206, 209],
-  darkviolet: [148, 0, 211], deeppink: [255, 20, 147], deepskyblue: [0, 191, 255],
-  dimgray: [105, 105, 105], dimgrey: [105, 105, 105], dodgerblue: [30, 144, 255],
-  firebrick: [178, 34, 34], floralwhite: [255, 250, 240], forestgreen: [34, 139, 34],
-  fuchsia: [255, 0, 255], gainsboro: [220, 220, 220], ghostwhite: [248, 248, 255],
-  gold: [255, 215, 0], goldenrod: [218, 165, 32], gray: [128, 128, 128],
-  green: [0, 128, 0], greenyellow: [173, 255, 47], grey: [128, 128, 128],
-  honeydew: [240, 255, 240], hotpink: [255, 105, 180], indianred: [205, 92, 92],
-  indigo: [75, 0, 130], ivory: [255, 255, 240], khaki: [240, 230, 140],
-  lavender: [230, 230, 250], lavenderblush: [255, 240, 245], lawngreen: [124, 252, 0],
-  lemonchiffon: [255, 250, 205], lightblue: [173, 216, 230], lightcoral: [240, 128, 128],
-  lightcyan: [224, 255, 255], lightgoldenrodyellow: [250, 250, 210], lightgray: [211, 211, 211],
-  lightgreen: [144, 238, 144], lightgrey: [211, 211, 211], lightpink: [255, 182, 193],
-  lightsalmon: [255, 160, 122], lightseagreen: [32, 178, 170], lightskyblue: [135, 206, 250],
-  lightslategray: [119, 136, 153], lightslategrey: [119, 136, 153], lightsteelblue: [176, 196, 222],
-  lightyellow: [255, 255, 224], lime: [0, 255, 0], limegreen: [50, 205, 50],
-  linen: [250, 240, 230], magenta: [255, 0, 255], maroon: [128, 0, 0],
-  mediumaquamarine: [102, 205, 170], mediumblue: [0, 0, 205], mediumorchid: [186, 85, 211],
-  mediumpurple: [147, 112, 219], mediumseagreen: [60, 179, 113], mediumslateblue: [123, 104, 238],
-  mediumspringgreen: [0, 250, 154], mediumturquoise: [72, 209, 204], mediumvioletred: [199, 21, 133],
-  midnightblue: [25, 25, 112], mintcream: [245, 255, 250], mistyrose: [255, 228, 225],
-  moccasin: [255, 228, 181], navajowhite: [255, 222, 173], navy: [0, 0, 128],
-  oldlace: [253, 245, 230], olive: [128, 128, 0], olivedrab: [107, 142, 35],
-  orange: [255, 165, 0], orangered: [255, 69, 0], orchid: [218, 112, 214],
-  palegoldenrod: [238, 232, 170], palegreen: [152, 251, 152], paleturquoise: [175, 238, 238],
-  palevioletred: [219, 112, 147], papayawhip: [255, 239, 213], peachpuff: [255, 218, 185],
-  peru: [205, 133, 63], pink: [255, 192, 203], plum: [221, 160, 221],
-  powderblue: [176, 224, 230], purple: [128, 0, 128], rebeccapurple: [102, 51, 153],
-  red: [255, 0, 0], rosybrown: [188, 143, 143], royalblue: [65, 105, 225],
-  saddlebrown: [139, 69, 19], salmon: [250, 128, 114], sandybrown: [244, 164, 96],
-  seagreen: [46, 139, 87], seashell: [255, 245, 238], sienna: [160, 82, 45],
-  silver: [192, 192, 192], skyblue: [135, 206, 235], slateblue: [106, 90, 205],
-  slategray: [112, 128, 144], slategrey: [112, 128, 144], snow: [255, 250, 250],
-  springgreen: [0, 255, 127], steelblue: [70, 130, 180], tan: [210, 180, 140],
-  teal: [0, 128, 128], thistle: [216, 191, 216], tomato: [255, 99, 71],
-  turquoise: [64, 224, 208], violet: [238, 130, 238], wheat: [245, 222, 179],
-  white: [255, 255, 255], whitesmoke: [245, 245, 245], yellow: [255, 255, 0],
-  yellowgreen: [154, 205, 50],
-});
+// M1446: string color parsing converges on the canonical owner
+// air-style/values.mjs parseColor (no ESM cycle: values.mjs never imports
+// this module). The wrapper below forwards strings verbatim and converts
+// {r,g,b,a} to the [r,g,b,a] array shape batch callers expect.
 
 // M772: shared shadow-layer color resolution for both normalizers. A CSS
 // `currentColor` token cannot be resolved without the element color, so it
@@ -388,243 +329,17 @@ function resolveShadowLayerColor(colorRaw) {
   }
 }
 
-// M700 (M685 G11 follow-up): hsl/hwb/lab/lch/oklab/oklch and color(srgb …)
-// mirror air-style/values.mjs parseColor. Comma and space/slash forms where
-// CSS defines them; `none` takes the initial value (0, alpha 1). Lab/LCH and
-// OKLab/OKLCH convert to sRGB with out-of-gamut channels clamped. These
-// helpers return null on malformed input so parseColor keeps its throwing
-// contract; they never throw themselves (except hostile getters, caught by
-// the caller wrapper below).
-const COLOR_NUM_RE = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i;
+// M1446: batch color contract over the canonical parser. Array / typed-array
+// and {r,g,b,a} inputs keep their historical passthrough (finite-checked,
+// clamped, alpha defaulting to 1). String inputs delegate to
+// air-style/values.mjs parseColor (which also handles `transparent`, the
+// 47-name NAMED_COLORS subset, and color-mix); a null canonical result keeps
+// the historical error split — strings shaped like a color function/hex
+// throw RangeError, everything else throws TypeError. `currentColor` is
+// forwarded as the canonical second argument when the caller supplies it.
+const COLOR_FUNCTION_SHAPE_RE = /^(?:#|rgba?\s*\(|hsla?\s*\(|hwb\s*\(|lab\s*\(|lch\s*\(|oklab\s*\(|oklch\s*\(|color\s*\(|color-mix\s*\()/i;
 
-function colorSplitFunctionalArgs(inner) {
-  const text = String(inner).trim();
-  if (!text) return null;
-  let rgbPart = text;
-  let alphaPart = null;
-  const slashIdx = text.indexOf('/');
-  if (slashIdx >= 0) {
-    rgbPart = text.slice(0, slashIdx).trim();
-    alphaPart = text.slice(slashIdx + 1).trim();
-    if (!alphaPart || alphaPart.includes('/')) return null;
-  }
-  let channels;
-  if (rgbPart.includes(',')) {
-    const parts = rgbPart.split(',').map((p) => p.trim());
-    if (parts.length === 4 && alphaPart === null) alphaPart = parts.pop();
-    channels = parts;
-  } else {
-    channels = rgbPart.split(/\s+/).filter(Boolean);
-  }
-  return { channels, alphaPart };
-}
-
-function colorAlphaValue(parsed) {
-  if (parsed.alphaPart === null) return 1;
-  const t = parsed.alphaPart.trim().toLowerCase();
-  if (t === 'none') return 1;
-  if (t.endsWith('%')) {
-    const numPart = t.slice(0, -1);
-    if (!COLOR_NUM_RE.test(numPart)) return null;
-    const n = Number(numPart);
-    return Number.isFinite(n) ? clamp01(n / 100) : null;
-  }
-  if (!COLOR_NUM_RE.test(t)) return null;
-  const n = Number(t);
-  return Number.isFinite(n) ? clamp01(n) : null;
-}
-
-function colorScaledToken(token, percentScale, noneValue) {
-  const t = String(token).trim().toLowerCase();
-  if (t === 'none') return noneValue;
-  if (t.endsWith('%')) {
-    const numPart = t.slice(0, -1);
-    if (!COLOR_NUM_RE.test(numPart)) return null;
-    const n = Number(numPart);
-    return Number.isFinite(n) ? (n / 100) * percentScale : null;
-  }
-  if (!COLOR_NUM_RE.test(t)) return null;
-  const n = Number(t);
-  return Number.isFinite(n) ? n : null;
-}
-
-function colorPercentToken(token) {
-  const t = String(token).trim().toLowerCase();
-  if (t === 'none') return 0;
-  if (!t.endsWith('%')) return null;
-  const numPart = t.slice(0, -1);
-  if (!COLOR_NUM_RE.test(numPart)) return null;
-  const n = Number(numPart);
-  return Number.isFinite(n) ? n / 100 : null;
-}
-
-function colorHueToken(token) {
-  const t = String(token).trim().toLowerCase();
-  if (t === 'none') return 0;
-  const m = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(deg|rad|grad|turn)?$/.exec(t);
-  if (!m) return null;
-  const v = Number(m[1]);
-  if (!Number.isFinite(v)) return null;
-  const unit = (m[2] || '').toLowerCase();
-  if (unit === '' || unit === 'deg') return v;
-  if (unit === 'turn') return v * 360;
-  if (unit === 'grad') return v * 0.9;
-  if (unit === 'rad') return (v * 180) / Math.PI;
-  return null;
-}
-
-function colorHue2rgb(p, q, t) {
-  let x = t;
-  if (x < 0) x += 1;
-  if (x > 1) x -= 1;
-  if (x < 1 / 6) return p + (q - p) * 6 * x;
-  if (x < 1 / 2) return q;
-  if (x < 2 / 3) return p + (q - p) * (2 / 3 - x) * 6;
-  return p;
-}
-
-function colorHslToRgb(hDeg, s, l, a) {
-  const h = (((hDeg % 360) + 360) % 360) / 360;
-  if (s === 0) return [l, l, l, a];
-  const q = l < 0.5 ? l * (1 + s) : l + s - l * s;
-  const p = 2 * l - q;
-  return [colorHue2rgb(p, q, h + 1 / 3), colorHue2rgb(p, q, h), colorHue2rgb(p, q, h - 1 / 3), a];
-}
-
-function colorSrgbFromLinear(r, g, b, a) {
-  const enc = (c) => (c <= 0.0031308 ? 12.92 * c : 1.055 * Math.pow(c, 1 / 2.4) - 0.055);
-  return [clamp01(enc(r)), clamp01(enc(g)), clamp01(enc(b)), clamp01(a)];
-}
-
-function colorSrgbFromOklab(l, aCh, bCh, alpha) {
-  const l3 = (l + 0.3963377774 * aCh + 0.2158037573 * bCh) ** 3;
-  const m3 = (l - 0.1055613458 * aCh - 0.0638541728 * bCh) ** 3;
-  const s3 = (l - 0.0894841775 * aCh - 1.291485548 * bCh) ** 3;
-  const r = 4.0767416621 * l3 - 3.3077115913 * m3 + 0.2309699292 * s3;
-  const g = -1.2684380046 * l3 + 2.6097574011 * m3 - 0.3413193965 * s3;
-  const b = -0.0041960863 * l3 - 0.7034186147 * m3 + 1.707614701 * s3;
-  return colorSrgbFromLinear(r, g, b, alpha);
-}
-
-function colorSrgbFromLab(l100, aCh, bCh, alpha) {
-  const fy = (l100 + 16) / 116;
-  const fx = fy + aCh / 500;
-  const fz = fy - bCh / 200;
-  const eps = 216 / 24389;
-  const kappa = 24389 / 27;
-  const xr = fx ** 3 > eps ? fx ** 3 : (116 * fx - 16) / kappa;
-  const yr = l100 > kappa * eps ? fy ** 3 : l100 / kappa;
-  const zr = fz ** 3 > eps ? fz ** 3 : (116 * fz - 16) / kappa;
-  const x = xr * 0.95047;
-  const y = yr;
-  const z = zr * 1.08883;
-  const r = 3.2404542 * x - 1.5371385 * y - 0.4985314 * z;
-  const g = -0.969266 * x + 1.8760108 * y + 0.041556 * z;
-  const b = 0.0556434 * x - 0.2040259 * y + 1.0572252 * z;
-  return colorSrgbFromLinear(r, g, b, alpha);
-}
-
-function parseModernColorFunction(s) {
-  let m = /^hsla?\((.*)\)$/i.exec(s);
-  if (m) {
-    const parsed = colorSplitFunctionalArgs(m[1]);
-    if (!parsed || parsed.channels.length !== 3) return null;
-    const h = colorHueToken(parsed.channels[0]);
-    const sv = colorPercentToken(parsed.channels[1]);
-    const lv = colorPercentToken(parsed.channels[2]);
-    const a = colorAlphaValue(parsed);
-    if (h === null || sv === null || lv === null || a === null) return null;
-    return colorHslToRgb(h, clamp01(sv), clamp01(lv), a);
-  }
-  m = /^hwb\((.*)\)$/i.exec(s);
-  if (m) {
-    if (m[1].includes(',')) return null;
-    const parsed = colorSplitFunctionalArgs(m[1]);
-    if (!parsed || parsed.channels.length !== 3) return null;
-    const h = colorHueToken(parsed.channels[0]);
-    const wRaw = colorPercentToken(parsed.channels[1]);
-    const bRaw = colorPercentToken(parsed.channels[2]);
-    const a = colorAlphaValue(parsed);
-    if (h === null || wRaw === null || bRaw === null || a === null) return null;
-    const w = clamp01(wRaw);
-    const b = clamp01(bRaw);
-    if (w + b >= 1) {
-      const gray = w / (w + b);
-      return [gray, gray, gray, a];
-    }
-    const pure = colorHslToRgb(h, 1, 0.5, 1);
-    const f = 1 - w - b;
-    return [pure[0] * f + w, pure[1] * f + w, pure[2] * f + w, a];
-  }
-  m = /^oklab\((.*)\)$/i.exec(s);
-  if (m) {
-    if (m[1].includes(',')) return null;
-    const parsed = colorSplitFunctionalArgs(m[1]);
-    if (!parsed || parsed.channels.length !== 3) return null;
-    const l = colorScaledToken(parsed.channels[0], 1, 0);
-    const ca = colorScaledToken(parsed.channels[1], 0.4, 0);
-    const cb = colorScaledToken(parsed.channels[2], 0.4, 0);
-    const a = colorAlphaValue(parsed);
-    if (l === null || ca === null || cb === null || a === null) return null;
-    return colorSrgbFromOklab(l, ca, cb, a);
-  }
-  m = /^oklch\((.*)\)$/i.exec(s);
-  if (m) {
-    if (m[1].includes(',')) return null;
-    const parsed = colorSplitFunctionalArgs(m[1]);
-    if (!parsed || parsed.channels.length !== 3) return null;
-    const l = colorScaledToken(parsed.channels[0], 1, 0);
-    const cRaw = colorScaledToken(parsed.channels[1], 0.4, 0);
-    const h = colorHueToken(parsed.channels[2]);
-    const a = colorAlphaValue(parsed);
-    if (l === null || cRaw === null || h === null || a === null) return null;
-    const c = Math.max(0, cRaw);
-    const rad = (h * Math.PI) / 180;
-    return colorSrgbFromOklab(l, c * Math.cos(rad), c * Math.sin(rad), a);
-  }
-  m = /^lab\((.*)\)$/i.exec(s);
-  if (m) {
-    if (m[1].includes(',')) return null;
-    const parsed = colorSplitFunctionalArgs(m[1]);
-    if (!parsed || parsed.channels.length !== 3) return null;
-    const l = colorScaledToken(parsed.channels[0], 100, 0);
-    const ca = colorScaledToken(parsed.channels[1], 125, 0);
-    const cb = colorScaledToken(parsed.channels[2], 125, 0);
-    const a = colorAlphaValue(parsed);
-    if (l === null || ca === null || cb === null || a === null) return null;
-    return colorSrgbFromLab(l, ca, cb, a);
-  }
-  m = /^lch\((.*)\)$/i.exec(s);
-  if (m) {
-    if (m[1].includes(',')) return null;
-    const parsed = colorSplitFunctionalArgs(m[1]);
-    if (!parsed || parsed.channels.length !== 3) return null;
-    const l = colorScaledToken(parsed.channels[0], 100, 0);
-    const cRaw = colorScaledToken(parsed.channels[1], 150, 0);
-    const h = colorHueToken(parsed.channels[2]);
-    const a = colorAlphaValue(parsed);
-    if (l === null || cRaw === null || h === null || a === null) return null;
-    const c = Math.max(0, cRaw);
-    const rad = (h * Math.PI) / 180;
-    return colorSrgbFromLab(l, c * Math.cos(rad), c * Math.sin(rad), a);
-  }
-  m = /^color\((.*)\)$/i.exec(s);
-  if (m) {
-    if (m[1].includes(',')) return null;
-    const parsed = colorSplitFunctionalArgs(m[1]);
-    if (!parsed || parsed.channels.length !== 4) return null;
-    if (parsed.channels[0].trim().toLowerCase() !== 'srgb') return null;
-    const r = colorScaledToken(parsed.channels[1], 1, 0);
-    const g = colorScaledToken(parsed.channels[2], 1, 0);
-    const b = colorScaledToken(parsed.channels[3], 1, 0);
-    const a = colorAlphaValue(parsed);
-    if (r === null || g === null || b === null || a === null) return null;
-    return [clamp01(r), clamp01(g), clamp01(b), a];
-  }
-  return null;
-}
-
-export function parseColor(input) {
+export function parseColor(input, currentColor = null) {
   if (Array.isArray(input) || ArrayBuffer.isView(input)) {
     if (input.length < 3) throw new RangeError('parseColor: expected at least 3 components');
     return [
@@ -643,67 +358,9 @@ export function parseColor(input) {
     ];
   }
   if (typeof input === 'string') {
-    const s = input.trim().toLowerCase();
-    if (s === 'transparent') return [0, 0, 0, 0];
-    // M772: CSS named colors (see NAMED_COLORS_255). `currentcolor` has no
-    // resolvable value here and still throws TypeError below.
-    if (hasOwn(NAMED_COLORS_255, s)) {
-      const named = NAMED_COLORS_255[s];
-      return [named[0] / 255, named[1] / 255, named[2] / 255, 1];
-    }
-    if (s.startsWith('#')) {
-      const hex = s.slice(1);
-      if (hex.length === 3 || hex.length === 4) {
-        const r = parseInt(hex[0] + hex[0], 16) / 255;
-        const g = parseInt(hex[1] + hex[1], 16) / 255;
-        const b = parseInt(hex[2] + hex[2], 16) / 255;
-        const a = hex.length === 4 ? parseInt(hex[3] + hex[3], 16) / 255 : 1;
-        if ([r, g, b, a].some((v) => Number.isNaN(v))) throw new RangeError(`parseColor: invalid hex ${input}`);
-        return [r, g, b, a];
-      }
-      if (hex.length === 6 || hex.length === 8) {
-        const r = parseInt(hex.slice(0, 2), 16) / 255;
-        const g = parseInt(hex.slice(2, 4), 16) / 255;
-        const b = parseInt(hex.slice(4, 6), 16) / 255;
-        const a = hex.length === 8 ? parseInt(hex.slice(6, 8), 16) / 255 : 1;
-        if ([r, g, b, a].some((v) => Number.isNaN(v))) throw new RangeError(`parseColor: invalid hex ${input}`);
-        return [r, g, b, a];
-      }
-      throw new RangeError(`parseColor: invalid hex length ${input}`);
-    }
-    const m = s.match(/^rgba?\(([^)]+)\)$/);
-    if (m) {
-      const tokens = m[1].split(/[\s,/]+/).filter(Boolean);
-      if (tokens.length < 3) throw new RangeError(`parseColor: invalid functional color ${input}`);
-      // CSS Color 4: each channel scales by its own form, so mixed forms like
-      // rgb(255, 50%, 0) keep 255 on the 0..255 scale and 50% on the percent scale.
-      const channels = tokens.map((token) => {
-        const numeric = token.endsWith('%') ? token.slice(0, -1) : token;
-        const v = numeric === '' ? NaN : Number(numeric);
-        if (!Number.isFinite(v)) throw new RangeError(`parseColor: invalid functional color ${input}`);
-        return token.endsWith('%') ? v / 100 : v / 255;
-      });
-      let alpha = 1;
-      if (tokens.length > 3) {
-        const numeric = tokens[3].endsWith('%') ? tokens[3].slice(0, -1) : tokens[3];
-        const v = numeric === '' ? NaN : Number(numeric);
-        alpha = tokens[3].endsWith('%') ? v / 100 : v;
-      }
-      if (!Number.isFinite(alpha)) throw new RangeError(`parseColor: invalid functional color ${input}`);
-      return [
-        clamp01(channels[0]),
-        clamp01(channels[1]),
-        clamp01(channels[2]),
-        clamp01(alpha),
-      ];
-    }
-    // M700: hsl/hwb/lab/lch/oklab/oklch/color(srgb …) with air-style parity.
-    // A malformed modern form throws RangeError like the rgb branch above;
-    // a non-color string falls through to the TypeError below.
-    if (/^(?:hsla?|hwb|lab|lch|oklab|oklch|color)\s*\(/.test(s)) {
-      let modern = null;
-      try { modern = parseModernColorFunction(s); } catch (_e) { modern = null; }
-      if (modern) return modern;
+    const parsed = parseCanonicalColor(input, currentColor);
+    if (parsed) return [parsed.r, parsed.g, parsed.b, parsed.a];
+    if (COLOR_FUNCTION_SHAPE_RE.test(input.trim())) {
       throw new RangeError(`parseColor: invalid functional color ${input}`);
     }
   }
