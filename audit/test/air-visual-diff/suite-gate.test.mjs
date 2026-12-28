@@ -16,6 +16,8 @@ import {
   parseSuiteGateArgs,
   formatSuiteGateHelp,
   evaluateEntryResult,
+  evaluateExpectEval,
+  makeDefaultRunSample,
   resolveSuiteEntries,
   DEFAULT_SUITE,
   SUITE_GATE_SCHEMA,
@@ -458,6 +460,238 @@ test('suite-gate: CLI exits 0 on pass and 1 on fail (offline --config)', () => {
   const res = spawnSync(process.execPath, [cli, '--help'], { encoding: 'utf8', timeout: 30000 });
   assert.equal(res.status, 0, res.stderr);
   assert.ok(String(res.stdout).includes('--ref-dir'));
+});
+
+// Real air-sample-runner report shape: eval step output lands in
+// `report.steps.list[i]` as `{ type: 'eval', ok: true, result: <string> }`
+// where `result` is `boundStepEvalResult(value)` — a JSON string for plain
+// objects. The gate must read expectEval evidence from there (not only the
+// invented `expectEvalResult` alias).
+function realRunnerRunWithEval(evalValue, extra = {}) {
+  return {
+    exitCode: 0,
+    report: {
+      pass: true,
+      stepsPass: true,
+      console: { consoleErrorCount: 0, pageErrorCount: 0 },
+      diagnostics: { mode: 'webgl2-3d' },
+      steps: {
+        list: [
+          { index: 0, type: 'wait', ok: true, detail: 'waited 1ms', elapsedMs: 1 },
+          { index: 1, type: 'eval', ok: true, result: JSON.stringify(evalValue), elapsedMs: 2 },
+        ],
+        count: 2,
+        pass: true,
+        timedOut: false,
+      },
+      checkpoints: null,
+    },
+    screenshotPath: '/fake/shot.png',
+    screenshotBytes: SCREENSHOT,
+    ...extra,
+  };
+}
+
+test('suite-gate: expectEval reads evidence from real runner report.steps.list eval result', async () => {
+  await withTempDir('suite-gate-', async (tmp) => {
+    const entry = passingEntry({ expectEval: '{"width":120}' });
+    const ok = await runSuiteGate(
+      { entries: [entry], outDir: path.join(tmp, 'ok') },
+      passingDeps({
+        runSample: async () => realRunnerRunWithEval({ ok: true, width: 120, height: 40, display: 'block' }),
+      }),
+    );
+    assert.equal(ok.pass, true, JSON.stringify(ok.entries[0].reasons));
+    assert.equal(ok.exitCode, 0);
+
+    const bad = await runSuiteGate(
+      { entries: [entry], outDir: path.join(tmp, 'bad') },
+      passingDeps({
+        runSample: async () => realRunnerRunWithEval({ ok: true, width: 0, height: 0, display: 'block' }),
+      }),
+    );
+    assert.equal(bad.pass, false);
+    assert.equal(bad.exitCode, 1);
+    assert.ok(bad.entries[0].reasons.some((r) => /expectEval/.test(r)), JSON.stringify(bad.entries[0].reasons));
+  });
+});
+
+test('suite-gate: expectEval matches the eval step carrying the predicate keys', () => {
+  const run = realRunnerRunWithEval({ width: 120, height: 40, display: 'block' });
+  run.report.steps.list.unshift({
+    index: 99,
+    type: 'eval',
+    ok: true,
+    result: JSON.stringify({ unrelated: true }),
+    elapsedMs: 1,
+  });
+  const verdict = evaluateExpectEval({ expectEval: '{"width":120}' }, run);
+  assert.equal(verdict.checked, true);
+  assert.equal(verdict.pass, true, JSON.stringify(verdict.reasons));
+});
+
+test('suite-gate: makeDefaultRunSample injects expectEvalExpr eval step (merged with stepsPath) and adopts evidence', async () => {
+  await withTempDir('suite-gate-', async (tmp) => {
+    const stepsPath = path.join(tmp, 'steps.json');
+    fs.writeFileSync(stepsPath, JSON.stringify([{ type: 'wait', ms: 1 }]));
+    const seen = [];
+    const fakeRunner = async (options) => {
+      seen.push(options);
+      const steps = JSON.parse(options.stepsJson);
+      return {
+        exitCode: 0,
+        reportPath: options.reportPath,
+        screenshotPath: options.screenshotPath,
+        report: {
+          pass: true,
+          stepsPass: true,
+          console: { consoleErrorCount: 0, pageErrorCount: 0 },
+          diagnostics: { mode: 'webgl2-3d' },
+          steps: {
+            list: steps.map((s, i) => (s.type === 'eval'
+              ? { index: i, type: 'eval', ok: true, result: JSON.stringify({ ok: true, width: 200, height: 48, display: 'block' }), elapsedMs: 2 }
+              : { index: i, type: s.type, ok: true, elapsedMs: 1 })),
+            count: steps.length,
+            pass: true,
+            timedOut: false,
+          },
+        },
+      };
+    };
+    const outDir = path.join(tmp, 'out');
+    const runSample = makeDefaultRunSample(outDir, { runSample: fakeRunner });
+    const entry = passingEntry({
+      stepsPath,
+      expectEval: '{"width":200}',
+      expectEvalExpr: "(() => { const el = document.querySelector('#start'); const r = el.getBoundingClientRect(); return { ok: !!el, width: r.width, height: r.height, display: getComputedStyle(el).display }; })()",
+    });
+    const result = await runSuiteGate(
+      { entries: [entry], outDir },
+      { runSample, compareImages: async () => ({ tol24: 0, meanAbsDiff: 0, meanAbs: 0 }) },
+    );
+    assert.equal(result.pass, true, JSON.stringify(result.entries[0].reasons));
+    assert.equal(seen.length, 1);
+    assert.equal(seen[0].stepsFile, undefined);
+    const sentSteps = JSON.parse(seen[0].stepsJson);
+    assert.equal(sentSteps.length, 2);
+    assert.deepEqual(sentSteps[0], { type: 'wait', ms: 1 });
+    assert.equal(sentSteps[1].type, 'eval');
+    assert.equal(sentSteps[1].expr, entry.expectEvalExpr);
+  });
+});
+
+test('suite-gate: makeDefaultRunSample adopts the last eval step result as expectEvalResult', async () => {
+  await withTempDir('suite-gate-', async (tmp) => {
+    const outDir = path.join(tmp, 'out');
+    const runSample = makeDefaultRunSample(outDir, {
+      runSample: async (options) => ({
+        exitCode: 0,
+        reportPath: options.reportPath,
+        screenshotPath: options.screenshotPath,
+        report: {
+          pass: true,
+          stepsPass: true,
+          console: { consoleErrorCount: 0, pageErrorCount: 0 },
+          diagnostics: { mode: 'webgl2-3d' },
+          steps: {
+            list: [{ index: 0, type: 'eval', ok: true, result: JSON.stringify({ ok: true, width: 90, height: 30, display: 'block' }), elapsedMs: 1 }],
+            count: 1,
+            pass: true,
+            timedOut: false,
+          },
+        },
+      }),
+    });
+    const run = await runSample({
+      id: 'adopt',
+      gameId: 'brick-breaker',
+      expectEval: '{"width":90}',
+      expectEvalExpr: '({ ok: true })',
+    });
+    assert.deepEqual(run.expectEvalResult, { ok: true, width: 90, height: 30, display: 'block' });
+    const verdict = evaluateExpectEval({ expectEval: '{"width":90}' }, run);
+    assert.equal(verdict.pass, true, JSON.stringify(verdict.reasons));
+  });
+});
+
+test('suite-gate: makeDefaultRunSample forwards stepsPath as stepsFile when no expectEvalExpr', async () => {
+  await withTempDir('suite-gate-', async (tmp) => {
+    const outDir = path.join(tmp, 'out');
+    const seen = [];
+    const runSample = makeDefaultRunSample(outDir, {
+      runSample: async (options) => {
+        seen.push(options);
+        return {
+          exitCode: 1,
+          reportPath: options.reportPath,
+          screenshotPath: options.screenshotPath,
+          report: { pass: false, stepsPass: null, console: { consoleErrorCount: 0, pageErrorCount: 0 }, diagnostics: { mode: null } },
+        };
+      },
+    });
+    await runSample({ id: 'fwd', gameId: 'boxhead', stepsPath: '/fake/steps.json' });
+    assert.equal(seen.length, 1);
+    assert.equal(seen[0].stepsFile, '/fake/steps.json');
+    assert.equal(seen[0].stepsJson, undefined);
+  });
+});
+
+test('suite-gate: makeDefaultRunSample wires merged stepsJson through the real runner (fail-closed at chrome, no launch)', async () => {
+  await withTempDir('suite-gate-', async (tmp) => {
+    const outDir = path.join(tmp, 'out');
+    const stepsPath = path.join(tmp, 'steps.json');
+    fs.writeFileSync(stepsPath, JSON.stringify([{ type: 'wait', ms: 1 }]));
+    const runSample = makeDefaultRunSample(outDir);
+    const run = await runSample({
+      id: 'real-wiring',
+      gameId: 'brick-breaker',
+      stepsPath,
+      expectEval: '{"width":120}',
+      expectEvalExpr: '({ ok: true, width: 120, height: 40, display: "block" })',
+      chromePath: path.join(tmp, 'no-such-chrome.exe'),
+    });
+    // A malformed/unknown steps option would throw AIR_SAMPLE_STEPS_INVALID
+    // before the chrome check; returning the runner's fail-closed report with
+    // the merged step count recorded proves the `stepsJson` option is parsed
+    // by the real runner (wait + injected eval = 2 steps).
+    assert.equal(run.exitCode, 1);
+    assert.equal(run.report.pass, false);
+    assert.equal(run.report.steps.count, 2);
+    assert.equal(run.report.stepsPass, false);
+    assert.equal(run.expectEvalResult, undefined);
+    assert.ok(fs.existsSync(run.reportPath), 'real runner wrote its fail-closed report');
+  });
+});
+
+test('suite-gate: screen.verdict cannot bypass compareImages or a missing reference', async () => {
+  await withTempDir('suite-gate-', async (tmp) => {
+    let compareCalls = 0;
+    const deps = passingDeps({
+      compareImages: async () => {
+        compareCalls += 1;
+        return { tol24: 0.9, meanAbsDiff: 99, meanAbs: 99 };
+      },
+    });
+    // Bogus self-asserted verdict + missing reference: must fail closed.
+    const noRef = passingEntry({
+      screens: [{ name: 'main', verdict: { tol24: 0, meanAbs: 0 }, tol24Max: 0.05, meanAbsMax: 2 }],
+    });
+    const res1 = await runSuiteGate({ entries: [noRef], outDir: path.join(tmp, 'a') }, deps);
+    assert.equal(res1.pass, false);
+    assert.equal(compareCalls, 0);
+    assert.ok(res1.entries[0].screens[0].reasons.some((r) => /reference PNG missing/.test(r)), JSON.stringify(res1.entries[0].screens[0].reasons));
+
+    // Bogus verdict alongside a real reference: compareImages drives the verdict.
+    const withRef = passingEntry({
+      screens: [
+        { name: 'main', screenshotPath: '/fake/main.png', originalPng: '/fake/ref/main.png', verdict: { tol24: 0, meanAbs: 0 }, tol24Max: 0.05, meanAbsMax: 2 },
+      ],
+    });
+    const res2 = await runSuiteGate({ entries: [withRef], outDir: path.join(tmp, 'b') }, deps);
+    assert.equal(res2.pass, false);
+    assert.equal(compareCalls, 1);
+    assert.ok(res2.entries[0].screens[0].reasons.some((r) => /tol24 0\.9 exceeds tol24Max/.test(r)), JSON.stringify(res2.entries[0].screens[0].reasons));
+  });
 });
 
 test('suite-gate: reports are deterministic (stable key order, no timestamps)', async () => {

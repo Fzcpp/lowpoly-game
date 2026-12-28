@@ -11,18 +11,31 @@
  *   - boot mode: `diagnostics.mode` (or flat `mode`) must equal
  *     `entry.modeExpect` when specified (e.g. `webgl2-3d` for 3D games — a
  *     `canvas2d` fallback is a hard fail),
- *   - optional `entry.expectEval` JSON predicate over the run result (e.g.
- *     a critical button rect with `width > 0 && height > 0` and computed
- *     `display != none`); the run's eval evidence (`expectEvalResult` /
- *     `evalResult` / `expectEval` on the run result, or `report.expectEval`)
- *     must match every key, with `ok !== false` and, when present,
- *     `width`/`height` > 0 and `display !== 'none'`,
+ *   - optional `entry.expectEval` JSON predicate over the run's eval
+ *     evidence (e.g. a critical button rect with `width > 0 &&
+ *     height > 0` and computed `display != none`). Evidence comes from the
+ *     direct aliases (`expectEvalResult` / `evalResult` / `expectEval` on the
+ *     run result, or on `report`) or — the real air-sample-runner shape —
+ *     from `eval`-typed steps in `report.steps.list[].result` (the runner's
+ *     `boundStepEvalResult` JSON string, decoded here). Evidence must match
+ *     every predicate key, with `ok !== false` and, when present,
+ *     `width`/`height` > 0 and `display !== 'none'`. When an entry sets
+ *     `expectEvalExpr` (aliases `expectEvalExpression` / `evalExpr`), the
+ *     default `runSample` injects a trailing `eval` step evaluating that
+ *     expression in the game document (merged with `stepsPath` steps when
+ *     present) and adopts the last eval step's result as
+ *     `run.expectEvalResult`; without an expression, an eval step already in
+ *     `stepsPath` supplies the evidence, and a missing eval result always
+ *     fails closed,
  *   - and, per screen, `tol24 <= tol24Max` and `meanAbs <= meanAbsMax` where
  *     `tol24` is the fraction of pixels whose max per-channel delta exceeds
  *     24 (the reference PNG diff at tolerance 24) and `meanAbs` is the mean
- *     absolute per-channel delta — both from the injectable
+ *     absolute per-channel delta — always from the injectable
  *     `compareImages(actualPng, expectedPng)` dep (default: decode both PNGs
- *     via air-gate `computeDiffStats` at tolerance 24).
+ *     via air-gate `computeDiffStats` at tolerance 24). A screen requires a
+ *     reference PNG (`originalPng`, or `--ref-dir` resolution); a
+ *     self-asserted `screen.verdict` is never trusted and cannot bypass the
+ *     comparison.
  *
  * An entry passes iff all of its checks pass and every screen passes. The
  * suite aggregates into `<outDir>/suite-gate-report.json` (schema
@@ -288,7 +301,59 @@ function readBootMode(run) {
   return null;
 }
 
-function readExpectEvidence(run) {
+function wrapNonObjectEvalValue(value) {
+  if (value === undefined || value === null) return null;
+  if (isObjectLike(value) && !Array.isArray(value)) return value;
+  if (typeof value === 'boolean') return { ok: value, value };
+  if (typeof value === 'number' || typeof value === 'string' || Array.isArray(value)) return { value };
+  return null;
+}
+
+/**
+ * Decode one eval step's `result`. The real runner stores
+ * `boundStepEvalResult(value)`: a JSON string for plain objects / arrays /
+ * numbers / booleans (and the raw string for string values); injected fakes
+ * may hand over the object directly.
+ */
+function parseEvalStepResult(raw) {
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw === 'string') {
+    if (raw.trim() === '') return { value: raw };
+    try {
+      return wrapNonObjectEvalValue(JSON.parse(raw));
+    } catch {
+      return { value: raw };
+    }
+  }
+  return wrapNonObjectEvalValue(raw);
+}
+
+/**
+ * Eval-step evidence in real-runner report order: `report.steps.list[]`
+ * entries with `type === 'eval'` and `ok !== false` (other step types are
+ * ignored; failed eval steps carry no `result` and stay excluded). Falls back
+ * to `report.steps` / `run.steps` arrays for flatter shapes.
+ */
+function collectEvalStepEvidence(run) {
+  if (!isObjectLike(run)) return [];
+  const report = isObjectLike(run.report) ? run.report : null;
+  const lists = [];
+  if (report && isObjectLike(report.steps) && Array.isArray(report.steps.list)) lists.push(report.steps.list);
+  if (report && Array.isArray(report.steps)) lists.push(report.steps);
+  if (Array.isArray(run.steps)) lists.push(run.steps);
+  for (const list of lists) {
+    const out = [];
+    for (const step of list) {
+      if (!isObjectLike(step) || step.type !== 'eval' || step.ok === false) continue;
+      const evidence = parseEvalStepResult(step.result);
+      if (evidence) out.push(evidence);
+    }
+    if (out.length > 0) return out;
+  }
+  return [];
+}
+
+function readExpectEvidence(run, predicate = null) {
   if (!isObjectLike(run)) return null;
   const report = isObjectLike(run.report) ? run.report : null;
   const candidates = [
@@ -302,14 +367,24 @@ function readExpectEvidence(run) {
   for (const c of candidates) {
     if (isObjectLike(c)) return c;
   }
-  return null;
+  const stepEvidence = collectEvalStepEvidence(run);
+  if (stepEvidence.length === 0) return null;
+  const keys = isObjectLike(predicate) ? Object.keys(predicate) : [];
+  if (keys.length > 0) {
+    for (let i = stepEvidence.length - 1; i >= 0; i -= 1) {
+      const evidence = stepEvidence[i];
+      if (keys.every((key) => Object.prototype.hasOwnProperty.call(evidence, key))) return evidence;
+    }
+  }
+  return stepEvidence[stepEvidence.length - 1];
 }
 
 /**
  * Evaluate `entry.expectEval` (a JSON predicate string or object) against
- * the run's eval evidence. Returns `{ checked, pass, reasons }`: unchecked
- * when the entry specifies no predicate; fail-closed when evidence is
- * missing. Every predicate key must deep-equal the evidence value (numbers
+ * the run's eval evidence (direct aliases or real-runner `report.steps.list`
+ * eval results, see `readExpectEvidence`). Returns `{ checked, pass, reasons }`:
+ * unchecked when the entry specifies no predicate; fail-closed when evidence
+ * is missing. Every predicate key must deep-equal the evidence value (numbers
  * compared exactly); `ok === false` evidence always fails, and when the
  * evidence carries `width`/`height`/`display` they must satisfy the
  * critical-button contract (`width > 0`, `height > 0`, `display != none`)
@@ -329,7 +404,7 @@ export function evaluateExpectEval(entry, run) {
   if (!isObjectLike(predicate)) {
     return { checked: true, pass: false, reasons: ['expectEval must be a JSON object predicate'] };
   }
-  const evidence = readExpectEvidence(run);
+  const evidence = readExpectEvidence(run, predicate);
   if (!evidence) {
     return { checked: true, pass: false, reasons: ['expectEval evidence missing on run result (fail-closed)'] };
   }
@@ -479,15 +554,54 @@ function defaultOutDir(options = {}) {
   return path.resolve(AUDIT_ROOT, 'out', 'air-visual-diff', 'suite-gate');
 }
 
+function resolveExpectEvalExpr(entry) {
+  if (!isObjectLike(entry)) return null;
+  for (const key of ['expectEvalExpr', 'expectEvalExpression', 'evalExpr']) {
+    const v = entry[key];
+    if (typeof v === 'string' && v.trim() !== '') return v;
+  }
+  return null;
+}
+
+/**
+ * Build the merged `stepsJson` for a default run: the entry's `stepsPath`
+ * steps (when given) plus a trailing `eval` step carrying `expr`. Returns
+ * `null` when the steps file cannot be merged; the caller then forwards
+ * `stepsFile` untouched so the runner surfaces its canonical fail-closed
+ * steps error (no eval evidence -> the gate still fails closed).
+ */
+function buildExpectEvalStepsJson(e, expr) {
+  let base = [];
+  if (e.stepsPath) {
+    let parsed;
+    try {
+      parsed = JSON.parse(fs.readFileSync(String(e.stepsPath), 'utf8'));
+    } catch {
+      return null;
+    }
+    if (!Array.isArray(parsed)) return null;
+    base = parsed;
+  }
+  return JSON.stringify([...base, { type: 'eval', expr }]);
+}
+
 /**
  * Default `runSample(entry)`: wraps the air-sample-runner's `runSample`,
  * writing the per-entry report/screenshot under `<outDir>/<entryId>/` (or the
  * entry's own `reportPath`/`screenshotPath` when given). `entry.stepsPath`
- * forwards as the runner's `--steps-file` source. The returned value keeps
- * the runner's `{ report, exitCode, reportPath, screenshotPath }` shape and
- * adds `screenshotBytes` (read back when present) for the pixel gate.
+ * forwards as the runner's `--steps-file` source unless the entry also sets
+ * `expectEvalExpr` (`expectEvalExpression` / `evalExpr`): then the steps are
+ * merged with a trailing `{ type: 'eval', expr }` step (passed as the
+ * runner's `stepsJson`) so the real runner evaluates the expression through
+ * its game-document wrapper and records the result in `report.steps.list`.
+ * The returned value keeps the runner's `{ report, exitCode, reportPath,
+ * screenshotPath }` shape, adds `expectEvalResult` (the last eval step's
+ * decoded result, when the run produced one) and `screenshotBytes` (read back
+ * when present) for the pixel gate. `deps.runSample` is injectable for pure
+ * Node tests (defaults to the real air-sample-runner `runSample`).
  */
-export function makeDefaultRunSample(outDir) {
+export function makeDefaultRunSample(outDir, deps = {}) {
+  const runSampleImpl = deps && typeof deps.runSample === 'function' ? deps.runSample : defaultRunSampleImpl;
   return async (entry) => {
     const e = isObjectLike(entry) ? entry : {};
     const gameId = e.gameId ? validateGameId(String(e.gameId)) : 'brick-breaker';
@@ -496,12 +610,15 @@ export function makeDefaultRunSample(outDir) {
     const screenshotPath = e.screenshotPath
       ? path.resolve(String(e.screenshotPath))
       : path.join(entryDir, 'screenshot.png');
-    const result = await defaultRunSampleImpl({
+    const expectExpr = resolveExpectEvalExpr(e);
+    const stepsJson = expectExpr ? buildExpectEvalStepsJson(e, expectExpr) : null;
+    const result = await runSampleImpl({
       gameId,
       ...(e.gameDir ? { gameDir: String(e.gameDir) } : {}),
       ...(e.gamesRoot ? { gamesRoot: String(e.gamesRoot) } : {}),
-      ...(e.stepsPath ? { stepsFile: String(e.stepsPath) } : {}),
-      ...(typeof e.expectEval === 'string' && e.expectEval ? {} : {}),
+      ...(stepsJson !== null
+        ? { stepsJson }
+        : (e.stepsPath ? { stepsFile: String(e.stepsPath) } : {})),
       reportPath,
       screenshotPath,
       ...(e.chromePath ? { chromePath: String(e.chromePath) } : {}),
@@ -519,7 +636,13 @@ export function makeDefaultRunSample(outDir) {
         if (buf.byteLength > 0) screenshotBytes = new Uint8Array(buf);
       } catch { /* missing screenshot fails closed in the screen gate */ }
     }
-    return { ...result, screenshotBytes };
+    const evalEvidence = collectEvalStepEvidence(result);
+    const adopted = evalEvidence.length > 0 ? evalEvidence[evalEvidence.length - 1] : null;
+    return {
+      ...result,
+      ...(adopted ? { expectEvalResult: adopted } : {}),
+      screenshotBytes,
+    };
   };
 }
 
@@ -558,21 +681,15 @@ async function evaluateScreen(entry, run, screen, compareImages) {
   const tol24Max = numOrNull(s.tol24Max);
   const meanAbsMax = numOrNull(s.meanAbsMax ?? s.meanAbsDiffMax);
   let stats = null;
-  let verdict = null;
   try {
-    verdict = isObjectLike(s.verdict) ? s.verdict : null;
-    if (verdict && (numOrNull(verdict.tol24) !== null || readMeanAbs(verdict) !== null)) {
-      stats = verdict;
+    const expected = pickExpectedPng(s);
+    const actual = pickActualPng(entry, run, s);
+    if (expected === null) {
+      reasons.push(`screen "${name}": reference PNG missing (set originalPng or --ref-dir) (fail-closed)`);
+    } else if (actual === null || actual === undefined || actual === '') {
+      reasons.push(`screen "${name}": actual screenshot missing from run result (fail-closed)`);
     } else {
-      const expected = pickExpectedPng(s);
-      const actual = pickActualPng(entry, run, s);
-      if (expected === null) {
-        reasons.push(`screen "${name}": reference PNG missing (set originalPng or --ref-dir) (fail-closed)`);
-      } else if (actual === null || actual === undefined || actual === '') {
-        reasons.push(`screen "${name}": actual screenshot missing from run result (fail-closed)`);
-      } else {
-        stats = await compareImages(actual, expected);
-      }
+      stats = await compareImages(actual, expected);
     }
   } catch (err) {
     reasons.push(`screen "${name}": compare failed: ${err && err.message ? err.message : String(err)}`);
