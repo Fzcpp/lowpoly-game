@@ -569,6 +569,101 @@ test('imageData with wrong dimensions is rejected', () => {
   assert.equal(rasterizer.getCacheSize(), 0);
 });
 
+test('imageData omitting width/height with an exact w*h*4 buffer is accepted (m586 mock shape)', () => {
+  // The pre-existing m586 canvas mock returns a bare { data } payload.
+  // Omitted dims are tolerated only when the byte length proves the cell.
+  const ctx = {
+    font: '',
+    textBaseline: '',
+    textAlign: '',
+    fillStyle: '',
+    clearRect() {},
+    fillText() {},
+    getImageData(x, y, w, h) {
+      const data = new Uint8ClampedArray(w * h * 4);
+      for (let i = 0; i < w * h; i += 1) data[i * 4 + 3] = (i * 3 + 5) & 0xff;
+      return { data };
+    },
+  };
+  const rasterizer = createGlyphRasterizer({ env: envWithGlyphCtx(ctx) });
+  const glyph = rasterizer.rasterizeGlyph(65, FONT);
+  assert.equal(glyph.width, 20);
+  assert.equal(glyph.height, 20);
+  for (let i = 0; i < glyph.width * glyph.height; i += 1) {
+    assert.equal(glyph.data[i], (i * 3 + 5) & 0xff, `alpha[${i}]`);
+  }
+});
+
+test('imageData omitting width/height with a non-exact-length buffer is rejected', () => {
+  for (const length of [0, 4, 20 * 20 * 4 - 4, 20 * 20 * 4 + 4]) {
+    const ctx = {
+      font: '',
+      textBaseline: '',
+      textAlign: '',
+      fillStyle: '',
+      clearRect() {},
+      fillText() {},
+      getImageData() {
+        return { data: new Uint8ClampedArray(length) };
+      },
+    };
+    const rasterizer = createGlyphRasterizer({ env: envWithGlyphCtx(ctx) });
+    assertThrows(Error, () => rasterizer.rasterizeGlyph(65, FONT), /getImageData/);
+    assert.equal(rasterizer.getCacheSize(), 0);
+  }
+});
+
+test('imageData with only one of width/height present is rejected', () => {
+  for (const partial of [
+    { width: 20 },
+    { height: 20 },
+    { width: 20, height: undefined },
+    { width: undefined, height: 20 },
+    { width: 999 },
+    { height: 999 },
+  ]) {
+    const ctx = {
+      font: '',
+      textBaseline: '',
+      textAlign: '',
+      fillStyle: '',
+      clearRect() {},
+      fillText() {},
+      getImageData() {
+        return { ...partial, data: new Uint8ClampedArray(20 * 20 * 4) };
+      },
+    };
+    const rasterizer = createGlyphRasterizer({ env: envWithGlyphCtx(ctx) });
+    assertThrows(Error, () => rasterizer.rasterizeGlyph(65, FONT), /getImageData/);
+    assert.equal(rasterizer.getCacheSize(), 0);
+  }
+});
+
+test('imageData dims present but mismatched (incl. swapped) are still rejected', () => {
+  for (const dims of [
+    { width: 21, height: 20 },
+    { width: 20, height: 21 },
+    { width: 16, height: 20 },
+    { width: 20, height: 16 },
+    { width: '20', height: 20 },
+    { width: 20, height: null },
+  ]) {
+    const ctx = {
+      font: '',
+      textBaseline: '',
+      textAlign: '',
+      fillStyle: '',
+      clearRect() {},
+      fillText() {},
+      getImageData() {
+        return { ...dims, data: new Uint8ClampedArray(20 * 20 * 4) };
+      },
+    };
+    const rasterizer = createGlyphRasterizer({ env: envWithGlyphCtx(ctx) });
+    assertThrows(Error, () => rasterizer.rasterizeGlyph(65, FONT), /getImageData/);
+  }
+});
+
 test('imageData data shorter than width*height*4 is rejected even with correct dims', () => {
   const ctx = {
     font: '',

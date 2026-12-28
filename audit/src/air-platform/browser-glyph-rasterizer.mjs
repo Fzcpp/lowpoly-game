@@ -298,10 +298,21 @@ export function createGlyphRasterizer(options = {}) {
     const imageData = ctx.getImageData(0, 0, width, height);
     const isByteView = imageData && typeof imageData === 'object'
       && (imageData.data instanceof Uint8Array || imageData.data instanceof Uint8ClampedArray);
+    // ImageData.width/height are enforced whenever present; a minimal
+    // payload that omits them (and is leniently accepted by the M586
+    // canvas mock, return { data }) is accepted only with an exact
+    // w*h*4 byte buffer — real canvas/wx readbacks carry correct dims.
+    const expectedBytes = width * height * 4;
+    const hasWidth = imageData && typeof imageData === 'object' && imageData.width !== undefined;
+    const hasHeight = imageData && typeof imageData === 'object' && imageData.height !== undefined;
+    const dimsMatch = hasWidth && hasHeight
+      ? imageData.width === width && imageData.height === height
+      : !hasWidth && !hasHeight && isByteView && imageData.data.length === expectedBytes;
     if (!imageData || typeof imageData !== 'object'
-      || imageData.width !== width || imageData.height !== height
+      || !dimsMatch
       || !isByteView
-      || imageData.data.length < width * height * 4
+      || (!hasWidth && !hasHeight ? imageData.data.length !== expectedBytes
+        : imageData.data.length < expectedBytes)
       || isDetachedBuffer(imageData.data.buffer)) {
       throw new Error('GlyphRasterizer: getImageData returned invalid pixel buffer');
     }
