@@ -76,9 +76,10 @@ function hasBaselineFields(descriptor) {
 
 function isWholeStateWrite(descriptor) {
   if (!isPlainObject(descriptor)) return false;
-  // Slot patches only touch some slots of the current state, so they never
-  // supersede pending writes on their own; composed chains keep their steps.
-  if (descriptor.action === 'patch-slots' || descriptor.action === 'composed') return false;
+  // Only whole-state descriptors may supersede pending writes on the committed
+  // baseline. Partial patches, composed chains, and routing signals (noop,
+  // fallback-l3, ...) must compose in order instead of dropping pending ops.
+  if (descriptor.action !== undefined && descriptor.action !== 'keyed-reconcile') return false;
   return typeof targetHtmlOf(descriptor) === 'string';
 }
 

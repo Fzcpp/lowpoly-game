@@ -293,3 +293,53 @@ test('M1326 regression: a baseline-carrying patch-slots enqueue must not drop ea
   assert.equal(mergedReplace.action, 'keyed-reconcile');
   assert.equal(applyDescriptor(h0, mergedReplace), replacement.newHtml);
 });
+
+test('M1326 regression r2: noop / fallback-l3 carrying committed-baseline fields must not drop pending writes', () => {
+  const h0 = htmlForSlots({ 0: 'z', 1: 'z', 2: 'z' });
+  const prevPatch = {
+    action: 'patch-slots',
+    templateId: 'card',
+    fragmentSlotName: 'body',
+    skeletonKey: 'sk_card',
+    baseHtml: h0,
+    newHtml: applySlotUpdates(h0, [{ slotIndexOrName: 0, value: 'A' }]),
+    slotUpdates: [{ slotIndexOrName: 0, value: 'A' }],
+  };
+
+  // noop carrying stale baseHtml/newHtml fields (e.g. via ...extra spread).
+  const noopNext = { action: 'noop', reason: 'same-html', baseHtml: h0, newHtml: h0 };
+  const mergedNoop = mergeCommitDescriptors(prevPatch, noopNext, { lastCommittedHtml: h0 });
+  assert.notEqual(mergedNoop, noopNext, 'noop must never supersede pending work');
+  assert.equal(applyDescriptor(h0, mergedNoop) !== undefined, true);
+  // Applying noop as a no-op step preserves prev effect: composed contains prev patch.
+  assert.equal(mergedNoop.action, 'composed');
+  assert.equal(applyDescriptor(h0, { ...mergedNoop, steps: mergedNoop.steps.filter((s) => s.action !== 'noop') }), htmlForSlots({ 0: 'A', 1: 'z', 2: 'z' }));
+
+  // fallback-l3 carrying baseHtml/newHtml spread via extra.
+  const yHtml = htmlForSlots({ 0: 'Y', 1: 'Y', 2: 'Y' });
+  const fbNext = { action: 'fallback-l3', baseHtml: h0, newHtml: yHtml };
+  const mergedFb = mergeCommitDescriptors(prevPatch, fbNext, { lastCommittedHtml: h0 });
+  assert.notEqual(mergedFb, fbNext, 'fallback-l3 must not supersede pending work alone');
+  assert.equal(mergedFb.action, 'composed');
+  assert.equal(mergedFb.steps.length, 2);
+  assert.equal(mergedFb.steps[0], prevPatch);
+  assert.equal(mergedFb.steps[1], fbNext);
+
+  // Queue-level: patch then noop-with-fields flushes composed preserving A.
+  const seen = [];
+  const q = createCommitQueue({
+    flushFn: (hostId, descriptor) => seen.push({ hostId, descriptor }),
+    initialHtmlByHost: new Map([['h', h0]]),
+  });
+  q.enqueue('h', prevPatch);
+  q.enqueue('h', noopNext);
+  q.flush('h');
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].descriptor.action, 'composed');
+  const stepsNoopFiltered = seen[0].descriptor.steps.filter((s) => s.action !== 'noop');
+  assert.equal(applyDescriptor(h0, { action: 'composed', steps: stepsNoopFiltered }), htmlForSlots({ 0: 'A', 1: 'z', 2: 'z' }));
+
+  // Whole-state shapes still supersede: bare {oldHtml,newHtml} and bare {html with base} via keyed-reconcile already covered; undefined-action with base/new supersedes.
+  const bare = { oldHtml: h0, newHtml: yHtml };
+  assert.equal(mergeCommitDescriptors(prevPatch, bare, { lastCommittedHtml: h0 }), bare);
+});
