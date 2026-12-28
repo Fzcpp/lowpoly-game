@@ -123,6 +123,7 @@ import {
   parseBackgroundPosition,
   parseBackgroundSize,
   parseLength,
+  parseObjectPosition,
   splitTopLevel,
   splitValueTokens,
 } from './values.mjs';
@@ -521,16 +522,13 @@ function percentLength(value, label) {
   return { value: finiteNumber(value, label), unit: SIDE_V2_UNIT.percent };
 }
 
-function gradientCenterToken(token, isX, resolved, ctx, label) {
+function gradientCenterAxisLength(token, resolved, ctx, label) {
   const lower = String(token).trim().toLowerCase();
-  if (lower === 'left') return percentLength(0, label);
-  if (lower === 'right') return percentLength(100, label);
-  if (lower === 'top') return percentLength(0, label);
-  if (lower === 'bottom') return percentLength(100, label);
+  if (lower === 'left' || lower === 'top') return percentLength(0, label);
+  if (lower === 'right' || lower === 'bottom') return percentLength(100, label);
   if (lower === 'center') return percentLength(50, label);
   const parsed = parseLength(token);
   if (!parsed) {
-    if (isX === false && (lower === 'top' || lower === 'bottom')) return percentLength(lower === 'top' ? 0 : 100, label);
     throw new RangeError(`style-record-v2-emit: ${label} gradient position token "${String(token)}" is invalid`);
   }
   if (parsed.unit === 'calc') {
@@ -543,26 +541,25 @@ function gradientCenterFromTokens(tokens, resolved, ctx, label) {
   if (tokens.length === 0) {
     return { x: percentLength(50, label), y: percentLength(50, label) };
   }
-  if (tokens.length === 1) {
-    const low = tokens[0].toLowerCase();
-    if (low === 'top' || low === 'bottom') {
-      return {
-        x: percentLength(50, label),
-        y: gradientCenterToken(tokens[0], false, resolved, ctx, label),
-      };
-    }
-    return {
-      x: gradientCenterToken(tokens[0], true, resolved, ctx, label),
-      y: percentLength(50, label),
-    };
+  if (tokens.length > 2) {
+    throw new RangeError(`style-record-v2-emit: ${label} gradient position has ${tokens.length} tokens (expected 1-2)`);
   }
-  if (tokens.length === 2) {
-    return {
-      x: gradientCenterToken(tokens[0], true, resolved, ctx, label),
-      y: gradientCenterToken(tokens[1], false, resolved, ctx, label),
-    };
+  // The single canonical CSS <position> parser (values.mjs) resolves the
+  // horizontal/vertical axis order for 1-2 keyword/length tokens, including
+  // vertical-first forms such as "top right" -> "right top", "top center" ->
+  // "center top" and lone vertical keywords ("top" -> "center top").
+  const canonical = parseObjectPosition(tokens.join(' '));
+  if (canonical === null) {
+    throw new RangeError(`style-record-v2-emit: ${label} gradient position "${tokens.join(' ')}" is invalid`);
   }
-  throw new RangeError(`style-record-v2-emit: ${label} gradient position has ${tokens.length} tokens (expected 1-2)`);
+  const parts = splitValueTokens(canonical);
+  if (parts.length !== 2) {
+    throw new RangeError(`style-record-v2-emit: ${label} gradient position "${tokens.join(' ')}" did not normalize to two axes`);
+  }
+  return {
+    x: gradientCenterAxisLength(parts[0], resolved, ctx, label),
+    y: gradientCenterAxisLength(parts[1], resolved, ctx, label),
+  };
 }
 
 function parseGradientDescriptor(descriptor, kindType, resolved, ctx) {
@@ -602,6 +599,7 @@ function parseGradientDescriptor(descriptor, kindType, resolved, ctx) {
   let shape = null;
   let sizeKind = SIDE_V2_GRADIENT_SIZE.unset;
   const explicit = [];
+  const explicitIsPercent = [];
   for (const token of before) {
     const low = token.toLowerCase();
     if (low === 'circle') { shape = SIDE_V2_GRADIENT_SHAPE.circle; continue; }
@@ -614,13 +612,21 @@ function parseGradientDescriptor(descriptor, kindType, resolved, ctx) {
     if (!parsed) throw new RangeError(`style-record-v2-emit: ${label} unknown token "${token}"`);
     if (parsed.unit === 'calc') {
       explicit.push({ value: resolveUnresolvedCalc(parsed.expression, resolved, ctx, label), unit: SIDE_V2_UNIT.px });
+      explicitIsPercent.push(false);
     } else {
       explicit.push(lengthFromUnitEnum(parsed.value, parsed.unit));
+      explicitIsPercent.push(parsed.unit === '%');
     }
   }
-  if (shape === null) shape = SIDE_V2_GRADIENT_SHAPE.ellipse;
-  result.shape = shape;
   if (explicit.length > 2) throw new RangeError(`style-record-v2-emit: ${label} has more than 2 explicit sizes`);
+  if (shape === null) {
+    // CSS Images 3 §3.2.1: with <ending-shape> omitted, a single <length>
+    // size implies a circle; a single percentage or two sizes imply ellipse.
+    shape = explicit.length === 1 && explicitIsPercent[0] === false
+      ? SIDE_V2_GRADIENT_SHAPE.circle
+      : SIDE_V2_GRADIENT_SHAPE.ellipse;
+  }
+  result.shape = shape;
   if (explicit.length > 0) {
     result.sizeKind = SIDE_V2_GRADIENT_SIZE.explicit;
     result.sizeX = explicit[0];

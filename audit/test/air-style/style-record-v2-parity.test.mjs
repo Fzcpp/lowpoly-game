@@ -276,6 +276,19 @@ const RULES = [
       'background-repeat': 'repeat-y',
     },
   },
+  { selector: '.grad-radial-top-right', declarations: { 'background-image': 'radial-gradient(ellipse 100px 50px at top right, red, blue)' } },
+  { selector: '.grad-radial-bottom-left', declarations: { 'background-image': 'radial-gradient(at bottom left, red, blue)' } },
+  { selector: '.grad-radial-top-center', declarations: { 'background-image': 'radial-gradient(at top center, red, blue)' } },
+  { selector: '.grad-radial-bottom-center', declarations: { 'background-image': 'radial-gradient(at bottom center, red, blue)' } },
+  { selector: '.grad-radial-circle-top-right', declarations: { 'background-image': 'radial-gradient(circle 40px at top right, red, blue)' } },
+  { selector: '.grad-radial-implicit-circle', declarations: { 'background-image': 'radial-gradient(100px, red, blue)' } },
+  { selector: '.grad-radial-single-percent', declarations: { 'background-image': 'radial-gradient(50%, red, blue)' } },
+  { selector: '.grad-radial-two-lengths', declarations: { 'background-image': 'radial-gradient(100px 50px, red, blue)' } },
+  { selector: '.grad-radial-at-top', declarations: { 'background-image': 'radial-gradient(at top, red, blue)' } },
+  { selector: '.grad-radial-left-bottom', declarations: { 'background-image': 'radial-gradient(at left bottom, red, blue)' } },
+  { selector: '.grad-radial-right-top', declarations: { 'background-image': 'radial-gradient(at right top, red, blue)' } },
+  { selector: '.grad-conic-top-right', declarations: { 'background-image': 'conic-gradient(at top right, red, blue)' } },
+  { selector: '.grad-conic-bottom-left', declarations: { 'background-image': 'conic-gradient(at bottom left, red, blue)' } },
   {
     selector: '.bg-layers',
     declarations: {
@@ -432,6 +445,19 @@ function buildFixture() {
     el('div', { className: 'grad-linear' }),
     el('div', { className: 'grad-radial' }),
     el('div', { className: 'grad-conic' }),
+    el('div', { className: 'grad-radial-top-right' }),
+    el('div', { className: 'grad-radial-bottom-left' }),
+    el('div', { className: 'grad-radial-top-center' }),
+    el('div', { className: 'grad-radial-bottom-center' }),
+    el('div', { className: 'grad-radial-circle-top-right' }),
+    el('div', { className: 'grad-radial-implicit-circle' }),
+    el('div', { className: 'grad-radial-single-percent' }),
+    el('div', { className: 'grad-radial-two-lengths' }),
+    el('div', { className: 'grad-radial-at-top' }),
+    el('div', { className: 'grad-radial-left-bottom' }),
+    el('div', { className: 'grad-radial-right-top' }),
+    el('div', { className: 'grad-conic-top-right' }),
+    el('div', { className: 'grad-conic-bottom-left' }),
     el('div', { className: 'bg-layers' }),
     el('div', { className: 'bg-clip-text' }),
     el('div', { className: 'bg-none' }),
@@ -743,24 +769,36 @@ const EXPECTED_DESCRIPTOR_SIZES = {
 };
 
 function expectedGradientCenterTokens(tokens) {
-  if (tokens.length === 0) {
-    return { x: { value: 50, unit: SIDE_V2_UNIT.percent }, y: { value: 50, unit: SIDE_V2_UNIT.percent } };
-  }
-  const centerToken = (token) => {
+  const percent = (value) => ({ value, unit: SIDE_V2_UNIT.percent });
+  if (tokens.length === 0) return { x: percent(50), y: percent(50) };
+  assert.ok(tokens.length === 1 || tokens.length === 2, `oracle: gradient center tokens "${tokens.join(' ')}"`);
+  const classify = (token) => {
     const low = token.toLowerCase();
-    if (low === 'left' || low === 'top') return { value: 0, unit: SIDE_V2_UNIT.percent };
-    if (low === 'right' || low === 'bottom') return { value: 100, unit: SIDE_V2_UNIT.percent };
-    if (low === 'center') return { value: 50, unit: SIDE_V2_UNIT.percent };
-    return expectedLengthFromToken(token);
+    if (low === 'left' || low === 'right') return { kind: 'keyword', value: low, axis: 'h' };
+    if (low === 'top' || low === 'bottom') return { kind: 'keyword', value: low, axis: 'v' };
+    if (low === 'center') return { kind: 'keyword', value: low, axis: 'center' };
+    return { kind: 'length', axis: 'both', length: expectedLengthFromToken(token) };
   };
-  if (tokens.length === 1) {
-    const low = tokens[0].toLowerCase();
-    if (low === 'top' || low === 'bottom') {
-      return { x: { value: 50, unit: SIDE_V2_UNIT.percent }, y: centerToken(tokens[0]) };
-    }
-    return { x: centerToken(tokens[0]), y: { value: 50, unit: SIDE_V2_UNIT.percent } };
+  const toLength = (item) => {
+    if (item.kind === 'length') return item.length;
+    if (item.value === 'left' || item.value === 'top') return percent(0);
+    if (item.value === 'right' || item.value === 'bottom') return percent(100);
+    return percent(50);
+  };
+  const items = tokens.map(classify);
+  if (items.length === 1) {
+    if (items[0].axis === 'v') return { x: percent(50), y: toLength(items[0]) };
+    return { x: toLength(items[0]), y: percent(50) };
   }
-  return { x: centerToken(tokens[0]), y: centerToken(tokens[1]) };
+  let [a, b] = items;
+  // CSS Values 4 <position> two-value form: a leading vertical keyword (or a
+  // leading center followed by a horizontal keyword) swaps so the first item
+  // is the horizontal axis and the second the vertical axis.
+  if (a.axis === 'v' && (b.axis === 'h' || (b.kind === 'keyword' && b.value === 'center'))) [a, b] = [b, a];
+  else if (a.kind === 'keyword' && a.value === 'center' && b.axis === 'h') [a, b] = [b, a];
+  assert.notEqual(a.axis, 'v', `oracle: invalid gradient center "${tokens.join(' ')}"`);
+  assert.notEqual(b.axis, 'h', `oracle: invalid gradient center "${tokens.join(' ')}"`);
+  return { x: toLength(a), y: toLength(b) };
 }
 
 function expectedGradientRow(gradient) {
@@ -786,19 +824,31 @@ function expectedGradientRow(gradient) {
     const after = atIndex === -1 ? [] : tokens.slice(atIndex + 1);
     center = expectedGradientCenterTokens(after);
     if (type === 'radial') {
-      shape = SIDE_V2_GRADIENT_SHAPE.ellipse;
+      let shapeKeyword = null;
       sizeKind = SIDE_V2_GRADIENT_SIZE.farthestCorner;
       const explicit = [];
+      const explicitPercent = [];
       for (const token of before) {
         const low = token.toLowerCase();
-        if (low === 'circle') { shape = SIDE_V2_GRADIENT_SHAPE.circle; continue; }
-        if (low === 'ellipse') { shape = SIDE_V2_GRADIENT_SHAPE.ellipse; continue; }
+        if (low === 'circle') { shapeKeyword = SIDE_V2_GRADIENT_SHAPE.circle; continue; }
+        if (low === 'ellipse') { shapeKeyword = SIDE_V2_GRADIENT_SHAPE.ellipse; continue; }
         if (Object.prototype.hasOwnProperty.call(EXPECTED_DESCRIPTOR_SIZES, low)) {
           sizeKind = EXPECTED_DESCRIPTOR_SIZES[low];
           continue;
         }
+        const parsed = parseLength(token);
+        assert.ok(parsed, `oracle: radial size token "${token}"`);
         explicit.push(expectedLengthFromToken(token));
+        explicitPercent.push(parsed.unit === '%');
       }
+      if (shapeKeyword === null) {
+        // CSS Images 3 §3.2.1: omitted ending-shape with a single <length>
+        // size means circle; a single percentage or two sizes mean ellipse.
+        shapeKeyword = explicit.length === 1 && explicitPercent[0] === false
+          ? SIDE_V2_GRADIENT_SHAPE.circle
+          : SIDE_V2_GRADIENT_SHAPE.ellipse;
+      }
+      shape = shapeKeyword;
       if (explicit.length > 0) {
         sizeKind = SIDE_V2_GRADIENT_SIZE.explicit;
         sizeX = explicit[0];
@@ -2545,4 +2595,103 @@ test('M1468 manifest/emitter guard: encoder leaves paint/ref/reserved words unto
   const marginAll = records.get(elements.find((n) => n.className === 'margin-all'));
   assert.notEqual(marginAll[STYLE_V2_PAINT_WORD.COLOR_R], 0, 'paint color word is populated');
   for (const word of [86, 87, 88, 107]) assert.equal(marginAll[word], 0, `unpinned paint enum word ${word} stays 0`);
+});
+
+test('M1468 R1 regression: gradient at <position> keyword axis order and implicit radial circle shape (literal probes)', () => {
+  const PERCENT = SIDE_V2_UNIT.percent;
+  const PX = SIDE_V2_UNIT.px;
+  const UNSET = SIDE_V2_UNIT.unset;
+  const len = (value, unit) => ({ value, unit });
+  const zero = () => len(0, UNSET);
+  const center = (x, y) => ({ x, y });
+  const pct = (value) => len(value, PERCENT);
+  const px = (value) => len(value, PX);
+  const RADIAL = SIDE_V2_GRADIENT_KIND.radial;
+  const CONIC = SIDE_V2_GRADIENT_KIND.conic;
+  const ELLIPSE = SIDE_V2_GRADIENT_SHAPE.ellipse;
+  const CIRCLE = SIDE_V2_GRADIENT_SHAPE.circle;
+  const NO_SHAPE = SIDE_V2_GRADIENT_SHAPE.unset;
+  const EXPLICIT = SIDE_V2_GRADIENT_SIZE.explicit;
+  const FARTHEST_CORNER = SIDE_V2_GRADIENT_SIZE.farthestCorner;
+  const NO_SIZE = SIDE_V2_GRADIENT_SIZE.unset;
+  const probes = [
+    // P1-1: vertical keyword first must swap to x=right / y=top.
+    ['radial-gradient(ellipse 100px 50px at top right, red, blue)', {
+      kind: RADIAL, angle: { value: 0, unit: SIDE_V2_ANGLE_UNIT.unset }, shape: ELLIPSE, sizeKind: EXPLICIT,
+      sizeX: px(100), sizeY: px(50), center: center(pct(100), pct(0)),
+    }],
+    ['radial-gradient(at bottom left, red, blue)', {
+      kind: RADIAL, angle: { value: 0, unit: SIDE_V2_ANGLE_UNIT.unset }, shape: ELLIPSE, sizeKind: FARTHEST_CORNER,
+      sizeX: zero(), sizeY: zero(), center: center(pct(0), pct(100)),
+    }],
+    ['conic-gradient(at top right, red, blue)', {
+      kind: CONIC, angle: { value: 0, unit: SIDE_V2_ANGLE_UNIT.unset }, shape: NO_SHAPE, sizeKind: NO_SIZE,
+      sizeX: zero(), sizeY: zero(), center: center(pct(100), pct(0)),
+    }],
+    ['conic-gradient(at bottom left, red, blue)', {
+      kind: CONIC, angle: { value: 0, unit: SIDE_V2_ANGLE_UNIT.unset }, shape: NO_SHAPE, sizeKind: NO_SIZE,
+      sizeX: zero(), sizeY: zero(), center: center(pct(0), pct(100)),
+    }],
+    ['radial-gradient(at top center, red, blue)', {
+      kind: RADIAL, angle: { value: 0, unit: SIDE_V2_ANGLE_UNIT.unset }, shape: ELLIPSE, sizeKind: FARTHEST_CORNER,
+      sizeX: zero(), sizeY: zero(), center: center(pct(50), pct(0)),
+    }],
+    ['radial-gradient(at bottom center, red, blue)', {
+      kind: RADIAL, angle: { value: 0, unit: SIDE_V2_ANGLE_UNIT.unset }, shape: ELLIPSE, sizeKind: FARTHEST_CORNER,
+      sizeX: zero(), sizeY: zero(), center: center(pct(50), pct(100)),
+    }],
+    ['radial-gradient(circle 40px at top right, red, blue)', {
+      kind: RADIAL, angle: { value: 0, unit: SIDE_V2_ANGLE_UNIT.unset }, shape: CIRCLE, sizeKind: EXPLICIT,
+      sizeX: px(40), sizeY: zero(), center: center(pct(100), pct(0)),
+    }],
+    // P1-2: single <length> radial size with omitted ending-shape is a circle.
+    ['radial-gradient(100px, red, blue)', {
+      kind: RADIAL, angle: { value: 0, unit: SIDE_V2_ANGLE_UNIT.unset }, shape: CIRCLE, sizeKind: EXPLICIT,
+      sizeX: px(100), sizeY: zero(), center: center(pct(50), pct(50)),
+    }],
+    // Single percentage and two lengths stay ellipse.
+    ['radial-gradient(50%, red, blue)', {
+      kind: RADIAL, angle: { value: 0, unit: SIDE_V2_ANGLE_UNIT.unset }, shape: ELLIPSE, sizeKind: EXPLICIT,
+      sizeX: pct(50), sizeY: zero(), center: center(pct(50), pct(50)),
+    }],
+    ['radial-gradient(100px 50px, red, blue)', {
+      kind: RADIAL, angle: { value: 0, unit: SIDE_V2_ANGLE_UNIT.unset }, shape: ELLIPSE, sizeKind: EXPLICIT,
+      sizeX: px(100), sizeY: px(50), center: center(pct(50), pct(50)),
+    }],
+    // Coincidentally-correct forms stay correct; lone vertical keyword centers x.
+    ['radial-gradient(at top, red, blue)', {
+      kind: RADIAL, angle: { value: 0, unit: SIDE_V2_ANGLE_UNIT.unset }, shape: ELLIPSE, sizeKind: FARTHEST_CORNER,
+      sizeX: zero(), sizeY: zero(), center: center(pct(50), pct(0)),
+    }],
+    ['radial-gradient(at left bottom, red, blue)', {
+      kind: RADIAL, angle: { value: 0, unit: SIDE_V2_ANGLE_UNIT.unset }, shape: ELLIPSE, sizeKind: FARTHEST_CORNER,
+      sizeX: zero(), sizeY: zero(), center: center(pct(0), pct(100)),
+    }],
+    ['radial-gradient(at right top, red, blue)', {
+      kind: RADIAL, angle: { value: 0, unit: SIDE_V2_ANGLE_UNIT.unset }, shape: ELLIPSE, sizeKind: FARTHEST_CORNER,
+      sizeX: zero(), sizeY: zero(), center: center(pct(100), pct(0)),
+    }],
+  ];
+  for (const [css, expected] of probes) {
+    const resolver = new StyleResolver();
+    resolver.setRules([{ selector: '.probe', declarations: { 'background-image': css } }]);
+    const node = el('div', { className: 'probe' });
+    resolver.resolveTree(doc([node]), { viewport: VP });
+    const context = createStyleRecordV2EmitContext({ viewport: VP });
+    const words = resolver.emitNodeStyleRecordV2(node, { viewport: VP, context });
+    const decodedTables = decodeSideTablesV2(encodeSideTablesV2(context.tables));
+    const view = decodeStyleRecordV2Fields(words, decodedTables);
+    assert.ok(view.side.backgroundLayers, `${css}: backgroundLayers row`);
+    const layer = view.side.backgroundLayers.layers[0];
+    assert.equal(layer.kind, SIDE_V2_BG_LAYER_KIND.gradient, `${css}: gradient layer`);
+    const row = decodedTables.gradients[layer.gradientRef - 1];
+    assert.ok(row, `${css}: gradient row decoded from binary tables`);
+    assert.equal(row.kind, expected.kind, `${css}: kind`);
+    assert.deepEqual(row.angle, expected.angle, `${css}: angle`);
+    assert.equal(row.shape, expected.shape, `${css}: shape`);
+    assert.equal(row.sizeKind, expected.sizeKind, `${css}: sizeKind`);
+    assert.deepEqual(row.sizeX, expected.sizeX, `${css}: sizeX`);
+    assert.deepEqual(row.sizeY, expected.sizeY, `${css}: sizeY`);
+    assert.deepEqual(row.center, expected.center, `${css}: center`);
+  }
 });
