@@ -35,7 +35,14 @@ const SAFE_AREA_ENV_TO_EDGE = Object.freeze({
 const hasOwnPropertyFn = Object.prototype.hasOwnProperty;
 
 function hasOwn(obj, key) {
-  return obj != null && hasOwnPropertyFn.call(obj, key);
+  if (obj === null || obj === undefined || (typeof obj !== 'object' && typeof obj !== 'function')) {
+    return false;
+  }
+  try {
+    return hasOwnPropertyFn.call(obj, key);
+  } catch {
+    return false;
+  }
 }
 
 const EDGE_CAMEL = Object.assign(Object.create(null), {
@@ -63,38 +70,50 @@ let safeAreaInsetsPassCache = null;
 
 function camelKeyForEdge(edge) {
   if (hasOwn(EDGE_CAMEL, edge)) return EDGE_CAMEL[edge];
-  return `safeAreaInset${String(edge)[0].toUpperCase()}${String(edge).slice(1)}`;
+  const s = String(edge);
+  if (!s) return '';
+  return `safeAreaInset${s[0].toUpperCase()}${s.slice(1)}`;
 }
 
 function kebabKeyForEdge(edge) {
   if (hasOwn(EDGE_KEBAB, edge)) return EDGE_KEBAB[edge];
-  return `safe-area-inset-${edge}`;
+  const s = String(edge);
+  return s ? `safe-area-inset-${s}` : '';
+}
+
+function readProp(obj, key) {
+  try {
+    return obj[key];
+  } catch {
+    return undefined;
+  }
 }
 
 function readEdgeRawSource(env, edge) {
+  if (!edge) return undefined;
   const camel = camelKeyForEdge(edge);
-  if (hasOwn(env, camel)) {
-    const v = env[camel];
+  if (camel && hasOwn(env, camel)) {
+    const v = readProp(env, camel);
     if (v !== undefined) return v;
   }
   const kebab = kebabKeyForEdge(edge);
-  if (hasOwn(env, kebab)) {
-    const v = env[kebab];
+  if (kebab && hasOwn(env, kebab)) {
+    const v = readProp(env, kebab);
     if (v !== undefined) return v;
   }
-  const sai = env.safeAreaInsets;
+  const sai = readProp(env, 'safeAreaInsets');
   if (sai && typeof sai === 'object' && hasOwn(sai, edge)) {
-    const v = sai[edge];
+    const v = readProp(sai, edge);
     if (v !== undefined) return v;
   }
-  const sa = env.safeArea;
+  const sa = readProp(env, 'safeArea');
   if (sa && typeof sa === 'object') {
     if (hasOwn(sa, edge)) {
-      const v = sa[edge];
+      const v = readProp(sa, edge);
       if (v !== undefined) return v;
     }
-    if (hasOwn(sa, kebab)) {
-      const v = sa[kebab];
+    if (kebab && hasOwn(sa, kebab)) {
+      const v = readProp(sa, kebab);
       if (v !== undefined) return v;
     }
   }
@@ -106,7 +125,12 @@ function isPrimitiveRaw(raw) {
 }
 
 function positiveFiniteOrZero(raw) {
-  const n = Number(raw);
+  let n;
+  try {
+    n = Number(raw);
+  } catch {
+    return 0;
+  }
   return Number.isFinite(n) && n > 0 ? n : 0;
 }
 
@@ -154,9 +178,18 @@ export function safeAreaEdgeForEnvName(name) {
   return hasOwn(SAFE_AREA_ENV_TO_EDGE, kebab) ? SAFE_AREA_ENV_TO_EDGE[kebab] : null;
 }
 
+function normalizeEdgeKeyOrNull(edge) {
+  if (typeof edge !== 'string') return null;
+  const fromEnvName = safeAreaEdgeForEnvName(edge);
+  if (fromEnvName) return fromEnvName;
+  const trimmed = edge.trim().toLowerCase();
+  return hasOwn(SAFE_AREA_EDGE_BITS, trimmed) ? trimmed : null;
+}
+
 export function readSafeAreaInset(env, edge) {
   if (!env || typeof env !== 'object') return 0;
-  const key = hasOwn(EDGE_CAMEL, edge) ? edge : String(edge);
+  const key = normalizeEdgeKeyOrNull(edge);
+  if (!key) return 0;
   if (safeAreaPassDepth > 0 && safeAreaEdgePassCache) {
     const passEdges = safeAreaEdgePassCache.get(env);
     if (passEdges && hasOwn(passEdges, key)) return passEdges[key];
