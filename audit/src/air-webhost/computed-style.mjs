@@ -33,9 +33,12 @@
  *   containing-block size is available in the bare host. Other declared
  *   length values resolve em, rem, vw, vh and calc() against the computed
  *   font-size context; unresolved values return the declared text.
- * - Pseudo-element queries (`::before` and friends) resolve through the
- *   resolver pseudo cascade; a pseudo-element with no matching rule still
- *   returns a declaration carrying inherited and initial values.
+ * - Pseudo-element queries (`::before` and friends, legacy `before`/`after`)
+ *   resolve through the resolver pseudo cascade (including `content`); a
+ *   pseudo-element with no matching rule still returns a declaration carrying
+ *   values inherited from its originating element and initial values for
+ *   non-inherited properties. Unknown or malformed pseudo-element names
+ *   throw `TypeError`.
  *
  * Resolver integration: the service either owns a `StyleResolver` fed from
  * document style elements plus injected CSS texts (bare-host mode), or
@@ -301,11 +304,13 @@ export const COMPUTED_STYLE_PROPERTIES = Object.freeze([
   'grid-template-columns',
   'grid-template-rows',
   'grid-auto-flow',
+  'content',
 ]);
 
 const KNOWN_PROP_SET = new Set(COMPUTED_STYLE_PROPERTIES);
 
 const INITIAL_VALUES = Object.freeze({
+  content: 'normal',
   position: 'static',
   visibility: 'visible',
   'pointer-events': 'auto',
@@ -887,6 +892,45 @@ function walkStyleElements(doc, visit) {
   }
 }
 
+const SUPPORTED_PSEUDO_ELEMENT_BASES = new Set([
+  'before',
+  'after',
+  'first-line',
+  'first-letter',
+  'selection',
+  'placeholder',
+  'marker',
+  'backdrop',
+  'cue',
+  'file-selector-button',
+]);
+const FUNCTIONAL_PSEUDO_ELEMENT_BASES = new Set(['part', 'slotted']);
+
+function normalizePseudoArgument(pseudoElement) {
+  if (pseudoElement === undefined || pseudoElement === null) return null;
+  let raw;
+  try {
+    raw = String(pseudoElement).trim();
+  } catch {
+    throw new TypeError('getComputedStyle pseudo-element must be a string');
+  }
+  if (raw === '') return null;
+  const normalized = normalizePseudoElement(raw);
+  if (normalized === null) {
+    throw new TypeError(`getComputedStyle pseudo-element is malformed: ${raw}`);
+  }
+  const openParen = normalized.indexOf('(');
+  const base = openParen === -1 ? normalized.slice(2) : normalized.slice(2, openParen);
+  if (openParen === -1) {
+    if (!SUPPORTED_PSEUDO_ELEMENT_BASES.has(base)) {
+      throw new TypeError(`getComputedStyle unknown pseudo-element: ${raw}`);
+    }
+  } else if (!FUNCTIONAL_PSEUDO_ELEMENT_BASES.has(base)) {
+    throw new TypeError(`getComputedStyle malformed pseudo-element: ${raw}`);
+  }
+  return normalized;
+}
+
 function readEffective(entry) {
   return entry && entry.effective instanceof Map ? entry.effective : null;
 }
@@ -1222,6 +1266,11 @@ function buildSnapshotValues(input) {
     return undefined;
   }
 
+  if (!record) {
+    values['font-size'] = fmtPx(fontSize);
+    values.color = fmtColor(color);
+  }
+
   if (record) {
     values.display = DISPLAY_NAMES[readStyleU32(record, STYLE_U32.DISPLAY)] || 'block';
     values.position = POSITION_NAMES[readStyleU32(record, STYLE_U32.POSITION)] || 'static';
@@ -1329,6 +1378,7 @@ function buildSnapshotValues(input) {
   }
 
   const styleDeclValues = (name) => {
+    if (pseudoName) return undefined;
     const entryStyle = safeNodeStyle(entry && entry.node);
     if (!entryStyle || typeof entryStyle.getPropertyValue !== 'function') {
       return undefined;
@@ -1340,6 +1390,33 @@ function buildSnapshotValues(input) {
       return undefined;
     }
   };
+
+  {
+    const info = input.contentInfo && typeof input.contentInfo === 'object'
+      ? input.contentInfo
+      : (entry && entry.contentInfo && typeof entry.contentInfo === 'object' ? entry.contentInfo : null);
+    const rawContent = effTrim('content');
+    const lowContent = rawContent !== undefined ? rawContent.toLowerCase() : '';
+    const emptyKeyword = pseudoName ? 'none' : 'normal';
+    if (lowContent === 'none' || lowContent === 'normal') {
+      values.content = lowContent;
+    } else if (info && info.kind === 'string') {
+      if (typeof info.raw === 'string' && info.raw.trim() !== '') {
+        values.content = info.raw.trim();
+      } else {
+        const text = typeof info.text === 'string' ? info.text : '';
+        values.content = `"${text.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+      }
+    } else if (info && (info.kind === 'none' || info.kind === 'normal')) {
+      values.content = info.kind === 'none' ? 'none' : 'normal';
+    } else if (rawContent !== undefined && rawContent !== '') {
+      values.content = lowContent === 'initial' || lowContent === 'inherit' || lowContent === 'unset'
+        ? emptyKeyword
+        : rawContent;
+    } else {
+      values.content = emptyKeyword;
+    }
+  }
 
   const colorOverride = colorCss('color');
   if (colorOverride !== undefined) values.color = colorOverride;
@@ -2008,13 +2085,7 @@ export function createComputedStyleService(options = {}) {
     if (!isElementNode(element)) {
       throw new TypeError('getComputedStyle requires an Element');
     }
-    let pseudoName = null;
-    if (pseudoElement !== undefined && pseudoElement !== null && String(pseudoElement).trim() !== '') {
-      pseudoName = normalizePseudoElement(String(pseudoElement));
-      if (pseudoName === null) {
-        throw new TypeError(`getComputedStyle pseudo-element is malformed: ${String(pseudoElement)}`);
-      }
-    }
+    const pseudoName = normalizePseudoArgument(pseudoElement);
     const resolver = activeResolver();
     const viewport = getViewportFn() || { width: 0, height: 0 };
     const targetNode = resolveTargetNode(element);
@@ -2038,60 +2109,19 @@ export function createComputedStyleService(options = {}) {
     let originEntry = null;
     try {
       if (pseudoName) {
-        const pseudoRecord = typeof resolver.resolvePseudo === 'function'
-          ? resolver.resolvePseudo(targetNode, pseudoName, resolveOptions)
-          : null;
         originEntry = resolver._resolveNodeEntry
           ? safeResolveEntry(resolver, targetNode, resolveOptions)
           : null;
-        if (pseudoRecord) {
-          entry = lookupEntry(resolver, targetNode, pseudoName) || {
-            node: targetNode,
-            record: pseudoRecord,
-            effective: null,
-            rawCustom: originEntry ? originEntry.rawCustom : null,
-            fontSize: originEntry ? originEntry.fontSize : 16,
-            rootFontSizeForChildren: originEntry ? originEntry.rootFontSizeForChildren : 16,
-            color: originEntry ? originEntry.color : null,
-          };
-          if (!entry.effective && resolver._pseudoCache) {
-            const byPseudo = resolver._pseudoCache.get(targetNode);
-            const cached = byPseudo ? byPseudo.get(pseudoName) : null;
-            if (cached) entry = cached;
-          }
+        entry = resolvePseudoEntryFor(resolver, targetNode, pseudoName, resolveOptions, originEntry);
+        if (entry) {
           if (!entry.node) entry = { ...entry, node: targetNode };
-        } else {
-          entry = originEntry;
-          if (entry) {
-            entry = {
-              ...entry,
-              node: targetNode,
-              record: entry.record,
-            };
-          }
-          // No matching pseudo rule: carry origin values with pseudo name so
-          // custom properties still resolve from the originating element.
           if (originEntry) {
-            entry = {
-              node: targetNode,
-              record: originEntry.record,
-              effective: originEntry.effective,
-              rawCustom: originEntry.rawCustom,
-              fontSize: originEntry.fontSize,
-              rootFontSizeForChildren: originEntry.rootFontSizeForChildren,
-              color: originEntry.color,
-              boxExtras: originEntry.boxExtras,
-              animationStyle: originEntry.animationStyle,
-              flexBasis: originEntry.flexBasis,
-              tableStyle: originEntry.tableStyle,
-              gridStyle: originEntry.gridStyle,
-              textStroke: originEntry.textStroke,
-              whiteSpace: originEntry.whiteSpace,
-              wordBreak: originEntry.wordBreak,
-              overflowWrap: originEntry.overflowWrap,
-              sideTables: originEntry.sideTables,
-              tables: resolver._tables,
-            };
+            if (!entry.rawCustom) entry = { ...entry, rawCustom: originEntry.rawCustom };
+            if (!Number.isFinite(entry.fontSize)) entry = { ...entry, fontSize: originEntry.fontSize };
+            if (!Number.isFinite(entry.rootFontSizeForChildren)) {
+              entry = { ...entry, rootFontSizeForChildren: originEntry.rootFontSizeForChildren };
+            }
+            if (!entry.color) entry = { ...entry, color: originEntry.color };
           }
         }
       } else {
@@ -2111,8 +2141,9 @@ export function createComputedStyleService(options = {}) {
     }
 
     if (!entry) {
-      // Unresolvable node (detached foreign element): snapshot still carries
-      // inline declarations plus initial values.
+      // Unresolvable node (detached foreign element): element snapshots carry
+      // inline declarations plus initial values; pseudo snapshots never copy
+      // the originating element's own inline declarations.
       let record = null;
       try {
         record = typeof resolver.resolveNode === 'function'
@@ -2123,21 +2154,23 @@ export function createComputedStyleService(options = {}) {
       }
       entry = {
         node: targetNode,
-        record,
+        record: pseudoName ? null : record,
         effective: new Map(),
         rawCustom: new Map(),
         fontSize: 16,
         rootFontSizeForChildren: 16,
         color: { r: 0, g: 0, b: 0, a: 1 },
       };
-      originEntry = entry;
-      const inline = readInlineEffective(element);
-      entry.effective = inline;
-      const rawCustom = new Map();
-      for (const [key, value] of inline.entries()) {
-        if (key.startsWith('--')) rawCustom.set(key, value);
+      if (!pseudoName) {
+        const inline = readInlineEffective(element);
+        entry.effective = inline;
+        const rawCustom = new Map();
+        for (const [key, value] of inline.entries()) {
+          if (key.startsWith('--')) rawCustom.set(key, value);
+        }
+        entry.rawCustom = rawCustom;
       }
-      entry.rawCustom = rawCustom;
+      originEntry = entry;
     }
 
     const sideTables = resolver._tables
@@ -2185,6 +2218,7 @@ export function createComputedStyleService(options = {}) {
       parentEntry,
       parentCustomChain,
       pseudoName,
+      contentInfo: pseudoName ? readPseudoContentInfo(resolver, targetNode, pseudoName, resolveOptions, entryView) : null,
       viewport,
       allStyleTexts: null,
       ownedResolver: borrowedResolver ? null : resolver,
@@ -2214,6 +2248,96 @@ export function createComputedStyleService(options = {}) {
     } catch {
       return null;
     }
+  }
+
+  function makeResolverCtx(resolver, resolveOptions) {
+    const prepared = typeof resolver._prepareContext === 'function'
+      ? resolver._prepareContext(resolveOptions)
+      : {
+        viewport: resolveOptions.viewport || { width: 0, height: 0 },
+        pseudoStates: resolveOptions.pseudoStates !== undefined ? resolveOptions.pseudoStates : null,
+        contextKey: 'computed-style',
+      };
+    const styles = resolver._styles || (resolver._styles = new Map());
+    return {
+      ...prepared,
+      styles,
+      counters: { recomputed: 0, cacheHits: 0, recomputedNodes: [] },
+      visited: new Set(),
+    };
+  }
+
+  function resolvePseudoEntryFor(resolver, node, pseudoName, resolveOptions, originEntry) {
+    let pseudoRecord = null;
+    if (typeof resolver.resolvePseudo === 'function') {
+      pseudoRecord = resolver.resolvePseudo(node, pseudoName, resolveOptions);
+    }
+    if (pseudoRecord) {
+      const cached = lookupEntry(resolver, node, pseudoName);
+      if (cached && cached.record) return cached;
+      if (typeof resolver._resolvePseudoEntry === 'function') {
+        const viaInternal = resolver._resolvePseudoEntry(node, pseudoName, resolveOptions);
+        if (viaInternal) return viaInternal;
+      }
+      return {
+        node,
+        pseudoElement: pseudoName,
+        record: pseudoRecord,
+        effective: null,
+        rawCustom: originEntry ? originEntry.rawCustom : null,
+        fontSize: originEntry ? originEntry.fontSize : 16,
+        rootFontSizeForChildren: originEntry ? originEntry.rootFontSizeForChildren : 16,
+        color: originEntry ? originEntry.color : null,
+      };
+    }
+    // No pseudo rule matched this element/pseudo pair: compute an entry that
+    // cascades ONLY pseudo rules (none matched) and inherits from the origin
+    // element, rather than copying the element's non-inherited styles.
+    if (originEntry && typeof resolver._computeEntryMemoized === 'function') {
+      try {
+        const ctx = makeResolverCtx(resolver, resolveOptions);
+        const pseudoKey = typeof originEntry.pseudoKey === 'string' ? originEntry.pseudoKey : '';
+        const computed = resolver._computeEntryMemoized(node, originEntry, ctx, pseudoKey, pseudoName, undefined);
+        if (computed && computed.record) return computed;
+      } catch {
+        // fall through to inherited-only synthesis below
+      }
+    }
+    if (originEntry) {
+      const inherited = originEntry.inheritedEffective instanceof Map
+        ? new Map(originEntry.inheritedEffective)
+        : new Map();
+      if (!inherited.has('color') && originEntry.color) {
+        inherited.set('color', fmtColor(originEntry.color));
+      }
+      if (!inherited.has('font-size') && Number.isFinite(originEntry.fontSize)) {
+        inherited.set('font-size', fmtPx(originEntry.fontSize));
+      }
+      return {
+        node,
+        pseudoElement: pseudoName,
+        record: null,
+        effective: inherited,
+        rawCustom: originEntry.rawCustom instanceof Map ? new Map(originEntry.rawCustom) : new Map(),
+        fontSize: originEntry.fontSize,
+        rootFontSizeForChildren: originEntry.rootFontSizeForChildren,
+        color: originEntry.color,
+      };
+    }
+    return null;
+  }
+
+  function readPseudoContentInfo(resolver, node, pseudoName, resolveOptions, entry) {
+    if (entry && entry.contentInfo && typeof entry.contentInfo === 'object') return entry.contentInfo;
+    if (typeof resolver.getPseudoContent === 'function') {
+      try {
+        const info = resolver.getPseudoContent(node, pseudoName, resolveOptions);
+        if (info && typeof info === 'object') return info;
+      } catch {
+        // best effort
+      }
+    }
+    return null;
   }
 
   function lookupEntry(resolver, node, pseudoName) {
