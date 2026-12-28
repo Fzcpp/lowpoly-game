@@ -123,7 +123,8 @@ export function createGLStateCache(gl) {
       const constant = safeGlConstant('READ_FRAMEBUFFER');
       return constant.present && constant.value !== undefined && target === constant.value;
     }
-    return target === currentGl.FRAMEBUFFER;
+    const constant = safeGlConstant('FRAMEBUFFER');
+    return constant.present && constant.value !== undefined && target === constant.value;
   }
 
   function isElementArrayBufferTarget(target) {

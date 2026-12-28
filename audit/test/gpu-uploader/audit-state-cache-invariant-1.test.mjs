@@ -199,4 +199,34 @@ test('invariant: throwing gl method/constant getters surface TypeError or degrad
   assert.equal(gl4.callsTo('vertexAttribPointer').length, 1);
   assert.doesNotThrow(() => c4.bindBuffer(0x8892, buf));
   assert.doesNotThrow(() => c4.snapshot());
+
+  // Throwing FRAMEBUFFER constant: the 'framebuffer' classifier branch must
+  // degrade to absent (like DRAW/READ) without leaking the getter error,
+  // and the bind must still forward to raw gl.
+  const gl5 = createMockGL();
+  const c5 = createGLStateCache(gl5);
+  Object.defineProperty(gl5, 'FRAMEBUFFER', {
+    configurable: true,
+    get() { throw new Error('fb boom'); },
+  });
+  const fb = { fb: 1 };
+  assert.doesNotThrow(() => c5.bindFramebuffer(0x8D40, fb));
+  assert.equal(gl5.callsTo('bindFramebuffer').length, 1);
+  assert.doesNotThrow(() => c5.snapshot());
+
+  // Throwing DRAW/READ_FRAMEBUFFER constants degrade the same way.
+  const gl6 = createMockGL();
+  const c6 = createGLStateCache(gl6);
+  Object.defineProperty(gl6, 'DRAW_FRAMEBUFFER', {
+    configurable: true,
+    get() { throw new Error('draw fb boom'); },
+  });
+  Object.defineProperty(gl6, 'READ_FRAMEBUFFER', {
+    configurable: true,
+    get() { throw new Error('read fb boom'); },
+  });
+  assert.doesNotThrow(() => c6.bindFramebuffer(0x8CA9, fb));
+  assert.equal(gl6.callsTo('bindFramebuffer').length, 1);
+  assert.doesNotThrow(() => c6.bindFramebuffer(0x8CA8, fb));
+  assert.equal(gl6.callsTo('bindFramebuffer').length, 2);
 });
