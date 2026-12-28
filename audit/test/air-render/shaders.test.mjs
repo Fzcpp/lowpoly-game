@@ -60,7 +60,7 @@ test('vertex shader layout(location) matches QUAD_ATTRIB and INSTANCE_ATTRIBS ex
     found.push({ location: Number(m[1]), type: m[2], name: m[3] });
     m = locRe.exec(MAIN_VERTEX_SHADER);
   }
-  assert.equal(found.length, 11);
+  assert.equal(found.length, 12);
   assert.deepEqual(found[0], { location: QUAD_ATTRIB.location, type: 'vec2', name: QUAD_ATTRIB.name });
   assert.equal(QUAD_ATTRIB.location, 0);
   assert.equal(QUAD_ATTRIB.size, 2);

@@ -45,6 +45,23 @@ import {
   borderPerimeterS,
 } from '../../src/air-render/shaders.mjs';
 import { createWebGL2Renderer } from '../../src/air-render/renderer.mjs';
+import {
+  computeElementFilterRegion,
+  createElementFilterPass,
+} from '../../src/air-composite/filter-exec.mjs';
+import {
+  computeBackdropBlurRegion,
+  createBackdropBlurPass,
+} from '../../src/air-composite/backdrop-blur-pass.mjs';
+import { computeBackdropMaskCoverage } from '../../src/air-composite/blur.mjs';
+import { buildFilterState } from '../../src/air-composite/filters.mjs';
+import { createFboPool } from '../../src/air-composite/fbo-pool.mjs';
+import { createCanvasTexturePresenter } from '../../src/air-canvas-host/texture-presenter.mjs';
+import { createMockGL as createCompositeMockGL } from '../air-composite/helpers.mjs';
+import {
+  createMockGL as createCanvasHostMockGL,
+  createFakeHostCanvas,
+} from '../air-canvas-host/helpers.mjs';
 
 const LOC = Object.fromEntries(INSTANCE_ATTRIBS.map((a) => [a.name, a.location]));
 const OFF = Object.fromEntries(INSTANCE_ATTRIBS.map((a) => [a.name, a.offsetFloats]));
@@ -577,4 +594,164 @@ test('M1492 inner border radii shave horizontal by left/right width and vertical
   assert.ok(Number.isFinite(circleArc) && circleArc > 0);
   assert.ok(Number.isFinite(ellipseArc) && ellipseArc > 0);
   assert.notEqual(circleArc, ellipseArc);
+});
+
+// ---------------------------------------------------------------------------
+// (6) radiusY consumers: backdrop blur mask, element filter mask, presenter
+// ---------------------------------------------------------------------------
+
+test('M1492 backdrop-blur pass routes elliptical radiusY into blur.mjs inset mask verticalRadii', () => {
+  const item = {
+    kind: RENDER_KIND.BACKDROP_BLUR,
+    role: 'backdrop-blur',
+    nodeId: 3,
+    bounds: [10, 10, 200, 80],
+    rect: [10, 10, 200, 80],
+    radius: [60, 60, 60, 60],
+    radiusY: [10, 10, 10, 10],
+    blur: 4,
+    opacity: 1,
+    clipRect: null,
+  };
+  const geo = computeBackdropBlurRegion(item, { viewport: [0, 0, 400, 300] });
+  assert.equal(geo.maskType, 'inset');
+  assert.ok(geo.mask && geo.mask.round, 'elliptical radiusY synthesizes an inset mask');
+  assert.equal(geo.mask.round.radii.length, 4);
+  assert.deepEqual(geo.verticalRadii, [10, 10, 10, 10]);
+  assert.deepEqual(geo.mask.round.verticalRadii, [10, 10, 10, 10], 'vertical radii reach mask.round.verticalRadii in TRBL order');
+  assert.deepEqual(Array.from(geo.mask.round.radii), Array.from(geo.radii));
+
+  // The synthesized mask draws an ellipse: a point on the rx=60/ry=10 ellipse
+  // corner boundary is ~half covered, outside/inside scale as expected.
+  const rx = geo.mask.round.radii[0];
+  const ry = geo.mask.round.verticalRadii[0];
+  const cx = geo.mask.rect[0] + rx;
+  const cy = geo.mask.rect[1] + ry;
+  const theta = 0.8;
+  const boundary = computeBackdropMaskCoverage(geo.mask, cx - rx * Math.cos(theta), cy - ry * Math.sin(theta));
+  const outside = computeBackdropMaskCoverage(geo.mask, cx - 1.2 * rx * Math.cos(theta), cy - 1.2 * ry * Math.sin(theta));
+  const inside = computeBackdropMaskCoverage(geo.mask, cx - 0.8 * rx * Math.cos(theta), cy - 0.8 * ry * Math.sin(theta));
+  assert.ok(boundary > 0.4 && boundary < 0.6, `ellipse boundary coverage ${boundary} stays near AA midpoint`);
+  assert.equal(outside, 0);
+  assert.equal(inside, 1);
+
+  // Legacy circular item (no radiusY) keeps the rounded-rect u_radius route.
+  const circleGeo = computeBackdropBlurRegion({ ...item, radiusY: undefined }, { viewport: [0, 0, 400, 300] });
+  assert.equal(circleGeo.mask, null);
+  assert.equal(circleGeo.maskType, 'rounded-rect');
+  assert.equal(Object.prototype.hasOwnProperty.call(circleGeo, 'verticalRadii'), false);
+
+  // Pass-level: custom blur executor receives the mask with round.verticalRadii.
+  const env = createCompositeMockGL({ defaultViewportWidth: 320, defaultViewportHeight: 240 });
+  const pool = createFboPool({ gl: env.gl, maxWidth: 1024, maxHeight: 1024 });
+  let captured = null;
+  const pass = createBackdropBlurPass({
+    gl: env.gl,
+    fboPool: pool,
+    blur: (opts) => {
+      captured = opts;
+      return { passCount: 1, drawCalls: 1 };
+    },
+  });
+  const res = pass.apply({ items: [item] }, { viewport: { width: 400, height: 300, dpr: 1 } });
+  assert.equal(res.ok, true);
+  assert.equal(res.appliedCount, 1);
+  assert.ok(captured && captured.mask && captured.mask.round, 'executor received inset mask');
+  assert.equal(captured.maskType, 'inset');
+  assert.deepEqual(captured.mask.round.verticalRadii, [10, 10, 10, 10]);
+  assert.deepEqual(env.errors, []);
+});
+
+test('M1492 element filter threads item.radiusY to geo + elliptical group shader uniform u_radiusY', () => {
+  const state = buildFilterState('contrast(1.2) blur(2px)');
+  const item = {
+    kind: RENDER_KIND.LAYER_QUAD,
+    role: 'filter',
+    nodeId: 7,
+    rect: [100, 50, 80, 40],
+    bounds: [100, 50, 80, 40],
+    radius: [20, 20, 20, 20],
+    radiusY: [6, 6, 6, 6],
+    matrix: [1, 0, 0, 1, 0, 0],
+    clipRect: null,
+    opacity: 0.8,
+    blur: 2,
+    extra: [2, 0, 0, 0],
+    filterState: state,
+    filter: {
+      blur: 2,
+      blurPx: 2,
+      steps: state.steps,
+      alpha: 1,
+      filterAlpha: 1,
+      needsOffscreenPass: state.needsOffscreenPass,
+      supported: state.supported,
+      unsupported: state.unsupported,
+      state,
+    },
+  };
+  const geo = computeElementFilterRegion(item, { viewport: [0, 0, 320, 240] });
+  assert.deepEqual(geo.radius, [20, 20, 20, 20]);
+  assert.deepEqual(geo.verticalRadii, [6, 6, 6, 6]);
+  assert.ok(geo.mask && geo.mask.round);
+  assert.deepEqual(geo.mask.round.verticalRadii, [6, 6, 6, 6]);
+
+  const circleGeo = computeElementFilterRegion({ ...item, radiusY: undefined }, { viewport: [0, 0, 320, 240] });
+  assert.equal(Object.prototype.hasOwnProperty.call(circleGeo, 'verticalRadii'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(circleGeo, 'mask'), false);
+
+  const env = createCompositeMockGL({ defaultViewportWidth: 320, defaultViewportHeight: 240 });
+  const pool = createFboPool({ gl: env.gl, maxWidth: 1024, maxHeight: 1024 });
+  const pass = createElementFilterPass({ gl: env.gl, fboPool: pool });
+  const res = pass.composite({ viewport: { width: 320, height: 240, dpr: 1 }, plan: { items: [item] } });
+  assert.equal(res.ok, true);
+  assert.equal(res.appliedCount, 1);
+  assert.deepEqual(res.items[0].verticalRadii, [6, 6, 6, 6]);
+  const draw = env.state.drawHistory[env.state.drawHistory.length - 1];
+  assert.deepEqual(draw.uniforms.u_radius, [20, 20, 20, 20]);
+  assert.deepEqual(draw.uniforms.u_radiusY, [6, 6, 6, 6], 'elliptical group program receives vertical radii');
+  assert.deepEqual(env.errors, []);
+
+  // Circular filter item keeps the base groupLayer program (no u_radiusY upload).
+  const resCircle = pass.composite({ viewport: { width: 320, height: 240, dpr: 1 }, plan: { items: [{ ...item, radius: [4, 4, 4, 4], radiusY: undefined }] } });
+  assert.equal(resCircle.ok, true);
+  const circleDraw = env.state.drawHistory[env.state.drawHistory.length - 1];
+  assert.equal(circleDraw.uniforms.u_radiusY, undefined, 'legacy circular path unchanged');
+  assert.equal(Object.prototype.hasOwnProperty.call(resCircle.items[0], 'verticalRadii'), false);
+});
+
+test('M1492 texture presenter defaultQuadFields / overrides honor aRadiusY and mirror aRadius-only overrides', () => {
+  const gl = createCanvasHostMockGL();
+  const presenter = createCanvasTexturePresenter({ gl });
+  presenter.upload(createFakeHostCanvas(100, 50), { frameId: 1 });
+  const radii = (inst) => Array.from(inst.slice(OFF.aRadius, OFF.aRadius + 4));
+  const radiiY = (inst) => Array.from(inst.slice(OFF.aRadiusY, OFF.aRadiusY + 4));
+
+  const ellipse = presenter.buildQuadInstance({
+    rect: [0, 0, 100, 50],
+    radius: [60, 60, 60, 60],
+    radiusY: [10, 10, 10, 10],
+  });
+  assert.equal(ellipse.length, INSTANCE_STRIDE_FLOATS);
+  assert.deepEqual(radii(ellipse), [60, 60, 60, 60]);
+  assert.deepEqual(radiiY(ellipse), [10, 10, 10, 10]);
+
+  // Explicit aRadius override mirrors into aRadiusY when aRadiusY is not
+  // specified in the same source.
+  const mirrored = presenter.buildQuadInstance({ rect: [0, 0, 100, 50], radius: [4, 4, 4, 4], aRadius: [20, 21, 22, 23] });
+  assert.deepEqual(radii(mirrored), [20, 21, 22, 23]);
+  assert.deepEqual(radiiY(mirrored), [20, 21, 22, 23]);
+
+  // Both explicit overrides apply independently.
+  const both = presenter.buildQuadInstance({ rect: [0, 0, 100, 50], aRadius: [20, 21, 22, 23], aRadiusY: [5, 6, 7, 8] });
+  assert.deepEqual(radii(both), [20, 21, 22, 23]);
+  assert.deepEqual(radiiY(both), [5, 6, 7, 8]);
+
+  // Instance-level explicit aRadiusY wins over an outer aRadius mirror.
+  const nested = presenter.buildQuadInstance({
+    aRadius: [30, 31, 32, 33],
+    instance: { aRadiusY: [9, 10, 11, 12] },
+  });
+  assert.deepEqual(radii(nested), [30, 31, 32, 33]);
+  assert.deepEqual(radiiY(nested), [9, 10, 11, 12]);
 });
