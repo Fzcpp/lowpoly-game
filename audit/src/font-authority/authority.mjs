@@ -2440,18 +2440,28 @@ export class FontMetricsAuthority {
       return [null];
     };
 
-    const hasIdentityConstraint = spec.fontKeyId !== undefined || spec.fontKey !== undefined || spec.fontFamily !== undefined;
+    const explicitKeyId = spec.fontKeyId !== undefined
+      ? spec.fontKeyId
+      : (opts.fontKeyId !== undefined ? opts.fontKeyId : undefined);
+    const hasIdentityConstraint = spec.fontKeyId !== undefined || opts.fontKeyId !== undefined || spec.fontKey !== undefined || spec.fontFamily !== undefined;
     const targetChain = familyFaceChain();
     const targetFace = targetChain.find((face) => face && !face.retired) || null;
 
     if (targetFace) {
-      const familyFaces = this._facesOfFamily(targetFace);
+      // An explicit fontKeyId or exact fontKey pins the identity: weight/style ranking
+      // must never swap the requested face for a sibling face of the same family.
+      const identityFace = explicitKeyId !== undefined
+        ? targetFace
+        : (spec.fontKey !== undefined && targetFace.fontKey !== undefined && String(targetFace.fontKey) === String(spec.fontKey)
+          ? targetFace
+          : null);
+      const familyFaces = identityFace ? [identityFace] : this._facesOfFamily(targetFace);
       const candidates = familyFaces.flatMap((face) => this._bindingsByFontKeyId.get(face.fontKeyId) || []);
-      const rankedFace = this._selectFaceForRequest(familyFaces, spec, fallbackWeight);
+      const rankedFace = identityFace ? null : this._selectFaceForRequest(familyFaces, spec, fallbackWeight);
       const matchPool = rankedFace ? candidates.filter((b) => b.face === rankedFace) : candidates;
       const match = this._pickMatchingBinding(matchPool, spec, opts, undefined, null, true);
       if (match) return { binding: match };
-      const deriveFace = rankedFace || targetFace;
+      const deriveFace = identityFace || rankedFace || targetFace;
       const derived = this._tryDeriveBinding({ ...spec, fontKeyId: deriveFace.fontKeyId }, deriveFace);
       if (derived) return { binding: derived };
       const hardErr = this._explainRequestMismatch(candidates, spec, opts);

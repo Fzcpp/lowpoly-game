@@ -355,6 +355,61 @@ test('face weight/style come from the fingerprint unless bind options override t
   assert.equal(selectedFontKeyId(override, { fontFamily: 'Test Sans', fontWeight: 400 }), 911);
 });
 
+test('explicit fontKeyId identity is not overridden by weight, style, or size', () => {
+  const reversedOrder = MAIN_SPECS.map((_, i) => MAIN_SPECS.length - 1 - i);
+  for (const bindOrder of [null, reversedOrder]) {
+    const { auth } = boundAuthority(MAIN_SPECS, bindOrder);
+    const label = bindOrder ? 'reversed bind order' : 'forward bind order';
+
+    assert.equal(selectedFontKeyId(auth, { fontKeyId: 107 }), 107, `fontKeyId alone (${label})`);
+    assert.equal(selectedFontKeyId(auth, { fontKeyId: 107, fontWeight: 400 }), 107, `fontKeyId + weight 400 (${label})`);
+    assert.equal(selectedFontKeyId(auth, { fontKeyId: 104, fontWeight: 700 }), 104, `fontKeyId + weight 700 (${label})`);
+    assert.equal(selectedFontKeyId(auth, { fontKeyId: 107, fontWeight: 'bold', fontStyle: 'italic' }), 107, `fontKeyId + bold italic (${label})`);
+    assert.equal(selectedFontKeyId(auth, { fontKeyId: 114, fontStyle: 'normal' }), 114, `italic fontKeyId + normal style (${label})`);
+
+    assert.equal(selectedFontKeyId(auth, { fontKeyId: 107, fontSizePx: 16 }), 107, `fontKeyId @16px (${label})`);
+    assert.equal(selectedFontKeyId(auth, { fontKeyId: 104, fontWeight: 700, fontSizePx: 16 }), 104, `fontKeyId + weight @16px (${label})`);
+    assert.equal(selectedFontKeyId(auth, { fontKeyId: 107, fontSizePx: 24 }), 107, `fontKeyId @24px (${label})`);
+    assert.equal(
+      selectedFontKeyId(auth, { fontKeyId: 104, fontWeight: 700, fontStyle: 'italic', fontSizePx: 24 }),
+      104,
+      `fontKeyId + weight/style @24px (${label})`,
+    );
+    assert.equal(auth.penRun('A', { fontKeyId: 107, fontSizePx: 24 }).fastPath, true, `fontKeyId penRun fastPath @24px (${label})`);
+
+    const advance107 = auth.getAdvance(0x41, { fontKeyId: 107 });
+    const advance104 = auth.getAdvance(0x41, { fontKeyId: 104 });
+    assert.ok(Math.abs(advance107 - 11.2) < 0.05, `face 107 advance 11.2px @16px (${label}), got ${advance107}`);
+    assert.ok(Math.abs(advance104 - 9.6) < 0.05, `face 104 advance 9.6px @16px (${label}), got ${advance104}`);
+    assert.ok(Math.abs(advance107 - advance104) > 0.1, `107 and 104 advances stay distinct (${label})`);
+    assert.ok(
+      Math.abs(auth.getAdvance(0x41, { fontKeyId: 107, fontWeight: 400, fontSizePx: 16 }) - 11.2) < 0.05,
+      `weight does not redirect explicit fontKeyId metrics (${label})`,
+    );
+    assert.ok(
+      Math.abs(auth.getAdvance(0x41, { fontKeyId: 107, fontSizePx: 24 }) - 16.8) < 0.05,
+      `face 107 advance derived @24px (${label})`,
+    );
+    assert.ok(Math.abs(auth.resolveBaseAdvance(107, 0x41) - 11.2) < 0.05, `resolveBaseAdvance(107) (${label})`);
+    assert.ok(Math.abs(auth.resolveBaseAdvance(104, 0x41) - 9.6) < 0.05, `resolveBaseAdvance(104) (${label})`);
+    assert.ok(Math.abs(auth.getBaseAdvanceFor(107, 0x41) - 11.2) < 0.05, `getBaseAdvanceFor(107) (${label})`);
+    assert.ok(Math.abs(auth.getBaseAdvanceFor(104, 0x41) - 9.6) < 0.05, `getBaseAdvanceFor(104) (${label})`);
+  }
+});
+
+test('unknown explicit fontKeyId rejects FONT_NOT_BOUND and opts.fontKeyId pins identity', () => {
+  const { auth } = boundAuthority(MAIN_SPECS);
+  assert.equal(auth.getAdvance(0x41, { fontKeyId: 999 }), undefined);
+  assert.equal(auth.toPenRunSpec('A', { fontKeyId: 999 }).authorityReasonCode, REJECT_REASONS.FONT_NOT_BOUND);
+  assert.equal(auth.routeFor('A', { fontKeyId: 999 }).reasonCode, REJECT_REASONS.FONT_NOT_BOUND);
+
+  const viaOpts = auth._resolveBindingForRequest({ fontWeight: 700 }, { fontKeyId: 107, fontSpecMustMatch: false });
+  assert.equal(viaOpts.binding && viaOpts.binding.fontKeyId, 107, 'opts.fontKeyId pins the face when spec omits it');
+  const missingOpts = auth._resolveBindingForRequest({ fontWeight: 400 }, { fontKeyId: 999, fontSpecMustMatch: false });
+  assert.equal(missingOpts.binding, undefined);
+  assert.equal(missingOpts.error && missingOpts.error.reasonCode, REJECT_REASONS.FONT_NOT_BOUND, 'unknown opts.fontKeyId rejects');
+});
+
 test('relative weights and weight-only requests resolve against the active family', () => {
   const { auth } = boundAuthority(MAIN_SPECS); // active face is the 400 normal face
   assert.equal(selectedFontKeyId(auth, { fontFamily: 'Test Sans', fontWeight: 'bolder' }), 107, 'bolder from 400 -> 700 face');
