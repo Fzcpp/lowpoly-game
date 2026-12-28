@@ -565,6 +565,184 @@ test('window on* accepts EventListener-style { handleEvent } objects and removeE
   assert.deepEqual(calls, [[true, 'visibilitychange', true]]);
 });
 
+test('returned host helper: same-event follow-up is a no-op and the getter then returns the original handler', () => {
+  const listenerErrors = [];
+  const win = {};
+  const api = bindWindowEventTarget(win, {
+    onListenerError: (err) => listenerErrors.push(err.message),
+  });
+  let calls = 0;
+  const handler = () => { calls += 1; };
+  win.onresize = handler;
+  win.addEventListener('resize', () => {});
+  const event = new VEvent('resize');
+  api.dispatchEvent(event);
+  assert.equal(calls, 1, 'slot ran once from the table');
+  assert.deepEqual(listenerErrors, []);
+  // Immediately after the host dispatch, the getter hands out a stand-in.
+  const standIn = win.onresize;
+  assert.equal(typeof standIn, 'function');
+  assert.notEqual(standIn, handler);
+  // Host follow-up with the very same event object is a no-op, not a re-run.
+  standIn.call(win, event);
+  assert.equal(calls, 1, 'same-event follow-up must not re-invoke the slot');
+  // After consumption the getter returns the original handler plainly.
+  assert.equal(win.onresize, handler);
+  // Calling the getter value with a *different* event runs the slot plainly.
+  win.onresize.call(win, new VEvent('resize'));
+  assert.equal(calls, 2, 'unrelated-event call runs the current slot');
+});
+
+test('returned host helper: throwing slot replays its error once to the same-event follow-up, never to onListenerError', () => {
+  const listenerErrors = [];
+  const win = {};
+  const api = bindWindowEventTarget(win, {
+    onListenerError: (err) => listenerErrors.push(err.message),
+  });
+  let calls = 0;
+  const handler = () => { calls += 1; throw new Error('resize boom'); };
+  win.onresize = handler;
+  const event = new VEvent('resize');
+  assert.doesNotThrow(() => api.dispatchEvent(event));
+  assert.equal(calls, 1);
+  assert.deepEqual(listenerErrors, [], 'host path must not report the slot error via onListenerError');
+  assert.throws(() => win.onresize.call(win, event), /resize boom/);
+  assert.equal(calls, 1, 'replayed error must not re-invoke the slot');
+  // The stale error is gone after consumption: a fresh call runs the slot.
+  assert.equal(win.onresize, handler);
+  assert.throws(() => win.onresize.call(win, new VEvent('resize')), /resize boom/);
+  assert.equal(calls, 2, 'fresh call after consumption invokes the slot again');
+});
+
+test('public win.dispatchEvent: throwing on* slot reports via onListenerError and the getter stays the original handler', () => {
+  const listenerErrors = [];
+  const win = {};
+  bindWindowEventTarget(win, {
+    onListenerError: (err) => listenerErrors.push(err.message),
+  });
+  let calls = 0;
+  const handler = () => { calls += 1; throw new Error('public boom'); };
+  win.onresize = handler;
+  const event = new VEvent('resize');
+  win.dispatchEvent(event);
+  assert.equal(calls, 1);
+  assert.deepEqual(listenerErrors, ['public boom']);
+  // The getter briefly returns a reported stand-in (so a host follow-up with
+  // this exact event cannot re-run the slot), but calling it with this event
+  // is a no-op rather than a rethrow, and consumption restores the handler.
+  const standIn = win.onresize;
+  assert.notEqual(standIn, handler);
+  assert.doesNotThrow(() => standIn.call(win, event));
+  assert.equal(calls, 1);
+  assert.equal(win.onresize, handler, 'consumed stand-in restores the original handler');
+});
+
+test('nested public dispatch inside a host resize listener still runs the slot for the nested event exactly once', () => {
+  for (const onFirst of [true, false]) {
+    const win = {};
+    const api = bindWindowEventTarget(win);
+    const log = [];
+    let nestedDone = false;
+    const handler = () => log.push('onresize');
+    const listener = () => {
+      log.push('listener');
+      if (!nestedDone) {
+        nestedDone = true;
+        win.dispatchEvent(new VEvent('resize'));
+      }
+    };
+    if (onFirst) {
+      win.onresize = handler;
+      win.addEventListener('resize', listener);
+    } else {
+      win.addEventListener('resize', listener);
+      win.onresize = handler;
+    }
+    const outer = new VEvent('resize');
+    api.dispatchEvent(outer);
+    // Outer slot ran in the table; nested public dispatch of a *different*
+    // event object ran it again for that event. No more, no fewer.
+    const slotRuns = () => log.filter((entry) => entry === 'onresize').length;
+    assert.equal(slotRuns(), 2, `onFirst=${onFirst}: outer + nested slot runs, log=${JSON.stringify(log)}`);
+    // The host follow-up with the outer event must not add a third run even
+    // though the nested dispatch cleared the outer stand-in.
+    if (typeof win.onresize === 'function') win.onresize.call(win, outer);
+    assert.equal(slotRuns(), 2, `onFirst=${onFirst}: follow-up after nested dispatch, log=${JSON.stringify(log)}`);
+    assert.equal(win.onresize, handler, `onFirst=${onFirst}: getter returns the original handler afterward`);
+  }
+});
+
+test('createScriptRunner wired with win.dispatchEvent delivers onload exactly once (both registration orders)', async () => {
+  const { createScriptRunner } = await import('../../src/air-webhost/scripts.mjs');
+  for (const onFirst of [true, false]) {
+    const doc = buildDocumentFromHtml('<html><body></body></html>');
+    const win = {};
+    bindWindowEventTarget(win);
+    const log = [];
+    const handler = () => log.push('onload');
+    const listener = () => log.push('load-listener');
+    if (onFirst) {
+      win.onload = handler;
+      win.addEventListener('load', listener);
+    } else {
+      win.addEventListener('load', listener);
+      win.onload = handler;
+    }
+    const runner = createScriptRunner({
+      doc,
+      window: win,
+      getHref: () => 'https://example.com/',
+      dispatchWindowEvent: win.dispatchEvent,
+      reportError: (input) => input,
+    });
+    await runner();
+    const expected = onFirst ? ['onload', 'load-listener'] : ['load-listener', 'onload'];
+    assert.deepEqual(log, expected, `onFirst=${onFirst}: no second onload from the scripts.mjs follow-up`);
+    assert.equal(win.onload, handler, `onFirst=${onFirst}: getter returns the original handler afterward`);
+  }
+});
+
+test('throwing onload via createScriptRunner + win.dispatchEvent: slot runs once from the table, error reported once, no second run', async () => {
+  const { createScriptRunner } = await import('../../src/air-webhost/scripts.mjs');
+  const doc = buildDocumentFromHtml('<html><body></body></html>');
+  const win = {};
+  const listenerErrors = [];
+  bindWindowEventTarget(win, { onListenerError: (err) => listenerErrors.push(err.message) });
+  let calls = 0;
+  win.onload = () => { calls += 1; throw new Error('onload boom'); };
+  const reports = [];
+  const runner = createScriptRunner({
+    doc,
+    window: win,
+    getHref: () => 'https://example.com/',
+    dispatchWindowEvent: win.dispatchEvent,
+    reportError: (input) => { reports.push([input.phase, input.message]); return input; },
+  });
+  await runner();
+  assert.equal(calls, 1, 'throwing onload must not run a second time via the follow-up call');
+  // Public dispatch already reported the throwing slot synchronously; the
+  // scripts.mjs follow-up sees the reported stand-in and must not report a
+  // second onload-phase error for the same throw.
+  assert.deepEqual(listenerErrors, ['onload boom']);
+  assert.deepEqual(reports, []);
+  assert.equal(typeof win.onload, 'function');
+});
+
+test('pre-seeded plain on* data property is claimed as a table slot (non-enumerable accessor, value preserved)', () => {
+  const seeded = () => {};
+  const win = { onerror: seeded, onclick: 'preset-string' };
+  bindWindowEventTarget(win);
+  const desc = Object.getOwnPropertyDescriptor(win, 'onerror');
+  assert.equal(typeof desc.get, 'function', 'onerror became an accessor');
+  assert.equal(desc.enumerable, false);
+  assert.equal(win.onerror, seeded, 'pre-seeded handler value is preserved in the table');
+  assert.equal(win.onclick, null, 'non-callable pre-seeded value clears to null');
+  win.onerror = null;
+  assert.equal(win.onerror, null);
+  win.onerror = seeded;
+  assert.equal(win.onerror, seeded);
+});
+
 test('invokeWindowHandler helper invokes the slot with this=window and returns whether a slot exists', () => {
   const win = {};
   const events = bindWindowEventTarget(win);

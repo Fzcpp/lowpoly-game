@@ -355,10 +355,13 @@ function safeSet(target, key, value) {
  * 'initial-resize'). For those host-managed AT_TARGET dispatches the slot
  * runs in the table (registration order, currentTarget, eventPhase and
  * stopImmediatePropagation all honored), and `win.on<type>` temporarily
- * returns a stand-in for the host's follow-up direct call: a no-op when
- * the slot already ran (or never ran), or a rethrower when it threw so
- * host error reporting still records it once. The stand-in is consumed
- * when called and cleared on any reassignment or new dispatch.
+ * returns a stand-in for the host's follow-up direct call: the stand-in is
+ * keyed to the exact dispatched event object — calling it with that event
+ * is a no-op when the slot already ran (or rethrows its recorded error so
+ * host reporting records it once), while calling it with any other event
+ * runs the current slot plainly. The stand-in drops itself on first call
+ * and on any reassignment or new dispatch, so the getter returns the plain
+ * handler again outside the immediate host follow-up window.
  *
  * `onerror` on host-managed dispatch is the one exception: host.mjs calls
  * it with legacy 5 arguments (message, filename, lineno, colno, error) and
@@ -372,10 +375,15 @@ const WINDOW_EVENT_HANDLER_TYPES = Object.freeze([
   'beforeunload',
 ]);
 
-function installWindowEventHandlerProperties(target, hostReplay) {
-  for (const type of WINDOW_EVENT_HANDLER_TYPES) {
+function installWindowEventHandlerProperties(target, hostReplay, slotInvocation) {
+  const claimOnHandler = (type) => {
     const prop = `on${type}`;
-    if (Object.prototype.hasOwnProperty.call(target, prop)) continue;
+    // Preserve a pre-seeded plain data value (for example `onerror` on a
+    // realm global): it keeps firing from the table once the accessor owns
+    // the slot. An existing accessor has no data value to preserve.
+    const existing = Object.getOwnPropertyDescriptor(target, prop);
+    const initialKnown = Boolean(existing) && 'value' in existing;
+    const initial = initialKnown ? existing.value : null;
     try {
       Object.defineProperty(target, prop, {
         configurable: true,
@@ -390,20 +398,51 @@ function installWindowEventHandlerProperties(target, hostReplay) {
           setEventHandler(target, type, value);
         },
       });
+      // A pre-seeded plain data value (for example `onerror`) keeps firing
+      // from the table now that the accessor owns the slot.
+      if (initialKnown && initial != null) {
+        try { setEventHandler(target, type, initial); } catch { /* ignore */ }
+      }
+      void slotInvocation;
+      return true;
     } catch {
-      // A frozen or hostile target simply keeps its existing shape.
+      return false;
     }
+  };
+  for (const type of WINDOW_EVENT_HANDLER_TYPES) {
+    claimOnHandler(type);
   }
 }
 
-function makeHostReplayEntry(type, state, hostReplay) {
+function makeHostReplayEntry(type, state, hostReplay, getSlot, runSlot) {
   const entry = {
     state,
     standIn: null,
   };
-  entry.standIn = function hostFollowupStandIn() {
+  // Stand-in for win.on<type> between a host AT_TARGET dispatch and the
+  // host's immediate follow-up call (win.on<type>.call(win, event)). Calling
+  // it with the very event that was just dispatched replays the recorded
+  // outcome once: run the slot now when the table never did (host 'error'),
+  // rethrow a recorded slot error, or do nothing when the slot already ran
+  // with this same event. Calling it with any other event runs the current
+  // slot plainly. In every case the entry is dropped on first call, so the
+  // getter never sticks on a stale no-op or stale error afterward.
+  entry.standIn = function hostFollowupStandIn(...args) {
+    entry.state.consumed = true;
     if (hostReplay.get(type) === entry) hostReplay.delete(type);
-    if (entry.state.threw) throw entry.state.error;
+    const [callEvent] = args;
+    if (entry.state.event != null && callEvent !== entry.state.event) {
+      runSlot(...args);
+      return undefined;
+    }
+    // Public-path entries already reported a throwing slot synchronously via
+    // onListenerError (state.reported); only host-path entries replay it.
+    if (entry.state.threw && !entry.state.reported) throw entry.state.error;
+    if (entry.state.notRun) {
+      const slot = getSlot();
+      if (slot != null) runSlot(...args);
+    }
+    return undefined;
   };
   return entry;
 }
@@ -461,6 +500,10 @@ export function bindWindowEventTarget(target, options = {}) {
     return true;
   }
 
+  // Host follow-up is scoped per dispatched event object, not by type: a
+  // nested public dispatch of a *different* event object inside a host
+  // listener must still invoke the slot for that nested event (see the
+  // stand-in / load+resize host paths in the module header).
   function runListeners(event, phase, hostFollowup = false) {
     const map = getListenerMap(target, false);
     const list = map ? map.get(event.type) : null;
@@ -468,6 +511,17 @@ export function bindWindowEventTarget(target, options = {}) {
     const snapshot = list.filter((rec) => !rec.removed);
     if (snapshot.length === 0) return;
     const trackLifecycle = hostFollowup && phase === EVENT_PHASE.AT_TARGET;
+    // Public AT_TARGET dispatches of lifecycle types also leave a stand-in:
+    // host code that wired `dispatchWindowEvent: win.dispatchEvent` (scripts.mjs
+    // finishRun, boot.mjs notifyInitialResize) follows up with
+    // win.on<type>.call(win, event) right after, and without this entry that
+    // follow-up would re-invoke a slot that already ran from the table.
+    // Public entries are marked reported: a throwing slot already went to
+    // onListenerError synchronously, so their stand-in only suppresses the
+    // duplicate call and never replays the error.
+    const trackPublicLifecycle = !trackLifecycle
+      && phase === EVENT_PHASE.AT_TARGET
+      && HOST_TABLE_LIFECYCLE_TYPES.has(event.type);
     const replay = new Map();
     const prevCurrent = event.currentTarget;
     const prevPhase = event.eventPhase;
@@ -486,7 +540,13 @@ export function bindWindowEventTarget(target, options = {}) {
           trackLifecycle
           && rec.eventHandler === true
           && !HOST_TABLE_LIFECYCLE_TYPES.has(event.type)
-        ) continue;
+        ) {
+          // Host-managed 'error' dispatch: onerror is delivered by the host's
+          // own 5-arg call, not the table. Version the slot's replay state so
+          // that follow-up runs the original handler exactly once.
+          replay.set(event.type, { threw: false, error: undefined, notRun: true });
+          continue;
+        }
         if (rec.once) {
           rec.removed = true;
           if (rec.abortHandler && rec.signal && typeof rec.signal.removeEventListener === 'function') {
@@ -496,13 +556,20 @@ export function bindWindowEventTarget(target, options = {}) {
           rec.abortHandler = null;
         }
         const tracked = trackLifecycle && rec.eventHandler === true;
-        if (tracked) replay.set(event.type, { threw: false, error: undefined });
+        const trackedPublic = trackPublicLifecycle && rec.eventHandler === true;
+        if (tracked) replay.set(event.type, { threw: false, error: undefined, event });
+        if (trackedPublic) replay.set(event.type, { threw: false, error: undefined, event, reported: false });
         safeSet(event, '_inPassive', rec.passive);
         try {
           callListener(rec, event, target);
         } catch (err) {
-          if (tracked) replay.set(event.type, { threw: true, error: err });
-          else if (onListenerError) {
+          if (tracked) replay.set(event.type, { threw: true, error: err, event });
+          else if (trackedPublic) {
+            replay.set(event.type, { threw: true, error: err, event, reported: true });
+            if (onListenerError) {
+              try { onListenerError(err, event); } catch { /* ignore */ }
+            }
+          } else if (onListenerError) {
             try { onListenerError(err, event); } catch { /* ignore */ }
           }
         } finally {
@@ -514,12 +581,42 @@ export function bindWindowEventTarget(target, options = {}) {
       safeSet(event, 'currentTarget', prevCurrent === undefined ? null : prevCurrent);
       safeSet(event, 'eventPhase', typeof prevPhase === 'number' ? prevPhase : EVENT_PHASE.NONE);
       map.set(event.type, list.filter((rec) => !rec.removed));
-      if (trackLifecycle && HOST_TABLE_LIFECYCLE_TYPES.has(event.type)) {
-        // Any slot that did not run in the table (cleared, bypassed via
-        // stopImmediatePropagation, or assigned mid-dispatch) must not be
-        // invoked a second time by the host's follow-up direct call.
-        const state = replay.get(event.type) || { threw: false, error: undefined };
-        hostReplay.set(event.type, makeHostReplayEntry(event.type, state, hostReplay));
+      if ((trackLifecycle || trackPublicLifecycle) && HOST_TABLE_LIFECYCLE_TYPES.has(event.type)) {
+        // Any table lifecycle slot (cleared, stopped by
+        // stopImmediatePropagation, or reassigned mid-dispatch) must not run
+        // a second time from the host's follow-up direct call, and a throwing
+        // slot replays its one error there instead of reaching
+        // onListenerError. The getter hands out a stand-in keyed to this
+        // exact event, so an unrelated later call runs the slot plainly.
+        const replayState = replay.get(event.type) || { threw: false, error: undefined };
+        const state = { ...replayState, event };
+        const entry = makeHostReplayEntry(
+          event.type,
+          state,
+          hostReplay,
+          () => getEventHandler(target, event.type),
+          (...args) => { invokeWindowHandler(event.type, ...args); },
+        );
+        hostReplay.set(event.type, entry);
+      } else if (
+        trackLifecycle
+        && !HOST_TABLE_LIFECYCLE_TYPES.has(event.type)
+        && getEventHandler(target, event.type) != null
+      ) {
+        // Host-managed 'error': the table deliberately skipped the eventHandler
+        // slot (replay.notRun) so host.mjs can deliver it with its legacy
+        // 5-argument call. The stand-in runs the slot exactly once for this
+        // event only and rethrows nothing from the skipped run.
+        const replayState = replay.get(event.type) || { threw: false, error: undefined, notRun: true };
+        const state = { ...replayState, event };
+        const entry = makeHostReplayEntry(
+          event.type,
+          state,
+          hostReplay,
+          () => getEventHandler(target, event.type),
+          (...args) => { invokeWindowHandler(event.type, ...args); },
+        );
+        hostReplay.set(event.type, entry);
       }
     }
   }
@@ -531,7 +628,9 @@ export function bindWindowEventTarget(target, options = {}) {
     if (event._inDispatch) {
       throw new TypeError('event is already being dispatched');
     }
-    hostReplay.clear();
+    // Only the dispatched type's pending stand-in is superseded; other
+    // types keep theirs for an outer host follow-up still in flight.
+    hostReplay.delete(event.type);
     safeSet(event, '_inDispatch', true);
     safeSet(event, 'target', target);
     try {
@@ -632,5 +731,10 @@ export function bindWindowEventTarget(target, options = {}) {
     dispatchBubbled,
     dispatchDocumentEvent,
     invokeWindowHandler,
+    // Internal host-only channel (host.mjs / scripts.mjs lifecycle dispatch
+    // that follows up with win.on<type>.call). Never assign this to a
+    // user-visible dispatchEvent: it enables host follow-up replay keyed to
+    // the dispatched event instead of plain EventTarget delivery.
+    dispatchHostEvent,
   };
 }
