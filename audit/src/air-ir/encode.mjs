@@ -6,7 +6,7 @@ import {
   encodeAirHeader,
   encodeDirEntry,
 } from '../air-contracts/abi.mjs';
-import { airError, AIR_ERROR_CODES } from './errors.mjs';
+import { airError, AIR_ERROR_CODES, AirFormatError } from './errors.mjs';
 import { toByteView } from './strings.mjs';
 import { encodeSection } from './sections.mjs';
 
@@ -41,6 +41,44 @@ function safeMessage(err, fallback) {
   return fallback;
 }
 
+function readProp(obj, key) {
+  try {
+    return obj[key];
+  } catch {
+    return undefined;
+  }
+}
+
+function isAirFormatError(err) {
+  try {
+    if (!(err instanceof AirFormatError)) return false;
+  } catch {
+    return false;
+  }
+  const name = readProp(err, 'name');
+  if (name === 'AirFormatError') return true;
+  const code = readProp(err, 'code');
+  return typeof code === 'string';
+}
+
+function ensureAirErrorCode(err) {
+  if (typeof readProp(err, 'code') === 'string') return true;
+  try {
+    err.code = AIR_ERROR_CODES.BAD_VALUE;
+  } catch {
+    return false;
+  }
+  return typeof readProp(err, 'code') === 'string';
+}
+
+function rethrowAirError(err, fallbackCode, wrapLabel, fallbackDetail) {
+  if (isAirFormatError(err) && ensureAirErrorCode(err)) {
+    throw err;
+  }
+  const detail = safeMessage(err, fallbackDetail);
+  throw airError(fallbackCode, `${wrapLabel}: ${detail}`);
+}
+
 function assertUint32(value, label, code) {
   if (!Number.isInteger(value) || value < 0 || value > 0xffffffff || Object.is(value, -0)) {
     throw airError(code, `${label} must be a uint32, got ${describeValue(value)}`);
@@ -65,14 +103,26 @@ function hasSectionBytes(section, index) {
 }
 
 function sectionEntriesFromInput(input) {
-  if (input === undefined || input === null || typeof input !== 'object' || Array.isArray(input)) {
+  let inputIsArray = false;
+  try {
+    inputIsArray = Array.isArray(input);
+  } catch {
+    throw airError(AIR_ERROR_CODES.BAD_INPUT, 'encodeAirPackage expects { sections, meta? }');
+  }
+  if (input === undefined || input === null || typeof input !== 'object' || inputIsArray) {
     throw airError(AIR_ERROR_CODES.BAD_INPUT, 'encodeAirPackage expects { sections, meta? }');
   }
   const entries = [];
 
   const sectionsInput = safeRead(input, 'sections', 'sections');
   if (sectionsInput !== undefined) {
-    if (!Array.isArray(sectionsInput)) {
+    let sectionsIsArray = false;
+    try {
+      sectionsIsArray = Array.isArray(sectionsInput);
+    } catch {
+      throw airError(AIR_ERROR_CODES.BAD_INPUT, 'encodeAirPackage.sections must be an array');
+    }
+    if (!sectionsIsArray) {
       throw airError(AIR_ERROR_CODES.BAD_INPUT, 'encodeAirPackage.sections must be an array');
     }
     let sectionCount;
@@ -100,10 +150,7 @@ function sectionEntriesFromInput(input) {
         try {
           bytes = toByteView(readSectionField(s, 'bytes', i), `sections[${i}].bytes`).slice();
         } catch (err) {
-          if (err instanceof Error && err.name === 'AirFormatError' && typeof err.code === 'string') {
-            throw err;
-          }
-          throw airError(AIR_ERROR_CODES.BAD_INPUT, `sections[${i}].bytes must be a readable byte view`);
+          rethrowAirError(err, AIR_ERROR_CODES.BAD_INPUT, `sections[${i}].bytes must be a readable byte view`, 'unreadable section bytes');
         }
         const itemCountRaw = readSectionField(s, 'itemCount', i);
         const auxRaw = readSectionField(s, 'aux', i);
@@ -121,11 +168,7 @@ function sectionEntriesFromInput(input) {
         try {
           enc = encodeSection(kind, value);
         } catch (err) {
-          if (err instanceof Error && err.name === 'AirFormatError' && typeof err.code === 'string') {
-            throw err;
-          }
-          const detail = safeMessage(err, 'unreadable section value');
-          throw airError(AIR_ERROR_CODES.BAD_VALUE, `sections[${i}] could not be encoded: ${detail}`);
+          rethrowAirError(err, AIR_ERROR_CODES.BAD_VALUE, `sections[${i}] could not be encoded`, 'unreadable section value');
         }
         entries.push({ kind, bytes: enc.bytes, itemCount: enc.itemCount, aux: auxRaw ?? 0 });
       }
@@ -134,7 +177,12 @@ function sectionEntriesFromInput(input) {
 
   const meta = safeRead(input, 'meta', 'meta');
   if (meta !== undefined) {
-    const enc = encodeSection(SECTION_KIND.META, meta);
+    let enc;
+    try {
+      enc = encodeSection(SECTION_KIND.META, meta);
+    } catch (err) {
+      rethrowAirError(err, AIR_ERROR_CODES.BAD_VALUE, 'meta could not be encoded', 'unreadable meta');
+    }
     entries.push({ kind: SECTION_KIND.META, bytes: enc.bytes, itemCount: enc.itemCount, aux: 0 });
   }
 
@@ -158,10 +206,7 @@ export function encodeAirPackage(input) {
     try {
       bytes = toByteView(e.bytes, `sections[${i}].bytes`);
     } catch (err) {
-      if (err instanceof Error && err.name === 'AirFormatError' && typeof err.code === 'string') {
-        throw err;
-      }
-      throw airError(AIR_ERROR_CODES.BAD_INPUT, `sections[${i}].bytes must be a readable byte view`);
+      rethrowAirError(err, AIR_ERROR_CODES.BAD_INPUT, `sections[${i}].bytes must be a readable byte view`, 'unreadable section bytes');
     }
     e.bytes = bytes;
     assertUint32(e.itemCount, `sections[${i}].itemCount`, AIR_ERROR_CODES.BAD_VALUE);
@@ -209,12 +254,7 @@ export function encodeAirPackage(input) {
       out.set(e.bytes, e.offset);
     }
   } catch (err) {
-    if (err instanceof Error && err.name === 'AirFormatError') {
-      if (typeof err.code !== 'string') err.code = AIR_ERROR_CODES.BAD_VALUE;
-      throw err;
-    }
-    const detail = safeMessage(err, 'package assembly failed');
-    throw airError(AIR_ERROR_CODES.BAD_VALUE, `encodeAirPackage could not assemble output: ${detail}`);
+    rethrowAirError(err, AIR_ERROR_CODES.BAD_VALUE, 'encodeAirPackage could not assemble output', 'package assembly failed');
   }
   return out;
 }
