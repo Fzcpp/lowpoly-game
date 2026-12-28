@@ -5208,13 +5208,42 @@ export function createAirGameBoot(input = {}) {
       : (typeof deps.drawGameTexture === 'function' ? deps.drawGameTexture : null);
     if (drawFn && ready) {
       stats.presentCalls += 1;
-      const result = presenter.draw({
+      const drawOpts = {
         drawFn,
         renderer: handle ? handle.renderer : null,
         rect: presentRect,
         uvRect: options.presentUvRect,
         timestamp,
-      });
+      };
+      if (layoutPresentRect !== null) {
+        // M1338 P2-1: the layout rect is CSS px; a drawFn-forwarded
+        // drawBuiltIn({}) inherits `viewport`/`rect` from these opts, so
+        // carry dpr (object without width/height) for the presenter's
+        // rect branch to DPR-scale the rect into the surface. The
+        // presenter's drawBuiltIn bridge forwards only
+        // rect/uvRect/viewport/opacity and drops a sibling
+        // `surfaceHeight`, so wrap the drawFn and inject the surface
+        // height into its drawBuiltIn overrides instead.
+        const dpr = typeof viewport.dpr === 'number' && Number.isFinite(viewport.dpr) && viewport.dpr > 0 ? viewport.dpr : 1;
+        const surfaceHeight = Math.max(1, Math.round(viewport.height * dpr));
+        drawOpts.viewport = { dpr };
+        drawOpts.surfaceHeight = surfaceHeight;
+        const userDrawFn = drawFn;
+        drawOpts.drawFn = (handleArg, infoArg, optsArg) => {
+          const inner = optsArg && typeof optsArg === 'object' ? optsArg : {};
+          const innerDrawBuiltIn = inner.drawBuiltIn;
+          return userDrawFn(handleArg, infoArg, {
+            ...inner,
+            drawBuiltIn: typeof innerDrawBuiltIn === 'function'
+              ? (overrides) => {
+                  const ov = overrides && typeof overrides === 'object' ? overrides : {};
+                  return innerDrawBuiltIn({ ...ov, surfaceHeight: ov.surfaceHeight ?? surfaceHeight });
+                }
+              : innerDrawBuiltIn,
+          });
+        };
+      }
+      const result = presenter.draw(drawOpts);
       stats.presentedFrames += 1;
       return { presented: true, via: 'drawFn', result };
     }
@@ -5246,7 +5275,10 @@ export function createAirGameBoot(input = {}) {
         drawCtx = {
           ...ctx,
           rect: layoutPresentRect,
-          viewport: undefined,
+          // M1338 P2-1: object without width/height so the presenter's
+          // rect branch scales the CSS rect by dpr; a full-viewport
+          // object would win over `rect` entirely.
+          viewport: { dpr },
           surfaceHeight: Math.max(1, Math.round(viewport.height * dpr)),
         };
       }

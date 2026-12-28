@@ -144,8 +144,8 @@ function createBoxSplitAssemblyFactory(events, layoutBoxes) {
   return createAssembly;
 }
 
-function makeSharedGlEnv() {
-  const envBundle = createFakeEnv({ width: VIEWPORT.width, height: VIEWPORT.height, dpr: VIEWPORT.dpr });
+function makeSharedGlEnv(dpr = VIEWPORT.dpr) {
+  const envBundle = createFakeEnv({ width: VIEWPORT.width, height: VIEWPORT.height, dpr });
   const gl = envBundle.gl;
   gl.canvas = envBundle.screenCanvas;
   gl._lost = false;
@@ -398,6 +398,112 @@ test('M1338: detached probe that NEVER connects stays isolated and presents noth
     assert.equal(sharedGl.callsOf('texSubImage2D').length, 0, 'no texture upload from the probe native canvas');
     assert.equal(sharedGl.state.draws.length, 0, 'no quad draw for the probe');
     assert.equal(sharedGl.isContextLost(), false);
+  } finally {
+    boot.dispose();
+  }
+});
+
+test('M1338 P2-1: at dpr=2 the isolated-canvas layout rect is DPR-scaled into the device-pixel surface', async () => {
+  const envBundle = makeSharedGlEnv(2);
+  const sharedGl = envBundle.gl;
+  const events = [];
+  const origDrawArrays = sharedGl.drawArrays.bind(sharedGl);
+  sharedGl.drawArrays = (...args) => {
+    events.push('gl:drawArrays');
+    return origDrawArrays(...args);
+  };
+  const evaluator = boxheadEvaluator({ events });
+  const hostCanvasFactory = createIsolatedHostCanvasFactory();
+  const assembly = createBoxSplitAssemblyFactory(events, { stage: LETTERBOX, hud: { x: 10, y: 20, w: 200, h: 30 } });
+  const boot = createAirGameBoot({
+    env: envBundle.env,
+    baseUrl: undefined,
+    options: {
+      html: boxheadHtml(),
+      viewport: { ...VIEWPORT, dpr: 2 },
+      evaluator: evaluator.evaluate,
+      createHostCanvas: hostCanvasFactory,
+      deps: { createAssembly: assembly },
+    },
+  });
+  try {
+    await boot.init();
+    assert.equal(boot.mode, 'canvas2d', 'isolated main canvas still uses the presenter pipeline at dpr=2');
+    const r1 = boot.render(16);
+    assert.equal(r1.rendered, true);
+    assert.equal(r1.uploaded, true, 'isolated canvas uploaded at dpr=2');
+    const nativeStage = boot.canvasBackend.getHostCanvas(boot.window.__stage);
+    const texUploads = sharedGl.callsOf('texSubImage2D');
+    assert.ok(
+      texUploads.some((args) => args[args.length - 1] === nativeStage),
+      'texture upload source is the isolated native canvas at dpr=2',
+    );
+    // CSS letterbox rect [0,75,1000,750] on a 1000x900 CSS viewport at
+    // dpr=2 must land at device px [0,150,2000,1500] on the 2000x1800
+    // surface (GL y = surfaceHeight - (ry+rh)*dpr = 1800-1650 = 150).
+    const viewportCalls = sharedGl.callsOf('viewport').map((args) => [...args]);
+    assert.ok(
+      viewportCalls.some((c) => c[0] === 0 && c[1] === 150 && c[2] === 2000 && c[3] === 1500),
+      `presented quad is DPR-scaled to [0,150,2000,1500] (got ${JSON.stringify(viewportCalls)})`,
+    );
+    assert.equal(
+      viewportCalls.some((c) => c[0] === 0 && c[1] === 75 && c[2] === 1000 && c[3] === 750),
+      false,
+      'quad is not left at unscaled CSS px',
+    );
+    assert.ok(events.indexOf('gl:drawArrays') >= 0, 'presenter drew the quad at dpr=2');
+  } finally {
+    boot.dispose();
+  }
+});
+
+test('M1338 P2-1: drawFn-forwarded drawBuiltIn inherits the DPR-scaled layout rect', async () => {
+  const envBundle = makeSharedGlEnv(2);
+  const sharedGl = envBundle.gl;
+  const events = [];
+  const origDrawArrays = sharedGl.drawArrays.bind(sharedGl);
+  sharedGl.drawArrays = (...args) => {
+    events.push('gl:drawArrays');
+    return origDrawArrays(...args);
+  };
+  const evaluator = boxheadEvaluator({ events });
+  const hostCanvasFactory = createIsolatedHostCanvasFactory();
+  const assembly = createBoxSplitAssemblyFactory(events, { stage: LETTERBOX, hud: { x: 10, y: 20, w: 200, h: 30 } });
+  let drawBuiltInViewport = null;
+  let drawBuiltInRect = null;
+  const drawFn = (handle, info, opts) => opts.drawBuiltIn({});
+  const boot = createAirGameBoot({
+    env: envBundle.env,
+    baseUrl: undefined,
+    options: {
+      html: boxheadHtml(),
+      viewport: { ...VIEWPORT, dpr: 2 },
+      evaluator: evaluator.evaluate,
+      createHostCanvas: hostCanvasFactory,
+      drawGameTexture: (handle, info, opts) => {
+        drawBuiltInViewport = opts.viewport;
+        drawBuiltInRect = opts.rect;
+        return drawFn(handle, info, opts);
+      },
+      deps: { createAssembly: assembly },
+    },
+  });
+  try {
+    await boot.init();
+    assert.equal(boot.mode, 'canvas2d');
+    const r1 = boot.render(16);
+    assert.equal(r1.rendered, true);
+    assert.equal(r1.uploaded, true, 'isolated canvas uploaded through the drawFn path');
+    // boot must forward a dpr-carrying viewport (no width/height) plus
+    // the CSS layout rect so the presenter's rect branch scales by dpr.
+    assert.deepEqual(drawBuiltInRect, [0, 75, 1000, 750], 'drawFn received the CSS layout rect');
+    assert.deepEqual(drawBuiltInViewport, { dpr: 2 }, 'drawFn received dpr so drawBuiltIn({}) scales the rect');
+    const viewportCalls = sharedGl.callsOf('viewport').map((args) => [...args]);
+    assert.ok(
+      viewportCalls.some((c) => c[0] === 0 && c[1] === 150 && c[2] === 2000 && c[3] === 1500),
+      `drawBuiltIn quad is DPR-scaled to [0,150,2000,1500] (got ${JSON.stringify(viewportCalls)})`,
+    );
+    assert.ok(events.indexOf('gl:drawArrays') >= 0, 'drawBuiltIn drew the quad');
   } finally {
     boot.dispose();
   }
