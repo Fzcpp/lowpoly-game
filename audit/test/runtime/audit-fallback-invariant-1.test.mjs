@@ -396,7 +396,151 @@ test('invariant: detach tolerates hostile pinned counter writes without corrupti
   assert.equal(metrics2.tierCounts.pinnedComponents, 0);
 });
 
-test('invariant: public constants and documented happy-path behavior are unchanged', () => {
+test('invariant r2: constructor reads the clock option exactly once and validates the stored value', () => {
+  const metrics = createMetrics();
+  let reads = 0;
+  const flipFlopClock = {};
+  Object.defineProperty(flipFlopClock, 'clock', {
+    enumerable: true,
+    get() {
+      reads += 1;
+      return reads === 1 ? () => 0 : 42;
+    },
+  });
+  const tc = new TierController({ ...flipFlopClock, metrics });
+  assert.equal(reads, 1, 'clock option must be read exactly once at construction');
+  assert.equal(typeof tc.clock, 'function');
+  assert.equal(tc.clock(), 0);
+
+  let throwingReads = 0;
+  const throwingSecond = {};
+  Object.defineProperty(throwingSecond, 'clock', {
+    enumerable: true,
+    get() {
+      throwingReads += 1;
+      if (throwingReads === 1) return () => 0;
+      throw new Error('bang-second-clock-read');
+    },
+  });
+  const tc2 = new TierController({ ...throwingSecond, metrics: createMetrics() });
+  assert.equal(throwingReads, 1);
+  assert.equal(typeof tc2.clock, 'function');
+
+  for (const bad of [42, 'clock', null, true, {}, Symbol('clock')]) {
+    assert.throws(() => new TierController({ clock: bad, metrics: createMetrics() }), TypeError);
+  }
+});
+
+test('invariant r2: tier-3 pin-counter failure restores L3 state, ring and metrics atomically', () => {
+  let now = 0;
+  const metrics = createMetrics();
+  const tc = new TierController({ clock: () => now, metrics });
+  const h = handle(21);
+  for (let i = 0; i < 5; i += 1) {
+    now = i * 10;
+    tc.recordTier(h, 3, FALLBACK_REASON_CODES.BOX_TOLERANCE_EXCEEDED);
+  }
+  const stateBefore = tc.getState(h);
+  const snapBefore = metrics.snapshot();
+
+  const descriptor = Object.getOwnPropertyDescriptor(metrics.tierCounts, 'pinnedComponents');
+  Object.defineProperty(metrics.tierCounts, 'pinnedComponents', {
+    configurable: true,
+    enumerable: descriptor.enumerable,
+    get() { return 0; },
+    set() { throw new Error('bang-pin-set'); },
+  });
+  now = 50;
+  try {
+    assert.throws(() => tc.recordTier(h, 3, FALLBACK_REASON_CODES.BOX_TOLERANCE_EXCEEDED), TypeError);
+  } finally {
+    Object.defineProperty(metrics.tierCounts, 'pinnedComponents', descriptor);
+  }
+  assert.deepEqual(tc.getState(h), stateBefore, 'pin failure must roll back l3 counts, reason counts, ring and currentTier');
+  assert.deepEqual(metrics.snapshot(), snapBefore, 'pin failure must roll back tier and pin counters');
+
+  const retry = tc.recordTier(h, 3, FALLBACK_REASON_CODES.BOX_TOLERANCE_EXCEEDED);
+  assert.equal(retry.pinnedL3, true);
+  assert.equal(retry.circuitOpened, true);
+  assert.equal(tc.getState(h).l3FallbackCount, stateBefore.l3FallbackCount + 1);
+  assert.equal(metrics.snapshot().tierCounts.l3, snapBefore.tierCounts.l3 + 1);
+  assert.equal(metrics.snapshot().tierCounts.circuitOpened, snapBefore.tierCounts.circuitOpened + 1);
+  assert.equal(metrics.snapshot().tierCounts.pinnedComponents, snapBefore.tierCounts.pinnedComponents + 1);
+});
+
+test('invariant r2: circuitOpened pin failure restores L3 state and its already-written tier counters', () => {
+  let now = 0;
+  const metrics = createMetrics();
+  const tc = new TierController({ clock: () => now, metrics });
+  const h = handle(22);
+  for (let i = 0; i < 5; i += 1) {
+    now = i * 10;
+    tc.recordTier(h, 3, FALLBACK_REASON_CODES.BOX_TOLERANCE_EXCEEDED);
+  }
+  const stateBefore = tc.getState(h);
+  const snapBefore = metrics.snapshot();
+
+  const descriptor = Object.getOwnPropertyDescriptor(metrics.tierCounts, 'circuitOpened');
+  Object.defineProperty(metrics.tierCounts, 'circuitOpened', {
+    configurable: true,
+    enumerable: descriptor.enumerable,
+    get() { return 0; },
+    set() { throw new Error('bang-circuit-opened-set'); },
+  });
+  now = 50;
+  try {
+    assert.throws(() => tc.recordTier(h, 3, FALLBACK_REASON_CODES.BOX_TOLERANCE_EXCEEDED), TypeError);
+  } finally {
+    Object.defineProperty(metrics.tierCounts, 'circuitOpened', descriptor);
+  }
+  assert.deepEqual(tc.getState(h), stateBefore);
+  assert.deepEqual(metrics.snapshot(), snapBefore);
+});
+
+test('invariant r2: recordTier/recordBlocked self-heal post-construction poisoned tier counters instead of propagating them', () => {
+  const metrics = createMetrics();
+  let now = 0;
+  const tc = new TierController({ clock: () => now, metrics });
+  const h = handle(23);
+  metrics.tierCounts.l3 = 'x';
+  tc.recordTier(h, 3, FALLBACK_REASON_CODES.BOX_TOLERANCE_EXCEEDED);
+  assert.equal(metrics.tierCounts.l3, 1);
+  metrics.tierCounts.l3 = 1.5;
+  tc.recordTier(h, 3, FALLBACK_REASON_CODES.BOX_TOLERANCE_EXCEEDED);
+  assert.equal(metrics.tierCounts.l3, 1, 'fractional poison must self-heal to 0+1, never 2.5');
+  metrics.tierCounts.l3 = NaN;
+  tc.recordBlocked(h);
+  assert.equal(metrics.tierCounts.l3, 1, 'recordBlocked must self-heal NaN the same way');
+
+  const metrics2 = createMetrics();
+  const tc2 = new TierController({ clock: () => 0, metrics: metrics2 });
+  metrics2.tierCounts.l1 = 'x';
+  metrics2.tierCounts.l1ToL3 = 'x';
+  tc2.recordTier(handle(24), 3, FALLBACK_REASON_CODES.OTHER);
+  assert.equal(metrics2.tierCounts.l3, 1);
+  assert.equal(metrics2.tierCounts.l1ToL3, 1, 'transition counters self-heal on first use');
+
+  const metrics3 = createMetrics();
+  const tc3 = new TierController({ clock: () => 0, metrics: metrics3 });
+  metrics3.tierCounts.l3 = 0;
+  metrics3.tierCounts.l3 = -7;
+  tc3.recordTier(handle(25), 3, FALLBACK_REASON_CODES.OTHER);
+  assert.equal(metrics3.tierCounts.l3, 1, 'negative poison self-heals to 0+1');
+});
+
+test('invariant r2: recordTier validates per-instance L3 state fields before mutating', () => {
+  const metrics = createMetrics();
+  const tc = new TierController({ clock: () => 0, metrics });
+  const h = handle(26);
+  const state = tc.attach(h);
+  state.l3FallbackCount = 'x';
+  state.ringPtr = 99;
+  const snapBefore = metrics.snapshot();
+  assert.throws(() => tc.recordTier(h, 3, FALLBACK_REASON_CODES.OTHER), TypeError);
+  assert.deepEqual(metrics.snapshot(), snapBefore, 'poisoned state fields must fail before any metrics write');
+});
+
+test('invariant r2: public constants and documented happy-path behavior are unchanged', () => {
   assert.equal(L3_WINDOW_MS, 1000);
   assert.equal(L3_PIN_THRESHOLD, 5);
   assert.equal(L3_RING_SIZE, 6);

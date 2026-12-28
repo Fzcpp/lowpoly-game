@@ -38,6 +38,19 @@ function countInWindow(state, now) {
   return count;
 }
 
+function countProspectiveInWindow(state, now) {
+  let count = 1;
+  const timestamps = state.timestamps;
+  for (let i = 0; i < timestamps.length; i += 1) {
+    if (i === state.ringPtr) continue;
+    const ts = timestamps[i];
+    if (Number.isNaN(ts)) continue;
+    const delta = now - ts;
+    if (delta >= 0 && delta < L3_WINDOW_MS) count += 1;
+  }
+  return count;
+}
+
 function describeValue(value) {
   try {
     const type = typeof value;
@@ -64,6 +77,10 @@ function describeError(err) {
 }
 
 const REQUIRED_TIER_COUNTERS = ['l1', 'l2', 'l3', 'pinnedComponents', 'circuitOpened'];
+
+function nextCounterValue(current) {
+  return (Number.isSafeInteger(current) && current >= 0 ? current : 0) + 1;
+}
 
 function readOptionsField(options, field) {
   try {
@@ -133,6 +150,32 @@ function assertReasonCode(code) {
   }
 }
 
+function assertL3State(state, effectiveReason) {
+  try {
+    if (!Number.isSafeInteger(state.l3FallbackCount) || state.l3FallbackCount < 0) {
+      throw new TypeError('TierController: tier-3 state l3FallbackCount must be a non-negative integer');
+    }
+    if (!Number.isInteger(state.ringPtr) || state.ringPtr < 0 || state.ringPtr >= L3_RING_SIZE) {
+      throw new TypeError(`TierController: tier-3 state ringPtr must be an integer in [0, ${L3_RING_SIZE - 1}]`);
+    }
+    const reasonCounts = state.l3ReasonCounts;
+    if (!reasonCounts || typeof reasonCounts !== 'object') {
+      throw new TypeError('TierController: tier-3 state l3ReasonCounts must be an object');
+    }
+    const reasonCount = reasonCounts[effectiveReason];
+    if (!Number.isSafeInteger(reasonCount) || reasonCount < 0) {
+      throw new TypeError('TierController: tier-3 state l3ReasonCounts entry must be a non-negative integer');
+    }
+    const timestamps = state.timestamps;
+    if (!timestamps || typeof timestamps !== 'object' || timestamps.length !== L3_RING_SIZE) {
+      throw new TypeError(`TierController: tier-3 state timestamps must hold ${L3_RING_SIZE} entries`);
+    }
+  } catch (err) {
+    if (err instanceof TypeError) throw err;
+    throw new TypeError(`TierController: tier-3 state could not be validated: ${describeError(err)}`);
+  }
+}
+
 function readStateNow(clock) {
   try {
     const now = clock();
@@ -152,9 +195,8 @@ export class TierController {
     if (options === null || (typeof options !== 'object' && typeof options !== 'function')) {
       throw new TypeError('TierController: options must be an object');
     }
-    const clock = readOptionsField(options, 'clock') === undefined
-      ? defaultClock
-      : readOptionsField(options, 'clock');
+    const clockValue = readOptionsField(options, 'clock');
+    const clock = clockValue === undefined ? defaultClock : clockValue;
     const metrics = readOptionsField(options, 'metrics');
     if (typeof clock !== 'function') throw new TypeError('TierController: clock must be a function');
     validateMetrics(metrics);
@@ -251,10 +293,10 @@ export class TierController {
         if (existing !== undefined) {
           hasTransitionBefore = true;
           transitionBefore = existing;
-          tierCounts[transitionKey] = existing + 1;
+          tierCounts[transitionKey] = nextCounterValue(existing);
         }
       }
-      tierCounts[tierKey] = tierCountBefore + 1;
+      tierCounts[tierKey] = nextCounterValue(tierCountBefore);
     } catch (err) {
       try {
         if (tierCounts && typeof tierCounts === 'object') {
@@ -267,13 +309,25 @@ export class TierController {
       }
       throw metricsError(err);
     }
-    if (created) this._states.set(key, state);
-    if (previous !== tier) {
-      // Transition counter was already applied above only when it existed;
-      // mirror the original no-op for unknown transition keys. The counter
-      // increment itself is not repeated here.
+    if (tier === 3) {
+      const effectiveReason = reasonCode === 0 ? FALLBACK_REASON_CODES.OTHER : reasonCode;
+      try {
+        assertL3State(state, effectiveReason);
+      } catch (err) {
+        try {
+          if (tierCounts && typeof tierCounts === 'object') {
+            if (tierCountBefore !== undefined) tierCounts[tierKey] = tierCountBefore;
+            if (hasTransitionBefore && transitionKey !== null) tierCounts[transitionKey] = transitionBefore;
+          }
+        } catch { /* best-effort rollback */ }
+        throw err;
+      }
+      if (created) this._states.set(key, state);
       state.currentTier = tier;
+      return this._recordTier3(state, key, tierKey, tierCountBefore, transitionKey, transitionBefore, hasTransitionBefore, previous, created, effectiveReason, now);
     }
+    if (created) this._states.set(key, state);
+    state.currentTier = tier;
     if (tier === 2) {
       if (reasonCode > 0) {
         try {
@@ -285,52 +339,88 @@ export class TierController {
       }
       return { tier: 2, reasonCode, pinnedL3: state.pinned, circuitOpened: false };
     }
-    if (tier === 3) {
-      const effectiveReason = reasonCode === 0 ? FALLBACK_REASON_CODES.OTHER : reasonCode;
-      try {
-        this.metrics.recordFallback(effectiveReason);
-      } catch (err) {
-        this._rollbackTierWrite(state, tierKey, tierCountBefore, transitionKey, transitionBefore, hasTransitionBefore, previous, created, key);
-        throw metricsError(err);
-      }
+    return { tier: 1, reasonCode, pinnedL3: state.pinned, circuitOpened: false };
+  }
+
+  _recordTier3(state, key, tierKey, tierCountBefore, transitionKey, transitionBefore, hasTransitionBefore, previous, created, effectiveReason, now) {
+    const l3Snapshot = {
+      l3FallbackCount: state.l3FallbackCount,
+      reasonCount: state.l3ReasonCounts[effectiveReason],
+      ringPtr: state.ringPtr,
+      previousTimestamp: state.timestamps[state.ringPtr],
+    };
+    const recordL3State = () => {
       state.l3FallbackCount += 1;
       state.l3ReasonCounts[effectiveReason] += 1;
       state.timestamps[state.ringPtr] = now;
       state.ringPtr = (state.ringPtr + 1) % L3_RING_SIZE;
-      const eventsInWindow = countInWindow(state, now);
-      let circuitOpened = false;
+    };
+    const eventsInWindow = countProspectiveInWindow(state, now);
+    let circuitOpened = false;
+    let pinSnapshot;
+    try {
+      let pinBefore;
       if (eventsInWindow > L3_PIN_THRESHOLD && !state.pinned) {
+        pinBefore = {
+          pinned: state.pinned,
+          pinnedAt: state.pinnedAt,
+          circuitOpened: this.metrics.tierCounts.circuitOpened,
+          pinnedComponents: this.metrics.tierCounts.pinnedComponents,
+        };
+        pinSnapshot = pinBefore;
+        const tierCounts = this.metrics.tierCounts;
+        tierCounts.circuitOpened = nextCounterValue(pinBefore.circuitOpened);
+        tierCounts.pinnedComponents = nextCounterValue(pinBefore.pinnedComponents);
+      }
+      this.metrics.recordFallback(effectiveReason);
+      recordL3State();
+      if (pinBefore) {
         state.pinned = true;
         state.pinnedAt = now;
-        try {
-          this.metrics.tierCounts.circuitOpened += 1;
-          this.metrics.tierCounts.pinnedComponents += 1;
-        } catch (err) {
-          this._rollbackTierWrite(state, tierKey, tierCountBefore, transitionKey, transitionBefore, hasTransitionBefore, previous, created, key, true);
-          throw metricsError(err);
-        }
         circuitOpened = true;
       }
-      return {
-        tier: 3,
-        reasonCode: effectiveReason,
-        pinnedL3: state.pinned,
-        circuitOpened,
-        l3EventsInWindow: eventsInWindow,
-      };
+    } catch (err) {
+      const shouldRollbackPin = pinSnapshot !== undefined;
+      try {
+        state.l3FallbackCount = l3Snapshot.l3FallbackCount;
+        state.l3ReasonCounts[effectiveReason] = l3Snapshot.reasonCount;
+        state.timestamps[l3Snapshot.ringPtr] = l3Snapshot.previousTimestamp;
+        state.ringPtr = l3Snapshot.ringPtr;
+        if (shouldRollbackPin) {
+          state.pinned = pinSnapshot.pinned;
+          state.pinnedAt = pinSnapshot.pinnedAt;
+        }
+      } catch { /* best-effort L3 rollback */ }
+      if (shouldRollbackPin) {
+        try {
+          const tierCounts = this.metrics.tierCounts;
+          if (tierCounts && typeof tierCounts === 'object') {
+            tierCounts.circuitOpened = pinSnapshot.circuitOpened;
+            tierCounts.pinnedComponents = pinSnapshot.pinnedComponents;
+          }
+        } catch { /* best-effort pin rollback */ }
+      }
+      this._rollbackTierWrite(state, tierKey, tierCountBefore, transitionKey, transitionBefore, hasTransitionBefore, previous, created, key);
+      throw metricsError(err);
     }
-    return { tier: 1, reasonCode, pinnedL3: state.pinned, circuitOpened: false };
+    return {
+      tier: 3,
+      reasonCode: effectiveReason,
+      pinnedL3: state.pinned,
+      circuitOpened,
+      l3EventsInWindow: eventsInWindow,
+    };
   }
 
-  _rollbackTierWrite(state, tierKey, tierCountBefore, transitionKey, transitionBefore, hasTransitionBefore, previousTier, created, key, pinApplied = false) {
+  _rollbackTierWrite(state, tierKey, tierCountBefore, transitionKey, transitionBefore, hasTransitionBefore, previousTier, created, key, pinSnapshot = null) {
     try {
       const tierCounts = this.metrics && this.metrics.tierCounts;
       if (tierCounts && typeof tierCounts === 'object') {
         if (tierCountBefore !== undefined) tierCounts[tierKey] = tierCountBefore;
         if (hasTransitionBefore && transitionKey !== null) tierCounts[transitionKey] = transitionBefore;
-        if (pinApplied) {
-          tierCounts.circuitOpened = Math.max(0, (tierCounts.circuitOpened || 0) - 1);
-          tierCounts.pinnedComponents = Math.max(0, (tierCounts.pinnedComponents || 0) - 1);
+        if (pinSnapshot) {
+          tierCounts.circuitOpened = pinSnapshot.circuitOpened;
+          tierCounts.pinnedComponents = pinSnapshot.pinnedComponents;
         }
       }
     } catch { /* best-effort rollback */ }
@@ -339,9 +429,9 @@ export class TierController {
         this._states.delete(key);
       } else if (state) {
         state.currentTier = previousTier;
-        if (pinApplied) {
-          state.pinned = false;
-          state.pinnedAt = 0;
+        if (pinSnapshot) {
+          state.pinned = pinSnapshot.pinned;
+          state.pinnedAt = pinSnapshot.pinnedAt;
         }
       }
     } catch { /* best-effort rollback */ }
@@ -359,7 +449,7 @@ export class TierController {
     try {
       if (tierCounts === null || typeof tierCounts !== 'object') throw new Error('metrics.tierCounts is missing');
       l3Before = tierCounts.l3;
-      tierCounts.l3 = l3Before + 1;
+      tierCounts.l3 = nextCounterValue(l3Before);
       this.metrics.recordFallback(FALLBACK_REASON_CODES.CIRCUIT_OPEN);
     } catch (err) {
       try {
