@@ -173,9 +173,26 @@ function safePeek(obj, key) {
   }
 }
 
-function safeCall(fn, arg) {
+// Own enumerable string-keyed snapshot: each key is read through safePeek so
+// a throwing getter is copied as undefined instead of leaking. Non-object
+// sources (and Proxy traps that throw on ownKeys/getOwnPropertyDescriptor)
+// yield an empty object.
+function safeOwnCopy(source) {
+  const out = {};
+  if (source === null || (typeof source !== 'object' && typeof source !== 'function')) return out;
+  let keys;
   try {
-    return { ok: true, value: fn(arg) };
+    keys = Object.keys(source);
+  } catch {
+    return out;
+  }
+  for (const key of keys) out[key] = safePeek(source, key);
+  return out;
+}
+
+function safeCall(fn, receiver, arg) {
+  try {
+    return { ok: true, value: Reflect.apply(fn, receiver, [arg]) };
   } catch {
     return { ok: false, value: undefined };
   }
@@ -933,7 +950,7 @@ function parseColorMixPercentToken(token, context) {
   let tok = token.trim();
   const resolveCalc = safePeek(context, 'resolveCalc');
   if (typeof resolveCalc === 'function' && MATH_FN_RE.test(tok)) {
-    const resolved = safeCall(resolveCalc, tok);
+    const resolved = safeCall(resolveCalc, context, tok);
     if (resolved.ok && typeof resolved.value === 'string') tok = resolved.value.trim();
   }
   const pct = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)%$/i.exec(tok);
@@ -950,6 +967,8 @@ function parseColorMixPercentToken(token, context) {
 }
 
 function isRgbArrayLike(value) {
+  // Throwing length accessors propagate; the parseColor caller contains them
+  // as its RangeError channel instead of leaking the raw error.
   return (Array.isArray(value) || ArrayBuffer.isView(value)) && value.length === 4;
 }
 
@@ -1057,7 +1076,13 @@ function parseColorMix(args, context, label, depth = 0) {
 export function parseColor(raw, ctx, mixDepth = 0) {
   const context = ctx || {};
   const label = safePeek(context, 'label') || 'color';
-  if (isRgbArrayLike(raw)) {
+  let rgbArrayLike;
+  try {
+    rgbArrayLike = isRgbArrayLike(raw);
+  } catch {
+    throw new RangeError(`${label}: expected a finite number, got a throwing accessor`);
+  }
+  if (rgbArrayLike) {
     const out = [];
     for (let i = 0; i < 4; i += 1) {
       let channel;
@@ -1113,7 +1138,10 @@ export function parseColor(raw, ctx, mixDepth = 0) {
     if (typeof current !== 'string' && current !== null && typeof current !== 'object') {
       throw new TypeError(`${label}: expected CSS color string or [r,g,b,a] array, got ${typeof current}`);
     }
-    return parseColor(current, { ...context, currentColor: undefined, currentColorRaw: undefined }, mixDepth);
+    const nextContext = safeOwnCopy(context);
+    nextContext.currentColor = undefined;
+    nextContext.currentColorRaw = undefined;
+    return parseColor(current, nextContext, mixDepth);
   }
   if (text.startsWith('#')) return parseHexColor(text, label);
 
@@ -1188,7 +1216,7 @@ export function resolveCssVars(raw, ctx, label = 'value') {
         let replacement;
         const resolveVar = safePeek(context, 'resolveVar');
         if (typeof resolveVar === 'function') {
-          const call = safeCall(resolveVar, varName);
+          const call = safeCall(resolveVar, context, varName);
           if (call.ok && call.value !== undefined && call.value !== null && call.value !== '') {
             const converted = safeString(call.value);
             if (converted !== null) replacement = converted;
@@ -1199,7 +1227,7 @@ export function resolveCssVars(raw, ctx, label = 'value') {
             const getFn = safePeek(vars, 'get');
             let v;
             if (typeof getFn === 'function') {
-              const call = safeCall(getFn, varName);
+              const call = safeCall(getFn, vars, varName);
               if (call.ok) v = call.value;
             } else if (Object.prototype.hasOwnProperty.call(vars, varName)) {
               v = safePeek(vars, varName);
@@ -1256,7 +1284,7 @@ export function parseLengthPx(raw, ctx, opts = {}) {
     if (/^(calc|min|max|clamp)\(/i.test(text)) {
       const resolveCalc = safePeek(context, 'resolveCalc');
       if (typeof resolveCalc === 'function') {
-        const call = safeCall(resolveCalc, text);
+        const call = safeCall(resolveCalc, context, text);
         if (!call.ok || call.value === undefined || call.value === null) {
           throw new Error(`${label}: unresolved ${text.split('(')[0]}() expression requires pre-resolved computed px (no eval): ${text}`);
         }
@@ -1267,7 +1295,7 @@ export function parseLengthPx(raw, ctx, opts = {}) {
       // vw, vh) keeps the historical throwing contract, mirroring the
       // bare-token errors below. Any-base gating that zero-filled the
       // remaining bases is gone (rev-m802-r1 p2-1/p2-3).
-      const mergedCtx = { ...context, ...options };
+      const mergedCtx = { ...safeOwnCopy(context), ...safeOwnCopy(options) };
       const missing = missingCalcBase(text, mergedCtx);
       if (!missing) {
         const res = evaluateCalc(text, mergedCtx);
@@ -1351,7 +1379,7 @@ export function parseOpacity(raw, ctx) {
   if (MATH_FN_RE.test(text) || /^calc\(/i.test(text)) {
     const resolveCalc = safePeek(context, 'resolveCalc');
     if (typeof resolveCalc === 'function') {
-      const call = safeCall(resolveCalc, text);
+      const call = safeCall(resolveCalc, context, text);
       if (!call.ok || call.value === undefined || call.value === null) {
         throw new RangeError(`${label}: invalid calc() opacity '${text}' (expected a unitless number)`);
       }
