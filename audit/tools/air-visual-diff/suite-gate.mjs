@@ -35,7 +35,9 @@
  *     via air-gate `computeDiffStats` at tolerance 24). A screen requires a
  *     reference PNG (`originalPng`, or `--ref-dir` resolution); a
  *     self-asserted `screen.verdict` is never trusted and cannot bypass the
- *     comparison.
+ *     comparison, and a compareImages call that yields no object-like stats
+ *     with numeric `tol24` + `meanAbs` fails closed (a falsy return is never
+ *     a pass).
  *
  * An entry passes iff all of its checks pass and every screen passes. The
  * suite aggregates into `<outDir>/suite-gate-report.json` (schema
@@ -681,6 +683,7 @@ async function evaluateScreen(entry, run, screen, compareImages) {
   const tol24Max = numOrNull(s.tol24Max);
   const meanAbsMax = numOrNull(s.meanAbsMax ?? s.meanAbsDiffMax);
   let stats = null;
+  let compared = false;
   try {
     const expected = pickExpectedPng(s);
     const actual = pickActualPng(entry, run, s);
@@ -690,14 +693,25 @@ async function evaluateScreen(entry, run, screen, compareImages) {
       reasons.push(`screen "${name}": actual screenshot missing from run result (fail-closed)`);
     } else {
       stats = await compareImages(actual, expected);
+      compared = true;
     }
   } catch (err) {
     reasons.push(`screen "${name}": compare failed: ${err && err.message ? err.message : String(err)}`);
   }
-  const tol24 = stats ? readTol24(stats) : null;
-  const meanAbs = stats ? readMeanAbs(stats) : null;
-  if (stats && tol24 === null) reasons.push(`screen "${name}": compareImages returned no tol24 (fail-closed)`);
-  if (stats && meanAbs === null) reasons.push(`screen "${name}": compareImages returned no meanAbs (fail-closed)`);
+  // Fail closed on any compare that produced no usable stats object — a
+  // falsy return (null / undefined / 0) must never be treated as a pass.
+  const statsObj = compared && isObjectLike(stats) ? stats : null;
+  if (compared && statsObj === null) {
+    reasons.push(
+      stats === null || stats === undefined
+        ? `screen "${name}": compareImages returned no stats (fail-closed)`
+        : `screen "${name}": compareImages returned non-object stats (fail-closed)`,
+    );
+  }
+  const tol24 = statsObj ? readTol24(statsObj) : null;
+  const meanAbs = statsObj ? readMeanAbs(statsObj) : null;
+  if (statsObj && tol24 === null) reasons.push(`screen "${name}": compareImages returned no tol24 (fail-closed)`);
+  if (statsObj && meanAbs === null) reasons.push(`screen "${name}": compareImages returned no meanAbs (fail-closed)`);
   if (tol24 !== null && tol24Max !== null && tol24 > tol24Max) {
     reasons.push(`screen "${name}": tol24 ${tol24} exceeds tol24Max ${tol24Max}`);
   }
@@ -718,9 +732,9 @@ async function evaluateScreen(entry, run, screen, compareImages) {
     tol24Max,
     meanAbs,
     meanAbsMax,
-    diffPixels: stats ? (numOrNull(stats.diffPixels) ?? null) : null,
-    maxChannelDiff: stats ? (numOrNull(stats.maxChannelDiff) ?? null) : null,
-    inkMass: stats ? (numOrNull(stats.inkMass) ?? null) : null,
+    diffPixels: statsObj ? (numOrNull(statsObj.diffPixels) ?? null) : null,
+    maxChannelDiff: statsObj ? (numOrNull(statsObj.maxChannelDiff) ?? null) : null,
+    inkMass: statsObj ? (numOrNull(statsObj.inkMass) ?? null) : null,
     reasons,
   };
 }

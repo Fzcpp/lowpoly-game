@@ -694,6 +694,40 @@ test('suite-gate: screen.verdict cannot bypass compareImages or a missing refere
   });
 });
 
+test('suite-gate: falsy or non-numeric compareImages stats fail closed (no evidence is not a pass)', async () => {
+  await withTempDir('suite-gate-', async (tmp) => {
+    const cases = [
+      ['null', null],
+      ['undefined', undefined],
+      ['zero', 0],
+      ['empty-string', ''],
+      ['true', true],
+      ['primitive-number', 42],
+      ['no-threshold-fields', { diffPixels: 3 }],
+      ['string-tol24', { tol24: '0', meanAbs: 0 }],
+    ];
+    for (const [label, stats] of cases) {
+      const res = await runSuiteGate(
+        { entries: [passingEntry()], outDir: path.join(tmp, label) },
+        passingDeps({ compareImages: async () => stats }),
+      );
+      assert.equal(res.pass, false, `${label}: suite must fail`);
+      assert.equal(res.exitCode, 1, `${label}: exit code`);
+      const screen = res.entries[0].screens[0];
+      assert.equal(screen.pass, false, `${label}: screen must fail`);
+      assert.ok(screen.reasons.length > 0, `${label}: screen has fail-closed reasons`);
+      assert.ok(
+        screen.reasons.some((r) => /compareImages/.test(r)),
+        `${label}: reason mentions compareImages: ${JSON.stringify(screen.reasons)}`,
+      );
+      assert.ok(
+        res.entries[0].reasons.some((r) => /compareImages/.test(r)),
+        `${label}: entry reason propagates: ${JSON.stringify(res.entries[0].reasons)}`,
+      );
+    }
+  });
+});
+
 test('suite-gate: reports are deterministic (stable key order, no timestamps)', async () => {
   await withTempDir('suite-gate-', async (tmp) => {
     const run = async (outDir) => {
