@@ -454,6 +454,45 @@ function collectAttrMap(spec, isText, preserveCase) {
 // reads the snapshot back so vetting never starves its own build.
 const iteratedChildrenSnapshots = new WeakMap();
 
+// Hard bound for draining a single iterable children collection. Tens of
+// thousands is far above any real children list; an infinite generator
+// must fail fast with a named error instead of hanging the vetting gate
+// (or a direct factory build) forever.
+const MAX_ITERABLE_CHILDREN = 10000;
+
+function oversizedIterableError(context) {
+  return new TypeError(`${context}: iterable children exceed the maximum of ${MAX_ITERABLE_CHILDREN} elements`);
+}
+
+function drainIterableChildren(iterable, iteratorFn, context) {
+  const iterator = iteratorFn.call(iterable);
+  const elements = [];
+  while (true) {
+    const step = iterator.next();
+    if (!step || step.done) break;
+    if (elements.length >= MAX_ITERABLE_CHILDREN) {
+      try { if (typeof iterator.return === 'function') iterator.return(); } catch { /* ignore */ }
+      throw oversizedIterableError(context);
+    }
+    elements.push(step.value);
+  }
+  return elements;
+}
+
+function isOneShotIterable(iterable) {
+  if (!iterable || (typeof iterable !== 'object' && typeof iterable !== 'function')) return false;
+  try {
+    const iteratorFn = iterable[Symbol.iterator];
+    if (typeof iteratorFn !== 'function') return false;
+    if (Array.isArray(iterable)) return false;
+    try {
+      const iterator = iteratorFn.call(iterable);
+      if (iterator === iterable) return true;
+    } catch { return false; }
+  } catch { return false; }
+  return false;
+}
+
 function isSlotKey(value) {
   return (typeof value === 'object' && value !== null) || typeof value === 'function';
 }
@@ -769,7 +808,7 @@ export function createLazyNodeFactory(UINodeClass, options = {}) {
         if (snapshot !== undefined) {
           childSpecs = snapshot;
         } else if (typeof iteratorFn === 'function') {
-          childSpecs = Array.from(rawChildSpecs);
+          childSpecs = drainIterableChildren(rawChildSpecs, iteratorFn, 'createLazyNodeFactory: spec.children');
         } else if (isNodeLikeObject(rawChildSpecs, UINodeClass) || 'tag' in rawChildSpecs || 'tagName' in rawChildSpecs || 'type' in rawChildSpecs || rawChildSpecs.nodeType !== undefined || 'text' in rawChildSpecs || '_text' in rawChildSpecs || 'textContent' in rawChildSpecs || 'children' in rawChildSpecs || '_children' in rawChildSpecs || 'name' in rawChildSpecs || 'attrs' in rawChildSpecs || 'style' in rawChildSpecs || 'class' in rawChildSpecs || 'id' in rawChildSpecs) {
           childSpecs = [rawChildSpecs];
         } else {
@@ -959,7 +998,7 @@ export function attachCompiledSubtree(parent, irChildren, adapter = {}) {
   } else if (typeof irChildren === 'object' && typeof irChildren[Symbol.iterator] === 'function' && !isNodeLikeObject(irChildren, null)) {
     // Iterable collections (Set/Map values/…) attach element-wise; a single
     // node/spec object (non-iterable in practice) still attaches as one child.
-    childrenInput = Array.from(irChildren);
+    childrenInput = drainIterableChildren(irChildren, irChildren[Symbol.iterator], 'attachCompiledSubtree: irChildren');
   } else {
     childrenInput = [irChildren];
   }
@@ -1057,6 +1096,7 @@ export function attachCompiledSubtree(parent, irChildren, adapter = {}) {
       }
       return false;
     };
+    const claimedOneShotIterables = new Set();
     const specTreeContains = (spec) => {
       const stack = [spec];
       const seen = new Set();
@@ -1083,12 +1123,19 @@ export function attachCompiledSubtree(parent, irChildren, adapter = {}) {
             // Set must be spotted here — before the build links it and
             // steals it from its previous home. One-shot iterables
             // (generators) are snapshotted for the factory build below.
-            let elements = null;
-            try { elements = Array.from(rawKids); } catch { elements = null; }
-            if (elements !== null) {
-              try { iteratedChildrenSnapshots.set(rawKids, elements); } catch { /* revoked/hostile iterable */ }
-              for (let i = elements.length - 1; i >= 0; i -= 1) stack.push(elements[i]);
+            // A one-shot iterable claimed by two specs in one attach cannot
+            // supply both builds (the first drain exhausts it; replaying
+            // the snapshot into a second twin would silently duplicate or
+            // drop children), so the second claim is a named TypeError.
+            if (isOneShotIterable(rawKids)) {
+              if (claimedOneShotIterables.has(rawKids)) {
+                throw new TypeError('attachCompiledSubtree: the same one-shot iterable children collection is reused by more than one spec in a single attach');
+              }
+              claimedOneShotIterables.add(rawKids);
             }
+            const elements = drainIterableChildren(rawKids, iteratorFn, 'attachCompiledSubtree: spec children');
+            try { iteratedChildrenSnapshots.set(rawKids, elements); } catch { /* revoked/hostile iterable */ }
+            for (let i = elements.length - 1; i >= 0; i -= 1) stack.push(elements[i]);
           } else {
             stack.push(rawKids);
           }

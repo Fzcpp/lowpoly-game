@@ -397,6 +397,90 @@ test('invariant m1183 r2: attach still builds one-shot iterable children after v
   assert.equal(parent._children[0]._children[0].tagName, 'SPAN');
 });
 
+test('invariant m1183 r3: attach refuses a shared one-shot iterable reused by two specs', () => {
+  const env = createFakeDomEnv();
+  const factory = mkFactory(env);
+  const fmt = (p) => p._children.map((c) => `${c.tagName}:${c._children.map((x) => x.tagName).join(',')}`).join(' | ');
+
+  // Distinct generators stay the control: both specs keep their SPAN child.
+  function* gen1() { yield { tag: 'span' }; }
+  function* gen2() { yield { tag: 'span' }; }
+  const control = plain();
+  attachCompiledSubtree(control, [{ tag: 'div', children: gen1() }, { tag: 'div', children: gen2() }], { factory });
+  assert.equal(fmt(control), 'DIV:SPAN | DIV:SPAN', 'distinct one-shot iterables build independently');
+
+  // The SAME generator backing two specs in one attach can supply only one
+  // build (the first drain exhausts it), so the reuse is a named TypeError
+  // with the parent untouched — never a silent dropped child.
+  const home = plain('HOME');
+  const parent = plain('PARENT');
+  home._children.push(parent);
+  parent.parentElement = home;
+  parent.parentNode = home;
+  const shared = (function* () { yield { tag: 'span' }; }());
+  assert.throws(
+    () => attachCompiledSubtree(parent, [{ tag: 'div', children: shared }, { tag: 'div', children: shared }], { factory }),
+    { name: 'TypeError', message: /same one-shot iterable children collection is reused/ },
+  );
+  assert.equal(parent._children.length, 0, 'rejected shared-generator attach must not link anything');
+  assert.equal(parent.parentElement, home, 'parent keeps its previous parent');
+  assert.equal(home._children.length, 1);
+  assert.equal(home._children[0], parent);
+
+  // Same spec object twice (carrying the one generator) is the same reuse.
+  const parent2 = plain();
+  const spec = { tag: 'div', children: (function* () { yield { tag: 'span' }; }()) };
+  assert.throws(
+    () => attachCompiledSubtree(parent2, [spec, spec], { factory }),
+    { name: 'TypeError', message: /same one-shot iterable children collection is reused/ },
+  );
+  assert.equal(parent2._children.length, 0);
+
+  // Nested reuse inside one outer spec is refused the same way.
+  const parent3 = plain();
+  const nestedShared = (function* () { yield { tag: 'span' }; }());
+  assert.throws(
+    () => attachCompiledSubtree(parent3, [{
+      tag: 'div',
+      children: [{ tag: 'div', children: nestedShared }, { tag: 'div', children: nestedShared }],
+    }], { factory }),
+    { name: 'TypeError', message: /same one-shot iterable children collection is reused/ },
+  );
+  assert.equal(parent3._children.length, 0);
+
+  // A repeatable (re-iterable) collection shared by two specs is unaffected:
+  // each spec drains its own fresh iterator and keeps its child.
+  const parent4 = plain();
+  const sharedSet = new Set([{ tag: 'span' }]);
+  attachCompiledSubtree(parent4, [{ tag: 'div', children: sharedSet }, { tag: 'div', children: sharedSet }], { factory });
+  assert.equal(fmt(parent4), 'DIV:SPAN | DIV:SPAN', 'repeatable iterable reuse is not one-shot reuse');
+});
+
+test('invariant m1183 r3: iterable drains are bounded so an infinite generator fails fast', () => {
+  const env = createFakeDomEnv();
+  const factory = mkFactory(env);
+  function* infinite() { while (true) yield { tag: 'span' }; }
+
+  const parent = plain();
+  assert.throws(
+    () => attachCompiledSubtree(parent, [{ tag: 'div', children: infinite() }], { factory }),
+    { name: 'TypeError', message: /iterable children exceed the maximum/ },
+  );
+  assert.equal(parent._children.length, 0, 'oversized attach must leave the parent untouched');
+
+  assert.throws(
+    () => factory({ tag: 'div', children: infinite() }),
+    { name: 'TypeError', message: /iterable children exceed the maximum/ },
+    'direct factory builds are bounded too',
+  );
+
+  assert.throws(
+    () => attachCompiledSubtree(plain(), infinite(), { factory }),
+    { name: 'TypeError', message: /iterable children exceed the maximum/ },
+    'top-level iterable irChildren are bounded',
+  );
+});
+
 test('invariant m1183: attach commit hooks are contained and remaining steps still run', () => {
   const env = createFakeDomEnv();
   const factory = mkFactory(env);
