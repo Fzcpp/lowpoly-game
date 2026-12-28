@@ -1841,32 +1841,104 @@ function parseDecorationColorToken(token, currentColor) {
   return direct || undefined;
 }
 
-function parseDecorationLengthToken(token, fontSize, rootFontSize) {
-  if (typeof token === 'number') return Number.isFinite(token) ? Math.max(0, token) : null;
-  if (typeof token !== 'string') return null;
-  const t = token.trim().toLowerCase();
-  if (!t || t === 'auto') return null;
-  const len = parseLength(t);
-  if (!len) return null;
-  const px = resolveLength(len, {
-    parentFontSize: fontSize,
-    rootFontSize,
-    percentBase: fontSize,
-  });
-  return px !== null && Number.isFinite(px) ? Math.max(0, px) : null;
+const DECORATION_META = Symbol('textDecorationMeta');
+
+function stripImportantSuffix(text) {
+  return typeof text === 'string' ? text.trim().replace(/\s*!important\s*$/i, '').trim() : '';
+}
+
+function parseDecorationLengthToken(token, fontSize, rootFontSize, options = {}) {
+  const allowNegative = options && options.allowNegative === true;
+  let value = null;
+  if (typeof token === 'number') {
+    value = Number.isFinite(token) ? token : null;
+  } else if (typeof token === 'string') {
+    const t = stripImportantSuffix(token).toLowerCase();
+    if (!t || t === 'auto' || t === 'from-font') return null;
+    const len = parseLength(t);
+    if (!len || len.unit === 'auto' || len.unit === 'none') return null;
+    value = resolveLength(len, {
+      parentFontSize: fontSize,
+      rootFontSize,
+      percentBase: fontSize,
+    });
+  }
+  if (value === null || !Number.isFinite(value)) return null;
+  if (!allowNegative && value < 0) return null;
+  return value;
+}
+
+function parseDecorationThicknessValue(value, fontSize, rootFontSize) {
+  if (typeof value === 'string') {
+    const t = stripImportantSuffix(value).toLowerCase();
+    if (t === 'from-font') return 'from-font';
+    if (!t || t === 'auto') return null;
+  }
+  const px = parseDecorationLengthToken(value, fontSize, rootFontSize, { allowNegative: false });
+  return px === null ? null : px;
+}
+
+function withDecorationMeta(record, meta) {
+  if (!record || typeof record !== 'object') return record;
+  if (meta && Object.keys(meta).length > 0) {
+    try {
+      Object.defineProperty(record, DECORATION_META, {
+        value: meta,
+        enumerable: false,
+        writable: true,
+        configurable: true,
+      });
+    } catch (_e) { /* non-fatal */ }
+  }
+  return record;
+}
+
+function decorationMetaOf(record) {
+  if (!record || typeof record !== 'object') return null;
+  try {
+    return record[DECORATION_META] || null;
+  } catch (_e) {
+    return null;
+  }
+}
+
+function applyDeclarationText(text, onProperty) {
+  if (typeof text !== 'string' || typeof onProperty !== 'function') return;
+  for (const part of splitTopLevel(text, ';')) {
+    let colon = -1;
+    let depth = 0;
+    let quote = null;
+    for (let i = 0; i < part.length; i += 1) {
+      const ch = part[i];
+      if (quote) {
+        if (ch === quote) quote = null;
+        continue;
+      }
+      if (ch === '"' || ch === "'") quote = ch;
+      else if (ch === '(') depth += 1;
+      else if (ch === ')') depth = Math.max(0, depth - 1);
+      else if (ch === ':' && depth === 0) { colon = i; break; }
+    }
+    if (colon < 0) continue;
+    let prop = part.slice(0, colon).trim().toLowerCase().replace(/\s+/g, '');
+    if (!prop) continue;
+    if (prop === 'textdecoration') prop = 'text-decoration';
+    else if (prop === 'textdecorationline') prop = 'text-decoration-line';
+    else if (prop === 'textdecorationstyle') prop = 'text-decoration-style';
+    else if (prop === 'textdecorationcolor') prop = 'text-decoration-color';
+    else if (prop === 'textdecorationthickness') prop = 'text-decoration-thickness';
+    else if (prop === 'textunderlineoffset') prop = 'text-underline-offset';
+    onProperty(prop, stripImportantSuffix(part.slice(colon + 1)));
+  }
 }
 
 /**
  * Pure: normalize a `text-decoration` declaration set into the runtime record
- * `{ lines, style, color, thickness, offset }` (M850; `color: null` = currentColor,
- * `thickness` / `offset`: resolved px or null for auto). Reads, in order: a pre-shaped
- * record (`{ lines, style, ... }` — a non-empty `lines` array wins outright), the
- * `text-decoration` shorthand (line keywords, a style keyword, a color token, a thickness
- * token; `none` alone yields no lines), and the `textDecorationLine` / `textDecorationStyle` /
- * `textDecorationColor` / `textDecorationThickness` / `textUnderlineOffset` longhands
- * (camelCase or kebab keys, multi-token line lists accepted). `options` supplies
- * `{ fontSize, rootFontSize, currentColor }` for length/color resolution. Returns null when
- * no line keyword is present or the input is unusable; never throws on hostile getters.
+ * `{ lines, style, color, thickness, offset }` (`color: null` = currentColor,
+ * `thickness`: resolved px, `'from-font'`, or null for auto; `offset`: resolved px
+ * or null for auto). Accepts shorthand strings (including `none` alone), declaration
+ * strings (`text-decoration-line: ...`), pre-shaped `{ lines }` records, and longhand
+ * fields (camelCase or kebab; longhands win over shorthand as in the CSS cascade).
  */
 export function normalizeTextDecoration(raw, options = {}) {
   const opts = options && typeof options === 'object' ? options : {};
@@ -1877,141 +1949,238 @@ export function normalizeTextDecoration(raw, options = {}) {
     if (raw === null || raw === undefined) return null;
     const linesFound = new Set();
     let style = 'solid';
-    let styleSeen = false;
     let color = null;
     let thickness = null;
     let offset = null;
+    let explicitColor = false;
+    let explicitThickness = false;
+    let colorInitial = false;
+    let linesReset = false;
+
+    const resetInitial = () => {
+      style = 'solid';
+      color = null;
+      thickness = null;
+      offset = null;
+      explicitColor = true;
+      colorInitial = true;
+      explicitThickness = false;
+    };
+    const applyColorToken = (value) => {
+      if (value === null || value === undefined) return;
+      const low = typeof value === 'string' ? stripImportantSuffix(value).toLowerCase() : '';
+      if (low === 'initial' || low === 'unset' || low === 'revert' || low === 'revert-layer') {
+        color = null;
+        explicitColor = true;
+        colorInitial = true;
+        return;
+      }
+      if (low === 'inherit') return;
+      if (low === 'currentcolor') {
+        color = currentColor ? currentColor.slice(0, 4) : null;
+        explicitColor = true;
+        colorInitial = false;
+        return;
+      }
+      if (typeof value === 'string') {
+        const parsedColor = parseDecorationColorToken(value, currentColor);
+        if (parsedColor !== undefined) {
+          color = parsedColor;
+          explicitColor = true;
+          colorInitial = false;
+        }
+      } else {
+        const normalizedColor = normalizeColor4(value, null);
+        if (normalizedColor) {
+          color = normalizedColor;
+          explicitColor = true;
+          colorInitial = false;
+        }
+      }
+    };
+    const applyThicknessToken = (value) => {
+      if (value === null || value === undefined) return;
+      const low = typeof value === 'string' ? stripImportantSuffix(value).toLowerCase() : '';
+      if (low === 'auto' || low === 'initial' || low === 'unset' || low === 'revert' || low === 'revert-layer') {
+        thickness = null;
+        explicitThickness = true;
+        return;
+      }
+      const parsed = parseDecorationThicknessValue(value, fontSize, rootFontSize);
+      if (parsed !== null) {
+        thickness = parsed;
+        explicitThickness = true;
+      }
+    };
+    const applyOffsetToken = (value) => {
+      if (value === null || value === undefined) return;
+      const low = typeof value === 'string' ? stripImportantSuffix(value).toLowerCase() : '';
+      if (low === 'auto' || low === 'initial' || low === 'unset' || low === 'revert' || low === 'revert-layer') {
+        offset = null;
+        return;
+      }
+      const parsed = parseDecorationLengthToken(value, fontSize, rootFontSize, { allowNegative: true });
+      if (parsed !== null) offset = parsed;
+    };
     const addLineToken = (token) => {
       if (typeof token !== 'string') return;
       const t = token.trim().toLowerCase();
-      if (TEXT_DECORATION_LINES.includes(t)) linesFound.add(t);
+      if (TEXT_DECORATION_LINES.includes(t)) {
+        linesFound.add(t);
+        linesReset = false;
+      }
+    };
+    const applyLineList = (value) => {
+      if (typeof value === 'string') {
+        const tokens = splitValueTokens(stripImportantSuffix(value));
+        const lowAll = tokens.map((t) => t.trim().toLowerCase()).filter(Boolean);
+        if (lowAll.includes('none') || lowAll.includes('initial') || lowAll.includes('unset') || lowAll.includes('revert')) {
+          linesFound.clear();
+          linesReset = true;
+          return;
+        }
+        for (const low of lowAll) addLineToken(low);
+      } else if (Array.isArray(value)) {
+        linesFound.clear();
+        for (const entry of value) addLineToken(entry);
+      }
+    };
+    const applyStyleToken = (value) => {
+      if (typeof value !== 'string') return;
+      const low = stripImportantSuffix(value).toLowerCase();
+      if (TEXT_DECORATION_STYLES.includes(low)) style = low;
+      else if (low === 'initial' || low === 'unset') style = 'solid';
     };
     const applyShorthand = (value) => {
       if (typeof value !== 'string') return;
-      const resetColor = !color;
-      let tokens = [];
-      try {
-        tokens = splitValueTokens(value);
-      } catch (_e) {
+      const cleaned = stripImportantSuffix(value);
+      const lowTrim = cleaned.toLowerCase();
+      if (lowTrim === 'none') {
+        linesFound.clear();
+        linesReset = true;
+        return;
+      }
+      if (lowTrim === 'initial' || lowTrim === 'unset' || lowTrim === 'revert' || lowTrim === 'revert-layer') {
+        linesFound.clear();
+        linesReset = true;
+        resetInitial();
+        return;
+      }
+      const tokens = splitValueTokens(cleaned);
+      if (tokens.some((t) => t.trim().toLowerCase() === 'none')) {
+        linesFound.clear();
+        linesReset = true;
         return;
       }
       for (const token of tokens) {
         const t = token.trim();
         if (!t) continue;
         const low = t.toLowerCase();
-        if (low === 'none') continue;
         if (TEXT_DECORATION_LINES.includes(low)) {
           linesFound.add(low);
+          linesReset = false;
           continue;
         }
         if (TEXT_DECORATION_STYLES.includes(low)) {
           style = low;
-          styleSeen = true;
           continue;
         }
-        if (low === 'auto') continue;
+        if (low === 'auto' || low === 'from-font') {
+          applyThicknessToken(low);
+          continue;
+        }
+        if (low === 'initial' || low === 'unset') {
+          color = null;
+          explicitColor = true;
+          colorInitial = true;
+          thickness = null;
+          continue;
+        }
         const parsedColor = parseDecorationColorToken(t, currentColor);
-        if (parsedColor !== undefined) {
-          color = parsedColor;
+        if (parsedColor !== undefined || low === 'currentcolor') {
+          applyColorToken(low === 'currentcolor' ? 'currentcolor' : t);
           continue;
         }
-        const parsedLength = parseDecorationLengthToken(t, fontSize, rootFontSize);
-        if (parsedLength !== null) thickness = parsedLength;
+        const parsedLength = parseDecorationLengthToken(t, fontSize, rootFontSize, { allowNegative: false });
+        if (parsedLength !== null) {
+          thickness = parsedLength;
+          explicitThickness = true;
+        }
       }
-      void resetColor;
+    };
+    const applyPreset = (obj) => {
+      for (const entry of obj.lines) addLineToken(entry);
+      if (linesFound.size === 0 && obj.line !== undefined) addLineToken(obj.line);
+      const presetStyle = obj.textDecorationStyle !== undefined ? obj.textDecorationStyle
+        : (obj['text-decoration-style'] !== undefined ? obj['text-decoration-style'] : obj.style);
+      applyStyleToken(presetStyle);
+      applyColorToken(obj.color !== undefined ? obj.color
+        : (obj.textDecorationColor !== undefined ? obj.textDecorationColor : obj['text-decoration-color']));
+      applyThicknessToken(obj.textDecorationThickness !== undefined ? obj.textDecorationThickness
+        : (obj['text-decoration-thickness'] !== undefined ? obj['text-decoration-thickness'] : obj.thickness));
+      applyOffsetToken(obj.textUnderlineOffset !== undefined ? obj.textUnderlineOffset
+        : (obj['text-underline-offset'] !== undefined ? obj['text-underline-offset'] : obj.offset));
+    };
+    const applyLonghands = (obj, includeBare) => {
+      const lineValue = obj.textDecorationLine !== undefined ? obj.textDecorationLine : obj['text-decoration-line'];
+      if (lineValue !== undefined) applyLineList(lineValue);
+      const styleValue = obj.textDecorationStyle !== undefined ? obj.textDecorationStyle : obj['text-decoration-style'];
+      if (styleValue !== undefined) applyStyleToken(styleValue);
+      else if (includeBare && typeof obj.style === 'string' && TEXT_DECORATION_STYLES.includes(obj.style.trim().toLowerCase())) {
+        applyStyleToken(obj.style);
+      }
+      applyColorToken(obj.textDecorationColor !== undefined ? obj.textDecorationColor : obj['text-decoration-color']);
+      applyThicknessToken(obj.textDecorationThickness !== undefined ? obj.textDecorationThickness
+        : (obj['text-decoration-thickness'] !== undefined ? obj['text-decoration-thickness'] : obj.thickness));
+      applyOffsetToken(obj.textUnderlineOffset !== undefined ? obj.textUnderlineOffset
+        : (obj['text-underline-offset'] !== undefined ? obj['text-underline-offset'] : obj.offset));
     };
     if (typeof raw === 'string') {
-      applyShorthand(raw);
+      if (raw.indexOf(':') >= 0) {
+        applyDeclarationText(raw, (prop, value) => {
+          if (prop === 'text-decoration') applyShorthand(value);
+          else if (prop === 'text-decoration-line') applyLineList(value);
+          else if (prop === 'text-decoration-style') applyStyleToken(value);
+          else if (prop === 'text-decoration-color') applyColorToken(value);
+          else if (prop === 'text-decoration-thickness') applyThicknessToken(value);
+          else if (prop === 'text-underline-offset') applyOffsetToken(value);
+        });
+      } else {
+        applyShorthand(raw);
+      }
     } else if (typeof raw === 'object' && !Array.isArray(raw) && !ArrayBuffer.isView(raw)) {
       if (Array.isArray(raw.lines) && raw.lines.length > 0) {
-        for (const entry of raw.lines) addLineToken(entry);
-        if (linesFound.size === 0 && raw.line !== undefined) addLineToken(raw.line);
-        // M871: preset records may carry the bare `style`/`textDecorationStyle`
-        // spelling or a kebab `text-decoration-style` key; longhand spellings win
-        // over the bare preset field when both ride along, and the thickness/color
-        // longhands get the same treatment below.
-        const presetStyle = raw.textDecorationStyle !== undefined ? raw.textDecorationStyle
-          : (raw['text-decoration-style'] !== undefined ? raw['text-decoration-style'] : raw.style);
-        if (typeof presetStyle === 'string' && TEXT_DECORATION_STYLES.includes(presetStyle.trim().toLowerCase())) {
-          style = presetStyle.trim().toLowerCase();
-          styleSeen = true;
-        }
-        const presetColor = raw.color !== undefined ? raw.color
-          : (raw.textDecorationColor !== undefined ? raw.textDecorationColor : raw['text-decoration-color']);
-        if (presetColor !== null && presetColor !== undefined) {
-          if (typeof presetColor === 'string') {
-            const parsedColor = parseDecorationColorToken(presetColor, currentColor);
-            if (parsedColor !== undefined) color = parsedColor;
-          } else {
-            const normalizedColor = normalizeColor4(presetColor, null);
-            if (normalizedColor) color = normalizedColor;
-          }
-        }
-        const presetThickness = raw.textDecorationThickness !== undefined ? raw.textDecorationThickness
-          : (raw['text-decoration-thickness'] !== undefined ? raw['text-decoration-thickness'] : raw.thickness);
-        if (typeof presetThickness === 'number' && Number.isFinite(presetThickness)) thickness = Math.max(0, presetThickness);
-        else if (typeof presetThickness === 'string') thickness = parseDecorationLengthToken(presetThickness, fontSize, rootFontSize);
-        const presetOffset = raw.textUnderlineOffset !== undefined ? raw.textUnderlineOffset
-          : (raw['text-underline-offset'] !== undefined ? raw['text-underline-offset'] : raw.offset);
-        if (typeof presetOffset === 'number' && Number.isFinite(presetOffset)) offset = Math.max(0, presetOffset);
-        else if (typeof presetOffset === 'string') offset = parseDecorationLengthToken(presetOffset, fontSize, rootFontSize);
+        applyPreset(raw);
       } else {
-        const shorthand = raw.textDecoration !== undefined ? raw.textDecoration
-          : (raw['text-decoration'] !== undefined ? raw['text-decoration'] : undefined);
-        if (shorthand !== undefined && shorthand !== null) applyShorthand(shorthand);
-        const lineValue = raw.textDecorationLine !== undefined ? raw.textDecorationLine
-          : (raw['text-decoration-line'] !== undefined ? raw['text-decoration-line'] : undefined);
-        if (typeof lineValue === 'string') {
-          for (const token of splitValueTokens(lineValue)) addLineToken(token);
-        } else if (Array.isArray(lineValue)) {
-          for (const entry of lineValue) addLineToken(entry);
-        }
-        const styleValue = raw.textDecorationStyle !== undefined ? raw.textDecorationStyle
-          : (raw['text-decoration-style'] !== undefined ? raw['text-decoration-style'] : undefined);
-        if (typeof styleValue === 'string' && TEXT_DECORATION_STYLES.includes(styleValue.trim().toLowerCase())) {
-          style = styleValue.trim().toLowerCase();
-          styleSeen = true;
-        } else if (styleValue === undefined && typeof raw.style === 'string' && TEXT_DECORATION_STYLES.includes(raw.style.trim().toLowerCase())) {
-          // M871: bare `style` spelling on a longhand source (glyph/run records).
-          style = raw.style.trim().toLowerCase();
-          styleSeen = true;
-        }
-        const colorValue = raw.textDecorationColor !== undefined ? raw.textDecorationColor
-          : (raw['text-decoration-color'] !== undefined ? raw['text-decoration-color'] : undefined);
-        if (colorValue !== undefined && colorValue !== null) {
-          if (typeof colorValue === 'string') {
-            const parsedColor = parseDecorationColorToken(colorValue, currentColor);
-            if (parsedColor !== undefined) color = parsedColor;
-          } else {
-            const normalizedColor = normalizeColor4(colorValue, null);
-            if (normalizedColor) color = normalizedColor;
+        const shorthand = raw.textDecoration !== undefined ? raw.textDecoration : raw['text-decoration'];
+        if (shorthand !== undefined && shorthand !== null) {
+          if (typeof shorthand === 'string') applyShorthand(shorthand);
+          else if (shorthand && typeof shorthand === 'object') {
+            if (Array.isArray(shorthand.lines)) applyPreset(shorthand);
+            else if (shorthand.value !== undefined) applyShorthand(shorthand.value);
           }
         }
-        const thicknessValue = raw.textDecorationThickness !== undefined ? raw.textDecorationThickness
-          : (raw['text-decoration-thickness'] !== undefined ? raw['text-decoration-thickness'] : raw.thickness);
-        if (thicknessValue !== undefined && thicknessValue !== null) {
-          const parsedLength = parseDecorationLengthToken(thicknessValue, fontSize, rootFontSize);
-          if (parsedLength !== null) thickness = parsedLength;
-        }
-        const offsetValue = raw.textUnderlineOffset !== undefined ? raw.textUnderlineOffset
-          : (raw['text-underline-offset'] !== undefined ? raw['text-underline-offset'] : raw.offset);
-        if (offsetValue !== undefined && offsetValue !== null) {
-          const parsedLength = parseDecorationLengthToken(offsetValue, fontSize, rootFontSize);
-          if (parsedLength !== null) offset = parsedLength;
-        }
+        applyLonghands(raw, true);
       }
     } else {
       return null;
     }
     if (linesFound.size === 0) return null;
-    void styleSeen;
-    return {
+    const meta = {};
+    if (linesReset) meta.noneReset = true;
+    if (Array.isArray(currentColor)) meta.originColor = currentColor.slice(0, 4);
+    if (explicitColor) {
+      meta.colorMode = colorInitial ? 'initial' : (color ? 'explicit' : 'currentcolor');
+    }
+    if (explicitThickness) meta.thicknessExplicit = true;
+    const resolvedThickness = typeof thickness === 'number' ? thickness : (thickness === 'from-font' ? 'from-font' : null);
+    return withDecorationMeta({
       lines: TEXT_DECORATION_LINES.filter((line) => linesFound.has(line)),
       style,
       color: color ? color.slice() : null,
-      thickness,
+      thickness: resolvedThickness,
       offset,
-    };
+    }, meta);
   } catch (_e) {
     return null;
   }
@@ -2019,16 +2188,20 @@ export function normalizeTextDecoration(raw, options = {}) {
 
 // M850: resolve the effective text-decoration record for one style-ish source set.
 // Priority order: a pre-shaped record (`source.textDecoration` object with lines) beats the
-// shorthand/longhand fields on the same source; the shorthand beats longhands when present.
+// shorthand/longhand fields on the same source; longhands override shorthand components.
 // `baseColor` supplies currentColor so `currentColor` tokens resolve eagerly when known.
 function textDecorationFromFields(source, fontSize, rootFontSize, baseColor) {
   if (!source || typeof source !== 'object') return null;
   try {
+    const fontPx = typeof fontSize === 'number' && Number.isFinite(fontSize) && fontSize > 0
+      ? fontSize
+      : (isStyleRecord(source) ? Math.max(1, finiteOr(readStyleF32(source, STYLE_U32.FONT_SIZE), 16)) : Math.max(1, finiteOr(source.fontSize, 16)));
+    const rootPx = typeof rootFontSize === 'number' && Number.isFinite(rootFontSize) && rootFontSize > 0 ? rootFontSize : DEFAULT_ROOT_FONT_SIZE;
     const record = source.textDecoration !== undefined ? source.textDecoration : source['text-decoration'];
     if (record && typeof record === 'object' && !Array.isArray(record) && Array.isArray(record.lines) && record.lines.length > 0) {
-      return normalizeTextDecoration(record, { fontSize, rootFontSize, currentColor: baseColor });
+      return normalizeTextDecoration(record, { fontSize: fontPx, rootFontSize: rootPx, currentColor: baseColor });
     }
-    return normalizeTextDecoration(source, { fontSize, rootFontSize, currentColor: baseColor });
+    return normalizeTextDecoration(source, { fontSize: fontPx, rootFontSize: rootPx, currentColor: baseColor });
   } catch (_e) {
     return null;
   }
@@ -2036,13 +2209,22 @@ function textDecorationFromFields(source, fontSize, rootFontSize, baseColor) {
 
 function cloneTextDecoration(record) {
   if (!record || typeof record !== 'object' || !Array.isArray(record.lines)) return null;
-  return {
+  const thickness = record.thickness === 'from-font'
+    ? 'from-font'
+    : (typeof record.thickness === 'number' && Number.isFinite(record.thickness) ? record.thickness : null);
+  const cloned = {
     lines: record.lines.slice(),
     style: typeof record.style === 'string' ? record.style : 'solid',
     color: Array.isArray(record.color) ? record.color.slice() : null,
-    thickness: typeof record.thickness === 'number' && Number.isFinite(record.thickness) ? record.thickness : null,
+    thickness,
     offset: typeof record.offset === 'number' && Number.isFinite(record.offset) ? record.offset : null,
   };
+  const meta = decorationMetaOf(record);
+  return withDecorationMeta(cloned, meta ? { ...meta } : null);
+}
+
+function isTransparentDecorationColor(color) {
+  return Array.isArray(color) && color.length >= 4 && !(color[3] > 0);
 }
 
 // M871: `::selection` style record `{ backgroundColor, color }` (either channel
@@ -4207,7 +4389,8 @@ function mergeBoxExtrasFields(explicit, extras) {
   if (textDecoration === null && extras && typeof extras === 'object' && !Array.isArray(extras)) {
     try {
       const fontSizeHint = explicit.fontSizeHint;
-      textDecoration = textDecorationFromFields(extras, fontSizeHint, explicit.rootFontSizeHint, null);
+      const hintColor = explicit.colorHint !== undefined ? explicit.colorHint : null;
+      textDecoration = textDecorationFromFields(extras, fontSizeHint, explicit.rootFontSizeHint, hintColor);
     } catch (_decorationError) {
       textDecoration = null;
     }
@@ -4346,7 +4529,11 @@ export function normalizeStyle(raw, sideTables, extras) {
   const bgImageResId = s.bgImageResId !== undefined
     ? refValue(s.bgImageResId)
     : (s.backgroundImage !== undefined ? refValue(s.backgroundImage) : refValue(s.bgImage));
-  const boxFields = mergeBoxExtrasFields(explicitBoxFieldsFromStyle(s), extras);
+  const explicitFields = explicitBoxFieldsFromStyle(s);
+  explicitFields.fontSizeHint = Math.max(1, finiteOr(s.fontSize, 16));
+  explicitFields.rootFontSizeHint = DEFAULT_ROOT_FONT_SIZE;
+  explicitFields.colorHint = normalizeColor4(s.color !== undefined ? s.color : s.textColor, DEFAULT_COLOR);
+  const boxFields = mergeBoxExtrasFields(explicitFields, extras);
   const fontSize = Math.max(0, finiteOr(s.fontSize, 16));
   const fontFamilyStrId = refValue(s.fontFamilyStrId);
   const sideInfo = fontFamilyStrId !== null ? resolveFontFamilyInfo(sideTables, fontFamilyStrId) : { name: null, list: null, css: null };
@@ -5815,14 +6002,16 @@ function textDecorationBars(record, glyphs, fontSize) {
   const bars = [];
   if (!record || !Array.isArray(record.lines) || !Array.isArray(glyphs) || glyphs.length === 0) return bars;
   const sizePx = typeof fontSize === 'number' && Number.isFinite(fontSize) && fontSize > 0 ? fontSize : 16;
-  const thickness = record.thickness !== null && record.thickness !== undefined
+  const thickness = typeof record.thickness === 'number' && Number.isFinite(record.thickness) && record.thickness > 0
     ? record.thickness
     : Math.max(1, sizePx * 0.05);
-  if (!(thickness > 0)) return bars;
+  if (!(thickness > 0) || !Number.isFinite(thickness)) return bars;
   const styleName = TEXT_DECORATION_STYLES.includes(record.style) ? record.style : 'solid';
-  const offset = record.offset !== null && record.offset !== undefined ? record.offset : null;
+  const offset = typeof record.offset === 'number' && Number.isFinite(record.offset) ? record.offset : null;
   const pushBar = (line, x, y, w) => {
-    if (w > 0) bars.push({ rect: { x, y, w, h: thickness }, line, style: styleName, thickness });
+    if (w > 0 && Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(w)) {
+      bars.push({ rect: { x, y, w, h: thickness }, line, style: styleName, thickness });
+    }
   };
   for (const line of record.lines) {
     if (line === 'blink') continue;
@@ -5886,13 +6075,21 @@ function textDecorationBars(record, glyphs, fontSize) {
 // M850: resolve the decoration record for one paint level. An explicitly carried raw value
 // (glyph/run) wins outright (normalizing to null = declared none, no fallback); otherwise
 // the style's normalized record, otherwise the inherited ancestor record.
+const NONE_DECORATION = Object.freeze({ lines: Object.freeze([]) });
+
 function resolveDecorationForPaint(rawValue, styleRecord, fontSize, rootFontSize, fallbackColor, inheritedRecord) {
   try {
     if (rawValue !== undefined) {
-      return normalizeTextDecoration(rawValue, { fontSize, rootFontSize, currentColor: fallbackColor });
+      return normalizeTextDecoration(rawValue, { fontSize, rootFontSize, currentColor: fallbackColor }) || NONE_DECORATION;
     }
     const fromStyle = cloneTextDecoration(styleRecord);
-    if (fromStyle) return fromStyle;
+    if (fromStyle) {
+      const meta = decorationMetaOf(fromStyle);
+      if (!meta || !Array.isArray(meta.originColor)) {
+        return withDecorationMeta(fromStyle, { ...(meta || {}), originColor: Array.isArray(fallbackColor) ? fallbackColor.slice(0, 4) : null });
+      }
+      return fromStyle;
+    }
   } catch (_e) {
     return cloneTextDecoration(inheritedRecord);
   }
@@ -7077,12 +7274,27 @@ export function buildRenderPlan(input = {}) {
   // thickness }, plus `pseudo` for pseudo content).
   function emitTextDecorationBars(bars, record, fallbackColor, nodeId, opacity, clipScreen, matrix, fontSize, pseudo) {
     if (!Array.isArray(bars) || bars.length === 0 || !record) return;
-    const baseColor = record.color ? record.color.slice() : fallbackColor.slice();
+    if (Array.isArray(record.color) && record.color.length >= 4 && !(record.color[3] > 0)) return;
+    const meta = decorationMetaOf(record);
+    const originColor = meta && Array.isArray(meta.originColor) ? meta.originColor : null;
+    const baseColor = record.color ? record.color.slice()
+      : (originColor ? originColor.slice() : (Array.isArray(fallbackColor) ? fallbackColor.slice() : [0, 0, 0, 1]));
     baseColor[3] = clamp01(baseColor[3] * opacity);
     if (!(baseColor[3] > 0)) return;
     for (const bar of bars) {
       const screen = toScreenRect(bar.rect, viewport);
       if (!rectIntersectsClip(screen, clipScreen)) continue;
+      if (Array.isArray(clipScreen) && clipScreen.length >= 4 && clipScreen[2] > 0 && clipScreen[3] > 0) {
+        const left = Math.max(screen[0], clipScreen[0]);
+        const right = Math.min(screen[0] + screen[2], clipScreen[0] + clipScreen[2]);
+        const top = Math.max(screen[1], clipScreen[1]);
+        const bottom = Math.min(screen[1] + screen[3], clipScreen[1] + clipScreen[3]);
+        if (!(right > left && bottom > top)) continue;
+        screen[0] = left;
+        screen[1] = top;
+        screen[2] = right - left;
+        screen[3] = bottom - top;
+      }
       const index = emitItem({
         kind: RENDER_KIND.BOX,
         role: 'text-decoration',
@@ -8924,11 +9136,14 @@ export function buildRenderPlan(input = {}) {
         });
         // M850: bars paint after the run's glyphs. Precedence: first painted glyph >
         // run > effective style > inherited ancestor record (mirrors text-stroke).
-        const decorationRecord = firstGlyphDecoration
-          || runDecoration
-          || cloneTextDecoration(effectiveStyle.textDecoration)
-          || cloneTextDecoration(ctx.inheritedTextDecoration || null);
-        if (decorationRecord) {
+        const ownStyleDecoration = cloneTextDecoration(effectiveStyle.textDecoration);
+        const styleDecoration = ownStyleDecoration
+          ? resolveDecorationForPaint(undefined, ownStyleDecoration, effectiveStyle.fontSize, rootFontSize, effectiveStyle.color, null)
+          : null;
+        const decorationRecord = firstGlyphDecoration !== null ? firstGlyphDecoration
+          : (runDecoration !== null ? runDecoration
+            : (styleDecoration || cloneTextDecoration(ctx.inheritedTextDecoration || null)));
+        if (decorationRecord && decorationRecord.lines.length > 0) {
           emitTextDecorationBars(
             textDecorationBars(decorationRecord, paintedGlyphs, effectiveStyle.fontSize),
             decorationRecord, baseColor, nodeIdOf(node), opacity, ctx.clipScreen, IDENTITY_MATRIX, effectiveStyle.fontSize, null,
@@ -9019,8 +9234,13 @@ export function buildRenderPlan(input = {}) {
       inheritedTextShadow: (Array.isArray(style.textShadowRef) && style.textShadowRef.length > 0)
         ? style.textShadowRef
         : (ctx.inheritedTextShadow || null),
-      // M850: text-decoration inherits like text-stroke (nearest declared record wins).
-      inheritedTextDecoration: cloneTextDecoration(style.textDecoration) || ctx.inheritedTextDecoration || null,
+      // M850: text-decoration propagates to descendants (nearest declared record wins),
+      // keeping the originating element's color unless a closer decoration overrides it.
+      inheritedTextDecoration: (() => {
+        const own = cloneTextDecoration(style.textDecoration);
+        if (own) return resolveDecorationForPaint(undefined, own, style.fontSize, rootFontSize, style.color, null);
+        return ctx.inheritedTextDecoration || null;
+      })(),
       // M871: `::selection` declaration inherits the same way.
       inheritedSelectionStyle: cloneSelectionStyle(style.selectionStyle) || ctx.inheritedSelectionStyle || null,
       parentStyle: style,
