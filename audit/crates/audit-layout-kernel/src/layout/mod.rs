@@ -72,6 +72,7 @@ use crate::style;
 mod block;
 mod box_model;
 mod cache;
+pub(crate) mod clip_resolve;
 mod compiled_style;
 mod engine;
 mod flex;
