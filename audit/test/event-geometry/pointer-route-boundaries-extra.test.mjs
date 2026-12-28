@@ -96,12 +96,12 @@ test('M1064 sibling branches A1 -> A2 and A -> B1 fire enter/leave only on enter
 
   router.handleEvent({ type: 'pointermove', pointerId: 1, pointerType: 'mouse', clientX: 11, clientY: 11 });
   assert.deepEqual(seq, [
-    'pointerenter@root<-root rel=null bubbles=false',
-    'pointerenter@A<-A rel=null bubbles=false',
-    'pointerenter@A1<-A1 rel=null bubbles=false',
     'pointerover@A1<-A1 rel=null bubbles=true',
     'pointerover@A<-A1 rel=null bubbles=true',
     'pointerover@root<-A1 rel=null bubbles=true',
+    'pointerenter@root<-root rel=null bubbles=false',
+    'pointerenter@A<-A rel=null bubbles=false',
+    'pointerenter@A1<-A1 rel=null bubbles=false',
   ]);
   seq.length = 0;
 
@@ -111,10 +111,10 @@ test('M1064 sibling branches A1 -> A2 and A -> B1 fire enter/leave only on enter
     'pointerout@A<-A1 rel=A2 bubbles=true',
     'pointerout@root<-A1 rel=A2 bubbles=true',
     'pointerleave@A1<-A1 rel=A2 bubbles=false',
-    'pointerenter@A2<-A2 rel=A1 bubbles=false',
     'pointerover@A2<-A2 rel=A1 bubbles=true',
     'pointerover@A<-A2 rel=A1 bubbles=true',
     'pointerover@root<-A2 rel=A1 bubbles=true',
+    'pointerenter@A2<-A2 rel=A1 bubbles=false',
   ], 'A1 -> A2 sibling: A, root never receive enter/leave or pointerout targeted at them; single pointerout on A1 bubbles up');
   seq.length = 0;
 
@@ -125,12 +125,12 @@ test('M1064 sibling branches A1 -> A2 and A -> B1 fire enter/leave only on enter
     'pointerout@root<-A2 rel=B1 bubbles=true',
     'pointerleave@A2<-A2 rel=B1 bubbles=false',
     'pointerleave@A<-A rel=B1 bubbles=false',
-    'pointerenter@B<-B rel=A2 bubbles=false',
-    'pointerenter@B1<-B1 rel=A2 bubbles=false',
     'pointerover@B1<-B1 rel=A2 bubbles=true',
     'pointerover@B<-B1 rel=A2 bubbles=true',
     'pointerover@root<-B1 rel=A2 bubbles=true',
-  ], 'A2 -> B1 cross-branch: out on A2 bubbles through A and root, leaves A2 and A bottom-up, enters B and B1 top-down, root gets NO enter/leave');
+    'pointerenter@B<-B rel=A2 bubbles=false',
+    'pointerenter@B1<-B1 rel=A2 bubbles=false',
+  ], 'A2 -> B1 cross-branch: out on A2 bubbles through A and root, leaves A2 and A bottom-up, over on B1 then enters B and B1 top-down, root gets NO enter/leave');
 });
 
 test('M1064 moving off all targets to blank space clears hover and fires out/leave with relatedTarget=null; subsequent move to target re-enters with relatedTarget=null', () => {
@@ -157,8 +157,8 @@ test('M1064 moving off all targets to blank space clears hover and fires out/lea
 
   router.handleEvent({ type: 'pointermove', pointerId: 3, pointerType: 'mouse', clientX: 11, clientY: 11 });
   assert.deepEqual(seq.map((s) => s.split(' rel=')[0]), [
-    'pointerenter@root<-root', 'pointerenter@A<-A', 'pointerenter@A1<-A1',
     'pointerover@A1<-A1', 'pointerover@A<-A1', 'pointerover@root<-A1',
+    'pointerenter@root<-root', 'pointerenter@A<-A', 'pointerenter@A1<-A1',
   ]);
   assert.ok(seq.every((s) => s.includes('rel=null')));
 

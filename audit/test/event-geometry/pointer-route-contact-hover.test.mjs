@@ -148,14 +148,19 @@ test('M1064 active pointer set tracks by pointerId: mouse hover move without pri
   assert.equal(touchMoveBeforeDown.blockedReason, 'inactive-pointer');
   assert.equal(router.getHoverTarget(77, 'touch'), null);
 
-  const penMoveBeforeDown = router.handleEvent({ type: 'pointermove', pointerId: 88, pointerType: 'pen', clientX: 50, clientY: 50 });
-  assert.equal(penMoveBeforeDown.dispatched, false, 'non-mouse contact move before down is ignored');
-  assert.equal(router.getActivePointers().length, 0);
-
   assert.deepEqual(moves, [
     [1, 'mouse', 50, 50, true],
     ['bubbled-1', 'mouse', 50, 50],
   ]);
+
+  const penMoves = [];
+  child.addEventListener('pointermove', (e) => { if (e.pointerType === 'pen') penMoves.push([e.pointerId, e.clientX, e.clientY]); });
+  const penMoveBeforeDown = router.handleEvent({ type: 'pointermove', pointerId: 88, pointerType: 'pen', clientX: 50, clientY: 50 });
+  assert.equal(penMoveBeforeDown.dispatched, true, 'pen hover pointermove before pointerdown dispatches like mouse hover');
+  assert.equal(penMoveBeforeDown.target, child);
+  assert.deepEqual(penMoves, [[88, 50, 50]]);
+  assert.equal(router.getHoverTarget(88, 'pen'), child);
+  assert.equal(router.getActivePointer(88), null, 'pen hover move does not create an active press contact');
 
   const touchDown = router.handleEvent({ type: 'pointerdown', pointerId: 77, pointerType: 'touch', clientX: 20, clientY: 20 });
   assert.equal(touchDown.dispatched, true);
@@ -307,12 +312,12 @@ test('M1064 mouse hover survives pointerup and keeps firing enter/leave boundari
   assert.equal(router.getHoverTarget(1, 'mouse'), outside);
 
   assert.deepEqual(simplify(log), [
-    'child:pointerenter(t=child,r=null,b=false)',
     'child:pointerover(t=child,r=null,b=true)',
+    'child:pointerenter(t=child,r=null,b=false)',
     'child:pointerout(t=child,r=outside,b=true)',
     'child:pointerleave(t=child,r=outside,b=false)',
-    'outside:pointerenter(t=outside,r=child,b=false)',
     'outside:pointerover(t=outside,r=child,b=true)',
+    'outside:pointerenter(t=outside,r=child,b=false)',
   ]);
 });
 
@@ -323,21 +328,21 @@ test('M1064 parent->child and child->parent moves: shared ancestors get neither 
   router.handleEvent({ type: 'pointermove', pointerId: 1, pointerType: 'mouse', clientX: 20, clientY: 20 });
   assert.equal(router.getHoverTarget(1, 'mouse'), parent);
   assert.deepEqual(simplify(log), [
-    'root:pointerenter(t=root,r=null,b=false)',
-    'parent:pointerenter(t=parent,r=null,b=false)',
     'parent:pointerover(t=parent,r=null,b=true)',
     'root:pointerover(t=parent,r=null,b=true)',
-  ], 'first entry from outside fires enter top-down on root then parent, over on parent bubbling to root');
+    'root:pointerenter(t=root,r=null,b=false)',
+    'parent:pointerenter(t=parent,r=null,b=false)',
+  ], 'first entry from outside fires over on parent bubbling to root, then enter top-down on root then parent');
 
   log.length = 0;
   router.handleEvent({ type: 'pointermove', pointerId: 1, pointerType: 'mouse', clientX: 50, clientY: 50 });
   assert.equal(router.getHoverTarget(1, 'mouse'), child);
   assert.deepEqual(simplify(log), [
-    'child:pointerenter(t=child,r=parent,b=false)',
     'child:pointerover(t=child,r=parent,b=true)',
     'parent:pointerover(t=child,r=parent,b=true)',
     'root:pointerover(t=child,r=parent,b=true)',
-  ], 'parent -> descendant: NO pointerout/pointerleave on parent (or root), pointerenter non-bubbling on child, pointerover bubbles from child with relatedTarget=parent');
+    'child:pointerenter(t=child,r=parent,b=false)',
+  ], 'parent -> descendant: NO pointerout/pointerleave on parent (or root), pointerover bubbles from child then pointerenter on child with relatedTarget=parent');
   assert.equal(log.some((e) => e.node === 'parent' && (e.type === 'pointerout' || e.type === 'pointerleave' || e.type === 'pointerenter')), false);
 
   log.length = 0;
@@ -368,10 +373,10 @@ test('M1064 parent->child and child->parent moves: shared ancestors get neither 
     'parent:pointerout(t=sibling,r=child,b=true)',
     'root:pointerout(t=sibling,r=child,b=true)',
     'sibling:pointerleave(t=sibling,r=child,b=false)',
-    'child:pointerenter(t=child,r=sibling,b=false)',
     'child:pointerover(t=child,r=sibling,b=true)',
     'parent:pointerover(t=child,r=sibling,b=true)',
     'root:pointerover(t=child,r=sibling,b=true)',
+    'child:pointerenter(t=child,r=sibling,b=false)',
   ]);
 });
 
