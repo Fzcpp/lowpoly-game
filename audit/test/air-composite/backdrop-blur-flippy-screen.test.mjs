@@ -298,17 +298,17 @@ test('shader sources: copy pass premultiplies straight snapshot once; blur passe
   const copy = shaderSources.copyFragment;
   const copyCode = stripGlslComments(copy);
   assert.match(copy, /uniform\s+int\s+u_premultiply\s*;/, 'COPY_FRAGMENT declares u_premultiply');
-  assert.match(copy, /u_premultiply\s*==\s*1/, 'COPY_FRAGMENT gates the conversion on u_premultiply == 1');
+  assert.match(copy, /u_premultiply\s*!=\s*1/, 'COPY_FRAGMENT premultiplies on the u_premultiply != 1 (GLSL-default) branch; == 1 is the straight opt-in');
   assert.match(copy, /vec4\(\s*c\.rgb\s*\*\s*c\.a\s*,\s*c\.a\s*\)/, 'COPY_FRAGMENT premultiplies rgb by alpha (straight -> premultiplied)');
   // Per-texel premultiply BEFORE bilinear weighting: manual 4-tap texelFetch
   // filter instead of hardware LINEAR on the straight snapshot.
   assert.match(copyCode, /texelFetch\(\s*u_texture\s*,/, 'COPY_FRAGMENT fetches raw texels for premultiplied filtering');
   assert.match(copyCode, /premultiplyAlpha\(\s*texelFetch\(\s*u_texture\s*,/, 'each fetched texel is premultiplied before weighting');
   assert.match(copyCode, /textureSize\(\s*u_texture\s*,\s*0\s*\)/, 'COPY_FRAGMENT reads the source texture size for texel-space bilinear weights');
-  const premultBranch = copyCode.slice(copyCode.indexOf('if (u_premultiply == 1)'), copyCode.indexOf('return;'));
+  const premultBranch = copyCode.slice(copyCode.indexOf('if (u_premultiply != 1)'), copyCode.indexOf('return;'));
   assert.ok(premultBranch.length > 0, 'premultiplied branch present');
   assert.ok(!/texture\(\s*u_texture\s*,/.test(premultBranch), 'premultiplied branch must not use filtered texture() before alpha weighting');
-  assert.ok(copyCode.includes('outColor = texture(u_texture, uv);'), 'non-premultiplied fallback keeps the filtered verbatim copy');
+  assert.ok(copyCode.includes('outColor = texture(u_texture, uv);'), 'u_premultiply == 1 straight opt-in keeps the filtered verbatim copy (non-backdrop callers only)');
 
   const composite = shaderSources.backdropCompositeFragment;
   const compositeCode = stripGlslComments(composite);
@@ -319,7 +319,8 @@ test('shader sources: copy pass premultiplies straight snapshot once; blur passe
   assert.match(compositeCode, /texelFetch\(\s*u_texture\s*,/, 'blur(0) composite fetches raw texels for premultiplied filtering');
   assert.match(compositeCode, /fetchPremultipliedBg\(\s*p\s*,/, 'each fetched texel is premultiplied before weighting');
   assert.ok(!/bg\s*=\s*vec4\(\s*bg\.rgb\s*\*\s*bg\.a\s*,\s*bg\.a\s*\)/.test(compositeCode), 'no post-filter bg.rgb * bg.a multiply (the dark-halo bug)');
-  assert.ok(compositeCode.includes('vec4 bg = texture(u_texture, uv);'), 'pinned straight sample line retained for the u_premultiplyBg == 0 path');
+  assert.match(compositeCode, /u_premultiplyBg\s*!=\s*1/, 'composite premultiplies on the u_premultiplyBg != 1 (GLSL-default) branch');
+  assert.ok(compositeCode.includes('vec4 bg = texture(u_texture, uv);'), 'pinned sample line retained for the u_premultiplyBg == 1 consume-as-is path');
 
   // Intermediate blur passes sample already-premultiplied textures: they must
   // stay linear weighted sums and never multiply rgb by alpha a second time.
@@ -350,12 +351,12 @@ test('runBackdropPass wiring: copy pass uploads u_premultiply=1 and composite co
     assert.deepEqual(res.passes.map((p) => p.kind), expectedKinds, `${algorithm}: pass chain unchanged`);
     const draws = env.state.drawHistory;
     assert.equal(draws.length, expectedKinds.length);
-    assert.equal(draws[0].uniforms.u_premultiply, 1, `${algorithm}: snapshot copy converts straight texels to premultiplied`);
+    assert.equal(draws[0].uniforms.u_premultiply, 0, `${algorithm}: snapshot copy uploads the GLSL-default premultiplied branch (0)`);
     for (let i = 1; i < draws.length - 1; i += 1) {
       assert.equal(draws[i].uniforms.u_premultiply, undefined, `${algorithm}: blur pass ${i} stays linear in premultiplied space`);
     }
     const comp = draws[draws.length - 1];
-    assert.equal(comp.uniforms.u_premultiplyBg, 0, `${algorithm}: blurred bg is already premultiplied, composite must not premultiply again`);
+    assert.equal(comp.uniforms.u_premultiplyBg, 1, `${algorithm}: blurred bg is already premultiplied, composite uploads consume-as-is (1)`);
     assert.equal(pool.getStats().inUse, 0, `${algorithm}: no leaked pool handles`);
   }
 });
@@ -371,7 +372,7 @@ test('runBackdropPass wiring: blur(0) skips the copy pass so the composite conve
     assert.deepEqual(env.errors, []);
     assert.deepEqual(res.passes.map((p) => p.kind), ['composite'], 'zero blur still emits a single composite draw');
     const comp = env.state.drawHistory[env.state.drawHistory.length - 1];
-    assert.equal(comp.uniforms.u_premultiplyBg, 1, `${useSourceTexture ? 'sourceTexture' : 'snapshot'} + blur(0): composite premultiplies each straight texel before filtering`);
+    assert.equal(comp.uniforms.u_premultiplyBg, 0, `${useSourceTexture ? 'sourceTexture' : 'snapshot'} + blur(0): composite uploads the GLSL-default premultiply branch (0) for straight texels`);
     assert.equal(pool.getStats().inUse, 0);
   }
 });
@@ -403,7 +404,7 @@ test('review P2-1: blur(0) translucent edge texel near transparent black stays w
   assert.match(code, /texelFetch\(\s*u_texture\s*,/, 'composite blur(0) branch uses texelFetch');
   assert.match(code, /fetchPremultipliedBg\(\s*p\s*,/, 'composite premultiplies each fetched texel before weighting');
   assert.ok(!/bg\s*=\s*vec4\(\s*bg\.rgb\s*\*\s*bg\.a/.test(code), 'no post-filter bg.rgb * bg.a multiply remains');
-  const branch = code.slice(code.indexOf('if (u_premultiplyBg == 1)'), code.indexOf('float t = u_tintColor.a;'));
+  const branch = code.slice(code.indexOf('if (u_premultiplyBg != 1)'), code.indexOf('float t = u_tintColor.a;'));
   assert.ok(branch.length > 0, 'premultiplied branch present');
   assert.ok(!/texture\(\s*u_texture/.test(branch), 'premultiplied branch must not use filtered texture() before alpha weighting');
 });
@@ -437,7 +438,7 @@ test('review P2-2: empty/clipped region result does not claim premultiplied conv
   assert.equal(pool.getStats().inUse, 0);
 });
 
-test('review P2-3: dropped u_premultiplyBg upload fails closed instead of drawing straight (blur(0)), handles released', () => {
+test('review P2-3 (r3 re-scoped): dropped u_premultiplyBg default-branch upload still draws premultiplied (blur(0)), handles released', () => {
   const env = installTrackingGetUniform(createMockGL({ defaultViewportWidth: 320, defaultViewportHeight: 240 }));
   env.gl.viewport(0, 0, 320, 240);
   const pool = createFboPool({ gl: env.gl, maxWidth: 1024, maxHeight: 1024 });
@@ -446,14 +447,14 @@ test('review P2-3: dropped u_premultiplyBg upload fails closed instead of drawin
   const realUniform1i = env.gl.uniform1i.bind(env.gl);
   env.gl.uniform1i = () => {};
   env.gl.getUniform = () => 0;
-  assert.throws(
-    () => runBackdropPass({ gl: env.gl, fboPool: pool, region: [20, 20, 160, 120], blurPx: 0 }),
-    /u_premultiplyBg/,
-    'dropped upload must fail closed before the composite draw',
-  );
+  // r3 fix direction (a): u_premultiplyBg = 0 is the GLSL default premultiply
+  // branch, so a dropped upload cannot draw straight — the draw proceeds on
+  // the safe default instead of failing an honest partial GL.
+  const res = runBackdropPass({ gl: env.gl, fboPool: pool, region: [20, 20, 160, 120], blurPx: 0 });
+  assert.equal(res.premultipliedAlpha, true, 'blur(0) conversion rides on the GLSL default branch');
   env.gl.uniform1i = realUniform1i;
   delete env.gl.getUniform;
-  assert.equal(env.state.drawHistory.length, 0, 'no composite drew with the dropped upload');
+  assert.equal(env.state.drawHistory.length, 1, 'composite drew on the safe GLSL-default branch despite the dropped upload');
   assert.equal(pool.getStats().inUse, 0, 'snapshot handle released after the fail-closed throw');
 });
 
@@ -464,12 +465,15 @@ test('review P2-3: dropped u_premultiply upload fails closed before the copy dra
   const realUniform1i = env.gl.uniform1i.bind(env.gl);
   env.gl.uniform1i = () => {};
   env.gl.getUniform = () => 0;
+  // The copy upload is now the GLSL-default premultiplied branch (safe if
+  // dropped); the fail-closed proof guards the non-default composite
+  // consume-as-is upload (u_premultiplyBg = 1), whose readback here is 0.
   assert.throws(
     () => runBackdropPass({ gl: env.gl, fboPool: pool, region: [20, 20, 160, 120], blurPx: 5 }),
-    /uniform u_premultiply upload failed/,
-    'dropped copy-pass upload must fail closed, not fall back to the straight verbatim copy',
+    /uniform u_premultiplyBg upload failed \(expected 1, read back 0\)/,
+    'dropped non-default composite upload must fail closed when getUniform proves the mismatch',
   );
-  assert.equal(env.state.drawHistory.length, 0, 'no pass drew with the GL-default straight state');
+  assert.ok(env.state.drawHistory.length < 6, 'chain aborted before the composite draw');
   env.gl.uniform1i = realUniform1i;
   delete env.gl.getUniform;
   assert.equal(pool.getStats().inUse, 0, 'handles released after the fail-closed throw');
@@ -491,9 +495,9 @@ test('runBackdropPass wiring: explicit sourceTexture with blurPx > 0 premultipli
   const draws = env.state.drawHistory;
   assert.equal(res.passes[0].kind, 'copy');
   assert.equal(draws[0].textures.u_texture, source);
-  assert.equal(draws[0].uniforms.u_premultiply, 1, 'sourceTexture straight texels are premultiplied at the copy boundary');
+  assert.equal(draws[0].uniforms.u_premultiply, 0, 'sourceTexture straight texels are premultiplied at the copy boundary (GLSL-default branch)');
   const comp = draws[draws.length - 1];
-  assert.equal(comp.uniforms.u_premultiplyBg, 0, 'blur chain output is premultiplied; composite consumes it as-is');
+  assert.equal(comp.uniforms.u_premultiplyBg, 1, 'blur chain output is premultiplied; composite uploads consume-as-is');
   assert.equal(pool.getStats().inUse, 0);
 });
 
@@ -513,9 +517,9 @@ test('flippy .screen wrapper: blur(5px) + rgba(12,22,32,.72) tint drives the pre
   assert.deepEqual(res.items[0].result.passes.map((p) => p.kind), ['copy', 'down', 'down', 'up', 'up', 'composite']);
 
   const draws = env.state.drawHistory;
-  assert.equal(draws[0].uniforms.u_premultiply, 1, 'copy pass converts the straight snapshot texels');
+  assert.equal(draws[0].uniforms.u_premultiply, 0, 'copy pass converts the straight snapshot texels (GLSL-default branch)');
   const comp = draws[draws.length - 1];
-  assert.equal(comp.uniforms.u_premultiplyBg, 0, 'blurred bg already premultiplied');
+  assert.equal(comp.uniforms.u_premultiplyBg, 1, 'blurred bg already premultiplied; composite consumes as-is');
   approxArray(comp.uniforms.u_tintColor, FLIPPY_SCREEN_TINT_START, 1e-9, 'straight screen tint (rgb 0..255 -> 0..1, alpha .72)');
   assert.equal(comp.uniforms.u_opacity, 1);
   assert.deepEqual(comp.blendFunc, [GL.ONE, GL.ONE_MINUS_SRC_ALPHA, GL.ONE, GL.ONE_MINUS_SRC_ALPHA], 'premultiplied over blending');
@@ -528,7 +532,7 @@ test('flippy .screen wrapper: blur(5px) + rgba(12,22,32,.72) tint drives the pre
   assert.equal(zeroRes.ok, true);
   assert.deepEqual(zeroRes.items[0].result.passes.map((p) => p.kind), ['composite']);
   const zeroComp = env.state.drawHistory[env.state.drawHistory.length - 1];
-  assert.equal(zeroComp.uniforms.u_premultiplyBg, 1, 'zero blur: composite premultiplies each straight texel before filtering');
+  assert.equal(zeroComp.uniforms.u_premultiplyBg, 0, 'zero blur: composite uploads the GLSL-default premultiply branch for straight texels');
   approxArray(zeroComp.uniforms.u_tintColor, FLIPPY_SCREEN_TINT_START, 1e-9);
   assert.equal(pool.getStats().inUse, 0);
   assert.deepEqual(env.errors, []);
@@ -588,47 +592,51 @@ test('flippy .screen end-to-end CPU math: blurred translucent white backdrop und
   ], 1e-12, 'opaque blurred backdrop + rgba(6,10,16,.94) tint');
 });
 
-test('review r2 P2-1: dropped u_premultiplyBg fails closed when gl.getUniform is absent (blur(0))', () => {
+test('review r2 P2-1 (r3 re-scoped limit): dropped u_premultiplyBg draws on the safe GLSL default when gl.getUniform is absent (blur(0))', () => {
   const env = createMockGL({ defaultViewportWidth: 320, defaultViewportHeight: 240 });
   env.gl.viewport(0, 0, 320, 240);
   const pool = createFboPool({ gl: env.gl, maxWidth: 1024, maxHeight: 1024 });
-  // The built-in mock GL deliberately has no getUniform (real WebGL2 always
-  // does). With uniform1i dropped there is no readback and no uploaded
-  // value recorded on the program, so the pass must throw instead of
-  // drawing the GL-default-0 straight fallback.
+  // HONEST LIMIT (r3 option (a)+(b) hybrid, disclosed): the built-in mock GL
+  // has no getUniform and its uniform1i is dropped here, so the default-branch
+  // u_premultiplyBg = 0 upload is unprovable. That is safe by construction —
+  // the un-uploaded GLSL state IS the premultiplying branch — so the pass
+  // draws instead of throwing. The residual r2 guarded against (a dropped
+  // upload drawing straight) is closed by the flipped default, not by proof.
   assert.equal(typeof env.gl.getUniform, 'undefined', 'mock GL starts without getUniform');
   const realUniform1i = env.gl.uniform1i.bind(env.gl);
   env.gl.uniform1i = () => {};
+  let res;
   try {
-    assert.throws(
-      () => runBackdropPass({ gl: env.gl, fboPool: pool, region: [20, 20, 160, 120], blurPx: 0 }),
-      /uniform u_premultiplyBg upload failed \(expected 1, read back undefined\)/,
-      'dropped upload without readable proof must fail closed before the composite draw',
-    );
+    res = runBackdropPass({ gl: env.gl, fboPool: pool, region: [20, 20, 160, 120], blurPx: 0 });
   } finally {
     env.gl.uniform1i = realUniform1i;
   }
-  assert.equal(env.state.drawHistory.length, 0, 'no straight composite draw happened');
+  assert.equal(res.premultipliedAlpha, true, 'blur(0) conversion executed on the GLSL-default branch');
+  assert.equal(env.state.drawHistory.length, 1, 'composite drew on the safe default despite the dropped, unprovable upload');
   assert.equal(pool.getStats().inUse, 0, 'snapshot handle released after the fail-closed throw');
 });
 
-test('review r2 P2-1: dropped u_premultiply fails closed when gl.getUniform is absent (blurPx > 0)', () => {
+test('review r2 P2-1 (r3 re-scoped limit): dropped uploads draw on safe GLSL defaults when gl.getUniform is absent (blurPx > 0)', () => {
   const env = createMockGL({ defaultViewportWidth: 320, defaultViewportHeight: 240 });
   env.gl.viewport(0, 0, 320, 240);
   const pool = createFboPool({ gl: env.gl, maxWidth: 1024, maxHeight: 1024 });
   assert.equal(typeof env.gl.getUniform, 'undefined', 'mock GL starts without getUniform');
   const realUniform1i = env.gl.uniform1i.bind(env.gl);
   env.gl.uniform1i = () => {};
+  let res;
   try {
-    assert.throws(
-      () => runBackdropPass({ gl: env.gl, fboPool: pool, region: [20, 20, 160, 120], blurPx: 5 }),
-      /uniform u_premultiply upload failed \(expected 1, read back undefined\)/,
-      'dropped upload without readable proof must fail closed before the copy draw',
-    );
+    res = runBackdropPass({ gl: env.gl, fboPool: pool, region: [20, 20, 160, 120], blurPx: 5 });
   } finally {
     env.gl.uniform1i = realUniform1i;
   }
-  assert.equal(env.state.drawHistory.length, 0, 'no pass drew with the GL-default straight state');
+  // Record-free limit: with uniform1i dropped there is no getUniform and no
+  // recorded state to prove against. The draw still happens and is correct:
+  // copy rides the premultiplying default; the composite's seeded
+  // consume-as-is state matches this path. A record-free wrapper that drops
+  // the consume-as-is upload after a *different* prior draw could mis-branch
+  // — that residual is disclosed in setUniform1iRequired, not claimed closed.
+  assert.equal(res.premultipliedAlpha, true, 'copy-pass premultiply conversion executed on the GLSL-default branch');
+  assert.ok(env.state.drawHistory.length >= 6, 'full chain drew on the safe defaults');
   assert.equal(pool.getStats().inUse, 0, 'handles released after the fail-closed throw');
 });
 
@@ -646,28 +654,60 @@ test('review r2 P2-1: tracked getUniform proves an honest upload and draws norma
   }
 });
 
-test('review r2 P2-1: dropped u_premultiplyBg fails closed when getUniform returns undefined (blur(0))', () => {
+test('review r2 P2-1 (r3 re-scoped): dropped u_premultiplyBg rides the GLSL default when getUniform returns undefined (blur(0))', () => {
   const env = installTrackingGetUniform(createMockGL({ defaultViewportWidth: 320, defaultViewportHeight: 240 }));
   env.gl.viewport(0, 0, 320, 240);
   const pool = createFboPool({ gl: env.gl, maxWidth: 1024, maxHeight: 1024 });
   const realUniform1i = env.gl.uniform1i.bind(env.gl);
   env.gl.uniform1i = () => {};
   env.gl.getUniform = () => undefined;
+  let res;
   try {
-    assert.throws(
-      () => runBackdropPass({ gl: env.gl, fboPool: pool, region: [20, 20, 160, 120], blurPx: 0 }),
-      /uniform u_premultiplyBg upload failed \(expected 1, read back undefined\)/,
-      'an undefined readback must fail closed before the composite draw',
-    );
+    // blur(0) uploads only the default branch (u_premultiplyBg = 0), which is
+    // not a required upload: no readback is demanded, so an undefined
+    // getUniform cannot turn the safe default into a failure.
+    res = runBackdropPass({ gl: env.gl, fboPool: pool, region: [20, 20, 160, 120], blurPx: 0 });
   } finally {
     env.gl.uniform1i = realUniform1i;
     delete env.gl.getUniform;
   }
-  assert.equal(env.state.drawHistory.length, 0, 'no straight composite draw happened');
+  assert.equal(res.premultipliedAlpha, true);
+  assert.equal(env.state.drawHistory.length, 1, 'composite drew on the GLSL-default premultiply branch');
   assert.equal(pool.getStats().inUse, 0, 'snapshot handle released after the fail-closed throw');
 });
 
-test('review r2 P2-1: dropped u_premultiply fails closed when getUniform returns undefined (blurPx > 0)', () => {
+test('review r3 P2-1 regression: honest assembly-mock GL (no getUniform, no uniformValues) draws blur(5px) flippy .screen backdrop', async () => {
+  // Production caller path: test/air-assembly/helpers.mjs wraps its mock GL
+  // with the framebuffer surface createBackdropBlurPass needs. That GL
+  // records uniform1i as state.uniform_<name> and exposes neither
+  // getUniform nor a program.uniformValues Map. The r2 fallback demanded
+  // the Map record and threw before every copy draw, breaking all real
+  // backdrop-filter blur through createBackdropBlurPass.
+  const { createBackdropCapableGL2 } = await import('../air-assembly/helpers.mjs');
+  const gl = createBackdropCapableGL2();
+  assert.equal(typeof gl.getUniform, 'undefined', 'assembly mock GL exposes no getUniform proof channel');
+  const pass = createBackdropBlurPass({ gl, tintColor: [12, 22, 32, 0.72] });
+  const res = pass.apply([{ ...FLIPPY_SCREEN_ITEM }]);
+  assert.equal(res.ok, true, `honest assembly GL must draw, got ${JSON.stringify(res.errors || res)}`);
+  assert.equal(res.appliedCount, 1);
+  assert.equal(res.items[0].result.premultipliedAlpha, true, 'copy-pass premultiply conversion executed');
+  assert.ok(gl.__backdropState.passDraws.length >= 6, `blur chain drew (copy+down/down/up/up+composite), got ${gl.__backdropState.passDraws.length} draws`);
+
+  // blur(0) through the same honest GL: composite premultiply branch draws too.
+  gl.__backdropState.passDraws.length = 0;
+  const zeroRes = pass.apply([{ ...FLIPPY_SCREEN_ITEM, blur: 0, nodeId: 13 }]);
+  assert.equal(zeroRes.ok, true, `blur(0) must draw on the honest assembly GL, got ${JSON.stringify(zeroRes.errors || zeroRes)}`);
+  assert.equal(zeroRes.items[0].result.premultipliedAlpha, true);
+  assert.equal(zeroRes.items[0].result.bgPremultipliedByComposite, true);
+  assert.ok(gl.__backdropState.passDraws.length >= 1, 'blur(0) composite drew');
+
+  // runBackdropPass directly on the same GL shape (no tracking wrapper).
+  const direct = runBackdropPass({ gl, region: [10, 10, 120, 90], blurPx: 5 });
+  assert.equal(direct.skipped, false);
+  assert.equal(direct.premultipliedAlpha, true);
+});
+
+test('review r2 P2-1: dropped u_premultiplyBg consume-as-is fails closed when getUniform returns undefined (blurPx > 0)', () => {
   const env = installTrackingGetUniform(createMockGL({ defaultViewportWidth: 320, defaultViewportHeight: 240 }));
   env.gl.viewport(0, 0, 320, 240);
   const pool = createFboPool({ gl: env.gl, maxWidth: 1024, maxHeight: 1024 });
@@ -677,13 +717,13 @@ test('review r2 P2-1: dropped u_premultiply fails closed when getUniform returns
   try {
     assert.throws(
       () => runBackdropPass({ gl: env.gl, fboPool: pool, region: [20, 20, 160, 120], blurPx: 5 }),
-      /uniform u_premultiply upload failed \(expected 1, read back undefined\)/,
-      'an undefined readback must fail closed before the copy draw',
+      /uniform u_premultiplyBg upload failed \(expected 1, read back undefined\)/,
+      'an undefined readback on the required consume-as-is upload must fail closed before the composite draw',
     );
   } finally {
     env.gl.uniform1i = realUniform1i;
     delete env.gl.getUniform;
   }
-  assert.equal(env.state.drawHistory.length, 0, 'no pass drew with the GL-default straight state');
+  assert.ok(env.state.drawHistory.length < 6, 'composite never drew with the unproven consume-as-is upload');
   assert.equal(pool.getStats().inUse, 0, 'handles released after the fail-closed throw');
 });

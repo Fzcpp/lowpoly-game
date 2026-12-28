@@ -729,14 +729,14 @@ function strictRgbaChannels(rgba, label) {
  * consumes its bg as premultiplied), so the chain converts each snapshot texel
  * to premultiplied RGBA ONCE at the copy-pass boundary — `vec4(c.rgb * c.a,
  * c.a)` per texel before the copy pass's bilinear weights in COPY_FRAGMENT
- * (`u_premultiply = 1`, manual 4-tap texelFetch so hardware LINEAR never mixes
+ * (`u_premultiply = 0`, the GLSL default — see COPY_FRAGMENT — manual 4-tap texelFetch so hardware LINEAR never mixes
  * straight RGB ahead of the alpha multiply), mirrored by `premultiplyRgba` /
  * `blurPremultipliedSample`. Every weighted blur sum is then linear in
  * premultiplied space (rgb and alpha scale together, transparent texels
  * contribute zero to both), and the composite consumes the blurred sample as
  * premultiplied. When blur(0) skips the copy pass, BACKDROP_COMPOSITE_FRAGMENT
  * fetches the raw straight snapshot with the same per-texel premultiplied
- * 4-tap texelFetch bilinear (`u_premultiplyBg = 1`) before its weights, so the
+ * 4-tap texelFetch bilinear (the composite's `u_premultiplyBg = 0` default) before its weights, so the
  * blur(0) path premultiplies before filtering too — never after.
  *
  * `premultiplyRgba` / `unpremultiplyRgba` clamp channels to [0,1] and fail
@@ -1001,21 +1001,30 @@ void main() {
 
 // M1263 premultiplied-alpha boundary: the backdrop snapshot holds STRAIGHT
 // RGBA (transparent texels are (0,0,0,0), translucent texels keep full RGB).
-// runBackdropPass uploads u_premultiply = 1 on its copy pass. That branch
-// premultiplies EVERY texel BEFORE bilinear weighting (`vec4(c.rgb * c.a, c.a)`,
-// mirrored by `premultiplyRgba` / `blurPremultipliedSample` in JS) using a
-// manual 4-tap texelFetch filter: hardware LINEAR filtering of straight
-// texels would blend transparent black into rgb ahead of the alpha multiply
-// and leave a dark halo at the half-res block edges. The gaussian /
-// dual-kawase passes then weight premultiplied samples linearly so rgb and
-// alpha stay scaled together, and BACKDROP_COMPOSITE_FRAGMENT consumes the
-// blurred result as premultiplied. Non-backdrop callers of the copy program
-// leave u_premultiply at its GL default 0 and keep the verbatim filtered copy.
+// The premultiplied branch is the GLSL DEFAULT state (u_premultiply == 0,
+// the WebGL-initialized value): it premultiplies EVERY texel BEFORE bilinear
+// weighting (`vec4(c.rgb * c.a, c.a)`, mirrored by `premultiplyRgba` /
+// `blurPremultipliedSample` in JS) using a manual 4-tap texelFetch filter —
+// hardware LINEAR filtering of straight texels would blend transparent
+// black into rgb ahead of the alpha multiply and leave a dark halo at the
+// half-res block edges. runBackdropPass uploads u_premultiply = 0 explicitly
+// so the intent is on record; a dropped upload can never silently fall back
+// to the straight path because the un-uploaded state IS the premultiplied
+// branch. The gaussian / dual-kawase passes then weight premultiplied
+// samples linearly so rgb and alpha stay scaled together, and
+// BACKDROP_COMPOSITE_FRAGMENT consumes the blurred result as premultiplied.
+// Non-backdrop callers of the copy program (filter-exec element-filter blur,
+// whose working texture is already premultiplied AIR content) must opt into
+// the verbatim straight branch explicitly with u_premultiply = 1 — uploading
+// 0 there would double-multiply. createCompositePrograms seeds that opt-in
+// at program creation; see setUniform1iRequired.
 const COPY_FRAGMENT = `#version 300 es
 precision highp float;
 in vec2 v_uv;
 uniform sampler2D u_texture;
 uniform vec4 u_uvRect;
+// M1263 r3: 0 (GL default) = premultiplied fetch (safe default for the
+// backdrop snapshot boundary); 1 = verbatim straight filtered copy.
 uniform int u_premultiply;
 out vec4 outColor;
 vec4 premultiplyAlpha(vec4 c) {
@@ -1027,7 +1036,7 @@ vec4 fetchPremultiplied(ivec2 p, ivec2 hi) {
 }
 void main() {
   vec2 uv = u_uvRect.xy + v_uv * (u_uvRect.zw - u_uvRect.xy);
-  if (u_premultiply == 1) {
+  if (u_premultiply != 1) {
     ivec2 size = textureSize(u_texture, 0);
     ivec2 hi = size - ivec2(1);
     vec2 texel = uv * vec2(size) - 0.5;
@@ -1144,11 +1153,17 @@ uniform vec4 u_radius;
 uniform vec4 u_tintColor;
 uniform float u_opacity;
 // M1263 premultiplied-alpha contract: bg is premultiplied RGBA. The blur
-// chain's copy pass converts the straight snapshot once (u_premultiply), so
-// u_premultiplyBg stays 0; when blur(0) skips the copy pass the composite
-// fetches the raw straight snapshot with the same per-texel premultiplied
-// 4-tap texelFetch bilinear (u_premultiplyBg = 1) before its weights, so the
-// blur(0) path premultiplies before filtering — never after.
+// chain's copy pass converts the straight snapshot once (the copy program's
+// premultiplied default), so the composite consumes it as-is; when blur(0)
+// skips the copy pass the composite fetches the raw straight snapshot with
+// the same per-texel premultiplied 4-tap texelFetch bilinear. The
+// premultiplying fetch is the GLSL DEFAULT state (u_premultiplyBg == 0, the
+// WebGL-initialized value): both backdrop branches (blur(0) straight
+// snapshot, blur>0 already-premultiplied chain output) are therefore safe
+// when the upload is dropped — the un-uploaded state never draws straight.
+// u_premultiplyBg = 1 selects the already-premultiplied consume-as-is path
+// and is only ever seeded by runBackdropPass after its copy pass ran
+// (createCompositePrograms uploads it at program creation).
 uniform int u_premultiplyBg;
 // M769 clip-mask uniforms. u_maskType: 0 = rounded-rect (plain radii),
 // 1 = polygon, 2 = inset (rounded), 3 = circle, 4 = ellipse. All geometry is
@@ -1281,7 +1296,7 @@ void main() {
   vec2 windowUv = vec2((frag.x - u_window.x) / u_window.z, 1.0 - (frag.y - u_window.y) / u_window.w);
   vec2 uv = u_uvRect.xy + clamp(windowUv, 0.0, 1.0) * (u_uvRect.zw - u_uvRect.xy);
   vec4 bg = texture(u_texture, uv);
-  if (u_premultiplyBg == 1) {
+  if (u_premultiplyBg != 1) {
     // blur(0) skipped the copy pass: premultiply each straight texel BEFORE
     // the bilinear weights (4-tap texelFetch fetch, mirroring COPY_FRAGMENT)
     // so translucent edges keep rgb == alpha instead of darkening toward
@@ -1622,6 +1637,34 @@ function createProgram(gl, fragmentSource, vertexSource = FULLSCREEN_VERTEX) {
   return program;
 }
 
+// Seed the non-default program states once at creation so non-backdrop
+// callers that draw the copy program without uploading u_premultiply (the
+// filter-exec element-filter path, whose working texture is already
+// premultiplied) draw the verbatim straight branch they expect, and the
+// composite program starts in its consume-as-is state. These are
+// best-effort here (uniformLoc + uniform1i only); runBackdropPass re-uploads
+// fail-closed whatever branch it needs before drawing, so a wrapper that
+// drops these creation-time uploads is caught there whenever a proof
+// channel exists.
+function seedPremultiplyDefaults(gl, programs) {
+  const seed = (key, name, v) => {
+    if (typeof gl.uniform1i !== 'function' || typeof gl.getUniformLocation !== 'function') return;
+    const loc = gl.getUniformLocation(programs[key], name);
+    if (loc === null || loc === undefined) return;
+    // Uniforms are per-program state: bind the program first (a strict GL
+    // rejects a location that does not belong to the current program), then
+    // restore the caller's program so creation leaves GL state untouched.
+    const prev = typeof gl.getParameter === 'function'
+      ? gl.getParameter(gl.CURRENT_PROGRAM)
+      : undefined;
+    callIf(gl, 'useProgram', programs[key]);
+    gl.uniform1i(loc, v);
+    callIf(gl, 'useProgram', prev === undefined ? null : prev);
+  };
+  seed('copy', 'u_premultiply', 1);
+  seed('composite', 'u_premultiplyBg', 1);
+}
+
 export function createCompositePrograms(gl) {
   if (!gl || typeof gl.createProgram !== 'function' || typeof gl.createShader !== 'function') {
     return null;
@@ -1642,6 +1685,7 @@ export function createCompositePrograms(gl) {
     shadow: createProgram(gl, SHADOW_FRAGMENT),
     locations: new Map(),
   };
+  seedPremultiplyDefaults(gl, programs);
   PROGRAM_CACHE.set(gl, programs);
   return programs;
 }
@@ -1682,18 +1726,38 @@ function setUniform1i(gl, programs, key, name, v) {
   if (loc !== null && loc !== undefined) gl.uniform1i(loc, v);
 }
 
-// Fail-closed variant for the M1263 premultiply switches: the GLSL default 0
-// is the old buggy straight-sample path, so a missing location or a dropped
-// upload must throw instead of silently drawing straight RGBA. The upload
-// must be proven landed before any draw:
-//   1. When the driver exposes getUniform (real WebGL2 always does), the
-//      uploaded value is read back; an undefined or mismatching readback
-//      fails closed.
-//   2. Otherwise (partial wrappers, test doubles) the location is
-//      re-resolved on the program and the recorded uniform state exposed
-//      on the program object must show the uploaded value; an upload
-//      dropped by a no-op uniform1i leaves no such record and fails
-//      closed. A driver exposing neither proof fails closed too.
+// Fail-closed variant for the M1263 premultiply switches (r3 redesign).
+//
+// Reviewer fix direction (a): the premultiplying branch is the GLSL default
+// on both switches (u_premultiply = 0, u_premultiplyBg = 0), so the
+// un-uploaded state is already the safe premultiplied behavior and needs no
+// proof channel. Only NON-default uploads are required uploads and must be
+// proven landed before any draw, because a dropped one would silently
+// change branch semantics:
+//   - the copy program's u_premultiply = 1 straight opt-in, seeded once at
+//     program creation for non-backdrop callers (filter-exec element-filter
+//     blur on already-premultiplied content) — see seedPremultiplyDefaults;
+//   - the composite's u_premultiplyBg = 1 consume-as-is upload after the
+//     blur chain converted the snapshot.
+// Proof channels, in order:
+//   1. gl.getUniform present (real WebGL2 always exposes it): the uploaded
+//      value is read back; an undefined or mismatching readback fails
+//      closed. This is the ONLY channel used when getUniform exists — a
+//      getUniform that returns undefined fails closed by design.
+//   2. Otherwise (partial wrappers, test doubles), fall back to any
+//      recorded uniform state the GL exposes on the program/location
+//      objects — the air-composite mock's `program.uniformValues` Map is
+//      probed first (record missing OR mismatched fails closed), then the
+//      air-assembly mock's flat `state.uniform_<name>` record. The flat
+//      record is recognized only when it demonstrably exists as an own
+//      property (an honest upload recorded it); a wrapper exposing
+//      neither record is accepted — the upload is issued, and if it was
+//      dropped the GLSL-default branch still draws premultiplied, which
+//      is the honest limit of a record-free wrapper (disclosed, not
+//      claimed closed). Demanding a mock-specific Map shape here (the r2
+//      behavior) breaks every honest partial GL that records uploads
+//      differently, e.g. production assembly-path draws through
+//      test/air-assembly/mock-gl.mjs.
 // Diagnostics carry only the expected/observed value, never GL state.
 function setUniform1iRequired(gl, programs, key, name, v) {
   if (!programs) throw new Error(`blur: program '${key}' is unavailable for required uniform ${name}`);
@@ -1713,11 +1777,27 @@ function setUniform1iRequired(gl, programs, key, name, v) {
   if (fresh === null || fresh === undefined) {
     throw new Error(`blur: uniform ${name} upload failed (expected ${v}, read back undefined)`);
   }
-  const recorded = (owner) => (owner && owner.uniformValues instanceof Map && owner.uniformValues.has(name)
+  const fromMap = (owner) => (owner && owner.uniformValues instanceof Map && owner.uniformValues.has(name)
     ? owner.uniformValues.get(name)
     : undefined);
-  if (recorded(program) !== v && recorded(loc && loc.program) !== v) {
-    throw new Error(`blur: uniform ${name} upload failed (expected ${v}, read back undefined)`);
+  const mapValue = fromMap(program) !== undefined ? fromMap(program) : fromMap(loc && loc.program);
+  if (mapValue !== undefined) {
+    if (mapValue !== v) {
+      throw new Error(`blur: uniform ${name} upload failed (expected ${v}, read back ${String(mapValue)})`);
+    }
+    return;
+  }
+  // Flat-record fallback (air-assembly mock shape): recognized only when an
+  // own `uniform_<name>` property exists on the GL state holder. A wrapper
+  // exposing no record at all accepts the upload — the GLSL default branch
+  // covers a dropped upload (see header).
+  const stateHolder = gl.__backdropState || (loc && loc.state) || null;
+  const flatKey = `uniform_${name}`;
+  if (stateHolder && Object.prototype.hasOwnProperty.call(stateHolder, flatKey)) {
+    const flatValue = stateHolder[flatKey];
+    if (flatValue !== v) {
+      throw new Error(`blur: uniform ${name} upload failed (expected ${v}, read back ${String(flatValue)})`);
+    }
   }
 }
 
@@ -1880,19 +1960,25 @@ function drawQuad(gl, state, count = 4) {
  *   The default framebuffer composites over the full saved viewport with page-coordinate
  *   `u_quadRect = [0, 0, viewport.width, viewport.height]`.
  * - Premultiplied-alpha contract (M1263): the snapshot / `sourceTexture` holds straight
- *   (unpremultiplied) RGBA. When the blur chain runs, its `copy` pass uploads `u_premultiply = 1`
- *   (COPY_FRAGMENT converts each texel once with `vec4(c.rgb * c.a, c.a)`) so the gaussian /
- *   dual-kawase weighted sums operate on premultiplied samples and the composite consumes
- *   premultiplied bg (`u_premultiplyBg = 0`). With `blurPx = 0` no copy pass runs, so the
- *   composite fetches the raw straight snapshot with the same per-texel premultiplied
- *   4-tap texelFetch bilinear (`u_premultiplyBg = 1`) before its weights — never a
+ *   (unpremultiplied) RGBA. The premultiplying branch is the GLSL DEFAULT on both switches
+ *   (`u_premultiply = 0`, `u_premultiplyBg = 0` — the WebGL-initialized values), so a dropped
+ *   upload can never draw the straight-sample path. When the blur chain runs, its `copy` pass
+ *   uploads `u_premultiply = 0` explicitly (COPY_FRAGMENT converts each texel once with
+ *   `vec4(c.rgb * c.a, c.a)`) so the gaussian / dual-kawase weighted sums operate on
+ *   premultiplied samples; the composite then uploads `u_premultiplyBg = 1` (consume-as-is)
+ *   for the already-premultiplied chain output. With `blurPx = 0` no copy pass runs, so the
+ *   composite uploads `u_premultiplyBg = 0` and fetches the raw straight snapshot with the same
+ *   per-texel premultiplied 4-tap texelFetch bilinear before its weights — never a
  *   post-filter multiply of the hardware-filtered straight sample.
  *   `result.premultipliedAlpha` is per-call provenance: false when nothing ran
  *   (empty region), true once the copy pass or the blur(0) composite conversion
  *   executed; `result.bgPremultipliedByComposite` reports which branch converted
- *   the snapshot. The `u_premultiply` / `u_premultiplyBg` uploads are fail-closed
- *   (required setter): a missing location or a dropped upload throws instead of
- *   silently falling back to the GL default 0 (straight sample).
+ *   the snapshot. Only the NON-default uploads are fail-closed (required setter with
+ *   getUniform-proven readback): the straight copy opt-in seeded at program creation
+ *   and the composite consume-as-is upload. A required setter throws on a missing
+ *   location or an unproven/mismatched upload before the draw; the default-branch
+ *   uploads ride on the GLSL default itself, so honest GLs without a proof channel
+ *   (no `getUniform`, no recorded uniform state) still draw correctly.
  */
 export function runBackdropPass(options = {}) {
   const {
@@ -2048,7 +2134,14 @@ export function runBackdropPass(options = {}) {
       }
       if (uniforms.offset !== undefined) setUniform1f(gl, programs, programKey, 'u_offset', uniforms.offset);
       if (uniforms.premultiply !== undefined) {
-        setUniform1iRequired(gl, programs, programKey, 'u_premultiply', uniforms.premultiply);
+        // 0 is the GLSL-default premultiplied branch (backdrop copy): safe
+        // even if dropped. 1 (verbatim straight, non-backdrop callers) is
+        // non-default and must be proven landed before the draw.
+        if (uniforms.premultiply === 1) {
+          setUniform1iRequired(gl, programs, programKey, 'u_premultiply', 1);
+        } else {
+          setUniform1i(gl, programs, programKey, 'u_premultiply', uniforms.premultiply);
+        }
       }
       if (uniforms.weights) {
         setUniform1fv(gl, programs, programKey, 'u_weights', uniforms.weights);
@@ -2196,7 +2289,7 @@ export function runBackdropPass(options = {}) {
       if (step.kind === 'copy') {
         programKey = 'copy';
         // M1263: convert the straight snapshot / sourceTexture to premultiplied RGBA once.
-        uniforms.premultiply = 1;
+        uniforms.premultiply = 0;
       } else if (step.kind === 'gaussianH' || step.kind === 'gaussianV') {
         const sigma = plan.blurPx / 2;
         const radiusCap = Math.min(MAX_GAUSSIAN_KERNEL_RADIUS, Math.ceil(sigma * 3));
@@ -2315,10 +2408,16 @@ export function runBackdropPass(options = {}) {
     setUniform4f(gl, programs, 'composite', 'u_radius', plan.radii);
     setUniform4f(gl, programs, 'composite', 'u_tintColor', result.tintColor);
     setUniform1f(gl, programs, 'composite', 'u_opacity', opacity);
-    // M1263: blurred chain output is premultiplied; blur(0) skips the copy pass
-    // so the composite fetches the raw straight snapshot per-texel premultiplied
-    // instead. Fail closed if either upload is dropped (GL default 0 = straight).
-    setUniform1iRequired(gl, programs, 'composite', 'u_premultiplyBg', chainPremultiplied ? 0 : 1);
+    // M1263: blurred chain output is premultiplied (consume-as-is upload);
+    // blur(0) skips the copy pass so the composite premultiplies each straight
+    // texel itself (the u_premultiplyBg = 0 GLSL default). Only the
+    // non-default consume-as-is upload is fail-closed; the default-branch
+    // upload is safe even if dropped (see setUniform1iRequired).
+    if (chainPremultiplied) {
+      setUniform1iRequired(gl, programs, 'composite', 'u_premultiplyBg', 1);
+    } else {
+      setUniform1i(gl, programs, 'composite', 'u_premultiplyBg', 0);
+    }
     result.bgPremultipliedByComposite = !chainPremultiplied;
     result.premultipliedAlpha = true;
     // M769 clip-mask uniforms (rounded-rect default: type 0 + zeroed data keeps
