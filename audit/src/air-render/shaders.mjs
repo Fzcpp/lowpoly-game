@@ -12,7 +12,14 @@
  *   outer/inset shadow 模式下为阴影颜色；渐变颜色与 alpha 完全来自 gradTable stops。
  * - aParams (loc 6)：契约固定 [kind, texOrAtlasPage, auxHandle, flags]。
  * - aExtra (loc 7)：按模式复用（见 EXTRA_SLOTS）：
- *     BOX 普通：[borderWidth, 0, 0, 0]
+ *     BOX 普通：[borderWidth, 0, 0, 0]。M996 非均匀逐边边框
+ *       （border-top:1px、其余 0 等）不在 shader 内展开：打包层
+ *       （batch.mjs expandPerSideBorderSpecs）在写入前把逐边宽度分解为
+ *       去描边填充副本（宽度 0）+ 每条非零边一条纯填充条带 BOX 实例，
+ *       条带 aColor 直接取 borderColor、aExtra[0] = 0（borderWidth = 0，
+ *       走下方 combineFillAndBorder 的纯填充早退分支，不开四边 ring，
+ *       避免条带厚度等于环宽时内 SDF 塌缩到条带中线），四角互不重叠
+ *       从而无 alpha 双混合。匀边走旧单实例快速路径，步长与槽位不变。
  *     OUTER_SHADOW / INSET_SHADOW（由 flags 位触发，kind 通常取 BOX）：
  *       [blur, spread, offsetX, offsetY]（单位均为 CSS px；阴影色取 aColor）
  *     LINEAR_GRAD：[angleDeg, stopBase, stopCount, borderWidth]
