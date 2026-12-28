@@ -322,3 +322,24 @@ test('M1464 converged sources stay browser/wx safe (zero node: imports)', () => 
     assert.ok(!text.includes('\r\n'), `${rel} must use LF line endings`);
   }
 });
+
+test('M1464 converged sources do NOT import D1 legacy field-mapper', () => {
+  const banned = 'field' + '-mapper';
+  for (const rel of ['../../src/transition/color-tween.mjs', '../../src/air-canvas-host/canvas-backend.mjs']) {
+    const text = readFileSync(fileURLToPath(new URL(rel, import.meta.url)), 'utf8');
+    const importSpecs = [...text.matchAll(/from\s+['"]([^'"]+)['"]/g)].map((m) => m[1]);
+    assert.ok(
+      importSpecs.every((spec) => !spec.includes(banned)),
+      `${rel} must not import ${banned} (D1 legacy, scheduled for deletion): got ${importSpecs.join(', ')}`,
+    );
+    assert.ok(!/import\s*\(\s*['"][^'"]*field-mapper/.test(text), `${rel} must not dynamically import ${banned}`);
+  }
+  // The local 148-entry table must stay behavior-identical without the alias:
+  // spot-check known CSS named hex values end-to-end through the parser.
+  assert.equal(Object.keys(NAMED_COLORS).length, 148);
+  assert.deepEqual(NAMED_COLORS.aliceblue, '#f0f8ff');
+  assert.deepEqual(NAMED_COLORS.rebeccapurple, '#663399');
+  assert.deepEqual(NAMED_COLORS.darkslategrey, '#2f4f4f');
+  assert.deepEqual(parseCssColor('aliceblue'), [0xf0 / 255, 0xf8 / 255, 0xff / 255, 1]);
+  assert.deepEqual(parseCssColor('transparent'), [0, 0, 0, 0]);
+});
