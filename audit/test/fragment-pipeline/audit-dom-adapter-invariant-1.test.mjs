@@ -93,6 +93,32 @@ test('serialize: a literal closing tag inside raw text cannot terminate the elem
   assert.ok(reparsed[0].children[0].text.includes('<b>evil</b>'), 'no markup breakout on reparse');
 });
 
+test('serialize: a literal closing tag inside textarea/title text cannot break out (RCDATA)', () => {
+  for (const [tag, evil] of [
+    ['textarea', 'x</textarea><b>evil</b>y'],
+    ['title', 'x</TITLE><b>evil</b>y'],
+    ['textarea', 'x</textarea ><b>evil</b>y'],
+    ['title', 'x</title/><b>evil</b>y'],
+  ]) {
+    const adapter = createDomAdapter();
+    const root = adapter.createElement('div');
+    adapter.setInnerHTML(root, `<${tag}>seed</${tag}>`);
+    const el = root._children[0];
+    adapter.setText(el._children[0], evil);
+    const serialized = adapter.serialize(root);
+    assert.equal((serialized.match(/<b>/g) || []).length, 1, serialized);
+    assert.equal((serialized.match(/<\/b>/g) || []).length, 1, serialized);
+    assert.ok(!serialized.includes(`</${tag}><b>`), `inner closer must not stay literal; got ${serialized}`);
+    assert.ok(serialized.includes('&lt;/'), `inner closer must be entity-escaped; got ${serialized}`);
+    // Reparse must keep a single <tag> element whose text is exactly the injected
+    // string: RCDATA entity-decoding recovers it losslessly, with no <b> breakout.
+    const reparsed = normalizedParseChildren(serialized);
+    assert.equal(reparsed.length, 1, serialized);
+    assert.equal(reparsed[0].tag, tag);
+    assert.deepEqual(reparsed[0].children, [{ type: 'text', text: evil }]);
+  }
+});
+
 test('serialize: ordinary text still escapes & < > and \r as entities (no over-broadening)', () => {
   const adapter = createDomAdapter();
   const root = adapter.createElement('div');

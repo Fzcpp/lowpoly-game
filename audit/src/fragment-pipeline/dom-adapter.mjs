@@ -70,6 +70,12 @@ function escapeRawText(value, tag) {
   if (tag === 'style' || tag === 'script') {
     return s.replace(new RegExp('</' + tag, 'gi'), '</\\' + tag);
   }
+  if (tag === 'textarea' || tag === 'title') {
+    // RCDATA: '<' stays literal except the matching end tag, and this parser
+    // entity-decodes these two tags, so entity-escape the matching closer —
+    // reparse then recovers the literal text losslessly without breaking out.
+    return s.replace(new RegExp('</(' + tag + ')', 'gi'), '&lt;/$1');
+  }
   return s;
 }
 
