@@ -522,13 +522,76 @@ function overlapCellSize(boxes) {
   return max > 0 ? max : 1;
 }
 
-function overlapFlags(a, b, options) {
-  if (a.owner !== undefined && b.owner !== undefined && a.owner === b.owner) return false;
-  if (isAncestorPair(a, b, options.parentMap)) return false;
+function overlapRatio(a, b, options) {
   const area = intersectionArea(a.rect, b.rect);
-  if (!(area > 0)) return false;
+  if (!(area > 0)) return 0;
   const ratio = area / Math.min(a.rect.w * a.rect.h, b.rect.w * b.rect.h);
-  return ratio > options.overlapRatioThreshold ? ratio : false;
+  return ratio > options.overlapRatioThreshold ? ratio : 0;
+}
+
+// Candidate pair stream for the overlap scan. Same-owner pairs can never
+// flag (owner guard), so when a cell holds >=2 boxes of one owner and no
+// foreign owner, the intra-owner pairs are collapsed to a single
+// representative pair per owner per cell: it still flows through
+// overlapRatio/emit, but the quadratic remainder is never enumerated.
+// Pairs against foreign owners stream normally.
+function* overlapCandidatePairs(visible, options) {
+  const cellSize = overlapCellSize(visible);
+  const grid = new Map();
+  for (let idx = 0; idx < visible.length; idx++) {
+    const box = visible[idx];
+    const cx0 = Math.floor(box.rect.x / cellSize);
+    const cy0 = Math.floor(box.rect.y / cellSize);
+    const cx1 = Math.floor((box.rect.x + box.rect.w) / cellSize);
+    const cy1 = Math.floor((box.rect.y + box.rect.h) / cellSize);
+    for (let cx = cx0; cx <= cx1; cx++) {
+      for (let cy = cy0; cy <= cy1; cy++) {
+        const key = `${cx},${cy}`;
+        const cell = grid.get(key);
+        if (cell) cell.push(idx);
+        else grid.set(key, [idx]);
+      }
+    }
+  }
+  const seen = new Set();
+  const n = visible.length;
+  const yieldPair = function* (cellA, cellB) {
+    const i = cellA < cellB ? cellA : cellB;
+    const j = cellA < cellB ? cellB : cellA;
+    const key = i * n + j;
+    if (seen.has(key)) return;
+    seen.add(key);
+    yield [i, j];
+  };
+  for (const cell of grid.values()) {
+    if (cell.length < 2) continue;
+    const byOwner = new Map();
+    for (const idx of cell) {
+      const owner = visible[idx].owner;
+      const group = byOwner.get(owner);
+      if (group) group.push(idx);
+      else byOwner.set(owner, [idx]);
+    }
+    if (byOwner.size === 1) {
+      // Single-owner cell: no pair here can flag (the scan skips ancestor
+      // pairs, which single-owner pairs always are). Yield one
+      // representative pair through the normal path, skip the rest.
+      yield* yieldPair(cell[0], cell[1]);
+      continue;
+    }
+    for (const [owner, group] of byOwner) {
+      if (group.length < 2 || owner === undefined) continue;
+      // One representative intra-owner pair per owner per cell; the scan
+      // skips it as an ancestor pair, the remainder are never enumerated.
+      yield* yieldPair(group[0], group[1]);
+    }
+    for (let a = 0; a < cell.length; a++) {
+      for (let b = a + 1; b < cell.length; b++) {
+        if (visible[cell[a]].owner === visible[cell[b]].owner && visible[cell[a]].owner !== undefined) continue;
+        yield* yieldPair(cell[a], cell[b]);
+      }
+    }
+  }
 }
 
 function scanTextOverlap(boxes, options, anomalies) {
@@ -536,11 +599,13 @@ function scanTextOverlap(boxes, options, anomalies) {
   if (visible.length < 2) return;
   let emitted = 0;
   let truncated = false;
-  for (const [i, j] of bucketPairs(visible, overlapCellSize(visible))) {
+  for (const pair of overlapCandidatePairs(visible, options)) {
+    const [i, j] = pair;
     const a = visible[i];
     const b = visible[j];
-    const ratio = overlapFlags(a, b, options);
-    if (ratio === false) continue;
+    if (isAncestorPair(a, b, options.parentMap)) continue;
+    const ratio = overlapRatio(a, b, options);
+    if (!(ratio > 0)) continue;
     if (emitted >= options.maxAnomaliesPerCode) {
       // Reaching the cap alone does not prove more flaggable pairs exist;
       // only this confirming pair justifies the truncated marker.
@@ -662,7 +727,7 @@ function scanDuplicateText(boxes, textRuns, options, anomalies, itemCount = 0) {
       mergedIndices.sort((x, y) => x - y);
       anomalies.push({
         code: ANOMALY_CODES.DUPLICATE_TEXT,
-        detail: `text ${JSON.stringify(normalized)} painted ${mergedCount} times at overlapping positions`,
+        detail: `text ${JSON.stringify(normalized)} painted ${mergedCount} times in overlapping groups`,
         indices: mergedIndices,
       });
       continue;

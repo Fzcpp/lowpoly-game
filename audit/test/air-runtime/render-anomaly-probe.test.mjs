@@ -364,6 +364,32 @@ test('same-owner storm with distinct texts stays fast and clean', () => {
   assert.ok(elapsed < 5000, `same-owner storm scan took ${elapsed}ms`);
 });
 
+test('3000 same-owner distinct-text mutually-overlapping boxes stay fast and clean', () => {
+  // Review residual: every candidate pair is same-owner, so none can flag,
+  // yet the pre-fix scan still enumerated ~4.5M pairs (4.3s measured).
+  const items = [];
+  for (let n = 0; n < 3000; n++) {
+    items.push(glyphItem({ nodeId: 42, text: `t${n}`, rect: [10, 10, 20, 16] }));
+  }
+  const t0 = Date.now();
+  const result = scanRenderPlanAnomalies(planOf(items));
+  const elapsed = Date.now() - t0;
+  assert.equal(result.ok, true, JSON.stringify(result.anomalies.slice(0, 3)));
+  assert.ok(elapsed < 2000, `same-owner 3000-box scan took ${elapsed}ms`);
+});
+
+test('disjoint duplicate clusters consolidated anomaly uses group wording', () => {
+  const items = [];
+  for (let n = 0; n < 3; n++) items.push(boxItem({ nodeId: 50 + n, rect: [10, 10, 60, 16], text: '当前卡组' }));
+  for (let n = 0; n < 3; n++) items.push(boxItem({ nodeId: 60 + n, rect: [10, 200, 60, 16], text: '当前卡组' }));
+  const result = scanRenderPlanAnomalies(planOf(items));
+  const dups = findByCode(result, 'DUPLICATE_TEXT');
+  assert.equal(dups.length, 1, JSON.stringify(result.anomalies));
+  assert.deepEqual([...dups[0].indices].sort((a, b) => a - b), [0, 1, 2, 3, 4, 5]);
+  assert.match(dups[0].detail, /overlapping groups/);
+  assert.doesNotMatch(dups[0].detail, /at overlapping positions/);
+});
+
 test('alpha-hidden duplicate storm stays bounded via union-find', () => {
   const items = [];
   for (let n = 0; n < 600; n++) {
