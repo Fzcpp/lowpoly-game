@@ -4906,6 +4906,240 @@ function restoreTableUnpackState(gl, saved) {
   }
 }
 
+// M1462: draw-time bind-once discipline for the grad/clip RGBA32F data
+// textures. AIR shares its WebGL2 context with Three.js game passes, so
+// external code can rebind units between passes; a pass-scoped cache is safe
+// only until a public boundary. beginTableDrawPass marks both table units
+// dirty (unverified); inside the pass bindTableDrawTexture binds each unit
+// only when its texture changes, never per batch. Every public boundary
+// (begin/end pass, explicit invalidation, or an upload helper borrowing a
+// table unit) drops or dirties the cache so the next draw re-establishes the
+// table explicitly — no gl.getParameter polling per draw.
+const tableDrawStates = new WeakMap();
+
+function tableDrawSlotOf(unit) {
+  if (unit === TEXTURE_UNIT_GRAD) return 0;
+  if (unit === TEXTURE_UNIT_CLIP) return 1;
+  return -1;
+}
+
+function tableDrawStateFor(gl) {
+  let state = tableDrawStates.get(gl);
+  if (!state) {
+    state = {
+      epoch: 0,
+      boundGrad: null,
+      boundClip: null,
+      dirtyGrad: true,
+      dirtyClip: true,
+      stats: {
+        passes: 0,
+        gradBinds: 0,
+        clipBinds: 0,
+        skippedBinds: 0,
+        invalidations: 0,
+        uploadInvalidations: 0,
+      },
+    };
+    tableDrawStates.set(gl, state);
+  }
+  return state;
+}
+
+function markTableDrawUnitDirty(gl, unit, fromUpload) {
+  const state = tableDrawStates.get(gl);
+  if (!state) return;
+  const slot = tableDrawSlotOf(unit);
+  if (slot === 0) {
+    state.dirtyGrad = true;
+    state.boundGrad = null;
+  } else if (slot === 1) {
+    state.dirtyClip = true;
+    state.boundClip = null;
+  } else {
+    return;
+  }
+  if (fromUpload) state.stats.uploadInvalidations += 1;
+  else state.stats.invalidations += 1;
+}
+
+export function beginTableDrawPass(gl) {
+  if (!gl || (typeof gl !== 'object' && typeof gl !== 'function')) {
+    throw new TypeError('beginTableDrawPass: a WebGL2 context is required');
+  }
+  const state = tableDrawStateFor(gl);
+  state.epoch += 1;
+  state.boundGrad = null;
+  state.boundClip = null;
+  state.dirtyGrad = true;
+  state.dirtyClip = true;
+  state.stats.passes += 1;
+  return state.epoch;
+}
+
+export function endTableDrawPass(gl) {
+  const state = tableDrawStates.get(gl);
+  if (!state) return;
+  state.epoch += 1;
+  state.boundGrad = null;
+  state.boundClip = null;
+  state.dirtyGrad = true;
+  state.dirtyClip = true;
+}
+
+export function invalidateTableDrawBindings(gl, unit) {
+  if (!gl || typeof gl !== 'object') return;
+  const state = tableDrawStates.get(gl);
+  if (!state) return;
+  // Dirty units keep the current pass epoch: after the first explicit rebind
+  // the same pass token resumes bind-once instead of rebinding every batch.
+  if (unit === undefined || unit === null) {
+    state.boundGrad = null;
+    state.boundClip = null;
+    state.dirtyGrad = true;
+    state.dirtyClip = true;
+    state.stats.invalidations += 1;
+    return;
+  }
+  markTableDrawUnitDirty(gl, unit, false);
+}
+
+export function bindTableDrawTexture(gl, unit, texture, passToken) {
+  if (!gl || typeof gl.bindTexture !== 'function') return false;
+  const slot = tableDrawSlotOf(unit);
+  if (slot < 0) throw new RangeError(`bindTableDrawTexture: unsupported table unit ${String(unit)}`);
+  if (texture === undefined || texture === null) return false;
+  const state = tableDrawStateFor(gl);
+  const samePass = typeof passToken === 'number' && passToken > 0 && passToken === state.epoch;
+  if (!samePass) {
+    // Public entry boundary or stale pass token: physical units may have been
+    // rebound externally, so the cached binding cannot be trusted.
+    if (slot === 0) {
+      state.dirtyGrad = true;
+      state.boundGrad = null;
+    } else {
+      state.dirtyClip = true;
+      state.boundClip = null;
+    }
+  }
+  const dirty = slot === 0 ? state.dirtyGrad : state.dirtyClip;
+  const bound = slot === 0 ? state.boundGrad : state.boundClip;
+  if (!dirty && bound === texture) {
+    state.stats.skippedBinds += 1;
+    return false;
+  }
+  const texture0Enum = gl.TEXTURE0 !== undefined ? gl.TEXTURE0 : 0x84c0;
+  if (typeof gl.activeTexture === 'function') gl.activeTexture(texture0Enum + unit);
+  gl.bindTexture(gl.TEXTURE_2D, texture);
+  if (slot === 0) {
+    state.dirtyGrad = false;
+    state.boundGrad = texture;
+    state.stats.gradBinds += 1;
+  } else {
+    state.dirtyClip = false;
+    state.boundClip = texture;
+    state.stats.clipBinds += 1;
+  }
+  return true;
+}
+
+export function bindDrawTableTextures(gl, tables = {}, passToken) {
+  const opts = tables && typeof tables === 'object' ? tables : {};
+  const grad = opts.grad !== undefined ? opts.grad : opts.gradTexture;
+  const clip = opts.clip !== undefined ? opts.clip : opts.clipTexture;
+  const wantGrad = opts.needGrad !== false && grad !== undefined && grad !== null;
+  const wantClip = opts.needClip !== false && clip !== undefined && clip !== null;
+  const gradBound = wantGrad ? bindTableDrawTexture(gl, TEXTURE_UNIT_GRAD, grad, passToken) : false;
+  const clipBound = wantClip ? bindTableDrawTexture(gl, TEXTURE_UNIT_CLIP, clip, passToken) : false;
+  return { gradBound, clipBound };
+}
+
+export function getTableDrawBindings(gl) {
+  const state = tableDrawStates.get(gl);
+  if (!state) {
+    return {
+      passEpoch: 0,
+      grad: { bound: null, dirty: true },
+      clip: { bound: null, dirty: true },
+      stats: {
+        passes: 0,
+        gradBinds: 0,
+        clipBinds: 0,
+        skippedBinds: 0,
+        invalidations: 0,
+        uploadInvalidations: 0,
+      },
+    };
+  }
+  return {
+    passEpoch: state.epoch,
+    grad: { bound: state.boundGrad, dirty: state.dirtyGrad },
+    clip: { bound: state.boundClip, dirty: state.dirtyClip },
+    stats: { ...state.stats },
+  };
+}
+
+function queryTableActiveTexture(gl) {
+  if (!gl || typeof gl.getParameter !== 'function') return undefined;
+  try {
+    return gl.getParameter(gl.ACTIVE_TEXTURE !== undefined ? gl.ACTIVE_TEXTURE : 0x84e0);
+  } catch (_e) {
+    return undefined;
+  }
+}
+
+function queryTableTextureBinding(gl) {
+  if (!gl || typeof gl.getParameter !== 'function') return undefined;
+  try {
+    return gl.getParameter(gl.TEXTURE_BINDING_2D !== undefined ? gl.TEXTURE_BINDING_2D : 0x8069);
+  } catch (_e) {
+    return undefined;
+  }
+}
+
+// M1462 upload-side borrow/restore: switch ACTIVE_TEXTURE only when it is not
+// already the table unit (restore once at the end), and release the borrowed
+// unit without rebinding a texture it already holds or one this call deleted.
+function borrowTableUnit(gl, unit) {
+  const texture0Enum = gl.TEXTURE0 !== undefined ? gl.TEXTURE0 : 0x84c0;
+  const targetUnit = texture0Enum + unit;
+  const prevActive = queryTableActiveTexture(gl);
+  let activeSwitched = false;
+  if (prevActive !== targetUnit && typeof gl.activeTexture === 'function') {
+    try {
+      gl.activeTexture(targetUnit);
+      activeSwitched = true;
+    } catch (_e) { /* best-effort: remain on the current unit */ }
+  }
+  const prevBinding = queryTableTextureBinding(gl);
+  return { texture0Enum, prevActive, activeSwitched, prevBinding };
+}
+
+function releaseTableUnit(gl, borrowed, unit, stateTexture, deletedTexture) {
+  const { texture0Enum, prevActive, activeSwitched, prevBinding } = borrowed;
+  // A non-empty borrowed binding is a foreign texture (host icon / shadow
+  // map): put it back exactly. An empty unit keeps the table texture bound
+  // (M788/M1415 empty-unit semantics). M1415: never restore a binding this
+  // call just deleted (height / capacity recreation saved the old table
+  // texture as prevBinding) and never rebind the texture still on the unit.
+  // M1462: any cached draw-time table binding is invalidated so the next
+  // draw re-establishes it explicitly.
+  if (typeof gl.bindTexture === 'function'
+    && prevBinding !== undefined && prevBinding !== null
+    && prevBinding !== deletedTexture
+    && prevBinding !== stateTexture) {
+    try {
+      gl.bindTexture(gl.TEXTURE_2D, prevBinding);
+    } catch (_e) { /* best-effort restore */ }
+  }
+  if (activeSwitched && typeof gl.activeTexture === 'function') {
+    try {
+      gl.activeTexture(prevActive !== undefined && prevActive !== null ? prevActive : texture0Enum);
+    } catch (_e) { /* best-effort restore */ }
+  }
+  markTableDrawUnitDirty(gl, unit, true);
+}
+
 export function ensureClipTableGLTexture(gl, table, state) {
   const norm = normalizeClipTableInput(table);
   if (!norm) return { texture: null, uploaded: false, uploadBytes: 0, width: 0, height: 0 };
@@ -4923,43 +5157,53 @@ export function ensureClipTableGLTexture(gl, table, state) {
   const capacityRows = Math.max(norm.height, Math.floor(norm.data.length / Math.max(1, norm.width * 4)));
   const allocH = nextPowerOfTwo(Math.max(1, capacityRows));
   let needNewTexture = !state.texture || state.allocatedWidth !== allocW || state.allocatedHeight !== allocH;
+  const needUpload = needNewTexture
+    || norm.version === undefined
+    || state.uploadedVersion !== norm.version
+    || state.uploadedData !== norm.data
+    || state.uploadedWidth !== norm.width
+    || state.uploadedHeight !== norm.height;
+
+  // M1462: a current allocation with the uploaded signature already in place
+  // needs no GL traffic at all — no unit borrow, no getParameter round-trip,
+  // no redundant bindTexture/restore on the table unit.
+  if (!needNewTexture && !needUpload) {
+    return { texture: state.texture, uploaded: false, uploadBytes: 0, width: norm.width, height: norm.height };
+  }
 
   // M1312: borrow TEXTURE_UNIT_CLIP only for the upload. A foreign
   // ACTIVE_TEXTURE (e.g. Three's cached active unit) and whatever the
   // borrowed unit held must be back exactly as found — restoring only
   // ACTIVE_TEXTURE would still strand the table texture on the unit.
-  const texture0Enum = gl.TEXTURE0 !== undefined ? gl.TEXTURE0 : 0x84c0;
-  let prevActive;
-  let prevBinding;
-  let switched = false;
-  try {
-    prevActive = typeof gl.getParameter === 'function'
-      ? gl.getParameter(gl.ACTIVE_TEXTURE !== undefined ? gl.ACTIVE_TEXTURE : 0x84e0)
-      : undefined;
-  } catch (_) {
-    prevActive = undefined;
-  }
-  try {
-    gl.activeTexture(texture0Enum + TEXTURE_UNIT_CLIP);
-    switched = true;
-    prevBinding = typeof gl.getParameter === 'function'
-      ? gl.getParameter(gl.TEXTURE_BINDING_2D !== undefined ? gl.TEXTURE_BINDING_2D : 0x8069)
-      : undefined;
-  } catch (_) {
-    prevBinding = undefined;
-  }
+  // M1462: switch only when needed, bind only when the table is not already
+  // on the borrowed unit, and restore once in releaseTableUnit.
+  const borrowed = borrowTableUnit(gl, TEXTURE_UNIT_CLIP);
 
   let deletedTexture = null;
   let unpackSaved = [];
+  let uploadBytes = 0;
   try {
     unpackSaved = pinTableUnpackState(gl);
     if (needNewTexture) {
-      if (state.texture && typeof gl.deleteTexture === 'function') {
-        gl.deleteTexture(state.texture);
-        deletedTexture = state.texture;
+      const previous = state.texture;
+      if (previous && typeof gl.deleteTexture === 'function') {
+        gl.deleteTexture(previous);
+        deletedTexture = previous;
       }
-      state.texture = gl.createTexture();
-      gl.bindTexture(gl.TEXTURE_2D, state.texture);
+      // Drop the old handle and upload signature before allocating the
+      // replacement: a throwing createTexture/texStorage2D/texSubImage2D
+      // must leave a retryable state (never a stale handle or a signature
+      // that would skip re-uploading).
+      state.texture = null;
+      state.allocatedWidth = 0;
+      state.allocatedHeight = 0;
+      state.uploadedVersion = undefined;
+      state.uploadedData = null;
+      state.uploadedWidth = 0;
+      state.uploadedHeight = 0;
+      const created = gl.createTexture();
+      state.texture = created;
+      gl.bindTexture(gl.TEXTURE_2D, created);
       gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA32F, allocW, allocH);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
@@ -4967,25 +5211,12 @@ export function ensureClipTableGLTexture(gl, table, state) {
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
       state.allocatedWidth = allocW;
       state.allocatedHeight = allocH;
-      // Fresh immutable storage has no rows yet: invalidate the uploaded
-      // signature so the upload below always runs (and a failed upload
-      // retries instead of trusting the deleted texture's signature).
-      state.uploadedVersion = undefined;
-      state.uploadedData = null;
-      state.uploadedWidth = 0;
-      state.uploadedHeight = 0;
-    } else {
+    } else if (borrowed.prevBinding !== state.texture) {
+      // Already bound on the borrowed unit: texSubImage2D refreshes it in
+      // place without a redundant bindTexture.
       gl.bindTexture(gl.TEXTURE_2D, state.texture);
     }
 
-    const needUpload = needNewTexture
-      || norm.version === undefined
-      || state.uploadedVersion !== norm.version
-      || state.uploadedData !== norm.data
-      || state.uploadedWidth !== norm.width
-      || state.uploadedHeight !== norm.height;
-
-    let uploadBytes = 0;
     if (needUpload) {
       gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, norm.width, norm.height, gl.RGBA, gl.FLOAT, norm.data);
       uploadBytes = norm.width * norm.height * 4 * FLOAT_BYTES;
@@ -5003,26 +5234,11 @@ export function ensureClipTableGLTexture(gl, table, state) {
       height: norm.height,
     };
   } finally {
-    // A non-empty borrowed binding is a foreign texture (host icon /
-    // shadow map): put it back exactly. An empty unit stays bound to
-    // the table texture — renderer's _gradTextureFor/_clipTextureFor
-    // record the table as already-bound in their frame cache right
-    // after this call and _bind*Texture then skips its bind, so
-    // leaving it bound keeps that cache truthful.
-    // M1415: never restore a binding this call just deleted (height /
-    // capacity recreation saved the old table texture as prevBinding):
-    // leave the NEW table texture bound and let the renderer re-sync its
-    // frame cache instead of rebinding a deleted texture.
-    if (switched && prevBinding !== undefined && prevBinding !== null && prevBinding !== deletedTexture) {
-      try {
-        gl.bindTexture(gl.TEXTURE_2D, prevBinding);
-      } catch (_) { /* best-effort restore */ }
-    }
-    if (typeof gl.activeTexture === 'function') {
-      try {
-        gl.activeTexture(prevActive !== undefined && prevActive !== null ? prevActive : texture0Enum);
-      } catch (_) { /* best-effort restore */ }
-    }
+    // M1312/M1415/M1462: restore the borrowed unit exactly (foreign binding
+    // back, empty unit stays on the table, never rebinding a deleted handle),
+    // restore ACTIVE_TEXTURE only when switched, and invalidate the draw-time
+    // binding cache for this unit.
+    releaseTableUnit(gl, borrowed, TEXTURE_UNIT_CLIP, state.texture, deletedTexture);
     restoreTableUnpackState(gl, unpackSaved);
   }
 }
@@ -5037,42 +5253,50 @@ export function ensureGradientTableGLTexture(gl, table, state) {
   const allocW = nextPowerOfTwo(Math.max(2, norm.width));
   const allocH = nextPowerOfTwo(Math.max(1, norm.height));
   let needNewTexture = !state.texture || state.allocatedWidth !== allocW || state.allocatedHeight !== allocH;
+  const needUpload = needNewTexture
+    || norm.version === undefined
+    || state.uploadedVersion !== norm.version
+    || state.uploadedData !== norm.data
+    || state.uploadedWidth !== norm.width
+    || state.uploadedHeight !== norm.height;
+
+  // M1462: already allocated and uploaded — skip the unit borrow entirely
+  // (no getParameter/bind/restore traffic on the grad unit).
+  if (!needNewTexture && !needUpload) {
+    return { texture: state.texture, uploaded: false, uploadBytes: 0, width: norm.width, height: norm.height };
+  }
 
   // M1312: borrow TEXTURE_UNIT_GRAD only for the upload (see
   // ensureClipTableGLTexture): restore the borrowed unit's binding and
-  // ACTIVE_TEXTURE exactly, even when the upload throws.
-  const texture0Enum = gl.TEXTURE0 !== undefined ? gl.TEXTURE0 : 0x84c0;
-  let prevActive;
-  let prevBinding;
-  let switched = false;
-  try {
-    prevActive = typeof gl.getParameter === 'function'
-      ? gl.getParameter(gl.ACTIVE_TEXTURE !== undefined ? gl.ACTIVE_TEXTURE : 0x84e0)
-      : undefined;
-  } catch (_) {
-    prevActive = undefined;
-  }
-  try {
-    gl.activeTexture(texture0Enum + TEXTURE_UNIT_GRAD);
-    switched = true;
-    prevBinding = typeof gl.getParameter === 'function'
-      ? gl.getParameter(gl.TEXTURE_BINDING_2D !== undefined ? gl.TEXTURE_BINDING_2D : 0x8069)
-      : undefined;
-  } catch (_) {
-    prevBinding = undefined;
-  }
+  // ACTIVE_TEXTURE exactly, even when the upload throws. M1462: switch only
+  // when needed, bind only when the table is not already on the unit, and
+  // restore once in releaseTableUnit.
+  const borrowed = borrowTableUnit(gl, TEXTURE_UNIT_GRAD);
 
   let deletedTexture = null;
   let unpackSaved = [];
+  let uploadBytes = 0;
   try {
     unpackSaved = pinTableUnpackState(gl);
     if (needNewTexture) {
-      if (state.texture && typeof gl.deleteTexture === 'function') {
-        gl.deleteTexture(state.texture);
-        deletedTexture = state.texture;
+      const previous = state.texture;
+      if (previous && typeof gl.deleteTexture === 'function') {
+        gl.deleteTexture(previous);
+        deletedTexture = previous;
       }
-      state.texture = gl.createTexture();
-      gl.bindTexture(gl.TEXTURE_2D, state.texture);
+      // Drop the old handle and upload signature before allocating the
+      // replacement so a throwing createTexture/texStorage2D/texSubImage2D
+      // leaves a retryable state.
+      state.texture = null;
+      state.allocatedWidth = 0;
+      state.allocatedHeight = 0;
+      state.uploadedVersion = undefined;
+      state.uploadedData = null;
+      state.uploadedWidth = 0;
+      state.uploadedHeight = 0;
+      const created = gl.createTexture();
+      state.texture = created;
+      gl.bindTexture(gl.TEXTURE_2D, created);
       gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA32F, allocW, allocH);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
@@ -5080,22 +5304,12 @@ export function ensureGradientTableGLTexture(gl, table, state) {
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
       state.allocatedWidth = allocW;
       state.allocatedHeight = allocH;
-      state.uploadedVersion = undefined;
-      state.uploadedData = null;
-      state.uploadedWidth = 0;
-      state.uploadedHeight = 0;
-    } else {
+    } else if (borrowed.prevBinding !== state.texture) {
+      // Already bound on the borrowed unit: refresh in place without a
+      // redundant bindTexture.
       gl.bindTexture(gl.TEXTURE_2D, state.texture);
     }
 
-    const needUpload = needNewTexture
-      || norm.version === undefined
-      || state.uploadedVersion !== norm.version
-      || state.uploadedData !== norm.data
-      || state.uploadedWidth !== norm.width
-      || state.uploadedHeight !== norm.height;
-
-    let uploadBytes = 0;
     if (needUpload) {
       gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, norm.width, norm.height, gl.RGBA, gl.FLOAT, norm.data);
       uploadBytes = norm.width * norm.height * 4 * FLOAT_BYTES;
@@ -5113,24 +5327,11 @@ export function ensureGradientTableGLTexture(gl, table, state) {
       height: norm.height,
     };
   } finally {
-    // A non-empty borrowed binding is a foreign texture (host icon /
-    // shadow map): put it back exactly. An empty unit stays bound to
-    // the table texture — renderer's _gradTextureFor/_clipTextureFor
-    // record the table as already-bound in their frame cache right
-    // after this call and _bind*Texture then skips its bind, so
-    // leaving it bound keeps that cache truthful.
-    // M1415: never restore a binding this call just deleted; the new
-    // table texture stays bound and the renderer re-syncs its frame cache.
-    if (switched && prevBinding !== undefined && prevBinding !== null && prevBinding !== deletedTexture) {
-      try {
-        gl.bindTexture(gl.TEXTURE_2D, prevBinding);
-      } catch (_) { /* best-effort restore */ }
-    }
-    if (typeof gl.activeTexture === 'function') {
-      try {
-        gl.activeTexture(prevActive !== undefined && prevActive !== null ? prevActive : texture0Enum);
-      } catch (_) { /* best-effort restore */ }
-    }
+    // M1312/M1415/M1462: restore the borrowed unit exactly (foreign binding
+    // back, empty unit stays on the table, never rebinding a deleted handle),
+    // restore ACTIVE_TEXTURE only when switched, and invalidate the draw-time
+    // binding cache for this unit.
+    releaseTableUnit(gl, borrowed, TEXTURE_UNIT_GRAD, state.texture, deletedTexture);
     restoreTableUnpackState(gl, unpackSaved);
   }
 }
