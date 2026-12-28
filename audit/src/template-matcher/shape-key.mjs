@@ -747,14 +747,20 @@ function parseLooseShapeNodes(text) {
     while (i < n && (/\s/.test(s[i]) || s[i] === ',')) i += 1;
   }
   function readToken(stopAtParenComma) {
-    const start = i;
+    let out = '';
     while (i < n) {
       const ch = s[i];
+      if (ch === '\\' && i + 1 < n) {
+        out += s[i + 1];
+        i += 2;
+        continue;
+      }
       if (/\s/.test(ch) || ch === '.') break;
       if (stopAtParenComma && (ch === '(' || ch === ')' || ch === ',')) break;
+      out += ch;
       i += 1;
     }
-    return i > start ? s.slice(start, i) : '';
+    return out;
   }
   function parseNode(depth) {
     if (depth > MAX_NESTING_DEPTH) return null;
@@ -809,10 +815,14 @@ function parsedRawSignatureChildren(desc, normalizedTag) {
   if (typeof rawSig !== 'string' || !rawSig.trim()) return null;
   const parsed = parseLooseShapeNodes(rawSig.trim());
   if (!parsed) return null;
-  if (parsed.length === 1 && normalizedTag && parsed[0].tag === normalizedTag) {
-    return { node: parsed[0], children: parsed[0].children };
+  let nodes = parsed;
+  if (nodes.length === 1 && nodes[0].tag === 'root' && normalizedTag !== 'root') {
+    nodes = nodes[0].children;
   }
-  return { node: null, children: parsed };
+  if (nodes.length === 1 && normalizedTag && nodes[0].tag === normalizedTag) {
+    return { node: nodes[0], children: nodes[0].children };
+  }
+  return { node: null, children: nodes };
 }
 
 function descriptorChildren(desc, opts, depth) {

@@ -308,6 +308,61 @@ test('childSummary 字符串与等价 HTML 描述符同键，大小写/空白不
   );
 });
 
+test('松签名解析器读懂转义签名：raw*/childSummary 的 escaped token 与等价 HTML 同键', () => {
+  const dotClassHtml = computeShapeKeys('<div class="a.b"></div>');
+  assert.equal(dotClassHtml.componentShapeSignature, 'root(div.a\\.b())');
+
+  // Descriptor carrying the emitted root-prefixed signature must re-key identically
+  // (pre-fix it produced root(div(root(div.a\\.b()))) double-escaped garbage).
+  assertBothSame(
+    { tag: 'div', rawComponentSignature: dotClassHtml.componentShapeSignature },
+    '<div class="a.b"></div>',
+    'rawComponentSignature = emitted root-prefixed signature',
+  );
+  // A tag signature carries no classes by design, so its descendant node yields a
+  // classless component key; the tag structure itself (incl. the root prefix) must
+  // still unwrap to the same node rather than nest a literal root element.
+  const rawTagKeys = computeShapeKeys({ tag: 'div', rawTagSignature: dotClassHtml.tagShapeSignature });
+  const htmlTagKeys = computeShapeKeys('<div class="a.b"></div>');
+  assert.equal(rawTagKeys.tagShapeKey, htmlTagKeys.tagShapeKey, 'rawTagSignature root prefix unwrapped');
+  assert.equal(rawTagKeys.componentShapeSignature, 'root(div())', 'tag signature carries no classes by design');
+  assertBothSame(
+    { tag: 'div', rawTagSignature: 'root(div(span()))' },
+    '<div><span></span></div>',
+    'rawTagSignature = emitted root-prefixed structure',
+  );
+  // Bare (wrapper-free) escaped signature reads the same way.
+  assertBothSame(
+    { tag: 'div', rawComponentSignature: 'div.a\\.b()' },
+    '<div class="a.b"></div>',
+    'rawComponentSignature bare escaped token',
+  );
+  assert.equal(
+    computeShapeKeys({ tag: 'div', rawComponentSignature: 'div.a\\.b()' }).elementCount,
+    1,
+  );
+
+  // childSummary with an escaped class token matches the equivalent HTML.
+  assertBothSame(
+    { tag: 'div', childSummary: 'span.a\\.b(),b()' },
+    '<div><span class="a.b"></span><b></b></div>',
+    'childSummary escaped class token',
+  );
+  assertBothSame(
+    { tag: 'div', childSummary: 'span.x\\(y()' },
+    '<div><span class="x(y"></span></div>',
+    'childSummary escaped paren token',
+  );
+
+  // Legacy unescaped input (skeleton-style div.a.b) cannot be told apart from
+  // classes a+b; it must still re-key stably to the two-class form rather than
+  // double-escape, and must NOT collide with the single a.b token.
+  const legacy = computeShapeKeys({ tag: 'div', rawComponentSignature: 'root(div.a.b())' });
+  const twoClassHtml = computeShapeKeys('<div class="a b"></div>');
+  assert.equal(legacy.componentShapeKey, twoClassHtml.componentShapeKey, 'legacy unescaped reads as classes a+b');
+  assert.notEqual(legacy.componentShapeKey, dotClassHtml.componentShapeKey, 'legacy unescaped must not alias the a.b token');
+});
+
 test('childTagNames 对象条目与 childClasses 对齐与 HTML 同键', () => {
   assertBothSame(
     { tag: 'div', childTagNames: [{ tag: 'span', classes: ['x'] }, { tag: 'b' }] },
