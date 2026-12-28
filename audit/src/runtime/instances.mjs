@@ -312,18 +312,39 @@ export class InstanceStore {
     });
 
     if (initialSlotValues !== undefined && initialSlotValues !== null) {
-      let isArray;
+      // Classify the input without ever touching a hostile value first.
+      // The accepted shapes are exactly the established ones: a plain
+      // object (Object.prototype or null prototype), or an ordinary
+      // object whose inherited properties Object.keys ignores - the
+      // own-property contract pinned by the invariant tests. A Proxy
+      // whose traps throw and a revoked Proxy must surface as the
+      // plain-object contract TypeError below, never the host error
+      // text. The prototype read is the first host operation on the
+      // value, so it runs in its own try/catch (a revoked Proxy throws
+      // there, before Array.isArray or Object.keys can); every later
+      // host operation (Array.isArray, Object.keys) is likewise wrapped
+      // so no host text can reach the caller through the rethrow below.
+      let isAcceptedShape;
       try {
-        isArray = Array.isArray(initialSlotValues);
+        const proto = Object.getPrototypeOf(initialSlotValues);
+        isAcceptedShape = proto === null
+          || proto === Object.prototype
+          || !Array.isArray(initialSlotValues);
       } catch {
-        isArray = true;
+        isAcceptedShape = false;
       }
-      if (typeof initialSlotValues !== 'object' || isArray) {
+      if (typeof initialSlotValues !== 'object' || !isAcceptedShape) {
+        this._releaseFailedMount(record);
+        throw new TypeError('mountInstance: initialSlotValues must be a plain object of fieldName -> value');
+      }
+      let keys;
+      try {
+        keys = Object.keys(initialSlotValues);
+      } catch {
         this._releaseFailedMount(record);
         throw new TypeError('mountInstance: initialSlotValues must be a plain object of fieldName -> value');
       }
       try {
-        const keys = Object.keys(initialSlotValues);
         // Snapshot every declared value first (one read per key, in
         // Object.keys order exactly as before). A throwing getter or a
         // revoked Proxy then rejects the whole mount before any view is
