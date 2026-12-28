@@ -359,6 +359,78 @@ test('M1083 flush 重入：回调内 flush 返回 reentrant 摘要且不递归�
   assert.equal(sch.getInstance('B').dirtyLevel, DIRTY_CLEAN);
 });
 
+test('M1083 同实例 FIELD 在自身 field 提交回调中重标脏：新脏同轮重处理、清干净', () => {
+  const session = makeSession();
+  let sch;
+  let remarked = false;
+  sch = new LayoutScheduler({
+    session,
+    onBoxesCommitted: (ev) => {
+      if (ev.instanceId === 'f' && ev.kind === 'field' && !remarked) {
+        remarked = true;
+        sch.markStyleChange('f', { kind: 'field' });
+      }
+    },
+  });
+  reg(sch, 'f');
+  sch.markStyleChange('f', { kind: 'field' });
+  sch.flush();
+  assert.equal(remarked, true);
+  // 无 epoch 守卫（或先清脏后发提交）时，回调里的重标脏会被清位吞掉，skips 只有 1。
+  assert.equal(sch.metrics.fieldOnlySkips, 2);
+  const r = sch.getInstance('f');
+  assert.equal(r.dirtyLevel, DIRTY_CLEAN);
+  assert.equal(r.faulted, false);
+  assert.equal(sch.fieldQueue.size, 0);
+  assert.equal(sch.layoutQueue.size, 0);
+  assert.equal(session.calls.delta.length, 0);
+});
+
+test('M1083 同实例 GEOM 在自身 geom 提交回调中重标脏：新脏同轮重处理、清干净', () => {
+  const session = makeSession();
+  let sch;
+  let remarked = false;
+  sch = new LayoutScheduler({
+    session,
+    onBoxesCommitted: (ev) => {
+      if (ev.instanceId === 'g' && ev.kind === 'geom' && !remarked) {
+        remarked = true;
+        sch.markStyleChange('g', { kind: 'geom' });
+      }
+    },
+  });
+  reg(sch, 'g');
+  sch.markStyleChange('g', { kind: 'geom' });
+  sch.flush();
+  assert.equal(remarked, true);
+  assert.equal(sch.metrics.geomOnlySkips, 2);
+  const r = sch.getInstance('g');
+  assert.equal(r.dirtyLevel, DIRTY_CLEAN);
+  assert.equal(r.faulted, false);
+  assert.equal(sch.geomQueue.size, 0);
+  assert.equal(sch.layoutQueue.size, 0);
+  assert.equal(session.calls.delta.length, 0);
+});
+
+test('M1083 lastCommitObserverError：构造即 null、resetMetrics 清调度器与每记录字段、计数归零', () => {
+  const session = makeSession();
+  const sch = new LayoutScheduler({
+    session,
+    onBoxesCommitted: () => { throw new Error('obs boom'); },
+  });
+  assert.equal(sch.lastCommitObserverError, null);
+  reg(sch, 'A');
+  sch.markLayout('A', [{ tag: 'A' }]);
+  sch.flush();
+  assert.ok(sch.lastCommitObserverError instanceof Error);
+  assert.equal(sch.metrics.commitObserverErrors, 1);
+  assert.ok(sch.getInstance('A')._lastCommitObserverError instanceof Error);
+  sch.resetMetrics();
+  assert.equal(sch.lastCommitObserverError, null);
+  assert.equal(sch.getInstance('A')._lastCommitObserverError, null);
+  assert.equal(sch.metrics.commitObserverErrors, 0);
+});
+
 test('M1083 FIELD+GEOM 同批各消费一次且清干净（§fieldItems/geomItems 分离契约）', () => {
   const session = makeSession();
   const sch = new LayoutScheduler({ session });

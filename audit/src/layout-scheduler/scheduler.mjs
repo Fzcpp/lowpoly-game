@@ -735,6 +735,7 @@ export class LayoutScheduler {
 
     this.batchDepth = 0;
     this.flushing = false;
+    this.lastCommitObserverError = null;
     this.flushCount = 0;
     this.flushCalls = 0;
     this._nextInsertionOrder = 0;
@@ -1946,6 +1947,8 @@ export class LayoutScheduler {
 
   _noteCommitObserverError(record, err) {
     this.metrics.commitObserverErrors += 1;
+    // Sticky-first: only the first observer error since init/reset is retained
+    // on the scheduler; the per-record field below always tracks the latest.
     if (this.lastCommitObserverError == null) this.lastCommitObserverError = err;
     record._lastCommitObserverError = err;
   }
@@ -2905,6 +2908,8 @@ export class LayoutScheduler {
 
   resetMetrics() {
     this.metrics = this._createInitialMetrics();
+    this.lastCommitObserverError = null;
+    for (const record of this.records.values()) record._lastCommitObserverError = null;
     this.flushCount = 0;
     this.flushCalls = 0;
     for (const key of Object.keys(this.tierCounts)) this.tierCounts[key] = 0;
