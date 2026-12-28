@@ -593,6 +593,52 @@ test('non-text paint items never trigger text anomalies', () => {
   assert.equal(result.ok, true, JSON.stringify(result.anomalies));
 });
 
+test('frequent sparse text with a dense stacked group of the same text -> DUPLICATE_TEXT', () => {
+  // >cap sparse copies of one text (a legit list at distinct y) plus three
+  // copies of the SAME text stacked on one spot. The pre-candidate guard
+  // must shed only the sparse copies; shedding the whole text because its
+  // total count exceeds the cap would hide the real duplicate group.
+  const items = [];
+  for (let n = 0; n < 150; n++) {
+    items.push(boxItem({ nodeId: 3000 + n, rect: [10, 1000 + n * 20, 60, 16], text: '当前卡组' }));
+  }
+  for (let n = 0; n < 3; n++) {
+    items.push(boxItem({ nodeId: 9000 + n, rect: [10, 10, 60, 16], text: '当前卡组' }));
+  }
+  const result = scanRenderPlanAnomalies(planOf(items));
+  const dups = findByCode(result, 'DUPLICATE_TEXT');
+  assert.equal(dups.length, 1, JSON.stringify(result.anomalies.slice(0, 5)));
+  assert.deepEqual([...dups[0].indices].sort((a, b) => a - b), [150, 151, 152], JSON.stringify(result.anomalies));
+});
+
+test('frequent sparse different text does not shed a dense duplicate group', () => {
+  // 150 sparse rows of one text exceed the anomaly cap; a different text
+  // stacked three times must still be scanned for duplicates.
+  const items = [];
+  for (let n = 0; n < 150; n++) {
+    items.push(boxItem({ nodeId: 3000 + n, rect: [10, 1000 + n * 20, 60, 16], text: 'rowitem' }));
+  }
+  for (let n = 0; n < 3; n++) {
+    items.push(boxItem({ nodeId: 9000 + n, rect: [10, 10, 60, 16], text: '当前卡组' }));
+  }
+  const result = scanRenderPlanAnomalies(planOf(items));
+  const dups = findByCode(result, 'DUPLICATE_TEXT');
+  assert.equal(dups.length, 1, JSON.stringify(result.anomalies.slice(0, 5)));
+  assert.deepEqual([...dups[0].indices].sort((a, b) => a - b), [150, 151, 152], JSON.stringify(result.anomalies));
+});
+
+test('10k sparse same-text rows stay clean and fast', () => {
+  const items = [];
+  for (let n = 0; n < 10000; n++) {
+    items.push(boxItem({ nodeId: 4000 + n, rect: [10, 10 + n * 20, 60, 16], text: '当前卡组' }));
+  }
+  const t0 = Date.now();
+  const result = scanRenderPlanAnomalies(planOf(items));
+  const elapsed = Date.now() - t0;
+  assert.equal(result.ok, true, JSON.stringify(result.anomalies.slice(0, 3)));
+  assert.ok(elapsed < 5000, `10k sparse row scan took ${elapsed}ms`);
+});
+
 test('every anomaly carries code/detail/indices and ok mirrors emptiness', () => {
   const items = [
     glyphItem({ nodeId: 10, text: '坏', rect: [Number.NaN, 0, 10, 10] }),

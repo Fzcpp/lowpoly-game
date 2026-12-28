@@ -402,22 +402,61 @@ function verticallyOverlaps(a, b) {
   return Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y) > 0;
 }
 
-// Pre-candidate guard for the duplicate scan: count copies per normalized
-// text first (O(n)), and shed any text whose copies exceed the anomaly cap.
-// Only copies within a grid cell of cap+1 others can ever intersect, so a
-// cell-dense text above the cap still flows to the adjacency walk below
-// while a sparse frequent list (e.g. 10k rows at distinct y) never enters
-// the bucketing or union-find stage at all.
+// Pre-candidate guard for the duplicate scan: texts at or below the anomaly
+// cap pass through untouched. For a text painted more often than the cap
+// (e.g. 10k list rows), only copies that share a grid cell with at least one
+// other copy of the same text survive: any two intersecting rects share the
+// cell covering their intersection, so shed copies provably intersect no
+// sibling and can never join a duplicate group, while a genuinely stacked
+// group of that same frequent text still flows to the adjacency walk below.
+// Shedding is per cell, never per text: a frequent text must not hide either
+// its own dense group or an unrelated text's duplicate group.
 function guardDupTexts(candidates, options) {
+  const limit = options.maxAnomaliesPerCode + 1;
   const counts = new Map();
-  const survivors = new Set();
+  let anyOverLimit = false;
   for (const candidate of candidates) {
     const count = (counts.get(candidate.normalized) || 0) + 1;
     counts.set(candidate.normalized, count);
-    if (count > options.maxAnomaliesPerCode + 1) survivors.add(candidate.normalized);
+    if (count > limit) {
+      anyOverLimit = true;
+      break;
+    }
   }
-  if (survivors.size === 0) return candidates;
-  return candidates.filter((candidate) => survivors.has(candidate.normalized));
+  if (!anyOverLimit) return candidates;
+  const byText = new Map();
+  for (const candidate of candidates) {
+    const list = byText.get(candidate.normalized);
+    if (list) list.push(candidate);
+    else byText.set(candidate.normalized, [candidate]);
+  }
+  const keep = new Set();
+  for (const list of byText.values()) {
+    if (list.length <= limit) {
+      for (const candidate of list) keep.add(candidate);
+      continue;
+    }
+    const cellSize = overlapCellSize(list);
+    const cellKeysOf = list.map((candidate) => {
+      const keys = [];
+      const cx0 = Math.floor(candidate.rect.x / cellSize);
+      const cy0 = Math.floor(candidate.rect.y / cellSize);
+      const cx1 = Math.floor((candidate.rect.x + candidate.rect.w) / cellSize);
+      const cy1 = Math.floor((candidate.rect.y + candidate.rect.h) / cellSize);
+      for (let cx = cx0; cx <= cx1; cx++) {
+        for (let cy = cy0; cy <= cy1; cy++) keys.push(`${cx},${cy}`);
+      }
+      return keys;
+    });
+    const cellCounts = new Map();
+    for (const keys of cellKeysOf) {
+      for (const key of keys) cellCounts.set(key, (cellCounts.get(key) || 0) + 1);
+    }
+    list.forEach((candidate, i) => {
+      if (cellKeysOf[i].some((key) => cellCounts.get(key) >= 2)) keep.add(candidate);
+    });
+  }
+  return candidates.filter((candidate) => keep.has(candidate));
 }
 
 function horizontalGap(a, b) {
