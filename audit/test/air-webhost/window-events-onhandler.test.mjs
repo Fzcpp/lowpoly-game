@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { bindWindowEventTarget } from '../../src/air-webhost/events.mjs';
-import { VEvent } from '../../src/air-vnode/events.mjs';
+import { VEvent, EVENT_PHASE } from '../../src/air-vnode/events.mjs';
 import { createAirWebHost } from '../../src/air-webhost/index.mjs';
 import { buildDocumentFromHtml } from '../../src/air-vnode/index.mjs';
 
@@ -186,23 +186,112 @@ test('window exposes IDL on* properties for game-level event types', () => {
   }
 });
 
-test('window onresize: AT_TARGET dispatch skips the record, direct host call delivers it once', () => {
-  // Documented lifecycle contract: host.mjs resize() and boot.mjs
-  // notifyInitialResize() dispatch 'resize' to listeners and then call
-  // win.onresize.call(win, event) themselves. AT_TARGET dispatch therefore
-  // skips the handler record for lifecycle types so the slot fires exactly
-  // once, from the direct call; the getter returns the raw handler.
+test('window direct dispatchEvent delivers lifecycle on* slots exactly once with AT_TARGET context', () => {
+  const lifecycleTypes = ['resize', 'load', 'hashchange', 'popstate', 'message', 'error'];
+  for (const type of lifecycleTypes) {
+    for (const onFirst of [true, false]) {
+      const win = makeWindow();
+      const log = [];
+      const listener = function (event) {
+        log.push(['add', event.currentTarget === win, event.eventPhase]);
+      };
+      const handler = function (event) {
+        log.push(['on', this === win, event.currentTarget === win, event.eventPhase, event.target === win]);
+      };
+      if (onFirst) {
+        win[`on${type}`] = handler;
+        win.addEventListener(type, listener);
+      } else {
+        win.addEventListener(type, listener);
+        win[`on${type}`] = handler;
+      }
+      const event = new VEvent(type, { bubbles: false, cancelable: true });
+      assert.equal(win.dispatchEvent(event), true, `${type} dispatch returns true`);
+      const expectedOrder = onFirst ? ['on', 'add'] : ['add', 'on'];
+      const [first, second] = log;
+      assert.deepEqual(log.map((entry) => entry[0]), expectedOrder, `${type} order (onFirst=${onFirst})`);
+      const onEntry = first[0] === 'on' ? first : second;
+      const addEntry = first[0] === 'add' ? first : second;
+      assert.deepEqual(onEntry, ['on', true, true, EVENT_PHASE.AT_TARGET, true], `${type} on* context`);
+      assert.deepEqual(addEntry, ['add', true, EVENT_PHASE.AT_TARGET], `${type} add context`);
+      assert.equal(log.length, 2, `${type} fires once each, no duplicates`);
+      assert.equal(event.currentTarget, null, `${type} currentTarget restored`);
+      assert.equal(event.eventPhase, EVENT_PHASE.NONE, `${type} eventPhase restored`);
+    }
+  }
+});
+
+test('host window direct dispatchEvent delivers onerror/onresize on ErrorEvent and Event objects', () => {
+  const doc = buildDocumentFromHtml('<html><body></body></html>');
+  const host = createAirWebHost({ doc, viewport: { width: 800, height: 600, dpr: 1 } });
+  const win = host.window;
+  try {
+    const errors = [];
+    win.addEventListener('error', (event) => errors.push(['add-error', event.message]));
+    win.onerror = function handler(event) {
+      errors.push(['onerror', this === win, event.type, event.message, event.currentTarget === win]);
+    };
+    const errorEvent = new win.ErrorEvent('error', { message: 'boom', cancelable: true });
+    win.dispatchEvent(errorEvent);
+    assert.deepEqual(errors, [
+      ['add-error', 'boom'],
+      ['onerror', true, 'error', 'boom', true],
+    ]);
+
+    const resizeLog = [];
+    win.onresize = () => resizeLog.push('onresize');
+    win.addEventListener('resize', () => resizeLog.push('add-resize'));
+    win.dispatchEvent(new win.Event('resize'));
+    assert.deepEqual(resizeLog, ['onresize', 'add-resize']);
+  } finally {
+    host.dispose();
+  }
+});
+
+test('window lifecycle on* respects replacement, null clearing and stopImmediatePropagation on dispatchEvent', () => {
   const win = makeWindow();
   const log = [];
-  win.addEventListener('resize', () => log.push('listener'));
-  win.onresize = function handler(event) {
-    log.push(['onresize', this === win, event.type]);
-  };
+  win.onresize = () => log.push('old');
+  win.onresize = () => log.push('new');
+  win.addEventListener('resize', () => log.push('add'));
   win.dispatchEvent(new VEvent('resize'));
-  assert.deepEqual(log, ['listener']);
-  const event = new VEvent('resize');
-  win.onresize.call(win, event);
-  assert.deepEqual(log, ['listener', ['onresize', true, 'resize']]);
+  assert.deepEqual(log, ['new', 'add']);
+
+  win.onresize = null;
+  win.dispatchEvent(new VEvent('resize'));
+  assert.deepEqual(log, ['new', 'add', 'add']);
+
+  win.addEventListener('load', (event) => {
+    log.push('load-stop');
+    event.stopImmediatePropagation();
+  }, { capture: true });
+  win.onload = () => log.push('load-slot');
+  win.dispatchEvent(new VEvent('load'));
+  assert.deepEqual(log, ['new', 'add', 'add', 'load-stop']);
+});
+
+test('window on* IDL handler properties are non-enumerable like WebIDL prototype attributes', () => {
+  const win = makeWindow();
+  const installed = Object.getOwnPropertyNames(win).filter((name) => name.startsWith('on'));
+  assert.ok(installed.length > 100, `expected on* accessors installed, got ${installed.length}`);
+  for (const prop of ['onresize', 'onload', 'onclick', 'onkeydown', 'onkeyup', 'onblur', 'onfocus', 'onvisibilitychange', ...installed]) {
+    const desc = Object.getOwnPropertyDescriptor(win, prop);
+    assert.ok(desc, `${prop} is an own property`);
+    assert.equal(desc.enumerable, false, `${prop} descriptor.enumerable is false`);
+    assert.equal(desc.configurable, true, `${prop} descriptor.configurable is true`);
+    assert.equal(typeof desc.get, 'function', `${prop} has getter`);
+    assert.equal(typeof desc.set, 'function', `${prop} has setter`);
+  }
+  for (const key of Object.keys(win)) {
+    assert.equal(key.startsWith('on'), false, `Object.keys(win) must not enumerate on* (${key})`);
+  }
+  const forInKeys = [];
+  for (const key in win) forInKeys.push(key);
+  for (const key of forInKeys) {
+    assert.equal(key.startsWith('on'), false, `for-in over win must not enumerate on* (${key})`);
+  }
+  assert.equal('onresize' in win, true);
+  assert.equal(win.onresize, null);
 });
 
 test('window onkeydown/onkeyup receive KeyboardEvent-shaped events passed to dispatchEvent', () => {
@@ -253,17 +342,237 @@ test('host window: on* replacement, null and listener coexistence hold end to en
   }
 });
 
-test('host window: resize notifies both the listener and the onresize slot exactly once each', () => {
+test('host window: host.resize delivers onresize and listeners in registration order with AT_TARGET context', () => {
   const doc = buildDocumentFromHtml('<html><body></body></html>');
   const host = createAirWebHost({ doc, viewport: { width: 800, height: 600, dpr: 1 } });
   const win = host.window;
   try {
     const log = [];
-    win.addEventListener('resize', () => log.push('listener'));
-    win.onresize = function handler(event) { log.push(['onresize', this === win, event.type]); };
+    const handler = function (event) {
+      log.push(['onresize', this === win, event.currentTarget === win, event.eventPhase]);
+    };
+    // Handler assigned BEFORE addEventListener must run before it.
+    win.onresize = handler;
+    win.addEventListener('resize', (event) => log.push(['listener', event.currentTarget === win, event.eventPhase]));
     host.resize({ width: 1024, height: 768, dpr: 1 });
-    assert.deepEqual(log, ['listener', ['onresize', true, 'resize']]);
+    assert.deepEqual(log, [
+      ['onresize', true, true, EVENT_PHASE.AT_TARGET],
+      ['listener', true, EVENT_PHASE.AT_TARGET],
+    ]);
+    // After host.resize completes, the getter returns the original handler again.
+    assert.equal(win.onresize, handler);
+
+    // Reassignment replaces in place and keeps the slot ahead of 'listener'.
+    log.length = 0;
+    win.onresize = () => log.push('replacement');
+    host.resize({ width: 1280, height: 720, dpr: 1 });
+    assert.deepEqual(log, ['replacement', ['listener', true, EVENT_PHASE.AT_TARGET]]);
+
+    // Handler assigned AFTER addEventListener runs after it.
+    const log2 = [];
+    const host2Doc = buildDocumentFromHtml('<html><body></body></html>');
+    const host2 = createAirWebHost({ doc: host2Doc, viewport: { width: 800, height: 600, dpr: 1 } });
+    try {
+      const w2 = host2.window;
+      w2.addEventListener('resize', () => log2.push('listener'));
+      w2.onresize = () => log2.push('onresize');
+      host2.resize({ width: 900, height: 700, dpr: 1 });
+      assert.deepEqual(log2, ['listener', 'onresize']);
+    } finally {
+      host2.dispose();
+    }
   } finally {
     host.dispose();
   }
+});
+
+test('host window: stopImmediatePropagation in addEventListener stops onresize on host.resize', () => {
+  const doc = buildDocumentFromHtml('<html><body></body></html>');
+  const host = createAirWebHost({ doc, viewport: { width: 800, height: 600, dpr: 1 } });
+  const win = host.window;
+  try {
+    const log = [];
+    win.addEventListener('resize', (event) => {
+      log.push('first-listener');
+      event.stopImmediatePropagation();
+    });
+    win.onresize = () => log.push('onresize-should-not-run');
+    win.addEventListener('resize', () => log.push('second-listener'));
+    host.resize({ width: 1000, height: 800, dpr: 1 });
+    assert.deepEqual(log, ['first-listener']);
+    assert.equal(typeof win.onresize, 'function', 'slot itself is not cleared by stopImmediatePropagation');
+  } finally {
+    host.dispose();
+  }
+});
+
+test('host window: throwing onresize during host.resize runs once and is reported to host console', () => {
+  const errors = [];
+  const doc = buildDocumentFromHtml('<html><body></body></html>');
+  const host = createAirWebHost({
+    doc,
+    viewport: { width: 800, height: 600, dpr: 1 },
+    env: { console: { error: (...args) => errors.push(args) } },
+  });
+  const win = host.window;
+  try {
+    let calls = 0;
+    win.onresize = () => { calls += 1; throw new Error('onresize boom'); };
+    assert.doesNotThrow(() => host.resize({ width: 1024, height: 768, dpr: 1 }));
+    assert.equal(calls, 1, 'throwing onresize must not be invoked a second time by host');
+    assert.ok(
+      errors.some((args) => args.some((v) => v && v.message === 'onresize boom')),
+      'host console received the onresize error',
+    );
+  } finally {
+    host.dispose();
+  }
+});
+
+test('host window: runScripts onload and load listeners fire in registration order with AT_TARGET context', async () => {
+  const doc = buildDocumentFromHtml('<html><body><script>window.__ran = 1;</script></body></html>');
+  const host = createAirWebHost({
+    doc,
+    viewport: { width: 800, height: 600, dpr: 1 },
+    baseUrl: 'https://example.com/index.html',
+    evaluator: () => {},
+  });
+  const win = host.window;
+  try {
+    const log = [];
+    const onloadHandler = function (event) {
+      log.push(['onload', this === win, event.currentTarget === win, event.eventPhase]);
+    };
+    win.onload = onloadHandler;
+    win.addEventListener('load', (event) => log.push(['listener', event.currentTarget === win, event.eventPhase]));
+    await host.runScripts();
+    assert.deepEqual(log, [
+      ['onload', true, true, EVENT_PHASE.AT_TARGET],
+      ['listener', true, EVENT_PHASE.AT_TARGET],
+    ]);
+    assert.equal(win.onload, onloadHandler);
+  } finally {
+    host.dispose();
+  }
+});
+
+test('host window: onload throwing during runScripts is captured once as an onload phase error', async () => {
+  const doc = buildDocumentFromHtml('<html><body></body></html>');
+  const host = createAirWebHost({
+    doc,
+    viewport: { width: 800, height: 600, dpr: 1 },
+    baseUrl: 'https://example.com/index.html',
+    evaluator: () => {},
+  });
+  const win = host.window;
+  try {
+    let calls = 0;
+    win.onload = () => { calls += 1; throw new Error('onload boom via followup'); };
+    const summary = await host.runScripts();
+    assert.equal(calls, 1);
+    assert.equal(summary.failed, 0, 'onload failure is reported as lifecycle error, not script failure');
+    assert.equal(host.errors.length, 1);
+    assert.equal(host.errors[0].phase, 'onload');
+    assert.equal(host.errors[0].message, 'onload boom via followup');
+  } finally {
+    host.dispose();
+  }
+});
+
+test('host window: postMessage and location.hash deliver onmessage/onhashchange in registration order', async () => {
+  const doc = buildDocumentFromHtml('<html><body></body></html>');
+  const host = createAirWebHost({
+    doc,
+    viewport: { width: 800, height: 600, dpr: 1 },
+    baseUrl: 'https://example.com/index.html',
+  });
+  const win = host.window;
+  try {
+    const msgLog = [];
+    win.onmessage = function (event) {
+      msgLog.push(['onmessage', this === win, event.currentTarget === win, event.eventPhase, event.data]);
+    };
+    win.addEventListener('message', (event) => msgLog.push(['listener', event.data]));
+    win.postMessage('ping', '*');
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.deepEqual(msgLog, [
+      ['onmessage', true, true, EVENT_PHASE.AT_TARGET, 'ping'],
+      ['listener', 'ping'],
+    ]);
+
+    const hashLog = [];
+    win.onhashchange = function (event) {
+      hashLog.push(['onhashchange', this === win, event.currentTarget === win, event.eventPhase, event.newURL]);
+    };
+    win.addEventListener('hashchange', (event) => hashLog.push(['listener', event.newURL]));
+    win.location.hash = '#next';
+    assert.deepEqual(hashLog, [
+      ['onhashchange', true, true, EVENT_PHASE.AT_TARGET, 'https://example.com/index.html#next'],
+      ['listener', 'https://example.com/index.html#next'],
+    ]);
+  } finally {
+    host.dispose();
+  }
+});
+
+test('window lifecycle on* only defers to host code notifyInitialResize, never user functions of the same name', () => {
+  const win = makeWindow();
+  const log = [];
+  win.onresize = () => log.push('onresize');
+  function notifyInitialResize() {
+    win.dispatchEvent(new VEvent('resize'));
+  }
+  notifyInitialResize();
+  assert.deepEqual(log, ['onresize']);
+});
+
+test('host window: lifecycle on* fires on window bubble phase when a bubbling event comes from an element', () => {
+  const doc = buildDocumentFromHtml('<html><body><div id="target"></div></body></html>');
+  const host = createAirWebHost({ doc, viewport: { width: 800, height: 600, dpr: 1 } });
+  const win = host.window;
+  try {
+    const el = host.document.getElementById('target');
+    const log = [];
+    win.addEventListener('resize', (event) => log.push(['capture', event.eventPhase, event.target === el]), true);
+    win.addEventListener('resize', (event) => log.push(['bubble', event.eventPhase, event.target === el]));
+    win.onresize = function handler(event) {
+      log.push(['onresize', this === win, event.eventPhase, event.target === el]);
+    };
+    el.dispatchEvent(new VEvent('resize', { bubbles: true }));
+    assert.deepEqual(log, [
+      ['capture', EVENT_PHASE.CAPTURING_PHASE, true],
+      ['bubble', EVENT_PHASE.BUBBLING_PHASE, true],
+      ['onresize', true, EVENT_PHASE.BUBBLING_PHASE, true],
+    ]);
+  } finally {
+    host.dispose();
+  }
+});
+
+test('window on* accepts EventListener-style { handleEvent } objects and removeEventListener never removes them', () => {
+  const win = makeWindow();
+  const calls = [];
+  const listenerObj = {
+    handleEvent(event) {
+      calls.push([this === listenerObj, event.type, event.currentTarget === win]);
+    },
+  };
+  win.onvisibilitychange = listenerObj;
+  assert.equal(win.onvisibilitychange, listenerObj);
+  win.removeEventListener('visibilitychange', listenerObj);
+  win.dispatchEvent(new VEvent('visibilitychange'));
+  assert.deepEqual(calls, [[true, 'visibilitychange', true]]);
+});
+
+test('invokeWindowHandler helper invokes the slot with this=window and returns whether a slot exists', () => {
+  const win = {};
+  const events = bindWindowEventTarget(win);
+  const seen = [];
+  assert.equal(events.invokeWindowHandler('resize', { type: 'resize' }), false);
+  win.onresize = function handler(first, second) {
+    seen.push([this === win, first, second]);
+  };
+  assert.equal(events.invokeWindowHandler('resize', 'a', 'b'), true);
+  assert.deepEqual(seen, [[true, 'a', 'b']]);
 });
