@@ -1174,6 +1174,31 @@ function matchMediaGroupCompute(group, vp) {
  * @param {*} pseudoStates
  * @returns {string}
  */
+// M1046 r2 P2-1: state lists are encoded injectively so two different token
+// assignments can never share a cache key. Tokens are length-prefixed
+// (`len:token`) and parts are joined with \x01, so a token containing spaces
+// or \x01 (e.g. one weird token 'active xx' from a function source) cannot
+// alias the two-token assignment ['active','xx'], nor can tokens slide
+// across part boundaries (`a\x01bzz` vs `a`+`bzz`). Real state names
+// (hover/active/focus/…) take the fast path: every token already matches
+// /^[a-z-]+$/, the encoding is a plain join, and equal lists still produce
+// byte-identical keys.
+const STATE_TOKEN_SAFE = /^[a-z-]+$/;
+
+function encodeStateList(list) {
+  if (!list || list.length === 0) return '';
+  for (let i = 0; i < list.length; i++) {
+    if (!STATE_TOKEN_SAFE.test(list[i])) {
+      return list.map((t) => `${t.length}:${t}`).join('+');
+    }
+  }
+  return list.join('+');
+}
+
+function pseudoStateListKeyJoin(list) {
+  return encodeStateList(list);
+}
+
 // M1046: sources whose full per-node contents cannot be enumerated into the
 // contextKey fingerprint (function / WeakMap, plus Map / per-node plain object
 // where a first-time entry for an absent node leaves no fingerprint trace).
@@ -1194,13 +1219,13 @@ function pseudoFingerprint(pseudoStates) {
   if (typeof pseudoStates === 'function') return `fn#${objectId(pseudoStates)}`;
   if (typeof pseudoStates === 'string') return `g:${pseudoStates.toLowerCase()}`;
   if (pseudoStates instanceof Set || Array.isArray(pseudoStates)) {
-    return `g:${resolvePseudoStates(pseudoStates, null).join(' ')}`;
+    return `g:${pseudoStateListKeyJoin(resolvePseudoStates(pseudoStates, null))}`;
   }
   if (pseudoStates instanceof Map) {
     const parts = [];
     for (const [k, v] of pseudoStates) {
       const key = k && typeof k === 'object' ? String(k.nodeId) : String(k);
-      parts.push(`${key}=${resolvePseudoStates(v, null).join('+')}`);
+      parts.push(`${key}=${pseudoStateListKeyJoin(resolvePseudoStates(v, null))}`);
     }
     parts.sort();
     return `m:${parts.join(',')}`;
@@ -1215,9 +1240,9 @@ function pseudoFingerprint(pseudoStates) {
         break;
       }
     }
-    if (booleanOnly) return `g:${resolvePseudoStates(pseudoStates, null).join(' ')}`;
+    if (booleanOnly) return `g:${pseudoStateListKeyJoin(resolvePseudoStates(pseudoStates, null))}`;
     keys.sort();
-    return `o:${keys.map((k) => `${k}=${resolvePseudoStates(pseudoStates[k], null).join('+')}`).join(',')}`;
+    return `o:${keys.map((k) => `${k}=${pseudoStateListKeyJoin(resolvePseudoStates(pseudoStates[k], null))}`).join(',')}`;
   }
   return 'none';
 }
@@ -3573,7 +3598,7 @@ function nodePseudoKeyFast(pseudoStates, node, ctx) {
     const hit = ctx.pseudoKeyMap.get(node);
     if (hit !== undefined) return hit;
   }
-  const key = resolvePseudoStates(pseudoStates, node).join(' ');
+  const key = pseudoStateListKeyJoin(resolvePseudoStates(pseudoStates, node));
   if (ctx) {
     if (!ctx.pseudoKeyMap) ctx.pseudoKeyMap = new Map();
     ctx.pseudoKeyMap.set(node, key);
