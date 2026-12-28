@@ -343,10 +343,12 @@
  * through the plan tree ancestry maps (`nodeParentIds`/`nodeClipShapes`) when published, else the paint-order
  * containment fallback — mirroring renderer.mjs M788 R2 / M1415. When any clip shape/slot is present the noted
  * result carries `clipTable` (a ClipShapeTableBuilder descriptor) for the renderer to upload/bind; the builder
- * is shared across calls that reuse the same `options` object (or an explicit `clipTableBuilder`) so slot
- * indices stay consistent when segment packs are concatenated into one cumulative buffer. Clip-free plans
- * (no resolved shape, no clip signal, no ancestry shapes) skip the clip pass and keep their exact prior
- * result shape and byte-identical packed buffer.
+ * is shared across calls that reuse the same `options` object, pass an explicit `clipTableBuilder`, or share
+ * a plan-carried clip ancestry map (`nodeClipShapes`/`nodeParentIds`) — including object-spread option clones
+ * and frozen options, via an enumerable own Symbol context on the options object (P2-1) — so slot indices stay
+ * consistent when segment packs are concatenated into one cumulative buffer. Clip-free plans (no resolved
+ * shape, no clip signal, no ancestry shapes) skip the clip pass and keep their exact prior result shape and
+ * byte-identical packed buffer.
  *
  * Field layout:
  *   aPosSize=[x,y,w,h] | aMatLoc1=[a,b,c,d] aMatLoc2=[tx,ty,originX,originY] | aRadius=[tl,tr,br,bl]
@@ -9954,7 +9956,39 @@ export function createDrawRenderPlan(plan) {
 // bbox containment fallback. Clip-free plans (no resolved shapes, no clip
 // slots, no ancestry shapes) skip this pass and keep their exact prior result
 // shape and byte-identical packed buffer.
+//
+// M1420 P2-1: the shared builder context rides the caller's options object as
+// an enumerable own Symbol property so host `target` packOptions spreads
+// (`{ ...basePackOptions, target: scratch }`, runtime.mjs full/draw/segment
+// packs) copy the same context reference and keep slot numbering stable across
+// every segment of one frame. The Symbol is enumerable so object spread copies
+// it; options objects that cannot be mutated (Object.freeze / sealed / hostile
+// hosts) fall back to a WeakMap keyed by a plan-carried ancestry object
+// (`nodeClipShapes` / `nodeParentIds`, shared by identity across segment and
+// draw views) and then by the options object identity — never throwing.
+const PACK_CLIP_CTX_SYMBOL = Symbol('airRuntime.clipPackContext');
 const sharedPackClipBuilders = new WeakMap();
+
+function packClipContextOf(clipOptions) {
+  if (!clipOptions || typeof clipOptions !== 'object') return null;
+  try {
+    if (!Object.prototype.hasOwnProperty.call(clipOptions, PACK_CLIP_CTX_SYMBOL)) return null;
+    const ctx = clipOptions[PACK_CLIP_CTX_SYMBOL];
+    if (ctx && typeof ctx === 'object'
+      && ctx.builder && typeof ctx.builder.addShape === 'function'
+      && typeof ctx.builder.build === 'function') {
+      return ctx;
+    }
+  } catch (_packClipCtxReadError) { /* hostile options: treat as absent */ }
+  return null;
+}
+
+function attachPackClipContext(clipOptions, builder) {
+  if (!clipOptions || typeof clipOptions !== 'object') return;
+  try {
+    clipOptions[PACK_CLIP_CTX_SYMBOL] = { builder };
+  } catch (_packClipCtxWriteError) { /* frozen/sealed/hostile options: WeakMap fallback */ }
+}
 
 function packClipItemPick(item, key) {
   if (!item || typeof item !== 'object') return undefined;
@@ -10150,7 +10184,8 @@ export function packRenderPlan(plan, options = {}) {
   }
   const buffer = target || new Float32Array(floatLength);
   const writer = customWriter || writeInstance;
-  const clipInputs = resolvePackClipInputs(items, packClipAncestryOf(plan));
+  const clipAncestry = packClipAncestryOf(plan);
+  const clipInputs = resolvePackClipInputs(items, clipAncestry);
   const clipOptions = options && typeof options === 'object' ? options : null;
   const explicitClipBuilder = clipOptions
     && clipOptions.clipTableBuilder
@@ -10175,12 +10210,34 @@ export function packRenderPlan(plan, options = {}) {
   const ensureClipBuilder = () => {
     if (clipBuilder !== null) return clipBuilder;
     if (clipOptions !== null) {
-      let shared = sharedPackClipBuilders.get(clipOptions);
-      if (!shared) {
-        shared = new ClipShapeTableBuilder();
-        sharedPackClipBuilders.set(clipOptions, shared);
+      const existingCtx = packClipContextOf(clipOptions);
+      if (existingCtx) {
+        clipBuilder = existingCtx.builder;
+        return clipBuilder;
+      }
+      const carrierKey = clipAncestry
+        ? (clipAncestry.nodeClipShapes && typeof clipAncestry.nodeClipShapes === 'object'
+          ? clipAncestry.nodeClipShapes
+          : (clipAncestry.nodeParentIds && typeof clipAncestry.nodeParentIds === 'object'
+            ? clipAncestry.nodeParentIds
+            : null))
+        : null;
+      let shared = null;
+      if (carrierKey !== null) {
+        shared = sharedPackClipBuilders.get(carrierKey) || null;
+        if (!shared) {
+          shared = new ClipShapeTableBuilder();
+          sharedPackClipBuilders.set(carrierKey, shared);
+        }
+      } else {
+        shared = sharedPackClipBuilders.get(clipOptions) || null;
+        if (!shared) {
+          shared = new ClipShapeTableBuilder();
+          sharedPackClipBuilders.set(clipOptions, shared);
+        }
       }
       clipBuilder = shared;
+      attachPackClipContext(clipOptions, clipBuilder);
       return clipBuilder;
     }
     clipBuilder = new ClipShapeTableBuilder();

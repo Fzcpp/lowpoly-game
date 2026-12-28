@@ -639,6 +639,38 @@ function buildClipPairPlan() {
   return { plan, leftShape, rightShape };
 }
 
+const THIRD_BOX = Object.freeze({ x: 700, y: 100, w: 220, h: 150 });
+const THIRD_CSS = 'polygon(0 0, 100% 0, 100% 110px, 190px 100%, 0 100%)';
+const THIRD_SHAPE_POINTS = Object.freeze([
+  [700, 100], [920, 100], [920, 210], [890, 250], [700, 250],
+]);
+
+// 8 items: A owner/child, B owner/child, C owner/child, two unclipped plains.
+function buildTripleClipPlan() {
+  const root = el(100, { x: 0, y: 0, w: 1000, h: 900 }, {});
+  const aChild = el(102, { x: 60, y: 80, w: 80, h: 50 }, { bgColor: [0.3, 0.6, 0.9, 1] }, []);
+  const a = el(101, LEFT_BOX, { bgColor: [0.1, 0.2, 0.8, 1] }, [aChild]);
+  const bChild = el(202, { x: 440, y: 400, w: 80, h: 40 }, { bgColor: [0.9, 0.5, 0.2, 1] }, []);
+  const b = el(201, RIGHT_BOX, { bgColor: [0.8, 0.2, 0.1, 1] }, [bChild]);
+  const cChild = el(302, { x: 720, y: 120, w: 60, h: 40 }, { bgColor: [0.2, 0.7, 0.6, 1] }, []);
+  const c = el(301, THIRD_BOX, { bgColor: [0.4, 0.2, 0.7, 1] }, [cChild]);
+  const plain1 = el(401, { x: 40, y: 760, w: 100, h: 40 }, { bgColor: [0.2, 0.8, 0.3, 1] }, []);
+  const plain2 = el(402, { x: 180, y: 760, w: 100, h: 40 }, { bgColor: [0.8, 0.8, 0.2, 1] }, []);
+  root.childNodes.push(a, b, c, plain1, plain2);
+  const extras = new Map([
+    [a, clipExtrasFor(LEFT_CSS, LEFT_BOX)],
+    [b, clipExtrasFor(RIGHT_CSS, RIGHT_BOX)],
+    [c, clipExtrasFor(THIRD_CSS, THIRD_BOX)],
+  ]);
+  const plan = buildDomPlan(root, extras);
+  return {
+    plan,
+    aShape: clipExtrasFor(LEFT_CSS, LEFT_BOX).resolvedClipPath,
+    bShape: clipExtrasFor(RIGHT_CSS, RIGHT_BOX).resolvedClipPath,
+    cShape: clipExtrasFor(THIRD_CSS, THIRD_BOX).resolvedClipPath,
+  };
+}
+
 test('M1420 Task B1: packRenderPlan stamps CLIP_PATH slots for own + ancestor-inherited shapes', () => {
   const { plan, leftShape, rightShape } = buildClipPairPlan();
   // Item order: left owner (0), left child (1), right owner (2), right child (3), plain (4).
@@ -900,4 +932,188 @@ test('M1420 Task B4: invalid resolvedClipPath fails closed and clip-free pack ou
   const packedWithBuilder = packRenderPlan(clipFreePlan, { clipTableBuilder: builder });
   assert.deepEqual(Array.from(packedWithBuilder.buffer), Array.from(reference), 'clip-free pack with builder stays byte-identical');
   assert.equal(builder.shapeCount, 0, 'clip-free pack never interns shapes');
+});
+
+test('M1420 Task B5 P2-1: spread target packOptions share clip slots across cumulative segments (grow + retain) and frozen options', () => {
+  // ---- (a) Symbol-context isolation: owner-only plans (no ancestry maps) ----
+  // Runtime full pack passes basePackOptions directly; later draw/segment
+  // packs receive `{ ...basePackOptions, target: ... }` clones. The
+  // enumerable own Symbol context must ride every spread clone.
+  const triple = buildTripleClipPlan();
+  const owners = triple.plan.items.filter((it) => it.resolvedClipPath);
+  assert.equal(owners.length, 3);
+  const baseOwnerOptions = { target: new Float32Array(owners.length * INSTANCE_STRIDE_FLOATS) };
+  const ownerFullPacked = packRenderPlan({ items: owners }, baseOwnerOptions);
+  assert.ok(ownerFullPacked.clipTable && ownerFullPacked.clipTable.shapeCount === 3);
+  const ownerSymbols = Object.getOwnPropertySymbols(baseOwnerOptions);
+  assert.equal(ownerSymbols.length, 1, 'packRenderPlan attaches one Symbol context to the base options object');
+  const ownerSymbolDesc = Object.getOwnPropertyDescriptor(baseOwnerOptions, ownerSymbols[0]);
+  assert.equal(ownerSymbolDesc.enumerable, true, 'Symbol context is enumerable so object spread copies it');
+  assert.deepEqual(owners.map((_, i) => paramsOf(ownerFullPacked.buffer, i)[2]), [0, 1, 2], 'full owner pack slots A/B/C = 0/1/2');
+  const spreadOwnerOpts = owners.map(() => ({ ...baseOwnerOptions, target: new Float32Array(INSTANCE_STRIDE_FLOATS) }));
+  for (const opt of spreadOwnerOpts) {
+    assert.equal(Object.getOwnPropertySymbols(opt).length, 1, 'spread clone carries the Symbol context');
+  }
+  const spreadOwnerPacked = owners.map((owner, i) => packRenderPlan({ items: [owner] }, spreadOwnerOpts[i]));
+  assert.deepEqual(spreadOwnerPacked.map((p) => paramsOf(p.buffer, 0)[2]), [0, 1, 2], 'spread-option single-owner segments keep slots 0/1/2 (no per-segment renumbering)');
+  for (const p of spreadOwnerPacked) {
+    assert.equal(p.clipTable, ownerFullPacked.clipTable, 'spread-option segments share the same live clip table descriptor');
+    assert.equal(p.clipTable.shapeCount, 3, 'all three polygons remain interned');
+  }
+
+  // ---- (b) Literal runtime cumulative merge (spread options + target) ----
+  // Segment 0: two unclipped plains (no clip); segment 1: polygon A pair;
+  // segment 2: polygon B pair; segment 3: polygon C pair. The runtime grow
+  // rule (`buffer.length < needed` -> `{ ...segPacked, buffer: grown }` else
+  // keep the retained cumulative object) is mirrored verbatim so both the
+  // spread-adopt and retained-object branches execute.
+  const baseOptions = { target: new Float32Array(triple.plan.items.length * INSTANCE_STRIDE_FLOATS) };
+  const fullPacked = packRenderPlan(triple.plan, baseOptions);
+  assert.ok(fullPacked.clipTable && fullPacked.clipTable.shapeCount === 3);
+  const items = triple.plan.items;
+  // Item order: A owner(0), A child(1), B owner(2), B child(3), C owner(4), C child(5), plain1(6), plain2(7).
+  const segmentSpecs = [
+    { label: 'seg0-plain', items: [items[6], items[7]] },
+    { label: 'seg1-A', items: [items[0], items[1]] },
+    { label: 'seg2-B', items: [items[2], items[3]] },
+    { label: 'seg3-C', items: [items[4], items[5]] },
+  ];
+  let cumulativePacked = null;
+  let cumulativeOffset = 0;
+  let finalView = null;
+  const growLog = [];
+  for (const spec of segmentSpecs) {
+    const segPlan = { ...triple.plan, items: spec.items };
+    const segOpts = { ...baseOptions, target: new Float32Array(spec.items.length * INSTANCE_STRIDE_FLOATS) };
+    assert.equal(Object.getOwnPropertySymbols(segOpts).length, 1, `${spec.label}: spread options carries Symbol context`);
+    const segPacked = packRenderPlan(segPlan, segOpts);
+    const count = segPacked.instanceCount;
+    const needed = (cumulativeOffset + count) * INSTANCE_STRIDE_FLOATS;
+    const prevCumulative = cumulativePacked;
+    if (!cumulativePacked || cumulativePacked.buffer.length < needed) {
+      const grown = new Float32Array(Math.max(needed, cumulativePacked ? cumulativePacked.buffer.length * 2 : needed));
+      if (cumulativePacked) grown.set(cumulativePacked.buffer);
+      cumulativePacked = { ...segPacked, buffer: grown };
+    }
+    growLog.push(cumulativePacked !== prevCumulative);
+    cumulativePacked.buffer.set(segPacked.buffer.subarray(0, count * INSTANCE_STRIDE_FLOATS), cumulativeOffset * INSTANCE_STRIDE_FLOATS);
+    cumulativePacked.instanceCount = cumulativeOffset + count;
+    cumulativePacked.floatLength = cumulativePacked.instanceCount * INSTANCE_STRIDE_FLOATS;
+    cumulativePacked.byteLength = cumulativePacked.floatLength * 4;
+    const view = {
+      ...cumulativePacked,
+      buffer: cumulativePacked.buffer.subarray(0, cumulativePacked.instanceCount * INSTANCE_STRIDE_FLOATS),
+      instanceCount: cumulativePacked.instanceCount,
+      floatLength: cumulativePacked.instanceCount * INSTANCE_STRIDE_FLOATS,
+      byteLength: cumulativePacked.instanceCount * INSTANCE_STRIDE_FLOATS * 4,
+      gradTable: segPlan.gradTable || cumulativePacked.gradTable || null,
+    };
+    finalView = view;
+    cumulativeOffset += count;
+  }
+  assert.deepEqual(growLog, [true, true, true, false], 'cumulative merge exercised both grow-adopt ({...segPacked}) and retained-object branches');
+  assert.equal(cumulativeOffset, items.length);
+  assert.ok(finalView.clipTable && finalView.clipTable.shapeCount === 3, 'cumulative clipTable covers all three distinct polygons');
+  assert.deepEqual(finalView.buffer.length, items.length * INSTANCE_STRIDE_FLOATS);
+  assert.deepEqual(
+    Array.from({ length: items.length }, (_, i) => paramsOf(finalView.buffer, i).slice(2)),
+    [[-1, 0], [-1, 0], [0, CLIP_FLAG], [0, CLIP_FLAG], [1, CLIP_FLAG], [1, CLIP_FLAG], [2, CLIP_FLAG], [2, CLIP_FLAG]],
+    'cumulative params [auxHandle, flags]: plains unclipped, A pair slot 0, B pair slot 1, C pair slot 2',
+  );
+
+  // Draw the cumulative packed buffer through the real renderer; forced
+  // prepacked path (items length 7 !== count 8) skips canonical repack.
+  const env = createClipCaptureGL();
+  const renderer = createWebGL2Renderer({ gl: env.gl, width: 1000, height: 900, dpr: 1 });
+  renderer.beginFrame({ clear: false });
+  env.draws.length = 0;
+  const prepackedView = {
+    ...triple.plan,
+    items: items.slice(0, 7),
+    itemCount: 7,
+    count: items.length,
+    instanceCount: items.length,
+  };
+  drawPlanView(renderer, prepackedView, finalView);
+  renderer.endFrame();
+  assert.equal(env.draws.length, 1);
+  const draw = env.draws[0];
+  assert.equal(draw.instanceCount, 8);
+  assert.equal(draw.clipDeleted, false, 'draw samples a live clip table texture');
+  const upload = latestUploadFor(env, draw.clipTex);
+  assert.ok(upload, 'shared clip table uploaded for the cumulative prepacked draw');
+  assert.ok(upload.height >= 3, `upload covers all three shape rows, got ${upload.height}`);
+  const expectedShapes = [
+    null, null,
+    LEFT_SHAPE_POINTS, LEFT_SHAPE_POINTS,
+    RIGHT_SHAPE_POINTS, RIGHT_SHAPE_POINTS,
+    THIRD_SHAPE_POINTS, THIRD_SHAPE_POINTS,
+  ];
+  const expectedResolved = [
+    null, null,
+    triple.aShape, triple.aShape,
+    triple.bShape, triple.bShape,
+    triple.cShape, triple.cShape,
+  ];
+  const usedSlots = new Set();
+  for (let i = 0; i < draw.instances.length; i += 1) {
+    const inst = draw.instances[i];
+    const params = inst.params;
+    const expected = expectedShapes[i];
+    if (expected === null) {
+      assert.equal(params[3] & CLIP_FLAG, 0, `instance ${i} unclipped plain has no CLIP_PATH`);
+      assert.equal(params[2], -1, `instance ${i} plain auxHandle -1`);
+      continue;
+    }
+    assert.equal(params[3] & CLIP_FLAG, CLIP_FLAG, `instance ${i} carries CLIP_PATH`);
+    const slot = params[2];
+    assert.ok(Number.isInteger(slot) && slot >= 0 && slot < finalView.clipTable.shapeCount, `instance ${i} slot ${slot} within shapeCount`);
+    usedSlots.add(slot);
+    const row = uploadRowShape(upload, slot);
+    assert.equal(row.kind, CLIP_SHAPE_KIND.POLYGON, `instance ${i} slot ${slot} row is a polygon`);
+    assertPolygonClose(row.points, expected, `instance ${i} slot ${slot} row polygon matches its owning element polygon`);
+    const [cx, cy] = centerOf(inst.posSize);
+    assert.equal(clipShapeCoveragePx(expectedResolved[i], cx, cy), 1, `instance ${i} center covered by its owning polygon`);
+  }
+  assert.equal(usedSlots.size, 3, 'three distinct polygon slots used across the cumulative draw');
+  assert.deepEqual([...usedSlots].sort((a, b) => a - b), [0, 1, 2], 'slots are dense 0/1/2 matching A/B/C');
+
+  // ---- (c) Object.freeze(baseOptions): no throw, correct slots ------------
+  // Frozen options cannot receive the Symbol property; plan-carried ancestry
+  // maps (shared by identity across full/draw/segment views) still share one
+  // builder across spread options clones.
+  const frozenTriple = buildTripleClipPlan();
+  const frozenBase = Object.freeze({ target: new Float32Array(frozenTriple.plan.items.length * INSTANCE_STRIDE_FLOATS) });
+  const frozenFull = packRenderPlan(frozenTriple.plan, frozenBase);
+  assert.ok(frozenFull.clipTable && frozenFull.clipTable.shapeCount === 3, 'frozen options packs all three shapes');
+  assert.equal(Object.getOwnPropertySymbols(frozenBase).length, 0, 'frozen base options stays unmutated');
+  const frozenOwners = frozenTriple.plan.items.filter((it) => it.resolvedClipPath);
+  const frozenOwnerBase = Object.freeze({ target: new Float32Array(frozenOwners.length * INSTANCE_STRIDE_FLOATS) });
+  const frozenOwnerPacked = packRenderPlan({ items: frozenOwners }, frozenOwnerBase);
+  assert.ok(frozenOwnerPacked.clipTable && frozenOwnerPacked.clipTable.shapeCount === 3, 'frozen options without ancestry maps still packs via WeakMap fallback');
+  assert.deepEqual(frozenOwners.map((_, i) => paramsOf(frozenOwnerPacked.buffer, i)[2]), [0, 1, 2], 'frozen base owner slots A/B/C = 0/1/2');
+  const frozenOwnerAgain = packRenderPlan({ items: [frozenOwners[1]] }, frozenOwnerBase);
+  assert.equal(paramsOf(frozenOwnerAgain.buffer, 0)[2], 1, 'repeated frozen options object reuses its WeakMap builder slot');
+  assert.equal(frozenOwnerAgain.clipTable, frozenOwnerPacked.clipTable, 'repeated frozen options object shares the descriptor');
+
+  const fItems = frozenTriple.plan.items;
+  // Spread clones of the frozen base carry no Symbol; shared ancestry maps
+  // must keep the slots assigned by the full frozen pack.
+  const frozenSpreadLog = [];
+  for (const seg of [
+    { label: 'frozen-A', items: [fItems[0], fItems[1], fItems[6]], expected: [0, 0, -1] },
+    { label: 'frozen-B', items: [fItems[2], fItems[3]], expected: [1, 1] },
+    { label: 'frozen-C', items: [fItems[4], fItems[5]], expected: [2, 2] },
+  ]) {
+    const segOpts = { ...frozenBase, target: new Float32Array(seg.items.length * INSTANCE_STRIDE_FLOATS) };
+    assert.equal(Object.getOwnPropertySymbols(segOpts).length, 0, `${seg.label}: frozen base spread carries no Symbol context`);
+    const segPacked = packRenderPlan({ ...frozenTriple.plan, items: seg.items }, segOpts);
+    assert.equal(segPacked.clipTable.shapeCount, 3, `${seg.label}: all three shape rows present`);
+    const slots = seg.items.map((_, i) => paramsOf(segPacked.buffer, i)[2]);
+    assert.deepEqual(slots, seg.expected, `${seg.label}: slots stable under spread of frozen options`);
+    frozenSpreadLog.push(segPacked.clipTable);
+  }
+  assert.equal(frozenSpreadLog[0], frozenFull.clipTable, 'frozen spread segments share the full-pack clip table descriptor');
+  assert.equal(frozenSpreadLog[1], frozenFull.clipTable);
+  assert.equal(frozenSpreadLog[2], frozenFull.clipTable);
 });
