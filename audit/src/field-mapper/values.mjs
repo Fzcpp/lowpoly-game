@@ -1049,17 +1049,24 @@ function parseColorMix(args, context, label, depth = 0) {
   }
   const wa = pa / sum;
   const wb = pb / sum;
-  const mixedA = (a.color[3] * wa + b.color[3] * wb) * Math.min(1, sum / 100);
+  // CSS Color 5: interpolate premultiplied colors on the renormalized
+  // weights, then multiply the resulting alpha by the alpha multiplier
+  // (sum/100 when sum < 100, else 1). Channels un-premultiply against the
+  // pre-multiplier alpha so under-total mixes keep their hue instead of
+  // darkening toward black (mirrors air-style parseColorMix).
+  const premulA = a.color[3] * wa + b.color[3] * wb;
+  const alphaMult = Math.min(1, sum / 100);
+  const mixedA = premulA * alphaMult;
   const unpremultiply = (ca, cb) => {
-    if (!(mixedA > 0)) return 0;
-    return (ca * a.color[3] * wa + cb * b.color[3] * wb) / mixedA;
+    if (!(premulA > 0)) return 0;
+    return (ca * a.color[3] * wa + cb * b.color[3] * wb) / premulA;
   };
   if (linear) {
     const mixChannel = (ca, cb) => {
-      if (!(mixedA > 0)) return 0;
+      if (!(premulA > 0)) return 0;
       const la = linearizeSrgbChannel(ca);
       const lb = linearizeSrgbChannel(cb);
-      return srgbFromLinearChannel((la * a.color[3] * wa + lb * b.color[3] * wb) / mixedA);
+      return srgbFromLinearChannel((la * a.color[3] * wa + lb * b.color[3] * wb) / premulA);
     };
     return [
       mixChannel(a.color[0], b.color[0]),
