@@ -214,7 +214,101 @@ test('near-transparent text over visible text -> no TEXT_OVERLAP (alpha gate)', 
     ...glyphRun({ nodeId: 20, text: '卡组', x: 10, y: 10 }),
     ...glyphRun({ nodeId: 21, text: '8张', x: 10, y: 10, opacity: 0.1 }),
   ];
-  assert.equal(findByCode(scanRenderPlanAnomalies(planOf(byOpacity)), 'TEXT_OVERLAP').length, 0);
+  // glyphRun items are plan-shaped (role + extra + array rect), so the helper
+  // must premultiply the opacity into color[3] itself to express a painted
+  // alpha of 0.1; a bare opacity field on a plan-shaped item is already
+  // accounted for in color[3] and must not be re-multiplied (P2-1).
+  const byOpacityPremultiplied = [
+    ...glyphRun({ nodeId: 20, text: '卡组', x: 10, y: 10 }),
+    ...glyphRun({ nodeId: 21, text: '8张', x: 10, y: 10, color: [0, 0, 0, 0.1], opacity: 0.1 }),
+  ];
+  assert.equal(findByCode(scanRenderPlanAnomalies(planOf(byOpacityPremultiplied)), 'TEXT_OVERLAP').length, 0);
+  assert.equal(findByCode(scanRenderPlanAnomalies(planOf(byOpacity)), 'TEXT_OVERLAP').length, 1);
+});
+
+test('real plan shape: premultiplied color[3] is trusted, opacity is not re-multiplied', () => {
+  // buildRenderPlan already multiplies the accumulated opacity into color[3]
+  // (see air-render/batch.mjs plan-shape contract), so a real item with base
+  // alpha 0.4 under a 0.6-opacity ancestor arrives as color[3]=0.24 with
+  // opacity=0.6. The old color*opacity product (0.144) fell under the 0.2
+  // gate and silently missed this faint-but-visible overlap.
+  const planShapeItem = (nodeId, text, color, opacity) => glyphRun({ nodeId, text, x: 10, y: 10, color, opacity });
+  const realShape = [
+    ...planShapeItem(20, '卡组', [0, 0, 0, 0.24], 0.6),
+    ...planShapeItem(21, '8张', [0, 0, 0, 1], 1),
+  ];
+  assert.equal(findByCode(scanRenderPlanAnomalies(planOf(realShape)), 'TEXT_OVERLAP').length, 1);
+  // Same painted alpha expressed color-only must also flag (parity).
+  const colorOnly = [
+    ...planShapeItem(20, '卡组', [0, 0, 0, 0.24], 1),
+    ...planShapeItem(21, '8张', [0, 0, 0, 1], 1),
+  ];
+  assert.equal(findByCode(scanRenderPlanAnomalies(planOf(colorOnly)), 'TEXT_OVERLAP').length, 1);
+  // A painted alpha at/below the gate stays silent in real shape too.
+  const faint = [
+    ...planShapeItem(20, '卡组', [0, 0, 0, 0.12], 0.6),
+    ...planShapeItem(21, '8张', [0, 0, 0, 1], 1),
+  ];
+  assert.equal(findByCode(scanRenderPlanAnomalies(planOf(faint)), 'TEXT_OVERLAP').length, 0);
+});
+
+test('non-plan shape falls back to color alpha times opacity', () => {
+  // Hand-built items without the full plan shape (no role/extra/rect triple)
+  // keep the color*opacity product, so an opacity-only fade still hides text.
+  const items = [
+    ...glyphRun({ nodeId: 20, text: '卡组', x: 10, y: 10 }),
+    { kind: RENDER_KIND.GLYPH, nodeId: 21, text: '8张', rect: [10, 10, 20, 16], color: [0, 0, 0, 1], opacity: 0.1, matrix: [1, 0, 0, 1, 0, 0] },
+  ];
+  assert.equal(findByCode(scanRenderPlanAnomalies(planOf(items)), 'TEXT_OVERLAP').length, 0, JSON.stringify(scanRenderPlanAnomalies(planOf(items)).anomalies));
+});
+
+test('same-owner runs separated by other paint still suppress via the owner guard', () => {
+  // Clustering only merges CONSECUTIVE glyphs of one run; here a foreign BOX
+  // item sits between the two same-owner runs, so each run forms its own
+  // line box over the same rect. Only the same-owner guard (not clustering,
+  // not ancestor metadata) can suppress this pair.
+  const items = [
+    ...glyphRun({ nodeId: 10, text: 'ABCD', x: 10, y: 10 }),
+    boxItem({ nodeId: 99, rect: [200, 200, 10, 10] }),
+    ...glyphRun({ nodeId: 10, text: 'WXYZ', x: 10, y: 10 }),
+  ];
+  const result = scanRenderPlanAnomalies(planOf(items));
+  assert.equal(findByCode(result, 'TEXT_OVERLAP').length, 0, JSON.stringify(result.anomalies));
+});
+
+test('pathological overlap storm is capped and truncated instead of exploding', () => {
+  // 500 mutually-overlapping different-owner labels previously produced
+  // 124,752 pair anomalies (and hung at 3000 owners). The scanner must cap
+  // per-code emission and keep runtime bounded.
+  const items = [];
+  for (let n = 0; n < 500; n++) {
+    items.push(...glyphRun({ nodeId: 1000 + n, text: `标${n}`, x: 10, y: 10 }));
+  }
+  const t0 = Date.now();
+  const result = scanRenderPlanAnomalies(planOf(items));
+  const elapsed = Date.now() - t0;
+  const overlaps = findByCode(result, 'TEXT_OVERLAP');
+  assert.ok(overlaps.length >= 1, 'storm must still be reported');
+  assert.ok(overlaps.length <= 101, `overlap anomalies must be capped, got ${overlaps.length}`);
+  // The truncated marker is the last TEXT_OVERLAP-family anomaly (DUPLICATE_TEXT
+  // is emitted by a later scan, so it may follow it in the overall list).
+  const family = result.anomalies.filter((a) => a.code.startsWith('TEXT_OVERLAP'));
+  assert.equal(family[family.length - 1].code, 'TEXT_OVERLAP_TRUNCATED');
+  assert.ok(elapsed < 5000, `storm scan took ${elapsed}ms`);
+});
+
+test('duplicate storm at distinct positions does not slow the scanner', () => {
+  // 3000 same-text rows at distinct y: the duplicate union scan must bucket
+  // by position instead of comparing every pair.
+  const items = [];
+  for (let n = 0; n < 3000; n++) {
+    items.push(boxItem({ nodeId: 2000 + n, rect: [10, 10 + n * 20, 60, 16], text: '当前卡组' }));
+  }
+  const t0 = Date.now();
+  const result = scanRenderPlanAnomalies(planOf(items));
+  const elapsed = Date.now() - t0;
+  assert.equal(result.ok, true, JSON.stringify(result.anomalies.slice(0, 3)));
+  assert.ok(elapsed < 5000, `duplicate scan took ${elapsed}ms`);
 });
 
 test('parent metadata suppresses overlap between parent and child owners', () => {

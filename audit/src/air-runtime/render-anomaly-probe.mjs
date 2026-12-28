@@ -46,9 +46,16 @@
  *   - `overlapRatioThreshold` (alias `overlapThreshold`): ratio in (0, 1],
  *     default 0.35.
  *   - `minAlpha` (alias `alphaThreshold`): effective-alpha floor, default 0.2.
- *     Effective alpha = `clamp01(color[3]) * clamp01(opacity)` per item;
- *     a cluster's alpha is the max over its items.
+ *     Effective alpha follows the air-render/batch.mjs plan-shape contract:
+ *     plan-shaped items (`role` + `extra` + array `rect`) already carry the
+ *     accumulated opacity premultiplied into `color[3]`, so their alpha is
+ *     `clamp01(color[3])` alone; non-plan items use
+ *     `clamp01(color[3]) * clamp01(opacity)`. A cluster's alpha is the max
+ *     over its items.
  *   - `duplicateMinCount`: copies needed for DUPLICATE_TEXT, default 3.
+ *   - `maxAnomaliesPerCode`: TEXT_OVERLAP emission cap, default 100; past the
+ *     cap one `TEXT_OVERLAP_TRUNCATED` marker is appended instead of the
+ *     remaining pair anomalies, so pathological plans stay bounded.
  *   - `parentOf`: Map or plain object mapping owner id -> parent owner id,
  *     for suppression of declared ancestor/descendant overlaps.
  *
@@ -63,6 +70,7 @@ import { RENDER_KIND } from '../air-contracts/instance-layout.mjs';
 
 export const ANOMALY_CODES = Object.freeze({
   TEXT_OVERLAP: 'TEXT_OVERLAP',
+  TEXT_OVERLAP_TRUNCATED: 'TEXT_OVERLAP_TRUNCATED',
   DUPLICATE_TEXT: 'DUPLICATE_TEXT',
   NON_FINITE_GEOMETRY: 'NON_FINITE_GEOMETRY',
   ZERO_SIZE_PAINT: 'ZERO_SIZE_PAINT',
@@ -71,6 +79,10 @@ export const ANOMALY_CODES = Object.freeze({
 const DEFAULT_OVERLAP_RATIO = 0.35;
 const DEFAULT_MIN_ALPHA = 0.2;
 const DEFAULT_DUPLICATE_MIN_COUNT = 3;
+// Per-code emission cap for the overlap scan: a pathological plan (e.g. a
+// runaway repeated-label bug painting thousands of copies over one spot)
+// must not make the scanner itself hang/OOM emitting O(n^2) pair anomalies.
+const DEFAULT_MAX_ANOMALIES_PER_CODE = 100;
 
 function clamp01(value) {
   const n = Number(value);
@@ -171,29 +183,54 @@ function resolveOptions(options) {
       source, ['minAlpha', 'alphaThreshold'], DEFAULT_MIN_ALPHA, { min: 0, max: 1 },
     ),
     duplicateMinCount: optionCount(source, ['duplicateMinCount'], DEFAULT_DUPLICATE_MIN_COUNT),
+    maxAnomaliesPerCode: optionCount(source, ['maxAnomaliesPerCode'], DEFAULT_MAX_ANOMALIES_PER_CODE),
     parentMap,
   };
 }
 
-// Effective painted alpha: color alpha times accumulated opacity. A missing
+// M520 plan-shape detection, mirroring air-render/batch.mjs: an item is
+// plan-shaped when it owns `role` and `extra` and carries an array `rect`.
+// For plan-shaped items render-plan has ALREADY multiplied the accumulated
+// opacity into color[3] (and stored it separately in item.opacity), so the
+// bare color alpha is the painted alpha — re-multiplying would square the
+// opacity factor and hide faint-but-visible text under translucent
+// ancestors. Non-plan items keep the color*opacity product.
+function isPlanShaped(item) {
+  try {
+    if (item === null || typeof item !== 'object') return false;
+    const has = (key) => Object.prototype.hasOwnProperty.call(item, key);
+    return has('role') && has('extra') && Array.isArray(readField(item, 'rect'));
+  } catch (_shapeError) {
+    return false;
+  }
+}
+
+// Effective painted alpha. Plan-shaped items trust color[3] (already
+// premultiplied); other items use color alpha times opacity. A missing
 // color/opacity channel assumes 1 (buildRenderPlan always emits both; only
 // hand-built plans may omit them, and assuming opaque is the safe side for
 // an anomaly probe).
 function effectiveAlpha(item) {
   let colorAlpha = 1;
+  let colorAlphaKnown = false;
   try {
     const color = readField(item, 'color');
     if (Array.isArray(color) || ArrayBuffer.isView(color)) {
       if (color.length >= 4 && typeof color[3] === 'number' && Number.isFinite(color[3])) {
         colorAlpha = clamp01(color[3]);
+        colorAlphaKnown = true;
       }
     } else if (color !== null && typeof color === 'object') {
       const a = color.a !== undefined ? color.a : color.alpha;
-      if (typeof a === 'number' && Number.isFinite(a)) colorAlpha = clamp01(a);
+      if (typeof a === 'number' && Number.isFinite(a)) {
+        colorAlpha = clamp01(a);
+        colorAlphaKnown = true;
+      }
     }
   } catch (_alphaError) {
     colorAlpha = 1;
   }
+  if (colorAlphaKnown && isPlanShaped(item)) return colorAlpha;
   let opacity = 1;
   const rawOpacity = readField(item, 'opacity');
   if (typeof rawOpacity === 'number' && Number.isFinite(rawOpacity)) opacity = clamp01(rawOpacity);
@@ -432,27 +469,92 @@ function isAncestorPair(a, b, parentMap) {
   return false;
 }
 
+// Grid-bucketed candidate pair generation: boxes are hashed into uniform
+// cells of `cellSize` (the max box dimension, so any two intersecting boxes
+// share a cell) and only pairs sharing a cell are ever compared. This keeps
+// the overlap and duplicate scans near-linear on real pages, where line
+// boxes rarely share y bands, instead of O(n^2) over every pair.
+function bucketPairs(boxes, cellSize) {
+  const keyOf = (box) => {
+    const cx0 = Math.floor(box.rect.x / cellSize);
+    const cy0 = Math.floor(box.rect.y / cellSize);
+    const cx1 = Math.floor((box.rect.x + box.rect.w) / cellSize);
+    const cy1 = Math.floor((box.rect.y + box.rect.h) / cellSize);
+    const keys = [];
+    for (let cx = cx0; cx <= cx1; cx++) {
+      for (let cy = cy0; cy <= cy1; cy++) keys.push(`${cx},${cy}`);
+    }
+    return keys;
+  };
+  const grid = new Map();
+  for (let i = 0; i < boxes.length; i++) {
+    for (const key of keyOf(boxes[i])) {
+      const cell = grid.get(key);
+      if (cell) cell.push(i);
+      else grid.set(key, [i]);
+    }
+  }
+  const seen = new Set();
+  const pairs = [];
+  for (const cell of grid.values()) {
+    if (cell.length < 2) continue;
+    for (let a = 0; a < cell.length; a++) {
+      for (let b = a + 1; b < cell.length; b++) {
+        const i = cell[a] < cell[b] ? cell[a] : cell[b];
+        const j = cell[a] < cell[b] ? cell[b] : cell[a];
+        const pairKey = i * boxes.length + j;
+        if (seen.has(pairKey)) continue;
+        seen.add(pairKey);
+        pairs.push([i, j]);
+      }
+    }
+  }
+  return pairs;
+}
+
+function overlapCellSize(boxes) {
+  let max = 0;
+  for (const box of boxes) {
+    max = Math.max(max, box.rect.w, box.rect.h);
+  }
+  return max > 0 ? max : 1;
+}
+
 function scanTextOverlap(boxes, options, anomalies) {
   const visible = boxes.filter((box) => box.rect.w > 0 && box.rect.h > 0 && box.alpha > options.minAlpha);
-  for (let i = 0; i < visible.length; i++) {
-    for (let j = i + 1; j < visible.length; j++) {
-      const a = visible[i];
-      const b = visible[j];
-      if (a.owner !== undefined && b.owner !== undefined && a.owner === b.owner) continue;
-      if (isAncestorPair(a, b, options.parentMap)) continue;
-      const area = intersectionArea(a.rect, b.rect);
-      if (!(area > 0)) continue;
-      const ratio = area / Math.min(a.rect.w * a.rect.h, b.rect.w * b.rect.h);
-      if (!(ratio > options.overlapRatioThreshold)) continue;
-      anomalies.push({
-        code: ANOMALY_CODES.TEXT_OVERLAP,
-        detail: `text boxes overlap: ${ratio.toFixed(3)} of the smaller box`
-          + ` (threshold ${options.overlapRatioThreshold})`
-          + ` owners ${String(a.owner)} / ${String(b.owner)}`
-          + ` texts ${JSON.stringify(a.text)} / ${JSON.stringify(b.text)}`,
-        indices: [...a.indices, ...b.indices].sort((x, y) => x - y),
-      });
+  if (visible.length < 2) return;
+  const pairs = bucketPairs(visible, overlapCellSize(visible));
+  let emitted = 0;
+  let truncated = false;
+  for (const [i, j] of pairs) {
+    if (emitted >= options.maxAnomaliesPerCode) {
+      truncated = true;
+      break;
     }
+    const a = visible[i];
+    const b = visible[j];
+    if (a.owner !== undefined && b.owner !== undefined && a.owner === b.owner) continue;
+    if (isAncestorPair(a, b, options.parentMap)) continue;
+    const area = intersectionArea(a.rect, b.rect);
+    if (!(area > 0)) continue;
+    const ratio = area / Math.min(a.rect.w * a.rect.h, b.rect.w * b.rect.h);
+    if (!(ratio > options.overlapRatioThreshold)) continue;
+    anomalies.push({
+      code: ANOMALY_CODES.TEXT_OVERLAP,
+      detail: `text boxes overlap: ${ratio.toFixed(3)} of the smaller box`
+        + ` (threshold ${options.overlapRatioThreshold})`
+        + ` owners ${String(a.owner)} / ${String(b.owner)}`
+        + ` texts ${JSON.stringify(a.text)} / ${JSON.stringify(b.text)}`,
+      indices: [...a.indices, ...b.indices].sort((x, y) => x - y),
+    });
+    emitted++;
+  }
+  if (truncated) {
+    anomalies.push({
+      code: ANOMALY_CODES.TEXT_OVERLAP_TRUNCATED,
+      detail: `TEXT_OVERLAP anomalies truncated at ${options.maxAnomaliesPerCode} per code; more overlapping pairs exist`,
+      indices: [],
+    });
   }
 }
 
@@ -495,7 +597,17 @@ function scanDuplicateText(boxes, textRuns, options, anomalies, itemCount = 0) {
   for (const [normalized, list] of byText) {
     if (list.length < options.duplicateMinCount) continue;
     // Union copies whose rects touch; report each maximal overlapping group
-    // that reaches the minimum count.
+    // that reaches the minimum count. Adjacency comes from the same grid
+    // bucketing as the overlap scan, so thousands of same-text rows at
+    // distinct y never degenerate into an O(n^2) pairwise walk.
+    const adjacency = new Map();
+    for (const [i, j] of bucketPairs(list, overlapCellSize(list))) {
+      if (!(intersectionArea(list[i].rect, list[j].rect) > 0)) continue;
+      if (!adjacency.has(i)) adjacency.set(i, []);
+      if (!adjacency.has(j)) adjacency.set(j, []);
+      adjacency.get(i).push(j);
+      adjacency.get(j).push(i);
+    }
     const used = new Array(list.length).fill(false);
     for (let i = 0; i < list.length; i++) {
       if (used[i]) continue;
@@ -504,13 +616,11 @@ function scanDuplicateText(boxes, textRuns, options, anomalies, itemCount = 0) {
       const queue = [i];
       while (queue.length > 0) {
         const current = queue.shift();
-        for (let k = 0; k < list.length; k++) {
+        for (const k of adjacency.get(current) || []) {
           if (used[k]) continue;
-          if (intersectionArea(list[current].rect, list[k].rect) > 0) {
-            used[k] = true;
-            group.push(list[k]);
-            queue.push(k);
-          }
+          used[k] = true;
+          group.push(list[k]);
+          queue.push(k);
         }
       }
       if (group.length < options.duplicateMinCount) continue;
