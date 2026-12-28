@@ -19,6 +19,10 @@
  *   时按 M520 的两种历史布局（旧 `[aux0, opacity, aux2, aux3]`、新规范槽位）解释，其余情况按上述规范槽位解释。
  *   `gradient` / `shadow` / `stops` 总是映射进规范槽位。
  * - M520 plan item 的 color 已乘过 opacity（`opacity` 另存于 item.opacity），plan item 形状下不再重复乘 opacity。
+ * - M1492 椭圆圆角：`aRadius` 写水平半径 `[rxTL, rxTR, rxBR, rxBL]`，`aRadiusY` 写垂直半径
+ *   `[ryTL, ryTR, ryBR, ryBL]`；输入支持拆分字段（`aRadius`/`aRadiusY` 或 `radius`/`radiusY`）与
+ *   8 长度交错数组 `[rxTL,ryTL, rxTR,ryTR, rxBR,ryBR, rxBL,ryBL]`。只给水平半径的圆角调用方
+ *   （rx == ry）自动镜像到 aRadiusY，保持既有圆角语义逐字节不变。
  * - 渐变 stops 满足 CSS Images §3.4.1：缺失位置在最近已指定邻居间均匀分布，位置单调不减钳制（不排序、不交换颜色）。
  * - 带 stops 且未给 stopBase 时，若有 GradientTableBuilder（RenderBatcher / groupInstances 内部自动提供）
  *   则 intern 进该表并把 stopBase 写入实例槽；`groupInstances` 返回 `gradTable`。
@@ -730,6 +734,26 @@ function normalizeRadii(raw) {
   return [0, 0, 0, 0];
 }
 
+// M1492: horizontal + vertical elliptical corner radii. Accepted forms:
+// - split pair (rawX horizontal, rawY vertical): each through normalizeRadii;
+// - a single 8-length array/view in interleaved corner order
+//   [rxTL, ryTL, rxTR, ryTR, rxBR, ryBR, rxBL, ryBL];
+// - horizontal-only input mirrors into the vertical slot (legacy circles).
+function normalizeRadiiPair(raw, rawY) {
+  if (raw !== undefined && raw !== null
+    && (Array.isArray(raw) || ArrayBuffer.isView(raw)) && raw.length >= 8) {
+    const interleavedX = [raw[0], raw[2], raw[4], raw[6]].map((v) => Math.max(0, finiteOr(v, 0)));
+    const interleavedY = [raw[1], raw[3], raw[5], raw[7]].map((v) => Math.max(0, finiteOr(v, 0)));
+    return {
+      x: interleavedX,
+      y: rawY !== undefined && rawY !== null ? normalizeRadii(rawY) : interleavedY,
+    };
+  }
+  const x = normalizeRadii(raw);
+  if (rawY !== undefined && rawY !== null) return { x, y: normalizeRadii(rawY) };
+  return { x, y: x.slice() };
+}
+
 export function isTexturedRenderKind(kind) {
   return kind === RENDER_KIND.TEXTURE_QUAD
     || kind === RENDER_KIND.GLYPH
@@ -1323,7 +1347,17 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
     ? readVec4(mat2Raw, [0, 0, 0, 0])
     : [finiteOr(pick('tx'), txDefault), finiteOr(pick('ty'), tyDefault), ox, oy];
 
-  fields.aRadius = pick('aRadius') ? readVec4(pick('aRadius'), [0, 0, 0, 0]) : normalizeRadii(pick('radius') !== undefined ? pick('radius') : pick('radii'));
+  // M1492: horizontal radii -> aRadius, vertical radii -> aRadiusY. Circle
+  // callers that only pass radius/aRadius mirror horizontally into both slots.
+  const radiusRaw = pick('aRadius') !== undefined
+    ? pick('aRadius')
+    : (pick('radius') !== undefined ? pick('radius') : pick('radii'));
+  const radiusYRaw = pick('aRadiusY') !== undefined
+    ? pick('aRadiusY')
+    : (pick('radiusY') !== undefined ? pick('radiusY') : pick('radiiY'));
+  const radiiPair = normalizeRadiiPair(radiusRaw, radiusYRaw);
+  fields.aRadius = radiiPair.x;
+  fields.aRadiusY = radiiPair.y;
 
   if (pick('fromStyleFlags') === true) {
     throw new TypeError('air-render: raw style-contract FLAGS must not be copied into aParams.w; use resolveShadowEncoding / instanceFlagsFromShadow');
@@ -1829,6 +1863,9 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
           if (gradNorm.repeating) flags |= INSTANCE_FLAGS.GRADIENT_REPEAT;
           aColor = geom.color.slice();
           fields.aRadius = [stopBase, stopCount, geom.mode, 0];
+          // aRadius carries gradient stops here, never corner radii; keep
+          // aRadiusY zeroed so no stale elliptical radius leaks in.
+          fields.aRadiusY = [0, 0, 0, 0];
         }
       }
     }
@@ -3335,6 +3372,7 @@ export function expandPerSideBorderSpecs(spec) {
   }
   let rect = null;
   let radii = null;
+  let radiiY = null;
   try {
     const posSizeRaw = pick('aPosSize');
     const rectRaw = pick('rect');
@@ -3359,7 +3397,11 @@ export function expandPerSideBorderSpecs(spec) {
     }
     const radiiRaw = pick('aRadius') !== undefined ? pick('aRadius')
       : (pick('radius') !== undefined ? pick('radius') : pick('radii'));
-    radii = normalizeRadii(radiiRaw);
+    const radiiYRaw = pick('aRadiusY') !== undefined ? pick('aRadiusY')
+      : (pick('radiusY') !== undefined ? pick('radiusY') : pick('radiiY'));
+    const radiiPair = normalizeRadiiPair(radiiRaw, radiiYRaw);
+    radii = radiiPair.x;
+    radiiY = radiiPair.y;
   } catch (_e) {
     return [spec];
   }
@@ -3389,10 +3431,10 @@ export function expandPerSideBorderSpecs(spec) {
   }
   if (!fill || typeof fill !== 'object') return [spec];
   const strips = [
-    topW > 0 && topBand > 0 ? { rect: [bx, by, bw, topBand], radius: [radii[0], radii[1], 0, 0], width: topW } : null,
-    bottomW > 0 && bottomBand > 0 ? { rect: [bx, by + bh - bottomBand, bw, bottomBand], radius: [0, 0, radii[2], radii[3]], width: bottomW } : null,
-    leftW > 0 && leftBand > 0 && sideH > 0 ? { rect: [bx, by + topBand, leftBand, sideH], radius: [0, 0, 0, 0], width: leftW } : null,
-    rightW > 0 && rightBand > 0 && sideH > 0 ? { rect: [bx + bw - rightBand, by + topBand, rightBand, sideH], radius: [0, 0, 0, 0], width: rightW } : null,
+    topW > 0 && topBand > 0 ? { rect: [bx, by, bw, topBand], radius: [radii[0], radii[1], 0, 0], radiusY: [radiiY[0], radiiY[1], 0, 0], width: topW } : null,
+    bottomW > 0 && bottomBand > 0 ? { rect: [bx, by + bh - bottomBand, bw, bottomBand], radius: [0, 0, radii[2], radii[3]], radiusY: [0, 0, radiiY[2], radiiY[3]], width: bottomW } : null,
+    leftW > 0 && leftBand > 0 && sideH > 0 ? { rect: [bx, by + topBand, leftBand, sideH], radius: [0, 0, 0, 0], radiusY: [0, 0, 0, 0], width: leftW } : null,
+    rightW > 0 && rightBand > 0 && sideH > 0 ? { rect: [bx + bw - rightBand, by + topBand, rightBand, sideH], radius: [0, 0, 0, 0], radiusY: [0, 0, 0, 0], width: rightW } : null,
   ].filter((s) => s && s.rect[2] > 0 && s.rect[3] > 0);
   if (strips.length === 0) return [spec];
   const borderColorRaw = pick('aBorderColor') !== undefined ? pick('aBorderColor') : pick('borderColor');
@@ -3445,6 +3487,8 @@ export function expandPerSideBorderSpecs(spec) {
     copy.aPosSize = stripPos;
     copy.radius = strip.radius.slice();
     copy.aRadius = strip.radius.slice();
+    copy.radiusY = strip.radiusY.slice();
+    copy.aRadiusY = strip.radiusY.slice();
     copy.color = paintColor.slice();
     copy.aColor = paintColor.slice();
     copy.extra = [0, 0, 0, 0];
@@ -3474,6 +3518,8 @@ export function expandPerSideBorderSpecs(spec) {
       fieldsCopy.aPosSize = stripPos.slice();
       fieldsCopy.radius = strip.radius.slice();
       fieldsCopy.aRadius = strip.radius.slice();
+      fieldsCopy.radiusY = strip.radiusY.slice();
+      fieldsCopy.aRadiusY = strip.radiusY.slice();
       fieldsCopy.color = paintColor.slice();
       fieldsCopy.aColor = paintColor.slice();
       fieldsCopy.extra = [0, 0, 0, 0];
@@ -3813,6 +3859,8 @@ export function expandGlyphTextShadowSpecs(spec) {
       }
       if (fieldsCopy.aExtra !== undefined) fieldsCopy.aExtra = [0, 0, 0, 0];
       if (fieldsCopy.aRadius !== undefined) fieldsCopy.aRadius = [0, 0, 0, 0];
+      if (fieldsCopy.aRadiusY !== undefined) fieldsCopy.aRadiusY = [0, 0, 0, 0];
+      if (fieldsCopy.radiusY !== undefined) fieldsCopy.radiusY = [0, 0, 0, 0];
       if (fieldsCopy.aBorderColor !== undefined) fieldsCopy.aBorderColor = [0, 0, 0, 0];
       if (fieldsCopy.borderColor !== undefined) delete fieldsCopy.borderColor;
       // Outer copy.color (set below) must win the pick('aColor') race.
@@ -3826,6 +3874,8 @@ export function expandGlyphTextShadowSpecs(spec) {
       copy.aParams = p;
     }
     if (copy.aRadius !== undefined) copy.aRadius = [0, 0, 0, 0];
+    if (copy.aRadiusY !== undefined) copy.aRadiusY = [0, 0, 0, 0];
+    if (copy.radiusY !== undefined) copy.radiusY = [0, 0, 0, 0];
     if (copy.aExtra !== undefined) copy.aExtra = [0, 0, 0, 0];
     if (copy.aBorderColor !== undefined) copy.aBorderColor = [0, 0, 0, 0];
     if (copy.borderColor !== undefined) delete copy.borderColor;
@@ -3870,6 +3920,8 @@ function buildHollowStrokeCopy(spec) {
       sc.aParams = p;
     }
     if (sc.aRadius !== undefined) sc.aRadius = [0, 0, 0, 0];
+    if (sc.aRadiusY !== undefined) sc.aRadiusY = [0, 0, 0, 0];
+    delete sc.radiusY;
     if (sc.fields && typeof sc.fields === 'object') {
       let fieldsCopy = null;
       try { fieldsCopy = { ...sc.fields }; } catch (_e) { fieldsCopy = null; }
@@ -3887,6 +3939,8 @@ function buildHollowStrokeCopy(spec) {
           fieldsCopy.aParams = p;
         }
         if (fieldsCopy.aRadius !== undefined) fieldsCopy.aRadius = [0, 0, 0, 0];
+        if (fieldsCopy.aRadiusY !== undefined) fieldsCopy.aRadiusY = [0, 0, 0, 0];
+        delete fieldsCopy.radiusY;
         sc.fields = fieldsCopy;
       }
     }
@@ -6001,7 +6055,7 @@ export function expandFormControlSpecs(spec) {
   const opacityRaw = pick('opacity');
   const opacityFactor = opacityRaw !== undefined ? clamp01(finiteOr(opacityRaw, 1)) : 1;
   const withOpacity = (c) => (c ? [c[0], c[1], c[2], c[3] * opacityFactor] : null);
-  const makeCopy = (slots, fillColor, strokeColor, copyRect, copyRadius) => {
+  const makeCopy = (slots, fillColor, strokeColor, copyRect, copyRadius, copyRadiusY) => {
     let copy = null;
     try { copy = stripFormControlDeclaration(spec); } catch (_e) { return null; }
     if (!copy || typeof copy !== 'object') return null;
@@ -6061,6 +6115,9 @@ export function expandFormControlSpecs(spec) {
         if (fieldsCopy.radius !== undefined) delete fieldsCopy.radius;
         if (fieldsCopy.radii !== undefined) delete fieldsCopy.radii;
         if (fieldsCopy.aRadius !== undefined) delete fieldsCopy.aRadius;
+        if (fieldsCopy.radiusY !== undefined) delete fieldsCopy.radiusY;
+        if (fieldsCopy.radiiY !== undefined) delete fieldsCopy.radiiY;
+        if (fieldsCopy.aRadiusY !== undefined) delete fieldsCopy.aRadiusY;
         if (fieldsCopy.borderWidth !== undefined) fieldsCopy.borderWidth = 0;
         if (fieldsCopy.border !== undefined) delete fieldsCopy.border;
         if (fieldsCopy.aColor !== undefined) delete fieldsCopy.aColor;
@@ -6092,6 +6149,14 @@ export function expandFormControlSpecs(spec) {
     copy.rect = copyRect.slice();
     if (copy.aPosSize !== undefined) copy.aPosSize = copyRect.slice();
     copy.radius = copyRadius.slice();
+    delete copy.aRadius;
+    delete copy.aRadiusY;
+    if (copyRadiusY && !(copyRadiusY[0] === copyRadius[0] && copyRadiusY[1] === copyRadius[1]
+      && copyRadiusY[2] === copyRadius[2] && copyRadiusY[3] === copyRadius[3])) {
+      copy.radiusY = copyRadiusY.slice();
+    } else {
+      delete copy.radiusY;
+    }
     copy.role = 'form-control';
     return copy;
   };
@@ -6127,7 +6192,44 @@ export function expandFormControlSpecs(spec) {
     } catch (_e) { /* degrade below */ }
     return [0, 0, 0, 0];
   };
+  const elementRadiusY = () => {
+    const rRaw = pick('radiusY') !== undefined ? pick('radiusY')
+      : (pick('aRadiusY') !== undefined ? pick('aRadiusY') : pick('radiiY'));
+    if (rRaw === undefined || rRaw === null) return null;
+    try {
+      if (Array.isArray(rRaw) || ArrayBuffer.isView(rRaw)) {
+        if (rRaw.length >= 8) {
+          return [1, 3, 5, 7].map((i) => Math.max(0, finiteOr(rRaw[i], 0)));
+        }
+        if (rRaw.length === 1) {
+          const v = Math.max(0, finiteOr(rRaw[0], 0));
+          return [v, v, v, v];
+        }
+        if (rRaw.length === 2) {
+          const a = Math.max(0, finiteOr(rRaw[0], 0));
+          const b = Math.max(0, finiteOr(rRaw[1], a));
+          return [a, b, a, b];
+        }
+        return [
+          Math.max(0, finiteOr(rRaw[0], 0)), Math.max(0, finiteOr(rRaw[1], 0)),
+          Math.max(0, finiteOr(rRaw[2], 0)), Math.max(0, finiteOr(rRaw[3], 0)),
+        ];
+      }
+      if (typeof rRaw === 'number') {
+        const v = Math.max(0, finiteOr(rRaw, 0));
+        return [v, v, v, v];
+      }
+      if (rRaw && typeof rRaw === 'object') {
+        return [
+          Math.max(0, finiteOr(rRaw.tl, 0)), Math.max(0, finiteOr(rRaw.tr, 0)),
+          Math.max(0, finiteOr(rRaw.br, 0)), Math.max(0, finiteOr(rRaw.bl, 0)),
+        ];
+      }
+    } catch (_e) { /* degrade below */ }
+    return null;
+  };
   const radius = elementRadius();
+  const radiusY = elementRadiusY() || radius.slice();
   const out = [];
   // Guard: a declaration whose `kind` string leaked onto the spec's own
   // `kind` field (some callers write {kind:'range', formControl:{...}})
@@ -6140,7 +6242,7 @@ export function expandFormControlSpecs(spec) {
     {
       const trackAccent = norm.disabled ? [0, 0, 0, 0] : (norm.accentColor || [0, 0, 0, 0]);
       const trackSlots = [0, norm.fraction, 0, 0];
-      const track = makeCopy(trackSlots, withOpacity(baseColor), withOpacity(trackAccent), rect, radius);
+      const track = makeCopy(trackSlots, withOpacity(baseColor), withOpacity(trackAccent), rect, radius, radiusY);
       if (track) out.push(track);
     }
     {
@@ -6162,7 +6264,7 @@ export function expandFormControlSpecs(spec) {
         const rv = Math.min(thumbRect[2], thumbRect[3]) / 2;
         thumbRadius = [rv, rv, rv, rv];
       }
-      const thumb = makeCopy([1, 0, 0, norm.borderWidth], withOpacity(thumbFill), withOpacity(thumbBorder), thumbRect, thumbRadius);
+      const thumb = makeCopy([1, 0, 0, norm.borderWidth], withOpacity(thumbFill), withOpacity(thumbBorder), thumbRect, thumbRadius, thumbRadius);
       if (thumb) out.push(thumb);
     }
     if (out.length) return out;
@@ -6173,12 +6275,12 @@ export function expandFormControlSpecs(spec) {
     const accentOn = checkedPaint && norm.accentColor;
     const fill = accentOn ? norm.accentColor : baseColor;
     const mark = norm.markColor || (accentOn ? [1, 1, 1, 1] : [0, 0, 0, 0]);
-    const copy = makeCopy(formControlSlotsOf(norm), withOpacity(fill), withOpacity(mark), rect, radius);
+    const copy = makeCopy(formControlSlotsOf(norm), withOpacity(fill), withOpacity(mark), rect, radius, radiusY);
     return copy ? [copy] : [spec];
   }
   if (norm.kind === 'radio') {
     const mark = norm.dotColor || norm.markColor || norm.accentColor || [0, 0, 0, 0];
-    const copy = makeCopy(formControlSlotsOf(norm), withOpacity(baseColor), withOpacity(mark), rect, radius);
+    const copy = makeCopy(formControlSlotsOf(norm), withOpacity(baseColor), withOpacity(mark), rect, radius, radiusY);
     return copy ? [copy] : [spec];
   }
   return [spec];

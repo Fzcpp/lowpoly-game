@@ -7,7 +7,12 @@
  * - aMatLoc1 (loc 2)：2D 仿射线性部分 [a, b, c, d]。
  * - aMatLoc2 (loc 3)：[tx, ty, originX, originY]；tx/ty 为 CSS px 平移，originX/originY 为
  *   相对盒左上角的局部变换原点（CSS px）。screen = pos.xy + origin + M*(local - origin) + t。
- * - aRadius (loc 4)：[rTL, rTR, rBR, rBL] 四角圆角半径（CSS px）。
+ * - aRadius (loc 4)：[rxTL, rxTR, rxBR, rxBL] 四角椭圆圆角的水平半径（CSS px）。
+ * - aRadiusY (loc 11)：[ryTL, ryTR, ryBR, ryBL] 四角椭圆圆角的垂直半径（CSS px）。
+ *   M1492：render-plan 在 plan 期按 CSS 全局角重叠缩放因子 f 对八个半径统一缩放，
+ *   圆形圆角 rx == ry 时两个 vec4 相同；SDF 在局部像素坐标（vLocalPx，y 向下）求值，
+ *   随 world 变换（旋转/缩放）整体旋转缩放。仅为兼容只写 aRadius 的调用方，
+ *   aRadiusY 缺省时按 aRadius 镜像（仍是圆）。
  * - aColor (loc 5)：非预乘 RGBA 0..1。BOX 为填充色，纹理/字形/SVG/图层类为 tint 乘色，
  *   outer/inset shadow 模式下为阴影颜色；渐变颜色与 alpha 完全来自 gradTable stops。
  * - aParams (loc 6)：契约固定 [kind, texOrAtlasPage, auxHandle, flags]。
@@ -394,6 +399,7 @@ export const MAIN_VERTEX_SHADER = [
   'out vec2 vLayoutPx;',
   'flat out vec4 vSizePx;',
   'flat out vec4 vRadius;',
+  'flat out vec4 vRadiusY;',
   'flat out vec4 vColor;',
   'flat out vec4 vParams;',
   'flat out vec4 vExtra;',
@@ -429,6 +435,7 @@ export const MAIN_VERTEX_SHADER = [
   '  vLayoutPx = screenPos + uClipScroll;',
   '  vQuadUv = aQuadPos;',
   '  vRadius = aRadius;',
+  '  vRadiusY = aRadiusY;',
   '  vColor = aColor;',
   '  vParams = aParams;',
   '  vExtra = aExtra;',
@@ -455,6 +462,7 @@ export const MAIN_FRAGMENT_SHADER = [
   'in vec2 vLayoutPx;',
   'flat in vec4 vSizePx;',
   'flat in vec4 vRadius;',
+  'flat in vec4 vRadiusY;',
   'flat in vec4 vColor;',
   'flat in vec4 vParams;',
   'flat in vec4 vExtra;',
@@ -501,20 +509,64 @@ export const MAIN_FRAGMENT_SHADER = [
   `const int CLIP_KIND_CIRCLE = ${CLIP_SHAPE_KIND.CIRCLE};`,
   `const int CLIP_KIND_ELLIPSE = ${CLIP_SHAPE_KIND.ELLIPSE};`,
   `const int MAX_GRADIENT_STOPS = ${GRADIENT_TABLE_LAYOUT.MAX_STOPS};`,
-  'float cornerRadiusAt(vec2 p, vec4 r) {',
+  '// M1492: per-quadrant corner ellipse radii (rx, ry). Orientation matches',
+  '// vLocalPx (center origin, y down): p.y < 0 is the top half, so TL=r.x,',
+  '// TR=r.y, BR=r.z, BL=r.w. Returns vec2(rx, ry) for the corner of p.',
+  'vec2 cornerRadiiAt(vec2 p, vec4 rx, vec4 ry) {',
   '  if (p.x < 0.0) {',
-  '    return p.y < 0.0 ? r.x : r.w;',
+  '    return p.y < 0.0 ? vec2(rx.x, ry.x) : vec2(rx.w, ry.w);',
   '  }',
-  '  return p.y < 0.0 ? r.y : r.z;',
+  '  return p.y < 0.0 ? vec2(rx.y, ry.y) : vec2(rx.z, ry.z);',
   '}',
-  'float sdRoundedBox(vec2 p, vec2 b, vec4 radii) {',
+  '// Exact 4-corner elliptical rounded-box SDF in local device px. r = (rx, ry)',
+  '// of p\'s quadrant; e = |p| - hb and q = e + r is measured from that corner',
+  '// ellipse center. In the corner box (q.x > 0 && q.y > 0) with both radii',
+  '// positive the ellipse signed distance uses k0 = length(q / r),',
+  '// k1 = length(q / r^2): k0*(k0 - 1)/k1, which is algebraically length(q) - r',
+  '// when rx == ry == r (legacy circle SDF, exact) and exactly 0 on the',
+  '// ellipse (q.x/rx)^2 + (q.y/ry)^2 = 1. Square corners (either radius 0) keep',
+  '// the exact box SDF; elliptical corner outside bands use max(e.x, e.y).',
+  '// Radii arrive already CSS-overlap-scaled from render-plan: no per-corner clamp.',
+  'float sdEllipticalRoundedBox(vec2 p, vec2 b, vec4 rx, vec4 ry) {',
   '  vec2 hb = max(b, vec2(0.0));',
-  '  float r = min(max(cornerRadiusAt(p, radii), 0.0), min(hb.x, hb.y));',
-  '  vec2 q = abs(p) - hb + vec2(r);',
-  '  return length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - r;',
+  '  vec2 r = max(cornerRadiiAt(p, rx, ry), vec2(0.0));',
+  '  vec2 e = abs(p) - hb;',
+  '  vec2 q = e + r;',
+  '  if (q.x > 0.0 && q.y > 0.0 && r.x > 0.0 && r.y > 0.0) {',
+  '    float k0 = length(q / r);',
+  '    float k1 = length(q / (r * r));',
+  '    return k0 * (k0 - 1.0) / max(k1, 1.0e-6);',
+  '  }',
+  '  // Square corner (either radius 0) keeps the exact box SDF; positive',
+  '  // elliptical corners outside the corner box use the nearest edge distance.',
+  '  if (r.x <= 0.0 || r.y <= 0.0) {',
+  '    return length(max(e, vec2(0.0))) + min(max(e.x, e.y), 0.0);',
+  '  }',
+  '  return max(e.x, e.y);',
+  '}',
+  '// Legacy 3-argument circular overload (rx == ry per corner).',
+  'float sdRoundedBox(vec2 p, vec2 b, vec4 radii) {',
+  '  return sdEllipticalRoundedBox(p, b, radii, radii);',
+  '}',
+  'float sdRoundedBox(vec2 p, vec2 b, vec4 radiiX, vec4 radiiY) {',
+  '  return sdEllipticalRoundedBox(p, b, radiiX, radiiY);',
+  '}',
+  'float boxCoverage(vec2 p, vec2 halfSize, vec4 radiiX, vec4 radiiY) {',
+  '  return clamp(0.5 - sdEllipticalRoundedBox(p, halfSize, radiiX, radiiY), 0.0, 1.0);',
   '}',
   'float boxCoverage(vec2 p, vec2 halfSize, vec4 radii) {',
-  '  return clamp(0.5 - sdRoundedBox(p, halfSize, radii), 0.0, 1.0);',
+  '  return boxCoverage(p, halfSize, radii, radii);',
+  '}',
+  '// M1492 CSS inner border radius: horizontal radius shrinks by the left/right',
+  '// border width of that corner, vertical radius by the top/bottom width',
+  '// (corners TL, TR, BR, BL). Uniform borders pass borderW for every side.',
+  'vec4 shaveRadiiX(vec4 rx, float leftW, float rightW) {',
+  '  return vec4(max(rx.x - leftW, 0.0), max(rx.y - rightW, 0.0),',
+  '    max(rx.z - rightW, 0.0), max(rx.w - leftW, 0.0));',
+  '}',
+  'vec4 shaveRadiiY(vec4 ry, float topW, float bottomW) {',
+  '  return vec4(max(ry.x - topW, 0.0), max(ry.y - topW, 0.0),',
+  '    max(ry.z - bottomW, 0.0), max(ry.w - bottomW, 0.0));',
   '}',
   '// erfc approximation (Abramowitz & Stegun 7.1.26, |err| < 1.5e-7).',
   'float erfcApprox(float x) {',
@@ -645,26 +697,41 @@ export const MAIN_FRAGMENT_SHADER = [
   '// M1391: arc length (device px) along a rounded-rect border perimeter, clockwise',
   '// from the start of the top edge. Continuous across straight sides and corner arcs;',
   '// all-zero perimeter returns 0 (caller guards dash coverage on borderW > 0).',
-  'float borderPerimeterS(vec2 p, vec2 halfSize, vec4 radii) {',
+  '// M1492: elliptical perimeter arc length. quarterArc(rx, ry) is the',
+  '// Ramanujan quarter-perimeter; for rx == ry == r it reduces exactly to',
+  '// (pi/2) * r, so circular dashed borders keep their historical arc length.',
+  'float quarterEllipseArc(float rx, float ry) {',
+  '  float a = max(rx, 0.0);',
+  '  float b = max(ry, 0.0);',
+  '  return 0.78539816339 * (3.0 * (a + b) - sqrt((3.0 * a + b) * (a + 3.0 * b)));',
+  '}',
+  'float borderPerimeterS(vec2 p, vec2 halfSize, vec4 radiiX, vec4 radiiY) {',
   '  vec2 h = max(halfSize, vec2(0.0));',
-  '  float minH = min(h.x, h.y);',
-  '  float rTL = clamp(radii.x, 0.0, minH);',
-  '  float rTR = clamp(radii.y, 0.0, minH);',
-  '  float rBR = clamp(radii.z, 0.0, minH);',
-  '  float rBL = clamp(radii.w, 0.0, minH);',
-  '  float topLen = max(2.0 * h.x - rTL - rTR, 0.0);',
-  '  float rightLen = max(2.0 * h.y - rTR - rBR, 0.0);',
-  '  float bottomLen = max(2.0 * h.x - rBR - rBL, 0.0);',
-  '  float leftLen = max(2.0 * h.y - rBL - rTL, 0.0);',
+  '  float rxTL = max(radiiX.x, 0.0);',
+  '  float rxTR = max(radiiX.y, 0.0);',
+  '  float rxBR = max(radiiX.z, 0.0);',
+  '  float rxBL = max(radiiX.w, 0.0);',
+  '  float ryTL = max(radiiY.x, 0.0);',
+  '  float ryTR = max(radiiY.y, 0.0);',
+  '  float ryBR = max(radiiY.z, 0.0);',
+  '  float ryBL = max(radiiY.w, 0.0);',
+  '  float arcTL = quarterEllipseArc(rxTL, ryTL);',
+  '  float arcTR = quarterEllipseArc(rxTR, ryTR);',
+  '  float arcBR = quarterEllipseArc(rxBR, ryBR);',
+  '  float arcBL = quarterEllipseArc(rxBL, ryBL);',
+  '  float topLen = max(2.0 * h.x - rxTL - rxTR, 0.0);',
+  '  float rightLen = max(2.0 * h.y - ryTR - ryBR, 0.0);',
+  '  float bottomLen = max(2.0 * h.x - rxBR - rxBL, 0.0);',
+  '  float leftLen = max(2.0 * h.y - ryBL - ryTL, 0.0);',
   '  float halfPi = 1.57079632679;',
   '  float sTR = topLen;',
-  '  float sRight = sTR + halfPi * rTR;',
+  '  float sRight = sTR + arcTR;',
   '  float sBR = sRight + rightLen;',
-  '  float sBottom = sBR + halfPi * rBR;',
+  '  float sBottom = sBR + arcBR;',
   '  float sBL = sBottom + bottomLen;',
-  '  float sLeft = sBL + halfPi * rBL;',
+  '  float sLeft = sBL + arcBL;',
   '  float sTL = sLeft + leftLen;',
-  '  float perim = sTL + halfPi * rTL;',
+  '  float perim = sTL + arcTL;',
   '  if (perim <= 0.0) {',
   '    return 0.0;',
   '  }',
@@ -672,38 +739,43 @@ export const MAIN_FRAGMENT_SHADER = [
   '  bool posY = p.y >= 0.0;',
   '  float ax = abs(p.x);',
   '  float ay = abs(p.y);',
-  '  float rQuad = posY ? (posX ? rBR : rBL) : (posX ? rTR : rTL);',
+  '  float rxQ = posY ? (posX ? rxBR : rxBL) : (posX ? rxTR : rxTL);',
+  '  float ryQ = posY ? (posX ? ryBR : ryBL) : (posX ? ryTR : ryTL);',
+  '  float arcQ = posY ? (posX ? arcBR : arcBL) : (posX ? arcTR : arcTL);',
   '  float s = 0.0;',
-  '  if (rQuad > 0.0 && ax > h.x - rQuad && ay > h.y - rQuad) {',
-  '    vec2 c = vec2(posX ? h.x - rQuad : -h.x + rQuad, posY ? h.y - rQuad : -h.y + rQuad);',
-  '    float ang = atan(p.y - c.y, p.x - c.x);',
+  '  if (rxQ > 0.0 && ryQ > 0.0 && ax > h.x - rxQ && ay > h.y - ryQ) {',
+  '    vec2 c = vec2(posX ? h.x - rxQ : -h.x + rxQ, posY ? h.y - ryQ : -h.y + ryQ);',
+  '    float ang = atan((p.y - c.y) / ryQ, (p.x - c.x) / rxQ);',
   '    if (ang < 0.0) ang += 6.28318530718;',
   '    if (posY) {',
   '      if (posX) {',
-  '        s = sBR + rBR * ang;',
+  '        s = sBR + arcBR * ang / halfPi;',
   '      } else {',
-  '        s = sBL + rBL * (ang - halfPi);',
+  '        s = sBL + arcBL * (ang - halfPi) / halfPi;',
   '      }',
   '    } else if (!posX) {',
-  '      s = sTL + rTL * (ang - 3.14159265359);',
+  '      s = sTL + arcTL * (ang - 3.14159265359) / halfPi;',
   '    } else {',
   '      if (ang < 3.0 * halfPi) ang += 6.28318530718;',
-  '      s = sTR + rTR * (ang - 3.0 * halfPi);',
+  '      s = sTR + arcTR * (ang - 3.0 * halfPi) / halfPi;',
   '    }',
   '  } else if (!posY) {',
   '    if (!posX) {',
-  '      s = (h.y + p.y <= h.x + p.x) ? (p.x + h.x - rTL) : (sLeft + (h.y - rBL - p.y));',
+  '      s = (h.y + p.y <= h.x + p.x) ? (p.x + h.x - rxTL) : (sLeft + (h.y - ryBL - p.y));',
   '    } else {',
-  '      s = (h.y + p.y <= h.x - p.x) ? (p.x + h.x - rTL) : (sRight + (p.y + h.y - rTR));',
+  '      s = (h.y + p.y <= h.x - p.x) ? (p.x + h.x - rxTL) : (sRight + (p.y + h.y - ryTR));',
   '    }',
   '  } else {',
   '    if (posX) {',
-  '      s = (h.y - p.y <= h.x - p.x) ? (sBottom + (h.x - rBR - p.x)) : (sRight + (p.y + h.y - rTR));',
+  '      s = (h.y - p.y <= h.x - p.x) ? (sBottom + (h.x - rxBR - p.x)) : (sRight + (p.y + h.y - ryTR));',
   '    } else {',
-  '      s = (h.y - p.y <= h.x + p.x) ? (sBottom + (h.x - rBR - p.x)) : (sLeft + (h.y - rBL - p.y));',
+  '      s = (h.y - p.y <= h.x + p.x) ? (sBottom + (h.x - rxBR - p.x)) : (sLeft + (h.y - ryBL - p.y));',
   '    }',
   '  }',
   '  return mod(s, perim);',
+  '}',
+  'float borderPerimeterS(vec2 p, vec2 halfSize, vec4 radii) {',
+  '  return borderPerimeterS(p, halfSize, radii, radii);',
   '}',
   '// M1391: dashed/dotted border mask from borderPattern (vExtra.y = aExtra[1]).',
   '// dashed: dash = gap = 2 * borderPx (period 4w); dotted: dash = gap = borderPx',
@@ -829,15 +901,17 @@ export const MAIN_FRAGMENT_SHADER = [
   '    ? clipShapeCoverage(vLayoutPos, int(vClipSlot + 0.5)) : 1.0;',
   '  if (clipCov <= 0.0) discard;',
   '  vec4 radiiPx = vRadius * uDpr;',
+  '  vec4 radiiYPx = vRadiusY * uDpr;',
   '  if ((flags & FLAG_OUTER_SHADOW) != 0) {',
   '    float blurPx = max(vExtra.x * uDpr, 0.0);',
   '    float spreadPx = vExtra.y * uDpr;',
   '    vec2 offsetPx = vExtra.zw * uDpr;',
   '    vec2 b = max(vHalfSizePx + vec2(spreadPx), vec2(0.0));',
-  '    float d = sdRoundedBox(vLocalPx - offsetPx, b, max(radiiPx + vec4(spreadPx), vec4(0.0)));',
+  '    float d = sdRoundedBox(vLocalPx - offsetPx, b,',
+  '      max(radiiPx + vec4(spreadPx), vec4(0.0)), max(radiiYPx + vec4(spreadPx), vec4(0.0)));',
   '    float sigma = blurPx * 0.5;',
   '    float shadowMask = gaussianTail(d, sigma);',
-  '    float interior = boxCoverage(vLocalPx, vHalfSizePx, radiiPx);',
+  '    float interior = boxCoverage(vLocalPx, vHalfSizePx, radiiPx, radiiYPx);',
   '    shadowMask *= (1.0 - interior);',
   '    float a = vColor.a * shadowMask * clipCov;',
   '    if (a <= 0.0) {',
@@ -851,8 +925,9 @@ export const MAIN_FRAGMENT_SHADER = [
   '    float spreadPx = vExtra.y * uDpr;',
   '    vec2 offsetPx = vExtra.zw * uDpr;',
   '    vec2 b = max(vHalfSizePx - vec2(spreadPx), vec2(0.0));',
-  '    float dHollow = sdRoundedBox(vLocalPx - offsetPx, b, max(radiiPx - vec4(spreadPx), vec4(0.0)));',
-  '    float insideCov = boxCoverage(vLocalPx, vHalfSizePx, radiiPx);',
+  '    float dHollow = sdRoundedBox(vLocalPx - offsetPx, b,',
+  '      max(radiiPx - vec4(spreadPx), vec4(0.0)), max(radiiYPx - vec4(spreadPx), vec4(0.0)));',
+  '    float insideCov = boxCoverage(vLocalPx, vHalfSizePx, radiiPx, radiiYPx);',
   '    float sigma = blurPx * 0.5;',
   '    float shadowMask = (1.0 - gaussianTail(dHollow, sigma)) * insideCov;',
   '    float a = vColor.a * shadowMask * clipCov;',
@@ -868,10 +943,12 @@ export const MAIN_FRAGMENT_SHADER = [
   '    int oStyle = int(vExtra.z + 0.5);',
   '    vec2 bOuter = max(vHalfSizePx + vec2(off + ow), vec2(0.0));',
   '    vec4 rOuter = max(radiiPx + vec4(off + ow), vec4(0.0));',
+  '    vec4 rOuterY = max(radiiYPx + vec4(off + ow), vec4(0.0));',
   '    vec2 bInner = max(vHalfSizePx + vec2(off), vec2(0.0));',
   '    vec4 rInner = max(radiiPx + vec4(off), vec4(0.0));',
-  '    float dOuter = sdRoundedBox(vLocalPx, bOuter, rOuter);',
-  '    float dInner = sdRoundedBox(vLocalPx, bInner, rInner);',
+  '    vec4 rInnerY = max(radiiYPx + vec4(off), vec4(0.0));',
+  '    float dOuter = sdRoundedBox(vLocalPx, bOuter, rOuter, rOuterY);',
+  '    float dInner = sdRoundedBox(vLocalPx, bInner, rInner, rInnerY);',
   '    float covOuterO = clamp(0.5 - dOuter, 0.0, 1.0);',
   '    float covInnerO = clamp(0.5 - dInner, 0.0, 1.0);',
   '    float bandCov = clamp(covOuterO - covInnerO, 0.0, 1.0);',
@@ -886,7 +963,7 @@ export const MAIN_FRAGMENT_SHADER = [
   '    } else if (oStyle == OUTLINE_STYLE_DASHED || oStyle == OUTLINE_STYLE_DOTTED) {',
   '      // M1435 dashed/dotted: M1391 arc-length pattern on the outer outline box',
   '      // (same 2w/2w dashes and w/w dots as borders; corners stay continuous).',
-  '      float arc = borderPerimeterS(vLocalPx, bOuter, rOuter);',
+  '      float arc = borderPerimeterS(vLocalPx, bOuter, rOuter, rOuterY);',
   '      bandCov = clamp(bandCov * borderDashCoverage(arc, ow, oStyle), 0.0, 1.0);',
   '    } else if (oStyle == OUTLINE_STYLE_GROOVE || oStyle == OUTLINE_STYLE_RIDGE ||',
   '               oStyle == OUTLINE_STYLE_INSET || oStyle == OUTLINE_STYLE_OUTSET) {',
@@ -916,8 +993,9 @@ export const MAIN_FRAGMENT_SHADER = [
   '  if ((flags & FLAG_FORM_CONTROL) != 0) {',
   '    float mode = vExtra.x + 0.5;',
   '    int fcMode = int(vExtra.x + 0.5);',
-  '    float fcCov = clamp(0.5 - sdRoundedBox(vLocalPx, vHalfSizePx, radiiPx), 0.0, 1.0);',
+  '    float fcCov = clamp(0.5 - sdRoundedBox(vLocalPx, vHalfSizePx, radiiPx, radiiYPx), 0.0, 1.0);',
   '    if (fcMode == 3) {',
+  '      // CSS radio is a circle primitive by spec (intentional circular path).',
   '      float fcRad = min(vHalfSizePx.x, vHalfSizePx.y);',
   '      fcCov = clamp(0.5 - (length(vLocalPx) - fcRad), 0.0, 1.0);',
   '    }',
@@ -959,7 +1037,8 @@ export const MAIN_FRAGMENT_SHADER = [
   '      float innerCov = fcCov;',
   '      if (bwPx > 0.0) {',
   '        vec2 bInT = max(vHalfSizePx - vec2(bwPx), vec2(0.0));',
-  '        float dInT = sdRoundedBox(vLocalPx, bInT, max(radiiPx - vec4(bwPx), vec4(0.0)));',
+  '        float dInT = sdRoundedBox(vLocalPx, bInT,',
+  '          max(radiiPx - vec4(bwPx), vec4(0.0)), max(radiiYPx - vec4(bwPx), vec4(0.0)));',
   '        innerCov = clamp(0.5 - dInT, 0.0, 1.0);',
   '      }',
   '      vec4 ringC = combineFillAndBorder(toPremul(vColor), fcCov, innerCov, bwPx, vBorderColor);',
@@ -978,14 +1057,28 @@ export const MAIN_FRAGMENT_SHADER = [
   '  }',
   '  if (kind == KIND_SOLID || kind == KIND_BOX) {',
   '    float borderW = max(vExtra.x * uDpr, 0.0);',
-  '    float covOuter = clamp(0.5 - sdRoundedBox(vLocalPx, vHalfSizePx, radiiPx), 0.0, 1.0);',
+  '    int borderPattern = int(vExtra.y + 0.5);',
+  '    float covOuter = clamp(0.5 - sdRoundedBox(vLocalPx, vHalfSizePx, radiiPx, radiiYPx), 0.0, 1.0);',
   '    float covInner = covOuter;',
   '    if (borderW > 0.0) {',
+  '      // M1492 CSS inner border radii: horizontal radius shrinks by left/right',
+  '      // border widths, vertical by top/bottom. Uniform borders use borderW on',
+  '      // every side; dashed/dotted non-uniform borders ride vUVRect as',
+  '      // [top, right, bottom, left] CSS px (all-zero sentinel = uniform).',
+  '      vec4 innerRx = max(radiiPx - vec4(borderW), vec4(0.0));',
+  '      vec4 innerRy = max(radiiYPx - vec4(borderW), vec4(0.0));',
+  '      if (borderPattern == BORDER_PATTERN_DASHED || borderPattern == BORDER_PATTERN_DOTTED) {',
+  '        vec4 sideW = vUVRect * uDpr;',
+  '        bool uniformW = sideW.x == sideW.y && sideW.y == sideW.z && sideW.z == sideW.w;',
+  '        if (!uniformW) {',
+  '          innerRx = shaveRadiiX(radiiPx, sideW.w, sideW.y);',
+  '          innerRy = shaveRadiiY(radiiYPx, sideW.x, sideW.z);',
+  '        }',
+  '      }',
   '      vec2 bIn = max(vHalfSizePx - vec2(borderW), vec2(0.0));',
-  '      float dIn = sdRoundedBox(vLocalPx, bIn, max(radiiPx - vec4(borderW), vec4(0.0)));',
+  '      float dIn = sdRoundedBox(vLocalPx, bIn, innerRx, innerRy);',
   '      covInner = clamp(0.5 - dIn, 0.0, 1.0);',
   '    }',
-  '    int borderPattern = int(vExtra.y + 0.5);',
   '    // M1391: dashed/dotted border ring (vExtra.y = aExtra[1] borderPattern).',
   '    // M1391 rework: non-uniform widths ride vUVRect [top,right,bottom,left] CSS px',
   '    // ([0,0,0,0] sentinel = uniform). A side paints only when its width > 0, and',
@@ -997,10 +1090,10 @@ export const MAIN_FRAGMENT_SHADER = [
   '      bool uniformW = sideW.x == sideW.y && sideW.y == sideW.z && sideW.z == sideW.w;',
   '      float ringMask = 0.0;',
   '      if (uniformW) {',
-  '        ringMask = borderDashCoverage(borderPerimeterS(vLocalPx, vHalfSizePx, radiiPx), borderW, borderPattern);',
+  '        ringMask = borderDashCoverage(borderPerimeterS(vLocalPx, vHalfSizePx, radiiPx, radiiYPx), borderW, borderPattern);',
   '      } else if (vBorderColor.a > 0.0) {',
   '        vec2 lp = vLocalPx + vHalfSizePx;',
-  '        float arc = borderPerimeterS(vLocalPx, vHalfSizePx, radiiPx);',
+  '        float arc = borderPerimeterS(vLocalPx, vHalfSizePx, radiiPx, radiiYPx);',
   '        vec4 sd4 = vec4(lp.y, vHalfSizePx.x * 2.0 - lp.x, vHalfSizePx.y * 2.0 - lp.y, lp.x);',
   '        for (int side = 0; side < 4; side++) {',
   '          float sw = sideW[side];',
@@ -1033,11 +1126,12 @@ export const MAIN_FRAGMENT_SHADER = [
   '    }',
   '    vec4 gradPremul = sampleGradientPremul(t, int(vExtra.y + 0.5), int(vExtra.z + 0.5));',
   '    float borderW = max(vExtra.w * uDpr, 0.0);',
-  '    float covOuter = clamp(0.5 - sdRoundedBox(vLocalPx, vHalfSizePx, radiiPx), 0.0, 1.0);',
+  '    float covOuter = clamp(0.5 - sdRoundedBox(vLocalPx, vHalfSizePx, radiiPx, radiiYPx), 0.0, 1.0);',
   '    float covInner = covOuter;',
   '    if (borderW > 0.0) {',
   '      vec2 bIn = max(vHalfSizePx - vec2(borderW), vec2(0.0));',
-  '      float dIn = sdRoundedBox(vLocalPx, bIn, max(radiiPx - vec4(borderW), vec4(0.0)));',
+  '      float dIn = sdRoundedBox(vLocalPx, bIn,',
+  '        max(radiiPx - vec4(borderW), vec4(0.0)), max(radiiYPx - vec4(borderW), vec4(0.0)));',
   '      covInner = clamp(0.5 - dIn, 0.0, 1.0);',
   '    }',
   '    vec4 outC = combineFillAndBorder(gradPremul, covOuter, covInner, borderW, vBorderColor) * clipCov;',
@@ -1062,7 +1156,7 @@ export const MAIN_FRAGMENT_SHADER = [
   '      t = clamp(t, 0.0, 1.0);',
   '    }',
   '    vec4 gradPremul = sampleGradientPremul(t, int(vUVRect.x + 0.5), int(vUVRect.y + 0.5));',
-  '    float covOuter = clamp(0.5 - sdRoundedBox(vLocalPx, vHalfSizePx, radiiPx), 0.0, 1.0);',
+  '    float covOuter = clamp(0.5 - sdRoundedBox(vLocalPx, vHalfSizePx, radiiPx, radiiYPx), 0.0, 1.0);',
   '    vec4 outC = gradPremul * covOuter * clipCov;',
   '    if (outC.a <= 0.0) {',
   '      discard;',
@@ -1076,11 +1170,12 @@ export const MAIN_FRAGMENT_SHADER = [
   '    float t = conicGradientT(localCss - center, vExtra.x);',
   '    vec4 gradPremul = sampleGradientPremul(t, int(vUVRect.x + 0.5), int(vUVRect.y + 0.5));',
   '    float borderW = max(vExtra.w * uDpr, 0.0);',
-  '    float covOuter = clamp(0.5 - sdRoundedBox(vLocalPx, vHalfSizePx, radiiPx), 0.0, 1.0);',
+  '    float covOuter = clamp(0.5 - sdRoundedBox(vLocalPx, vHalfSizePx, radiiPx, radiiYPx), 0.0, 1.0);',
   '    float covInner = covOuter;',
   '    if (borderW > 0.0) {',
   '      vec2 bIn = max(vHalfSizePx - vec2(borderW), vec2(0.0));',
-  '      float dIn = sdRoundedBox(vLocalPx, bIn, max(radiiPx - vec4(borderW), vec4(0.0)));',
+  '      float dIn = sdRoundedBox(vLocalPx, bIn,',
+  '        max(radiiPx - vec4(borderW), vec4(0.0)), max(radiiYPx - vec4(borderW), vec4(0.0)));',
   '      covInner = clamp(0.5 - dIn, 0.0, 1.0);',
   '    }',
   '    vec4 outC = combineFillAndBorder(gradPremul, covOuter, covInner, borderW, vBorderColor) * clipCov;',
@@ -1099,7 +1194,7 @@ export const MAIN_FRAGMENT_SHADER = [
   '    if (coverageFromR) {',
   '      texel = vec4(1.0, 1.0, 1.0, texel.r);',
   '    }',
-  '    float covOuter = clamp(0.5 - sdRoundedBox(vLocalPx, vHalfSizePx, radiiPx), 0.0, 1.0);',
+  '    float covOuter = clamp(0.5 - sdRoundedBox(vLocalPx, vHalfSizePx, radiiPx, radiiYPx), 0.0, 1.0);',
   '    if (kind == KIND_GLYPH && (flags & FLAG_GLYPH_GRADIENT_FILL) != 0 && (flags & FLAG_GLYPH_STROKE) == 0) {',
   '      float sharpCov = clamp(0.5 - sdRoundedBox(vLocalPx, vHalfSizePx, vec4(0.0)), 0.0, 1.0);',
   '      vec4 gradFill = glyphGradientPremul(vLayoutPx, flags) * clamp(texel.a, 0.0, 1.0);',
@@ -1234,59 +1329,153 @@ export function borderDashCoverage(arcPx, borderPx, pattern) {
   return Math.min(1, Math.max(0, Math.min(t, pat.dashPx - t) + 0.5));
 }
 
-export function borderPerimeterS(localX, localY, halfW, halfH, radii) {
+// M1492: Ramanujan quarter-perimeter of an ellipse with semi-axes (rx, ry);
+// reduces exactly to (pi/2) * r when rx == ry == r.
+export function quarterEllipseArcPx(rx, ry) {
+  const a = Math.max(finiteNumber(rx, 0), 0);
+  const b = Math.max(finiteNumber(ry, 0), 0);
+  return 0.78539816339 * (3 * (a + b) - Math.sqrt((3 * a + b) * (a + 3 * b)));
+}
+
+// M1492: CPU mirrors of the elliptical rounded-box SDF and CSS inner-radius
+// shave helpers. Coordinates are local device px exactly like the shader
+// (vLocalPx: box center origin, y down; radiiPX / radiiY = CSS px * uDpr;
+// corner order TL, TR, BR, BL). The 5-argument / radii-less forms default the
+// vertical radii to the horizontal radii (legacy circle semantics).
+export function cornerRadiiAtPx(px, py, radiiX, radiiY) {
+  const rx = Array.isArray(radiiX) || ArrayBuffer.isView(radiiX) ? radiiX : [0, 0, 0, 0];
+  const ry = Array.isArray(radiiY) || ArrayBuffer.isView(radiiY) ? radiiY : rx;
+  const x = finiteNumber(px, 0);
+  const y = finiteNumber(py, 0);
+  if (x < 0) {
+    return y < 0
+      ? [Math.max(finiteNumber(rx[0], 0), 0), Math.max(finiteNumber(ry[0], 0), 0)]
+      : [Math.max(finiteNumber(rx[3], 0), 0), Math.max(finiteNumber(ry[3], 0), 0)];
+  }
+  return y < 0
+    ? [Math.max(finiteNumber(rx[1], 0), 0), Math.max(finiteNumber(ry[1], 0), 0)]
+    : [Math.max(finiteNumber(rx[2], 0), 0), Math.max(finiteNumber(ry[2], 0), 0)];
+}
+
+export function sdEllipticalRoundedBoxPx(px, py, halfW, halfH, radiiX, radiiY) {
+  const x = finiteNumber(px, 0);
+  const y = finiteNumber(py, 0);
+  const hw = Math.max(finiteNumber(halfW, 0), 0);
+  const hh = Math.max(finiteNumber(halfH, 0), 0);
+  const [rx, ry] = cornerRadiiAtPx(x, y, radiiX, radiiY);
+  const ex = Math.abs(x) - hw;
+  const ey = Math.abs(y) - hh;
+  const qx = ex + rx;
+  const qy = ey + ry;
+  if (qx > 0 && qy > 0 && rx > 0 && ry > 0) {
+    const k0 = Math.hypot(qx / rx, qy / ry);
+    const k1 = Math.hypot(qx / (rx * rx), qy / (ry * ry));
+    return (k0 * (k0 - 1)) / Math.max(k1, 1.0e-6);
+  }
+  if (rx <= 0 || ry <= 0) {
+    const mx = Math.max(ex, 0);
+    const my = Math.max(ey, 0);
+    return Math.hypot(mx, my) + Math.min(Math.max(ex, ey), 0);
+  }
+  return Math.max(ex, ey);
+}
+
+export function boxCoveragePx(px, py, halfW, halfH, radiiX, radiiY) {
+  return Math.min(1, Math.max(0, 0.5 - sdEllipticalRoundedBoxPx(px, py, halfW, halfH, radiiX, radiiY)));
+}
+
+// CPU mirror of shaveRadiiX / shaveRadiiY. `sideWidths` is [top, right,
+// bottom, left] (CSS/device px matched to the radii units); corners TL, TR,
+// BR, BL use left/right for the horizontal radius and top/bottom for the
+// vertical radius, per CSS Backgrounds inner border-radius rules.
+export function innerEllipticalRadiiPx(radiiX, radiiY, sideWidths) {
+  const rx = Array.isArray(radiiX) || ArrayBuffer.isView(radiiX) ? radiiX : [0, 0, 0, 0];
+  const ry = Array.isArray(radiiY) || ArrayBuffer.isView(radiiY) ? radiiY : rx;
+  const w = Array.isArray(sideWidths) || ArrayBuffer.isView(sideWidths) ? sideWidths : [0, 0, 0, 0];
+  const top = Math.max(finiteNumber(w[0], 0), 0);
+  const right = Math.max(finiteNumber(w[1], 0), 0);
+  const bottom = Math.max(finiteNumber(w[2], 0), 0);
+  const left = Math.max(finiteNumber(w[3], 0), 0);
+  const shave = (v, amount) => Math.max(Math.max(finiteNumber(v, 0), 0) - amount, 0);
+  return {
+    x: [
+      shave(rx[0], left),
+      shave(rx[1], right),
+      shave(rx[2], right),
+      shave(rx[3], left),
+    ],
+    y: [
+      shave(ry[0], top),
+      shave(ry[1], top),
+      shave(ry[2], bottom),
+      shave(ry[3], bottom),
+    ],
+  };
+}
+
+export function borderPerimeterS(localX, localY, halfW, halfH, radii, radiiY) {
   const lx = finiteNumber(localX, 0);
   const ly = finiteNumber(localY, 0);
   const hx = Math.max(finiteNumber(halfW, 0), 0);
   const hy = Math.max(finiteNumber(halfH, 0), 0);
-  const rawRadii = Array.isArray(radii) && radii.length >= 4 ? radii : [0, 0, 0, 0];
-  const minH = Math.min(hx, hy);
-  const clampR = (v) => Math.min(Math.max(finiteNumber(v, 0), 0), minH);
-  const rTL = clampR(rawRadii[0]);
-  const rTR = clampR(rawRadii[1]);
-  const rBR = clampR(rawRadii[2]);
-  const rBL = clampR(rawRadii[3]);
-  const topLen = Math.max(2 * hx - rTL - rTR, 0);
-  const rightLen = Math.max(2 * hy - rTR - rBR, 0);
-  const bottomLen = Math.max(2 * hx - rBR - rBL, 0);
-  const leftLen = Math.max(2 * hy - rBL - rTL, 0);
+  const rawRadii = Array.isArray(radii) ? radii : [0, 0, 0, 0];
+  const rawRadiiY = Array.isArray(radiiY) || ArrayBuffer.isView(radiiY) ? radiiY : rawRadii;
+  const g = (pair, i) => Math.max(finiteNumber(pair[i], 0), 0);
+  const rxTL = g(rawRadii, 0);
+  const rxTR = g(rawRadii, 1);
+  const rxBR = g(rawRadii, 2);
+  const rxBL = g(rawRadii, 3);
+  const ryTL = g(rawRadiiY, 0);
+  const ryTR = g(rawRadiiY, 1);
+  const ryBR = g(rawRadiiY, 2);
+  const ryBL = g(rawRadiiY, 3);
+  const arcTL = quarterEllipseArcPx(rxTL, ryTL);
+  const arcTR = quarterEllipseArcPx(rxTR, ryTR);
+  const arcBR = quarterEllipseArcPx(rxBR, ryBR);
+  const arcBL = quarterEllipseArcPx(rxBL, ryBL);
+  const topLen = Math.max(2 * hx - rxTL - rxTR, 0);
+  const rightLen = Math.max(2 * hy - ryTR - ryBR, 0);
+  const bottomLen = Math.max(2 * hx - rxBR - rxBL, 0);
+  const leftLen = Math.max(2 * hy - ryBL - ryTL, 0);
   const halfPi = Math.PI / 2;
   const sTR = topLen;
-  const sRight = sTR + halfPi * rTR;
+  const sRight = sTR + arcTR;
   const sBR = sRight + rightLen;
-  const sBottom = sBR + halfPi * rBR;
+  const sBottom = sBR + arcBR;
   const sBL = sBottom + bottomLen;
-  const sLeft = sBL + halfPi * rBL;
+  const sLeft = sBL + arcBL;
   const sTL = sLeft + leftLen;
-  const perim = sTL + halfPi * rTL;
+  const perim = sTL + arcTL;
   if (perim <= 0) return 0;
   const posX = lx >= 0;
   const posY = ly >= 0;
   const ax = Math.abs(lx);
   const ay = Math.abs(ly);
-  const rQuad = posY ? (posX ? rBR : rBL) : (posX ? rTR : rTL);
+  const rxQ = posY ? (posX ? rxBR : rxBL) : (posX ? rxTR : rxTL);
+  const ryQ = posY ? (posX ? ryBR : ryBL) : (posX ? ryTR : ryTL);
+  const arcQ = posY ? (posX ? arcBR : arcBL) : (posX ? arcTR : arcTL);
   let s;
-  if (rQuad > 0 && ax > hx - rQuad && ay > hy - rQuad) {
-    const cx = posX ? hx - rQuad : -hx + rQuad;
-    const cy = posY ? hy - rQuad : -hy + rQuad;
-    let ang = Math.atan2(ly - cy, lx - cx);
+  if (rxQ > 0 && ryQ > 0 && ax > hx - rxQ && ay > hy - ryQ) {
+    const cx = posX ? hx - rxQ : -hx + rxQ;
+    const cy = posY ? hy - ryQ : -hy + ryQ;
+    let ang = Math.atan2((ly - cy) / ryQ, (lx - cx) / rxQ);
     if (ang < 0) ang += 2 * Math.PI;
     if (posY) {
-      if (posX) s = sBR + rBR * ang;
-      else s = sBL + rBL * (ang - halfPi);
+      if (posX) s = sBR + arcBR * ang / halfPi;
+      else s = sBL + arcBL * (ang - halfPi) / halfPi;
     } else if (!posX) {
-      s = sTL + rTL * (ang - Math.PI);
+      s = sTL + arcTL * (ang - Math.PI) / halfPi;
     } else {
       if (ang < 3 * halfPi) ang += 2 * Math.PI;
-      s = sTR + rTR * (ang - 3 * halfPi);
+      s = sTR + arcTR * (ang - 3 * halfPi) / halfPi;
     }
   } else if (!posY) {
-    if (!posX) s = (hy + ly <= hx + lx) ? (lx + hx - rTL) : (sLeft + (hy - rBL - ly));
-    else s = (hy + ly <= hx - lx) ? (lx + hx - rTL) : (sRight + (ly + hy - rTR));
+    if (!posX) s = (hy + ly <= hx + lx) ? (lx + hx - rxTL) : (sLeft + (hy - ryBL - ly));
+    else s = (hy + ly <= hx - lx) ? (lx + hx - rxTL) : (sRight + (ly + hy - ryTR));
   } else if (posX) {
-    s = (hy - ly <= hx - lx) ? (sBottom + (hx - rBR - lx)) : (sRight + (ly + hy - rTR));
+    s = (hy - ly <= hx - lx) ? (sBottom + (hx - rxBR - lx)) : (sRight + (ly + hy - ryTR));
   } else {
-    s = (hy - ly <= hx + lx) ? (sBottom + (hx - rBR - lx)) : (sLeft + (hy - rBL - ly));
+    s = (hy - ly <= hx + lx) ? (sBottom + (hx - rxBR - lx)) : (sLeft + (hy - ryBL - ly));
   }
   return s - perim * Math.floor(s / perim);
 }
