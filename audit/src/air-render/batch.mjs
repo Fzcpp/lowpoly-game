@@ -4998,49 +4998,91 @@ export function ensureClipTableGLTexture(gl, table, state) {
   const allocH = nextPowerOfTwo(Math.max(1, norm.height));
   let needNewTexture = !state.texture || state.allocatedWidth !== allocW || state.allocatedHeight !== allocH;
 
-  if (needNewTexture) {
-    if (state.texture && typeof gl.deleteTexture === 'function') {
-      gl.deleteTexture(state.texture);
+  // M1312: borrow TEXTURE_UNIT_CLIP only for the upload. A foreign
+  // ACTIVE_TEXTURE (e.g. Three's cached active unit) and whatever the
+  // borrowed unit held must be back exactly as found — restoring only
+  // ACTIVE_TEXTURE would still strand the table texture on the unit.
+  const texture0Enum = gl.TEXTURE0 !== undefined ? gl.TEXTURE0 : 0x84c0;
+  let prevActive;
+  let prevBinding;
+  let switched = false;
+  try {
+    prevActive = typeof gl.getParameter === 'function'
+      ? gl.getParameter(gl.ACTIVE_TEXTURE !== undefined ? gl.ACTIVE_TEXTURE : 0x84e0)
+      : undefined;
+  } catch (_) {
+    prevActive = undefined;
+  }
+  try {
+    gl.activeTexture(texture0Enum + TEXTURE_UNIT_CLIP);
+    switched = true;
+    prevBinding = typeof gl.getParameter === 'function'
+      ? gl.getParameter(gl.TEXTURE_BINDING_2D !== undefined ? gl.TEXTURE_BINDING_2D : 0x8069)
+      : undefined;
+  } catch (_) {
+    prevBinding = undefined;
+  }
+
+  try {
+    if (needNewTexture) {
+      if (state.texture && typeof gl.deleteTexture === 'function') {
+        gl.deleteTexture(state.texture);
+      }
+      state.texture = gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_2D, state.texture);
+      gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA32F, allocW, allocH);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      state.allocatedWidth = allocW;
+      state.allocatedHeight = allocH;
+    } else {
+      gl.bindTexture(gl.TEXTURE_2D, state.texture);
     }
-    state.texture = gl.createTexture();
-    gl.activeTexture(gl.TEXTURE0 + TEXTURE_UNIT_CLIP);
-    gl.bindTexture(gl.TEXTURE_2D, state.texture);
-    gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA32F, allocW, allocH);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-    state.allocatedWidth = allocW;
-    state.allocatedHeight = allocH;
-  } else {
-    gl.activeTexture(gl.TEXTURE0 + TEXTURE_UNIT_CLIP);
-    gl.bindTexture(gl.TEXTURE_2D, state.texture);
+
+    const needUpload = needNewTexture
+      || norm.version === undefined
+      || state.uploadedVersion !== norm.version
+      || state.uploadedData !== norm.data
+      || state.uploadedWidth !== norm.width
+      || state.uploadedHeight !== norm.height;
+
+    let uploadBytes = 0;
+    if (needUpload) {
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, norm.width, norm.height, gl.RGBA, gl.FLOAT, norm.data);
+      uploadBytes = norm.width * norm.height * 4 * FLOAT_BYTES;
+      state.uploadedVersion = norm.version;
+      state.uploadedData = norm.data;
+      state.uploadedWidth = norm.width;
+      state.uploadedHeight = norm.height;
+    }
+
+    return {
+      texture: state.texture,
+      uploaded: needUpload,
+      uploadBytes,
+      width: norm.width,
+      height: norm.height,
+    };
+  } finally {
+    // A non-empty borrowed binding is a foreign texture (host icon /
+    // shadow map): put it back exactly. An empty unit stays bound to
+    // the table texture — renderer's _gradTextureFor/_clipTextureFor
+    // record the table as already-bound in their frame cache right
+    // after this call and _bind*Texture then skips its bind, so
+    // leaving it bound keeps that cache truthful.
+    if (switched && prevBinding !== undefined && prevBinding !== null) {
+      try {
+        gl.bindTexture(gl.TEXTURE_2D, prevBinding);
+      } catch (_) { /* best-effort restore */ }
+    }
+    if (typeof gl.activeTexture === 'function') {
+      try {
+        gl.activeTexture(prevActive !== undefined && prevActive !== null ? prevActive : texture0Enum);
+      } catch (_) { /* best-effort restore */ }
+    }
   }
-
-  const needUpload = needNewTexture
-    || norm.version === undefined
-    || state.uploadedVersion !== norm.version
-    || state.uploadedData !== norm.data
-    || state.uploadedWidth !== norm.width
-    || state.uploadedHeight !== norm.height;
-
-  let uploadBytes = 0;
-  if (needUpload) {
-    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, norm.width, norm.height, gl.RGBA, gl.FLOAT, norm.data);
-    uploadBytes = norm.width * norm.height * 4 * FLOAT_BYTES;
-    state.uploadedVersion = norm.version;
-    state.uploadedData = norm.data;
-    state.uploadedWidth = norm.width;
-    state.uploadedHeight = norm.height;
-  }
-
-  return {
-    texture: state.texture,
-    uploaded: needUpload,
-    uploadBytes,
-    width: norm.width,
-    height: norm.height,
-  };
 }
 
 export function ensureGradientTableGLTexture(gl, table, state) {
@@ -5054,49 +5096,90 @@ export function ensureGradientTableGLTexture(gl, table, state) {
   const allocH = nextPowerOfTwo(Math.max(1, norm.height));
   let needNewTexture = !state.texture || state.allocatedWidth !== allocW || state.allocatedHeight !== allocH;
 
-  if (needNewTexture) {
-    if (state.texture && typeof gl.deleteTexture === 'function') {
-      gl.deleteTexture(state.texture);
+  // M1312: borrow TEXTURE_UNIT_GRAD only for the upload (see
+  // ensureClipTableGLTexture): restore the borrowed unit's binding and
+  // ACTIVE_TEXTURE exactly, even when the upload throws.
+  const texture0Enum = gl.TEXTURE0 !== undefined ? gl.TEXTURE0 : 0x84c0;
+  let prevActive;
+  let prevBinding;
+  let switched = false;
+  try {
+    prevActive = typeof gl.getParameter === 'function'
+      ? gl.getParameter(gl.ACTIVE_TEXTURE !== undefined ? gl.ACTIVE_TEXTURE : 0x84e0)
+      : undefined;
+  } catch (_) {
+    prevActive = undefined;
+  }
+  try {
+    gl.activeTexture(texture0Enum + TEXTURE_UNIT_GRAD);
+    switched = true;
+    prevBinding = typeof gl.getParameter === 'function'
+      ? gl.getParameter(gl.TEXTURE_BINDING_2D !== undefined ? gl.TEXTURE_BINDING_2D : 0x8069)
+      : undefined;
+  } catch (_) {
+    prevBinding = undefined;
+  }
+
+  try {
+    if (needNewTexture) {
+      if (state.texture && typeof gl.deleteTexture === 'function') {
+        gl.deleteTexture(state.texture);
+      }
+      state.texture = gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_2D, state.texture);
+      gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA32F, allocW, allocH);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      state.allocatedWidth = allocW;
+      state.allocatedHeight = allocH;
+    } else {
+      gl.bindTexture(gl.TEXTURE_2D, state.texture);
     }
-    state.texture = gl.createTexture();
-    gl.activeTexture(gl.TEXTURE0 + TEXTURE_UNIT_GRAD);
-    gl.bindTexture(gl.TEXTURE_2D, state.texture);
-    gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA32F, allocW, allocH);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-    state.allocatedWidth = allocW;
-    state.allocatedHeight = allocH;
-  } else {
-    gl.activeTexture(gl.TEXTURE0 + TEXTURE_UNIT_GRAD);
-    gl.bindTexture(gl.TEXTURE_2D, state.texture);
+
+    const needUpload = needNewTexture
+      || norm.version === undefined
+      || state.uploadedVersion !== norm.version
+      || state.uploadedData !== norm.data
+      || state.uploadedWidth !== norm.width
+      || state.uploadedHeight !== norm.height;
+
+    let uploadBytes = 0;
+    if (needUpload) {
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, norm.width, norm.height, gl.RGBA, gl.FLOAT, norm.data);
+      uploadBytes = norm.width * norm.height * 4 * FLOAT_BYTES;
+      state.uploadedVersion = norm.version;
+      state.uploadedData = norm.data;
+      state.uploadedWidth = norm.width;
+      state.uploadedHeight = norm.height;
+    }
+
+    return {
+      texture: state.texture,
+      uploaded: needUpload,
+      uploadBytes,
+      width: norm.width,
+      height: norm.height,
+    };
+  } finally {
+    // A non-empty borrowed binding is a foreign texture (host icon /
+    // shadow map): put it back exactly. An empty unit stays bound to
+    // the table texture — renderer's _gradTextureFor/_clipTextureFor
+    // record the table as already-bound in their frame cache right
+    // after this call and _bind*Texture then skips its bind, so
+    // leaving it bound keeps that cache truthful.
+    if (switched && prevBinding !== undefined && prevBinding !== null) {
+      try {
+        gl.bindTexture(gl.TEXTURE_2D, prevBinding);
+      } catch (_) { /* best-effort restore */ }
+    }
+    if (typeof gl.activeTexture === 'function') {
+      try {
+        gl.activeTexture(prevActive !== undefined && prevActive !== null ? prevActive : texture0Enum);
+      } catch (_) { /* best-effort restore */ }
+    }
   }
-
-  const needUpload = needNewTexture
-    || norm.version === undefined
-    || state.uploadedVersion !== norm.version
-    || state.uploadedData !== norm.data
-    || state.uploadedWidth !== norm.width
-    || state.uploadedHeight !== norm.height;
-
-  let uploadBytes = 0;
-  if (needUpload) {
-    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, norm.width, norm.height, gl.RGBA, gl.FLOAT, norm.data);
-    uploadBytes = norm.width * norm.height * 4 * FLOAT_BYTES;
-    state.uploadedVersion = norm.version;
-    state.uploadedData = norm.data;
-    state.uploadedWidth = norm.width;
-    state.uploadedHeight = norm.height;
-  }
-
-  return {
-    texture: state.texture,
-    uploaded: needUpload,
-    uploadBytes,
-    width: norm.width,
-    height: norm.height,
-  };
 }
 
 function isPlainObjectItem(item) {
