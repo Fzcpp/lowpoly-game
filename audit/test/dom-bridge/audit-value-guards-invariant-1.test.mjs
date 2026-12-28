@@ -168,12 +168,19 @@ test('M1130-06: frozen nodes fail soft (best-effort writes, honest results, no t
   const r2 = setAttributeGuarded(frozen, 'id', 'x');
   assert.equal(r2.changed, true, 'id write reports changed even though _id cannot move on a frozen node');
 
+  // P2-4 (M1130-20): a removal whose best-effort delete cannot land (frozen
+  // bag) reports honestly: changed:false / dirty:'none' / applied:false,
+  // instead of claiming a mutation the caller can immediately observe did
+  // not happen. (Corrected from the round-1 pin below.)
   const frozenRm = plainNode();
   frozenRm.attrs.title = 'v';
   Object.freeze(frozenRm.attrs);
   Object.freeze(frozenRm);
   const r3 = removeAttributeGuarded(frozenRm, 'title');
-  assert.equal(r3.changed, true, 'removal reports changed even though the frozen entry survives');
+  assert.equal(r3.changed, false, 'frozen entry survives → no phantom change');
+  assert.equal(r3.dirty, 'none');
+  assert.equal(r3.applied, false);
+  assert.equal(frozenRm.attrs.title, 'v');
 
   const frozenCl = Object.freeze(plainNode());
   const r4 = createGuardedClassList(frozenCl).add('a');
