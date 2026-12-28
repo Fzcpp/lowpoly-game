@@ -10,8 +10,31 @@ const {
   filterBlurOutset,
   parseShadowOutsetInput,
   parseShadowOutset,
+  groupLayerShaderSources,
   GROUP_LAYER_MAX_DIMENSION,
 } = await import(srcModuleUrl('group-layer.mjs'));
+
+// P2-1 r4: program compiled from the built-in sources plus a patched fragment
+// declaring u_backdropPageShift, so the mock GL (which only exposes uniforms
+// referenced in shader bodies) surfaces the shift upload. The fragment patch
+// mirrors the intended blur.mjs fix (page += u_backdropPageShift) in-test.
+function makeShiftPrograms(env) {
+  const gl = env.gl;
+  const fs = gl.createShader(gl.FRAGMENT_SHADER);
+  gl.shaderSource(fs, groupLayerShaderSources.fragment
+    .replace('uniform vec2 u_contentOffsetPx;', 'uniform vec2 u_contentOffsetPx;\nuniform vec2 u_backdropPageShift;')
+    .replace('vec2 page = (u_matrix * vec3(localPos, 1.0)).xy;',
+      'vec2 page = (u_matrix * vec3(localPos, 1.0)).xy + u_backdropPageShift;'));
+  gl.compileShader(fs);
+  const vs = gl.createShader(gl.VERTEX_SHADER);
+  gl.shaderSource(vs, groupLayerShaderSources.vertex);
+  gl.compileShader(vs);
+  const program = gl.createProgram();
+  gl.attachShader(program, vs);
+  gl.attachShader(program, fs);
+  gl.linkProgram(program);
+  return { groupLayer: program };
+}
 
 const PARENT = { x: 100, y: 50, width: 80, height: 40 };
 
@@ -23,7 +46,8 @@ function setup(options = {}) {
     maxHeight: options.poolMaxHeight || 2048,
     bucketSize: 32,
   });
-  const { poolMaxWidth, poolMaxHeight, ...compOptions } = options;
+  const { poolMaxWidth, poolMaxHeight, shiftProgram, ...compOptions } = options;
+  if (shiftProgram) compOptions.programs = makeShiftPrograms(env);
   const comp = createLayerCompositor({ gl: env.gl, fboPool: pool, viewport: [0, 0, 800, 600], ...compOptions });
   const acquireSizes = [];
   const origAcquire = pool.acquire.bind(pool);
@@ -663,8 +687,74 @@ test('m1045 P2-1: expanded layer uploads content size to u_layerSizePx (rounded-
   assert.deepEqual(env.errors, []);
 });
 
+test('m1045 P2-1 r4: CSS-blend vertex footprint stays at the layerRect placement (shared u_matrix)', () => {
+  const { env, pool, comp } = setup({ shiftProgram: true });
+  const h = comp.beginGroup({
+    opacity: 0.5,
+    bounds: [100, 50, 80, 40],
+    blendMode: 'multiply',
+    children: [{ bounds: [100, 50, 80, 40], filter: 'drop-shadow(0 10px 30px rgba(0,0,0,0.5))' }],
+  });
+  comp.endGroup(h);
+  const draw = env.lastDraw();
+  const m = draw.uniforms.u_matrix;
+  assert.deepEqual(m, [1, 0, 0, 0, 1, 0, 45, -5, 1],
+    'blend path uploads quadMatrix (layerRect-anchored): the shared u_matrix drives GROUP_LAYER_VERTEX');
+  // Vertex stage footprint: localPx = (q.x, 1-q.y) * quadSizePx, page = u_matrix * localPx.
+  // gl_VertexID order (0,0),(1,0),(0,1),(1,1) maps to localPx (0,H),(W,H),(0,0),(W,0)
+  // (the 1-q.y flip), so the spanned page set is (45,-5)..(235,145) — the layerRect
+  // placement, NOT shifted by +contentOffsetPx.
+  const q = draw.uniforms.u_quadSizePx;
+  const corners = [[0, 0], [1, 0], [0, 1], [1, 1]].map(([x, y]) => {
+    const lx = x * q[0];
+    const ly = (1 - y) * q[1];
+    return [m[0] * lx + m[3] * ly + m[6], m[1] * lx + m[4] * ly + m[7]];
+  });
+  assert.deepEqual(corners, [[45, 145], [235, 145], [45, -5], [235, -5]],
+    'vertex quad spans the layerRect placement, NOT shifted by +contentOffsetPx');
+  // Fragment blend page: localPos = windowPos - offset; the built-in fragment
+  // has no second matrix uniform, so page_frag = u_matrix*localPos + shift.
+  // The shift uniform carries localMatrix_linear * contentOffsetPx; custom
+  // programs without it keep the legacy offset sample. Pin the shift value.
+  assert.deepEqual(draw.uniforms.u_backdropPageShift, [55, 55],
+    'fragment page correction = contentOffsetPx rotated by localMatrix');
+  assert.deepEqual(env.errors, []);
+  assert.equal(pool.getStats().inUse, 0);
+});
+
+// M1045 P2-2 (r4): the M872 explicit-extent CSS-blend case (bounds [10,20,100,60],
+// extent [0,10,130,90], offset [10,10]) must be repaired by the same quadMatrix
+// upload, not shifted by its [10,10] offset. A program compiled from the current
+// blur.mjs declares no u_backdropPageShift (unknown uniform locations resolve
+// null and are skipped), so the backdrop sample stays legacy-offset — pinning
+// that u_quadSizePx/u_layerSize/u_layerSizePx keep their established meanings.
+test('m1045 P2-2 r4: M872 explicit-extent blend group keeps quadMatrix + content u_layerSizePx', () => {
+  const { env, pool, comp } = setup({ shiftProgram: true });
+  const h = comp.beginGroup({
+    opacity: 1,
+    bounds: [10, 20, 100, 60],
+    extent: [0, 10, 130, 90],
+    blendMode: 'multiply',
+  });
+  assert.deepEqual(h.layerRect, { x: 0, y: 10, width: 130, height: 90 });
+  const params = comp.endGroup(h);
+  const draw = env.lastDraw();
+  assert.deepEqual(draw.uniforms.u_matrix, [1, 0, 0, 0, 1, 0, 0, 10, 1],
+    'u_matrix is quadMatrix (extent-anchored), so the vertex quad spans (0,10)..(130,100)');
+  assert.deepEqual(params.quadMatrix, [1, 0, 0, 0, 1, 0, 0, 10, 1]);
+  assert.deepEqual(params.contentMatrix, [1, 0, 0, 0, 1, 0, 10, 20, 1],
+    'contentMatrix stays available for host draw loops; not uploaded to shared u_matrix');
+  assert.deepEqual(draw.uniforms.u_layerSizePx, [100, 60], 'content size (P2-1 r3, shader-correct)');
+  assert.deepEqual(draw.uniforms.u_quadSizePx, [130, 90]);
+  assert.deepEqual(draw.uniforms.u_layerSize, [130, 90]);
+  assert.deepEqual(draw.uniforms.u_backdropPageShift, [10, 10],
+    'fragment page correction for the [10,10] extent offset');
+  assert.deepEqual(env.errors, []);
+  assert.equal(pool.getStats().inUse, 0);
+});
+
 test('m1045 P2-2: CSS-blend halo snapshots the quad footprint and u_matrix maps localPos to its fragment page', () => {
-  const { env, pool, comp } = setup();
+  const { env, pool, comp } = setup({ shiftProgram: true });
   const h = comp.beginGroup({
     opacity: 0.5,
     bounds: [100, 50, 80, 40],
@@ -677,15 +767,19 @@ test('m1045 P2-2: CSS-blend halo snapshots the quad footprint and u_matrix maps 
   assert.deepEqual(params.backdropRect, [45, 0, 190, 145],
     'backdrop snapshot covers the expanded quad footprint, not only the content box');
   const draw = env.lastDraw();
-  assert.deepEqual(draw.uniforms.u_matrix, [1, 0, 0, 0, 1, 0, 100, 50, 1],
-    'blend-path u_matrix is content-anchored, not layerRect-anchored (was (45,-5))');
+  assert.deepEqual(draw.uniforms.u_matrix, [1, 0, 0, 0, 1, 0, 45, -5, 1],
+    'blend-path u_matrix is quadMatrix (P2-1 r4): the vertex stage owns the shared uniform');
   assert.deepEqual(draw.uniforms.u_layerSizePx, [80, 40], 'blend path also uploads content size (P2-1)');
   assert.deepEqual(draw.uniforms.u_quadSizePx, [190, 150]);
   assert.deepEqual(draw.uniforms.u_contentOffsetPx, [55, 55]);
+  assert.deepEqual(draw.uniforms.u_backdropPageShift, [55, 55],
+    'fragment page correction = localMatrix_linear * contentOffsetPx');
   const m = draw.uniforms.u_matrix;
-  const pageX = m[0] * 20 + m[3] * 20 + m[6];
-  const pageY = m[1] * 20 + m[4] * 20 + m[7];
-  assert.deepEqual([pageX, pageY], [120, 70]);
+  const shift = draw.uniforms.u_backdropPageShift;
+  const pageX = m[0] * 20 + m[3] * 20 + m[6] + shift[0];
+  const pageY = m[1] * 20 + m[4] * 20 + m[7] + shift[1];
+  assert.deepEqual([pageX, pageY], [120, 70],
+    'fragment page (u_matrix*localPos + shift) = localMatrix*(rect+localPos)');
   assert.deepEqual(params.quadMatrix, [1, 0, 0, 0, 1, 0, 45, -5, 1]);
   assert.deepEqual(params.contentMatrix, [1, 0, 0, 0, 1, 0, 100, 50, 1]);
   assert.equal(pool.getStats().inUse, 0);

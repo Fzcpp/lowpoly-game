@@ -1415,11 +1415,11 @@ export function createLayerCompositor(options = {}) {
     // Content placement (placementRect) above stays on the content rect.
     const quadMatrix = layerQuadMatrix(layerRect, entry.localMatrix);
     // Content-origin matrix: maps content-local shader coords (localPos) to
-    // parent page = localMatrix * (rect + localPos). The CSS-blend fragment
-    // computes `page = u_matrix * localPos`, so THIS matrix (not quadMatrix,
-    // which is anchored at layerRect and already had contentOffsetPx
-    // subtracted from localPos) must be uploaded on that path (P2-2). It
-    // equals quadMatrix byte-identically when contentOffsetPx is [0, 0].
+    // parent page = localMatrix * (rect + localPos). Exposed for hosts/custom
+    // programs that composite in their own draw loop; the built-in blend path
+    // does NOT upload it to the shared u_matrix (the vertex stage needs
+    // quadMatrix — see drawCompositeQuad, P2-1 r4). It equals quadMatrix
+    // byte-identically when contentOffsetPx is [0, 0].
     const contentMatrix = layerQuadMatrix(rect, entry.localMatrix);
     const layerSize = entry.quadSizePx ? entry.quadSizePx.slice() : [rect.width, rect.height];
     const params = {
@@ -1692,15 +1692,23 @@ export function createLayerCompositor(options = {}) {
         }
         const matLoc = uniformLocation(program, 'u_matrix');
         if (matLoc !== null && matLoc !== undefined && typeof gl.uniformMatrix3fv === 'function') {
-          // Blend branch maps content-local localPos through u_matrix (blur.mjs
-          // page = u_matrix * localPos); the vertex stage uses quadMatrix only
-          // via drawn-vertex position and this same u_matrix, so the content-origin
-          // matrix (params.contentMatrix) must be uploaded here for expanded
-          // layers: localMatrix * (rect + localPos) lands on the fragment page.
-          // Non-expanded layers have contentOffsetPx [0,0] (and no quadSizePx,
-          // or a [content] quad for zero-offset extents) -> contentMatrix equals
-          // quadMatrix byte-identically (filter-exec.mjs convention, P2-2).
-          gl.uniformMatrix3fv(matLoc, false, new Float32Array(params.contentMatrix || quadMatrix));
+          // One u_matrix serves both stages in blur.mjs: the vertex stage maps
+          // the window-local quad vertex (windowPos) through it, and the blend
+          // fragment maps content-local localPos = windowPos - offset through
+          // the same matrix. Uploading the content-anchored matrix (whose
+          // fragment page is correct) shifts the drawn quad by +offset, so the
+          // vertex stage must win: upload quadMatrix (correct footprint) and
+          // let the fragment re-add the offset to its page (u_backdropPageShift
+          // = localMatrix_linear * contentOffsetPx, see upload below). For
+          // programs without that uniform (custom/mocked) the legacy
+          // quadMatrix-only behaviour applies (P2-1 r4).
+          gl.uniformMatrix3fv(matLoc, false, new Float32Array(quadMatrix));
+        }
+        const shiftLoc = uniformLocation(program, 'u_backdropPageShift');
+        if (shiftLoc !== null && shiftLoc !== undefined && typeof gl.uniform2f === 'function') {
+          const off = entry.contentOffsetPx || [0, 0];
+          const lm = entry.localMatrix;
+          gl.uniform2f(shiftLoc, lm[0] * off[0] + lm[2] * off[1], lm[1] * off[0] + lm[3] * off[1]);
         }
         const sizeLoc = uniformLocation(program, 'u_layerSizePx');
         if (sizeLoc !== null && sizeLoc !== undefined && typeof gl.uniform2f === 'function') {
