@@ -144,22 +144,21 @@
  *     segment-scoped backdrop items, and segment-less requests return `null` so the runtime
  *     falls back to its classic composite-present pair.
  *
- * VirtualDocument vs assembly document: the running game scripts keep mutating the webhost
- * `doc` after init while `createAir1RuntimeAssembly` renders its own VirtualDocument built
- * from the serialized snapshot. `doc-sync.mjs` pairs live nodes with assembly nodes and
- * mirrors every live dirty batch (attributes, classes, inline style, pseudo states, text and
- * child-list changes, including newly created subtrees) onto the assembly document before
- * rendering, forwarding dirty records to `runtime.handleDirty` (plus the parent record when
- * a class/attribute/pseudo change can affect sibling selectors). Resolved StyleRecords are
- * copied back onto live nodes (`styleRecord`) so air-input hit testing sees CSS
- * pointer-events / z-index / visibility rules, the style resolver receives live `:hover` /
- * `:focus` / `:active` pseudo states for every lookup (including per-text-node `resolveNode`
- * calls), and the input bridge's style lookup recomputes changed live nodes on demand so
- * between-render inline `display:none` / `pointer-events:none` mutations mask hit testing
- * immediately. Layout boxes are answered from the AIR1 runtime's own `runtime.getLayoutBox` /
- * `runtime.layoutBoxes` query (resolved through the doc-sync live->assembly node pairing) when
- * the runtime provides it, falling back to the per-pass layout result snapshot paired
- * structurally with the assembly document.
+ * Single shared VirtualDocument: game scripts, the webhost, the AIR1 assembly's
+ * StyleResolver, layout engine, runtime, render plan, air-input and getComputedStyle all
+ * operate on the same `doc` instance (`createAir1RuntimeAssembly({ doc, ... })`; no HTML
+ * serialization round-trip and no second document). One dirty channel connects them: DOM
+ * mutations enqueue into `doc._enqueueDirty` and are flushed once per tick through
+ * `flushLiveDocumentDirty()` (`doc.flushDirtyBatch({ notify: true })`), which synchronously
+ * delivers the merged records to the runtime's `doc.onDirtyBatch` subscription
+ * (`runtime.handleDirty`). The resolver stamps each resolved StyleRecord directly onto
+ * `node.styleRecord` and reads `:hover` / `:focus` / `:active` state from each node's
+ * `_pseudo` Set, so air-input hit testing and getComputedStyle resolve nodes directly
+ * (the input bridge's style lookup recomputes changed nodes on demand so between-render
+ * inline `display:none` / `pointer-events:none` mutations mask hit testing immediately).
+ * Layout boxes are answered directly by `node` from the AIR1 runtime's
+ * `runtime.getLayoutBox(node)` query, falling back to the per-pass layout result snapshot
+ * captured through the same layout engine.
  *
  * Document images and inline SVG resources (M566):
  *   - Right after the live VirtualDocument is built (before scripts run), boot attaches a
@@ -181,12 +180,12 @@
  *     `<base>` is first still invalidate outright, as do boot setup and post-script points.
  *   - Boot creates the air-svg resource registry over the live document with a `decodeImage`
  *     adapter (`env.createImageBitmap` over data-URL bytes, then `platform.decodeImage`, then
- *     `env.decodeImage`) and a lazy `resolveStyle` bridge that maps each live SVG node through
- *     doc-sync to its paired assembly node and resolves it with the assembly StyleResolver
- *     (so cascade `fill` / `stroke` / `color` / `currentColor` / opacity and their invalidation
- *     signatures participate once the assembly exists; before that the registry sees inline
- *     style / presentation attributes only). The bridge's Map cache resolves entries on demand
- *     without retaining live nodes, and its `_rules` exposes only reset-relevant rules so
+ *     `env.decodeImage`) and a lazy `resolveStyle` bridge that resolves each SVG node directly
+ *     with the assembly StyleResolver on the same document (so cascade `fill` / `stroke` /
+ *     `color` / `currentColor` / opacity and their invalidation signatures participate once the
+ *     assembly exists; before that the registry sees inline style / presentation attributes
+ *     only). The bridge's Map cache resolves entries on demand without a second retention map,
+ *     and its `_rules` exposes only reset-relevant rules so
  *     normal stylesheets skip the per-node selector scan. The registry is refreshed only when
  *     flushed dirty records can affect an `<svg>` subtree or its cascade (dirty node inside or
  *     above an svg, style/link changes, or a detached registered svg), plus after scripts run;
@@ -226,8 +225,8 @@
  *   - Render reachability (M764): the AIR1 render plan now consumes inline `<svg>`
  *     resources from `resourceMap` (one `TEXTURE_QUAD` role `'svg'` per emitted svg,
  *     subtree walk suppressed) through the node -> registry-key bridge stamped on
- *     the live resourceMap (`svgResourceOf`: assembly node -> doc-sync paired live
- *     node -> registry entry key). `imageResources.svg.renderPlanSupported` flips to
+ *     the live resourceMap (`svgResourceOf`: plan node -> registry entry key; the
+ *     plan node is the same node the registry scanned). `imageResources.svg.renderPlanSupported` flips to
  *     true only after a presented frame's plan actually carried an svg quad
  *     (observed on the composite ctx); pages without inline svg, stub assemblies,
  *     or frames before any svg emission keep it false.
@@ -316,7 +315,7 @@
  * redrawn over the game's 3D pass without re-running style resolution or layout; `canvas2d`
  * frames do the same whenever the game rAF ran or a new canvas texture uploaded. M1414 gates
  * the `webgl2-3d` request to actual redraw need — the first presented frame, overlay state
- * changes flushed this tick (live doc/docSync dirty records, media-ready, layout/viewport
+ * changes flushed this tick (single live document dirty records, media-ready, layout/viewport
  * refresh, auto-mode switch) or queued game rAF callbacks that will repaint the shared 3D
  * buffer — so truly idle ticks skip the mark (runtime clean shortcut, planBuilds/layout flat)
  * while `assembly.renderFrame()` still runs every tick and active CSS animations advance
@@ -361,7 +360,7 @@ import { createAudioShim } from '../air-audio/index.mjs';
 import { createSvgResourceRegistry } from '../air-svg/index.mjs';
 import {
   createDocumentImageLoader,
-  createLiveSvgStyleBridge,
+  createSvgResolverBridge,
   createSvgImageDecoder,
   documentImageResource,
   resolveDocumentImageUrl,
@@ -384,7 +383,6 @@ import {
   createResourceLoader,
   collectCssSources,
   collectScriptEntries,
-  buildAssemblyHtml,
   detectCanvasMode,
   findMainCanvas,
   isNodeConnected,
@@ -393,7 +391,6 @@ import {
   tagLowerOf,
 } from './resources.mjs';
 import { createLayoutFeedback } from './layout.mjs';
-import { createDocumentSync } from './doc-sync.mjs';
 import { installGlSourceUnwrap } from './gl-sources.mjs';
 import { INSTANCE_STRIDE_FLOATS } from '../air-contracts/instance-layout.mjs';
 import { collectRootNodeIds, evidenceBelowPrefixCount, fullViewportVeilCount, planCumulativeTailRange, planPresentSplit, rootBackgroundPrefixCount, rootProppedBackgroundPrefixCount, sliceDrawPlanView } from './present-split.mjs';
@@ -412,6 +409,11 @@ export const AIR_WEB_BOOT_MODES = Object.freeze(['auto', 'dom-ui', 'canvas2d', '
 
 const QUIET_REQUEST_FRAME = () => 0;
 const QUIET_CANCEL_FRAME = () => {};
+// Single-tree dirty delivery is synchronous and owned by the boot tick
+// (`flushLiveDocumentDirty` flushes once before the runtime frame). Pin the
+// shared document's frame scheduler to a no-op so DOM mutations never queue
+// a second, asynchronous delivery callback into the host frame queue.
+const QUIET_DOC_DIRTY_SCHEDULER = Object.freeze(function quietDocDirtyScheduler() { return 0; });
 const MAX_RECORDED_ERRORS = 100;
 // M701 R4: media-gate timeout policy. While document images / inline SVG decodes are
 // pending, boot holds game rAF callbacks and skips the assembly frame (M669) so a
@@ -1064,7 +1066,6 @@ export function createAirGameBoot(input = {}) {
   let inputBridge = null;
   let handle = null;
   let layoutFeedback = null;
-  let docSync = null;
   let bootPlatform = null;
   let bootClock = null;
   let lastVirtualStyleTick = null;
@@ -1740,9 +1741,9 @@ export function createAirGameBoot(input = {}) {
     return { target, methodName, original, wrapped };
   }
 
-  // Installed after layoutFeedback.attachAssembly / docSync.attachResolver /
-  // resolverEnvWrap so these wrappers sit outermost, and restored FIRST in
-  // cleanupResources() so each inner wrapper's identity-checked restore runs.
+  // Installed after layoutFeedback.attachAssembly / resolverEnvWrap so these
+  // wrappers sit outermost, and restored FIRST in cleanupResources() so each
+  // inner wrapper's identity-checked restore runs.
   function installPhaseTimingHooks(targetHandle) {
     if (phaseTimingHooks) return;
     const unwinds = [];
@@ -2865,24 +2866,21 @@ export function createAirGameBoot(input = {}) {
     }
   }
 
-  function markAssemblyDirtyRecords(records) {
-    if (!records || records.length === 0) return;
-    const runtime = handle && handle.runtime;
-    if (!runtime || typeof runtime.handleDirty !== 'function') return;
-    try {
-      runtime.handleDirty(records);
-    } catch (err) {
-      pushError({ phase: 'dirty-mark', message: errorMessage(err) });
-    }
-  }
-
   // Force a runtime frame without invalidating the whole style tree: a STYLE-only mask
   // makes StyleResolver.resolveDirty recompute only the root entry while still marking
   // styleDirty/layoutDirty for the runtime; a null mask would invalidate every element
-  // and descendant on every presented frame.
+  // and descendant on every presented frame. This is a synthetic runtime-only mark —
+  // real game DOM mutations travel exclusively through the single document dirty queue
+  // (doc.flushDirtyBatch → runtime.handleDirty subscription).
   function markRootDirty(mask = DIRTY.STYLE) {
     if (!handle || !handle.root) return;
-    markAssemblyDirtyRecords([{ node: handle.root, mask }]);
+    const runtime = handle && handle.runtime;
+    if (!runtime || typeof runtime.handleDirty !== 'function') return;
+    try {
+      runtime.handleDirty([{ node: handle.root, mask }]);
+    } catch (err) {
+      pushError({ phase: 'dirty-mark', message: errorMessage(err) });
+    }
   }
 
   // M547 render-only invalidation for overlay redraw frames: ask the runtime for a render-plan
@@ -3158,28 +3156,19 @@ export function createAirGameBoot(input = {}) {
       // only at boot's tracked-ensure race.
       imageElementTimeoutMs: cfg.svgDecodeTimeoutMs,
     });
-    // Lazy live->assembly style bridge: the registry scans live document nodes, while the
-    // assembly StyleResolver resolves the paired assembly nodes owned by doc-sync (created
-    // after this function runs), so both getters are read on every lookup.
-    svgStyleBridge = createLiveSvgStyleBridge({
+    // Lazy style bridge: the registry scans the single live document and the assembly
+    // StyleResolver resolves those same nodes (created after this function runs), so the
+    // resolver getter is read on every lookup.
+    svgStyleBridge = createSvgResolverBridge({
       getResolver: () => (handle && handle.styleResolver && typeof handle.styleResolver === 'object'
         ? handle.styleResolver
         : null),
-      mapNode: (liveNode) => (docSync && typeof docSync.resolveAssemblyNode === 'function'
-        ? docSync.resolveAssemblyNode(liveNode)
-        : null),
       getResolveOptions: () => ({ viewport: currentViewportForAssembly() }),
-      resolveLiveStyle: (liveNode, resolver, resolveOptions) => (docSync
-        && typeof docSync.refreshLiveStyle === 'function'
-        ? docSync.refreshLiveStyle(liveNode, resolver, resolveOptions)
-        : null),
     });
     try {
       // Scan-root wrapper: exposes the live documentElement/childNodes without onDirtyBatch or
-      // ownerDocument, so the registry does not subscribe to the live document's dirty queue
-      // (a subscription would schedule notify delivery through the webhost frame queue, where
-      // boot's drain() would consume records before doc-sync flushes them to the runtime).
-      // Boot refreshes the registry explicitly whenever doc-sync flushes records.
+      // ownerDocument, so the registry does not subscribe to the document's dirty queue; boot
+      // refreshes the registry explicitly whenever flushed records touch SVG resources.
       svgScanRoot = {
         nodeType: 9,
         get documentElement() { return doc ? doc.documentElement : null; },
@@ -3239,15 +3228,15 @@ export function createAirGameBoot(input = {}) {
   // M764: the plan-side node -> registry-key bridge. Boot stamps it onto the
   // live resourceMap it hands the assembly (real assembly reads
   // `deps.resourceMap` on every frame; render-plan checks the map's own
-  // `svgResourceOf` member before any registry-shaped input), mapping the
-  // ASSEMBLY svg node through doc-sync to its paired LIVE node and then to
-  // the registry entry key. Unpaired/unknown nodes resolve to null and the
-  // plan falls back to the legacy walk. Never throws into the plan builder.
+  // `svgResourceOf` member before any registry-shaped input). The plan's node
+  // is the same node the registry scanned (one shared VirtualDocument), so
+  // the lookup is a direct registry read. Unknown nodes resolve to null and
+  // the plan falls back to the legacy walk. Never throws into the plan builder.
   // M824: remember every map the bridge was stamped on so re-stamping is
   // idempotent and a frozen target records nothing. The bridge itself
-  // closes over live state (svgRegistry/docSync), so a boot-svg map that
-  // becomes the runtime map needs no second stamp — attachRuntimeResourceMap
-  // must not clobber a caller-provided bridge on that shared map.
+  // closes over live state (svgRegistry), so a boot-svg map that becomes the
+  // runtime map needs no second stamp — attachRuntimeResourceMap must not
+  // clobber a caller-provided bridge on that shared map.
   const svgBridgeStampedTargets = new WeakSet();
 
   function stampSvgBridge(target, { force = false } = {}) {
@@ -3270,16 +3259,11 @@ export function createAirGameBoot(input = {}) {
     }
     try {
       Object.defineProperty(target, 'svgResourceOf', {
-        value: (assemblyNode) => {
+        value: (node) => {
           try {
-            if (!svgRegistry || svgRegistry.disposed === true || !assemblyNode
-              || typeof assemblyNode !== 'object') return null;
-            let liveNode = assemblyNode;
-            if (docSync && typeof docSync.resolveLiveNode === 'function') {
-              const paired = docSync.resolveLiveNode(assemblyNode);
-              if (paired) liveNode = paired;
-            }
-            const entry = typeof svgRegistry.get === 'function' ? svgRegistry.get(liveNode) : null;
+            if (!svgRegistry || svgRegistry.disposed === true || !node
+              || typeof node !== 'object') return null;
+            const entry = typeof svgRegistry.get === 'function' ? svgRegistry.get(node) : null;
             return entry && typeof entry.key === 'string' && entry.key !== '' ? entry.key : null;
           } catch {
             return null;
@@ -4159,7 +4143,7 @@ export function createAirGameBoot(input = {}) {
   }
 
   // Viewport-only cascade changes (@media rules) enqueue no DOM dirty records, so the flushed
-  // records gate in syncLiveDocument can never observe them; compare the viewport on every
+  // records gate in flushLiveDocumentDirty can never observe them; compare the viewport on every
   // media refresh (render frames and the post-resize refresh both pass through here) and force
   // an SVG registry refresh + resolver-cache invalidation when width/height/dpr actually moved.
   function noteMediaViewportChanged() {
@@ -4206,20 +4190,29 @@ export function createAirGameBoot(input = {}) {
     return snapshot;
   }
 
-  function syncLiveDocument() {
-    if (!docSync || disposed) return null;
-    let result = null;
+  // Single-tree dirty channel: flush the one live document's dirty queue once.
+  // `flushDirtyBatch({ notify: true })` synchronously delivers the merged
+  // records to the runtime's `doc.onDirtyBatch` subscription
+  // (`runtime.handleDirty`), so boot never forwards records a second time.
+  // Side-effect flags derived from flushed records (SVG registry, document
+  // images, <base> cache) are updated here exactly once per drained batch.
+  function flushLiveDocumentDirty() {
+    if (!doc || disposed) return null;
+    let records = [];
     try {
-      result = docSync.flushLiveDirty();
+      if (typeof doc.flushDirtyBatch === 'function') {
+        const flushed = doc.flushDirtyBatch({ notify: true });
+        if (Array.isArray(flushed)) records = flushed;
+      }
     } catch (err) {
-      pushError({ phase: 'doc-sync', message: errorMessage(err) });
+      pushError({ phase: 'doc-dirty', message: errorMessage(err) });
       return null;
     }
-    if (result && result.records && result.records.length > 0) {
-      markAssemblyDirtyRecords(result.records);
-      if (recordsAffectSvgResources(result.records)) svgRefreshNeeded = true;
-      if (recordsTouchDocImages(result.records)) liveDocImageScanNeeded = true;
-      if (flushedRecordsMayChangeMediaBase(result.records)) invalidateMediaBaseUrlCache();
+    const result = { records, count: records.length };
+    if (records.length > 0) {
+      if (recordsAffectSvgResources(records)) svgRefreshNeeded = true;
+      if (recordsTouchDocImages(records)) liveDocImageScanNeeded = true;
+      if (flushedRecordsMayChangeMediaBase(records)) invalidateMediaBaseUrlCache();
     }
     return result;
   }
@@ -5401,9 +5394,13 @@ export function createAirGameBoot(input = {}) {
     return { width: viewport.width, height: viewport.height, dpr: viewport.dpr };
   }
 
-  // Input hit-testing style source: flushes pending live mutations into the assembly mirror
-  // and recomputes the queried node's StyleRecord on demand while the change is still
-  // unrendered (e.g. inline display:none / pointer-events:none set by a click handler).
+  // Input hit-testing style source: resolve the queried node directly on the
+  // single tree. The resolver invalidates the node's cached entry and
+  // recomputes its ancestor chain from the live node state (inline display:none
+  // / pointer-events:none set by a click handler is visible immediately, and
+  // the resolved StyleRecord is stamped on the same node). The document dirty
+  // queue is left intact so the next frame tick still flushes those mutations
+  // through the single dirty channel (no swallowed/re-buffered records).
   function bootStyleOf(liveNode) {
     if (!liveNode || typeof liveNode !== 'object') return null;
     const fallback = () => {
@@ -5411,11 +5408,14 @@ export function createAirGameBoot(input = {}) {
       if (liveNode.style && typeof liveNode.style === 'object') return liveNode.style;
       return null;
     };
-    if (disposed || !docSync || liveNode.nodeType !== 1) return fallback();
-    if (!doc || typeof doc.hasPendingDirty !== 'function' || doc.hasPendingDirty()) syncLiveDocument();
-    const resolver = handle && handle.styleResolver ? handle.styleResolver : null;
+    if (disposed || liveNode.nodeType !== 1) return fallback();
+    const resolver = handle && handle.styleResolver && typeof handle.styleResolver === 'object'
+      ? handle.styleResolver
+      : null;
+    if (!resolver || typeof resolver.resolveNode !== 'function') return fallback();
     try {
-      const record = docSync.refreshLiveStyle(liveNode, resolver, { viewport: currentViewportForAssembly() });
+      if (typeof resolver.invalidate === 'function') resolver.invalidate(liveNode);
+      const record = resolver.resolveNode(liveNode, { viewport: currentViewportForAssembly() });
       if (record !== null && record !== undefined) return record;
     } catch {
       // Fall through to the cached style record.
@@ -5545,7 +5545,7 @@ export function createAirGameBoot(input = {}) {
         // Best-effort box invalidation; runtime layout still overwrites the snapshot.
       }
     }
-    syncLiveDocument();
+    flushLiveDocumentDirty();
     markRootDirty();
     if (typeof handle.renderFrame !== 'function') return false;
     presentSuspended += 1;
@@ -5553,10 +5553,7 @@ export function createAirGameBoot(input = {}) {
       // Internal layout passes read (never tick) the clock: only explicit
       // frame ticks advance the monotonic floor, so a host-resize layout at
       // source time ~1000 cannot poison a later caller-supplied render(16).
-      const result = handle.renderFrame(nowMs());
-      if (result && result.rendered === true && docSync && typeof docSync.markStylesResolved === 'function') {
-        docSync.markStylesResolved();
-      }
+      handle.renderFrame(nowMs());
     } catch (err) {
       pushError({ phase: 'resize-layout', message: errorMessage(err) });
     } finally {
@@ -5580,13 +5577,12 @@ export function createAirGameBoot(input = {}) {
     if (typeof handle.renderFrame !== 'function') return false;
     geometryFlushActive = true;
     try {
-      const syncResult = syncLiveDocument();
+      const syncResult = flushLiveDocumentDirty();
       if (syncRecordCount(syncResult) === 0) markRootDirty();
       presentSuspended += 1;
       try {
         const result = handle.renderFrame(nowMs());
         if (result && result.rendered === true) {
-          if (docSync && typeof docSync.markStylesResolved === 'function') docSync.markStylesResolved();
           return true;
         }
         if (result && result.reason === 'clean') return true;
@@ -5682,7 +5678,7 @@ export function createAirGameBoot(input = {}) {
         // Fresh capture below still replaces the snapshot.
       }
     }
-    syncLiveDocument();
+    flushLiveDocumentDirty();
     const rootNode = handle.root || (handle.doc && handle.doc.documentElement) || null;
     if (!rootNode) return false;
     try {
@@ -5884,7 +5880,7 @@ export function createAirGameBoot(input = {}) {
       // dirty state between the two call sites; overlay redraw marking is gated on this
       // flag plus the other real state changes collected during the tick.
       const docDirtyBeforeSync = docHasPendingDirty();
-      const firstSyncResult = syncLiveDocument();
+      const firstSyncResult = flushLiveDocumentDirty();
       const firstSyncRecords = syncRecordCount(firstSyncResult);
       let overlayStateDirtyThisTick = docDirtyBeforeSync || firstSyncRecords > 0;
       let overlayMarkedThisTick = false;
@@ -6028,7 +6024,7 @@ export function createAirGameBoot(input = {}) {
       // idle tick syncs at most once without losing dirty records.
       const docDirtyAfterDrain = docHasPendingDirty();
       if (drain.invoked > 0 || docDirtyAfterDrain) {
-        const secondSyncResult = syncLiveDocument();
+        const secondSyncResult = flushLiveDocumentDirty();
         if (docDirtyAfterDrain || syncRecordCount(secondSyncResult) > 0) overlayStateDirtyThisTick = true;
       }
       if (resolvedMode === 'canvas2d') uploadResult = uploadMainCanvas();
@@ -6066,7 +6062,7 @@ export function createAirGameBoot(input = {}) {
         // Shared WebGL2-3D canvas: the game redraws its 3D pass on the same buffer, so the
         // AIR1 UI overlay must be re-composited above it whenever a new 3D frame is pending
         // (queued game rAF callbacks), on the first presented frame, or when overlay state
-        // changed this tick (live doc/docSync dirty records, media/viewport refresh, mode
+        // changed this tick (single-document dirty records, media/viewport refresh, mode
         // switch). Truly idle ticks skip the render-only request so the runtime clean
         // shortcut keeps planBuilds/layout flat while assembly.renderFrame still runs each
         // tick; active CSS animations advance through the runtime's own animation gate.
@@ -6146,7 +6142,6 @@ export function createAirGameBoot(input = {}) {
             }
           }
         }
-        if (docSync && typeof docSync.markStylesResolved === 'function') docSync.markStylesResolved();
       } else if (assemblyResult && assemblyResult.error) {
         pushError({ phase: 'assembly-frame', message: String(assemblyResult.error), code: assemblyResult.code || null, timestamp: ts });
       }
@@ -6231,7 +6226,7 @@ export function createAirGameBoot(input = {}) {
     const errors = [];
     phaseTickActive = false;
     // Unwind boot phase-timing wrappers first (outermost last installed) so
-    // layoutFeedback / docSync / resolverEnvWrap / assembly restore in LIFO order.
+    // layoutFeedback / resolverEnvWrap / assembly restore in LIFO order.
     restorePhaseTimingHooks();
     pendingResize = null;
     resizeFlushActive = false;
@@ -6251,9 +6246,6 @@ export function createAirGameBoot(input = {}) {
     // M897: restore the resolver env-injection wrappers after assembly
     // teardown (below) would be too late if the assembly disposed first;
     // restore here FIRST so a shared resolver returns to its own shape.
-    // (docSync disposal below also restores its own layer on the same
-    // resolver; ordering across the two layers is handled by each
-    // restore() only unwrapping its own marked functions.)
     if (resolverEnvWrap) {
       const wrap = resolverEnvWrap;
       resolverEnvWrap = null;
@@ -6325,11 +6317,6 @@ export function createAirGameBoot(input = {}) {
       const pr = presenter;
       presenter = null;
       attempt('presenter', () => { if (typeof pr.dispose === 'function') pr.dispose(); });
-    }
-    if (docSync) {
-      const ds = docSync;
-      docSync = null;
-      attempt('documentSync', () => { if (typeof ds.dispose === 'function') ds.dispose(); });
     }
     // M626: capture loader stats before the media gate closes below would zero
     // them; the pool teardown below rebuilds the snapshot so post-dispose
@@ -6504,6 +6491,9 @@ export function createAirGameBoot(input = {}) {
     // 4. VirtualDocument + canvas backend
     doc = buildDocumentFromHtml(htmlText);
     boot.doc = doc;
+    if (typeof doc.setFrameScheduler === 'function') {
+      try { doc.setFrameScheduler(QUIET_DOC_DIRTY_SCHEDULER); } catch { /* host document keeps its scheduler */ }
+    }
     setupMediaResources();
 
     const backendOptions = { env };
@@ -6559,8 +6549,6 @@ export function createAirGameBoot(input = {}) {
       doc,
       getViewport: () => readLiveViewport(),
       fallback: options.getLayoutOf || deps.getLayoutOf || options.layoutProvider || null,
-      resolveNode: (node) => (docSync ? docSync.resolveAssemblyNode(node) : null),
-      getPairedCount: () => (docSync ? docSync.pairedCount() : 0),
       flushGeometry: () => flushGeometryForRead(),
     });
     layoutFeedback.attach();
@@ -6596,21 +6584,13 @@ export function createAirGameBoot(input = {}) {
       viewport: viewportWithSafeArea(),
       baseUrl: baseUrlResolved,
       loadBytes: (url, meta) => loader.loadScriptBytes(url, meta),
-      // M991: the window computed-style surface on live (virtual) nodes must
-      // reflect the external `<link>` cascade, not only `<style>` texts +
-      // UA/inline values. The host's computed-style service consults two
-      // lazy hooks: one adopts the assembly resolver (which owns every
-      // fetched link text in document order, media included) as soon as the
-      // assembly handle exists, and `mapComputedNode` pairs each live node
-      // with its assembly counterpart via doc-sync — the same lazy pairing
-      // the SVG style bridge uses. Until the assembly exists the service
-      // keeps its owned fallback resolver, which now also consumes the
-      // fetched `cssTexts` list via `getComputedCssTexts()` below.
+      // M991: the window computed-style surface on the live (virtual) nodes
+      // uses the single tree's resolver: the assembly StyleResolver (which
+      // owns every inline/link stylesheet text in document order, media
+      // included) is adopted lazily once the assembly handle exists, and
+      // resolves the queried node directly on the same document.
       [`get${'Computed'}StyleResolver`]: () => (handle && handle.styleResolver && typeof handle.styleResolver === 'object'
         ? handle.styleResolver
-        : null),
-      mapComputedNode: (liveNode) => (docSync && typeof docSync.resolveAssemblyNode === 'function'
-        ? docSync.resolveAssemblyNode(liveNode)
         : null),
       getComputedCssTexts: () => cssTexts.slice(),
     };
@@ -6813,15 +6793,7 @@ export function createAirGameBoot(input = {}) {
           ? handle.runtime
           : null;
         if (!runtimeHandle || typeof runtimeHandle.getLayoutBox !== 'function') return rect;
-        let assemblyNode = null;
-        try {
-          assemblyNode = docSync && typeof docSync.resolveAssemblyNode === 'function'
-            ? docSync.resolveAssemblyNode(node)
-            : null;
-        } catch {
-          assemblyNode = null;
-        }
-        const box = runtimeHandle.getLayoutBox(assemblyNode || node);
+        const box = runtimeHandle.getLayoutBox(node);
         const rt = box ? box.resolvedTransform : null;
         if (!Array.isArray(rt) || rt.length !== 6) return rect;
         if (!(rt[0] === 1 && rt[1] === 0 && rt[2] === 0 && rt[3] === 1)) return rect;
@@ -6956,12 +6928,6 @@ export function createAirGameBoot(input = {}) {
     if (usingRealAssembly && !cfg.shaperWasmBytes && !options.shaper) {
       throw airWebBootError(CODES.SHAPER_REQUIRED, 'air-web-boot: shaperWasmBytes (audit_font_shaper.wasm) or options.shaper is required for the AIR1 runtime assembly', {});
     }
-    const assemblyHtmlInfo = buildAssemblyHtml(doc, htmlText);
-    boot.assemblyHtmlInfo = {
-      strippedStyles: assemblyHtmlInfo.strippedStyles,
-      fallback: assemblyHtmlInfo.fallback,
-      length: assemblyHtmlInfo.html.length,
-    };
     const userComposite = cfg.composite;
     // M737 (M733/M735/M736 B1): boot previously always injected this stats-only
     // hook, which shadows the assembly default branch
@@ -7221,7 +7187,7 @@ export function createAirGameBoot(input = {}) {
     backdropGates.hasCompositeSnapshotFn = typeof compositeHook.snapshot === 'function';
     const assemblyOptions = {
       platform: bootPlatform,
-      html: assemblyHtmlInfo.html,
+      doc,
       cssTexts: cssTexts.slice(),
       baseUrl: baseUrlResolved,
       composite: compositeHook,
@@ -7336,7 +7302,7 @@ export function createAirGameBoot(input = {}) {
           originals[name] = resolver[name];
         }
         if (wrapOk) {
-          // Per-method options index (mirrors doc-sync RESOLVER_METHODS):
+          // Per-method options index:
           // resolvePseudo(node, pseudoElement, options) carries options at
           // args[2]; injecting at args[1] would clobber the pseudo name.
           const optionsIndexByName = {
@@ -7405,31 +7371,15 @@ export function createAirGameBoot(input = {}) {
               resolver,
               originals,
               restore() {
-                // Layers on this resolver (outermost last): originals ->
-                // boot env-injection (marked __m897EnvWrapped) -> docSync
-                // syncAware wrappers (installed later by attachResolver).
-                // docSync.dispose() restores ITS layer by writing back the
-                // function it captured as `original` (our marked wrapper),
-                // so by the time boot restore runs, the current method may
-                // be our marked wrapper again (restorable directly) or still
-                // docSync's wrapper (docSync not yet disposed — restore
-                // runs BEFORE docSync in cleanup order). Walk the chain:
-                // unwrap docSync layers by following each syncAware
-                // wrapper's captured original via a temp probe is not
-                // possible without calling it, so instead REPLACE any
-                // non-original current value with the true original when
-                // the current layer is either ours or docSync's syncAware
-                // wrapper (identified by name). This leaves the resolver
-                // at its pre-boot shape regardless of docSync dispose
-                // having run.
+                // Only boot's env-injection layer wraps this resolver; restore
+                // each method whose current value is still our marked wrapper
+                // back to the captured original.
                 let restored = 0;
                 for (const name of wrappedNames) {
                   try {
                     const current = resolver[name];
                     if (!current || current === originals[name]) continue;
-                    const isOurs = current.__m897EnvWrapped === true;
-                    const isDocSync = current.name === 'syncAwareResolverCall';
-                    if (isOurs || isDocSync) {
+                    if (current.__m897EnvWrapped === true) {
                       resolver[name] = originals[name];
                       restored += 1;
                     }
@@ -7461,19 +7411,20 @@ export function createAirGameBoot(input = {}) {
     } catch (err) {
       pushError({ phase: 'layout-attach', message: errorMessage(err) });
     }
-    // 12b. Mirror the live webhost document into the assembly's VirtualDocument and wire
-    //      resolved pseudo states / style records back to the live nodes.
-    if (handle.doc && typeof handle.doc === 'object') {
+    // 12b. Single-tree computed-style dirty flush hook: getComputedStyle
+    //      flushes pending document mutations through the same single dirty
+    //      channel boot uses (so side-effect flags and runtime delivery stay
+    //      in sync) before resolving the queried node directly.
+    if (handle && handle.styleResolver && typeof handle.styleResolver === 'object') {
       try {
-        docSync = createDocumentSync({ liveDoc: doc, assemblyDoc: handle.doc });
-        boot.documentSync = docSync;
-        docSync.pairAll();
-        docSync.syncWholeTree();
-        if (handle.styleResolver && typeof handle.styleResolver === 'object') {
-          docSync.attachResolver(handle.styleResolver);
-        }
-      } catch (err) {
-        throw airWebBootError(CODES.ASSEMBLY_FAILED, `air-web-boot: live document synchronization failed: ${errorMessage(err)}`, { cause: err });
+        Object.defineProperty(handle.styleResolver, '__airFlushDirty', {
+          value: () => flushLiveDocumentDirty(),
+          enumerable: false,
+          configurable: true,
+          writable: true,
+        });
+      } catch {
+        // Frozen resolver: computed-style falls back to doc.flushDirtyBatch().
       }
     }
     if (handle.ready && typeof handle.ready.then === 'function') {
@@ -7946,9 +7897,7 @@ export function createAirGameBoot(input = {}) {
       timing: buildTimingSummary(null),
       errors: boot.errors.slice(),
       teardownErrors: teardownErrors.slice(),
-      documentSync: boot.documentSync && typeof boot.documentSync.getStats === 'function'
-        ? safeCall(() => boot.documentSync.getStats(), null)
-        : null,
+      documentSync: null,
       screenCanvas: boot.screenCanvasSize ? { ...boot.screenCanvasSize } : null,
       modeSwitches: stats.modeSwitches,
       initialLayout: initialLayoutInfo ? { ...initialLayoutInfo } : null,
