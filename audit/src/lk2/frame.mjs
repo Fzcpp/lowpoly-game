@@ -72,12 +72,38 @@ const STYLE_FIELD_INDEX = new Map(STYLE_FIELD_KEYS.map((key, index) => [key, ind
 const OPCODE_BY_NAME = new Map(Object.entries(LK2_OPCODES).map(([name, code]) => [name.replace(/[_-]/g, '').toLowerCase(), code]));
 const OPCODE_NAMES = new Map(Object.entries(LK2_OPCODES).map(([name, code]) => [code, name]));
 
+function safeErrorText(value) {
+  try {
+    return typeof value === 'string' ? value : String(value);
+  } catch {
+    return '[unprintable]';
+  }
+}
+
+function safeLabelText(value, fallback) {
+  if (typeof value === 'string') return value;
+  try {
+    return String(value);
+  } catch {
+    return fallback;
+  }
+}
+
+function safeJsonText(value) {
+  try {
+    const text = JSON.stringify(value);
+    return text === undefined ? typeof value : text;
+  } catch {
+    return typeof value;
+  }
+}
+
 export class Lk2EncodeError extends Error {
   constructor(message, code = 'LK2_INVALID_INPUT', path = undefined) {
-    super(message);
+    super(safeErrorText(message));
     this.name = 'Lk2EncodeError';
-    this.code = code;
-    if (path !== undefined) this.path = path;
+    this.code = safeErrorText(code);
+    if (path !== undefined) this.path = safeErrorText(path);
   }
 }
 
@@ -87,8 +113,12 @@ function fail(code, message, path) {
 
 function isPlainObject(value) {
   if (value === null || typeof value !== 'object') return false;
-  if (Array.isArray(value) || ArrayBuffer.isView(value) || value instanceof ArrayBuffer) return false;
-  return Object.prototype.toString.call(value) === '[object Object]';
+  try {
+    if (Array.isArray(value) || ArrayBuffer.isView(value) || value instanceof ArrayBuffer) return false;
+    return Object.prototype.toString.call(value) === '[object Object]';
+  } catch {
+    return false;
+  }
 }
 
 function pick(source, keys) {
@@ -225,7 +255,7 @@ export function normalizeViewport(input) {
 function normalizeFrameKind(kind) {
   if (kind === undefined || kind === LK2_KIND_FULL || kind === 'full') return LK2_KIND_FULL;
   if (kind === LK2_KIND_DELTA || kind === 'delta') return LK2_KIND_DELTA;
-  fail('INVALID_KIND', `frame kind: expected 'full', 'delta', 0 or 1, got ${JSON.stringify(kind)}`);
+  fail('INVALID_KIND', `frame kind: expected 'full', 'delta', 0 or 1, got ${safeJsonText(kind)}`);
 }
 
 function writeFrameHeader(w, kindCode, flags, frameId, viewport, treeKey) {
@@ -255,23 +285,35 @@ export function encodeLk2Header(options = {}) {
 export function normalizeStyle(input = {}) {
   if (input == null) return {};
   if (!isPlainObject(input)) fail('INVALID_TYPE', 'style: expected plain object');
-  const keys = Object.keys(input).filter((key) => input[key] !== undefined).sort();
+  let ownKeys;
+  try {
+    ownKeys = Object.keys(input);
+  } catch {
+    fail('INVALID_TYPE', 'style: expected plain object');
+  }
+  const keys = [];
+  for (const key of ownKeys) {
+    if (input[key] !== undefined) keys.push(key);
+  }
+  keys.sort();
   const out = {};
   for (const key of keys) {
     if (typeof key !== 'string' || key.length === 0) fail('INVALID_STYLE_KEY', `style: invalid key '${key}'`);
     const value = input[key];
+    let normalized;
     if (value === null) {
-      out[key] = null;
+      normalized = null;
     } else if (typeof value === 'string') {
-      out[key] = value;
+      normalized = value;
     } else if (typeof value === 'number') {
       if (!Number.isFinite(value)) fail('INVALID_STYLE_VALUE', `style.${key}: non-finite number ${value}`);
-      out[key] = Object.is(value, -0) ? 0 : value;
+      normalized = Object.is(value, -0) ? 0 : value;
     } else if (typeof value === 'boolean') {
-      out[key] = value;
+      normalized = value;
     } else {
       fail('INVALID_STYLE_VALUE', `style.${key}: unsupported TaggedValue type ${typeof value}`);
     }
+    out[key] = normalized;
   }
   return out;
 }
@@ -479,8 +521,13 @@ export function styleFontMetricsCacheKey(style = {}) {
   const present = [];
   for (let i = 0; i < FONT_SIGNATURE_STYLE_KEYS.length; i += 1) {
     const key = FONT_SIGNATURE_STYLE_KEYS[i];
-    if (!contentKeyHasOwn.call(style, key) || !Object.prototype.propertyIsEnumerable.call(style, key)) continue;
-    const value = style[key];
+    let value;
+    try {
+      if (!contentKeyHasOwn.call(style, key) || !Object.prototype.propertyIsEnumerable.call(style, key)) continue;
+      value = style[key];
+    } catch {
+      continue;
+    }
     if (typeof value === 'string') present.push(key, value);
   }
   return JSON.stringify(present);
@@ -518,8 +565,18 @@ export function encodeStyleRecord(styleInput = {}, options = {}) {
   const style = normalizeStyle(styleInput);
   const computed = computeFontMetricsId(style);
   let fontMetricsId;
-  if (options && options.fontMetricsId !== undefined) {
-    fontMetricsId = assertU32(options.fontMetricsId, 'style.fontMetricsId');
+  if (options == null || typeof options !== 'object') {
+    fontMetricsId = computed;
+    return encodeStyleRecordBytes(style, fontMetricsId);
+  }
+  let requestedFontMetricsId;
+  try {
+    requestedFontMetricsId = options.fontMetricsId;
+  } catch {
+    fail('INVALID_TYPE', 'style.fontMetricsId: options.fontMetricsId could not be read');
+  }
+  if (requestedFontMetricsId !== undefined) {
+    fontMetricsId = assertU32(requestedFontMetricsId, 'style.fontMetricsId');
     const allowedEmptyZero = fontMetricsId === 0 && Object.keys(style).length === 0;
     if (fontMetricsId !== computed && !allowedEmptyZero) {
       fail(
@@ -544,6 +601,7 @@ export function encodeNormalizedStyleRecord(style, fontMetricsId) {
 }
 
 export function normalizeFontMetrics(input, label = 'fontMetrics') {
+  label = safeLabelText(label, 'fontMetrics');
   if (input == null) return null;
   if (!isPlainObject(input)) fail('INVALID_TYPE', `${label}: expected object or null`);
   return {
@@ -578,6 +636,7 @@ function writeFontMetrics(w, metrics) {
 }
 
 export function normalizeTextMetrics(input, label = 'textMetrics') {
+  label = safeLabelText(label, 'textMetrics');
   if (input == null) return null;
   if (!isPlainObject(input)) fail('INVALID_TYPE', `${label}: expected object or null`);
   return {
@@ -615,6 +674,7 @@ function normalizeOptF32Array(input, label) {
 }
 
 export function normalizeFirstLineText(input, label = 'firstLine') {
+  label = safeLabelText(label, 'firstLine');
   if (input == null) return null;
   if (!isPlainObject(input)) fail('INVALID_TYPE', `${label}: expected object or null`);
   return {
@@ -926,7 +986,7 @@ function normalizeInlineEntry(input, index) {
   if (rawKind === undefined) kind = pick(input, ['nodeId', 'node_id']) !== undefined ? 'element' : 'text';
   else if (rawKind === 0 || rawKind === 'text' || rawKind === 'Text') kind = 'text';
   else if (rawKind === 1 || rawKind === 'element' || rawKind === 'Element') kind = 'element';
-  else fail('INVALID_ENUM', `${label}.kind: expected 'text'/'element' or 0/1, got ${JSON.stringify(rawKind)}`);
+  else fail('INVALID_ENUM', `${label}.kind: expected 'text'/'element' or 0/1, got ${safeJsonText(rawKind)}`);
   if (kind === 'element') {
     const nodeId = assertNodeId(pick(input, ['nodeId', 'node_id', 'id']), `${label}.nodeId`);
     return { kind: 'element', nodeId };
@@ -1135,7 +1195,7 @@ export function textBundleContentKey(input = {}) {
       if (rawKind === undefined) kind = pickContentField2(entry, 'nodeId', 'node_id') !== undefined ? 'element' : 'text';
       else if (rawKind === 0 || rawKind === 'text' || rawKind === 'Text') kind = 'text';
       else if (rawKind === 1 || rawKind === 'element' || rawKind === 'Element') kind = 'element';
-      else fail('INVALID_ENUM', `${label}.kind: expected 'text'/'element' or 0/1, got ${JSON.stringify(rawKind)}`);
+      else fail('INVALID_ENUM', `${label}.kind: expected 'text'/'element' or 0/1, got ${safeJsonText(rawKind)}`);
       if (kind === 'element') {
         parts[p] = 'e';
         parts[p + 1] = assertNodeId(pickContentField3(entry, 'nodeId', 'node_id', 'id'), `${label}.nodeId`);
@@ -1268,6 +1328,7 @@ export function encodeNormalizedTextBundle(bundle) {
 }
 
 export function normalizeNodeRecord(input, path = 'node') {
+  path = safeLabelText(path, 'node');
   if (!isPlainObject(input)) fail('INVALID_TYPE', `${path}: expected NodeRecord object`);
   const id = assertNodeId(pick(input, ['id', 'nodeId', 'node_id']), `${path}.id`);
   const parentRaw = pick(input, ['parentId', 'parent_id', 'parent']);
@@ -1291,7 +1352,7 @@ export function normalizeNodeRecord(input, path = 'node') {
     if (!Array.isArray(intrinsicRaw) && !(intrinsicRaw instanceof Float32Array)) {
       fail('INVALID_TYPE', `${path}.intrinsic: expected [width, height] pair`);
     }
-    if (intrinsicRaw.length < 2) fail('INVALID_TYPE', `${path}.intrinsic: expected [width, height] pair`);
+    if (intrinsicRaw.length !== 2) fail('INVALID_TYPE', `${path}.intrinsic: expected [width, height] pair`);
     intrinsic = [assertF32(intrinsicRaw[0], `${path}.intrinsic[0]`), assertF32(intrinsicRaw[1], `${path}.intrinsic[1]`)];
   }
   const firstLineRaw = pick(input, ['firstLine', 'first_line']);
@@ -1305,6 +1366,9 @@ export function normalizeNodeRecord(input, path = 'node') {
   }
   const tcbRaw = pick(input, ['transformContainingBlock', 'transform_containing_block']);
   const tcbGiven = tcbRaw !== undefined;
+  if (tcbGiven && typeof tcbRaw !== 'boolean') {
+    fail('INVALID_TYPE', `${path}.transformContainingBlock: expected boolean, got ${typeof tcbRaw}`);
+  }
   let tcb = tcbRaw === true;
   const flagsRaw = pick(input, ['flags']);
   let flags;
@@ -1394,7 +1458,7 @@ export function normalizeFullPayload(payload = {}) {
   const flags = normalizeFrameFlags(payload.flags);
   const frameId = payload.frameId === undefined ? 0 : assertU32(payload.frameId, 'frameId');
   const viewportRaw = payload.viewport !== undefined ? payload.viewport : (
-    hasAny(payload, ['width', 'height', 'dpr', 'w', 'h']) ? { width: payload.width, height: payload.height, dpr: payload.dpr } : undefined
+    hasAny(payload, ['width', 'height', 'dpr', 'w', 'h']) ? { width: payload.width, w: payload.w, height: payload.height, h: payload.h, dpr: payload.dpr } : undefined
   );
   if (viewportRaw === undefined) fail('MISSING_FIELD', 'full frame: viewport is required');
   const viewport = normalizeViewport(viewportRaw);
@@ -1506,6 +1570,7 @@ export function normalizeFullPayload(payload = {}) {
 }
 
 export function encodeFullFrameFromState(state, header = {}) {
+  if (header == null || typeof header !== 'object') fail('INVALID_TYPE', 'encodeFullFrameFromState: expected header object');
   if (!isPlainObject(state) || !Array.isArray(state.roots) || !(state.styles instanceof Map)
     || !(state.texts instanceof Map) || !(state.nodes instanceof Map)) {
     fail('INVALID_STATE', 'encodeFullFrameFromState: expected normalized state maps');
@@ -1556,7 +1621,7 @@ export function buildFullFrame(payload = {}) {
 }
 
 export function normalizeDeltaOp(input, index = 0) {
-  const path = `ops[${index}]`;
+  const path = `ops[${safeErrorText(index)}]`;
   if (!isPlainObject(input)) fail('INVALID_TYPE', `${path}: expected delta op object`);
   const rawCode = pick(input, ['op', 'opcode', 'type']);
   if (rawCode === undefined) fail('MISSING_FIELD', `${path}.op is required`);
@@ -1807,7 +1872,7 @@ export function compileDeltaFrame(payload = {}) {
   const flags = normalizeFrameFlags(payload.flags);
   const frameId = payload.frameId === undefined ? 0 : assertU32(payload.frameId, 'frameId');
   const viewportRaw = payload.viewport !== undefined ? payload.viewport : (
-    hasAny(payload, ['width', 'height', 'dpr', 'w', 'h']) ? { width: payload.width, height: payload.height, dpr: payload.dpr } : undefined
+    hasAny(payload, ['width', 'height', 'dpr', 'w', 'h']) ? { width: payload.width, w: payload.w, height: payload.height, h: payload.h, dpr: payload.dpr } : undefined
   );
   if (viewportRaw === undefined) fail('MISSING_FIELD', 'delta frame: viewport is required');
   const viewport = normalizeViewport(viewportRaw);
