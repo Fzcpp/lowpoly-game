@@ -324,7 +324,7 @@ export function openContainer(arrayBuffer, options = {}) {
     if (byteOffset > bytes.byteLength || byteLength > bytes.byteLength - byteOffset) {
       throw new Error(`openContainer: section[${i}] range [${byteOffset}, ${byteOffset + byteLength}) exceeds byteLength ${bytes.byteLength}`);
     }
-    if (elementStride > 0 && elementCount * elementStride !== byteLength) {
+    if (elementStride > 0 && elementCount * elementStride !== byteLength && options.allowInconsistentStrideCount !== true) {
       throw new Error(`openContainer: section[${i}] elementStride (${elementStride}) * elementCount (${elementCount}) = ${elementCount * elementStride} does not match byteLength ${byteLength} (expected elementCount * elementStride == byteLength)`);
     }
     sections.push({

@@ -343,6 +343,16 @@ test('directory elementStride * elementCount mismatch is rejected at open when s
     dv.setUint32(dirOffset(0, 'elementCount'), 2, true);
   });
   assert.deepEqual(Array.from(openContainer(consistent).viewU8(0)), Array.from(payload));
+
+  // Opt-in parity with buildContainer: an explicit allowInconsistentStrideCount
+  // opens the very same mutated directory (deeper layers own that rejection,
+  // and this must stay non-default so plain openContainer keeps failing closed).
+  const relaxed = headerMutant(good, (dv) => dv.setUint32(dirOffset(0, 'elementStride'), 6, true));
+  const relaxedOpened = openContainer(relaxed, { allowInconsistentStrideCount: true });
+  assert.equal(relaxedOpened.section(0).elementStride, 6);
+  assert.equal(relaxedOpened.section(0).elementCount, 4);
+  assert.deepEqual(Array.from(relaxedOpened.viewU8(0)), Array.from(payload));
+  assert.throws(() => openContainer(relaxed, { allowInconsistentStrideCount: false }), /does not match byteLength 16/i);
 });
 
 test('section counts at the headerSize u16 ceiling build and open; beyond it they are rejected', () => {
