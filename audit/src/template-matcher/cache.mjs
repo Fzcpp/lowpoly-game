@@ -165,7 +165,7 @@ function primitiveCacheKey(value) {
   }
   if (typeof value === 'boolean') return `b:${value}`;
   if (typeof value === 'bigint') return `bi:${value.toString()}`;
-  if (typeof value === 'symbol') return `sym:${String(value)}`;
+  if (typeof value === 'symbol') return `y${symbolIdentity(value)}`;
   return stableSerialize(value, undefined);
 }
 

@@ -189,6 +189,25 @@ test('M1087 对象键不占 LRU 容量但可被 delete/clear 精确失效，长�
   assert.equal(cache.get(nodeB), undefined);
 });
 
+test('M1087 顶层裸符号按身份区分：同描述不同实例不碰撞，Symbol.for 按注册名同键', () => {
+  const a = Symbol('k');
+  const b = Symbol('k');
+  assert.notEqual(normalizeMatchCacheKey(a), normalizeMatchCacheKey(b));
+  assert.equal(normalizeMatchCacheKey(a), normalizeMatchCacheKey(a));
+  assert.notEqual(normalizeMatchCacheKey(Symbol.iterator), normalizeMatchCacheKey(Symbol('Symbol.iterator')));
+  assert.equal(normalizeMatchCacheKey(Symbol.for('shared')), normalizeMatchCacheKey(Symbol.for('shared')));
+  const cache = createMatchCache({ normalizeKey: (k) => k.s });
+  cache.set({ s: a }, 'A');
+  assert.equal(cache.get({ s: a }), 'A');
+  assert.equal(cache.get({ s: b }), undefined, '同描述不同符号实例不得串扰');
+  assert.equal(cache.has({ s: b }), false);
+  // 顶层本地符号键同描述不同实例同样不得串扰。
+  const direct = createMatchCache({ maxEntries: 4 });
+  direct.set(a, 'direct-A');
+  assert.equal(direct.get(b), undefined);
+  assert.equal(direct.get(a), 'direct-A');
+});
+
 test('M1087 确定性压力：等值结构键每键命中自身值且从不返回邻键值（无串扰）', () => {
   const cache = createMatchCache({ maxEntries: 200, normalizeKey: (k) => k });
   const entries = [];
