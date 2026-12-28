@@ -5647,6 +5647,13 @@ export function createAirGameBoot(input = {}) {
   // observes fresh boxes without waiting for the next rAF tick. Never nests inside an
   // active frame (renderFrame, drawPlan/drain or deferred resize flush): reentrant reads
   // get `false` and the layout provider keeps serving the current map.
+  // M1497: this pass is a geometry read side effect, not a boot render() tick (it suspends
+  // present and skips frame accounting/drain). Input dispatch layout reads (hit-test,
+  // focus scroll-into-view) and app rect reads routinely fire it right after :hover/:focus/
+  // :active mutated pseudo state; consuming the runtime's dirty state there left the next
+  // explicit render() short-circuiting to `{ rendered: false, reason: 'clean' }` with the
+  // style change silently swallowed. Re-arm a render-only frame so the next render() still
+  // paints the updated plan and clears the dirty only after that paint.
   function flushGeometryForRead() {
     if (disposed || !handle) return false;
     // Before the first render() the boot has not laid the page out in dom-ui mode
@@ -5663,6 +5670,7 @@ export function createAirGameBoot(input = {}) {
       try {
         const result = handle.renderFrame(nowMs());
         if (result && result.rendered === true) {
+          markOverlayDirty('geometry-flush');
           return true;
         }
         if (result && result.reason === 'clean') return true;
