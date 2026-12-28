@@ -371,35 +371,41 @@ test('directory elementStride * elementCount mismatch is rejected at open when s
   assert.throws(() => openContainer(relaxed, { validateStrideCount: 0 }), /does not match byteLength 16/i);
   assert.throws(() => openContainer(relaxed, { validateStrideCount: null }), /does not match byteLength 16/i);
 
-  // SPEC §8.7.3 layering, exercised at the boundary this module owns: a
-  // SEC_STRINGS-shaped section (stride 2, count 1, 22-byte body) is not a
-  // generic-container error once the caller defers stride validation --
-  // the deeper pool reader is the layer that must reject it with
-  // "elementStride must be 0". Equally, a LK2_FRAME_DIR-shaped section
-  // (declared stride 32 on a 16-byte body, or stride 16 on a truncated
-  // 12-byte body) defers to decodeLk2Sections, which owns the
-  // "SEC_LK2_FRAME_DIR stride ... != 16" / "byteLength 12 != elementCount * 16"
-  // messages. Here we only pin that the container opens in defer mode and
-  // still rejects by default; the deeper messages are pinned by their own
-  // suites once they thread validateStrideCount:false.
+  // SPEC §8.7.3 layering (P2-1 fix): sections whose own deeper layer owns an
+  // exact expected stride must NOT be pre-empted by this generic guard --
+  // SEC_STRINGS (0x0002, stride must be 0) and the LK2 sections
+  // 0x0011..0x0013 (strides 1/16/16 in lk2-sections) fall through by default
+  // so their owners surface "elementStride must be 0" / "stride ... != 16" /
+  // "byteLength 12 != elementCount * 16". The range check above still runs
+  // first, so a deferred section can never read past the buffer. Every other
+  // section type stays fail-closed here.
   const poolBad = buildContainer({
     allowInconsistentStrideCount: true,
     sections: [{ sectionType: 2, elementStride: 2, elementCount: 1, bytes: patternBytes(22, 3) }],
   });
-  assert.throws(() => openContainer(poolBad), /does not match byteLength 22/i);
+  assert.equal(openContainer(poolBad).section(0).elementStride, 2, 'SEC_STRINGS stride!=0 defers to the pool owner by default');
   assert.equal(openContainer(poolBad, { validateStrideCount: false }).section(0).elementStride, 2);
   const lk2Bad = buildContainer({
     allowInconsistentStrideCount: true,
     sections: [{ sectionType: 0x0012, elementStride: 32, elementCount: 1, bytes: patternBytes(16, 4) }],
   });
-  assert.throws(() => openContainer(lk2Bad), /does not match byteLength 16/i);
+  assert.equal(openContainer(lk2Bad).section(0).elementStride, 32, 'LK2_FRAME_DIR stride!=16 defers to decodeLk2Sections by default');
   assert.equal(openContainer(lk2Bad, { validateStrideCount: false }).section(0).elementStride, 32);
   const lk2Short = buildContainer({
     allowInconsistentStrideCount: true,
     sections: [{ sectionType: 0x0012, elementStride: 16, elementCount: 1, bytes: patternBytes(12, 5) }],
   });
-  assert.throws(() => openContainer(lk2Short), /does not match byteLength 12/i);
+  assert.equal(openContainer(lk2Short).section(0).byteLength, 12, 'truncated LK2_FRAME_DIR defers to decodeLk2Sections by default');
   assert.equal(openContainer(lk2Short, { validateStrideCount: false }).section(0).byteLength, 12);
+  // The deferral is type-scoped: the identical stride/count shapes under an
+  // unowned sectionType still reject by default (generic fail-closed), and
+  // a consistent SEC_STRINGS-shaped section obviously still opens.
+  const unownedBad = buildContainer({
+    allowInconsistentStrideCount: true,
+    sections: [{ sectionType: 0x7fff, elementStride: 16, elementCount: 1, bytes: patternBytes(12, 5) }],
+  });
+  assert.throws(() => openContainer(unownedBad), /does not match byteLength 12/i);
+  assert.equal(openContainer(unownedBad, { validateStrideCount: false }).section(0).byteLength, 12);
 });
 
 test('section counts at the headerSize u16 ceiling build and open; beyond it they are rejected', () => {

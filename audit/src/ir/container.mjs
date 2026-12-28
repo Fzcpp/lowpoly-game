@@ -324,9 +324,21 @@ export function openContainer(arrayBuffer, options = {}) {
     if (byteOffset > bytes.byteLength || byteLength > bytes.byteLength - byteOffset) {
       throw new Error(`openContainer: section[${i}] range [${byteOffset}, ${byteOffset + byteLength}) exceeds byteLength ${bytes.byteLength}`);
     }
+    // P2-1 layering (SPEC §8.7.3): this generic guard checks the *declared*
+    // product only. Sections whose own deeper layer owns an exact expected
+    // stride must surface that layer's rejection instead of this generic
+    // message: SEC_STRINGS (0x0002) must have stride 0 (air1-pool-view /
+    // load-template), and the LK2 sections 0x0011..0x0013 must match their
+    // bake schemas (lk2-sections). Those shapes therefore fall through by
+    // default; every other section type stays fail-closed here. Explicit
+    // opt-outs (allowInconsistentStrideCount / validateStrideCount:false)
+    // still open any shape for callers that own the rejection themselves.
+    const deferToDeeperLayer =
+      sectionType === 0x0002 ? elementStride !== 0 : sectionType >= 0x0011 && sectionType <= 0x0013;
     if (
       elementStride > 0 &&
       elementCount * elementStride !== byteLength &&
+      !deferToDeeperLayer &&
       options.allowInconsistentStrideCount !== true &&
       options.validateStrideCount !== false
     ) {
