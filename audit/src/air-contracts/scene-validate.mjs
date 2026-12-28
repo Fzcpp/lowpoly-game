@@ -34,9 +34,15 @@
  *   - `matrix` / `world`: affine `[a, b, c, d, e, f]` array (length >= 6,
  *     extra elements must still be finite), a `{ a, b, c, d, e, f }` object,
  *     or a 16-element column-major matrix (first 6 elements by the affine
- *     convention `[m0, m1, m4, m5, m12, m13]`). Non-identity matrices must
- *     be invertible (`|a*d - b*c| > 1e-12`) unless
- *     `options.requireInvertible: false`.
+ *     convention `[m0, m1, m4, m5, m12, m13]`). Non-finite components are
+ *     always fatal (genuine data corruption). Singular / near-singular
+ *     matrices pass by DEFAULT: CSS `scale(0)` / `scaleX(0)` and tiny
+ *     `scale(1e-7)` are legal geometry that correctly paints as a
+ *     collapsed point, not a contract violation. Callers that need an
+ *     invertible transform (e.g. pointer inverse mapping) opt in with
+ *     `options.requireInvertible: true` (optionally with `minDeterminant`),
+ *     which then rejects non-identity matrices with
+ *     `|a*d - b*c| <= minDeterminant`.
  *   - `transform`: `{ matrix, origin? }` wrapper (visibility.mjs shape);
  *     only `matrix` is validated here.
  *   - `color` / `borderColor`: `[r, g, b, a?]` array (length >= 3; channel
@@ -67,7 +73,10 @@
  * check (only the >= 3 point rule), so `clipCapacityPoints` is the strict
  * API — callers with a fixed GPU table must pass it.
  *
- * Options (all optional, validated defensively):
+ * Options (all optional, validated defensively — hostile option values such
+ * as revoked proxies or throwing iterators become structured
+ * `options.*` errors and never leak a native exception; `validateSceneStrict`
+ * only ever throws `RenderContractError`):
  *   - `throwOnError` (default true): `validateSceneStrict` throws
  *     `RenderContractError`; `false` returns `{ ok: false, ... }` instead.
  *   - `allowedKinds`: array/Set of accepted numeric kinds, replacing the
@@ -76,8 +85,12 @@
  *   - `requireKind` (default true): require `kind` on every item.
  *   - `allowNegativeSizes` (default false): allow negative `rect`/`bounds`
  *     width/height (still fully finite).
- *   - `requireInvertible` (default true): reject singular matrices.
- *   - `minDeterminant` (default 1e-12): determinant magnitude floor.
+ *   - `requireInvertible` (default false): when true, reject singular /
+ *     near-singular matrices (`|a*d - b*c| <= minDeterminant`). Default
+ *     false because singular matrices are legal CSS (`scale(0)`); passing
+ *     an explicit numeric `minDeterminant` also enables the check.
+ *   - `minDeterminant` (default 1e-12): determinant magnitude floor, used
+ *     only when the invertibility check is enabled.
  *   - `clipCapacityPoints` / `maxPolygonPoints`: polygon point capacity.
  *     `maxPolygonPoints` wins when both are given; `null` disables.
  *   - `checkDuplicates` (default false): also report repeated `nodeId`s.
@@ -212,6 +225,35 @@ function optionBool(options, key, fallback, report) {
   return got.value === true;
 }
 
+function isIntegerKindEntry(entry) {
+  try {
+    return Number.isInteger(entry);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Totally guarded `instanceof Set` probe: `raw instanceof Set` itself throws
+ * on revoked proxies ("Cannot perform 'getPrototypeOf'"), so the check must
+ * never run unguarded. Returns false on any failure.
+ */
+function safeIsSet(value) {
+  try {
+    return value instanceof Set;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Resolves the caller-declared kind whitelist. Hostile `allowedKinds` values
+ * (revoked proxies, throwing `Symbol.iterator` getters/iterators, revoked
+ * entries) must never leak a native exception: every probe, iteration step
+ * and entry normalisation runs inside try/catch, failures become one
+ * structured `options.allowedKinds` error, and validation falls back to the
+ * default `RENDER_KIND` whitelist so the remaining items still validate.
+ */
 function resolveAllowedKinds(options, report) {
   const got = safeGet(options, 'allowedKinds');
   if (!got.ok) {
@@ -222,24 +264,43 @@ function resolveAllowedKinds(options, report) {
   const raw = got.value;
   const set = new Set();
   let bad = false;
-  if (raw instanceof Set) {
-    for (const entry of raw) {
-      if (Number.isInteger(entry)) set.add(entry);
-      else bad = true;
-    }
-  } else if (isSequence(raw)) {
-    const len = sequenceLength(raw);
-    if (len < 0) {
-      bad = true;
-    } else {
-      for (let i = 0; i < len; i += 1) {
-        const entry = safeGet(raw, i);
-        if (entry.ok && Number.isInteger(entry.value)) set.add(entry.value);
+  let unreadable = false;
+  try {
+    if (safeIsSet(raw)) {
+      for (const entry of raw) {
+        let accepted = false;
+        try {
+          accepted = isIntegerKindEntry(entry);
+        } catch {
+          accepted = false;
+        }
+        if (accepted) set.add(entry);
         else bad = true;
       }
+    } else if (isSequence(raw)) {
+      const len = sequenceLength(raw);
+      if (len < 0) {
+        bad = true;
+      } else {
+        for (let i = 0; i < len; i += 1) {
+          const entry = safeGet(raw, i);
+          if (entry.ok && isIntegerKindEntry(entry.value)) set.add(entry.value);
+          else bad = true;
+        }
+      }
+    } else {
+      bad = true;
     }
-  } else {
-    bad = true;
+  } catch {
+    unreadable = true;
+  }
+  if (unreadable) {
+    report(
+      'allowedKinds',
+      'options.allowedKinds could not be iterated (hostile iterator/proxy); falling back to the default RENDER_KIND whitelist',
+      summarizeValue(raw),
+    );
+    return new Set(DEFAULT_ALLOWED_KINDS);
   }
   if (bad || set.size === 0) {
     report(
@@ -291,13 +352,27 @@ function resolveMinDeterminant(options, report) {
   const got = safeGet(options, 'minDeterminant');
   if (!got.ok) {
     report('minDeterminant', 'options.minDeterminant could not be read', 'unreadable');
-    return DEFAULT_MIN_DETERMINANT;
+    return { value: DEFAULT_MIN_DETERMINANT, explicit: false };
   }
   const raw = got.value;
-  if (raw === undefined) return DEFAULT_MIN_DETERMINANT;
-  if (isFiniteNumber(raw) && raw >= 0) return raw;
+  if (raw === undefined) return { value: DEFAULT_MIN_DETERMINANT, explicit: false };
+  if (isFiniteNumber(raw) && raw >= 0) return { value: raw, explicit: true };
   report('minDeterminant', 'options.minDeterminant must be a finite number >= 0', summarizeValue(raw));
-  return DEFAULT_MIN_DETERMINANT;
+  return { value: DEFAULT_MIN_DETERMINANT, explicit: false };
+}
+
+/**
+ * Reads `throwOnError` defensively: a hostile options object (revoked proxy,
+ * throwing getter) must yield the default (throw) rather than leak. The
+ * `false` result drives the non-throwing return path in validateSceneStrict.
+ */
+function resolveThrowOnError(options) {
+  try {
+    const value = options === null || options === undefined ? undefined : options.throwOnError;
+    return value !== false;
+  } catch {
+    return true;
+  }
 }
 
 export class RenderContractError extends Error {
@@ -524,7 +599,7 @@ function checkAffineParts(parts, index, nodeId, field, cfg, fail) {
   if (!Number.isFinite(determinant) || Math.abs(determinant) <= cfg.minDeterminant) {
     fail(
       index, nodeId, field,
-      `${field} is singular (determinant ${String(determinant)}); 0-scale affine transforms produce degenerate draws`,
+      `${field} is singular (determinant ${String(determinant)}); requireInvertible rejects degenerate affine transforms`,
       summarizeValue(parts),
     );
   }
@@ -1097,15 +1172,22 @@ function resolveConfig(options) {
     targetErrors('options', 'options must be an object when provided', summarizeValue(options));
   }
   const opts = read.value;
+  const boolReport = (field, reason, summary) => targetErrors(`options.${field}`, reason, summary);
+  const kindsReport = (field, reason, summary) => targetErrors(`options.${field}`, reason, summary);
+  const minDet = resolveMinDeterminant(opts, targetErrors);
+  // Singularity is opt-in (CSS scale(0) is legal geometry): the determinant
+  // check runs only when the caller explicitly asks for invertibility, or
+  // passes an explicit numeric minDeterminant threshold.
+  const requireInvertible = optionBool(opts, 'requireInvertible', false, boolReport) || minDet.explicit;
   const cfg = {
-    allowedKinds: resolveAllowedKinds(opts, targetErrors),
-    allowLegacyKindZero: optionBool(opts, 'allowLegacyKindZero', false, (field, reason, summary) => targetErrors(`options.${field}`, reason, summary)),
-    requireKind: optionBool(opts, 'requireKind', true, (field, reason, summary) => targetErrors(`options.${field}`, reason, summary)),
-    allowNegativeSizes: optionBool(opts, 'allowNegativeSizes', false, (field, reason, summary) => targetErrors(`options.${field}`, reason, summary)),
-    requireInvertible: optionBool(opts, 'requireInvertible', true, (field, reason, summary) => targetErrors(`options.${field}`, reason, summary)),
-    checkDuplicates: optionBool(opts, 'checkDuplicates', false, (field, reason, summary) => targetErrors(`options.${field}`, reason, summary)),
-    throwOnError: optionBool(opts, 'throwOnError', true, (field, reason, summary) => targetErrors(`options.${field}`, reason, summary)),
-    minDeterminant: resolveMinDeterminant(opts, targetErrors),
+    allowedKinds: resolveAllowedKinds(opts, kindsReport),
+    allowLegacyKindZero: optionBool(opts, 'allowLegacyKindZero', false, boolReport),
+    requireKind: optionBool(opts, 'requireKind', true, boolReport),
+    allowNegativeSizes: optionBool(opts, 'allowNegativeSizes', false, boolReport),
+    requireInvertible,
+    checkDuplicates: optionBool(opts, 'checkDuplicates', false, boolReport),
+    throwOnError: optionBool(opts, 'throwOnError', true, boolReport),
+    minDeterminant: minDet.value,
     polygonCapacity: resolvePolygonCapacity(opts, targetErrors),
     maxErrors: resolveMaxErrors(opts, targetErrors),
   };
@@ -1187,6 +1269,18 @@ function validateItem(item, index, cfg, fail, seenNodeIds) {
  * @returns {{ ok: boolean, errors: Array<object>, itemCount: number }}
  */
 export function collectSceneContractErrors(target, options = {}) {
+  try {
+    return collectSceneContractErrorsInner(target, options);
+  } catch {
+    return {
+      ok: false,
+      errors: [{ index: null, nodeId: null, field: 'target', reason: 'target could not be validated (hostile input)', valueSummary: 'unreadable' }],
+      itemCount: 0,
+    };
+  }
+}
+
+function collectSceneContractErrorsInner(target, options = {}) {
   const { cfg, optionErrors } = resolveConfig(options);
   const errors = [];
   let capped = false;
@@ -1233,25 +1327,37 @@ export function collectSceneContractErrors(target, options = {}) {
  *   errors?: Array<object> }}
  */
 export function validateSceneStrict(target, options = {}) {
-  const { cfg } = resolveConfig(options);
-  const collected = collectSceneContractErrors(target, options);
+  let collected;
+  try {
+    collected = collectSceneContractErrors(target, options);
+  } catch {
+    collected = {
+      ok: false,
+      errors: [{ index: null, nodeId: null, field: 'target', reason: 'target could not be validated (hostile input)', valueSummary: 'unreadable' }],
+      itemCount: 0,
+    };
+  }
   const checkedKinds = [];
   if (collected.ok) {
-    const extracted = extractItems(target, () => {});
-    if (extracted !== null) {
-      const seen = new Set();
-      for (let i = 0; i < extracted.length; i += 1) {
-        const entry = safeGet(extracted.list, i);
-        if (!entry.ok) continue;
-        const kind = safeGet(entry.value, 'kind');
-        if (kind.ok && Number.isInteger(kind.value)) seen.add(kind.value);
+    try {
+      const extracted = extractItems(target, () => {});
+      if (extracted !== null) {
+        const seen = new Set();
+        for (let i = 0; i < extracted.length; i += 1) {
+          const entry = safeGet(extracted.list, i);
+          if (!entry.ok) continue;
+          const kind = safeGet(entry.value, 'kind');
+          if (kind.ok && Number.isInteger(kind.value)) seen.add(kind.value);
+        }
+        for (const kind of seen) checkedKinds.push(kind);
+        checkedKinds.sort((a, b) => a - b);
       }
-      for (const kind of seen) checkedKinds.push(kind);
-      checkedKinds.sort((a, b) => a - b);
+    } catch {
+      // checkedKinds is informational only; never let it leak a native error.
     }
   }
   if (collected.ok) return { ok: true, itemCount: collected.itemCount, checkedKinds };
-  if (cfg.throwOnError === false) {
+  if (resolveThrowOnError(options) === false) {
     return { ok: false, itemCount: collected.itemCount, checkedKinds, errors: collected.errors };
   }
   throw new RenderContractError(collected.errors, collected.itemCount);

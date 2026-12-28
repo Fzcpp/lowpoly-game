@@ -95,10 +95,11 @@ test('valid producer shapes pass: object rect, object color, matrix object, type
 test('valid 16-element column-major matrix passes using the affine reduction', () => {
   const columnMajor = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 7, 8, 0, 1];
   assert.equal(validateSceneStrict([validItem({ matrix: columnMajor })]).ok, true);
-  // A singular affine block hidden in column-major clothing must still fail:
-  // m0=0, m1=0, m4=0, m5=0 -> determinant 0.
+  // Singular affine block in column-major clothing (m0=m1=m4=m5=0): legal
+  // scale(0) geometry by default, rejected only under requireInvertible.
   const singular = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 7, 8, 0, 1];
-  const err = catchError(() => validateSceneStrict([validItem({ matrix: singular })]));
+  assert.equal(validateSceneStrict([validItem({ matrix: singular })]).ok, true);
+  const err = catchError(() => validateSceneStrict([validItem({ matrix: singular })], { requireInvertible: true }));
   assert.ok(err instanceof RenderContractError);
   assert.equal(err.errors[0].field, 'matrix');
 });
@@ -171,18 +172,48 @@ test('negative rect width/height fail unless allowNegativeSizes is set', () => {
   assert.equal(nanErr.errors[0].field, 'rect.w');
 });
 
-test('singular zero-scale matrix fails; requireInvertible:false opts out; identity passes', () => {
-  const zeroScale = validItem({ matrix: [0, 0, 0, 0, 5, 5] });
-  const err = catchError(() => validateSceneStrict([zeroScale]));
-  assert.ok(err instanceof RenderContractError);
-  assert.equal(err.errors.length, 1);
-  assert.equal(err.errors[0].field, 'matrix');
-  assert.match(err.errors[0].reason, /singular/);
-  assert.equal(validateSceneStrict([zeroScale], { requireInvertible: false }).ok, true);
+test('singular / scale(0) matrices pass by default (legal CSS); requireInvertible:true rejects them', () => {
+  const singularMatrices = [
+    [0, 0, 0, 0, 5, 5], // matrix(0,0,0,0,5,5) / scale(0)
+    [0, 0, 0, 1, 0, 0], // scaleX(0)
+    [1, 0, 1, 0, 0, 0], // shear collapse (det = 0)
+    [1, 2, 2, 4, 0, 0], // rank-deficient rows (det = 1*4 - 2*2 = 0)
+    [1e-7, 0, 0, 1e-7, 0, 0], // uniform tiny scale, det ~1e-14
+  ];
+  for (const matrix of singularMatrices) {
+    assert.equal(
+      validateSceneStrict([validItem({ matrix })]).ok,
+      true,
+      `default options must accept ${JSON.stringify(matrix)}`,
+    );
+    assert.equal(
+      validateSceneStrict([validItem({ matrix })], { requireInvertible: false }).ok,
+      true,
+    );
+    const err = catchError(() => validateSceneStrict([validItem({ matrix })], { requireInvertible: true }));
+    assert.ok(err instanceof RenderContractError, `requireInvertible must reject ${JSON.stringify(matrix)}`);
+    assert.equal(err.errors[0].field, 'matrix');
+    assert.match(err.errors[0].reason, /singular/);
+    // An explicit numeric minDeterminant also enables the check.
+    const err2 = catchError(() => validateSceneStrict([validItem({ matrix })], { minDeterminant: 1e-12 }));
+    assert.equal(err2.errors[0].field, 'matrix');
+  }
   assert.equal(validateSceneStrict([validItem({ matrix: [1, 0, 0, 1, 0, 0] })]).ok, true);
-  // Rank-deficient but non-zero: rows collapse (det = 1*4 - 2*2 = 0).
-  const collapsed = catchError(() => validateSceneStrict([validItem({ matrix: [1, 2, 2, 4, 0, 0] })]));
-  assert.equal(collapsed.errors[0].field, 'matrix');
+  assert.equal(
+    validateSceneStrict([validItem({ matrix: [1, 0, 0, 1, 0, 0] })], { requireInvertible: true }).ok,
+    true,
+  );
+});
+
+test('non-finite matrix components stay fatal under default options', () => {
+  for (const matrix of [[NaN, 0, 0, 1, 0, 0], [1, 0, 0, Infinity, 0, 0], [1, 0, 0, 1, -Infinity, 0]]) {
+    const err = catchError(() => validateSceneStrict([validItem({ matrix })]));
+    assert.ok(err instanceof RenderContractError);
+    assert.match(err.errors[0].field, /^matrix\[\d\]$/);
+    // Even with the invertibility check opted out, non-finite stays fatal.
+    const err2 = catchError(() => validateSceneStrict([validItem({ matrix })], { requireInvertible: false }));
+    assert.ok(err2 instanceof RenderContractError);
+  }
 });
 
 test('opacity NaN / Infinity / out-of-range fail', () => {
@@ -367,10 +398,11 @@ test('multiple bad items aggregate ALL errors; message is circular-safe', () => 
   badA.self = badA;
   badB.self = badB;
   badB.color = [0, 0, 0, 2];
-  const err = catchError(() => validateSceneStrict([badA, validItem({ nodeId: 3 }), badB]));
+  const err = catchError(() => validateSceneStrict([badA, validItem({ nodeId: 3 }), badB], { requireInvertible: true }));
   assert.ok(err instanceof RenderContractError);
   assert.equal(err.itemCount, 3);
   // badA: rect.x + opacity; badB: kind + matrix(singular) + color.a => 5 total.
+  // (badB's zero matrix still errors here: requireInvertible is on for this call.)
   assert.equal(err.errors.length, 5);
   assert.deepEqual(err.errors.map((e) => e.index), [0, 0, 2, 2, 2]);
   assert.deepEqual(
@@ -463,7 +495,7 @@ test('options validation: bad allowedKinds / capacity / maxErrors are reported, 
   const collected = collectSceneContractErrors([validItem()], { allowedKinds: 'nope', clipCapacityPoints: 2 });
   assert.equal(collected.ok, false);
   const fields = collected.errors.map((e) => e.field);
-  assert.ok(fields.includes('allowedKinds'));
+  assert.ok(fields.includes('options.allowedKinds'));
   assert.ok(fields.includes('clipCapacityPoints'));
   assert.ok(collected.errors.every((e) => e.index === null));
 
@@ -477,6 +509,110 @@ test('options validation: bad allowedKinds / capacity / maxErrors are reported, 
     { maxErrors: 2 },
   );
   assert.equal(capped.errors.length, 2);
+});
+
+test('hostile allowedKinds (revoked proxy) become structured options errors, never native leaks', () => {
+  const { proxy, revoke } = Proxy.revocable({}, {});
+  revoke();
+  const collected = collectSceneContractErrors([validItem()], { allowedKinds: proxy });
+  assert.equal(collected.ok, false);
+  assert.ok(collected.errors.some((e) => e.field === 'options.allowedKinds' && e.index === null));
+
+  // validateSceneStrict must only ever throw RenderContractError.
+  let thrown = null;
+  try {
+    validateSceneStrict([validItem()], { allowedKinds: proxy });
+  } catch (err) {
+    thrown = err;
+  }
+  assert.ok(thrown instanceof RenderContractError);
+  assert.ok(thrown.errors.some((e) => e.field === 'options.allowedKinds'));
+});
+
+test('hostile allowedKinds (throwing Set iterator) fall back to the default whitelist', () => {
+  class ThrowingIteratorSet extends Set {
+    [Symbol.iterator]() { throw new Error('iterator boom'); }
+  }
+  const collected = collectSceneContractErrors([validItem()], { allowedKinds: new ThrowingIteratorSet([77]) });
+  assert.equal(collected.ok, false);
+  assert.ok(collected.errors.some((e) => e.field === 'options.allowedKinds'));
+  // Fallback to defaults: a normal BOX item has no kind error of its own.
+  assert.ok(!collected.errors.some((e) => e.field === 'kind'));
+
+  let thrown = null;
+  try {
+    validateSceneStrict([validItem()], { allowedKinds: new ThrowingIteratorSet([77]) });
+  } catch (err) {
+    thrown = err;
+  }
+  assert.ok(thrown instanceof RenderContractError);
+});
+
+test('hostile allowedKinds (throwing Symbol.iterator getter) become structured errors', () => {
+  class ThrowingGetterSet extends Set {
+    get [Symbol.iterator]() { throw new Error('getter boom'); }
+  }
+  const collected = collectSceneContractErrors([validItem()], { allowedKinds: new ThrowingGetterSet([1]) });
+  assert.equal(collected.ok, false);
+  assert.ok(collected.errors.some((e) => e.field === 'options.allowedKinds' && e.index === null));
+
+  let thrown = null;
+  try {
+    validateSceneStrict([validItem()], { allowedKinds: new ThrowingGetterSet([1]) });
+  } catch (err) {
+    thrown = err;
+  }
+  assert.ok(thrown instanceof RenderContractError);
+});
+
+test('hostile allowedKinds (revoked proxy entry) become structured errors', () => {
+  const { proxy, revoke } = Proxy.revocable({}, {});
+  revoke();
+  // Array form: the revoked entry is simply not an integer kind.
+  const collected = collectSceneContractErrors([validItem()], { allowedKinds: [RENDER_KIND.BOX, proxy] });
+  assert.equal(collected.ok, false);
+  assert.ok(collected.errors.some((e) => e.field === 'options.allowedKinds'));
+  // Set form: iteration yields the revoked entry; normalisation must not throw.
+  const collectedSet = collectSceneContractErrors([validItem()], { allowedKinds: new Set([RENDER_KIND.BOX, proxy]) });
+  assert.equal(collectedSet.ok, false);
+  assert.ok(collectedSet.errors.some((e) => e.field === 'options.allowedKinds'));
+
+  let thrown = null;
+  try {
+    validateSceneStrict([validItem()], { allowedKinds: [RENDER_KIND.BOX, proxy] });
+  } catch (err) {
+    thrown = err;
+  }
+  assert.ok(thrown instanceof RenderContractError);
+});
+
+test('hostile options object (revoked proxy) never leaks a native exception', () => {
+  const { proxy, revoke } = Proxy.revocable({}, {});
+  revoke();
+  const collected = collectSceneContractErrors([validItem()], proxy);
+  assert.equal(collected.ok, false);
+  assert.ok(Array.isArray(collected.errors) && collected.errors.length > 0);
+
+  let thrown = null;
+  try {
+    validateSceneStrict([validItem()], proxy);
+  } catch (err) {
+    thrown = err;
+  }
+  assert.ok(thrown instanceof RenderContractError);
+});
+
+test('legitimate custom allowedKinds (Set, Array, Set subclass) still whitelist correctly', () => {
+  assert.equal(validateSceneStrict([validItem({ kind: 77 })], { allowedKinds: new Set([77]) }).ok, true);
+  assert.equal(validateSceneStrict([validItem({ kind: 78 })], { allowedKinds: [77, 78] }).ok, true);
+
+  class QuietSet extends Set {}
+  assert.equal(validateSceneStrict([validItem({ kind: 79 })], { allowedKinds: new QuietSet([79]) }).ok, true);
+
+  // Custom whitelist replaces defaults: default BOX kind is rejected under it.
+  const err = catchError(() => validateSceneStrict([validItem()], { allowedKinds: new Set([77]) }));
+  assert.ok(err instanceof RenderContractError);
+  assert.equal(err.errors[0].field, 'kind');
 });
 
 test('real render-plan style item with full producer field set passes', () => {
