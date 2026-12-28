@@ -311,6 +311,72 @@ test('duplicate storm at distinct positions does not slow the scanner', () => {
   assert.ok(elapsed < 5000, `duplicate scan took ${elapsed}ms`);
 });
 
+test('single-glyph overlap storm streams pairs and stops past the cap', () => {
+  // 3000 single-glyph owners at one rect: pair generation itself must stay
+  // lazy (no materialized pair list / seen-set over ~4.5M pairs), stopping
+  // after the cap plus one confirming flaggable pair.
+  const items = [];
+  for (let n = 0; n < 3000; n++) {
+    items.push(glyphItem({ nodeId: 5000 + n, text: `x${n}`, rect: [10, 10, 20, 16] }));
+  }
+  const t0 = Date.now();
+  const result = scanRenderPlanAnomalies(planOf(items));
+  const elapsed = Date.now() - t0;
+  assert.equal(findByCode(result, 'TEXT_OVERLAP').length, 100, JSON.stringify(result.anomalies.slice(0, 3)));
+  const family = result.anomalies.filter((a) => a.code.startsWith('TEXT_OVERLAP'));
+  assert.equal(family[family.length - 1].code, 'TEXT_OVERLAP_TRUNCATED');
+  assert.ok(elapsed < 5000, `single-glyph storm scan took ${elapsed}ms`);
+});
+
+test('truncation marker requires a confirming flaggable pair past the cap', () => {
+  const pair = (nodeA, nodeB, x, w, textA, textB) => [
+    glyphItem({ nodeId: nodeA, text: textA, rect: [x, 10, w, 16] }),
+    glyphItem({ nodeId: nodeB, text: textB, rect: [x, 10, w, 16] }),
+  ];
+  // Exactly two flaggable pairs, then a below-threshold candidate pair that
+  // shares a grid cell (intersection 4x16 of 20x16 = 0.2 <= 0.35). Reaching
+  // the cap must not by itself emit the marker.
+  const atCap = [
+    ...pair(1, 2, 10, 40, 'aa', 'bb'),
+    ...pair(3, 4, 200, 40, 'cc', 'dd'),
+    glyphItem({ nodeId: 5, text: 'ee', rect: [400, 10, 20, 16] }),
+    glyphItem({ nodeId: 6, text: 'ff', rect: [416, 10, 20, 16] }),
+  ];
+  const atCapResult = scanRenderPlanAnomalies(planOf(atCap), { maxAnomaliesPerCode: 2 });
+  assert.equal(findByCode(atCapResult, 'TEXT_OVERLAP').length, 2, JSON.stringify(atCapResult.anomalies));
+  assert.equal(findByCode(atCapResult, 'TEXT_OVERLAP_TRUNCATED').length, 0, JSON.stringify(atCapResult.anomalies));
+  // A third flaggable pair past the cap confirms truncation.
+  const pastCap = [...atCap, ...pair(7, 8, 600, 40, 'gg', 'hh')];
+  const pastCapResult = scanRenderPlanAnomalies(planOf(pastCap), { maxAnomaliesPerCode: 2 });
+  assert.equal(findByCode(pastCapResult, 'TEXT_OVERLAP').length, 2, JSON.stringify(pastCapResult.anomalies));
+  assert.equal(findByCode(pastCapResult, 'TEXT_OVERLAP_TRUNCATED').length, 1, JSON.stringify(pastCapResult.anomalies));
+});
+
+test('same-owner storm with distinct texts stays fast and clean', () => {
+  const items = [];
+  for (let n = 0; n < 300; n++) {
+    items.push(glyphItem({ nodeId: 42, text: `t${n}`, rect: [10, 10, 20, 16] }));
+  }
+  const t0 = Date.now();
+  const result = scanRenderPlanAnomalies(planOf(items));
+  const elapsed = Date.now() - t0;
+  assert.equal(result.ok, true, JSON.stringify(result.anomalies.slice(0, 3)));
+  assert.ok(elapsed < 5000, `same-owner storm scan took ${elapsed}ms`);
+});
+
+test('alpha-hidden duplicate storm stays bounded via union-find', () => {
+  const items = [];
+  for (let n = 0; n < 600; n++) {
+    items.push(glyphItem({ nodeId: 7000 + n, text: '当前卡组', rect: [10, 10, 40, 16], color: [0, 0, 0, 0.05] }));
+  }
+  const t0 = Date.now();
+  const result = scanRenderPlanAnomalies(planOf(items));
+  const elapsed = Date.now() - t0;
+  assert.equal(findByCode(result, 'TEXT_OVERLAP').length, 0, JSON.stringify(result.anomalies.slice(0, 3)));
+  assert.equal(findByCode(result, 'DUPLICATE_TEXT').length, 1, JSON.stringify(result.anomalies.slice(0, 3)));
+  assert.ok(elapsed < 5000, `alpha-hidden duplicate scan took ${elapsed}ms`);
+});
+
 test('parent metadata suppresses overlap between parent and child owners', () => {
   const items = [
     ...glyphRun({ nodeId: 31, text: '父级', x: 10, y: 10 }),

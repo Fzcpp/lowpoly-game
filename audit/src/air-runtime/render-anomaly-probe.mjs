@@ -469,12 +469,15 @@ function isAncestorPair(a, b, parentMap) {
   return false;
 }
 
-// Grid-bucketed candidate pair generation: boxes are hashed into uniform
+// Grid-bucketed candidate pair streaming: boxes are hashed into uniform
 // cells of `cellSize` (the max box dimension, so any two intersecting boxes
-// share a cell) and only pairs sharing a cell are ever compared. This keeps
-// the overlap and duplicate scans near-linear on real pages, where line
-// boxes rarely share y bands, instead of O(n^2) over every pair.
-function bucketPairs(boxes, cellSize) {
+// share a cell) and candidate pairs are yielded lazily as they are found,
+// each yielded exactly once. Consumers that stop early (the overlap scan
+// reaching its emission cap) never pay to materialize the remaining pairs
+// in a pathological mutually-overlapping cell. Dedup uses a Set of yielded
+// pair keys; only yielded pairs are recorded, so early exit also bounds
+// the Set. Yielded pairs are always [lowerIndex, higherIndex].
+function* bucketPairs(boxes, cellSize) {
   const keyOf = (box) => {
     const cx0 = Math.floor(box.rect.x / cellSize);
     const cy0 = Math.floor(box.rect.y / cellSize);
@@ -495,21 +498,20 @@ function bucketPairs(boxes, cellSize) {
     }
   }
   const seen = new Set();
-  const pairs = [];
+  const n = boxes.length;
   for (const cell of grid.values()) {
     if (cell.length < 2) continue;
     for (let a = 0; a < cell.length; a++) {
       for (let b = a + 1; b < cell.length; b++) {
         const i = cell[a] < cell[b] ? cell[a] : cell[b];
         const j = cell[a] < cell[b] ? cell[b] : cell[a];
-        const pairKey = i * boxes.length + j;
+        const pairKey = i * n + j;
         if (seen.has(pairKey)) continue;
         seen.add(pairKey);
-        pairs.push([i, j]);
+        yield [i, j];
       }
     }
   }
-  return pairs;
 }
 
 function overlapCellSize(boxes) {
@@ -520,25 +522,31 @@ function overlapCellSize(boxes) {
   return max > 0 ? max : 1;
 }
 
+function overlapFlags(a, b, options) {
+  if (a.owner !== undefined && b.owner !== undefined && a.owner === b.owner) return false;
+  if (isAncestorPair(a, b, options.parentMap)) return false;
+  const area = intersectionArea(a.rect, b.rect);
+  if (!(area > 0)) return false;
+  const ratio = area / Math.min(a.rect.w * a.rect.h, b.rect.w * b.rect.h);
+  return ratio > options.overlapRatioThreshold ? ratio : false;
+}
+
 function scanTextOverlap(boxes, options, anomalies) {
   const visible = boxes.filter((box) => box.rect.w > 0 && box.rect.h > 0 && box.alpha > options.minAlpha);
   if (visible.length < 2) return;
-  const pairs = bucketPairs(visible, overlapCellSize(visible));
   let emitted = 0;
   let truncated = false;
-  for (const [i, j] of pairs) {
+  for (const [i, j] of bucketPairs(visible, overlapCellSize(visible))) {
+    const a = visible[i];
+    const b = visible[j];
+    const ratio = overlapFlags(a, b, options);
+    if (ratio === false) continue;
     if (emitted >= options.maxAnomaliesPerCode) {
+      // Reaching the cap alone does not prove more flaggable pairs exist;
+      // only this confirming pair justifies the truncated marker.
       truncated = true;
       break;
     }
-    const a = visible[i];
-    const b = visible[j];
-    if (a.owner !== undefined && b.owner !== undefined && a.owner === b.owner) continue;
-    if (isAncestorPair(a, b, options.parentMap)) continue;
-    const area = intersectionArea(a.rect, b.rect);
-    if (!(area > 0)) continue;
-    const ratio = area / Math.min(a.rect.w * a.rect.h, b.rect.w * b.rect.h);
-    if (!(ratio > options.overlapRatioThreshold)) continue;
     anomalies.push({
       code: ANOMALY_CODES.TEXT_OVERLAP,
       detail: `text boxes overlap: ${ratio.toFixed(3)} of the smaller box`
@@ -599,14 +607,65 @@ function scanDuplicateText(boxes, textRuns, options, anomalies, itemCount = 0) {
     // Union copies whose rects touch; report each maximal overlapping group
     // that reaches the minimum count. Adjacency comes from the same grid
     // bucketing as the overlap scan, so thousands of same-text rows at
-    // distinct y never degenerate into an O(n^2) pairwise walk.
-    const adjacency = new Map();
+    // distinct y never degenerate into an O(n^2) pairwise walk. Union-find
+    // merges touching copies incrementally, so a cell full of mutually
+    // overlapping copies stops pairing once everything already shares one
+    // component whose size clears the minimum — the pair stream never has
+    // to enumerate the cell's quadratic remainder.
+    const find = (x) => {
+      let root = x;
+      while (ufParent[root] !== root) root = ufParent[root];
+      while (ufParent[x] !== root) {
+        const next = ufParent[x];
+        ufParent[x] = root;
+        x = next;
+      }
+      return root;
+    };
+    const ufParent = list.map((_entry, i) => i);
+    const ufSize = new Array(list.length).fill(1);
+    let qualifyingPairs = 0;
     for (const [i, j] of bucketPairs(list, overlapCellSize(list))) {
       if (!(intersectionArea(list[i].rect, list[j].rect) > 0)) continue;
-      if (!adjacency.has(i)) adjacency.set(i, []);
-      if (!adjacency.has(j)) adjacency.set(j, []);
-      adjacency.get(i).push(j);
-      adjacency.get(j).push(i);
+      const rootI = find(i);
+      const rootJ = find(j);
+      if (rootI === rootJ) continue;
+      ufParent[rootJ] = rootI;
+      ufSize[rootI] += ufSize[rootJ];
+      if (ufSize[rootI] >= options.duplicateMinCount) qualifyingPairs++;
+      if (qualifyingPairs >= 2) break;
+    }
+    const adjacency = new Map();
+    if (qualifyingPairs < 2) {
+      // No component clears the minimum twice over, so the full adjacency
+      // walk below (maximal groups) stays cheap to build exhaustively.
+      for (let i = 0; i < list.length; i++) adjacency.set(i, []);
+      for (const [i, j] of bucketPairs(list, overlapCellSize(list))) {
+        if (!(intersectionArea(list[i].rect, list[j].rect) > 0)) continue;
+        adjacency.get(i).push(j);
+        adjacency.get(j).push(i);
+      }
+    }
+    if (qualifyingPairs >= 2) {
+      // Two+ components already clear the minimum after a bounded prefix of
+      // the pair stream: emit one consolidated DUPLICATE_TEXT for this text
+      // covering every copy the prefix merged, without walking the rest.
+      const mergedIndices = [];
+      let mergedCount = 0;
+      for (let i = 0; i < list.length; i++) {
+        if (ufSize[find(i)] < options.duplicateMinCount) continue;
+        mergedCount++;
+        for (const index of list[i].indices) {
+          if (Number.isInteger(index) && index >= 0) mergedIndices.push(index);
+        }
+      }
+      mergedIndices.sort((x, y) => x - y);
+      anomalies.push({
+        code: ANOMALY_CODES.DUPLICATE_TEXT,
+        detail: `text ${JSON.stringify(normalized)} painted ${mergedCount} times at overlapping positions`,
+        indices: mergedIndices,
+      });
+      continue;
     }
     const used = new Array(list.length).fill(false);
     for (let i = 0; i < list.length; i++) {
