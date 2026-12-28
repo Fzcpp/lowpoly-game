@@ -73,8 +73,14 @@
  *     (`resolveEffectiveMinFrames`; runner URL `min-frames=1`), so only the
  *     seed frame renders before the steps and the first scripted click runs
  *     at the exact seed virtual instant (explicit caller `minFrames` is
- *     honored; zero-step cells keep the legacy default). Legacy
- *     `--min-game-age-ms` keeps its documented boot-readiness meaning
+ *     honored; zero-step cells keep the legacy default). BuildRunnerUrl also
+ *     emits `pause-frozen-on-ready=1` for frozen step-bearing timeline runs
+ *     only; browser-boot reads it (options or `?pause-frozen-on-ready=`
+ *     fallback), stops the frozen boot loop at readiness BEFORE
+ *     `sample.ready = true`, and captureSampleInChrome's finally resumes the
+ *     loop after the screenshot, so host rAF ticks during the ready poll +
+ *     DOM probe window cannot drift the click/startVirtualMs past the seed.
+ *     Legacy `--min-game-age-ms` keeps its documented boot-readiness meaning
  *     (pre-steps gate only).
  *     M1412 strict hard gate: `report.pass` is true IFF every hard gate holds — the
  *     existing readiness/script/diagnostics/runtime/zeroDom/console gates are
@@ -1713,6 +1719,8 @@ export function parseSamplePollValue(rawVal) {
     // page never published them — pre-M816 boots; junk never fabricates).
     embedded: typeof parsed.embedded === 'boolean' ? parsed.embedded : null,
     frozenClockMs: sanitizeFrozenClockMs(parsed.frozenClockMs),
+    // M1485 R3: frozen boot loop paused at readiness (step-bearing timeline).
+    pauseFrozenOnReady: typeof parsed.pauseFrozenOnReady === 'boolean' ? parsed.pauseFrozenOnReady : null,
     // M938: game-age gate + measured age (null on pre-M938 boots; junk
     // never fabricates an age).
     minGameAgeMs: sanitizeMinGameAgeMs(parsed.minGameAgeMs),
@@ -4140,6 +4148,7 @@ export async function captureSampleInChrome(options, deps = {}) {
       '    audioRequested: typeof s.audioRequested === "boolean" ? s.audioRequested : null,',
       '    embedded: typeof s.embedded === "boolean" ? s.embedded : null,',
       '    frozenClockMs: typeof s.frozenClockMs === "number" ? s.frozenClockMs : null,',
+      '    pauseFrozenOnReady: typeof s.pauseFrozenOnReady === "boolean" ? s.pauseFrozenOnReady : null,',
       '    minGameAgeMs: typeof s.minGameAgeMs === "number" ? s.minGameAgeMs : null,',
       '    gameAgeMs: typeof s.gameAgeMs === "number" ? s.gameAgeMs : null,',
       '    gameAgePumpedFrames: typeof s.gameAgePumpedFrames === "number" ? s.gameAgePumpedFrames : null,',
@@ -4158,6 +4167,13 @@ export async function captureSampleInChrome(options, deps = {}) {
         if (sample.error) break;
       }
       await sleep(100);
+    }
+    if (sample && sample.pauseFrozenOnReady === true) {
+      // M1485 R3: the page paused its frozen boot loop at readiness for
+      // frozen step-bearing timeline runs; ensure captureSampleInChrome's
+      // finally resumes it after the screenshot even if step execution is
+      // skipped or fails before returning a virtualTimeline record.
+      frozenLoopPausedInPage = true;
     }
     if (!sample || sample.ready !== true) {
       timedOut = !(sample && sample.error);
@@ -4430,6 +4446,16 @@ export function buildRunnerUrl(serverUrl, options) {
     ? options.__frozenTimeline
     : resolveFrozenTimelineOptions(options, Array.isArray(options.__sanitizedSteps) ? options.__sanitizedSteps : null);
   params.set('min-frames', String(resolveEffectiveMinFrames(options, urlTimeline)));
+  // M1485 R3: pause-frozen-on-ready for frozen step-bearing timeline runs
+  // only (perStepPumpsMs.length > 0): the page stops its frozen boot frame
+  // loop at readiness BEFORE sample.ready is published, so host rAF ticks
+  // during the runner's ready poll + DOM probe window cannot advance the
+  // frozen clock past the seed. Zero-step legacy frozen runs never receive
+  // this query parameter.
+  const pauseFrozenOnReady = isObjectLike(urlTimeline)
+    && Array.isArray(urlTimeline.perStepPumpsMs)
+    && urlTimeline.perStepPumpsMs.length > 0;
+  if (pauseFrozenOnReady) params.set('pause-frozen-on-ready', '1');
   params.set('timeout-ms', String(positiveInt(options.timeoutMs, DEFAULT_RUNNER_TIMEOUT_MS)));
   params.set('script-errors', options.scriptErrors === 'record' ? 'record' : 'throw');
   params.set('preserve-drawing-buffer', options.preserveDrawingBuffer === false ? '0' : '1');

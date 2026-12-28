@@ -46,6 +46,7 @@ import {
   pumpFrozenVirtualClock,
   planFrozenStepsTimeline as planFromBrowserBoot,
   frozenVirtualPumpDeltas as deltasFromBrowserBoot,
+  resolvePauseFrozenOnReady,
   GAME_AGE_PUMP_BATCH,
   FROZEN_CLOCK_FRAME_STEP_MS,
 } from '../../tools/air-sample-runner/browser-boot.mjs';
@@ -58,6 +59,7 @@ import {
 } from '../../tools/air-sample-runner/step-clock.mjs';
 import {
   executeRunnerSteps,
+  captureSampleInChrome,
   runSample,
   sanitizeSteps,
   parseSampleArgs,
@@ -79,6 +81,7 @@ import {
   captureAirSampleScreenshot,
 } from '../../tools/air-visual-diff/capture.mjs';
 import {
+  createFakeChromeChild,
   createFakePageGlobals,
   createFakeSampleServer,
   createFakeSlot,
@@ -94,7 +97,7 @@ const HARNESS_HTML = '<html><body><button id="play">play</button><script>window.
 // Real-boot harness (fake page globals + fake host + stub assembly, NO Chrome)
 // ---------------------------------------------------------------------------
 
-async function bootFrozenHarness({ seed = 1000, minFrames = 1, minGameAgeMs } = {}) {
+async function bootFrozenHarness({ seed = 1000, minFrames = 1, minGameAgeMs, search = null, pauseFrozenOnReady } = {}) {
   const fakeHost = createFakeHost({ startTime: 9000 });
   const fakeEnv = createFakeEnv();
   let hookedWin = null;
@@ -119,6 +122,9 @@ async function bootFrozenHarness({ seed = 1000, minFrames = 1, minGameAgeMs } = 
   });
   const createBoot = (input) => createAirGameBoot({ ...input, host: fakeHost.host, env: fakeEnv.env });
   const { globals, drainRaf } = createFakePageGlobals();
+  if (typeof search === 'string' && search.length > 0) {
+    globals.location.search = search.startsWith('?') ? search : `?${search}`;
+  }
   const bootPromise = bootSampleInPage({
     globals,
     baseUrl: 'https://games.test/game/',
@@ -130,6 +136,7 @@ async function bootFrozenHarness({ seed = 1000, minFrames = 1, minGameAgeMs } = 
     timeoutMs: 15000,
     frozenClockMs: seed,
     ...(minGameAgeMs !== undefined ? { minGameAgeMs } : {}),
+    ...(pauseFrozenOnReady !== undefined ? { pauseFrozenOnReady } : {}),
     bootOptions: { html: HARNESS_HTML, deps: { createAssembly: createStubAssemblyFactory() } },
   });
   let settled = false;
@@ -541,16 +548,30 @@ test('m1485 P1-1 scenario (default config, no minFrames passed): click @ exact s
   assert.equal(armOpts.minFrames, 1, 'frozen step-bearing cells default minFrames to 1');
   assert.equal(armOpts.minGameAgeMs, 0);
   assert.equal(armOpts.postStepsVirtualTarget, 3900);
+  const runnerUrl = buildRunnerUrl('http://127.0.0.1:9', { ...armOpts, gameId: 'brick-breaker' });
+  assert.ok(runnerUrl.includes('min-frames=1'), runnerUrl);
+  assert.ok(runnerUrl.includes('pause-frozen-on-ready=1'), 'M1485 R3: step-bearing frozen URL pauses loop at readiness');
+  assert.equal(runnerUrl.includes('min-game-age-ms'), false, 'preStepsMinGameAgeMs 0 stays implicit');
   const harness = await bootFrozenHarness({
     seed: 1000,
     minFrames: armOpts.minFrames,
     minGameAgeMs: armOpts.minGameAgeMs,
+    search: new URL(runnerUrl).search,
   });
   try {
     const { win, boot, game } = harness;
     const startNow = boot.now();
     assert.equal(startNow, 1000, 'minFrames=1 readiness leaves the clock at the seed (last presented frame)');
     assert.equal(pageNow(win), 1000);
+    assert.equal(harness.sample.pauseFrozenOnReady, true, 'query flag resolved into the sample');
+    assert.equal(harness.sample.frozenPausedOnReady, true, 'frozen loop actually stopped at readiness');
+    assert.equal(boot.started, false, 'boot loop already stopped at readiness (before sample.ready)');
+    assert.equal(win.__airSampleFrozenState().driver.pending, 0, 'pending host rAF cancelled at readiness');
+    assert.equal(win.__airSampleFrozenState().paused, true);
+    const idempotentPause = win.__airSamplePauseFrozen();
+    assert.deepEqual(idempotentPause, { ok: true, paused: true, alreadyPaused: true }, 'pause hook is idempotent after readiness pause');
+    assert.equal(boot.started, false);
+    assert.equal(win.__airSampleFrozenState().driver.pending, 0);
     assert.equal(harness.sample.gameAgeMs, 0, 'no virtual pre-roll beyond the seed frame');
     assert.equal(harness.sample.frameCount, 1, 'exactly the seed frame rendered before steps');
     const clickEvents = [];
@@ -662,6 +683,153 @@ test('m1485 P1-1 scenario (default config, no minFrames passed): click @ exact s
     assert.equal(win.__airSampleFrozenState().driver.pending, 0, 'no host rAF registration pending during steps/screenshot');
     assert.equal(boot.started, false, 'boot loop stays stopped');
     assert.equal(pageNow(win), 3900);
+  } finally {
+    harness.boot.dispose();
+  }
+});
+
+test('m1485 R3: host rAF frames drained after readiness (k=1 / 3 / 6) cannot drift the frozen clock; click stays at exact seed 1000', async () => {
+  const brickSteps = [
+    { type: 'click', selector: '#btn' },
+    { type: 'wait', ms: 900 },
+  ];
+  const armOpts = buildAirArmOptions({
+    gameId: 'brick-breaker',
+    frozenClockMs: 1000,
+    advanceMs: 2000,
+    virtualStepMs: 16,
+    steps: brickSteps,
+  });
+  assert.equal(armOpts.minFrames, 1);
+  assert.equal(armOpts.minGameAgeMs, 0);
+  const runnerUrl = buildRunnerUrl('http://127.0.0.1:9', { ...armOpts, gameId: 'brick-breaker' });
+  assert.ok(runnerUrl.includes('pause-frozen-on-ready=1'));
+  const plan = planFrozenStepsTimeline({ seedMs: 1000, advanceMs: 2000, steps: sanitizeSteps(brickSteps), virtualStepMs: 16 });
+  for (const k of [1, 3, 6]) {
+    const harness = await bootFrozenHarness({
+      seed: 1000,
+      minFrames: armOpts.minFrames,
+      minGameAgeMs: armOpts.minGameAgeMs,
+      search: new URL(runnerUrl).search,
+    });
+    try {
+      const { win, boot, game } = harness;
+      assert.equal(pageNow(win), 1000, `k=${k}: frozen clock at seed after readiness`);
+      assert.equal(boot.started, false, `k=${k}: boot loop stopped at readiness`);
+      assert.equal(win.__airSampleFrozenState().driver.pending, 0, `k=${k}: zero pending host rAF at readiness`);
+      const ticksAtReady = game.ticks.length;
+      for (let i = 0; i < k; i += 1) {
+        const fired = harness.drainRaf(5000 + i * 16);
+        await new Promise((resolve) => { setTimeout(resolve, 0); });
+        assert.equal(fired, 0, `k=${k}: simulated host rAF drain ${i} fired no callback`);
+      }
+      assert.equal(pageNow(win), 1000, `k=${k}: draining ${k} host rAF frames does not move the clock`);
+      assert.equal(boot.now(), 1000, `k=${k}: boot.now stays at seed after host drains`);
+      assert.equal(game.ticks.length, ticksAtReady, `k=${k}: no game frame ran from simulated host drains`);
+
+      const clickEvents = [];
+      const onClick = (ev) => {
+        clickEvents.push({ type: ev.type, now: pageNow(win) });
+        game.world = 'playing';
+      };
+      const t0 = game.ticks.length;
+      const { out, sleeps } = await runFrozenSteps(harness, brickSteps, {
+        enabled: true,
+        seedMs: 1000,
+        postStepsVirtualTarget: plan.postStepsTargetVirtualMs,
+        expectedTotalVirtualMs: plan.expectedTotalVirtualMs,
+        preStepsMinGameAgeMs: 0,
+        perStepPumpsMs: plan.perStepPumpsMs,
+      }, onClick);
+      assert.equal(out.stepsPass, true, `k=${k}: ${JSON.stringify(out.steps)}`);
+      assert.deepEqual(sleeps, []);
+      assert.equal(clickEvents.length, 1);
+      assert.equal(clickEvents[0].now, 1000, `k=${k}: click lands at exact seed 1000 (offset 0)`);
+      const postClickTicks = game.ticks.slice(t0);
+      assert.equal(postClickTicks[0].ts, 1016, `k=${k}: first post-click rAF at 1016`);
+      assert.equal(postClickTicks[0].dt, 16, `k=${k}: first post-click dt is 16ms`);
+      const vt = out.virtualTimeline;
+      assert.equal(vt.startVirtualMs, 1000, `k=${k}: startVirtualMs 1000`);
+      assert.equal(vt.startVirtualMs, plan.preStepsTargetVirtualMs, `k=${k}: startVirtualMs === planner preStepsTargetVirtualMs`);
+      assert.equal(vt.preStepsTargetVirtualMs, plan.preStepsTargetVirtualMs);
+      assert.equal(vt.afterStepsVirtualMs, 1900, `k=${k}: afterStepsVirtualMs 1900`);
+      assert.equal(vt.postStepsPumpedMs, 2000, `k=${k}: postStepsPumpedMs 2000`);
+      assert.equal(vt.finalVirtualMs, 3900, `k=${k}: final 3900`);
+      assert.equal(vt.overshootMs, 0, `k=${k}: overshoot 0`);
+      assert.equal(pageNow(win), 3900);
+      assert.equal(boot.started, false, `k=${k}: loop stays paused for screenshot`);
+      assert.equal(win.__airSampleFrozenState().driver.pending, 0);
+    } finally {
+      harness.boot.dispose();
+    }
+  }
+});
+
+test('m1485 R3: resolvePauseFrozenOnReady option/query precedence and junk safety', () => {
+  assert.equal(resolvePauseFrozenOnReady({ pauseFrozenOnReady: true }, { location: { search: '?pause-frozen-on-ready=0' } }), true);
+  assert.equal(resolvePauseFrozenOnReady({ pauseFrozenOnReady: false }, { location: { search: '?pause-frozen-on-ready=1' } }), false);
+  for (const v of ['1', 'true', 'on', 'yes', ' TRUE ']) {
+    assert.equal(
+      resolvePauseFrozenOnReady({}, { location: { search: `?pause-frozen-on-ready=${encodeURIComponent(v)}` } }),
+      true,
+      String(v),
+    );
+  }
+  for (const v of ['0', 'false', 'off', 'no', '', 'banana']) {
+    assert.equal(
+      resolvePauseFrozenOnReady({}, { location: { search: `?pause-frozen-on-ready=${encodeURIComponent(v)}` } }),
+      false,
+      String(v),
+    );
+  }
+  assert.equal(resolvePauseFrozenOnReady({}, {}), false);
+  assert.equal(resolvePauseFrozenOnReady({}, null), false);
+  assert.equal(resolvePauseFrozenOnReady(null, null), false);
+  assert.equal(resolvePauseFrozenOnReady({}, { location: { get search() { throw new Error('boom'); } } }), false);
+  assert.equal(resolvePauseFrozenOnReady(null, { location: { search: '?pause-frozen-on-ready=1' } }), true);
+  // Unrelated query values do not enable the flag.
+  assert.equal(resolvePauseFrozenOnReady({}, { location: { search: '?min-frames=1&frozen-clock=1000' } }), false);
+});
+
+test('m1485 R3: zero-step legacy frozen run keeps no pause-frozen-on-ready flag and a live loop after readiness', async () => {
+  const zeroOpts = buildAirArmOptions({
+    gameId: 'flippy-knife',
+    frozenClockMs: 1000,
+    advanceMs: 2000,
+    virtualStepMs: 16,
+    steps: [],
+  });
+  assert.equal('minFrames' in zeroOpts, false, 'zero-step cells keep legacy minFrames');
+  assert.equal(zeroOpts.minGameAgeMs, 2000);
+  assert.equal(zeroOpts.postStepsVirtualTarget, 3000);
+  const zeroUrl = buildRunnerUrl('http://127.0.0.1:9', {
+    ...zeroOpts,
+    gameId: 'flippy-knife',
+    minGameAgeMs: 2000,
+  });
+  assert.equal(zeroUrl.includes('pause-frozen-on-ready'), false, 'zero-step legacy URL must not pause at readiness');
+  assert.ok(zeroUrl.includes('min-frames=3'), zeroUrl);
+  assert.ok(zeroUrl.includes('min-game-age-ms=2000'), zeroUrl);
+  const harness = await bootFrozenHarness({
+    seed: 1000,
+    minFrames: 3,
+    minGameAgeMs: 2000,
+    search: new URL(zeroUrl).search,
+  });
+  try {
+    const { win, boot } = harness;
+    assert.equal(boot.now(), 3000, 'zero-step readiness pumps to seed + advanceMs');
+    assert.equal(harness.sample.gameAgeMs, 2000);
+    assert.equal(harness.sample.pauseFrozenOnReady, false);
+    assert.equal(harness.sample.frozenPausedOnReady, false);
+    assert.equal(boot.started, true, 'legacy zero-step frozen loop stays live after ready');
+    assert.equal(win.__airSampleFrozenState().paused, false);
+    assert.ok(win.__airSampleFrozenState().driver.pending >= 1, 'legacy host rAF keeps running');
+    // A further host rAF drain advances the legacy loop as before (unchanged behavior).
+    const fired = harness.drainRaf(9000);
+    assert.ok(fired >= 1);
+    await new Promise((resolve) => { setTimeout(resolve, 0); });
+    assert.equal(pageNow(win), 3016, 'legacy live loop still advances 16ms per host frame');
   } finally {
     harness.boot.dispose();
   }
@@ -1037,6 +1205,7 @@ test('m1485 P1-1 runSample default: frozen advanceMs + steps with no explicit mi
       },
     });
     assert.ok(seenUrl && seenUrl.includes('min-frames=1'), `runner URL must default min-frames=1 for frozen step-bearing runs: ${seenUrl}`);
+    assert.ok(seenUrl.includes('pause-frozen-on-ready=1'), `runner URL must pause the frozen loop at readiness for step-bearing runs: ${seenUrl}`);
     assert.equal(seenUrl.includes('min-game-age-ms'), false, 'preStepsMinGameAgeMs 0 stays implicit (no min-game-age-ms param)');
     assert.equal(seenMinFrames, 1);
     assert.equal(result.report.runnerConfig.minFrames, 1);
@@ -1044,6 +1213,130 @@ test('m1485 P1-1 runSample default: frozen advanceMs + steps with no explicit mi
     assert.equal(result.report.runnerConfig.preStepsMinGameAgeMs, 0);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('m1485 R3 end-to-end: captureSampleInChrome resumes the readiness-paused frozen loop in finally after the screenshot', async () => {
+  const brickSteps = [{ type: 'click', selector: '#btn' }, { type: 'wait', ms: 900 }];
+  const armOpts = buildAirArmOptions({
+    gameId: 'brick-breaker',
+    frozenClockMs: 1000,
+    advanceMs: 2000,
+    virtualStepMs: 16,
+    steps: brickSteps,
+  });
+  const runnerUrl = buildRunnerUrl('http://127.0.0.1:9', { ...armOpts, gameId: 'brick-breaker' });
+  assert.ok(runnerUrl.includes('pause-frozen-on-ready=1'), runnerUrl);
+  const harness = await bootFrozenHarness({
+    seed: 1000,
+    minFrames: armOpts.minFrames,
+    minGameAgeMs: armOpts.minGameAgeMs,
+    search: new URL(runnerUrl).search,
+  });
+  try {
+    const { win, boot } = harness;
+    assert.equal(pageNow(win), 1000);
+    assert.equal(boot.started, false, 'loop paused at readiness before capture starts');
+    const calls = [];
+    const cdpClient = {
+      closed: false,
+      async connect() { return cdpClient; },
+      on() { return () => {}; },
+      close() { cdpClient.closed = true; },
+      async send(method, params = {}, sessionId) {
+        calls.push({ method, params, sessionId });
+        if (method === 'Target.getTargets') return { targetInfos: [{ type: 'page', targetId: 'page-cap' }] };
+        if (method === 'Target.attachToTarget') return { sessionId: 'session-cap' };
+        if (method === 'Page.navigate') return { frameId: 'frame-cap', loaderId: 'load-cap' };
+        if (method === 'Page.captureScreenshot') {
+          return { data: Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]).toString('base64') };
+        }
+        if (method !== 'Runtime.evaluate') return {};
+        const expr = String(params.expression || '');
+        if (expr.includes('stageBacking') && expr.includes('requestAnimationFrame')) {
+          return {
+            result: {
+              value: JSON.stringify({
+                ok: true,
+                stable: true,
+                polls: 5,
+                stageBacking: { width: 1000, height: 900, canvasId: 'air-canvas' },
+              }),
+            },
+          };
+        }
+        if (expr.includes('requestAnimationFrame') && expr.includes('r(true)')) {
+          return { result: { value: true } };
+        }
+        let fn = null;
+        try {
+          fn = new Function('window', `return (${expr});`);
+        } catch {
+          fn = null;
+        }
+        let value;
+        try {
+          value = fn ? fn(win) : new Function('window', expr)(win);
+        } catch {
+          return { result: { value: null } };
+        }
+        if (value && typeof value.then === 'function') value = await value;
+        return { result: { value } };
+      },
+    };
+    // One zero-ms wait step exercises the full frozen step path through
+    // executeRunnerSteps: pause (already paused -> idempotent), read start
+    // 1000, post pump 2000 (1000 -> 3000), present at 3000, screenshot, late
+    // poll, finally resume.
+    const result = await captureSampleInChrome({
+      gameId: 'brick-breaker',
+      chromePath: 'C:/fake/chrome.exe',
+      url: runnerUrl,
+      width: 1000,
+      height: 900,
+      dpr: 1,
+      timeoutMs: 5000,
+      frozenClockMs: 1000,
+      advanceMs: 2000,
+      virtualStepMs: 16,
+      steps: [{ type: 'wait', ms: 0 }],
+    }, {
+      spawn: () => createFakeChromeChild(),
+      fetch: () => Promise.resolve({ ok: true, json: () => Promise.resolve({ Browser: 'Chrome/159.0' }) }),
+      cdpFactory: () => cdpClient,
+      sleep: (ms) => new Promise((resolve) => { setTimeout(resolve, Math.min(ms, 1)); }),
+    });
+    await new Promise((resolve) => { setTimeout(resolve, 0); });
+    assert.equal(result.sample && result.sample.pauseFrozenOnReady, true, 'polled sample reports pauseFrozenOnReady');
+    assert.equal(result.frozenTimeline.enabled, true);
+    assert.equal(result.frozenTimeline.startVirtualMs, 1000);
+    assert.equal(result.frozenTimeline.afterStepsVirtualMs, 1000);
+    assert.equal(result.frozenTimeline.postStepsPumpedMs, 2000);
+    assert.equal(result.frozenTimeline.finalVirtualMs, 3000);
+    assert.equal(result.frozenTimeline.overshootMs, 0);
+    assert.equal(result.frozenTimeline.loopPaused, true);
+    const exprCalls = calls.filter((c) => c.method === 'Runtime.evaluate').map((c) => String(c.params.expression || ''));
+    const resumeCalls = exprCalls.filter((e) => e.includes('__airSampleResumeFrozen'));
+    assert.equal(resumeCalls.length, 1, 'finally resumes the paused frozen loop exactly once');
+    const screenshotIdx = calls.findIndex((c) => c.method === 'Page.captureScreenshot');
+    const resumeCallIdx = calls.findIndex((c) => c.method === 'Runtime.evaluate' && String(c.params.expression || '').includes('__airSampleResumeFrozen'));
+    assert.ok(screenshotIdx >= 0 && resumeCallIdx > screenshotIdx, 'resume happens in finally AFTER the screenshot');
+    // Capture ran while the loop stayed paused: late poll/screenshot must not move the clock.
+    assert.equal(pageNow(win), 3000);
+    // Finally-resume restarted the loop cleanly from the exact current frozen
+    // clock: exactly one new host rAF registration (no double-register) and
+    // paused flag cleared.
+    assert.equal(boot.started, true, 'loop restarted by finally resume');
+    assert.equal(win.__airSampleFrozenState().paused, false);
+    assert.equal(win.__airSampleFrozenState().driver.pending, 1, 'exactly one pending host rAF after resume (no double-register)');
+    assert.equal(pageNow(win), 3000, 'resume did not jump the frozen clock ahead by wall time');
+    // One post-resume host rAF advances the resumed loop on the frozen lattice.
+    const fired = harness.drainRaf(12000);
+    assert.ok(fired >= 1, 'resumed loop registration fires on the next host rAF');
+    await new Promise((resolve) => { setTimeout(resolve, 0); });
+    assert.equal(pageNow(win), 3016, 'resumed loop advances 16ms per host frame from the exact target');
+  } finally {
+    harness.boot.dispose();
   }
 });
 

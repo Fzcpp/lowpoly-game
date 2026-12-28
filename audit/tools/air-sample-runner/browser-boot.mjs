@@ -61,7 +61,16 @@
  * with `boot.now() === seed` and a scripted click runs at the seed instant
  * (matching the original capture; first pump step -> seed + 16 with dt 16ms).
  * `window.__airSamplePauseFrozen()` re-stops a running boot loop if it was
- * somehow restarted while the paused flag was set. When a frozen clock is
+ * somehow restarted while the paused flag was set. When the resolved
+ * `pauseFrozenOnReady` flag is active (`options.pauseFrozenOnReady: true` or
+ * the `?pause-frozen-on-ready=1` runner query, emitted by buildRunnerUrl only
+ * for frozen step-bearing timeline runs) the readiness loop calls
+ * `boot.stop()` and sets `frozenLoopState.paused = true` BEFORE the
+ * presenting render / `sample.ready = true`, so no host rAF can tick the
+ * frozen clock during the runner's ready poll + DOM probe window; zero-step
+ * legacy frozen runs never set the flag. `window.__airSamplePauseFrozen()`
+ * is then idempotent (`alreadyPaused: true`) and
+ * `window.__airSampleResumeFrozen()` restarts the loop after the screenshot. When a frozen clock is
  * pinned the page also exposes
  * `window.__airSamplePauseFrozen()` / `__airSampleResumeFrozen()`,
  * `window.__airSamplePumpFrozen(ms, options)` (exact 16ms + remainder chunks
@@ -262,6 +271,40 @@ export function resolveMinGameAgeMs(options, globals) {
     // Hostile location/search: fall through to the default.
   }
   return DEFAULT_MIN_GAME_AGE_MS;
+}
+
+const PAUSE_FROZEN_ON_READY_TRUE_VALUES = new Set(['1', 'true', 'on', 'yes']);
+const PAUSE_FROZEN_ON_READY_FALSE_VALUES = new Set(['0', 'false', 'off', 'no', '']);
+
+/**
+ * M1485 R3: resolve the `pause-frozen-on-ready` flag for one boot. Explicit
+ * valid boolean `options.pauseFrozenOnReady` wins; otherwise the runner-page
+ * `?pause-frozen-on-ready=1` query (read from the page globals, same fallback
+ * pattern as `resolveMinGameAgeMs` because the generated runner page config
+ * does not carry the key) enables it. `buildRunnerUrl` only emits the query
+ * for frozen step-bearing timeline runs, so zero-step legacy frozen runs
+ * never set it. Junk values and hostile globals resolve to `false`.
+ */
+export function resolvePauseFrozenOnReady(options, globals) {
+  const opts = options && typeof options === 'object' ? options : {};
+  if (opts.pauseFrozenOnReady === true) return true;
+  if (opts.pauseFrozenOnReady === false) return false;
+  try {
+    const search = globals && globals.location && typeof globals.location.search === 'string'
+      ? globals.location.search
+      : '';
+    if (search) {
+      const raw = new URLSearchParams(search).get('pause-frozen-on-ready');
+      if (typeof raw === 'string') {
+        const value = raw.trim().toLowerCase();
+        if (PAUSE_FROZEN_ON_READY_TRUE_VALUES.has(value)) return true;
+        if (PAUSE_FROZEN_ON_READY_FALSE_VALUES.has(value)) return false;
+      }
+    }
+  } catch {
+    // Hostile location/search: fall through to false.
+  }
+  return false;
 }
 
 /**
@@ -1980,6 +2023,10 @@ export async function bootSampleInPage(options = {}) {
     minGameAgeMs: DEFAULT_MIN_GAME_AGE_MS,
     gameAgeMs: null,
     gameAgePumpedFrames: 0,
+    // M1485 R3: pause-frozen-on-ready request resolved for this boot and
+    // whether the frozen loop was actually stopped at readiness.
+    pauseFrozenOnReady: false,
+    frozenPausedOnReady: false,
     bootOptions: { holdClockWhileMediaGated: false },
   };
 
@@ -2340,6 +2387,10 @@ export async function bootSampleInPage(options = {}) {
     // needed); recorded on the sample either way (0 = legacy readiness).
     const minGameAgeMs = resolveMinGameAgeMs(options, globals);
     sample.minGameAgeMs = minGameAgeMs;
+    // M1485 R3: pause-frozen-on-ready flag (only meaningful with a pinned
+    // frozen clock; resolved from explicit option or the runner query).
+    const pauseFrozenOnReady = frozenClockMs !== null && resolvePauseFrozenOnReady(options, globals);
+    sample.pauseFrozenOnReady = pauseFrozenOnReady;
     // M938 frozen clock wiring (M928 fix targets 1-2): in frozen mode a
     // shared controllable clock whose `now()` IS the current frozen instant
     // is forwarded as the boot's `options.clock` unless the caller already
@@ -2710,6 +2761,30 @@ export async function bootSampleInPage(options = {}) {
       refreshGameAge();
     }
     refreshGameAge();
+    // M1485 R3: stop the frozen boot frame loop the moment readiness is
+    // reached (BEFORE the presenting render and BEFORE `sample.ready = true`)
+    // when pause-frozen-on-ready is active. The Node runner polls
+    // `window.__airSample.ready` with a wall sleep and then probes the DOM
+    // before executeRunnerSteps pauses the loop; every host rAF firing in
+    // that window would advance the frozen clock by 16ms and shift the first
+    // click to seed + 16k. `boot.stop()` cancels the pending host rAF through
+    // the frozen driver (driver.pending === 0); `frozenLoopState.paused` is
+    // set so `window.__airSamplePauseFrozen()` is idempotent
+    // (`{ ok:true, paused:true, alreadyPaused:true }`) and
+    // `window.__airSampleResumeFrozen()` (called by captureSampleInChrome's
+    // finally after the screenshot) restarts the loop from the exact current
+    // frozen clock without jumping ahead.
+    if (pauseFrozenOnReady && frozenDriver) {
+      let stopped = false;
+      try {
+        if (boot && typeof boot.stop === 'function') stopped = boot.stop() !== false;
+      } catch {
+        stopped = false;
+      }
+      frozenLoopState.paused = true;
+      sample.frozenPausedOnReady = stopped;
+      refreshFrozenClockStats();
+    }
     // Present the pumped game state once at the reached age (flushes the
     // queued GL commands and draws the latest pose before `ready`).
     if (sample.gameAgePumpedFrames > 0 && boot && boot.disposed !== true && typeof boot.render === 'function') {
