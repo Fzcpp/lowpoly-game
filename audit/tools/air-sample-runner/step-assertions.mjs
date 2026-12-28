@@ -31,12 +31,22 @@ export const POLL_UNTIL_DEFAULT_INTERVAL_MS = 200;
 export const POLL_UNTIL_MAX_TIMEOUT_MS = 120000;
 export const POLL_UNTIL_MAX_INTERVAL_MS = 5000;
 export const POLL_UNTIL_MAX_EXPR_CHARS = 18000;
+// Runner loader cap (STEPS_MAX_COUNT=500 in run-sample.mjs): a poll emits
+// 2*polls-1 steps (eval/wait alternating), so polls are capped at 250 and
+// the effective interval widens to keep the whole timeout inside that
+// budget — long-budget polls must still load from a steps file/JSON (P2-1).
+export const POLL_UNTIL_MAX_STEPS = 500;
+export const POLL_UNTIL_MAX_POLLS = 250;
+// Text-overflow rows: dx/dy clamp and id length bound serialized size even
+// when scroll extents explode (P2-3: 24-char ids + 6-digit dx/dy x40 rows
+// would serialize past the 1700 target).
+const OVERFLOW_MAX_D = 999999;
 
 const LEGEND_SELECTOR_CAP = 120;
 const BOOT_CLASS_CAP = 12;
 const BOOT_CLASS_CHARS = 24;
 const OVERFLOW_MAX_ROWS = 40;
-const OVERFLOW_ID_CHARS = 24;
+const OVERFLOW_ID_CHARS = 15;
 const OVERFLOW_TEXT_TAGS = new Set(['SPAN', 'P', 'DIV', 'BUTTON', 'LI', 'TD', 'LABEL', 'A', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6']);
 
 function safeFiniteNumber(value, fallback) {
@@ -84,13 +94,21 @@ export function buttonRectLegend(selectors) {
  * scheduled wait never exceeds `timeoutMs` (default 15000) and each wait
  * clamps to [1, 5000] and the runner's STEP_WAIT_MAX_MS doctrine. Options:
  * `{ timeoutMs = 15000, intervalMs = 200, label }`. `label` is embedded as
- * a bounded trailing comment so failures are attributable. Empty/non-string
- * expressions poll a harmless `false` (still bounded, still sanitises).
+ * a bounded trailing comment so failures are attributable; comment
+ * terminators (`*\/`) and CR/LF are stripped so a hostile label cannot
+ * break out of the comment and inject code (P2-4: `x *\/ || true /*` must
+ * not make the poll always-truthy). Empty/non-string expressions poll a
+ * harmless `false` (still bounded, still sanitises).
  * Each poll eval wraps the user expression in try/catch (`"1"`/`"0"`), so a
  * not-yet-ready DOM (e.g. `documentElement` still null) reads falsy instead
  * of failing the step across the CDP boundary. Never throws on hostile
  * input. Note: runner steps are a fixed ordered sequence, so polling runs
  * the full bounded schedule; consumers read the final eval result.
+ *
+ * Step-count bound (P2-1): the runner loader rejects >500 steps
+ * (STEPS_MAX_COUNT in run-sample.mjs), so polls are capped at 250 and the
+ * effective interval widens (never the timeout) when
+ * `ceil(timeoutMs/intervalMs)` would exceed that — output always loads.
  */
 export function pollUntilStep(expression, options = {}) {
   const opts = options && typeof options === 'object' && !Array.isArray(options) ? options : {};
@@ -100,14 +118,24 @@ export function pollUntilStep(expression, options = {}) {
     ? expression.slice(0, POLL_UNTIL_MAX_EXPR_CHARS)
     : 'false';
   let label = '';
-  try { label = typeof opts.label === 'string' ? opts.label.replace(/[\r\n]+/g, ' ').slice(0, 60) : ''; } catch { label = ''; }
+  // Strip comment terminators and newlines BEFORE slicing so a label like
+  // 'x */ || true /*' cannot close the comment and inject `|| true` code.
+  try { label = typeof opts.label === 'string' ? opts.label.replace(/[\r\n]+/g, ' ').replace(/\*\//g, '*').slice(0, 60) : ''; } catch { label = ''; }
+  label = label.replace(/\*\//g, '*');
   if (label) expr = `${expr} /* pollUntil:${label} */`;
   const pollExpr = `JSON.stringify((() => { try { return ((${expr})) ? "1" : "0"; } catch (e) { return "0"; } })())`;
-  const polls = Math.max(1, Math.ceil(timeoutMs / intervalMs));
+  let polls = Math.max(1, Math.ceil(timeoutMs / intervalMs));
+  let effectiveIntervalMs = intervalMs;
+  if (polls > POLL_UNTIL_MAX_POLLS) {
+    polls = POLL_UNTIL_MAX_POLLS;
+    // Widen the interval so the capped poll count still spans the full
+    // timeout budget without exceeding it: (polls-1)*interval ≤ timeoutMs.
+    effectiveIntervalMs = Math.max(intervalMs, Math.floor(timeoutMs / (polls - 1)));
+  }
   const steps = [];
   for (let i = 0; i < polls; i += 1) {
     steps.push({ type: 'eval', expr: pollExpr });
-    if (i < polls - 1) steps.push({ type: 'wait', ms: intervalMs });
+    if (i < polls - 1) steps.push({ type: 'wait', ms: effectiveIntervalMs });
   }
   return steps;
 }
@@ -160,16 +188,15 @@ export function buttonRectCheckExpr(selectors) {
     '    try { el = doc && typeof doc.querySelector === "function" ? doc.querySelector(sels[i]) : null; } catch (e) { el = null; }',
     '    if (!el) { out.push([0, 0, 0, 0, ""]); continue; }',
     '    let x = 0, y = 0, w = 0, h = 0;',
+    '    function fi(v) { try { const n = Number(v); return Number.isFinite(n) ? Math.round(n) : 0; } catch (e) { return 0; } }',
     '    try {',
     '      if (typeof el.getBoundingClientRect === "function") {',
     '        const r = el.getBoundingClientRect();',
-    '        if (r) { x = Math.round(Number(r.left) || 0); y = Math.round(Number(r.top) || 0); w = Math.round(Number(r.width) || 0); h = Math.round(Number(r.height) || 0); }',
+    '        if (r) { x = fi(r.left); y = fi(r.top); w = fi(r.width); h = fi(r.height); }',
     '      }',
     '    } catch (e) { x = 0; y = 0; w = 0; h = 0; }',
-    '    if (!(w > 0) || !(h > 0)) {',
-    '      try { w = Math.round(Number(el.clientWidth) || 0); } catch (e) { w = 0; }',
-    '      try { h = Math.round(Number(el.clientHeight) || 0); } catch (e) { h = 0; }',
-    '    }',
+    '    if (!(w > 0)) { try { w = fi(el.clientWidth); } catch (e) { w = 0; } }',
+    '    if (!(h > 0)) { try { h = fi(el.clientHeight); } catch (e) { h = 0; } }',
     '    out.push([x, y, w, h, dispOf(el)]);',
     '  }',
     '  return { b: out };',
@@ -183,11 +210,13 @@ export function buttonRectCheckExpr(selectors) {
  * "c":[classes]}` read from `window.__airSampleBoot` diagnostics (falling
  * back to `boot` binding / `window.__airSample`), mode from
  * `diagnostics.mode` or `boot.mode`, errors from `diagnostics.errors.length`,
- * frames preferring webgl2-3d evidence (`sharedGlFrames` then
- * `sharedGlPresentedFrames`, then `renderedFrames`), classes from the game
- * document's `documentElement.classList`. Missing/throwing sources stay
- * `null` (never fabricated); class list is truncated to a bounded prefix
- * so the result stays < 1700 chars. Never throws.
+ * frames preferring webgl2-3d evidence only when it is `> 0`
+ * (`sharedGlFrames` then `sharedGlPresentedFrames`), then `renderedFrames`
+ * (P2-2: boot always returns numeric `sharedGlFrames: 0` for canvas2d
+ * games, so a zero webgl2 counter must not mask rendered frames), classes
+ * from the game document's `documentElement.classList`. Missing/throwing
+ * sources stay `null` (never fabricated); class list is truncated to a
+ * bounded prefix so the result stays < 1700 chars. Never throws.
  */
 export function bootSummaryExpr() {
   const lines = [
@@ -205,9 +234,18 @@ export function bootSummaryExpr() {
     '  try {',
     '    if (diag && diag.frames && typeof diag.frames === "object") {',
     '      const f = diag.frames;',
-    '      frames = num(f.sharedGlFrames);',
-    '      if (frames === null) frames = num(f.sharedGlPresentedFrames);',
-    '      if (frames === null) frames = num(f.renderedFrames);',
+    '      const sg = num(f.sharedGlFrames);',
+    '      const sp = num(f.sharedGlPresentedFrames);',
+    '      const rf = num(f.renderedFrames);',
+    '      // Prefer a webgl2 counter only when > 0: boot always reports',
+    '      // sharedGlFrames: 0 for canvas2d games (P2-2), so 0 must not',
+    '      // mask renderedFrames. A genuine all-zero diag still yields 0',
+    '      // via the rf fallback when rf is numeric.',
+    '      if (sg !== null && sg > 0) frames = sg;',
+    '      else if (sp !== null && sp > 0) frames = sp;',
+    '      else if (rf !== null) frames = rf;',
+    '      else if (sg !== null) frames = sg;',
+    '      else if (sp !== null) frames = sp;',
     '    }',
     '  } catch (e) { frames = null; }',
     '  try { mode = diag && typeof diag.mode === "string" && diag.mode ? diag.mode.slice(0, 32) : null; } catch (e) { mode = null; }',
@@ -239,8 +277,9 @@ export function bootSummaryExpr() {
  * their client box, or whose bounding box exceeds their parent's box.
  * `selector` scopes the scan to that container's subtree (descendants);
  * without one the whole game document is scanned best-effort. A missing
- * container degrades to `[]` (never throws). Rows are capped (count and id
- * length) so the result stays < 1700 chars even with 2000 elements.
+ * container degrades to `[]` (never throws). Rows are capped (count, id
+ * length 15, dx/dy clamped to 999999) so the result stays < 1700 chars
+ * even with 2000 elements at extreme scroll extents (P2-3).
  */
 export function airLayoutTextOverflowExpr(selector) {
   const hasSel = typeof selector === 'string' && selector.length > 0;
@@ -304,6 +343,8 @@ export function airLayoutTextOverflowExpr(selector) {
     '        if (overB > 1) { dy = Math.max(dy, Math.round(overB)); parentBoxOver = true; }',
     '      }',
     '    } catch (e) { /* keep scroll signal */ }',
+    '    try { dx = Math.min(dx, ' + OVERFLOW_MAX_D + '); } catch (e) { /* keep */ }',
+    '    try { dy = Math.min(dy, ' + OVERFLOW_MAX_D + '); } catch (e) { /* keep */ }',
     '    if (dx > 1 || dy > 1 || parentBoxOver) {',
     '      let key = "";',
     '      try { key = typeof el.id === "string" && el.id ? el.id.slice(0, ' + OVERFLOW_ID_CHARS + ') : tag.toLowerCase().slice(0, ' + OVERFLOW_ID_CHARS + '); } catch (e) { key = tag.toLowerCase(); }',

@@ -25,6 +25,8 @@ import {
   STEP_EVAL_RESULT_CAP,
   sanitizeStep,
   sanitizeSteps,
+  STEPS_MAX_COUNT,
+  loadStepsSource,
 } from '../../tools/air-sample-runner/run-sample.mjs';
 import {
   pollUntilStep,
@@ -36,6 +38,8 @@ import {
   POLL_UNTIL_DEFAULT_TIMEOUT_MS,
   POLL_UNTIL_DEFAULT_INTERVAL_MS,
   POLL_UNTIL_MAX_TIMEOUT_MS,
+  POLL_UNTIL_MAX_STEPS,
+  POLL_UNTIL_MAX_POLLS,
   BUTTON_RECT_MAX_SELECTORS,
 } from '../../tools/air-sample-runner/step-assertions.mjs';
 
@@ -436,7 +440,7 @@ test('m1253 overflow: missing container degrades to compact error code; 2000 ele
   const all = [parent];
   for (let i = 0; i < 2000; i += 1) {
     all.push(makeEl({
-      id: `el-${i}-${'q'.repeat(30)}`, tagName: 'SPAN', textContent: `text ${i}`,
+      id: 'el-' + i + '-' + 'q'.repeat(30), tagName: 'SPAN', textContent: 'text ' + i,
       rect: { x: 0, y: 0, left: 0, top: 0, right: 9999, bottom: 10, width: 9999, height: 10 },
       clientWidth: 10, clientHeight: 10, scrollWidth: 9999, scrollHeight: 10,
       parent,
@@ -466,6 +470,15 @@ test('m1253 overflow: default/no-arg scans document text elements without throwi
   assert.ok(ids.includes('w'), JSON.stringify(out));
 });
 
+function totalWaitMs(steps) {
+  return steps.filter((s) => s.type === 'wait').reduce((a, s) => a + s.ms, 0);
+}
+function evalValue(exprStr) {
+  const doc = makeDoc({});
+  const world = makeWorld({ doc });
+  return runExpr(world, exprStr);
+}
+
 test('m1253: every generated expr is a self-contained IIFE-safe string and survives sanitizeStep', () => {
   const exprs = [
     buttonRectCheckExpr(['#a', '#b']),
@@ -487,4 +500,148 @@ test('m1253: every generated expr is a self-contained IIFE-safe string and survi
   // Runner constants the helpers are sized against (verified, not assumed).
   assert.equal(STEP_EVAL_RESULT_CAP, 2000);
   assert.equal(STEP_WAIT_MAX_MS, 120000);
+});
+
+// ---------------------------------------------------------------------------
+// R1 review regressions (P2-1..P2-5) — each mirrors the reviewer probe
+// ---------------------------------------------------------------------------
+
+test('m1253 r1-p2-1 pollUntil: long budgets stay under the 500-step loader cap and round-trip loadStepsSource', () => {
+  assert.equal(STEPS_MAX_COUNT, 500);
+  assert.equal(POLL_UNTIL_MAX_STEPS, 500);
+  assert.equal(POLL_UNTIL_MAX_POLLS, 250);
+  const cases = [
+    { timeoutMs: 60000, intervalMs: 200 },
+    { timeoutMs: 120000, intervalMs: 1 },
+    { timeoutMs: 120000, intervalMs: 200 },
+  ];
+  for (const opt of cases) {
+    const steps = pollUntilStep('true', opt);
+    assert.ok(steps.length <= STEPS_MAX_COUNT, opt.timeoutMs + '/' + opt.intervalMs + ' steps ' + steps.length + ' > 500');
+    assert.ok(steps.length <= 499, 'poll steps 2*polls-1 must stay <= 499');
+    // Total scheduled wait still respects (never exceeds) the budget.
+    const tw = totalWaitMs(steps);
+    assert.ok(tw <= opt.timeoutMs, 'total wait ' + tw + ' exceeds budget ' + opt.timeoutMs);
+    assert.ok(tw >= opt.timeoutMs * 0.9, 'widened interval should still span ~the budget, got ' + tw);
+    // The documented consumption path: serialize to steps JSON and load it.
+    const loaded = loadStepsSource({ stepsJson: JSON.stringify(steps) });
+    assert.equal(loaded.steps.length, steps.length);
+    assert.ok(sanitizeSteps(steps).every((e) => e.ok));
+  }
+  // Default budget unaffected (no widening when polls fit).
+  const def = pollUntilStep('true');
+  assert.equal(def.length, 149);
+  assert.ok(def.every((s) => s.type !== 'wait' || s.ms === 200));
+});
+
+test('m1253 r1-p2-4 pollUntil: label comment breakout cannot make the poll always-truthy', () => {
+  const evil = pollUntilStep('false', { timeoutMs: 200, intervalMs: 200, label: 'x */ || true /*' });
+  const expr = evil.find((s) => s.type === 'eval').expr;
+  // The terminator itself must be gone (text may remain inside a quoted comment-sanitized label, but */ is stripped so it cannot close the comment).
+  assert.ok(!expr.includes('*/ ||'), 'comment terminator must not survive: ' + expr);
+  // Falsy user expression must read falsy even with the hostile label.
+  assert.equal(evalValue(expr), '"0"');
+  const okSteps = pollUntilStep('true', { timeoutMs: 200, intervalMs: 200, label: 'x */ || true /*' });
+  assert.equal(evalValue(okSteps.find((s) => s.type === 'eval').expr), '"1"');
+  // A nested-breakout variant: label ending the comment then closing the
+  // wrapper early. Stripping the terminator keeps the whole poll inside
+  // the try/catch and parses cleanly either way.
+  const nested = pollUntilStep('false', { timeoutMs: 200, intervalMs: 200, label: '*/})) ? "1" : "0"; ((' });
+  assert.doesNotThrow(() => evalValue(nested.find((s) => s.type === 'eval').expr));
+  // Normal labels still ride along (attribution preserved).
+  const normal = pollUntilStep('true', { timeoutMs: 200, intervalMs: 200, label: 'boxhead-in-game' });
+  assert.match(normal.find((s) => s.type === 'eval').expr, /boxhead-in-game/);
+});
+
+test('m1253 r1-p2-2 boot: canvas2d games (sharedGlFrames 0) report renderedFrames, webgl2 wins when >0', () => {
+  const docEl = makeEl({ tagName: 'HTML', className: 'in-game' });
+  const doc = makeDoc({ documentElement: docEl });
+  const canvasBoot = {
+    mode: 'canvas2d',
+    getDiagnostics: () => ({ mode: 'canvas2d', errors: [], frames: { sharedGlFrames: 0, sharedGlPresentedFrames: 0, renderedFrames: 5 } }),
+  };
+  const out1 = parsed(makeWorld({ doc, boot: canvasBoot }), bootSummaryExpr());
+  assert.equal(out1.f, 5);
+  assert.equal(out1.m, 'canvas2d');
+  // webgl2 evidence > 0 still preferred over renderedFrames.
+  const glBoot = {
+    mode: 'webgl2-3d',
+    getDiagnostics: () => ({ mode: 'webgl2-3d', errors: [], frames: { sharedGlFrames: 42, sharedGlPresentedFrames: 40, renderedFrames: 42 } }),
+  };
+  assert.equal(parsed(makeWorld({ doc, boot: glBoot }), bootSummaryExpr()).f, 42);
+  // sharedGlFrames 0 but presented > 0 (presenter-only): presented wins.
+  const presBoot = {
+    mode: 'webgl2-3d',
+    getDiagnostics: () => ({ mode: 'webgl2-3d', errors: [], frames: { sharedGlFrames: 0, sharedGlPresentedFrames: 17, renderedFrames: 99 } }),
+  };
+  assert.equal(parsed(makeWorld({ doc, boot: presBoot }), bootSummaryExpr()).f, 17);
+  // All-zero diag stays 0 (genuine zero, rf fallback — never fabricated).
+  const zeroBoot = {
+    mode: 'none',
+    getDiagnostics: () => ({ mode: 'none', errors: [], frames: { sharedGlFrames: 0, sharedGlPresentedFrames: 0, renderedFrames: 0 } }),
+  };
+  assert.equal(parsed(makeWorld({ doc, boot: zeroBoot }), bootSummaryExpr()).f, 0);
+});
+
+test('m1253 r1-p2-3 overflow: extreme scroll extents (1e6+) stay <1700 chars with clamped dx/dy', () => {
+  const parent = makeEl({
+    id: 'big2', tagName: 'DIV',
+    rect: { x: 0, y: 0, left: 0, top: 0, right: 100, bottom: 100, width: 100, height: 100 },
+    clientWidth: 100, clientHeight: 100,
+  });
+  for (const scrollW of [1000000, 123456, 1e15]) {
+    const all = [parent];
+    for (let i = 0; i < 200; i += 1) {
+      all.push(makeEl({
+        id: 'el-' + i + '-' + 'q'.repeat(19),
+        tagName: 'SPAN', textContent: 't' + i,
+        rect: { x: 0, y: 0, left: 0, top: 0, right: scrollW, bottom: 10, width: scrollW, height: 10 },
+        clientWidth: 10, clientHeight: 10, scrollWidth: scrollW, scrollHeight: 10, parent,
+      }));
+    }
+    const bigDoc = makeDoc({ all, bySelector: new Map([['#big2', parent]]) });
+    const raw = runExpr(makeWorld({ doc: bigDoc }), airLayoutTextOverflowExpr('#big2'));
+    assert.ok(typeof raw === 'string');
+    assert.ok(raw.length < 1700, 'scrollW ' + scrollW + ' result ' + raw.length + ' chars must stay <1700');
+    assert.ok(raw.length <= STEP_ASSERTION_RESULT_CAP);
+    const rows = JSON.parse(raw);
+    assert.ok(Array.isArray(rows));
+    for (const r of rows) {
+      assert.ok(Number.isInteger(r[1]) && r[1] <= 999999, 'dx clamped finite int: ' + JSON.stringify(r));
+      assert.ok(Number.isInteger(r[2]) && r[2] >= 0, 'dy finite int: ' + JSON.stringify(r));
+    }
+  }
+});
+
+test('m1253 r1-p2-5 rects: non-finite coords finite-guard to ints; per-dimension client fallback preserves valid dim', () => {
+  const infEl = makeEl({
+    id: 'inf', tagName: 'BUTTON',
+    rect: { x: Infinity, y: 1, left: Infinity, top: 1, right: Infinity, bottom: 11, width: Infinity, height: 10 },
+    clientWidth: 10, clientHeight: 10,
+  });
+  infEl.__computedDisplay = 'block';
+  const nanEl = makeEl({
+    id: 'nan', tagName: 'BUTTON',
+    rect: { x: NaN, y: NaN, left: NaN, top: NaN, right: NaN, bottom: NaN, width: NaN, height: NaN },
+    clientWidth: 7, clientHeight: 8,
+  });
+  const mixedEl = makeEl({
+    id: 'mixed', tagName: 'BUTTON',
+    rect: { x: 5, y: 5, left: 5, top: 5, right: 305, bottom: 5, width: 300, height: 0 },
+    clientWidth: 0, clientHeight: 44,
+  });
+  const doc = makeDoc({ bySelector: new Map([['#inf', infEl], ['#nan', nanEl], ['#mixed', mixedEl]]) });
+  const world = makeWorld({ doc });
+  const raw = runExpr(world, buttonRectCheckExpr(['#inf', '#nan', '#mixed']));
+  assert.ok(!raw.includes('null'), 'no JSON null coords allowed: ' + raw);
+  const out = JSON.parse(raw);
+  for (const row of out.b) {
+    for (let i = 0; i < 4; i += 1) assert.ok(Number.isInteger(row[i]), 'coord must be finite int: ' + JSON.stringify(row));
+  }
+  // Infinity-safe: x/w fall back through fi()->0 then clientWidth per-dim.
+  assert.deepEqual(out.b[0].slice(0, 4), [0, 1, 10, 10]);
+  // NaN rect: all four dims degrade via fi()->0 then client sizes per-dim.
+  assert.deepEqual(out.b[1].slice(0, 4), [0, 0, 7, 8]);
+  // Rect 300x0 with client 0x44: valid width 300 preserved, height from client.
+  assert.deepEqual(out.b[2].slice(0, 4), [5, 5, 300, 44]);
 });
