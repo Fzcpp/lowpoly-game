@@ -1174,39 +1174,19 @@ function matchMediaGroupCompute(group, vp) {
  * @param {*} pseudoStates
  * @returns {string}
  */
-// M1046: sources whose contents cannot be enumerated into the contextKey
-// fingerprint (function / WeakMap) are keyed by identity alone, so an in-place
-// mutation of the underlying state (e.g. `node._pseudo` behind a stable
-// doc-sync `pseudoStatesOf` function) leaves the contextKey unchanged while
-// selector matches change. `_prepareContext` detects the effective-state
-// drift for those sources via `pseudoEpochToken` and folds a monotonic
-// pseudoStateEpoch into the fingerprint, so cached entries are never reused
-// across a hover/active/focus transition. Enumerable sources (Set / Array /
-// Map / plain object / string) already encode their contents here and keep
-// the epoch out, preserving their exact memo-hit behavior.
-function pseudoUsesEpoch(pseudoStates) {
+// M1046: sources whose full per-node contents cannot be enumerated into the
+// contextKey fingerprint (function / WeakMap, plus Map / per-node plain object
+// where a first-time entry for an absent node leaves no fingerprint trace).
+// These rely on per-entry pseudoKey + depPseudoKey checks (and support explicit
+// invalidatePseudoState); globally-enumerable sources (Set / Array / string /
+// boolean-only object) are fully encoded by pseudoFingerprint into contextKey.
+function pseudoUsesOpaqueIdentity(pseudoStates) {
   return typeof pseudoStates === 'function'
     || (typeof WeakMap !== 'undefined' && pseudoStates instanceof WeakMap)
-    // M1046: Map / plain-object per-node sources enumerate only their own
-    // keys — nodes absent from the map resolve to no states without leaving
-    // a fingerprint trace, so a first-time entry for a previously-absent
-    // node (the common hover-enter mutation) is invisible to the key and
-    // dependents keep stale records. They get the epoch probe/drift path
-    // too; the content fingerprint stays in the key, so memo hits are exact.
     || pseudoStates instanceof Map
     || (pseudoStates !== null && typeof pseudoStates === 'object'
       && !(pseudoStates instanceof Set) && !Array.isArray(pseudoStates)
       && !(typeof WeakMap !== 'undefined' && pseudoStates instanceof WeakMap));
-}
-
-function pseudoStateEpochFor(resolver, pseudoStates) {
-  if (!pseudoUsesEpoch(pseudoStates)) return 0;
-  if (resolver._pseudoEpochSource !== pseudoStates) {
-    resolver._pseudoEpochSource = pseudoStates;
-    resolver._pseudoEpoch = 0;
-    resolver._pseudoEpochToken = null;
-  }
-  return resolver._pseudoEpoch;
 }
 
 function pseudoFingerprint(pseudoStates) {
@@ -3601,7 +3581,7 @@ function nodePseudoKeyFast(pseudoStates, node, ctx) {
   return key;
 }
 
-function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudoElement = null) {
+function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudoElement = null, depPseudoKey = '') {
   if (resolver._computeSpy) resolver._computeSpy(node, pseudoElement);
   const viewport = ctx.viewport;
   const table = resolver._tables;
@@ -4211,6 +4191,7 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
     record: rec,
     contextKey: ctx.contextKey,
     pseudoKey,
+    depPseudoKey,
     pseudoElement: pseudoElement || null,
     parentFingerprint: parentEntry ? parentEntry.inheritedFingerprint : '',
     dirty: false,
@@ -4407,56 +4388,298 @@ function needsDescendantSnapshot(rules, pseudoRules) {
   return scan(rules) || scan(pseudoRules);
 }
 
-// M1046: does any rule (element or pseudo-element) match on dynamic
-// pseudo-class state? Covers direct state pseudos plus state pseudos nested
-// inside `:is()`/`:not()`/`:where()` selector lists, `:has()` relatives and
-// `:nth-*-of S` filters — every place `matchSelector` can consult
-// `resolvePseudoStates`. When false, function/WeakMap sources cannot affect
-// matching and the epoch machinery stays completely inert.
+// M1046: dynamic pseudo-class state dependency plan. Each cached entry stores
+// `depPseudoKey`, a compact fingerprint of the effective states of ONLY the
+// relative nodes whose state its selector rules can read (ancestors, siblings,
+// descendants / following-sibling subtrees for :has(), :nth-*-of S siblings).
+// A cache hit requires both pseudoKey (own states) and depPseudoKey (relative
+// states) to match live resolution, so in-place state changes behind a stable
+// function / WeakMap / Map identity are caught locally in O(dependencies)
+// without probing _cache or invalidating unrelated entries or contextKey.
 const STATE_DYNAMIC_PSEUDOS = new Set(['hover', 'active', 'focus', 'focus-visible', 'focus-within']);
 
-function simplesHaveStatePseudo(simples) {
-  if (!Array.isArray(simples)) return false;
+const PDP_SELF = 1;
+const PDP_ANC = 2;
+const PDP_PREV1 = 4;
+const PDP_PREV = 8;
+const PDP_ANC_SIB = 16;
+const PDP_DESC = 32;
+const PDP_NSIB_SUB = 64;
+const PDP_SIB_SUB = 128;
+const PDP_ANCEST_REL = 256;
+
+const PDP_REL_ALL = PDP_SELF | PDP_ANC | PDP_PREV1 | PDP_PREV | PDP_ANC_SIB | PDP_DESC | PDP_NSIB_SUB | PDP_SIB_SUB | PDP_ANCEST_REL;
+
+function parentImg(rel) {
+  let m = 0;
+  if (rel & PDP_ANCEST_REL) return PDP_ANCEST_REL;
+  if (rel & (PDP_SELF | PDP_ANC | PDP_PREV1 | PDP_PREV | PDP_ANC_SIB)) m |= PDP_ANC;
+  if (rel & PDP_DESC) m |= PDP_SELF | PDP_DESC;
+  if (rel & PDP_NSIB_SUB) m |= PDP_ANC | PDP_NSIB_SUB;
+  if (rel & PDP_SIB_SUB) m |= PDP_ANC | PDP_SIB_SUB;
+  return m;
+}
+
+function ancsImg(rel) {
+  let cur = parentImg(rel);
+  for (let i = 0; i < 8; i++) {
+    const next = cur | parentImg(cur);
+    if (next === cur) return cur;
+    cur = next;
+  }
+  return cur;
+}
+
+function prev1Img(rel) {
+  let m = 0;
+  if (rel & PDP_ANCEST_REL) return PDP_ANCEST_REL;
+  if (rel & PDP_SELF) m |= PDP_PREV1;
+  if (rel & (PDP_PREV1 | PDP_PREV)) m |= PDP_PREV;
+  if (rel & (PDP_ANC | PDP_ANC_SIB)) m |= PDP_ANC_SIB;
+  if (rel & PDP_DESC) m |= PDP_DESC;
+  if (rel & PDP_NSIB_SUB) m |= PDP_NSIB_SUB;
+  if (rel & PDP_SIB_SUB) m |= PDP_PREV | PDP_SIB_SUB;
+  return m;
+}
+
+function prevAllImg(rel) {
+  let m = 0;
+  if (rel & PDP_ANCEST_REL) return PDP_ANCEST_REL;
+  if (rel & (PDP_SELF | PDP_PREV1 | PDP_PREV)) m |= PDP_PREV;
+  if (rel & (PDP_ANC | PDP_ANC_SIB)) m |= PDP_ANC_SIB;
+  if (rel & PDP_DESC) m |= PDP_DESC;
+  if (rel & (PDP_NSIB_SUB | PDP_SIB_SUB)) m |= PDP_PREV | (rel & PDP_NSIB_SUB) | PDP_SIB_SUB;
+  return m;
+}
+
+function backRelForDep(comb, rel) {
+  if (comb === '>') return parentImg(rel);
+  if (comb === ' ') return ancsImg(rel);
+  if (comb === '+') return prev1Img(rel);
+  if (comb === '~') return prevAllImg(rel);
+  return PDP_REL_ALL;
+}
+
+function complexStatePseudoMask(cx, rel, depth = 0) {
+  if (!cx || typeof cx !== 'object' || depth > 64) return 0;
+  if (Array.isArray(cx.selectors) && !Array.isArray(cx.parts) && !Array.isArray(cx.simples)) {
+    let m = 0;
+    for (const inner of cx.selectors) m |= complexStatePseudoMask(inner, rel, depth + 1);
+    return m;
+  }
+  if (Array.isArray(cx.simples) && !Array.isArray(cx.parts)) {
+    return simplesStatePseudoMask(cx.simples, rel, depth + 1);
+  }
+  if (!Array.isArray(cx.parts) || cx.parts.length === 0) return 0;
+  const parts = cx.parts;
+  const combs = Array.isArray(cx.combinators) ? cx.combinators : [];
+  let m = 0;
+  let curRel = rel;
+  for (let j = parts.length - 1; j >= 0; j--) {
+    if (j < parts.length - 1) curRel = backRelForDep(combs[j], curRel);
+    m |= simplesStatePseudoMask(parts[j] && parts[j].simples, curRel, depth + 1);
+  }
+  return m;
+}
+
+function simplesStatePseudoMask(simples, rel, depth = 0) {
+  if (!Array.isArray(simples) || depth > 64) return 0;
+  let m = 0;
   for (const s of simples) {
-    if (!s || typeof s !== 'object') continue;
-    if (s.kind === 'pseudo' && STATE_DYNAMIC_PSEUDOS.has(s.name)) return true;
-    if (Array.isArray(s.selectors)) {
-      for (const inner of s.selectors) if (inner && simplesHaveStatePseudo(inner.simples)) return true;
+    if (!s || typeof s !== 'object' || s.kind !== 'pseudo') continue;
+    const name = s.name;
+    if (STATE_DYNAMIC_PSEUDOS.has(name)) {
+      m |= rel;
+      continue;
+    }
+    if (name === 'is' || name === 'where' || name === 'not') {
+      if (Array.isArray(s.selectors)) {
+        for (const inner of s.selectors) m |= complexStatePseudoMask(inner, rel, depth + 1);
+      }
+    } else if (name === 'has') {
+      const relList = Array.isArray(s.relatives) && s.relatives.length > 0
+        ? s.relatives.map((r) => ({ anchor: (r && r.anchor) || ' ', selector: r && r.selector }))
+        : (Array.isArray(s.selectors) ? s.selectors.map((sel) => ({ anchor: ' ', selector: sel })) : []);
+      for (const { anchor, selector } of relList) {
+        if (!selector) continue;
+        const candRel = (anchor === '+' || anchor === '~') ? PDP_NSIB_SUB : PDP_DESC;
+        const innerMask = complexStatePseudoMask(selector, candRel, depth + 1);
+        if (rel & PDP_SELF) m |= innerMask;
+        if (rel & ~PDP_SELF) m |= PDP_ANCEST_REL;
+      }
     }
     if (Array.isArray(s.of)) {
       for (const inner of s.of) {
-        if (inner && Array.isArray(inner.parts)) {
-          for (const p of inner.parts) if (simplesHaveStatePseudo(p && p.simples)) return true;
-        }
-      }
-    }
-    if (s.kind === 'pseudo' && s.name === 'has' && s.relative && s.relative.selector) {
-      const rel = s.relative.selector;
-      const relParts = rel.kind === 'compound' ? [rel] : rel.parts;
-      if (Array.isArray(relParts)) {
-        for (const p of relParts) if (simplesHaveStatePseudo(p && p.simples)) return true;
+        // `of S` filters among the candidate's siblings, and S itself is a
+        // full complex selector whose left-hand parts can reach ancestors,
+        // ancestor siblings, preceding siblings and their subtrees relative
+        // to the target. The candidate may sit at any `rel` offset from the
+        // target, so any state pseudo inside S widens the dependency set to
+        // every relative class rather than guessing the candidate's offset.
+        const im = complexStatePseudoMask(inner, PDP_SELF, depth + 1);
+        if (im) m |= PDP_REL_ALL;
       }
     }
   }
-  return false;
+  return m;
 }
-
 function rulesHaveStatePseudo(rules, pseudoRules) {
   const scan = (list) => {
     if (!Array.isArray(list)) return false;
     for (const r of list) {
       const sels = r && r.ast && Array.isArray(r.ast.selectors) ? r.ast.selectors : null;
       if (!sels) continue;
-      for (const cx of sels) {
-        if (!cx || !Array.isArray(cx.parts)) continue;
-        for (const part of cx.parts) if (simplesHaveStatePseudo(part && part.simples)) return true;
-      }
+      for (const cx of sels) if (complexStatePseudoMask(cx, PDP_SELF, 0) !== 0) return true;
     }
     return false;
   };
   return scan(rules) || scan(pseudoRules);
 }
 
+// pseudoElement === undefined -> union of element rules only (pseudo-element
+// rules live in _pseudoRules and are keyed separately by pseudoElement).
+function pseudoDepPlanMask(rules, pseudoRules, pseudoElement) {
+  const wanted = pseudoElement || '';
+  const list = wanted === '' ? rules : pseudoRules;
+  let mask = 0;
+  if (!Array.isArray(list)) return 0;
+  for (const r of list) {
+    if (wanted !== '' && r.pseudoElement !== wanted) continue;
+    const sels = r && r.ast && Array.isArray(r.ast.selectors) ? r.ast.selectors : null;
+    if (!sels) continue;
+    for (const cx of sels) {
+      if (!cx) continue;
+      mask |= complexStatePseudoMask(cx, PDP_SELF, 0);
+    }
+  }
+  return mask & ~PDP_SELF;
+}
+
+function depDescendantsInto(root, out, seen) {
+  const stack = [];
+  const pushKids = (host) => {
+    const kids = kidListOf(host);
+    if (!kids) return;
+    const len = Math.min(kids.length, 1000000);
+    for (let i = len - 1; i >= 0; i--) stack.push(kids[i]);
+  };
+  pushKids(root);
+  while (stack.length > 0 && out.length < 100000) {
+    const cur = stack.pop();
+    if (!cur || typeof cur !== 'object' || seen.has(cur)) continue;
+    seen.add(cur);
+    if (!isElementNode(cur)) {
+      pushKids(cur);
+      continue;
+    }
+    out.push(cur);
+    pushKids(cur);
+  }
+}
+
+function pushDepNode(n, out, seen) {
+  if (n && !seen.has(n)) {
+    seen.add(n);
+    out.push(n);
+  }
+}
+
+function relativePseudoNodesInto(node, mask, out, seen) {
+  if (mask & PDP_SELF) pushDepNode(node, out, seen);
+  if (mask & PDP_ANC) {
+    let cur = node ? node.parentNode : null;
+    let guard = 0;
+    while (isElementNode(cur) && guard < 100000) {
+      pushDepNode(cur, out, seen);
+      cur = cur.parentNode;
+      guard += 1;
+    }
+  }
+  if (mask & (PDP_PREV1 | PDP_PREV)) {
+    const p = node ? node.parentNode : null;
+    const kids = p && typeof p === 'object' ? kidListOf(p) : null;
+    if (kids) {
+      const rev = [];
+      const len = Math.min(kids.length, 1000000);
+      for (let i = 0; i < len; i++) if (isElementNode(kids[i])) rev.push(kids[i]);
+      const pos = rev.indexOf(node);
+      if (pos >= 0) {
+        if (mask & PDP_PREV1) pushDepNode(rev[pos - 1], out, seen);
+        if (mask & PDP_PREV) for (let i = 0; i < pos; i++) pushDepNode(rev[i], out, seen);
+      }
+    }
+  }
+  if (mask & PDP_ANC_SIB) {
+    let a = node ? node.parentNode : null;
+    let guard = 0;
+    while (isElementNode(a) && guard < 100000) {
+      const p = a.parentNode;
+      const kids = p && typeof p === 'object' ? kidListOf(p) : null;
+      if (kids) {
+        const len = Math.min(kids.length, 1000000);
+        for (let i = 0; i < len; i++) if (isElementNode(kids[i])) pushDepNode(kids[i], out, seen);
+      }
+      a = a.parentNode;
+      guard += 1;
+    }
+  }
+  if (mask & PDP_DESC) depDescendantsInto(node, out, seen);
+  if (mask & (PDP_NSIB_SUB | PDP_SIB_SUB)) {
+    const after = captureSiblingFingerprint(node, true) || [];
+    const sibs = (mask & PDP_SIB_SUB)
+      ? (captureSiblingFingerprint(node, false) || []).concat(after)
+      : after;
+    for (let i = 0; i < sibs.length; i++) {
+      pushDepNode(sibs[i], out, seen);
+      depDescendantsInto(sibs[i], out, seen);
+    }
+  }
+  if (mask & PDP_ANCEST_REL) {
+    // Ancestor-relative (and `:has()` from an ancestor anchor, plus `of S`
+    // candidates reached from an ancestor) dependencies reach the whole
+    // ancestor chain and, at each ancestor, EVERY child subtree — not only
+    // following siblings: a `:has()` on an ancestor can read the target's
+    // own ancestor-sibling subtrees (e.g. `.row:not(:has(.inner:hover))`
+    // where the hovered `.inner` sits under a sibling of an ancestor, or
+    // under an ancestor's preceding sibling). State pseudos are cheap to
+    // fingerprint, so collect the full ancestor+subtree closure.
+    pushDepNode(node, out, seen);
+    depDescendantsInto(node, out, seen);
+    let a = node ? node.parentNode : null;
+    let guard = 0;
+    while (a && typeof a === 'object' && guard < 100000) {
+      pushDepNode(a, out, seen);
+      depDescendantsInto(a, out, seen);
+      const p = a.parentNode;
+      const kids = p && typeof p === 'object' ? kidListOf(p) : null;
+      if (kids) {
+        const len = Math.min(kids.length, 1000000);
+        for (let i = 0; i < len; i++) {
+          if (isElementNode(kids[i])) {
+            pushDepNode(kids[i], out, seen);
+            depDescendantsInto(kids[i], out, seen);
+          }
+        }
+      }
+      a = a.parentNode && typeof a.parentNode === 'object' ? a.parentNode : null;
+      guard += 1;
+    }
+  }
+}
+function computeDepPseudoKey(node, mask, pseudoStates, ctx) {
+  if (!mask || pseudoStates === undefined || pseudoStates === null) return '';
+  const nodes = [];
+  const seen = new Set([node]);
+  try {
+    relativePseudoNodesInto(node, mask, nodes, seen);
+  } catch {
+    return null;
+  }
+  if (nodes.length === 0) return '';
+  const parts = new Array(nodes.length);
+  for (let i = 0; i < nodes.length; i++) parts[i] = nodePseudoKeyFast(pseudoStates, nodes[i], ctx);
+  return parts.join('');
+}
 export class StyleResolver {
   constructor(options = {}) {
     this._defaultFontSize = typeof options.defaultFontSize === 'number' && options.defaultFontSize > 0 ? options.defaultFontSize : 16;
@@ -4477,10 +4700,11 @@ export class StyleResolver {
     this._contextMemo = new Map();
     this._preparedMemo = new WeakMap();
     this._negPseudoMemo = new Map();
-    this._pseudoEpochSource = null;
     this._pseudoEpoch = 0;
-    this._pseudoEpochToken = null;
+    this._lastOpaquePseudoSource = null;
     this._pseudoHasStatefulRules = false;
+    this._elemPseudoDepMask = 0;
+    this._pseudoElemDepMasks = new Map();
     this._needSiblingSnap = false;
     this._needDescSnap = false;
     this._needEmptySnap = false;
@@ -4592,6 +4816,13 @@ export class StyleResolver {
     this._needDescSnap = needsDescendantSnapshot(parsed, pseudoParsed);
     this._needEmptySnap = needsEmptySnapshot(parsed, pseudoParsed);
     this._pseudoHasStatefulRules = rulesHaveStatePseudo(parsed, pseudoParsed);
+    this._elemPseudoDepMask = pseudoDepPlanMask(parsed, pseudoParsed, "");
+    this._pseudoElemDepMasks = new Map();
+    for (const pr of pseudoParsed) {
+      const pe = pr.pseudoElement;
+      if (!pe || this._pseudoElemDepMasks.has(pe)) continue;
+      this._pseudoElemDepMasks.set(pe, pseudoDepPlanMask(parsed, pseudoParsed, pe));
+    }
     this._cache.clear();
     this._pseudoCache.clear();
     this._tables = createSideTables();
@@ -5081,31 +5312,21 @@ export class StyleResolver {
 
   /**
    * M1046: explicitly notify the resolver that dynamic pseudo-class state
-   * (hover / active / focus / focus-visible / focus-within) changed in place
-   * behind a stable `pseudoStates` function/WeakMap source. Bumps the
-   * monotonic pseudoStateEpoch folded into the cache contextKey (so every
-   * cached entry — including elements whose match depends on an ancestor's,
-   * a sibling's or a `:has()` descendant's state — is re-resolved) and clears
-   * the prepared-context memo for that source. No-op for sources whose
-   * contents are already fingerprinted into the contextKey. Returns the new
-   * epoch. State setters that cannot reach the resolver (vnode `_pseudo`
-   * writes) do not need to call this: `_prepareContext` also detects the
-   * drift from the resolved states themselves on the next resolve.
-   * @param {*} [pseudoStates] the stable source to invalidate (defaults to the tracked source)
+   * changed in place behind an opaque source (function / WeakMap / per-node
+   * Map / object). Advances a monotonic pseudo-state epoch folded into each
+   * entry's dependency key so the next resolve recomputes affected entries
+   * and ignores stale negative pseudo memo entries. Globally fingerprinted
+   * sources (Set / Array / boolean-only object) are already covered by
+   * contextKey and return 0 unchanged.
+   * @param {*} [pseudoStates]
    * @returns {number} the current pseudoStateEpoch
    */
   invalidatePseudoState(pseudoStates) {
-    const source = pseudoStates !== undefined ? pseudoStates : this._pseudoEpochSource;
-    if (source === null || source === undefined || !pseudoUsesEpoch(source)) {
-      return pseudoStateEpochFor(this, source);
-    }
-    if (this._pseudoEpochSource !== source) {
-      this._pseudoEpochSource = source;
-      this._pseudoEpoch = 0;
-      this._pseudoEpochToken = null;
-    }
+    const source = pseudoStates !== undefined ? pseudoStates : this._lastOpaquePseudoSource;
+    if (source === null || source === undefined || !pseudoUsesOpaqueIdentity(source)) return 0;
+    this._lastOpaquePseudoSource = source;
     this._pseudoEpoch += 1;
-    this._pseudoEpochToken = '\u0001epoched';
+    this._negPseudoMemo.clear();
     return this._pseudoEpoch;
   }
 
@@ -5134,7 +5355,6 @@ export class StyleResolver {
       ruleMediaMemo: this._ruleMediaMemo,
       mediaObjMemo: this._mediaObjMemo,
       pseudoKeyMap: null,
-      states: null,
     };
   }
 
@@ -5159,9 +5379,6 @@ export class StyleResolver {
     ctx.ruleMediaMemo = this._ruleMediaMemo;
     ctx.mediaObjMemo = this._mediaObjMemo;
     if (ctx.pseudoKeyMap) ctx.pseudoKeyMap.clear();
-    // M1046: per-query epoch observation state (allocated only for
-    // function/WeakMap sources that can drift behind a stable identity).
-    ctx.states = pseudoUsesEpoch(ctx.pseudoStates) ? new Map() : null;
     this._queryCtxBusy = true;
     return { ctx, pooled: true };
   }
@@ -5171,15 +5388,13 @@ export class StyleResolver {
       this._queryCtxBusy = false;
       ctx.pseudoStates = null;
       if (ctx.pseudoKeyMap) ctx.pseudoKeyMap.clear();
-      this._registerPseudoEpochState(ctx);
-      ctx.states = null;
     }
   }
 
-  _computeEntryMemoized(node, parentEntry, ctx, pseudoKey, pseudoElement = null, knownSnap) {
+  _computeEntryMemoized(node, parentEntry, ctx, pseudoKey, pseudoElement = null, knownSnap, depPseudoKey = '') {
     const pseudoTag = pseudoElement || '';
     const parentFp = parentEntry ? parentEntry.inheritedFingerprint : '';
-    const stateKey = `${ctx.contextKey}|${pseudoKey}|${parentFp}`;
+    const stateKey = `${ctx.contextKey}|${pseudoKey}|${depPseudoKey}|${parentFp}`;
     const snap = knownSnap !== undefined ? knownSnap : captureNodeInputs(node, this._needSiblingSnap, this._needDescSnap, this._needEmptySnap);
     const childrenRef = Array.isArray(node.childNodes) ? node.childNodes : (isArrayLikeKids(node.children) ? node.children : null);
 
@@ -5200,7 +5415,7 @@ export class StyleResolver {
       }
     }
 
-    const entry = computeElementEntry(this, node, parentEntry, ctx, pseudoKey, pseudoElement);
+    const entry = computeElementEntry(this, node, parentEntry, ctx, pseudoKey, pseudoElement, depPseudoKey);
     entry.inputSnap = snap;
     entry.childrenRef = childrenRef;
 
@@ -5222,87 +5437,15 @@ export class StyleResolver {
     return entry;
   }
 
-  // M1046: snapshot the effective pseudo states of every cached entry as the
-  // epoch baseline token (the per-entry `pseudoKey` strings, in cache order).
-  // `_prepareContext` re-resolves the same nodes through the source on the
-  // next pass; any difference proves an in-place transition behind a stable
-  // function/WeakMap identity, so the epoch bumps before matching starts and
-  // dependents (descendant / sibling / `:has()` matches, pseudo-elements,
-  // negative pseudo memo) all miss the cache together. Baseline building is
-  // free (reads stored strings); probing costs one source call per cached
-  // node and only runs for epoch sources with stateful rules.
-  _registerPseudoEpochState() {
-    const source = this._pseudoEpochSource;
-    if (source === null || source === undefined || !pseudoUsesEpoch(source)) return;
-    if (this._pseudoHasStatefulRules === false) return;
-    const token = this._epochTokenForCache();
-    if (token !== null) this._pseudoEpochToken = token;
-  }
-
-  // Deterministic baseline token over the CURRENT cache: one part per cached
-  // node, in cache insertion order, each `nodeId:pseudoKey` (nodeId keeps a
-  // subtree reorder from masquerading as a state transition; a missing
-  // nodeId falls back to positional order). `_probePseudoEpoch` builds the
-  // identical shape from live resolutions, so any drift — value change,
-  // nodes entering/leaving the cache — is detected exactly.
-  _epochTokenForCache() {
-    const parts = [];
-    try {
-      for (const [node, entry] of this._cache.entries()) {
-        const id = node && node.nodeId !== undefined && node.nodeId !== null ? String(node.nodeId) : '?';
-        parts.push(`${id}:${entry && typeof entry.pseudoKey === 'string' ? entry.pseudoKey : ''}`);
-      }
-    } catch {
-      return null;
-    }
-    return parts.join('\u0001');
-  }
-
-  // M1046 pre-pass probe: compare the current effective states of cached
-  // nodes against the baseline token. Returns the epoch to fold into the
-  // contextKey (0 keeps the pre-M1046 key byte-for-byte).
-  _probePseudoEpoch(pseudoStates) {
-    if (!pseudoUsesEpoch(pseudoStates)) return 0;
-    if (this._pseudoHasStatefulRules === false) return 0;
-    if (this._pseudoEpochSource !== pseudoStates) {
-      this._pseudoEpochSource = pseudoStates;
-      this._pseudoEpoch = 0;
-      this._pseudoEpochToken = null;
-    }
-    if (this._cache.size === 0) return this._pseudoEpoch;
-    const parts = [];
-    try {
-      for (const node of this._cache.keys()) {
-        const id = node && node.nodeId !== undefined && node.nodeId !== null ? String(node.nodeId) : '?';
-        parts.push(`${id}:${resolvePseudoStates(pseudoStates, node).join(' ')}`);
-      }
-    } catch {
-      return this._pseudoEpoch;
-    }
-    const probe = parts.join('\u0001');
-    if (this._pseudoEpochToken === null) {
-      this._pseudoEpochToken = probe;
-    } else if (this._pseudoEpochToken !== probe) {
-      this._pseudoEpoch += 1;
-      this._pseudoEpochToken = probe;
-      // The prepared memo keys candidates by viewport object + source
-      // identity; drop this source's candidates so no stale contextKey is
-      // handed back (the epoch-suffix guard in `_prepareContext` is the
-      // belt-and-suspenders check).
-      this._preparedMemo = new WeakMap();
-    }
-    return this._pseudoEpoch;
-  }
-
-  // M1046 helper: the pseudo fingerprint segment is the text after the last
-  // `|` that is not part of the `|epN` epoch suffix. Parsing from the right
-  // keeps this robust for global fingerprints containing spaces (`g:hover
-  // focus`) — the segment may itself contain `|` only via the epoch suffix.
-  _fingerprintSegment(contextKey) {
-    if (typeof contextKey !== 'string') return null;
-    let ck = contextKey.replace(/\|ep\d+$/, '');
-    const idx = ck.lastIndexOf('|');
-    return idx >= 0 ? ck.slice(idx + 1) : ck;
+  _depPseudoKey(node, pseudoElement, ctx) {
+    if (!pseudoUsesOpaqueIdentity(ctx.pseudoStates)) return '';
+    const mask = pseudoElement
+      ? (this._pseudoElemDepMasks.get(pseudoElement) || 0)
+      : this._elemPseudoDepMask;
+    const base = computeDepPseudoKey(node, mask, ctx.pseudoStates, ctx);
+    if (base === null) return null;
+    const ep = this._pseudoEpoch;
+    return ep > 0 ? `ep${ep}:${base}` : base;
   }
 
   _prepareContext(options) {
@@ -5314,40 +5457,23 @@ export class StyleResolver {
     const vpObj = opts.viewport;
     const pseudoStates = opts.pseudoStates !== undefined ? opts.pseudoStates : null;
     const canMemoVp = vpObj !== null && typeof vpObj === 'object';
+    if (pseudoUsesOpaqueIdentity(pseudoStates)) this._lastOpaquePseudoSource = pseudoStates;
 
-    // M1046: probe BEFORE the prepared memo, which otherwise hands back the
-    // pre-transition contextKey for a stable (viewport, source) pair without
-    // ever reaching the fingerprint computation. The probe bumps the epoch
-    // on drift and clears `_preparedMemo`, so a memoized candidate can only
-    // be returned when the effective states are unchanged.
-    const pseudoEpoch = this._probePseudoEpoch(pseudoStates);
     const vpEntries = canMemoVp ? this._preparedMemo.get(vpObj) : undefined;
     if (vpEntries) {
       for (let i = 0; i < vpEntries.length; i++) {
         const cand = vpEntries[i];
-        // M1046: belt-and-suspenders — a candidate is stale when its
-        // contextKey carries a different epoch suffix than the probe just
-        // computed, OR when the enumerable fingerprint recomputed now
-        // differs from the candidate's trailing fingerprint segment (the
-        // prepared memo keys by source identity, so an in-place mutation of
-        // a global Set/Array/boolean-object source would otherwise hand
-        // back the pre-transition key). The fingerprint is cheap and only
-        // recomputed for candidates that pass the identity check.
-        const candCk = cand.prepared && typeof cand.prepared.contextKey === 'string'
-          ? cand.prepared.contextKey : '';
-        const epochStale = pseudoUsesEpoch(pseudoStates)
-          && (((candCk.match(/\|ep(\d+)$/) || [])[1] | 0) !== pseudoEpoch);
-        const fpStale = !epochStale && cand.envRef === envRef && cand.mediaRef === mediaRef
-          && cand.pseudoStates === pseudoStates
-          && (pseudoFingerprint(pseudoStates) !== this._fingerprintSegment(candCk));
-        if (!epochStale && !fpStale && cand.envRef === envRef && cand.mediaRef === mediaRef && cand.pseudoStates === pseudoStates) {
-          const vpNow = normalizeViewport(vpObj, { env: envRef, media: mediaRef });
-          if (vpNow === cand.rawViewport) {
-            if (this._lastContextKey !== null && this._lastContextKey !== cand.contextKey) {
-              this._bumpGeneration();
+        if (cand.envRef === envRef && cand.mediaRef === mediaRef && cand.pseudoStates === pseudoStates) {
+          const fp = pseudoFingerprint(pseudoStates);
+          if (fp === cand.pseudoFp) {
+            const vpNow = normalizeViewport(vpObj, { env: envRef, media: mediaRef });
+            if (vpNow === cand.rawViewport) {
+              if (this._lastContextKey !== null && this._lastContextKey !== cand.contextKey) {
+                this._bumpGeneration();
+              }
+              this._lastContextKey = cand.contextKey;
+              return cand.prepared;
             }
-            this._lastContextKey = cand.contextKey;
-            return cand.prepared;
           }
           break;
         }
@@ -5357,13 +5483,8 @@ export class StyleResolver {
     const viewport = normalizeViewport(vpObj, { env: envRef, media: mediaRef });
     const sa = viewport.safeAreaInsets;
     const aspectKey = viewport.aspectRatio === null ? 'null' : String(viewport.aspectRatio);
-    // M1046: fold the monotonic pseudoStateEpoch in for function/WeakMap
-    // sources (identity-keyed fingerprints) that back stateful rules, so an
-    // in-place hover/active/focus transition changes the contextKey and no
-    // stale entry survives it. `_registerPseudoEpochState` bumps the epoch
-    // when it observes the drift during a pass; the `_statefulRules` flag
-    // keeps non-stateful stylesheets on the exact pre-M1046 key.
-    const contextKey = `${viewport.width}x${viewport.height}|${sa.top},${sa.right},${sa.bottom},${sa.left}|${viewport.prefersReducedMotion}|${viewport.pointer}|${viewport.hover}|${viewport.anyPointer}|${viewport.anyHover}|${aspectKey}|${this._defaultFontSize}|${pseudoFingerprint(pseudoStates)}${pseudoEpoch ? `|ep${pseudoEpoch}` : ''}`;
+    const fp = pseudoFingerprint(pseudoStates);
+    const contextKey = `${viewport.width}x${viewport.height}|${sa.top},${sa.right},${sa.bottom},${sa.left}|${viewport.prefersReducedMotion}|${viewport.pointer}|${viewport.hover}|${viewport.anyPointer}|${viewport.anyHover}|${aspectKey}|${this._defaultFontSize}|${fp}`;
     if (this._lastContextKey !== null && this._lastContextKey !== contextKey) {
       this._bumpGeneration();
     }
@@ -5378,18 +5499,18 @@ export class StyleResolver {
       if (this._contextMemo.size >= 128) this._contextMemo.clear();
       this._contextMemo.set(contextKey, { viewport, vpMediaKey });
     }
-    if (canMemoVp) this._storePreparedMemo(vpObj, envRef, mediaRef, pseudoStates, viewport, contextKey, prepared);
+    if (canMemoVp) this._storePreparedMemo(vpObj, envRef, mediaRef, pseudoStates, viewport, contextKey, fp, prepared);
     return prepared;
   }
 
-  _storePreparedMemo(vpObj, envRef, mediaRef, pseudoStates, rawViewport, contextKey, prepared) {
+  _storePreparedMemo(vpObj, envRef, mediaRef, pseudoStates, rawViewport, contextKey, pseudoFp, prepared) {
     let list = this._preparedMemo.get(vpObj);
     if (!list) {
       list = [];
       this._preparedMemo.set(vpObj, list);
     }
     if (list.length >= 8) list.shift();
-    list.push({ envRef, mediaRef, pseudoStates, rawViewport, contextKey, prepared });
+    list.push({ envRef, mediaRef, pseudoStates, pseudoFp, rawViewport, contextKey, prepared });
   }
 
   _resolveEntryWithOptions(node, options) {
@@ -5404,16 +5525,17 @@ export class StyleResolver {
   }
 
   _resolveElementInternal(node, parentEntry, ctx) {
+    const pseudoKey = nodePseudoKeyFast(ctx.pseudoStates, node, ctx);
     const cached = this._cache.get(node);
     if (
       cached
       && !cached.dirty
       && cached.contextKey === ctx.contextKey
+      && cached.pseudoKey === pseudoKey
       && cached.parentFingerprint === (parentEntry ? parentEntry.inheritedFingerprint : '')
     ) {
-      const pseudoKey = nodePseudoKeyFast(ctx.pseudoStates, node, ctx);
-      this._notePseudoState(ctx, node, pseudoKey);
-      if (cached.pseudoKey === pseudoKey) {
+      const depPseudoKey = this._elemPseudoDepMask ? this._depPseudoKey(node, null, ctx) : cached.depPseudoKey;
+      if (depPseudoKey !== null && cached.depPseudoKey === depPseudoKey) {
         if (nodeMatchesInputs(node, cached.inputSnap)) {
           ctx.counters.cacheHits += 1;
           this.stats.cacheHitCount += 1;
@@ -5422,14 +5544,11 @@ export class StyleResolver {
           return cached;
         }
         this.invalidate(node);
-      } else {
-        this._bumpGeneration();
       }
     }
-    const pseudoKey = nodePseudoKeyFast(ctx.pseudoStates, node, ctx);
-    this._notePseudoState(ctx, node, pseudoKey);
+    const depPseudoKey = this._depPseudoKey(node, null, ctx);
     const snap = captureNodeInputs(node, this._needSiblingSnap, this._needDescSnap, this._needEmptySnap);
-    const entry = this._computeEntryMemoized(node, parentEntry, ctx, pseudoKey, null, snap);
+    const entry = this._computeEntryMemoized(node, parentEntry, ctx, pseudoKey, null, snap, depPseudoKey);
     this._cache.set(node, entry);
     ctx.styles.set(node, entry.record);
     if (ctx.visited) ctx.visited.add(node);
@@ -5437,19 +5556,6 @@ export class StyleResolver {
     this.stats.recomputedCount += 1;
     ctx.counters.recomputedNodes.push(node);
     return entry;
-  }
-
-  // M1046: record one node's effective pseudo states for the epoch token.
-  // The token is built from the same `pseudoKey` strings stored on entries
-  // (in resolve order), so `_registerPseudoEpochState` can prove in-place
-  // drift of a function/WeakMap source without re-calling it.
-  _notePseudoState(ctx, node, pseudoKey) {
-    if (!pseudoUsesEpoch(ctx.pseudoStates)) return;
-    if (this._pseudoHasStatefulRules === false) return;
-    const states = ctx.states;
-    if (!states || typeof states.has !== 'function') return;
-    if (!states.has(node)) states.set(node, { pseudoKey: pseudoKey === undefined || pseudoKey === null ? nodePseudoKeyFast(ctx.pseudoStates, node, ctx) : pseudoKey });
-    else if (pseudoKey !== undefined && pseudoKey !== null) states.get(node).pseudoKey = pseudoKey;
   }
 
   _walk(node, parentEntry, ctx) {
@@ -5493,16 +5599,10 @@ export class StyleResolver {
         visited: new Set(),
         mediaCache: this._mediaCache,
         ruleMediaMemo: this._ruleMediaMemo,
-      ruleMediaMemo: this._ruleMediaMemo,
         mediaObjMemo: this._mediaObjMemo,
         pseudoKeyMap: null,
-        states: null,
       };
-      // M1046: observe effective pseudo states during this pass so the next
-      // pass can detect an in-place transition behind a stable source.
-      if (pseudoUsesEpoch(ctx.pseudoStates)) ctx.states = new Map();
       if (root) this._walk(root, null, ctx);
-      this._registerPseudoEpochState(ctx);
       for (const node of Array.from(this._cache.keys())) {
         if (!ctx.visited.has(node)) this._cache.delete(node);
       }
@@ -5607,14 +5707,17 @@ export class StyleResolver {
       const elementEntry = this._resolveNodeEntry(node, ctx);
       if (!elementEntry) return null;
       const pseudoKey = nodePseudoKeyFast(ctx.pseudoStates, node, ctx);
+      const depPseudoKey = this._depPseudoKey(node, wanted, ctx);
       const parentFp = elementEntry.inheritedFingerprint;
       const byPseudoExisting = this._pseudoCache.get(node);
       const cached = byPseudoExisting ? byPseudoExisting.get(wanted) : null;
       if (
         cached
         && !cached.dirty
+        && depPseudoKey !== null
         && cached.contextKey === ctx.contextKey
         && cached.pseudoKey === pseudoKey
+        && cached.depPseudoKey === depPseudoKey
         && cached.parentFingerprint === parentFp
         && cached.pseudoElement === wanted
         && nodeMatchesInputs(node, cached.inputSnap)
@@ -5624,7 +5727,7 @@ export class StyleResolver {
       }
 
       const nodeSnap = captureNodeInputs(node, this._needSiblingSnap, this._needDescSnap, this._needEmptySnap);
-      const negKey = nodeSnap ? `${ctx.contextKey}|${pseudoKey}` : null;
+      const negKey = nodeSnap && depPseudoKey !== null ? `${ctx.contextKey}|${pseudoKey}|${depPseudoKey}` : null;
       if (negKey !== null) {
         const byPseudoNeg = this._negPseudoMemo.get(node);
         if (byPseudoNeg) {
@@ -5645,7 +5748,7 @@ export class StyleResolver {
         return null;
       }
 
-      const entry = this._computeEntryMemoized(node, elementEntry, ctx, pseudoKey, wanted, nodeSnap);
+      const entry = this._computeEntryMemoized(node, elementEntry, ctx, pseudoKey, wanted, nodeSnap, depPseudoKey ?? '');
       let byPseudo = byPseudoExisting;
       if (!byPseudo) {
         byPseudo = new Map();
@@ -5726,7 +5829,8 @@ export class StyleResolver {
       cached.pseudoKey === pseudoKey &&
       cached.parentFingerprint === expectedParentFingerprint
     ) {
-      if (nodeMatchesInputs(node, cached.inputSnap)) {
+      const depPseudoKey = this._elemPseudoDepMask ? this._depPseudoKey(node, null, ctx) : cached.depPseudoKey;
+      if (depPseudoKey !== null && cached.depPseudoKey === depPseudoKey && nodeMatchesInputs(node, cached.inputSnap)) {
         ctx.counters.cacheHits += 1;
         this.stats.cacheHitCount += 1;
         ctx.styles.set(node, cached.record);
@@ -5734,8 +5838,9 @@ export class StyleResolver {
       }
       this.invalidate(node);
     }
+    const depPseudoKey = this._depPseudoKey(node, null, ctx);
     const snap = captureNodeInputs(node, this._needSiblingSnap, this._needDescSnap, this._needEmptySnap);
-    const entry = this._computeEntryMemoized(node, parentEntry, ctx, pseudoKey, null, snap);
+    const entry = this._computeEntryMemoized(node, parentEntry, ctx, pseudoKey, null, snap, depPseudoKey);
     this._cache.set(node, entry);
     ctx.styles.set(node, entry.record);
     ctx.counters.recomputed += 1;
@@ -5769,25 +5874,7 @@ export class StyleResolver {
   }
 
   _resolveDirtyInner(dirtyNodes, options) {
-    // M1046: a resolveDirty pass is an explicit incremental contract — the
-    // caller already named the affected subtree(s), so the epoch probe must
-    // not widen the walk to the whole tree (the pre-M1046 behaviour the
-    // resolver tests pin). `_prepareContext`'s probe would otherwise bump
-    // the epoch on the announced transition and every entry would miss.
-    // Suppress the probe for this pass and restore the baseline token
-    // afterwards, so a later full resolve still detects unannounced drift.
-    const savedEpochToken = this._pseudoEpochToken;
-    const savedEpoch = this._pseudoEpoch;
-    const savedEpochSource = this._pseudoEpochSource;
-    this._pseudoEpochToken = null;
-    let prepared;
-    try {
-      prepared = this._prepareContext(options);
-    } finally {
-      this._pseudoEpochToken = savedEpochToken;
-      this._pseudoEpoch = savedEpoch;
-      this._pseudoEpochSource = savedEpochSource;
-    }
+    const prepared = this._prepareContext(options);
     const styles = this._styles || (this._styles = new Map());
     const ctx = {
       viewport: prepared.viewport,
@@ -5800,7 +5887,6 @@ export class StyleResolver {
       ruleMediaMemo: this._ruleMediaMemo,
       mediaObjMemo: this._mediaObjMemo,
       pseudoKeyMap: null,
-      states: pseudoUsesEpoch(prepared.pseudoStates) ? new Map() : null,
     };
     const list = Array.isArray(dirtyNodes) ? dirtyNodes : (dirtyNodes ? [dirtyNodes] : []);
     const starts = new Set();
@@ -5828,7 +5914,7 @@ export class StyleResolver {
       while (p) {
         if (isElementNode(p)) {
           const pe = this._cache.get(p);
-          const usable = pe && !pe.dirty && pe.contextKey === ctx.contextKey && pe.pseudoKey === resolvePseudoStates(ctx.pseudoStates, p).join(' ');
+          const usable = pe && !pe.dirty && pe.contextKey === ctx.contextKey && pe.pseudoKey === nodePseudoKeyFast(ctx.pseudoStates, p, ctx);
           if (!usable) {
             start = p;
             p = p.parentNode;
