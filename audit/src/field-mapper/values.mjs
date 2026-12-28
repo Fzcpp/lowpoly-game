@@ -455,7 +455,12 @@ function parseHueDegrees(token, label) {
   else if (unit === 'rad') deg = (value * 180) / Math.PI;
   else throw new RangeError(`${label}: unsupported hue unit '${unit}' in ${token}`);
   if (!Number.isFinite(deg)) throw new RangeError(`${label}: non-finite hue ${token}`);
-  return deg;
+  // Reduce to [0, 360) here: callers feed the result into Math.cos/sin
+  // directly, and a huge-but-finite hue like 1e308 makes (h * PI / 180)
+  // overflow to Infinity, whose cos/sin are NaN — the wide-gamut
+  // converters then silently fall back to opaque black. A reduced angle
+  // keeps every finite hue finite through the trig step (the hue wraps).
+  return ((deg % 360) + 360) % 360;
 }
 
 function hslToRgbUnit(hDeg, s, l, a) {
@@ -1348,11 +1353,20 @@ export function parseLengthPx(raw, ctx, opts = {}) {
     }
     px = num * rootPx;
   } else if (unit === 'vw') {
-    const vw = pickBase(safePeek(context, 'viewportWidthPx'), safePeek(context, 'viewportWidth'));
+    // Same ctx-then-opts precedence as the %/em/rem bases above: the opts
+    // spellings are honored too, so a caller that merged its bases into
+    // opts (the shape the calc() path merges) resolves instead of throwing.
+    const vw = pickBase(
+      pickBase(safePeek(context, 'viewportWidthPx'), safePeek(context, 'viewportWidth')),
+      pickBase(safePeek(options, 'viewportWidthPx'), safePeek(options, 'viewportWidth')),
+    );
     if (typeof vw !== 'number' || !Number.isFinite(vw)) throw new Error(`${label}: vw length requires ctx.viewportWidthPx`);
     px = (num / 100) * vw;
   } else if (unit === 'vh') {
-    const vh = pickBase(safePeek(context, 'viewportHeightPx'), safePeek(context, 'viewportHeight'));
+    const vh = pickBase(
+      pickBase(safePeek(context, 'viewportHeightPx'), safePeek(context, 'viewportHeight')),
+      pickBase(safePeek(options, 'viewportHeightPx'), safePeek(options, 'viewportHeight')),
+    );
     if (typeof vh !== 'number' || !Number.isFinite(vh)) throw new Error(`${label}: vh length requires ctx.viewportHeightPx`);
     px = (num / 100) * vh;
   } else {
