@@ -32,6 +32,15 @@ function describeValue(value) {
   }
 }
 
+function safeMessage(err, fallback) {
+  try {
+    if (err && typeof err.message === 'string') return err.message;
+  } catch {
+    // fall through to the fixed fallback
+  }
+  return fallback;
+}
+
 function assertUint32(value, label, code) {
   if (!Number.isInteger(value) || value < 0 || value > 0xffffffff || Object.is(value, -0)) {
     throw airError(code, `${label} must be a uint32, got ${describeValue(value)}`);
@@ -115,7 +124,7 @@ function sectionEntriesFromInput(input) {
           if (err instanceof Error && err.name === 'AirFormatError' && typeof err.code === 'string') {
             throw err;
           }
-          const detail = err && typeof err.message === 'string' ? err.message : 'unreadable section value';
+          const detail = safeMessage(err, 'unreadable section value');
           throw airError(AIR_ERROR_CODES.BAD_VALUE, `sections[${i}] could not be encoded: ${detail}`);
         }
         entries.push({ kind, bytes: enc.bytes, itemCount: enc.itemCount, aux: auxRaw ?? 0 });
@@ -204,7 +213,7 @@ export function encodeAirPackage(input) {
       if (typeof err.code !== 'string') err.code = AIR_ERROR_CODES.BAD_VALUE;
       throw err;
     }
-    const detail = err && typeof err.message === 'string' ? err.message : 'package assembly failed';
+    const detail = safeMessage(err, 'package assembly failed');
     throw airError(AIR_ERROR_CODES.BAD_VALUE, `encodeAirPackage could not assemble output: ${detail}`);
   }
   return out;
