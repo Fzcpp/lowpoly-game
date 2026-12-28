@@ -868,6 +868,7 @@ export class WebGL2InstancedRenderer {
     this._disposed = false;
     this._stateReadyThisFrame = false;
     this._savedState = null;
+    this._externalGlState = null;
     // M989: set once a stand-alone drawPlan opened the implicit frame via
     // _startFrame. Such frames restore per drawPlan call (see drawPlan);
     // an explicit beginFrame frame clears it and restores only at endFrame
@@ -1321,9 +1322,74 @@ export class WebGL2InstancedRenderer {
     }
   }
 
+  _snapshotExternalGlState(glOverride) {
+    const snap = this._snapshotContextState();
+    const targetGl = glOverride || this.gl;
+    if (!snap || !snap.valid) {
+      if (!this._externalGlState && targetGl) {
+        let vao;
+        if (typeof targetGl.getParameter === 'function') {
+          const vaoEnum = targetGl.VERTEX_ARRAY_BINDING !== undefined ? targetGl.VERTEX_ARRAY_BINDING : GL.VERTEX_ARRAY_BINDING;
+          try { vao = targetGl.getParameter(vaoEnum); } catch (_err) { vao = undefined; }
+        }
+        this._externalGlState = { valid: false, vao: vao !== undefined ? vao : null };
+      }
+      return this._externalGlState;
+    }
+    if (!this._externalGlState && !snap.framebuffer && snap.viewport && snap.viewport[0] === 0 && snap.viewport[1] === 0
+      && snap.viewport[2] === 1 && snap.viewport[3] === 1) {
+      const bw = Number(targetGl.drawingBufferWidth);
+      const bh = Number(targetGl.drawingBufferHeight);
+      if (Number.isFinite(bw) && Number.isFinite(bh) && bw > 0 && bh > 0 && (bw > 1 || bh > 1)) {
+        snap.viewport = [0, 0, Math.round(bw), Math.round(bh)];
+      }
+    }
+    this._externalGlState = snap;
+    return snap;
+  }
+
+  captureExternalGlState(snapshot) {
+    try {
+      if (snapshot && snapshot.valid) {
+        this._externalGlState = snapshot;
+        return true;
+      }
+      return Boolean(this._snapshotExternalGlState(this.gl));
+    } catch (_err) {
+      return false;
+    }
+  }
+
+  restoreExternalGlState() {
+    try {
+      const saved = this._externalGlState || this._snapshotExternalGlState(this.gl);
+      if (!saved) return this.restoreRendererContextState();
+      if (saved.valid) {
+        this._applyContextState(saved);
+      } else if (typeof this.gl.bindVertexArray === 'function') {
+        this.gl.bindVertexArray(saved.vao !== undefined ? saved.vao : null);
+      }
+      if (saved.valid || saved.vao !== undefined) {
+        this._vaoBoundThisFrame = false;
+        this._stateReadyThisFrame = false;
+        this._frameProgram = UNKNOWN;
+        this._frameTexture = UNKNOWN;
+        this._frameGradTexture = UNKNOWN;
+        this._frameClipTexture = UNKNOWN;
+        this._samplersProgram = UNKNOWN;
+        this._uniformsDirty = true;
+        this._foreignDirty = true;
+        this._scissorOn = false;
+      }
+      return true;
+    } catch (_err) {
+      return false;
+    }
+  }
+
   _restoreContextState() {
     const gl = this.gl;
-    const saved = this._savedState;
+    const saved = (this._externalGlState && this._externalGlState.valid) ? this._externalGlState : this._savedState;
     this._savedState = null;
     if (!saved || !saved.valid) {
       if (this._vaoBoundThisFrame) {
