@@ -4341,7 +4341,15 @@ export function createAirGameBoot(input = {}) {
       const merged = { ...frameInput };
       if (noClear) merged.clear = false;
       if (clearColor) merged.color = clearColor;
-      if (supportsExternalGlHandoff(renderer)) snapshotSharedExternalGl(renderer, true);
+      // M1298: only a genuine outer frame open snapshots the external GL
+      // state. A mid-frame re-begin (runtime.mjs segmented backdrop
+      // segRebegin) runs while the renderer is still inside its frame
+      // (`_inFrame === true`): capturing there would record AIR's mid-frame
+      // ACTIVE_TEXTURE=TEXTURE1 and glyph atlas on unit 0 as the external
+      // baseline (M1272: Three then skipped activeTexture and bound icons to
+      // physical unit 1 while map sampler 0 sampled the AIR atlas).
+      const midFrameReback = Boolean(renderer && typeof renderer === 'object' && renderer._inFrame === true);
+      if (!midFrameReback && supportsExternalGlHandoff(renderer)) snapshotSharedExternalGl(renderer, true);
       return original.call(this, merged);
     };
     renderer.beginFrame = wrapped;
@@ -4443,6 +4451,31 @@ export function createAirGameBoot(input = {}) {
       // Either way AIR's frame caches are invalidated so the suffix re-binds
       // AIR's VAO/state.
       const externalActive = supportsExternalGlHandoff(renderer);
+      // M1298: only bracket the external snapshot around a drain that will
+      // actually invoke game callbacks. A second drawPlan in the tick (the
+      // per-tick drain is already consumed) or an empty frame queue has no
+      // foreign code to run: restoring/re-capturing there would rewind AIR's
+      // mid-frame state and re-snapshot AIR's ACTIVE_TEXTURE/unit bindings as
+      // the external baseline (M1272).
+      const drainReady = Boolean(activeFrameDrain && typeof activeFrameDrain.drain === 'function');
+      let drainAlreadyConsumed = true;
+      if (drainReady) {
+        try {
+          drainAlreadyConsumed = activeFrameDrain.consumed === true;
+        } catch { /* treat as not consumed */ }
+      }
+      let pendingDrainCallbacks = 0;
+      if (drainReady && !drainAlreadyConsumed) {
+        if (gameFrameQueue && typeof gameFrameQueue.size === 'function') {
+          try {
+            const queued = gameFrameQueue.size();
+            pendingDrainCallbacks = typeof queued === 'number' && Number.isFinite(queued) ? queued : 1;
+          } catch { pendingDrainCallbacks = 1; }
+        } else if (gameFrameQueue) {
+          pendingDrainCallbacks = 1;
+        }
+      }
+      const willRunDrainCallbacks = drainReady && !drainAlreadyConsumed && pendingDrainCallbacks > 0;
       const webhostErrors = (boot && boot.webhost && Array.isArray(boot.webhost.errors)) ? boot.webhost.errors : null;
       const webhostErrorsBefore = webhostErrors ? webhostErrors.length : -1;
       let frameQueueErrorsBefore = -1;
@@ -4453,13 +4486,15 @@ export function createAirGameBoot(input = {}) {
         } catch { /* optional stats */ }
       }
       let drainCompletedNormally = true;
-      if (!disposed && externalActive) {
-        if (!restoreSharedExternalGl(renderer)) restoreRendererContextState(renderer);
-      } else if (!disposed) {
-        restoreRendererContextState(renderer);
+      if (willRunDrainCallbacks && !disposed) {
+        if (externalActive) {
+          if (!restoreSharedExternalGl(renderer)) restoreRendererContextState(renderer);
+        } else {
+          restoreRendererContextState(renderer);
+        }
       }
       try {
-        if (activeFrameDrain && typeof activeFrameDrain.drain === 'function') {
+        if (drainReady && !drainAlreadyConsumed) {
           const drainResult = activeFrameDrain.drain(timestamp);
           if (drainResult && typeof drainResult.errors === 'number' && drainResult.errors > 0) drainCompletedNormally = false;
         }
@@ -4468,24 +4503,28 @@ export function createAirGameBoot(input = {}) {
         presentError = err;
         stats.presentErrors += 1;
       } finally {
-        if (webhostErrors && webhostErrors.length > webhostErrorsBefore) drainCompletedNormally = false;
-        if (frameQueueErrorsBefore >= 0 && gameFrameQueue && typeof gameFrameQueue.getStats === 'function') {
-          try {
-            const qStats = gameFrameQueue.getStats();
-            if (qStats && typeof qStats.callbackErrors === 'number' && qStats.callbackErrors > frameQueueErrorsBefore) {
-              drainCompletedNormally = false;
-            }
-          } catch { /* optional stats */ }
+        if (willRunDrainCallbacks) {
+          if (webhostErrors && webhostErrors.length > webhostErrorsBefore) drainCompletedNormally = false;
+          if (frameQueueErrorsBefore >= 0 && gameFrameQueue && typeof gameFrameQueue.getStats === 'function') {
+            try {
+              const qStats = gameFrameQueue.getStats();
+              if (qStats && typeof qStats.callbackErrors === 'number' && qStats.callbackErrors > frameQueueErrorsBefore) {
+                drainCompletedNormally = false;
+              }
+            } catch { /* optional stats */ }
+          }
         }
         // M810 r2 (P2-1): a callback that disposed the boot already restored
         // the renderer hooks and disposed the handle synchronously; touching
         // the renderer's frame-cache reset here would run boot machinery on
         // the torn-down renderer. Skip it once disposed.
         if (!disposed) {
-          if (externalActive && supportsExternalGlHandoff(renderer)) {
-            captureAndRestoreSharedExternalGlAfterDrain(renderer, drainCompletedNormally);
-          } else {
-            restoreRendererContextState(renderer);
+          if (willRunDrainCallbacks) {
+            if (externalActive && supportsExternalGlHandoff(renderer)) {
+              captureAndRestoreSharedExternalGlAfterDrain(renderer, drainCompletedNormally);
+            } else {
+              restoreRendererContextState(renderer);
+            }
           }
           resetRendererFrameCaches(renderer);
         }
