@@ -461,10 +461,111 @@ function planItemRequiresCanonicalization(item) {
   if (planItemHasOutline(item)) return true;
   if (planItemHasFormControl(item)) return true;
   if (planItemHasResolvedClip(item)) return true;
+  // M1069: non-uniform per-side `borderWidths` ([t, r, b, l]) must enter
+  // `_repackLegacyPlanItems` so the canonical batch expansion can decompose
+  // it into a zero-border fill plus per-side strips. Uniform 4-tuples,
+  // scalar-only `borderWidth`, and all-zero widths keep the direct fast path.
+  if (planItemHasNonUniformBorderWidths(item)) return true;
   // M788 R2 (P2-1): a plain descendant of a clipped ancestor also forces
   // the repack so the propagation sweep can stamp the inherited shape.
   if (planItemClipSignal(item).hasSignal) return true;
   return false;
+}
+
+// M1069: mirrors the acceptance guardrails of the canonical per-side border
+// decomposition in `batch.mjs` (`normalizePerSideBorderWidths` +
+// `expandPerSideBorderSpecs`) without importing optional batch exports, so
+// this module stays loadable both before and after that decomposition lands.
+// Never throws; hostile getters degrade to false (uniform fast path).
+function planItemHasNonUniformBorderWidths(item) {
+  if (!item || typeof item !== 'object' || Array.isArray(item) || ArrayBuffer.isView(item)) return false;
+  try {
+    const inner = item.fields && typeof item.fields === 'object' ? item.fields : null;
+    const pick = (key) => {
+      if (Object.prototype.hasOwnProperty.call(item, key) && item[key] !== undefined) return item[key];
+      if (inner && Object.prototype.hasOwnProperty.call(inner, key) && inner[key] !== undefined) return inner[key];
+      return undefined;
+    };
+    const clampSide = (raw) => Math.max(0, finiteNumber(raw, 0));
+    let widths = null;
+    const rawWidths = pick('borderWidths');
+    if (Array.isArray(rawWidths) || ArrayBuffer.isView(rawWidths)) {
+      widths = [0, 1, 2, 3].map((i) => clampSide(rawWidths[i]));
+    } else if (typeof rawWidths === 'number' && Number.isFinite(rawWidths)) {
+      const v = clampSide(rawWidths);
+      widths = [v, v, v, v];
+    }
+    if (widths === null) {
+      const longhands = [pick('borderWidthTop'), pick('borderWidthRight'), pick('borderWidthBottom'), pick('borderWidthLeft')];
+      if (longhands.some((v) => v !== undefined)) {
+        widths = [
+          clampSide(longhands[0]),
+          clampSide(longhands[1]),
+          clampSide(longhands[2]),
+          clampSide(longhands[3]),
+        ];
+      }
+    }
+    if (widths === null) return false;
+    const [t, r, b, l] = widths;
+    if (t === r && r === b && b === l) return false;
+    if (!(t > 0) && !(r > 0) && !(b > 0) && !(l > 0)) return false;
+
+    let kindRaw = pick('kind');
+    if (kindRaw === undefined) {
+      const params = pick('aParams');
+      kindRaw = params ? params[0] : undefined;
+    }
+    const kind = kindRaw !== undefined ? Math.round(finiteNumber(kindRaw, RENDER_KIND.BOX)) : RENDER_KIND.BOX;
+    if (kind !== RENDER_KIND.BOX && kind !== 0
+      && kind !== RENDER_KIND.LINEAR_GRAD && kind !== RENDER_KIND.RADIAL_GRAD
+      && kind !== CONIC_GRAD_KIND) return false;
+
+    if (pick('borderColors') !== undefined) return false;
+    const role = pick('role');
+    if (role === 'form-control' || role === 'outline' || role === 'per-side-border') return false;
+    let flagsRaw = pick('flags');
+    if (flagsRaw === undefined) {
+      const params = pick('aParams');
+      flagsRaw = params ? params[3] : 0;
+    }
+    if (flagsRaw !== null && flagsRaw !== undefined && (typeof flagsRaw === 'object' || typeof flagsRaw === 'function')) return false;
+    const flags = Math.max(0, Math.round(finiteNumber(flagsRaw, 0))) & 0x7ff;
+    const guardMask = INSTANCE_FLAGS.OUTER_SHADOW | INSTANCE_FLAGS.INSET_SHADOW
+      | INSTANCE_FLAGS.OUTLINE | INSTANCE_FLAGS.FORM_CONTROL;
+    if ((flags & guardMask) !== 0) return false;
+    if (pick('outerShadow') === true || pick('insetShadow') === true) return false;
+    const shadowObj = pick('shadow');
+    if (shadowObj && typeof shadowObj === 'object') return false;
+    if (pick('boxShadow') !== undefined || pick('boxShadows') !== undefined) return false;
+    if (pick('outline') !== undefined || pick('outlines') !== undefined) return false;
+    if (pick('formControl') !== undefined) return false;
+
+    const posSizeRaw = pick('aPosSize');
+    const rectRaw = pick('rect');
+    let rw = 0;
+    let rh = 0;
+    if (posSizeRaw) {
+      rw = posSizeRaw && typeof posSizeRaw.length === 'number' && posSizeRaw.length >= 4
+        ? finiteNumber(posSizeRaw[2], 0) : 0;
+      rh = posSizeRaw && typeof posSizeRaw.length === 'number' && posSizeRaw.length >= 4
+        ? finiteNumber(posSizeRaw[3], 0) : 0;
+    } else if (rectRaw && typeof rectRaw.length === 'number') {
+      rw = finiteNumber(rectRaw[2], 0);
+      rh = finiteNumber(rectRaw[3], 0);
+    } else if (rectRaw && typeof rectRaw === 'object') {
+      rw = finiteNumber(rectRaw.w !== undefined ? rectRaw.w : rectRaw.width, 0);
+      rh = finiteNumber(rectRaw.h !== undefined ? rectRaw.h : rectRaw.height, 0);
+    } else {
+      const wRaw = pick('w');
+      const hRaw = pick('h');
+      rw = finiteNumber(wRaw !== undefined ? wRaw : pick('width'), 0);
+      rh = finiteNumber(hRaw !== undefined ? hRaw : pick('height'), 0);
+    }
+    return rw > 0 && rh > 0;
+  } catch (_e) {
+    return false;
+  }
 }
 
 // True when expanding this item would yield more than one instance. The
