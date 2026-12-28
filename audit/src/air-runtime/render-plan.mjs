@@ -2223,10 +2223,6 @@ function cloneTextDecoration(record) {
   return withDecorationMeta(cloned, meta ? { ...meta } : null);
 }
 
-function isTransparentDecorationColor(color) {
-  return Array.isArray(color) && color.length >= 4 && !(color[3] > 0);
-}
-
 // M871: `::selection` style record `{ backgroundColor, color }` (either channel
 // may be null = undeclared). Platform defaults paint a semi-opaque highlight
 // behind selected glyphs; a declared `color` also recolors the glyph fill.

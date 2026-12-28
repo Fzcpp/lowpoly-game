@@ -277,3 +277,16 @@ test('M1068 decoration bars respect opacity and clipRect (bars and partial inter
   assert.equal(draw.textDecorations.length, withBlur.textDecorations.length);
   assert.equal(draw.items[draw.textDecorations[0].itemIndex].role, 'text-decoration');
 });
+
+test('M1068 non-positive declared thickness falls back to a finite positive bar height, never 0 or NaN', () => {
+  for (const thickness of ['0px', '-2px', '0%', 'banana']) {
+    const plan = makeTree({
+      text: 'Hi',
+      levels: [{ fontSize: 20, textDecorationLine: 'underline', textDecorationThickness: thickness }],
+    });
+    const bars = decoItems(plan);
+    assert.equal(bars.length, 1, `${thickness} still emits the declared underline`);
+    assert.ok(bars[0].rect[3] > 0 && Number.isFinite(bars[0].rect[3]), `${thickness} bar height finite positive: ${bars[0].rect[3]}`);
+    assert.ok(bars[0].rect.every(Number.isFinite), `${thickness} rect never NaN`);
+  }
+});
