@@ -46,6 +46,42 @@ test('M1150: hostile counts collapse to backing length instead of lying or missi
   assert.equal(one.reason, 'topology-changed');
 });
 
+test('M1150 R1 P2-1: generation-changed path sanitizes hostile counts too', () => {
+  const prev = { ...mk(1e9), epoch: 1 };
+  const next = { ...mk(2), epoch: 2 };
+  const d = diffPenPositions(prev, next);
+  assert.equal(d.reason, 'generation-changed');
+  assert.equal(d.end, 2, 'hostile count=1e9 must collapse to backing length on the generation-changed path');
+  assert.equal(d.glyphEnd, 2);
+  assert.equal(d.glyphCount, 2);
+  for (const bad of [-1, 2.5, 2n]) {
+    const g = diffPenPositions({ ...mk(bad), epoch: 1 }, { ...mk(2), epoch: 2 });
+    assert.equal(g.reason, 'generation-changed', `count=${String(bad)}`);
+    assert.equal(g.end, 2, `count=${String(bad)}: generation-changed end collapses to backing length`);
+    assert.equal(g.glyphEnd, 2);
+    assert.equal(g.glyphCount, 2);
+  }
+  // A valid in-range count on a generation-changed pair is preserved.
+  const one = diffPenPositions({ ...mk(1), epoch: 1 }, { ...mk(2), epoch: 2 });
+  assert.equal(one.reason, 'generation-changed');
+  assert.equal(one.end, 1, 'valid count stays authoritative on the generation-changed path');
+  assert.equal(one.glyphEnd, 1);
+  assert.equal(one.glyphCount, 1);
+});
+
+test('M1150 R1 P2-2: shorter previous pen never yields NaN xDelta', () => {
+  const prevShort = { ...mk(1), codePoints: new Uint32Array([97]), x: new Float32Array([0]), widths: new Float32Array([10]) };
+  const nextLong = { ...mk(2), x: new Float32Array([5, 15]) };
+  const d = diffPenPositions(prevShort, nextLong);
+  assert.equal(d.sameTopology, false);
+  assert.equal(d.reason, 'topology-changed');
+  assert.equal(d.xDelta.length, 2);
+  assert.ok(!Array.from(d.xDelta).some((v) => Number.isNaN(v)), `xDelta must not contain NaN, got ${Array.from(d.xDelta).join(',')}`);
+  assert.equal(d.xDelta[0], 5, 'overlapping position keeps its real delta');
+  assert.equal(d.xDelta[1], 0, 'position without a previous counterpart stays 0 instead of NaN');
+  assert.deepEqual(d.ranges, [[0, 1]]);
+});
+
 test('M1150: negative tolerance cannot invert the changed comparison', () => {
   const moved = { ...mk(2), x: new Float32Array([5, 15]) };
   const neg = diffPenPositions(mk(2), moved, { tolerance: -1 });

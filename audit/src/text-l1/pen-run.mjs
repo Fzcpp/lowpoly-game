@@ -145,16 +145,35 @@ function toFiniteNumber(value, fallback) {
   return fallback;
 }
 
+// Length of an array-like backing store, or 0 when it is missing or its
+// length is not a non-negative safe integer (throwing length getters and
+// revoked Proxies included). Bounds every count sanitization and every
+// cross-pen read so hostile backing shapes collapse to a safe bound.
+function safeArrayishLength(arr) {
+  if (arr == null) return 0;
+  try {
+    const len = arr.length;
+    return (typeof len === 'number' && Number.isSafeInteger(len) && len >= 0) ? len : 0;
+  } catch {
+    return 0;
+  }
+}
+
 // Valid glyph count from a pen: a non-negative safe integer no larger than
 // the backing codePoints length. Out-of-range, fractional, NaN, Infinity,
 // negative, BigInt, string or otherwise non-number counts collapse to the
-// backing length, so a hostile `count` can never drive the diff loops out
-// of bounds (reading undefined) or trigger an oversized Float32Array.
+// backing length, so a hostile `count` can never drive its own diff loops
+// out of bounds (reading undefined) or trigger an oversized Float32Array.
+// Cross-pen reads are additionally bounded by each pen's backing lengths
+// in diffPenPositionsInner.
 function sanitizeGlyphCount(rawCount, backingLength) {
-  if (typeof rawCount === 'number' && Number.isSafeInteger(rawCount) && rawCount >= 0 && rawCount <= backingLength) {
+  const backing = (typeof backingLength === 'number' && Number.isSafeInteger(backingLength) && backingLength >= 0)
+    ? backingLength
+    : 0;
+  if (typeof rawCount === 'number' && Number.isSafeInteger(rawCount) && rawCount >= 0 && rawCount <= backing) {
     return rawCount;
   }
-  return backingLength;
+  return backing;
 }
 
 function normalizeTextAlign(align) {
@@ -881,7 +900,7 @@ function diffPenPositionsInner(prevPenOrResult, nextPenOrResult, optionsIn = {})
   if (prev && next && isGenerationChanged(prev, next)) {
     const prevCnt = safeField(prev, 'count');
     const prevCp = safeField(prev, 'codePoints');
-    const c = prevCnt !== undefined ? prevCnt : (prevCp ? prevCp.length : 0);
+    const c = sanitizeGlyphCount(prevCnt, safeArrayishLength(prevCp));
     return {
       sameTopology: false,
       topologyChanged: true,
@@ -912,10 +931,14 @@ function diffPenPositionsInner(prevPenOrResult, nextPenOrResult, optionsIn = {})
     return missingPenResult();
   }
 
+  const prevCpLen = safeArrayishLength(prevCp0);
+  const nextCpLen = safeArrayishLength(nextCp0);
+  const prevXLen = safeArrayishLength(prevX0);
+  const nextXLen = safeArrayishLength(nextX0);
   const prevCountRaw = safeField(prev, 'count');
   const nextCountRaw = safeField(next, 'count');
-  const prevCount = sanitizeGlyphCount(prevCountRaw, prevCp0.length);
-  const nextCount = sanitizeGlyphCount(nextCountRaw, nextCp0.length);
+  const prevCount = sanitizeGlyphCount(prevCountRaw, Math.min(prevCpLen, prevXLen));
+  const nextCount = sanitizeGlyphCount(nextCountRaw, Math.min(nextCpLen, nextXLen));
   const ignoreCodePoints = safeField(options, 'ignoreCodePoints') === true;
   const ignoreWidths = safeField(options, 'ignoreWidths') === true;
   const toleranceRaw = toFiniteNumber(safeField(options, 'tolerance'), 0);
@@ -939,8 +962,15 @@ function diffPenPositionsInner(prevPenOrResult, nextPenOrResult, optionsIn = {})
   const nonL1 = (safeField(prev, 'needsLayout') === true || safeField(next, 'needsLayout') === true || safeField(prev, 'fastPath') === false || safeField(next, 'fastPath') === false) && safeField(options, 'allowNonL1') !== true;
   const canPatch = sameTopology && !nonL1;
   const xDelta = new Float32Array(nextCount);
+  // prevCount is sized by the previous pen's own backing arrays, so a
+  // previous pen shorter than the next pen leaves positions beyond
+  // prevCount without a counterpart: their delta stays 0 (which can
+  // never read past the previous backing) and the range computation still
+  // classifies the pair topology-changed via sameGlyphCount.
   for (let i = 0; i < nextCount; i += 1) {
-    xDelta[i] = Math.fround(nextX0[i] - prevX0[i]);
+    if (i < prevCount) {
+      xDelta[i] = Math.fround(nextX0[i] - prevX0[i]);
+    }
   }
 
   const ranges = [];
