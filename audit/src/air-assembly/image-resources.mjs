@@ -38,6 +38,21 @@
  * the assembly keeps frames fail-closed (IMAGE_DECODE_FAILED) instead of drawing with missing
  * image textures. Pending loads hold scheduled frames (images-pending).
  *
+ * Intrinsic dimension exposure (layout `aspect-ratio: auto` and render-plan `object-fit` read
+ * `naturalWidth`/`naturalHeight`, and `{ width, height }` for `getIntrinsicSize` hooks):
+ *   - Element-like handles (`createImageElementLike` / `loader.createImageElement`) expose
+ *     integer `naturalWidth`/`naturalHeight`: both `0` before `src`, while pending, on empty
+ *     reset and after a failed/broken load; both positive integers once loaded. Decoded
+ *     dimensions must be positive on both axes after integer truncation (otherwise the load
+ *     fails as broken with `0`/`0`, never partial `0xH` or NaN/negative values). `width`/`height`
+ *     on these handles are authored attribute mirrors, not intrinsic dimensions.
+ *   - Batch resource entries (`loader.resourceMap[src]`, aliases, `loader.getEntries()`) are
+ *     published only after decode AND texture upload succeed, carrying positive integer
+ *     `width`/`height` and `naturalWidth`/`naturalHeight`. Before decode completes or after a
+ *     decode/upload failure the descriptor's keys are absent from `loader.resourceMap` (unless
+ *     supplied by the caller's `resourceMap`, which always wins) — documented absent, never
+ *     NaN/negative, and never a placeholder entry that would shadow node `naturalWidth` readback.
+ *
  * Pure JS, browser-safe: no Node builtins, no host globals.
  */
 
@@ -818,7 +833,9 @@ function elementDimensionOf(value) {
  * network): `options.loadImage` / `options.decodeImage` / `options.loader`
  * (function `(src, el) => decoded | Promise<decoded>`, or `{ load }` /
  * `{ decodeImage }` objects). `decoded` is `{ image?, width, height }`
- * (`naturalWidth`/`naturalHeight` also accepted). An optional string
+ * (`naturalWidth`/`naturalHeight` also accepted; a bare `{ width, height }` object
+ * is itself the image handle when `image`/`source` is omitted). Both axes must
+ * be positive after integer truncation. An optional string
  * `options.src` starts loading immediately (still asynchronously).
  *
  * Surface: `src` (get/set), `currentSrc`, `complete`, `naturalWidth`,
@@ -938,7 +955,7 @@ export function createImageElementLike(options) {
         : safeGetValue(rawDecoded, 'naturalHeight');
       const width = elementDimensionOf(widthRaw);
       const height = elementDimensionOf(heightRaw);
-      if (width === null || height === null) {
+      if (width === null || height === null || width <= 0 || height <= 0) {
         finishError(gen, pend, createImageEncodingError(
           `image decode returned invalid dimensions for ${currentSrc}`,
         ));
@@ -951,7 +968,7 @@ export function createImageElementLike(options) {
       naturalW = width;
       naturalH = height;
       loadError = null;
-      decodedImage = { image, width, height, src: currentSrc };
+      decodedImage = { image, width, height, naturalWidth: width, naturalHeight: height, src: currentSrc };
       const toSettle = pend && !pend.settled ? pend : null;
       if (toSettle) toSettle.settled = true;
       // Defense-in-depth (see finishError): settle before dispatch so a
@@ -1278,19 +1295,25 @@ export function createImageResourceLoader(options = {}) {
     if (!decoded || typeof decoded !== 'object') {
       throw new Error('decodeImage returned no decoded image object');
     }
-    const image = decoded.image !== undefined && decoded.image !== null
+    const explicitImage = decoded.image !== undefined && decoded.image !== null
       ? decoded.image
       : (decoded.source !== undefined && decoded.source !== null ? decoded.source : null);
-    const data = decoded.data !== undefined && decoded.data !== null ? binaryBytes(decoded.data) : null;
-    const widthRaw = decoded.width !== undefined && decoded.width !== null ? decoded.width : descriptor.width;
-    const heightRaw = decoded.height !== undefined && decoded.height !== null ? decoded.height : descriptor.height;
-    const width = Number(widthRaw);
-    const height = Number(heightRaw);
+    const hasRawData = decoded.data !== undefined && decoded.data !== null;
+    const data = hasRawData ? binaryBytes(decoded.data) : null;
+    const image = explicitImage !== null ? explicitImage : (hasRawData ? null : decoded);
+    const widthRaw = decoded.width !== undefined && decoded.width !== null
+      ? decoded.width
+      : (decoded.naturalWidth !== undefined && decoded.naturalWidth !== null ? decoded.naturalWidth : descriptor.width);
+    const heightRaw = decoded.height !== undefined && decoded.height !== null
+      ? decoded.height
+      : (decoded.naturalHeight !== undefined && decoded.naturalHeight !== null ? decoded.naturalHeight : descriptor.height);
+    const width = Math.trunc(Number(widthRaw));
+    const height = Math.trunc(Number(heightRaw));
     if (!image && !data) throw new Error('decoded image has neither image handle nor pixel data');
     if (!Number.isFinite(width) || width <= 0 || !Number.isFinite(height) || height <= 0) {
       throw new Error(`decoded image has invalid dimensions ${String(widthRaw)}x${String(heightRaw)}`);
     }
-    return { image, data, width: Math.trunc(width), height: Math.trunc(height) };
+    return { image, data, width, height };
   }
 
   async function decodeDescriptorForElement(src, el) {
@@ -1411,7 +1434,14 @@ export function createImageResourceLoader(options = {}) {
         filter: descriptor.imageRendering === 'pixelated' || descriptor.imageRendering === 'crisp-edges' ? 'nearest' : descriptor.filter,
       });
       publishResourceEntry(descriptor, entry);
-      entries.push({ src: descriptor.src, page, width: decoded.width, height: decoded.height });
+      entries.push({
+        src: descriptor.src,
+        page,
+        width: decoded.width,
+        height: decoded.height,
+        naturalWidth: decoded.width,
+        naturalHeight: decoded.height,
+      });
       created.push({ src: descriptor.src, page, width: decoded.width, height: decoded.height });
       loadedCount = created.length;
     }
