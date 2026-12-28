@@ -68,7 +68,7 @@ site/                   生成产物，不提交（site/audit/<id>/ 是 Audit �
 - 改 typora 只动 `typora/` 和登记它所需的总站文件，不碰其他游戏。
 - 发布顺序（仅发布节点）：typora 子仓库 commit + push → 总站 `git add typora` bump gitlink → 提交 `main` → 等 CI。
 - **迭代期不部署**：日常改 typora 只提交子仓库，不 bump 总站、不推总站、不等 CI；线上看板允许滞后，本地用 `npm run build` + 本地静态服务看效果。发布节点由用户点名或里程碑达门（T0/T1…）决定，一次发布可以攒多个子仓库提交。需要备份时可单独 push typora——它不触发总站部署；但总站 gitlink 在迭代期会显示 `M typora`，这是预期，不要提交，提交前必须确认 typora 已推送。
-- Audit 适配预览：构建脚本对声明 `"audit": true`（或兼容旧 `"typora": true` 作为 opt-in 别名）的游戏调用 `audit/tools/browser-adapter/build-game-adapter.mjs` 生成 `site/audit/<id>/`（共享运行时在 `site/audit/engine/`），并写进 `games.json` 的 `auditUrl`；构建失败的游戏该字段为 `null`（按钮禁用）。注意：Audit 适配页是基于该游戏真实组件模板的 own-rust + WebGL2 渲染预览（页面内如实标注「组件模板渲染预览（玩法交互未接入）」；无 HTML 模板字符串的游戏走页面内标明的基础场景），不等同于完整可玩玩法的原版替代。`audit` 子模块未初始化或 wasm 缺失时跳过适配构建并 warn。
+- Audit 适配预览：构建脚本对声明 `"audit": true`（或兼容旧 `"typora": true` 作为 opt-in 别名）的游戏调用 `audit/tools/browser-adapter/build-game-adapter.mjs` 生成 `site/audit/<id>/`（共享运行时在 `site/audit/engine/`），并写进 `games.json` 的 `auditUrl`；构建失败的游戏该字段为 `null`（按钮禁用）。注意：Audit 适配页由 `audit/tools/browser-adapter/build-game-adapter.mjs` 构建，复制原游戏 `site/` 产物并注入 `__audit/overlay.mjs`（own-rust 内核 + WebGL2 UI 覆盖层运行时与 per-game overrides），不是早期静态组件模板预览，也不等同于完整替代原版玩法。`audit` 子模块未初始化或 wasm 缺失时跳过适配构建并 warn。
 
 ## typora 引擎
 
