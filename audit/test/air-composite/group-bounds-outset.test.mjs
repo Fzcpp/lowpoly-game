@@ -624,3 +624,108 @@ test('m1045 r2 P2-3: clipRect in page space aligns with localMatrix quad footpri
   assert.equal(pool.getStats().inUse, 0);
   assert.deepEqual(env.errors, []);
 });
+
+test('m1045 P2-1: expanded layer uploads content size to u_layerSizePx (rounded-corner SDF box), quad size to u_quadSizePx', () => {
+  const { env, pool, comp } = setup();
+  const h = comp.beginGroup({
+    opacity: 0.5,
+    bounds: [100, 50, 80, 40],
+    radii: [20, 20, 20, 20],
+    children: [{ bounds: [100, 50, 80, 40], filter: 'drop-shadow(0 10px 30px rgba(0,0,0,0.5))' }],
+  });
+  assert.deepEqual(h.quadSizePx, [190, 150], 'expanded window from the 55px halo');
+  assert.deepEqual(h.contentOffsetPx, [55, 55]);
+  comp.endGroup(h);
+  const draw = env.lastDraw();
+  assert.deepEqual(draw.uniforms.u_layerSizePx, [80, 40],
+    'fragment SDF box = content size; localPos = windowPos - contentOffsetPx is content-local');
+  assert.deepEqual(draw.uniforms.u_quadSizePx, [190, 150], 'window size carries the expansion');
+  assert.deepEqual(draw.uniforms.u_contentOffsetPx, [55, 55]);
+  assert.deepEqual(draw.uniforms.u_radius, [20, 20, 20, 20]);
+  const coverage = (localPos) => {
+    const size = draw.uniforms.u_layerSizePx;
+    const radii = draw.uniforms.u_radius;
+    let r = radii[0];
+    if (localPos[0] > size[0] - r && localPos[1] < r) r = radii[1];
+    else if (localPos[0] > size[0] - r && localPos[1] >= size[1] - r) r = radii[2];
+    else if (localPos[0] <= r && localPos[1] >= size[1] - r) r = radii[3];
+    const qx = Math.abs(localPos[0] - size[0] / 2) - (size[0] / 2 - r);
+    const qy = Math.abs(localPos[1] - size[1] / 2) - (size[1] / 2 - r);
+    const d = Math.hypot(Math.max(qx, 0), Math.max(qy, 0)) + Math.min(Math.max(qx, qy), 0) - r;
+    return Math.min(1, Math.max(0, 0.5 - d));
+  };
+  assert.ok(coverage([0.5, 0.5]) < 0.05, 'top-left outer corner rounds off');
+  assert.ok(coverage([79.5, 0.5]) < 0.05, 'top-right outer corner rounds off (was 1 with quad-size box)');
+  assert.ok(coverage([0.5, 39.5]) < 0.05, 'bottom-left outer corner rounds off (was 1 with quad-size box)');
+  assert.ok(coverage([79.5, 39.5]) < 0.05, 'bottom-right outer corner rounds off (was 1 with quad-size box)');
+  assert.ok(coverage([40, 20]) === 1, 'centre still fully covered');
+  assert.equal(pool.getStats().inUse, 0);
+  assert.deepEqual(env.errors, []);
+});
+
+test('m1045 P2-2: CSS-blend halo snapshots the quad footprint and u_matrix maps localPos to its fragment page', () => {
+  const { env, pool, comp } = setup();
+  const h = comp.beginGroup({
+    opacity: 0.5,
+    bounds: [100, 50, 80, 40],
+    blendMode: 'multiply',
+    children: [{ bounds: [100, 50, 80, 40], filter: 'drop-shadow(0 10px 30px rgba(0,0,0,0.5))' }],
+  });
+  assert.deepEqual(h.layerRect, { x: 45, y: -5, width: 190, height: 150 });
+  env.state.copyHistory.length = 0;
+  const params = comp.endGroup(h);
+  assert.deepEqual(params.backdropRect, [45, 0, 190, 145],
+    'backdrop snapshot covers the expanded quad footprint, not only the content box');
+  const draw = env.lastDraw();
+  assert.deepEqual(draw.uniforms.u_matrix, [1, 0, 0, 0, 1, 0, 100, 50, 1],
+    'blend-path u_matrix is content-anchored, not layerRect-anchored (was (45,-5))');
+  assert.deepEqual(draw.uniforms.u_layerSizePx, [80, 40], 'blend path also uploads content size (P2-1)');
+  assert.deepEqual(draw.uniforms.u_quadSizePx, [190, 150]);
+  assert.deepEqual(draw.uniforms.u_contentOffsetPx, [55, 55]);
+  const m = draw.uniforms.u_matrix;
+  const pageX = m[0] * 20 + m[3] * 20 + m[6];
+  const pageY = m[1] * 20 + m[4] * 20 + m[7];
+  assert.deepEqual([pageX, pageY], [120, 70]);
+  assert.deepEqual(params.quadMatrix, [1, 0, 0, 0, 1, 0, 45, -5, 1]);
+  assert.deepEqual(params.contentMatrix, [1, 0, 0, 0, 1, 0, 100, 50, 1]);
+  assert.equal(pool.getStats().inUse, 0);
+  assert.deepEqual(env.errors, []);
+});
+
+test('m1045 P2-3: capped huge outsets anchor on the content midpoint (non-zero margin on every side)', () => {
+  const huge = computeGroupPaintBounds(PARENT,
+    [{ bounds: [100, 50, 80, 40], filter: 'blur(1e9px)' }]);
+  assert.equal(huge.width, GROUP_LAYER_MAX_DIMENSION);
+  assert.equal(huge.height, GROUP_LAYER_MAX_DIMENSION);
+  assert.deepEqual([huge.x, huge.y], [-8052, -8122], 'window centred on content midpoint, not pinned to contentEdge - cap');
+  assert.ok(huge.x < PARENT.x && PARENT.x + PARENT.width < huge.x + huge.width,
+    'both left and right margins > 0');
+  assert.ok(huge.y < PARENT.y && PARENT.y + PARENT.height < huge.y + huge.height,
+    'both top and bottom margins > 0');
+
+  const { env, pool, comp } = setup();
+  const h = comp.beginGroup({
+    opacity: 0.5,
+    bounds: [100, 50, 80, 40],
+    children: [{ bounds: [100, 50, 80, 40], filter: 'blur(1e9px)' }],
+  });
+  assert.deepEqual(h.layerRect, { x: -884, y: -954, width: 2048, height: 2048 });
+  assert.deepEqual(h.contentOffsetPx, [984, 1004]);
+  const rightMargin = h.layerRect.x + h.layerRect.width - (100 + 80);
+  const bottomMargin = h.layerRect.y + h.layerRect.height - (50 + 40);
+  assert.ok(rightMargin === 984 && bottomMargin === 1004,
+    `right/bottom margins non-zero (was 0): right ${rightMargin}, bottom ${bottomMargin}`);
+  comp.endGroup(h);
+
+  const right = comp.beginGroup({
+    opacity: 0.5,
+    bounds: [100, 50, 80, 40],
+    children: [{ bounds: [100, 50, 80, 40], boxShadow: '1e9px 0 0 black' }],
+  });
+  assert.ok(right.layerRect.x + right.layerRect.width > 180,
+    'huge rightward shadow keeps a non-zero right margin instead of 100% clip at x=180');
+  assert.ok(right.contentOffsetPx[0] > 0, 'leftover budget also lands on the left');
+  comp.endGroup(right);
+  assert.equal(pool.getStats().inUse, 0);
+  assert.deepEqual(env.errors, []);
+});

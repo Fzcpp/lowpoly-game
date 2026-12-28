@@ -721,10 +721,17 @@ export function computeGroupPaintBounds(contentRect, children = []) {
   if (![x0, y0, x1, y1].every(Number.isFinite)) return null;
   const max = GROUP_LAYER_MAX_DIMENSION;
   const fitAxis = (lo, hi, bLo, bSize) => {
-    const minOrigin = bLo + bSize - max;
-    const maxOrigin = bLo;
-    const start = Math.min(maxOrigin, Math.max(minOrigin, Math.floor(lo)));
-    const end = Math.max(start + 1, Math.min(bLo + max, Math.ceil(hi), start + max));
+    // Anchor the capped window on the content midpoint so a huge symmetric
+    // reach splits the leftover budget between both sides instead of pinning
+    // the window to `contentEdge - cap` with a 0px right/bottom margin
+    // (M1045 P2-3). A directional reach still wins whenever it fits: the
+    // window is clamped back so content stays inside and both edges track
+    // the desired paint bounds as far as the cap allows.
+    const mid = bLo + bSize / 2;
+    let start = Math.floor(Math.max(lo, mid - max / 2));
+    let end = Math.ceil(Math.min(hi, mid + max / 2));
+    if (end - start > max) start = end - max;
+    if (!(end > start)) end = start + 1;
     return [start, end];
   };
   const [ix0, ix1] = fitAxis(x0, x1, base.x, base.width);
@@ -1407,6 +1414,13 @@ export function createLayerCompositor(options = {}) {
     // extent-local, and `layerQuadMatrix` anchors them at the extent origin.
     // Content placement (placementRect) above stays on the content rect.
     const quadMatrix = layerQuadMatrix(layerRect, entry.localMatrix);
+    // Content-origin matrix: maps content-local shader coords (localPos) to
+    // parent page = localMatrix * (rect + localPos). The CSS-blend fragment
+    // computes `page = u_matrix * localPos`, so THIS matrix (not quadMatrix,
+    // which is anchored at layerRect and already had contentOffsetPx
+    // subtracted from localPos) must be uploaded on that path (P2-2). It
+    // equals quadMatrix byte-identically when contentOffsetPx is [0, 0].
+    const contentMatrix = layerQuadMatrix(rect, entry.localMatrix);
     const layerSize = entry.quadSizePx ? entry.quadSizePx.slice() : [rect.width, rect.height];
     const params = {
       groupId: entry.groupId,
@@ -1422,6 +1436,7 @@ export function createLayerCompositor(options = {}) {
       matrix: entry.matrix.slice(),
       localMatrix: entry.localMatrix.slice(),
       quadMatrix: quadMatrix.slice(),
+      contentMatrix: contentMatrix.slice(),
       matrix3: quadMatrix.slice(),
       layerSize: layerSize.slice(),
       frameSize: entry.frameSize.slice(),
@@ -1505,9 +1520,19 @@ export function createLayerCompositor(options = {}) {
         throw new Error(`drawCompositeQuad: CSS blend mode '${entry.cssBlendMode}' (group ${entry.groupId}) requires copyTexSubImage2D or blitFramebuffer for the backdrop snapshot`);
       }
       const placement = transformRectBounds(entry.rect, entry.localMatrix);
+      // Snapshot the drawn quad's placed footprint (layerRect under
+      // localMatrix), not only the content box, so halo pixels outside the
+      // border-box blend against the backdrop actually beneath them
+      // instead of clamped edge texels (P2-2). For non-expanded groups
+      // layerRect == rect and this is byte-identical to placement.
+      const quadPlacement = transformRectBounds(entry.layerRect || entry.rect, entry.localMatrix);
+      const footX0 = Math.min(placement.x, quadPlacement.x);
+      const footY0 = Math.min(placement.y, quadPlacement.y);
+      const footX1 = Math.max(placement.x + placement.width, quadPlacement.x + quadPlacement.width);
+      const footY1 = Math.max(placement.y + placement.height, quadPlacement.y + quadPlacement.height);
       const boundsRect = [
-        Math.floor(placement.x), Math.floor(placement.y),
-        Math.max(1, Math.ceil(placement.width)), Math.max(1, Math.ceil(placement.height)),
+        Math.floor(footX0), Math.floor(footY0),
+        Math.max(1, Math.ceil(footX1) - Math.floor(footX0)), Math.max(1, Math.ceil(footY1) - Math.floor(footY0)),
       ];
       // Intersect the placement with the parent attachment before snapshotting:
       // rotated/scaled/partially offscreen placements would otherwise hand
@@ -1667,11 +1692,19 @@ export function createLayerCompositor(options = {}) {
         }
         const matLoc = uniformLocation(program, 'u_matrix');
         if (matLoc !== null && matLoc !== undefined && typeof gl.uniformMatrix3fv === 'function') {
-          gl.uniformMatrix3fv(matLoc, false, new Float32Array(quadMatrix));
+          // Blend branch maps content-local localPos through u_matrix (blur.mjs
+          // page = u_matrix * localPos); the vertex stage uses quadMatrix only
+          // via drawn-vertex position and this same u_matrix, so the content-origin
+          // matrix (params.contentMatrix) must be uploaded here for expanded
+          // layers: localMatrix * (rect + localPos) lands on the fragment page.
+          // Non-expanded layers have contentOffsetPx [0,0] (and no quadSizePx,
+          // or a [content] quad for zero-offset extents) -> contentMatrix equals
+          // quadMatrix byte-identically (filter-exec.mjs convention, P2-2).
+          gl.uniformMatrix3fv(matLoc, false, new Float32Array(params.contentMatrix || quadMatrix));
         }
         const sizeLoc = uniformLocation(program, 'u_layerSizePx');
         if (sizeLoc !== null && sizeLoc !== undefined && typeof gl.uniform2f === 'function') {
-          gl.uniform2f(sizeLoc, layerSize[0], layerSize[1]);
+          gl.uniform2f(sizeLoc, params.contentWidth, params.contentHeight);
         }
         const layerSizeLoc = uniformLocation(program, 'u_layerSize');
         if (layerSizeLoc !== null && layerSizeLoc !== undefined && typeof gl.uniform2f === 'function') {
@@ -1776,7 +1809,10 @@ export function createLayerCompositor(options = {}) {
     }
     const sizePxLoc = uniformLocation(program, 'u_layerSizePx');
     if (sizePxLoc !== null && sizePxLoc !== undefined && typeof gl.uniform2f === 'function') {
-      gl.uniform2f(sizePxLoc, layerSize[0], layerSize[1]);
+      // Fragment SDF box is content-local (windowPos - u_contentOffsetPx), so
+      // u_layerSizePx must be the content size; u_quadSizePx (uploaded below)
+      // carries the expanded window size (filter-exec.mjs convention, P2-1).
+      gl.uniform2f(sizePxLoc, params.contentWidth, params.contentHeight);
     }
     uploadGroupFilterUniforms(gl, (name) => uniformLocation(program, name), entry.filter, entry.contentOffsetPx, entry.quadSizePx);
 
@@ -2041,8 +2077,15 @@ export function createLayerCompositor(options = {}) {
           Number.isFinite(poolMaxH) && poolMaxH > 0 ? poolMaxH : GROUP_LAYER_MAX_DIMENSION,
         )));
         const fitWindow = (lo, hi, rLo, rSize, cap) => {
-          const start = Math.floor(Math.min(Math.max(lo, rLo + rSize - cap), rLo));
-          const end = Math.ceil(Math.min(Math.max(hi, rLo + rSize), start + cap));
+          // Same midpoint-anchored cap as computeGroupPaintBounds' fitAxis
+          // (M1045 P2-3): clip the desired window to `cap` around the content
+          // midpoint so leftover budget splits across both sides instead of
+          // pinning the window to `contentEdge - cap` with 0px right/bottom.
+          const mid = rLo + rSize / 2;
+          let start = Math.floor(Math.max(lo, mid - cap / 2));
+          let end = Math.ceil(Math.min(hi, mid + cap / 2));
+          if (end - start > cap) start = end - cap;
+          if (!(end > start)) end = start + 1;
           return [start, end];
         };
         const [wx0, wx1] = fitWindow(expanded.x, expanded.x + expanded.width, rect.x, rect.width, maxW);
