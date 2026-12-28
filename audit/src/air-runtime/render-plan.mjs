@@ -7011,6 +7011,38 @@ export function buildRenderPlan(input = {}) {
   // paints below resolve glyph colors against the element-box frame. Saved/restored around nested
   // visits so children that declare their own clip start from a clean frame.
   let activeTextGradient = null;
+  // M1415: tree-authoritative resolved clip-path inheritance. The walk knows
+  // the real DOM parent/child chain and publishes node ancestry + clip-owner
+  // maps on the plan (`nodeParentIds` / `nodeClipShapes`) so the renderer
+  // resolves an ancestor's concrete shape across draw slices even when the
+  // ancestor item is absent from the slice. Composite items (backdrop-blur /
+  // filter) are consumed outside the renderer's repack path, so they
+  // additionally carry the nearest clipped ancestor's shape on the item.
+  // Plans with no resolved clip geometry keep their prior exact shape.
+  const nodeParentIds = new Map();
+  const nodeClipShapes = new Map();
+  let sawResolvedClip = false;
+  let activeInheritedClip = null;
+  const resolvedClipShapeOf = (style) => {
+    if (!style || typeof style !== 'object') return null;
+    const shape = style.resolvedClipPath;
+    if (!shape || typeof shape !== 'object' || Array.isArray(shape)) return null;
+    sawResolvedClip = true;
+    return shape;
+  };
+  const recordNodeAncestry = (nodeId, parentNodeId, ownClipShape) => {
+    if (typeof nodeId !== 'number' || !Number.isInteger(nodeId) || nodeId < 0) return;
+    if (typeof parentNodeId === 'number' && Number.isInteger(parentNodeId)) {
+      nodeParentIds.set(nodeId, parentNodeId);
+    }
+    if (ownClipShape) nodeClipShapes.set(nodeId, cloneExtraValue(ownClipShape));
+  };
+  const clipChainFor = (ownClipShape, ownerNodeId, inherited) => {
+    if (ownClipShape) {
+      return { shape: ownClipShape, ownerNodeId: typeof ownerNodeId === 'number' ? ownerNodeId : -1 };
+    }
+    return inherited || null;
+  };
   const textGradientColorAt = (glyphRect) => {
     if (!activeTextGradient) return null;
     const gr = activeTextGradient;
@@ -7569,6 +7601,14 @@ export function buildRenderPlan(input = {}) {
     // cloned like the symbolic clipPath so plans never alias provider records.
     if (fields.resolvedClipPath !== undefined && fields.resolvedClipPath !== null) {
       item.resolvedClipPath = cloneExtraValue(fields.resolvedClipPath);
+    } else if ((item.kind === RENDER_KIND.BACKDROP_BLUR || item.role === 'backdrop-blur' || item.role === 'filter')
+      && activeInheritedClip && activeInheritedClip.shape) {
+      // M1415: composite items (backdrop-blur / filter) are consumed outside
+      // the renderer's repack path, so they carry the nearest clipped
+      // ancestor's concrete shape directly for parseItemMask; ordinary
+      // descendant draw items stay metadata-free and resolve the clip through
+      // the plan-level tree ancestry maps in the renderer.
+      item.resolvedClipPath = cloneExtraValue(activeInheritedClip.shape);
     }
     if (fields.clipBox !== undefined && fields.clipBox !== null) item.clipBox = cloneExtraValue(fields.clipBox);
     if (fields.filter !== undefined && Array.isArray(fields.filter) && fields.filter.length > 0) {
@@ -8874,7 +8914,7 @@ export function buildRenderPlan(input = {}) {
         ...(pseudoFields || {}),
         ...(styleExtras || {}),
       });
-      backdropBlurs.push({
+      const backdropMirror = {
         nodeId,
         itemIndex: backdropIndex,
         bounds: screen.slice(),
@@ -8883,7 +8923,16 @@ export function buildRenderPlan(input = {}) {
         blur: blurPx,
         opacity,
         ...(pseudoFields || {}),
-      });
+      };
+      // M1415: carry the concrete resolved clip geometry (own clip-path or
+      // inherited ancestor shape stamped on the item) onto the backdropBlurs
+      // mirror so the backdrop-blur pass masks the blur to the polygon
+      // bounds; symbolic-only clip metadata keeps the legacy mirror shape.
+      const backdropClipItem = items[backdropIndex];
+      if (backdropClipItem && backdropClipItem.resolvedClipPath) {
+        backdropMirror.resolvedClipPath = cloneExtraValue(backdropClipItem.resolvedClipPath);
+      }
+      backdropBlurs.push(backdropMirror);
     }
 
     // M851: element `filter` composite item. The chain was parsed upstream
@@ -9159,6 +9208,10 @@ export function buildRenderPlan(input = {}) {
     const opacity = clamp01(ctx.opacity * style.opacity);
     const localMatrix = elementLocalTransform(originNode, style, rect, true).matrix;
     const styleExtras = extrasItemFields(style);
+    const pseudoClipShape = resolvedClipShapeOf(style);
+    const savedInheritedClip = activeInheritedClip;
+    activeInheritedClip = clipChainFor(pseudoClipShape, nodeId, ctx.inheritedClip || null);
+    try {
     let clipScreen = ctx.clipScreen;
     if (entry.clipRect !== null) {
       const extraClip = [entry.clipRect.x - viewport.scrollX, entry.clipRect.y - viewport.scrollY, entry.clipRect.w, entry.clipRect.h];
@@ -9179,6 +9232,9 @@ export function buildRenderPlan(input = {}) {
     }
     // Pseudo gradient frame consumed by emitPseudoContent above; restore the origin frame.
     activeTextGradient = savedTextGradient;
+    } finally {
+      activeInheritedClip = savedInheritedClip;
+    }
   }
 
   function visitTextNode(node, ctx) {
@@ -9228,6 +9284,14 @@ export function buildRenderPlan(input = {}) {
     const selectionRecord = cloneSelectionStyle(effectiveStyle.selectionStyle)
       || cloneSelectionStyle(ctx.inheritedSelectionStyle || null);
     const textExtras = extrasItemFields(effectiveStyle);
+    // M1415: register the text node's parent link (the renderer walks it to
+    // the clipped ancestor) and track the effective clip chain for any
+    // composite descendant emitted in this subtree.
+    const textNodeId = nodeIdOf(node);
+    recordNodeAncestry(textNodeId, ctx.parentNodeId, null);
+    const savedInheritedClip = activeInheritedClip;
+    activeInheritedClip = clipChainFor(resolvedClipShapeOf(effectiveStyle), textNodeId, ctx.inheritedClip || null);
+    try {
     // M850: ellipsis paint truncation. Only a layout-flagged box (M740/M790 already truncated
     // the measured line to the container) with a nowrap effective style paints the truncated
     // prefix + trailing ellipsis instead of the full provider run; everything else is legacy.
@@ -9378,6 +9442,9 @@ export function buildRenderPlan(input = {}) {
         }
       }
     }
+    } finally {
+      activeInheritedClip = savedInheritedClip;
+    }
   }
 
   function visit(node, ctx) {
@@ -9418,6 +9485,12 @@ export function buildRenderPlan(input = {}) {
     const visible = style.visibilityExplicit ? style.visibility === VISIBILITY.VISIBLE : ctx.visible !== false;
     const opacity = clamp01(ctx.opacity * style.opacity);
     const nodeId = nodeIdOf(node);
+    const ownResolvedClip = resolvedClipShapeOf(style);
+    recordNodeAncestry(nodeId, ctx.parentNodeId, ownResolvedClip);
+    const inheritedClip = clipChainFor(ownResolvedClip, nodeId, ctx.inheritedClip || null);
+    const savedInheritedClip = activeInheritedClip;
+    activeInheritedClip = inheritedClip;
+    try {
     const { matrix: localMatrix, bakedShift } = elementLocalTransform(node, style, rect, false);
     const styleExtras = extrasItemFields(style);
 
@@ -9475,6 +9548,9 @@ export function buildRenderPlan(input = {}) {
     const childCtx = {
       clip: childClip,
       clipScreen: childClipScreen,
+      // M1415: tree clip context + parent node id for descendants/pseudos.
+      inheritedClip,
+      parentNodeId: nodeId,
       opacity,
       visible,
       inheritedTextStroke: style.textStroke || ctx.inheritedTextStroke || null,
@@ -9514,6 +9590,9 @@ export function buildRenderPlan(input = {}) {
       else visit(entry.child, childCtx);
     }
     activeTextGradient = savedTextGradient;
+    } finally {
+      activeInheritedClip = savedInheritedClip;
+    }
   }
 
   if (pseudoResolver) collectResolverPseudoEntries(root);
@@ -9521,6 +9600,8 @@ export function buildRenderPlan(input = {}) {
   visit(root, {
     clip: null,
     clipScreen: null,
+    inheritedClip: null,
+    parentNodeId: -1,
     opacity: 1,
     visible: true,
     inheritedTextStroke: null,
@@ -9563,6 +9644,13 @@ export function buildRenderPlan(input = {}) {
     gradTable: gradientTable.build(),
     viewport,
   };
+  // M1415: publish tree clip ancestry only for plans that actually declare
+  // resolved clip-path geometry, so clip-free plans keep their exact prior
+  // field set (byte-identical JSON / snapshots).
+  if (sawResolvedClip) {
+    plan.nodeParentIds = Object.fromEntries(nodeParentIds);
+    plan.nodeClipShapes = Object.fromEntries(nodeClipShapes);
+  }
   if (animationSamplingActive && animationSampleCount > 0) {
     Object.defineProperty(plan, AIR_PLAN_ANIMATION_META, {
       value: Object.freeze({

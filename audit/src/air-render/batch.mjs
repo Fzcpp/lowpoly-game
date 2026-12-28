@@ -4936,6 +4936,13 @@ export function clipShapeCoveragePx(shape, x, y) {
   return clamp01(0.5 + insideDist);
 }
 
+// M1415: stable per-builder identity stamped (non-enumerable) on every
+// ClipShapeTableBuilder descriptor. Renderer GL-state caches key on this
+// token instead of the backing `_data` array reference, which is replaced
+// when the builder grows (16->32 rows) and is shared/mutated when one
+// builder is reused across draw slices.
+const CLIP_TABLE_OWNER = Symbol('air-render.clipTableOwner');
+
 export class ClipShapeTableBuilder {
   constructor(options = {}) {
     const initialRows = Math.max(1, Math.round(finiteOr(options.initialRows, 16)));
@@ -4952,6 +4959,7 @@ export class ClipShapeTableBuilder {
       version: this.version,
       maxPolygonPoints: MAX_CLIP_POLYGON_POINTS,
     };
+    Object.defineProperty(this._descriptor, CLIP_TABLE_OWNER, { value: this, enumerable: false });
   }
 
   get shapeCount() {
@@ -5090,6 +5098,7 @@ export function normalizeClipTableInput(table) {
       width: CLIP_TABLE_WIDTH,
       height: Math.max(1, Math.floor(floats.length / (CLIP_TABLE_WIDTH * 4))),
       version: undefined,
+      owner: null,
       source: table,
       isData: true,
     };
@@ -5108,11 +5117,69 @@ export function normalizeClipTableInput(table) {
       width,
       height,
       version: typeof resolved.version === 'number' ? resolved.version : undefined,
+      owner: resolved[CLIP_TABLE_OWNER] || null,
       source: resolved,
       isData: true,
     };
   }
   return { texture: resolved, isData: false, source: resolved };
+}
+
+// M1415: table uploads are tightly packed RGBA32F rows (UNPACK_ROW_LENGTH=0,
+// SKIP_*=0, ALIGNMENT=4, no vertical flip / premultiply). A shared WebGL2
+// context (Three.js leaves UNPACK_FLIP_Y_WEBGL=true, and hosts may dirty
+// ROW_LENGTH/SKIP_*) would otherwise flip multi-row clip tables (slot s
+// reads row h-1-s) or skew rows. Pin the tight-unpack tuple for each table
+// upload and restore the caller's values in the upload finally, mirroring
+// air-texture M1331. Never throws: missing pixelStorei / getParameter or
+// rejected params are skipped best-effort.
+const UNPACK_PIN_NAMES = Object.freeze([
+  ['UNPACK_FLIP_Y_WEBGL', 0x9240, false],
+  ['UNPACK_PREMULTIPLY_ALPHA_WEBGL', 0x9241, false],
+  ['UNPACK_ROW_LENGTH', 0x0cf2, 0],
+  ['UNPACK_SKIP_ROWS', 0x0cf6, 0],
+  ['UNPACK_SKIP_PIXELS', 0x0cf4, 0],
+  ['UNPACK_ALIGNMENT', 0x0cf5, 4],
+]);
+
+function tableEnumOf(gl, name, fallback) {
+  try {
+    const v = gl ? gl[name] : undefined;
+    return typeof v === 'number' && Number.isFinite(v) ? v : fallback;
+  } catch (_e) {
+    return fallback;
+  }
+}
+
+function pinTableUnpackState(gl) {
+  const saved = [];
+  if (!gl || typeof gl.pixelStorei !== 'function') return saved;
+  const canQuery = typeof gl.getParameter === 'function';
+  for (let i = 0; i < UNPACK_PIN_NAMES.length; i += 1) {
+    const [name, fallbackEnum, pinned] = UNPACK_PIN_NAMES[i];
+    const pname = tableEnumOf(gl, name, fallbackEnum);
+    if (canQuery) {
+      try {
+        const prev = gl.getParameter(pname);
+        if (typeof prev === 'boolean' || (typeof prev === 'number' && Number.isFinite(prev))) {
+          saved.push([pname, prev]);
+        }
+      } catch (_e) { /* unreadable flag: skip restore, still pin */ }
+    }
+    try {
+      gl.pixelStorei(pname, pinned);
+    } catch (_e) { /* unsupported enum on a minimal mock: best-effort */ }
+  }
+  return saved;
+}
+
+function restoreTableUnpackState(gl, saved) {
+  if (!gl || typeof gl.pixelStorei !== 'function' || !Array.isArray(saved) || saved.length === 0) return;
+  for (let i = 0; i < saved.length; i += 1) {
+    try {
+      gl.pixelStorei(saved[i][0], saved[i][1]);
+    } catch (_e) { /* best-effort restore */ }
+  }
 }
 
 export function ensureClipTableGLTexture(gl, table, state) {
@@ -5123,7 +5190,14 @@ export function ensureClipTableGLTexture(gl, table, state) {
   }
 
   const allocW = nextPowerOfTwo(Math.max(2, norm.width));
-  const allocH = nextPowerOfTwo(Math.max(1, norm.height));
+  // M1415: allocate for the table's full backing capacity (the clip builder
+  // pads rows to a power of two), not just the current height. Mid-frame
+  // slice height changes (1->2->...) then refresh rows inside the SAME
+  // texture instead of deleting/recreating it between slices; recreation
+  // only happens when the backing capacity grows (e.g. 16->32 rows for 17
+  // shapes) or on first use.
+  const capacityRows = Math.max(norm.height, Math.floor(norm.data.length / Math.max(1, norm.width * 4)));
+  const allocH = nextPowerOfTwo(Math.max(1, capacityRows));
   let needNewTexture = !state.texture || state.allocatedWidth !== allocW || state.allocatedHeight !== allocH;
 
   // M1312: borrow TEXTURE_UNIT_CLIP only for the upload. A foreign
@@ -5151,10 +5225,14 @@ export function ensureClipTableGLTexture(gl, table, state) {
     prevBinding = undefined;
   }
 
+  let deletedTexture = null;
+  let unpackSaved = [];
   try {
+    unpackSaved = pinTableUnpackState(gl);
     if (needNewTexture) {
       if (state.texture && typeof gl.deleteTexture === 'function') {
         gl.deleteTexture(state.texture);
+        deletedTexture = state.texture;
       }
       state.texture = gl.createTexture();
       gl.bindTexture(gl.TEXTURE_2D, state.texture);
@@ -5165,6 +5243,13 @@ export function ensureClipTableGLTexture(gl, table, state) {
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
       state.allocatedWidth = allocW;
       state.allocatedHeight = allocH;
+      // Fresh immutable storage has no rows yet: invalidate the uploaded
+      // signature so the upload below always runs (and a failed upload
+      // retries instead of trusting the deleted texture's signature).
+      state.uploadedVersion = undefined;
+      state.uploadedData = null;
+      state.uploadedWidth = 0;
+      state.uploadedHeight = 0;
     } else {
       gl.bindTexture(gl.TEXTURE_2D, state.texture);
     }
@@ -5200,7 +5285,11 @@ export function ensureClipTableGLTexture(gl, table, state) {
     // record the table as already-bound in their frame cache right
     // after this call and _bind*Texture then skips its bind, so
     // leaving it bound keeps that cache truthful.
-    if (switched && prevBinding !== undefined && prevBinding !== null) {
+    // M1415: never restore a binding this call just deleted (height /
+    // capacity recreation saved the old table texture as prevBinding):
+    // leave the NEW table texture bound and let the renderer re-sync its
+    // frame cache instead of rebinding a deleted texture.
+    if (switched && prevBinding !== undefined && prevBinding !== null && prevBinding !== deletedTexture) {
       try {
         gl.bindTexture(gl.TEXTURE_2D, prevBinding);
       } catch (_) { /* best-effort restore */ }
@@ -5210,6 +5299,7 @@ export function ensureClipTableGLTexture(gl, table, state) {
         gl.activeTexture(prevActive !== undefined && prevActive !== null ? prevActive : texture0Enum);
       } catch (_) { /* best-effort restore */ }
     }
+    restoreTableUnpackState(gl, unpackSaved);
   }
 }
 
@@ -5248,10 +5338,14 @@ export function ensureGradientTableGLTexture(gl, table, state) {
     prevBinding = undefined;
   }
 
+  let deletedTexture = null;
+  let unpackSaved = [];
   try {
+    unpackSaved = pinTableUnpackState(gl);
     if (needNewTexture) {
       if (state.texture && typeof gl.deleteTexture === 'function') {
         gl.deleteTexture(state.texture);
+        deletedTexture = state.texture;
       }
       state.texture = gl.createTexture();
       gl.bindTexture(gl.TEXTURE_2D, state.texture);
@@ -5262,6 +5356,10 @@ export function ensureGradientTableGLTexture(gl, table, state) {
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
       state.allocatedWidth = allocW;
       state.allocatedHeight = allocH;
+      state.uploadedVersion = undefined;
+      state.uploadedData = null;
+      state.uploadedWidth = 0;
+      state.uploadedHeight = 0;
     } else {
       gl.bindTexture(gl.TEXTURE_2D, state.texture);
     }
@@ -5297,7 +5395,9 @@ export function ensureGradientTableGLTexture(gl, table, state) {
     // record the table as already-bound in their frame cache right
     // after this call and _bind*Texture then skips its bind, so
     // leaving it bound keeps that cache truthful.
-    if (switched && prevBinding !== undefined && prevBinding !== null) {
+    // M1415: never restore a binding this call just deleted; the new
+    // table texture stays bound and the renderer re-syncs its frame cache.
+    if (switched && prevBinding !== undefined && prevBinding !== null && prevBinding !== deletedTexture) {
       try {
         gl.bindTexture(gl.TEXTURE_2D, prevBinding);
       } catch (_) { /* best-effort restore */ }
@@ -5307,6 +5407,7 @@ export function ensureGradientTableGLTexture(gl, table, state) {
         gl.activeTexture(prevActive !== undefined && prevActive !== null ? prevActive : texture0Enum);
       } catch (_) { /* best-effort restore */ }
     }
+    restoreTableUnpackState(gl, unpackSaved);
   }
 }
 
