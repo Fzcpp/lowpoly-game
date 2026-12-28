@@ -402,6 +402,24 @@ function verticallyOverlaps(a, b) {
   return Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y) > 0;
 }
 
+// Pre-candidate guard for the duplicate scan: count copies per normalized
+// text first (O(n)), and shed any text whose copies exceed the anomaly cap.
+// Only copies within a grid cell of cap+1 others can ever intersect, so a
+// cell-dense text above the cap still flows to the adjacency walk below
+// while a sparse frequent list (e.g. 10k rows at distinct y) never enters
+// the bucketing or union-find stage at all.
+function guardDupTexts(candidates, options) {
+  const counts = new Map();
+  const survivors = new Set();
+  for (const candidate of candidates) {
+    const count = (counts.get(candidate.normalized) || 0) + 1;
+    counts.set(candidate.normalized, count);
+    if (count > options.maxAnomaliesPerCode + 1) survivors.add(candidate.normalized);
+  }
+  if (survivors.size === 0) return candidates;
+  return candidates.filter((candidate) => survivors.has(candidate.normalized));
+}
+
 function horizontalGap(a, b) {
   if (a.x + a.w <= b.x) return b.x - (a.x + a.w);
   if (b.x + b.w <= a.x) return a.x - (b.x + b.w);
@@ -647,6 +665,7 @@ function scanDuplicateText(boxes, textRuns, options, anomalies, itemCount = 0) {
   }
   // textRuns whose first glyph already contributed a line box are skipped
   // (the `boxes` pass covers them); orphan runs become candidates here.
+  // Duplicate textRuns pointing at the same instance keep one candidate.
   for (const run of textRuns) {
     const normalized = normalizeText(readField(run, 'text'));
     if (!normalized) continue;
@@ -662,7 +681,7 @@ function scanDuplicateText(boxes, textRuns, options, anomalies, itemCount = 0) {
     });
   }
   const byText = new Map();
-  for (const candidate of candidates) {
+  for (const candidate of guardDupTexts(candidates, options)) {
     const list = byText.get(candidate.normalized);
     if (list) list.push(candidate);
     else byText.set(candidate.normalized, [candidate]);
