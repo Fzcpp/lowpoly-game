@@ -569,6 +569,16 @@ function srgbLinearChannelToGamma(c) {
   return c < 0 ? -mag : mag;
 }
 
+// CSS Color 4 extended sRGB EOTF (gamma sRGB -> linear-light sRGB), the
+// inverse curve above, also sign-preserving. display-p3 shares the sRGB
+// transfer function (spec sample code: lin_P3 = lin_sRGB), so its
+// components must be decoded through this function before the P3 matrix.
+function srgbChannelToLinear(c) {
+  const abs = Math.abs(c);
+  const mag = abs <= 0.04045 ? abs / 12.92 : Math.pow((abs + 0.055) / 1.055, 2.4);
+  return c < 0 ? -mag : mag;
+}
+
 // CSS Color 4 reference matrices (row-major, out = M * [x, y, z]^T):
 // linear Display P3 (D65) -> XYZ (D65) -> linear sRGB (D65).
 const LINEAR_P3_TO_XYZ_D65 = [
@@ -612,9 +622,15 @@ function parseColorFunction(text) {
     );
   }
   if (space === 'display-p3') {
-    // color(display-p3 ...) components are linear-light P3 values;
-    // CSS Color 4 defines no separate display-p3-linear space.
-    const xyz = applyMatrix3(LINEAR_P3_TO_XYZ_D65, r, g, b);
+    // color(display-p3 ...) components are sRGB-transfer-encoded P3
+    // values (display-p3 shares the sRGB transfer function): decode
+    // each component to linear light before the P3 -> XYZ matrix.
+    const xyz = applyMatrix3(
+      LINEAR_P3_TO_XYZ_D65,
+      srgbChannelToLinear(r),
+      srgbChannelToLinear(g),
+      srgbChannelToLinear(b),
+    );
     const lin = applyMatrix3(XYZ_D65_TO_LINEAR_SRGB, xyz[0], xyz[1], xyz[2]);
     return rgba(
       srgbLinearChannelToGamma(lin[0]),
@@ -640,9 +656,10 @@ function parseColorFunction(text) {
  * OKLab/OKLCH results are converted to sRGB with out-of-gamut channels
  * clamped. color(srgb-linear ...) applies the CSS Color 4 extended sRGB
  * companding curve (sign-preserving) to the linear-light components;
- * color(display-p3 ...) treats its components as linear-light Display P3
- * and converts them through XYZ (D65) to linear sRGB before the same
- * companding; both clamp the resulting channels to sRGB [0,1].
+ * color(display-p3 ...) components are sRGB-transfer-encoded Display P3
+ * values, decoded to linear light with the extended sRGB EOTF and
+ * converted through XYZ (D65) to linear sRGB before the same companding;
+ * both clamp the resulting channels to sRGB [0,1].
  * `calc()`/`var()` inside a color are not resolved here (callers
  * resolve `var()` first) and yield null. Returns null for anything
  * unrecognized or unsupported.

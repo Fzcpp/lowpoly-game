@@ -140,7 +140,7 @@ test('M725 malformed hsl/color forms keep the throwing contract (no silent accep
   // here instead of the former "both reject" agreement.
   assertRgbaClose(
     (() => { const c = parseAirStyleColor('color(display-p3 0.2 0.4 0.6)'); return [c.r, c.g, c.b, c.a]; })(),
-    [0.4301819492927318, 0.6714569711362696, 0.8115457855146261, 1],
+    [0.10405649654580151, 0.40593247414535655, 0.6170019532400826, 1],
     1e-6,
   );
   const linear = parseAirStyleColor('color(srgb-linear 0.2 0.4 0.6)');
