@@ -954,7 +954,9 @@ function shadowListOutset(value, { boxShadow = false } = {}) {
 // exposes it as `params.clipPath`, but the shipped group fragment
 // (`GROUP_LAYER_FRAGMENT` in blur.mjs) declares no `u_mask*` uniforms and
 // performs no point-in-polygon test — that path exists only in
-// `BACKDROP_COMPOSITE_FRAGMENT`. Polygon masking on the default composite
+// `BACKDROP_COMPOSITE_FRAGMENT`, whose polygon vertices live in an RGBA32F
+// data texture with a MAX_MASK_POINTS = 4096 domain ceiling (M1476; no
+// 64-slot uniform array). Polygon masking on the default composite
 // path is therefore deferred/record-only: a polygon-clipped group
 // composites as a border-box rounded-rect quad unless the host consumes
 // `params.clipPath` via a custom `options.program` or renderer hook
@@ -977,14 +979,16 @@ function normalizeClipPath(clipPath, width, height) {
       if (rawPoints.length < 3) {
         throw new RangeError(`beginGroup: clipPath polygon needs at least 3 points, got ${rawPoints.length}`);
       }
-      // M1262 r1 (P2-1): same fail-closed bound as the sibling mask shader
-      // (`normalizeBackdropMask` / MAX_MASK_POINTS in blur.mjs). The built-in
-      // group fragment does not consume polygon points yet (record-only on
-      // the default path, see the drawCompositeQuad contract note), but a
-      // custom consumer forwarding them to the 64-slot mask shader must
-      // fail closed here instead of truncating/clamping silently.
+      // M1262 r1 (P2-1) / M1476: same fail-closed bound as the sibling mask
+      // shader (`normalizeBackdropMask` / MAX_MASK_POINTS in blur.mjs), which
+      // is texture-backed with a 4096-point domain ceiling (no 64-slot
+      // uniform array). The built-in group fragment does not consume polygon
+      // points yet (record-only on the default path, see the
+      // drawCompositeQuad contract note), but a custom consumer forwarding
+      // them to the mask shader must fail closed here instead of
+      // truncating/clamping silently.
       if (rawPoints.length > MAX_MASK_POINTS) {
-        throw new RangeError(`beginGroup: clipPath polygon has ${rawPoints.length} points, exceeding the ${MAX_MASK_POINTS} point shader bound`);
+        throw new RangeError(`beginGroup: clipPath polygon has ${rawPoints.length} points, exceeding the ${MAX_MASK_POINTS} point mask domain ceiling`);
       }
       if (clipPath.fillRule !== undefined && clipPath.fillRule !== null
         && clipPath.fillRule !== 'evenodd' && clipPath.fillRule !== 'nonzero') {

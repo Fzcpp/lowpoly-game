@@ -256,7 +256,7 @@ test('m1262: identity-filter opacity-1 group stays legacy-sized (no extended all
   assert.deepEqual(env.errors, []);
 });
 
-test('m1262 r1: polygon point count is bounded by the sibling shader bound (fail-closed before acquire)', () => {
+test('m1262 r1: polygon point count is bounded by the sibling shader domain ceiling (fail-closed before acquire)', () => {
   const { env, pool, comp, acquireSizes } = setup();
   const points64 = Array.from({ length: 64 }, (_, i) => [i, i % 7]);
   const h = comp.beginGroup({
@@ -265,20 +265,38 @@ test('m1262 r1: polygon point count is bounded by the sibling shader bound (fail
     clipPath: { type: 'polygon', points: points64 },
   });
   const params = comp.endGroup(h);
-  assert.equal(params.clipPath.points.length, 64, 'a 64-point polygon (the shader bound) is accepted');
+  assert.equal(params.clipPath.points.length, 64, 'a 64-point polygon is accepted');
+
+  // M1476: the sibling mask shader is texture-backed with a 4096-point domain
+  // ceiling, so 100-point and 4096-point clipPath polygons are valid records.
+  const points100 = Array.from({ length: 100 }, (_, i) => [i, i % 7]);
+  const h100 = comp.beginGroup({
+    opacity: 0.5,
+    bounds: [0, 0, 100, 80],
+    clipPath: { type: 'polygon', points: points100 },
+  });
+  assert.equal(comp.endGroup(h100).clipPath.points.length, 100, 'a 100-point polygon is accepted (no 64-slot cap)');
+
+  const pointsCeiling = Array.from({ length: 4096 }, (_, i) => [i, i % 7]);
+  const hCeiling = comp.beginGroup({
+    opacity: 0.5,
+    bounds: [0, 0, 100, 80],
+    clipPath: { type: 'polygon', points: pointsCeiling },
+  });
+  assert.equal(comp.endGroup(hCeiling).clipPath.points.length, 4096, 'a 4096-point polygon (the domain ceiling) is accepted');
 
   const before = acquireSizes.length;
-  const points100 = Array.from({ length: 100 }, (_, i) => [i, i % 7]);
+  const pointsOverflow = Array.from({ length: 4097 }, (_, i) => [i, i % 7]);
   assert.throws(
     () => comp.beginGroup({
       opacity: 0.5,
       bounds: [0, 0, 100, 80],
-      clipPath: { type: 'polygon', points: points100 },
+      clipPath: { type: 'polygon', points: pointsOverflow },
     }),
-    /64 point shader bound/,
-    'an oversize polygon fails closed instead of truncating in a 64-slot mask consumer',
+    /4096 point mask domain ceiling/,
+    'a polygon above the domain ceiling fails closed instead of truncating in the mask consumer',
   );
-  assert.equal(acquireSizes.length, before, 'oversize polygon throws before any FBO acquire');
+  assert.equal(acquireSizes.length, before, 'over-ceiling polygon throws before any FBO acquire');
   assert.equal(comp.getStackDepth(), 0);
   assert.equal(pool.getStats().inUse, 0);
   assert.deepEqual(env.errors, []);
