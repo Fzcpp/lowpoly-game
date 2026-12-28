@@ -98,10 +98,6 @@ function safeNumber(value) {
   return typeof value === 'number' && Number.isFinite(value) ? normalizeZero(value) : NaN;
 }
 
-function safeFiniteNonNegative(value) {
-  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? normalizeZero(value) : undefined;
-}
-
 function safePositiveInt(value) {
   return typeof value === 'number' && Number.isInteger(value) && value >= 1 ? value : undefined;
 }
