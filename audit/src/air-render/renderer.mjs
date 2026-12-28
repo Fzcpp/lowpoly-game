@@ -16,6 +16,7 @@
  *   缺失时默认抛结构化 Error（code=ERR_AIR_RENDER_TEXTURE_MISSING），可选 missingTexturePolicy:'skip'。
  * - 共享上下文：beginFrame 快照、endFrame 还原 VAO/ARRAY_BUFFER/activeTexture/纹理单元 0,1,2/程序/viewport/
  *   colorMask/混合方程（RGB+Alpha）与因子（RGB+Alpha，blendFuncSeparate 还原；blendColor 的 RGBA 亦保存还原）/
+ *   clearColor（COLOR_CLEAR_VALUE 的 RGBA，beginFrame 清屏覆盖前快照、还原时以 gl.clearColor 写回）/
  *   caps（isEnabled 开关）/scissor 矩形/depthFunc+cullFace+depthMask+frontFace/framebuffer 绑定（FRAMEBUFFER 及
  *   READ/DRAW_FRAMEBUFFER_BINDING，绑定目标顺序为整体优先、缺失时回退到 READ/DRAW 双目标）；
  *   快照覆盖的全部字段均为外部（如 Three.js）可在帧间修改的可变管线状态，逐帧实时查询、绝不跨帧缓存，
@@ -133,6 +134,7 @@ const GL = Object.freeze({
   BLEND_EQUATION_RGB: 0x8009,
   BLEND_EQUATION_ALPHA: 0x883d,
   BLEND_COLOR: 0x8005,
+  COLOR_CLEAR_VALUE: 0x0c22,
   SCISSOR_BOX: 0x0c10,
   FRAMEBUFFER_BINDING: 0x8ca6,
   READ_FRAMEBUFFER_BINDING: 0x8caa,
@@ -1162,6 +1164,10 @@ export class WebGL2InstancedRenderer {
       }
       const viewport = copyQuadParam(gl.getParameter(GL.VIEWPORT));
       const colorMask = copyQuadParam(gl.getParameter(GL.COLOR_WRITEMASK));
+      // M1339: the external clear color is mutable shared state too.
+      // beginFrame({clear}) overwrites it and a foreign Three renderer (and
+      // air-composite) cache and rely on their own value surviving AIR.
+      const clearColor = copyQuadParam(optionalContextParam(gl, 'COLOR_CLEAR_VALUE'));
       const scissorBox = copyQuadParam(gl.getParameter(GL.SCISSOR_BOX));
       return {
         valid: true,
@@ -1177,6 +1183,7 @@ export class WebGL2InstancedRenderer {
         program: gl.getParameter(GL.CURRENT_PROGRAM),
         viewport,
         colorMask,
+        clearColor,
         scissorBox,
         blendSrc: gl.getParameter(GL.BLEND_SRC_RGB),
         blendDst: gl.getParameter(GL.BLEND_DST_RGB),
@@ -1261,6 +1268,11 @@ export class WebGL2InstancedRenderer {
     }
     if (saved.viewport && typeof gl.viewport === 'function') gl.viewport(saved.viewport[0], saved.viewport[1], saved.viewport[2], saved.viewport[3]);
     if (saved.colorMask && typeof gl.colorMask === 'function') gl.colorMask(saved.colorMask[0], saved.colorMask[1], saved.colorMask[2], saved.colorMask[3]);
+    // M1339: older cached snapshots have no clearColor (undefined) and skip —
+    // never pass undefined to a setter. A present quad restores verbatim.
+    if (saved.clearColor && typeof gl.clearColor === 'function') {
+      gl.clearColor(saved.clearColor[0], saved.clearColor[1], saved.clearColor[2], saved.clearColor[3]);
+    }
     const blendOne = gl.ONE !== undefined ? gl.ONE : GL.ONE;
     const blendZero = gl.ZERO !== undefined ? gl.ZERO : GL.ZERO;
     const srcRGB = saved.blendSrc !== undefined && saved.blendSrc !== null ? saved.blendSrc : blendOne;
