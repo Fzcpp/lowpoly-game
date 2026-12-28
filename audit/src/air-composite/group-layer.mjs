@@ -1,5 +1,6 @@
 import { createCompositePrograms, MAX_MASK_POINTS, normalizeRadii, shaderSources } from './blur.mjs';
 import { buildFilterMatrix, isIdentityColorMatrix } from './filters.mjs';
+import { parseShadowList } from '../air-style/values.mjs';
 
 const GL_FALLBACK = Object.freeze({
   FRAMEBUFFER: 0x8d40,
@@ -512,10 +513,40 @@ export function filterBlurOutset(blur) {
   return Number.isFinite(reach) ? reach : GROUP_LAYER_MAX_DIMENSION;
 }
 
+// M1461: parse a CSS shadow declaration string through air-style's canonical
+// `parseShadowList` owner (CSS Backgrounds 3 / Text Decoration 3 `<shadow>`
+// grammar: 2-4 lengths, optional color and `inset` in any order, comma-separated
+// layer lists preserved front-to-back). Returns the canonical layer list, or
+// null for invalid/empty/`none` declarations. Never throws.
+function parseShadowStringLayers(text) {
+  try {
+    const parsed = parseShadowList(text);
+    return Array.isArray(parsed) && parsed.length > 0 ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+// Adapt one canonical `parseShadowList` layer record
+// (`{ offsetX, offsetY, blur, spread, color, inset }`) to the group-layer
+// geometry record `{ offsetX, offsetY, blur, spread }` (blur clamped to >= 0,
+// matching the legacy parser). Color/inset are not part of the outset contract.
+function shadowGeometryFromCanonicalLayer(layer) {
+  return {
+    offsetX: finiteOrZero(layer.offsetX),
+    offsetY: finiteOrZero(layer.offsetY),
+    blur: Math.max(0, finiteOrZero(layer.blur)),
+    spread: finiteOrZero(layer.spread),
+  };
+}
+
 // Parse one CSS shadow value (`offsetX offsetY [blur [spread]] [color]` in
-// any order) or a structured `{ offsetX|dx|x, offsetY|dy|y, blur|blurRadius,
-// spread }` object. Returns null when the geometry is unreadable instead
-// of throwing: outset derivation must fail safe, never fail the group.
+// any CSS-legal order) or a structured `{ offsetX|dx|x, offsetY|dy|y,
+// blur|blurRadius, spread }` object / render-plan tuple. Returns null when the
+// geometry is unreadable instead of throwing: outset derivation must fail
+// safe, never fail the group. CSS strings delegate to the canonical air-style
+// `parseShadowList` grammar; multi-layer CSS lists return null here (lists go
+// through `parseShadowOutset`).
 export function parseShadowOutsetInput(value) {
   if (value === null || value === undefined) return null;
   if (typeof value === 'object' && !Array.isArray(value) && !ArrayBuffer.isView(value)) {
@@ -556,100 +587,32 @@ export function parseShadowOutsetInput(value) {
     };
   }
   if (typeof value !== 'string') return null;
-  const lengths = [];
-  for (const token of splitTopLevelWhitespace(value)) {
-    if (token === '' || token.includes('(') || token.includes(')')) continue;
-    const n = parseCssPxLength(token);
-    if (n !== null) lengths.push(n);
-  }
-  if (lengths.length < 2) return null;
-  return {
-    offsetX: lengths[0],
-    offsetY: lengths[1],
-    blur: lengths.length > 2 ? Math.max(0, lengths[2]) : 0,
-    spread: lengths.length > 3 ? lengths[3] : 0,
-  };
+  const layers = parseShadowStringLayers(value);
+  if (!layers || layers.length !== 1) return null;
+  return shadowGeometryFromCanonicalLayer(layers[0]);
 }
 
 // M1045: outset for one CSS shadow declaration (or a single shadow object).
 // `boxShadow: true` treats `inset` as zero outset: inset shadows paint inside
 // the element border box by CSS. Text-shadow and drop-shadow() have no inset.
-// Comma-separated lists are split outside parentheses and reduced by max
-// reach so `rgb(a, b, c)` commas never split a shadow and a later shadow's
-// offset never becomes an earlier shadow's spread.
+// M1461: CSS strings (including comma-separated lists) parse through the
+// canonical air-style `parseShadowList`; each non-inset layer contributes its
+// outset and the list reduces by max reach.
 export function parseShadowOutset(value, { boxShadow = false } = {}) {
   if (boxShadow && value !== null && typeof value === 'object' && safeField(value, 'inset')) return 0;
   if (typeof value !== 'string') {
     const parsed = parseShadowOutsetInput(value);
     return parsed ? shadowOutsetFor(parsed) : 0;
   }
+  const layers = parseShadowStringLayers(value);
+  if (!layers) return 0;
   let best = 0;
-  for (const part of splitTopLevelCommas(value)) {
-    if (boxShadow && hasInsetKeyword(part)) continue;
-    const parsed = parseShadowOutsetInput(part);
-    if (parsed) best = Math.max(best, shadowOutsetFor(parsed));
+  for (const layer of layers) {
+    if (boxShadow && layer.inset === true) continue;
+    const reach = shadowOutsetFor(shadowGeometryFromCanonicalLayer(layer));
+    if (reach > best) best = reach;
   }
   return best;
-}
-
-function splitTopLevelCommas(text) {
-  const parts = [];
-  let start = 0;
-  let depth = 0;
-  let quote = null;
-  for (let i = 0; i < text.length; i += 1) {
-    const ch = text[i];
-    if (quote) {
-      if (ch === '\\') i += 1;
-      else if (ch === quote) quote = null;
-      continue;
-    }
-    if (ch === '"' || ch === "'") quote = ch;
-    else if (ch === '(') depth += 1;
-    else if (ch === ')') depth = Math.max(0, depth - 1);
-    else if (ch === ',' && depth === 0) {
-      parts.push(text.slice(start, i));
-      start = i + 1;
-    }
-  }
-  parts.push(text.slice(start));
-  return parts;
-}
-
-function splitTopLevelWhitespace(text) {
-  const tokens = [];
-  let start = -1;
-  let depth = 0;
-  let quote = null;
-  for (let i = 0; i < text.length; i += 1) {
-    const ch = text[i];
-    if (quote) {
-      if (ch === '\\') i += 1;
-      else if (ch === quote) quote = null;
-      continue;
-    }
-    if (ch === '"' || ch === "'") {
-      if (start < 0) start = i;
-      quote = ch;
-      continue;
-    }
-    if (ch === '(') depth += 1;
-    else if (ch === ')') depth = Math.max(0, depth - 1);
-    if (depth === 0 && /\s/.test(ch)) {
-      if (start >= 0) {
-        tokens.push(text.slice(start, i));
-        start = -1;
-      }
-    } else if (start < 0) {
-      start = i;
-    }
-  }
-  if (start >= 0) tokens.push(text.slice(start));
-  return tokens;
-}
-
-function hasInsetKeyword(part) {
-  return splitTopLevelWhitespace(part).some((token) => token.toLowerCase() === 'inset');
 }
 
 // Paren- and quote-aware CSS filter function splitter (same scanning rules as
