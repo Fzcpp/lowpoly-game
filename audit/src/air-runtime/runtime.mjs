@@ -3384,6 +3384,32 @@ export function createAirRuntime(deps) {
         frameDirtyNodes.push(node);
         frameDirtyRecords.push(mask !== null && mask !== undefined ? { node, mask } : node);
       }
+      // Sibling (`+` / `~`), structural pseudo-class and `:has()` fan-out lives
+      // in the resolver: expand the frame's dirty records once, right before
+      // style resolution, so both tree-driven (`doc.onDirtyBatch` →
+      // `handleDirty`) and direct `runtime.handleDirty([...])` callers update
+      // sibling-dependent rules without manually dirtying the sibling.
+      if (frameDirtyRecords.length > 0 && typeof styleResolver.expandDirty === 'function') {
+        let expanded = null;
+        try {
+          expanded = styleResolver.expandDirty(frameDirtyRecords, { viewport, timestamp });
+        } catch (_expandDirtyError) {
+          expanded = null;
+        }
+        if (Array.isArray(expanded) && expanded.length > 0) {
+          frameDirtyRecords.length = 0;
+          const frameDirtyNodeSet = new Set(frameDirtyNodes);
+          for (let i = 0; i < expanded.length; i += 1) {
+            const record = expanded[i];
+            if (!record || typeof record !== 'object' || !record.node) continue;
+            frameDirtyRecords.push(record);
+            if (!frameDirtyNodeSet.has(record.node)) {
+              frameDirtyNodeSet.add(record.node);
+              frameDirtyNodes.push(record.node);
+            }
+          }
+        }
+      }
       frameResolveOptions = { viewport, timestamp };
       const layoutT0 = readNow();
       const layoutNeeded = frameState.fullResolve || frameState.layoutDirty || typeof layoutOfFn !== 'function';

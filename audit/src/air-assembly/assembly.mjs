@@ -1224,6 +1224,11 @@ function withResolverTransformTable(callerTables, resolver) {
 /**
  * Create the AIR1 runtime assembly.
  * @param {object} options
+ * @param {object} [options.doc] existing VirtualDocument to own as the single
+ *   live tree (scripts, style, layout and runtime share this one document; no
+ *   HTML serialization or re-parse happens when supplied). `cssTexts` is then
+ *   the sole stylesheet source (inline `<style>` texts are already collected
+ *   there in document order); `options.html` is ignored when `options.doc` is set.
  * @param {string} [options.html]
  * @param {string[]} [options.cssTexts]
  * @param {string} [options.baseUrl]
@@ -1297,7 +1302,15 @@ export function createAir1RuntimeAssembly(options = {}) {
     );
   }
 
-  const html = normalizeHtml(options.html);
+  const providedDoc = options.doc !== undefined && options.doc !== null ? options.doc : null;
+  if (providedDoc !== null
+    && (typeof providedDoc !== 'object' || !providedDoc.documentElement || typeof providedDoc.documentElement !== 'object')) {
+    throw airAssemblyError(
+      AIR_ASSEMBLY_ERROR.INVALID_OPTIONS,
+      'createAir1RuntimeAssembly: options.doc must be a VirtualDocument with a documentElement',
+    );
+  }
+  const html = providedDoc ? '' : normalizeHtml(options.html);
   const cssTexts = normalizeCssTexts(options.cssTexts);
   const composite = normalizeComposite(options.composite);
   const compositeOptions = normalizeCompositeOptions(options.compositeOptions);
@@ -1470,8 +1483,8 @@ export function createAir1RuntimeAssembly(options = {}) {
   //   - `styleResolver._pseudoEpoch`: `invalidatePseudoState` (hover/active epoch);
   //   - `styleResolver.stats.recomputedCount`: every element/pseudo cache-miss
   //     recompute — class/style/attr changes via `resolveDirty`, pseudo-state changes
-  //     via `resolveNode`/`resolvePseudo` (including doc-sync's `refreshLiveStyle`),
-  //     and on-demand recovery refreshes;
+  //     via `resolveNode`/`resolvePseudo` (including air-input / getComputedStyle
+  //     on-demand node resolution), and on-demand recovery refreshes;
   //   - `_cache` / `_pseudoCache` sizes: dropped or cleared entries (private
   //     invalidation paths and recovery refreshes);
   //   - `pseudoDescriptorEpoch`: `syncPseudoElements` publish/clear of descriptors;
@@ -1521,10 +1534,14 @@ export function createAir1RuntimeAssembly(options = {}) {
   }
 
   try {
-    doc = buildDocumentFromHtml(html);
+    doc = providedDoc || buildDocumentFromHtml(html);
     const root = doc.documentElement || doc.body || doc;
 
-    const cssSources = collectStyleTexts(doc, cssTexts);
+    // With a caller-owned document (`options.doc`), `<style>` elements remain
+    // in the live DOM and their texts are already part of the ordered
+    // `cssTexts` list; scanning the document again would parse every inline
+    // stylesheet twice.
+    const cssSources = providedDoc ? cssTexts.slice() : collectStyleTexts(doc, cssTexts);
     const compiled = compileCssTextsToRules(cssSources);
     // M915: keep the winning clip-path declaration of every compiled rule for
     // extras recovery (forms the resolver cascade rejects never reach the

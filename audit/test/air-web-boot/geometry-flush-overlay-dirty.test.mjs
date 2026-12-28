@@ -287,17 +287,18 @@ test('M1414 active CSS transition ticks still present updated frames without a b
 // Fix 2: dedupe syncLiveDocument per tick
 // ---------------------------------------------------------------------------
 
-test('M1414 idle render ticks call documentSync.flushLiveDirty once (duplicate per-tick sync removed)', async () => {
+test('M1414 idle render ticks flush the single document once per tick (duplicate per-tick sync removed)', async () => {
   const html = '<html><body><div id="msg" style="width:80px;height:20px">idle</div><script>setup</script></body></html>';
   const { boot } = createDomBoot(html);
   try {
     await boot.init();
     assert.equal(boot.mode, 'dom-ui');
+    assert.equal(boot.documentSync, null, 'no document mirror exists on the single tree');
     let flushCalls = 0;
-    const originalFlush = boot.documentSync.flushLiveDirty;
-    boot.documentSync.flushLiveDirty = (...args) => {
+    const originalFlush = boot.doc.flushDirtyBatch;
+    boot.doc.flushDirtyBatch = (...args) => {
       flushCalls += 1;
-      return originalFlush.apply(boot.documentSync, args);
+      return originalFlush.apply(boot.doc, args);
     };
     const first = boot.render(16);
     assert.equal(first.rendered, true);
@@ -305,16 +306,16 @@ test('M1414 idle render ticks call documentSync.flushLiveDirty once (duplicate p
     const idle = boot.render(32);
     assert.equal(idle.rendered, false);
     assert.equal(idle.assembly.reason, 'clean');
-    assert.equal(flushCalls, 2, 'idle tick syncs exactly once (was twice)');
+    assert.equal(flushCalls, 2, 'idle tick flushes exactly once (was twice)');
     const idleTwo = boot.render(48);
     assert.equal(idleTwo.rendered, false);
-    assert.equal(flushCalls, 3, 'second idle tick also syncs exactly once');
+    assert.equal(flushCalls, 3, 'second idle tick also flushes exactly once');
   } finally {
     boot.dispose();
   }
 });
 
-test('M1414 game rAF DOM mutations sync after the drain and flush to docSync before the same-tick frame', async () => {
+test('M1414 game rAF DOM mutations sync after the drain and reach the runtime through the single doc dirty channel before the same-tick frame', async () => {
   const html = '<html><body><div id="msg" style="width:80px;height:20px">before</div><script>setup</script></body></html>';
   const { boot } = createDomBoot(html, (record) => {
     const win = record.win;
@@ -325,10 +326,10 @@ test('M1414 game rAF DOM mutations sync after the drain and flush to docSync bef
   try {
     await boot.init();
     let flushCalls = 0;
-    const originalFlush = boot.documentSync.flushLiveDirty;
-    boot.documentSync.flushLiveDirty = (...args) => {
+    const originalFlush = boot.doc.flushDirtyBatch;
+    boot.doc.flushDirtyBatch = (...args) => {
       flushCalls += 1;
-      return originalFlush.apply(boot.documentSync, args);
+      return originalFlush.apply(boot.doc, args);
     };
     const events = [];
     const runtime = boot.runtimeHandle.runtime;
@@ -346,19 +347,21 @@ test('M1414 game rAF DOM mutations sync after the drain and flush to docSync bef
     const rendered = boot.render(16);
     assert.equal(rendered.rendered, true);
     assert.equal(rendered.drainedCallbacks, 1, 'queued game rAF callback ran in the drain');
-    assert.equal(flushCalls, 2, 'pre-drain sync plus post-drain sync after the mutation');
+    assert.equal(flushCalls, 2, 'pre-drain flush plus post-drain flush after the mutation');
     assert.equal(boot.doc.hasPendingDirty(), false, 'mutated DOM records were flushed');
     assert.deepEqual(textsOfPlan(boot), ['AFTER-RAF'], 'mutation flushed before the same-tick frame plan');
+    const dirtyEvents = events.filter((entry) => entry.startsWith('dirty:'));
+    assert.deepEqual(dirtyEvents, ['dirty:1'], 'the mutated node reached runtime.handleDirty exactly once (single channel)');
     const dirtyIndex = events.findIndex((entry) => entry.startsWith('dirty:'));
     const renderIndex = events.indexOf('renderFrame');
-    assert.ok(dirtyIndex >= 0, 'flushed records were forwarded to runtime.handleDirty');
+    assert.ok(dirtyIndex >= 0, 'flushed records were delivered via doc.onDirtyBatch → runtime.handleDirty');
     assert.ok(renderIndex > dirtyIndex, 'dirty records reached the runtime before the assembly frame ran');
 
     const flushesBeforeIdle = flushCalls;
     const idle = boot.render(32);
     assert.equal(idle.rendered, false);
     assert.equal(idle.assembly.reason, 'clean');
-    assert.equal(flushCalls, flushesBeforeIdle + 1, 'following idle tick syncs exactly once');
+    assert.equal(flushCalls, flushesBeforeIdle + 1, 'following idle tick flushes exactly once');
   } finally {
     boot.dispose();
   }
@@ -382,10 +385,10 @@ test('M1414 webgl2-3d game rAF mutations inside the split drain flush on the nex
     await boot.init();
     const spy = spyRuntimeOverlay(boot);
     let flushCalls = 0;
-    const originalFlush = boot.documentSync.flushLiveDirty;
-    boot.documentSync.flushLiveDirty = (...args) => {
+    const originalFlush = boot.doc.flushDirtyBatch;
+    boot.doc.flushDirtyBatch = (...args) => {
       flushCalls += 1;
-      return originalFlush.apply(boot.documentSync, args);
+      return originalFlush.apply(boot.doc, args);
     };
     boot.render(16);
     assert.equal(boot.doc.hasPendingDirty(), true, 'in-frame drain mutation stays pending after the tick');
@@ -505,26 +508,23 @@ test('M1414 getBoundingClientRect inside an active render pass does not recurse 
 
 test('M1414 reentrant getRect inside flushGeometry does not recurse', () => {
   const live = buildDocumentFromHtml('<html><body><div id="box"></div></body></html>');
-  const asm = buildDocumentFromHtml('<html><body><div id="box"></div></body></html>');
   live.flushDirtyBatch({ notify: false });
   const liveBox = live.getElementById('box');
-  const asmBox = asm.getElementById('box');
   let flushCalls = 0;
   let nestedResult = null;
   let feedback = null;
   feedback = createLayoutFeedback({
     doc: live,
     getViewport: () => ({ width: 400, height: 300, dpr: 1 }),
-    resolveNode: (node) => (node === liveBox ? asmBox : null),
     flushGeometry: () => {
       flushCalls += 1;
       nestedResult = feedback.getRect(liveBox);
-      feedback.captureLayoutResult({ nodes: new Map([[asmBox, { x: 4, y: 5, w: 30, h: 20 }]]) }, { width: 400, height: 300 });
+      feedback.captureLayoutResult({ nodes: new Map([[liveBox, { x: 4, y: 5, w: 30, h: 20 }]]) }, { width: 400, height: 300 });
       return true;
     },
   });
   feedback.attach();
-  feedback.attachAssembly({ doc: asm, layoutEngine: { layoutTree() { return { nodes: new Map() }; } } });
+  feedback.attachAssembly({ doc: live, layoutEngine: { layoutTree() { return { nodes: new Map() }; } } });
   const rect = feedback.getRect(liveBox);
   assert.equal(flushCalls, 1, 'reentrant read inside flushGeometry did not invoke the callback again');
   assert.equal(nestedResult, null, 'reentrant read returned the current (empty) map without recursing');
@@ -536,33 +536,23 @@ test('M1414 reentrant getRect inside flushGeometry does not recurse', () => {
 
 test('M1414 missing-box flush runs once for connected rendered nodes and skips display:none/detached nodes', () => {
   const live = buildDocumentFromHtml('<html><body><div id="shown"></div><div id="hidden-inline" style="display:none"></div><div id="hidden-attr" hidden></div></body></html>');
-  const asm = buildDocumentFromHtml('<html><body><div id="shown"></div><div id="hidden-inline" style="display:none"></div><div id="hidden-attr" hidden></div></body></html>');
   live.flushDirtyBatch({ notify: false });
   const liveShown = live.getElementById('shown');
-  const asmShown = asm.getElementById('shown');
   const liveHiddenInline = live.getElementById('hidden-inline');
-  const asmHiddenInline = asm.getElementById('hidden-inline');
   const liveHiddenAttr = live.getElementById('hidden-attr');
-  const asmHiddenAttr = asm.getElementById('hidden-attr');
-  const map = new Map([
-    [liveShown, asmShown],
-    [liveHiddenInline, asmHiddenInline],
-    [liveHiddenAttr, asmHiddenAttr],
-  ]);
   let flushCalls = 0;
   let feedback = null;
   feedback = createLayoutFeedback({
     doc: live,
     getViewport: () => ({ width: 400, height: 300, dpr: 1 }),
-    resolveNode: (node) => map.get(node) || null,
     flushGeometry: () => {
       flushCalls += 1;
-      feedback.captureLayoutResult({ nodes: new Map([[asmShown, { x: 1, y: 2, w: 5, h: 6 }]]) }, { width: 400, height: 300 });
+      feedback.captureLayoutResult({ nodes: new Map([[liveShown, { x: 1, y: 2, w: 5, h: 6 }]]) }, { width: 400, height: 300 });
       return true;
     },
   });
   feedback.attach();
-  feedback.attachAssembly({ doc: asm, layoutEngine: { layoutTree() { return { nodes: new Map() }; } } });
+  feedback.attachAssembly({ doc: live, layoutEngine: { layoutTree() { return { nodes: new Map() }; } } });
 
   assert.equal(feedback.getRect(liveHiddenInline), null);
   assert.equal(feedback.getRect(liveHiddenAttr), null);
@@ -582,18 +572,15 @@ test('M1414 missing-box flush runs once for connected rendered nodes and skips d
 
 test('M1414 invalidateBoxes generation stamp refuses pre-invalidate runtime boxes and serves fresh flushes or captures', () => {
   const live = buildDocumentFromHtml('<html><body><div id="b"></div></body></html>');
-  const asm = buildDocumentFromHtml('<html><body><div id="b"></div></body></html>');
   live.flushDirtyBatch({ notify: false });
   const liveB = live.getElementById('b');
-  const asmB = asm.getElementById('b');
   let runtimeBox = { x: 1, y: 1, w: 10, h: 10 };
-  let engineBoxMap = new Map([[asmB, { x: 1, y: 1, w: 10, h: 10 }]]);
+  let engineBoxMap = new Map([[liveB, { x: 1, y: 1, w: 10, h: 10 }]]);
   const engine = { layoutTree() { return { nodes: engineBoxMap }; } };
   let flushCalls = 0;
   const feedback = createLayoutFeedback({
     doc: live,
     getViewport: () => ({ width: 400, height: 300, dpr: 1 }),
-    resolveNode: (node) => (node === liveB ? asmB : null),
     flushGeometry: () => {
       flushCalls += 1;
       runtimeBox = { x: 20, y: 21, w: 30, h: 31 };
@@ -602,9 +589,9 @@ test('M1414 invalidateBoxes generation stamp refuses pre-invalidate runtime boxe
   });
   feedback.attach();
   feedback.attachAssembly({
-    doc: asm,
+    doc: live,
     layoutEngine: engine,
-    runtime: { getLayoutBox: (node) => (node === asmB ? runtimeBox : null) },
+    runtime: { getLayoutBox: (node) => (node === liveB ? runtimeBox : null) },
   });
   engine.layoutTree();
   const before = feedback.getRect(liveB);
@@ -620,22 +607,21 @@ test('M1414 invalidateBoxes generation stamp refuses pre-invalidate runtime boxe
 
   // Without flushGeometry, a fresh non-runtime capture is served instead of the stale runtime box.
   runtimeBox = { x: 1, y: 1, w: 10, h: 10 };
-  engineBoxMap = new Map([[asmB, { x: 1, y: 1, w: 10, h: 10 }]]);
+  engineBoxMap = new Map([[liveB, { x: 1, y: 1, w: 10, h: 10 }]]);
   const captureOnly = createLayoutFeedback({
     doc: live,
     getViewport: () => ({ width: 400, height: 300, dpr: 1 }),
-    resolveNode: (node) => (node === liveB ? asmB : null),
   });
   captureOnly.attach();
   captureOnly.attachAssembly({
-    doc: asm,
+    doc: live,
     layoutEngine: engine,
-    runtime: { getLayoutBox: (node) => (node === asmB ? runtimeBox : null) },
+    runtime: { getLayoutBox: (node) => (node === liveB ? runtimeBox : null) },
   });
   engine.layoutTree();
   assert.equal(captureOnly.getRect(liveB).width, 10);
   captureOnly.invalidateBoxes();
-  engineBoxMap = new Map([[asmB, { x: 5, y: 6, w: 44, h: 12 }]]);
+  engineBoxMap = new Map([[liveB, { x: 5, y: 6, w: 44, h: 12 }]]);
   engine.layoutTree({}, { viewport: { width: 400, height: 300 } });
   const fresh = captureOnly.getRect(liveB);
   assert.equal(fresh.width, 44, 'fresh capture served instead of the pre-invalidate runtime box');
@@ -644,22 +630,21 @@ test('M1414 invalidateBoxes generation stamp refuses pre-invalidate runtime boxe
 
   // A runtime layout pass (styleOf + dirtyNodes context) clears the stale stamp for runtime queries.
   runtimeBox = { x: 7, y: 8, w: 55, h: 16 };
-  engineBoxMap = new Map([[asmB, { x: 7, y: 8, w: 55, h: 16 }]]);
+  engineBoxMap = new Map([[liveB, { x: 7, y: 8, w: 55, h: 16 }]]);
   const runtimePassFb = createLayoutFeedback({
     doc: live,
     getViewport: () => ({ width: 400, height: 300, dpr: 1 }),
-    resolveNode: (node) => (node === liveB ? asmB : null),
   });
   runtimePassFb.attach();
   runtimePassFb.attachAssembly({
-    doc: asm,
+    doc: live,
     layoutEngine: engine,
-    runtime: { getLayoutBox: (node) => (node === asmB ? runtimeBox : null) },
+    runtime: { getLayoutBox: (node) => (node === liveB ? runtimeBox : null) },
   });
   engine.layoutTree();
   runtimePassFb.invalidateBoxes();
   runtimeBox = { x: 9, y: 10, w: 66, h: 17 };
-  engine.layoutTree(asm.documentElement, { viewport: { width: 400, height: 300 }, styleOf: () => null, dirtyNodes: [] });
+  engine.layoutTree(live.documentElement, { viewport: { width: 400, height: 300 }, styleOf: () => null, dirtyNodes: [] });
   const afterRuntimePass = runtimePassFb.getRect(liveB);
   assert.equal(afterRuntimePass.width, 66, 'runtime pass capture clears the stale stamp');
   assert.ok(runtimePassFb.getStats().runtimeHits >= 1);

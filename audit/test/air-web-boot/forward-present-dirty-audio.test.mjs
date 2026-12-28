@@ -658,16 +658,19 @@ test('markRenderOnlyDirty falls back to STYLE-only root dirty when unsupported, 
     assert.equal(dirtyCalls[1][0].mask, DIRTY.STYLE);
 
     const hud = boot1.doc.getElementById('hud');
+    const docBatches = [];
+    const offDoc = boot1.doc.onDirtyBatch((batch) => docBatches.push(batch));
     hud.textContent = 'changed';
     boot1.render(40);
+    offDoc();
     const rootStyleMarks = dirtyCalls.filter((records) => (
       records.length === 1 && records[0].node === root && records[0].mask === DIRTY.STYLE
     ));
     assert.equal(rootStyleMarks.length, 3, 'real overlay dirty state forwards the fallback root STYLE mark too');
-    assert.ok(dirtyCalls.length >= 4, 'the flushed DOM dirty record is forwarded alongside the overlay mark');
+    assert.equal(dirtyCalls.length, 3, 'DOM mutations are not manually forwarded to runtime.handleDirty (single doc.onDirtyBatch channel)');
     assert.ok(
-      dirtyCalls.slice(2).some((records) => records.some((record) => record.mask !== null)),
-      'DOM dirty forwarding is preserved on the fallback path',
+      docBatches.some((batch) => batch.some((record) => record.node === hud && typeof record.mask === 'number' && record.mask !== 0)),
+      'the flushed DOM dirty record is delivered through the single document dirty channel once',
     );
   } finally {
     boot1.dispose();
@@ -756,36 +759,33 @@ test('markRenderOnlyDirty falls back to STYLE-only root dirty when unsupported, 
   }
 });
 
-test('layout feedback prefers runtime.getLayoutBox over captured layout maps', () => {
+test('layout feedback prefers runtime.getLayoutBox over captured layout maps on the same single-tree node', () => {
   const live = buildDocumentFromHtml('<html><body><div id="a"></div></body></html>');
-  const asm = buildDocumentFromHtml('<html><body><div id="a"></div></body></html>');
   const liveA = live.getElementById('a');
-  const asmA = asm.getElementById('a');
   const runtimeCalls = [];
   const feedback = createLayoutFeedback({
     doc: live,
-    resolveNode: (node) => (node === liveA ? asmA : null),
     getViewport: () => ({ width: 400, height: 300, dpr: 1 }),
   });
   feedback.attach();
   const engine = {
     layoutTree() {
-      return { nodes: new Map([[asmA, { x: 1, y: 1, w: 5, h: 5 }]]) };
+      return { nodes: new Map([[liveA, { x: 1, y: 1, w: 5, h: 5 }]]) };
     },
   };
   feedback.attachAssembly({
-    doc: asm,
+    doc: live,
     layoutEngine: engine,
     runtime: {
       getLayoutBox(node) {
         runtimeCalls.push(node);
-        return node === asmA ? { x: 9, y: 8, w: 30, h: 20, contentW: 28 } : null;
+        return node === liveA ? { x: 9, y: 8, w: 30, h: 20, contentW: 28 } : null;
       },
     },
   });
   engine.layoutTree();
   const rect = feedback.getRect(liveA);
-  assert.deepEqual(runtimeCalls, [asmA]);
+  assert.deepEqual(runtimeCalls, [liveA], 'runtime query receives the queried node directly');
   assert.deepEqual(rect, {
     x: 9, y: 8, width: 30, height: 20, left: 9, top: 8, right: 39, bottom: 28, clipRect: null,
   });
@@ -801,10 +801,8 @@ test('layout feedback prefers runtime.getLayoutBox over captured layout maps', (
 
 test('layout feedback uses runtime.layoutBoxes when getLayoutBox is absent and invalidates its cache on layout passes', () => {
   const live = buildDocumentFromHtml('<html><body><div id="b"></div></body></html>');
-  const asm = buildDocumentFromHtml('<html><body><div id="b"></div></body></html>');
   const liveB = live.getElementById('b');
-  const asmB = asm.getElementById('b');
-  let boxMap = new Map([[asmB, { x: 2, y: 3, w: 40, h: 10 }]]);
+  let boxMap = new Map([[liveB, { x: 2, y: 3, w: 40, h: 10 }]]);
   let layoutBoxesCalls = 0;
   const engine = {
     layoutTree() {
@@ -813,12 +811,11 @@ test('layout feedback uses runtime.layoutBoxes when getLayoutBox is absent and i
   };
   const feedback = createLayoutFeedback({
     doc: live,
-    resolveNode: (node) => (node === liveB ? asmB : null),
     getViewport: () => ({ width: 400, height: 300, dpr: 1 }),
   });
   feedback.attach();
   feedback.attachAssembly({
-    doc: asm,
+    doc: live,
     layoutEngine: engine,
     runtime: {
       layoutBoxes() {
@@ -834,7 +831,7 @@ test('layout feedback uses runtime.layoutBoxes when getLayoutBox is absent and i
   assert.equal(feedback.getRect(liveB).width, 40);
   assert.equal(layoutBoxesCalls, 1, 'layoutBoxes snapshot cached across lookups between layout passes');
 
-  boxMap = new Map([[asmB, { x: 4, y: 5, w: 60, h: 12 }]]);
+  boxMap = new Map([[liveB, { x: 4, y: 5, w: 60, h: 12 }]]);
   engine.layoutTree();
   const second = feedback.getRect(liveB);
   assert.equal(second.width, 60, 'layout pass invalidated the cached layoutBoxes snapshot');
@@ -845,14 +842,12 @@ test('layout feedback uses runtime.layoutBoxes when getLayoutBox is absent and i
   feedback.detach();
 });
 
-test('layout feedback falls back to captured layout maps with structural pairing when runtime query is absent', () => {
+test('layout feedback falls back to captured layout maps keyed by the same node when runtime query is absent', () => {
   const live = buildDocumentFromHtml('<html><body><div id="c"></div></body></html>');
-  const asm = buildDocumentFromHtml('<html><body><div id="c"></div></body></html>');
   const liveC = live.getElementById('c');
-  const asmC = asm.getElementById('c');
   const engine = {
     layoutTree() {
-      return { nodes: new Map([[asmC, { x: 7, y: 8, w: 9, h: 10 }]]) };
+      return { nodes: new Map([[liveC, { x: 7, y: 8, w: 9, h: 10 }]]) };
     },
   };
   const feedback = createLayoutFeedback({
@@ -860,7 +855,7 @@ test('layout feedback falls back to captured layout maps with structural pairing
     getViewport: () => ({ width: 400, height: 300, dpr: 1 }),
   });
   feedback.attach();
-  feedback.attachAssembly({ doc: asm, layoutEngine: engine });
+  feedback.attachAssembly({ doc: live, layoutEngine: engine });
   engine.layoutTree();
   const rect = feedback.getRect(liveC);
   assert.deepEqual(rect, {
@@ -870,7 +865,7 @@ test('layout feedback falls back to captured layout maps with structural pairing
   assert.equal(stats.runtimeQuery, false);
   assert.equal(stats.runtimeHits, 0);
   assert.ok(stats.hits >= 1);
-  assert.ok(stats.pairedNodes >= 1, 'structural pairing fallback paired live document nodes');
+  assert.ok(stats.captures >= 1);
   feedback.detach();
 });
 
@@ -887,11 +882,11 @@ test('real assembly layout feedback reports runtime box queries including post-i
   try {
     await boot.init();
     assert.equal(boot.layout.getStats().runtimeQuery, true);
+    assert.equal(boot.runtimeHandle.doc, boot.doc, 'single tree: runtime document is the live game document');
     boot.render(16);
     const box = boot.doc.getElementById('box');
     const rect = boot.layout.getRect(box);
-    const asmBox = boot.documentSync.resolveAssemblyNode(box);
-    const runtimeBox = boot.runtimeHandle.runtime.getLayoutBox(asmBox);
+    const runtimeBox = boot.runtimeHandle.runtime.getLayoutBox(box);
     assert.ok(runtimeBox, 'runtime getLayoutBox returned a box after the layout pass');
     assert.deepEqual(rect, {
       x: runtimeBox.x,
@@ -914,12 +909,10 @@ test('real assembly layout feedback reports runtime box queries including post-i
     boot.doc.body.appendChild(added);
     boot.render(32);
     const addedRect = boot.layout.getRect(added);
-    assert.ok(addedRect, 'post-init node got a runtime layout box through doc-sync pairing');
+    assert.ok(addedRect, 'post-init node got a runtime layout box on the same document');
     assert.equal(addedRect.width, 50);
     assert.equal(addedRect.height, 20);
-    const addedAsm = boot.documentSync.resolveAssemblyNode(added);
-    assert.ok(addedAsm);
-    const addedRuntimeBox = boot.runtimeHandle.runtime.getLayoutBox(addedAsm);
+    const addedRuntimeBox = boot.runtimeHandle.runtime.getLayoutBox(added);
     assert.ok(addedRuntimeBox);
     assert.equal(addedRuntimeBox.w, 50);
     assert.equal(addedRuntimeBox.h, 20);

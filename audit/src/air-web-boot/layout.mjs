@@ -5,15 +5,12 @@
  * through `doc._layoutProvider` (and nodes' `_layoutRect()`). Boot attaches a provider that
  * returns AIR1 runtime layout boxes:
  *
- * - The AIR1 runtime computes layout over the assembly's own VirtualDocument each frame.
- *   When the assembly runtime exposes `getLayoutBox(node)` / `layoutBoxes()` (M547), box
- *   lookups prefer that runtime query through the doc-sync node pairing (`options.resolveNode`);
- *   otherwise `attachAssembly` wraps `assembly.layoutEngine.layoutTree` and captures the
- *   returned `{ nodes: Map<node, box> }` snapshot into a WeakMap keyed by node (the fallback
- *   when the runtime query is unavailable or throws).
- * - `options.resolveNode(liveNode)` (optionally supplied by boot's document synchronizer)
- *   maps boot document nodes to their live assembly counterparts; when absent, the module
- *   falls back to pairing `bootDoc` -> `assemblyDoc` structurally (`pairDocuments`).
+ * - One shared VirtualDocument: the AIR1 runtime lays out the same nodes the boot `doc`
+ *   exposes. When the assembly runtime exposes `getLayoutBox(node)` / `layoutBoxes()` (M547),
+ *   box lookups query the runtime directly with the same node; otherwise `attachAssembly`
+ *   wraps `assembly.layoutEngine.layoutTree` and captures the returned
+ *   `{ nodes: Map<node, box> }` snapshot into a WeakMap keyed by that same node (the
+ *   fallback when the runtime query is unavailable or throws).
  * - Every capture replaces the previous box snapshot so nodes omitted from a later layout
  *   pass (for example `display: none` subtrees) never keep stale geometry.
  * - `invalidateBoxes()` clears the snapshot (boot calls it on host resize before the
@@ -372,31 +369,6 @@ function callFallback(fallback, node, doc) {
   return null;
 }
 
-function pairDocuments(bootDoc, assemblyDoc, pairs) {
-  if (!bootDoc || !assemblyDoc || bootDoc === assemblyDoc) return 0;
-  let paired = 0;
-  function pairNodes(bootNode, assemblyNode) {
-    if (!bootNode || !assemblyNode) return;
-    pairs.set(bootNode, assemblyNode);
-    paired += 1;
-    const bootKids = bootNode.childNodes || [];
-    const assemblyKids = assemblyNode.childNodes || [];
-    let j = 0;
-    for (let i = 0; i < bootKids.length; i += 1) {
-      const a = bootKids[i];
-      if (!a || a.nodeType !== 1) continue;
-      while (j < assemblyKids.length && assemblyKids[j].nodeType !== 1) j += 1;
-      const b = assemblyKids[j];
-      if (b && tagOf(b) === tagOf(a)) {
-        pairNodes(a, b);
-        j += 1;
-      }
-    }
-  }
-  pairNodes(bootDoc.documentElement, assemblyDoc.documentElement);
-  return paired;
-}
-
 function iterableLayoutMap(result) {
   if (!result || typeof result !== 'object') return null;
   if (result instanceof Map) return result;
@@ -622,12 +594,9 @@ export function createLayoutFeedback(options = {}) {
     ? options.getViewport
     : () => ({ width: 800, height: 600, dpr: 1 });
   const fallback = options.fallback !== undefined && options.fallback !== null ? options.fallback : null;
-  const resolveNode = typeof options.resolveNode === 'function' ? options.resolveNode : null;
-  const getPairedCount = typeof options.getPairedCount === 'function' ? options.getPairedCount : null;
   const flushGeometry = typeof options.flushGeometry === 'function' ? options.flushGeometry : null;
 
   let boxes = new WeakMap();
-  const pairs = new WeakMap();
   const previousProvider = doc ? doc._layoutProvider : null;
   let attached = false;
   let engineBinding = null;
@@ -642,16 +611,13 @@ export function createLayoutFeedback(options = {}) {
   let lastFlushedGeneration = -1;
   let docDirtyTracked = false;
   let flushing = false;
-  let pairedCount = 0;
   // M1271: M845 sticky side band from the latest captured layout result
-  // (node -> raw meta). Keyed by assembly node, like `boxes`; cleared with
-  // every capture so stale sticky geometry never survives a layout pass.
+  // (node -> raw meta). Keyed by the shared document node, like `boxes`;
+  // cleared with every capture so stale sticky geometry never survives a
+  // layout pass.
   let stickyMetas = new WeakMap();
-  // M1271: assembly style resolver retained from attachAssembly so position
-  // classification can read the computed record for nodes whose live
-  // counterpart carries no style record of its own. Classifications are
-  // cached per node and cleared with every capture.
-  let styleResolver = null;
+  // M1271: position classifications cached per node and cleared with every
+  // capture (records read directly from the same node's stamped styleRecord).
   let positionCache = new WeakMap();
   // M1271: viewport object captured at the last layout pass (see
   // safeViewport). Null until the first capture.
@@ -858,17 +824,13 @@ export function createLayoutFeedback(options = {}) {
     return null;
   }
 
-  // M1271: cached resolver-record classifications (node -> keyword). The
-  // resolver is the assembly's own style authority. This never calls
-  // resolveNode: boot's readLiveViewport() drifts to the host size away
-  // from the applied viewport, and a first resolve at a foreign viewport
-  // would poison percentage lengths cached under it. Instead it reads
-  // only records already computed by boot's own passes: attached records
-  // (styleRecord/_styleRecord/record), the resolver's resolved-entry cache
-  // (`_cache`, read-only peek — the same table its own side-channel readers
-  // consult), or an inline style declaration. Classification is only
-  // consulted when the window scroll is non-zero, and only `fixed` (or an
-  // ancestor's) changes the mapping — a miss lands on the plain shift.
+  // M1271: cached position classifications (node -> keyword). The resolver
+  // stamps `styleRecord` directly on the shared document nodes, so this reads
+  // only records already computed by boot's own passes (styleRecord /
+  // _styleRecord / record) or an inline style declaration — no resolver cache
+  // peek and no on-demand resolve at a foreign viewport. Classification is
+  // only consulted when the window scroll is non-zero, and only `fixed` (or
+  // an ancestor's) changes the mapping — a miss lands on the plain shift.
   function resolverPositionKeywordOf(target, node) {
     try {
       for (const candidate of [target, node]) {
@@ -878,18 +840,9 @@ export function createLayoutFeedback(options = {}) {
           if (hit) return hit;
           continue;
         }
-        let keyword = recordPositionKeyword(candidate.styleRecord)
+        const keyword = recordPositionKeyword(candidate.styleRecord)
           || recordPositionKeyword(candidate._styleRecord)
           || recordPositionKeyword(candidate.record);
-        if (!keyword && styleResolver) {
-          try {
-            const cache = styleResolver._cache;
-            const entry = cache && typeof cache.get === 'function' ? cache.get(candidate) : null;
-            keyword = entry ? recordPositionKeyword(entry.record) : null;
-          } catch {
-            keyword = null;
-          }
-        }
         positionCache.set(candidate, keyword);
         if (keyword) return keyword;
       }
@@ -1018,18 +971,7 @@ export function createLayoutFeedback(options = {}) {
   function getRect(node) {
     stats.providerCalls += 1;
     if (!node || typeof node !== 'object') return null;
-    let target = node;
-    if (resolveNode) {
-      let resolved = null;
-      try {
-        resolved = resolveNode(node);
-      } catch {
-        resolved = null;
-      }
-      if (resolved && typeof resolved === 'object') target = resolved;
-    } else if (pairs.has(node)) {
-      target = pairs.get(node);
-    }
+    const target = node;
     const docDirty = observeDocDirty();
     const runtimeStale = runtimeBinding !== null && runtimeBoxesStale;
     let geometryFlushTried = false;
@@ -1105,9 +1047,6 @@ export function createLayoutFeedback(options = {}) {
 
   function attachAssembly(assembly) {
     if (!assembly || typeof assembly !== 'object') return 0;
-    if (!resolveNode && assembly.doc && doc && assembly.doc !== doc) {
-      pairedCount = pairDocuments(doc, assembly.doc, pairs);
-    }
     const runtime = assembly.runtime;
     if (runtime && typeof runtime === 'object'
       && (typeof runtime.getLayoutBox === 'function' || typeof runtime.layoutBoxes === 'function')) {
@@ -1120,9 +1059,6 @@ export function createLayoutFeedback(options = {}) {
     }
     runtimeBoxesCache = null;
     runtimeBoxesStale = false;
-    if (assembly.styleResolver && typeof assembly.styleResolver === 'object') {
-      styleResolver = assembly.styleResolver;
-    }
     // M1271: a host describe runtime may carry the sticky side band on the
     // assembly itself (same shape as the engine result); adopt it until the
     // next captured layout pass replaces it.
@@ -1170,7 +1106,7 @@ export function createLayoutFeedback(options = {}) {
         engineBinding = null;
       }
     }
-    return pairedCount;
+    return 0;
   }
 
   function detach() {
@@ -1179,7 +1115,6 @@ export function createLayoutFeedback(options = {}) {
     runtimeBoxesStale = false;
     flushing = false;
     docDirtyTracked = false;
-    styleResolver = null;
     stickyMetas = new WeakMap();
     positionCache = new WeakMap();
     capturedViewport = null;
@@ -1211,16 +1146,7 @@ export function createLayoutFeedback(options = {}) {
     detach,
     isAttached: () => attached,
     getStats() {
-      let effectivePaired = pairedCount;
-      if (getPairedCount) {
-        try {
-          const reported = getPairedCount();
-          if (typeof reported === 'number' && Number.isFinite(reported)) effectivePaired = reported;
-        } catch {
-          // Keep the structural pairing fallback count.
-        }
-      }
-      return { ...stats, attached, pairedNodes: effectivePaired, runtimeQuery: runtimeBinding !== null };
+      return { ...stats, attached, runtimeQuery: runtimeBinding !== null };
     },
   };
 }

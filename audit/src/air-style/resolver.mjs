@@ -1241,6 +1241,19 @@ function pseudoStateListKeyJoin(list) {
   return encodeStateList(list);
 }
 
+// Single-tree pseudo-state source: when a resolve call does not supply an
+// explicit `pseudoStates` source, state pseudo-classes read the live node's
+// `_pseudo` Set directly (the only state store on air-vnode nodes). This is
+// the one canonical source for runtime, layout, air-input and computed-style
+// lookups on the shared VirtualDocument.
+export function nodePseudoStatesOf(node) {
+  if (node && typeof node === 'object') {
+    const ps = node._pseudo;
+    if (ps instanceof Set) return ps;
+  }
+  return null;
+}
+
 // M1046: sources whose full per-node contents cannot be enumerated into the
 // contextKey fingerprint (function / WeakMap, plus Map / per-node plain object
 // where a first-time entry for an absent node leaves no fingerprint trace).
@@ -6827,7 +6840,10 @@ export class StyleResolver {
     const envRef = opts.env;
     const mediaRef = opts.media;
     const vpObj = opts.viewport;
-    const pseudoStates = opts.pseudoStates !== undefined ? opts.pseudoStates : null;
+    const rawPseudoStates = opts.pseudoStates;
+    const pseudoStates = rawPseudoStates === undefined || rawPseudoStates === null
+      ? nodePseudoStatesOf
+      : rawPseudoStates;
     const canMemoVp = vpObj !== null && typeof vpObj === 'object';
     if (pseudoUsesOpaqueIdentity(pseudoStates)) this._lastOpaquePseudoSource = pseudoStates;
 
@@ -6921,6 +6937,7 @@ export class StyleResolver {
           ctx.counters.cacheHits += 1;
           this.stats.cacheHitCount += 1;
           ctx.styles.set(node, cached.record);
+          if (node.styleRecord !== cached.record) node.styleRecord = cached.record;
           if (ctx.visited) ctx.visited.add(node);
           return cached;
         }
@@ -6932,6 +6949,7 @@ export class StyleResolver {
     const entry = this._computeEntryMemoized(node, parentEntry, ctx, pseudoKey, null, snap, depPseudoKey);
     this._cache.set(node, entry);
     ctx.styles.set(node, entry.record);
+    if (node.styleRecord !== entry.record) node.styleRecord = entry.record;
     if (ctx.visited) ctx.visited.add(node);
     ctx.counters.recomputed += 1;
     this.stats.recomputedCount += 1;
@@ -7072,6 +7090,7 @@ export class StyleResolver {
         for (let i = 0; i < count; i++) {
           const e = entries[i];
           if (ctx.styles) ctx.styles.set(memo.chainNodes[i], e.record);
+          if (memo.chainNodes[i].styleRecord !== e.record) memo.chainNodes[i].styleRecord = e.record;
         }
         ctx.counters.cacheHits += count;
         this.stats.cacheHitCount += count;
@@ -7305,6 +7324,7 @@ export class StyleResolver {
         ctx.counters.cacheHits += 1;
         this.stats.cacheHitCount += 1;
         ctx.styles.set(node, cached.record);
+        if (node.styleRecord !== cached.record) node.styleRecord = cached.record;
         if (ctx.passThrough && ctx.passThrough.has(node)) {
           const passKids = Array.isArray(node.childNodes) ? node.childNodes : [];
           for (let k = 0; k < passKids.length; k++) {
@@ -7320,6 +7340,7 @@ export class StyleResolver {
     const entry = this._computeEntryMemoized(node, parentEntry, ctx, pseudoKey, null, snap, depPseudoKey);
     this._cache.set(node, entry);
     ctx.styles.set(node, entry.record);
+    if (node.styleRecord !== entry.record) node.styleRecord = entry.record;
     ctx.counters.recomputed += 1;
     this.stats.recomputedCount += 1;
     ctx.counters.recomputedNodes.push(node);
