@@ -78,16 +78,30 @@ const RESERVED_COMPONENT_KEYS = new Set(['__proto__', 'constructor', 'prototype'
 const VALIDATED_CONFIGS = new WeakSet();
 
 export function deepFreeze(value, seen = new WeakSet()) {
+  if (!(seen instanceof WeakSet)) {
+    throw new TypeError('deepFreeze: seen must be a WeakSet');
+  }
   if (value === null || (typeof value !== 'object' && typeof value !== 'function')) return value;
   if (seen.has(value)) return value;
   seen.add(value);
   if (ArrayBuffer.isView(value) || value instanceof ArrayBuffer) {
     throw new TypeError('deepFreeze: typed arrays and ArrayBuffer views are not supported in opt-in configs');
   }
-  for (const key of Reflect.ownKeys(value)) {
-    deepFreeze(value[key], seen);
+  const target = unwrapProxyTarget(value);
+  const effective = target === null ? value : target;
+  for (const key of Reflect.ownKeys(effective)) {
+    const desc = Object.getOwnPropertyDescriptor(effective, key);
+    if (desc && 'value' in desc) deepFreeze(desc.value, seen);
   }
-  return Object.freeze(value);
+  return Object.freeze(effective);
+}
+
+const PROXY_TARGET = new WeakMap();
+
+function unwrapProxyTarget(value) {
+  if (value === null || typeof value !== 'object') return null;
+  if (!PROXY_TARGET.has(value)) return null;
+  return PROXY_TARGET.get(value);
 }
 
 function isPlainObject(value) {
@@ -120,7 +134,83 @@ function assertPositiveFinite(value, label, allowZero = false) {
   if (typeof value !== 'number' || !Number.isFinite(value) || (allowZero ? value < 0 : value <= 0)) {
     throw new RangeError(`${label} must be a finite number ${allowZero ? '>=' : '>'} 0`);
   }
-  return value;
+  return value === 0 ? 0 : value;
+}
+
+function describeValueForError(value) {
+  if (typeof value === 'string') return JSON.stringify(value);
+  if (typeof value === 'number' && Object.is(value, -0)) return '-0';
+  if (typeof value === 'bigint') return `${value}n`;
+  if (typeof value === 'symbol') return value.toString();
+  if (value === null) return 'null';
+  if (value === undefined) return 'undefined';
+  return typeof value;
+}
+
+function assertU32Integer(value, label) {
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 0 || value > 0xffffffff) {
+    throw new RangeError(`${label} must be a u32 integer`);
+  }
+  return value === 0 ? 0 : value;
+}
+
+function assertArrayIndex(value, label) {
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 0 || value > 0xffffffff) {
+    throw new RangeError(`${label} must be a non-negative integer <= ${0xffffffff}`);
+  }
+  return value === 0 ? 0 : value;
+}
+
+function normalizeZero(value) {
+  return typeof value === 'number' && value === 0 ? 0 : value;
+}
+
+function wrapValue(value, identity) {
+  if (value === null || typeof value !== 'object') return value;
+  if (!Array.isArray(value) && !isPlainObject(value)) return value;
+  const seen = identity || new WeakMap();
+  if (seen.has(value)) return seen.get(value);
+  const cache = new Map();
+  let proxy;
+  proxy = new Proxy(value, {
+    get(target, key) {
+      const desc = Object.getOwnPropertyDescriptor(target, key);
+      if (desc && !desc.configurable && ('value' in desc ? !desc.writable : typeof desc.get === 'function')) {
+        try {
+          return Reflect.get(target, key, target);
+        } catch {
+          throw new TypeError(`opt-in config read failed for key '${String(key)}'`);
+        }
+      }
+      if (cache.has(key)) return cache.get(key);
+      let inner;
+      try {
+        inner = Reflect.get(target, key, target);
+      } catch {
+        throw new TypeError(`opt-in config read failed for key '${String(key)}'`);
+      }
+      const wrapped = wrapValue(inner, seen);
+      cache.set(key, wrapped);
+      return wrapped;
+    },
+  });
+  seen.set(value, proxy);
+  PROXY_TARGET.set(proxy, value);
+  return proxy;
+}
+
+function throwLabelledTypeError(cause) {
+  const err = new TypeError('opt-in config read failed');
+  err.cause = cause;
+  throw err;
+}
+
+function isValidationError(err) {
+  if (err instanceof TypeError || err instanceof RangeError || err instanceof ReferenceError) return true;
+  if (err && err.constructor === Error && typeof err.message === 'string') {
+    return /must|unknown|duplicate|reserved|identifier|requires|incompatible|disagrees|not a slot kind/.test(err.message);
+  }
+  return false;
 }
 
 function assertAllowedKeys(obj, allowed, label) {
@@ -128,6 +218,13 @@ function assertAllowedKeys(obj, allowed, label) {
     if (!allowed.includes(key)) {
       throw new Error(`${label} has unknown key '${key}'`);
     }
+  }
+}
+
+function assertMapU32Values(map, mapLabel) {
+  for (const key of Object.keys(map)) {
+    const val = map[key];
+    if (typeof val === 'number') assertU32Integer(val, `${mapLabel}.${key}`);
   }
 }
 
@@ -156,12 +253,12 @@ function validateSlotSpec(raw, index, labelPrefix) {
 
   if (raw.type !== undefined) {
     if (!ENGINE_SLOT_TYPES.includes(raw.type)) {
-      throw new Error(`${label}.type must be one of ${ENGINE_SLOT_TYPES.join('|')}, got '${String(raw.type)}'`);
+      throw new Error(`${label}.type must be one of ${ENGINE_SLOT_TYPES.join('|')}, got '${describeValueForError(raw.type)}'`);
     }
   }
   if (raw.domKind !== undefined) {
     if (!WRITE_KINDS.includes(raw.domKind)) {
-      throw new Error(`${label}.domKind must be one of ${WRITE_KINDS.join('|')}, got '${String(raw.domKind)}'`);
+      throw new Error(`${label}.domKind must be one of ${WRITE_KINDS.join('|')}, got '${describeValueForError(raw.domKind)}'`);
     }
   }
   if (raw.type === 'text' && raw.domKind !== undefined && raw.domKind !== 'text') {
@@ -196,9 +293,7 @@ function validateSlotSpec(raw, index, labelPrefix) {
     throw new Error(`${label}: domKind '${raw.domKind}' is not a slot kind`);
   }
 
-  if (raw.index !== undefined && (!Number.isInteger(raw.index) || raw.index < 0)) {
-    throw new RangeError(`${label}.index must be a non-negative integer`);
-  }
+  const slotIndex = raw.index === undefined ? undefined : assertArrayIndex(raw.index, `${label}.index`);
   if (raw.fixedWidth !== undefined) assertBoolean(raw.fixedWidth, `${label}.fixedWidth`);
   if (raw.width !== undefined) assertPositiveFinite(raw.width, `${label}.width`);
   if (raw.stateMap !== undefined || raw.valueMap !== undefined) {
@@ -213,28 +308,38 @@ function validateSlotSpec(raw, index, labelPrefix) {
       if (!ok) throw new TypeError(`${mapLabel}.${key} must be a non-negative integer, string or boolean`);
     }
   }
-  if (raw.min !== undefined) assertPositiveFinite(raw.min, `${label}.min`, true);
-  if (raw.max !== undefined) assertPositiveFinite(raw.max, `${label}.max`, true);
-  if (raw.min !== undefined && raw.max !== undefined && raw.max < raw.min) {
+  const minValue = raw.min === undefined ? undefined : assertPositiveFinite(raw.min, `${label}.min`, true);
+  const maxValue = raw.max === undefined ? undefined : assertPositiveFinite(raw.max, `${label}.max`, true);
+  if (minValue !== undefined && maxValue !== undefined && maxValue < minValue) {
     throw new RangeError(`${label}.max must be >= min`);
   }
   if (raw.type === 'state' || raw.stateMap !== undefined || raw.valueMap !== undefined) {
-    const map = raw.stateMap || raw.valueMap;
-    if (map) {
-      for (const key of Object.keys(map)) {
-        const val = map[key];
-        if (typeof val === 'number' && (!Number.isInteger(val) || val < 0 || val > 0xffffffff)) {
-          throw new RangeError(`${label} stateMap values must be u32 integers`);
-        }
-      }
-    }
+    if (raw.stateMap !== undefined) assertMapU32Values(raw.stateMap, `${label}.stateMap`);
+    if (raw.valueMap !== undefined) assertMapU32Values(raw.valueMap, `${label}.valueMap`);
   }
 
   const normalized = { name: raw.name };
   for (const key of SLOT_SPEC_KEYS) {
     if (key === 'name' || raw[key] === undefined) continue;
-    // Copy caller-owned nested maps so validation never freezes the caller's objects.
-    normalized[key] = (key === 'stateMap' || key === 'valueMap') ? { ...raw[key] } : raw[key];
+    if (key === 'stateMap' || key === 'valueMap') {
+      const copied = {};
+      for (const mapKey of Object.keys(raw[key])) {
+        const desc = Object.getOwnPropertyDescriptor(raw[key], mapKey);
+        if (desc && 'value' in desc) copied[mapKey] = normalizeZero(desc.value);
+        else if (desc && typeof desc.get === 'function') {
+          copied[mapKey] = normalizeZero(raw[key][mapKey]);
+        }
+      }
+      normalized[key] = copied;
+    } else if (key === 'index') {
+      normalized[key] = slotIndex;
+    } else if (key === 'min') {
+      normalized[key] = minValue;
+    } else if (key === 'max') {
+      normalized[key] = maxValue;
+    } else {
+      normalized[key] = normalizeZero(raw[key]);
+    }
   }
   return deepFreeze(normalized);
 }
@@ -244,7 +349,7 @@ function validateComponentEntry(raw, label) {
   assertAllowedKeys(raw, COMPONENT_KEYS, label);
   assertNonEmptyString(raw.templateId, `${label}.templateId`);
   if (!OPT_IN_MODES.includes(raw.mode)) {
-    throw new Error(`${label}.mode must be one of ${OPT_IN_MODES.join('|')}, got '${String(raw.mode)}'`);
+    throw new Error(`${label}.mode must be one of ${OPT_IN_MODES.join('|')}, got '${describeValueForError(raw.mode)}'`);
   }
   if (!Array.isArray(raw.slots)) {
     throw new TypeError(`${label}.slots must be an array`);
@@ -281,12 +386,31 @@ function validateComponentEntry(raw, label) {
   if (raw.fallbackEnabled !== undefined) out.fallbackEnabled = raw.fallbackEnabled;
   if (raw.knownTemplates !== undefined) {
     // Deep-copy caller-owned template descriptors so validation never freezes them.
+    // Only the top item level is shallow-copied (authority behavior pinned by
+    // existing tests: nested sub-objects pass through by reference). A
+    // self-cycle at that copied level is broken by dropping the back-edge,
+    // so the snapshot never freezes the caller's cyclic item in place.
+    const copyKnownItem = (item) => {
+      if (!isPlainObject(item)) return item;
+      const original = unwrapProxyTarget(item) ?? item;
+      const copy = {};
+      for (const key of Object.keys(item)) {
+        const desc = Object.getOwnPropertyDescriptor(item, key);
+        if (desc && 'value' in desc) {
+          if (desc.value !== item && desc.value !== original) copy[key] = desc.value;
+        } else if (desc && typeof desc.get === 'function') {
+          const v = item[key];
+          if (v !== item && v !== original) copy[key] = v;
+        }
+      }
+      return copy;
+    };
     out.knownTemplates = Array.isArray(raw.knownTemplates)
-      ? raw.knownTemplates.map((item) => (isPlainObject(item) ? { ...item } : item))
+      ? raw.knownTemplates.map((item) => copyKnownItem(item))
       : Object.fromEntries(
         Object.keys(raw.knownTemplates).map((key) => [
           key,
-          isPlainObject(raw.knownTemplates[key]) ? { ...raw.knownTemplates[key] } : raw.knownTemplates[key],
+          copyKnownItem(raw.knownTemplates[key]),
         ]),
       );
   }
@@ -297,15 +421,14 @@ function validateComponentEntry(raw, label) {
 function validateBudget(raw) {
   assertPlainObject(raw, 'budget');
   assertAllowedKeys(raw, BUDGET_KEYS, 'budget');
-  if (raw.maxL3PerWindow !== undefined && (!Number.isInteger(raw.maxL3PerWindow) || raw.maxL3PerWindow < 0)) {
-    throw new RangeError('budget.maxL3PerWindow must be a non-negative integer');
-  }
-  if (raw.l3WindowMs !== undefined) assertPositiveFinite(raw.l3WindowMs, 'budget.l3WindowMs');
-  if (raw.windowMs !== undefined) assertPositiveFinite(raw.windowMs, 'budget.windowMs');
-  if (raw.pinDurationMs !== undefined) assertPositiveFinite(raw.pinDurationMs, 'budget.pinDurationMs');
-  if (raw.maxFrameMs !== undefined) assertPositiveFinite(raw.maxFrameMs, 'budget.maxFrameMs');
-  if (raw.maxWallToSettledMs !== undefined) assertPositiveFinite(raw.maxWallToSettledMs, 'budget.maxWallToSettledMs');
-  return deepFreeze({ ...raw });
+  const out = {};
+  if (raw.maxL3PerWindow !== undefined) out.maxL3PerWindow = assertU32Integer(raw.maxL3PerWindow, 'budget.maxL3PerWindow');
+  if (raw.l3WindowMs !== undefined) out.l3WindowMs = assertPositiveFinite(raw.l3WindowMs, 'budget.l3WindowMs');
+  if (raw.windowMs !== undefined) out.windowMs = assertPositiveFinite(raw.windowMs, 'budget.windowMs');
+  if (raw.pinDurationMs !== undefined) out.pinDurationMs = assertPositiveFinite(raw.pinDurationMs, 'budget.pinDurationMs');
+  if (raw.maxFrameMs !== undefined) out.maxFrameMs = assertPositiveFinite(raw.maxFrameMs, 'budget.maxFrameMs');
+  if (raw.maxWallToSettledMs !== undefined) out.maxWallToSettledMs = assertPositiveFinite(raw.maxWallToSettledMs, 'budget.maxWallToSettledMs');
+  return deepFreeze(out);
 }
 
 function looksLikeComponentEntry(value) {
@@ -330,19 +453,19 @@ function normalizeRawShape(config, allowedGamesSet) {
   }
 
   if (config.version !== undefined && config.schemaVersion !== undefined && config.version !== config.schemaVersion) {
-    throw new Error(`opt-in config version '${String(config.version)}' disagrees with schemaVersion '${String(config.schemaVersion)}'`);
+    throw new Error(`opt-in config version '${describeValueForError(config.version)}' disagrees with schemaVersion '${describeValueForError(config.schemaVersion)}'`);
   }
   let version = OPT_IN_SCHEMA_VERSION;
   if (config.version !== undefined) version = config.version;
   else if (config.schemaVersion !== undefined) version = config.schemaVersion;
   if (version !== OPT_IN_SCHEMA_VERSION) {
-    throw new RangeError(`opt-in config version must be ${OPT_IN_SCHEMA_VERSION}, got ${String(version)}`);
+    throw new RangeError(`opt-in config version must be ${OPT_IN_SCHEMA_VERSION}, got ${describeValueForError(version)}`);
   }
 
   if (config.enabled !== undefined) assertBoolean(config.enabled, 'enabled');
   if (config.optInEnabled !== undefined) assertBoolean(config.optInEnabled, 'optInEnabled');
   if (config.enabled !== undefined && config.optInEnabled !== undefined && config.enabled !== config.optInEnabled) {
-    throw new Error(`opt-in config enabled '${String(config.enabled)}' disagrees with optInEnabled '${String(config.optInEnabled)}'`);
+    throw new Error(`opt-in config enabled '${describeValueForError(config.enabled)}' disagrees with optInEnabled '${describeValueForError(config.optInEnabled)}'`);
   }
   let enabled = false;
   if (config.enabled !== undefined) enabled = config.enabled;
@@ -439,16 +562,32 @@ function assertOptionsKeys(options, fnName) {
 }
 
 export function validateOptInConfig(config, options = {}) {
-  assertOptionsKeys(options, 'validateOptInConfig');
+  try {
+    assertOptionsKeys(options, 'validateOptInConfig');
+  } catch (err) {
+    if (err instanceof TypeError) throw err;
+    throwLabelledTypeError(err);
+  }
   const opts = options;
-  const allowedGamesSet = normalizeAllowedGames(opts.allowedGames);
+  let allowedGamesSet;
+  try {
+    allowedGamesSet = normalizeAllowedGames(opts.allowedGames);
+  } catch (err) {
+    if (err instanceof TypeError || err instanceof RangeError) throw err;
+    throwLabelledTypeError(err);
+  }
   if (config !== undefined) {
     assertPlainObject(config, 'opt-in config');
     if (!looksLikeConfigRoot(config)) {
       throw new Error('opt-in config has unknown root keys or invalid structure');
     }
   }
-  return normalizeRawShape(config, allowedGamesSet);
+  try {
+    return normalizeRawShape(config === undefined ? undefined : wrapValue(config), allowedGamesSet);
+  } catch (err) {
+    if (isValidationError(err)) throw err;
+    throwLabelledTypeError(err);
+  }
 }
 
 const ROOT_KEYS = Object.freeze([
@@ -640,7 +779,7 @@ function isValidForgedBudget(budget) {
   for (const key of Reflect.ownKeys(budget)) {
     if (!BUDGET_KEYS.includes(key)) return false;
   }
-  if (budget.maxL3PerWindow !== undefined && (!Number.isInteger(budget.maxL3PerWindow) || budget.maxL3PerWindow < 0)) return false;
+  if (budget.maxL3PerWindow !== undefined && (!Number.isInteger(budget.maxL3PerWindow) || budget.maxL3PerWindow < 0 || budget.maxL3PerWindow > 0xffffffff)) return false;
   for (const key of ['l3WindowMs', 'windowMs', 'pinDurationMs', 'maxFrameMs', 'maxWallToSettledMs']) {
     if (budget[key] !== undefined && (typeof budget[key] !== 'number' || !Number.isFinite(budget[key]) || budget[key] <= 0)) return false;
   }
@@ -734,7 +873,7 @@ function isNormalizedOptInConfig(config, allowedGamesSet) {
       }
       if (slot.target !== undefined && slot.target !== 'host' && slot.target !== 'root'
         && (typeof slot.target !== 'string' || slot.target.trim() === '' || slot.target !== slot.target.trim())) return false;
-      if (slot.index !== undefined && (!Number.isInteger(slot.index) || slot.index < 0)) return false;
+      if (slot.index !== undefined && (!Number.isInteger(slot.index) || slot.index < 0 || slot.index > 0xffffffff)) return false;
       if (slot.fixedWidth !== undefined && typeof slot.fixedWidth !== 'boolean') return false;
       if (slot.width !== undefined && (typeof slot.width !== 'number' || !Number.isFinite(slot.width) || slot.width <= 0)) return false;
       for (const key of ['stateMap', 'valueMap']) {
