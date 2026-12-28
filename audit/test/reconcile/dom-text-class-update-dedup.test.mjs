@@ -78,6 +78,7 @@ function tagOf(node) {
 function classesOf(node) {
   if (!node) return [];
   if (Array.isArray(node.classes)) return node.classes.slice();
+  if (typeof node.classes === 'string') return node.classes.split(/\s+/).filter(Boolean);
   if (typeof node.className === 'string') return node.className.split(/\s+/).filter(Boolean);
   return [];
 }
@@ -312,6 +313,30 @@ test('reordering keyed children in a DOM-shaped tree preserves unique node ident
   const r2 = planReconcile(r1.tree, LIST_TPL, { items: items1 });
   assert.deepEqual(r2.ops.map((op) => op.op), ['reuse']);
   assert.deepEqual(r2.tree.children[0].children.map((n) => n.id), ids);
+
+  // P2-1(b): `classes` as a string on an outer static-token row (`row`) must
+  // pass shallow element compatibility so the reconcile patches in place
+  // (updateClass) instead of full-replacing.
+  const staticOld = toDomShape(r2.tree);
+  const staticRow = staticOld.children[0].children[0];
+  staticRow.classes = 'row is-hidden';
+  delete staticRow.className;
+  const itemsStatic = [
+    { id: 'd', value: 'v-d2', state: '' },
+    { id: 'b', value: 'v-b2', state: '' },
+    { id: 'a', value: 'v-a2', state: 'is-selected' },
+    { id: 'c', value: 'v-c2', state: '' },
+  ];
+  const r3 = planReconcile(staticOld, LIST_TPL, { items: itemsStatic });
+  assert.equal(r3.fullReplace, false, 'string-classes row reconciles incrementally (static token card still matches)');
+  const classOp = r3.ops.find((op) => op.op === 'updateClass');
+  assert.ok(classOp, 'updateClass emitted for row string-classes');
+  assert.equal(classOp.nodeId, staticRow.id);
+  assert.deepEqual(classOp.removed, ['is-hidden']);
+  assert.deepEqual(classOp.classes, ['row']);
+  assert.deepEqual(r3.tree.children[0].children.map(rowKey), itemsStatic.map((it) => it.id));
+  const row3 = collectElementRefs(r3.tree).find((el) => el.id === staticRow.id);
+  assert.deepEqual(classesOf(row3), ['row']);
 });
 
 test('removing the class/style that hid a row restores visibility in reconciled tree and snapshot flags', () => {
@@ -386,6 +411,38 @@ test('removing the class/style that hid a row restores visibility in reconciled 
   assert.deepEqual(classesOf(card2), ['card']);
   assert.equal(card2.style.display, 'block');
   assert.equal(visibilityFlags(r2.tree).get(stringCard.id).hidden, false);
+
+  // P2-1: `classes` as a serialized string (no className mirror, no attrs.class)
+  // must be tokenized. Previously it fell through to []: (a) a stale hiding
+  // class produced a spurious reuse-only plan whose output tree dropped the
+  // class the host node still carries; (b) a static-token element got
+  // fullReplace instead of an in-place updateClass.
+  const classesStrOld = toDomShape(r1.tree);
+  const classesStrCard = classesStrOld.children[0].children[0];
+  classesStrCard.classes = 'card is-hidden';
+  delete classesStrCard.className;
+  const r3 = planReconcile(classesStrOld, CARD_TPL, { visibility: '', display: 'block' });
+  assert.equal(r3.fullReplace, false, 'string-classes tree reconciles incrementally');
+  const classOp3 = r3.ops.find((op) => op.op === 'updateClass');
+  assert.ok(classOp3, 'updateClass emitted for string-classes removal');
+  assert.equal(classOp3.nodeId, classesStrCard.id);
+  assert.deepEqual(classOp3.added, []);
+  assert.deepEqual(classOp3.removed, ['is-hidden']);
+  assert.deepEqual(classOp3.classes, ['card']);
+  assert.equal(r3.counters.classUpdates, 1);
+  const card3 = collectElementRefs(r3.tree).find((el) => el.id === classesStrCard.id);
+  assert.deepEqual(classesOf(card3), ['card']);
+  assert.equal(visibilityFlags(r3.tree).get(classesStrCard.id).hidden, false);
+
+  // Snapshot fingerprint must also see the hiding class in string form: the
+  // string-classes tree must fingerprint like the canonical hidden tree.
+  const canonHidden = planReconcile(null, CARD_TPL, { visibility: 'is-hidden', display: 'none' });
+  const classesStrFpOld = toDomShape(canonHidden.tree);
+  const classesStrFpCard = classesStrFpOld.children[0].children[0];
+  classesStrFpCard.classes = 'card is-hidden';
+  delete classesStrFpCard.className;
+  assert.equal(treeFingerprint(classesStrFpOld), treeFingerprint(canonHidden.tree),
+    'snapshot fingerprint resolves classes as string');
 });
 
 test('snapshot helpers recognize DOM-shaped CharacterData and element nodes consistently with canonical trees', () => {

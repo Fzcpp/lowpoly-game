@@ -104,6 +104,7 @@ function splitClassTokens(text) {
 function classesOf(node) {
   if (!node) return [];
   if (Array.isArray(node.classes)) return node.classes;
+  if (typeof node.classes === 'string') return splitClassTokens(node.classes);
   const attrs = node.attrs && typeof node.attrs === 'object' ? node.attrs : null;
   if (attrs && typeof attrs.class === 'string') return splitClassTokens(attrs.class);
   if (typeof node.className === 'string') return splitClassTokens(node.className);
