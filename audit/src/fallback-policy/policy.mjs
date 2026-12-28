@@ -48,6 +48,38 @@ function reasonCodeRangeError(value) {
   return new RangeError(`FallbackPolicy: reasonCode must be an integer in [0, ${FALLBACK_REASON_COUNT - 1}], got ${safeDescribe(value)}`);
 }
 
+function assertMetricsSink(sink) {
+  const fail = () => {
+    throw new TypeError('FallbackPolicy: metricsSink must be a function or an object sink');
+  };
+  let tag;
+  try {
+    tag = Object.prototype.toString.call(sink);
+  } catch {
+    fail();
+  }
+  if (tag !== '[object Object]') fail();
+  let proto;
+  try {
+    proto = Object.getPrototypeOf(sink);
+  } catch {
+    fail();
+  }
+  const isPlain = proto === null || proto === Object.prototype;
+  const hasMethod = ['record', 'push', 'increment', 'recordFallback']
+    .some((name) => typeof safeGet(sink, name) === 'function');
+  const hasCoreMethod = ['record', 'increment', 'recordFallback']
+    .some((name) => typeof safeGet(sink, name) === 'function');
+  const isMetricsShaped = safeGet(sink, 'tierCounts') !== undefined
+    || safeGet(sink, 'fallbackCounts') !== undefined
+    || typeof safeGet(sink, 'snapshot') === 'function';
+  if (isPlain) {
+    if (!hasMethod && !isMetricsShaped) fail();
+  } else if (!hasCoreMethod && !isMetricsShaped) {
+    fail();
+  }
+}
+
 const REASON_CODE_BY_ALIAS = (() => {
   const map = new Map();
   for (const key of FALLBACK_REASON_KEYS) {
@@ -255,15 +287,8 @@ export class FallbackPolicy {
     if (metricsSink !== null && typeof metricsSink !== 'function' && (typeof metricsSink !== 'object' || metricsSink === null)) {
       throw new TypeError('FallbackPolicy: metricsSink must be a function or an object sink');
     }
-    if (typeof metricsSink === 'object' && metricsSink !== null) {
-      const methods = ['record', 'push', 'increment', 'recordFallback'];
-      const hasMethod = methods.some((name) => typeof safeGet(metricsSink, name) === 'function');
-      const isMetricsShaped = safeGet(metricsSink, 'tierCounts') !== undefined
-        || safeGet(metricsSink, 'fallbackCounts') !== undefined
-        || typeof safeGet(metricsSink, 'snapshot') === 'function';
-      if (!hasMethod && !isMetricsShaped) {
-        throw new TypeError('FallbackPolicy: metricsSink must be a function or an object sink');
-      }
+    if (metricsSink !== null && typeof metricsSink !== 'function') {
+      assertMetricsSink(metricsSink);
     }
     this.metricsSink = metricsSink;
 

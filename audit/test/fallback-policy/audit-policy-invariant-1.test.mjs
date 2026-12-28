@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { createFallbackPolicy } from '../../src/fallback-policy/policy.mjs';
-import { FALLBACK_REASON_CODES } from '../../src/runtime/metrics.mjs';
+import { createMetrics, FALLBACK_REASON_CODES } from '../../src/runtime/metrics.mjs';
 
 function makeHarness(options = {}) {
   let now = 0;
@@ -300,6 +300,32 @@ test('invariant: boolean reasonCode is rejected at the classify boundary and rec
   }, () => ({ tier: 3 }));
   assert.equal(out.tier, 3);
   assert.equal(policy.getState('b3').l3ReasonCounts[FALLBACK_REASON_CODES.OTHER], 1);
+});
+
+test('invariant: metricsSink object-shape validation rejects shapeless and array sinks (M1139-13)', () => {
+  assert.throws(() => createFallbackPolicy({ metricsSink: {} }), TypeError);
+  assert.throws(() => createFallbackPolicy({ metricsSink: [] }), TypeError);
+  assert.throws(() => createFallbackPolicy({ metricsSink: new Date() }), TypeError);
+  assert.throws(() => createFallbackPolicy({ metricsSink: new Map() }), TypeError);
+  assert.throws(() => createFallbackPolicy({ metricsSink: Object.create(null) }), TypeError);
+
+  class PushOnlySink {
+    push() {}
+  }
+  assert.throws(() => createFallbackPolicy({ metricsSink: new PushOnlySink() }), TypeError);
+
+  assert.doesNotThrow(() => createFallbackPolicy({ metricsSink: () => {} }));
+  assert.doesNotThrow(() => createFallbackPolicy({ metricsSink: { record() {} } }));
+  assert.doesNotThrow(() => createFallbackPolicy({ metricsSink: { push() {} } }));
+  assert.doesNotThrow(() => createFallbackPolicy({ metricsSink: { increment() {} } }));
+  assert.doesNotThrow(() => createFallbackPolicy({ metricsSink: { recordFallback() {} } }));
+  assert.doesNotThrow(() => createFallbackPolicy({ metricsSink: { snapshot() { return {}; } } }));
+  assert.doesNotThrow(() => createFallbackPolicy({ metricsSink: { tierCounts: {} } }));
+  assert.doesNotThrow(() => createFallbackPolicy({ metricsSink: { fallbackCounts: [] } }));
+  assert.doesNotThrow(() => createFallbackPolicy({ metricsSink: createMetrics() }));
+  assert.doesNotThrow(() => createFallbackPolicy({ metricsSink: null }));
+  assert.doesNotThrow(() => createFallbackPolicy({ metricsSink: undefined }));
+  assert.doesNotThrow(() => createFallbackPolicy({}));
 });
 
 test('invariant: string/blocked reason alias still resolves through reasonCode field (M1139-12 locks)', () => {
