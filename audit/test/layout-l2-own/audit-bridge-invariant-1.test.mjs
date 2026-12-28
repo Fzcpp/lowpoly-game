@@ -114,6 +114,27 @@ test('M1189 c83 invariant: setOrigin/setScrollOffset reject coercion-hostile val
     assert.equal(Number.isFinite(bridge.getInstanceState('m').scrollX), true);
     assert.equal(Number.isFinite(bridge.getInstanceState('m').scrollY), true);
 
+    // Options-carried scroll in setOrigin must keep the same no-Infinity
+    // invariant as x/y: overflow / BigInt / throwing values keep the prior
+    // finite scroll instead of storing Infinity/NaN (review P2-1).
+    bridge.setScrollOffset('m', 10, 20);
+    bridge.setOrigin('m', 0, 0, { scrollX: 1e40, scrollY: 5n });
+    assert.equal(bridge.getInstanceState('m').scrollX, 10, 'setOrigin options scrollX 1e40 keeps prior finite scroll, not Infinity');
+    assert.equal(bridge.getInstanceState('m').scrollY, 20, 'setOrigin options scrollY BigInt keeps prior finite scroll');
+    assert.equal(Number.isFinite(bridge.getInstanceState('m').scrollX), true);
+    assert.equal(Number.isFinite(bridge.getInstanceState('m').scrollY), true);
+    assert.equal(Number.isFinite(bridge.getAbsoluteRect('m', 0).x), true, 'absolute rect stays finite after rejected options scroll');
+    bridge.setOrigin('m', 0, 0, { scrollX: Infinity, scrollY: { valueOf() { throw new Error('evil'); } } });
+    assert.equal(bridge.getInstanceState('m').scrollX, 10, 'setOrigin options scrollX Infinity keeps prior scroll');
+    assert.equal(bridge.getInstanceState('m').scrollY, 20, 'setOrigin options scrollY throwing valueOf keeps prior scroll');
+    bridge.setOrigin2('m', 0, 0, 1e40, -1e40);
+    assert.equal(bridge.getInstanceState('m').scrollX, 10, 'setOrigin2 overflow scrollX keeps prior scroll');
+    assert.equal(bridge.getInstanceState('m').scrollY, 20, 'setOrigin2 overflow scrollY keeps prior scroll');
+    // Legal options scroll still applies (and -0 normalizes).
+    bridge.setOrigin('m', 0, 0, { scrollX: 3, scrollY: -0 });
+    assert.equal(bridge.getInstanceState('m').scrollX, 3);
+    assert.equal(Object.is(bridge.getInstanceState('m').scrollY, -0), false, '-0 options scrollY normalized to +0');
+
     // Valid scroll still applies through the public read path.
     bridge.setOrigin('m', 0, 0);
     bridge.setScrollOffset('m', 10, 20);

@@ -48,6 +48,13 @@ function safeCoordNumber(value) {
   }
 }
 
+function safeCoordFinite(value, fallback) {
+  const raw = safeCoordNumber(value);
+  if (!Number.isFinite(raw)) return fallback;
+  const rounded = Math.fround(raw === 0 ? 0 : raw);
+  return Number.isFinite(rounded) ? rounded : fallback;
+}
+
 function isRuntimeHandle(value) {
   return Boolean(value && typeof value === 'object' && value.store && Number.isInteger(value.slotId));
 }
@@ -1578,8 +1585,8 @@ export function createOwnKernelLayoutBridge(options = {}) {
         committedViewport: vp,
         originX: Number.isFinite(originX) ? Math.fround(originX) : 0,
         originY: Number.isFinite(originY) ? Math.fround(originY) : 0,
-        scrollX: Math.fround(Number(spec.scrollX ?? originObj.scrollX ?? 0) || 0),
-        scrollY: Math.fround(Number(spec.scrollY ?? originObj.scrollY ?? 0) || 0),
+        scrollX: safeCoordFinite(spec.scrollX ?? originObj.scrollX ?? 0, 0),
+        scrollY: safeCoordFinite(spec.scrollY ?? originObj.scrollY ?? 0, 0),
         cbW: spec.cbW !== undefined ? Number(spec.cbW) : vp.width,
         cbH: spec.cbH !== undefined ? Number(spec.cbH) : vp.height,
         transforms: spec.transforms || null,
@@ -1594,8 +1601,8 @@ export function createOwnKernelLayoutBridge(options = {}) {
           screenRects: new Float32Array(initialCount * 4),
           originX: Number.isFinite(originX) ? Math.fround(originX) : 0,
           originY: Number.isFinite(originY) ? Math.fround(originY) : 0,
-          scrollX: Math.fround(Number(spec.scrollX ?? originObj.scrollX ?? 0) || 0),
-          scrollY: Math.fround(Number(spec.scrollY ?? originObj.scrollY ?? 0) || 0),
+          scrollX: safeCoordFinite(spec.scrollX ?? originObj.scrollX ?? 0, 0),
+          scrollY: safeCoordFinite(spec.scrollY ?? originObj.scrollY ?? 0, 0),
           transformMode: 'none',
           nonAxisAlignedNodes: [],
           frameStamp: 0,
@@ -2300,8 +2307,8 @@ export function createOwnKernelLayoutBridge(options = {}) {
       if (!Number.isFinite(nextX) || !Number.isFinite(nextY)) throw new TypeError('bridge.setOrigin: x, y must be finite');
       entry.originX = nextX;
       entry.originY = nextY;
-      if (opts2.scrollX !== undefined) entry.scrollX = Math.fround(safeCoordNumber(opts2.scrollX) || 0);
-      if (opts2.scrollY !== undefined) entry.scrollY = Math.fround(safeCoordNumber(opts2.scrollY) || 0);
+      if (opts2.scrollX !== undefined) entry.scrollX = safeCoordFinite(opts2.scrollX, entry.scrollX);
+      if (opts2.scrollY !== undefined) entry.scrollY = safeCoordFinite(opts2.scrollY, entry.scrollY);
       metrics.g0Translations += 1;
       if (bridge.scheduler && bridge.scheduler.records && bridge.scheduler.records.has(entry.instanceId) && !opts2.skipScheduler) {
         bridge.scheduler.setOrigin(entry.instanceId, nextX, nextY);
