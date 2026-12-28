@@ -433,7 +433,7 @@ test('M1057 getTextStyle reflects style/class/rule mutations without stale cache
   assert.equal(hooks.getTextStyle(c, VP).letterSpacing, 3, 'after class change loses .c rule and inherits parent 3px');
 });
 
-test('M1057 word-spacing length handling: px, em, %, negative, explicit 0, normal and inherit', () => {
+test('M1057 word-spacing length handling: px, em, %, negative, explicit 0, normal(=initial 0) and inherit', () => {
   const { doc, hooks } = setup(
     '<div class="p" style="word-spacing: 4px"><span class="a">a</span><span class="b">b</span><span class="c">c</span><span class="d">d</span><span class="e">e</span><span class="f">f</span></div>',
     [
@@ -451,7 +451,7 @@ test('M1057 word-spacing length handling: px, em, %, negative, explicit 0, norma
   assert.equal(ws('b'), 5, '25% * 20px = 5px (font-size base, not viewport)');
   assert.equal(ws('c'), -2, 'negative word-spacing preserved');
   assert.equal(ws('d'), 0, 'explicit 0 word-spacing stays 0');
-  assert.equal(ws('e'), undefined, 'word-spacing: normal omitted so consumer default (0) applies');
+  assert.equal(ws('e'), 0, 'word-spacing: normal is the initial value → computed 0 (CSS Text 3, inherited-prop reset; never the parent 4px via the || bug)');
   assert.equal(ws('f'), 4, 'explicit word-spacing: inherit reads parent computed word-spacing');
 });
 

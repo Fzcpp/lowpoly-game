@@ -1339,7 +1339,7 @@ export function createResolverLayoutHooks(resolver, options = {}) {
     'white-space', 'word-break', 'overflow-wrap', 'font-weight', 'font-style',
   ]);
   const TEXT_INHERITED_PROPS = new Set([
-    'font-weight', 'font-style', 'line-height', 'letter-spacing',
+    'font-weight', 'font-style', 'line-height', 'letter-spacing', 'word-spacing',
     'text-align', 'white-space', 'word-break', 'overflow-wrap',
   ]);
   const TYPOGRAPHY_DECL_PROPS = new Set([
@@ -1646,45 +1646,102 @@ export function createResolverLayoutHooks(resolver, options = {}) {
       const parentOwn = parentEntry && parentEntry.node
         ? ownDeclarationsFor(parentEntry.node, parentEntry, vp)
         : new Map();
-      const parentDeclaredLengthPx = (prop) => {
-        if (!parentEntry) return undefined;
-        const pfs = finiteOrUndefined(parentEntry.fontSize);
-        const pDecl = parentOwn.get(prop);
-        if (pDecl && pDecl.value) {
-          const pv = pDecl.value.trim().toLowerCase();
-          if (pv !== 'inherit' && pv !== 'initial') {
-            if (pv.endsWith('%')) {
-              const pct = Number(pv.slice(0, -1));
-              return Number.isFinite(pct) && (prop !== 'line-height' || pct >= 0) && pfs !== undefined
-                ? (pct / 100) * pfs
-                : undefined;
-            }
-            return prop === 'line-height'
-              ? lineHeightToPx(pDecl.value, pfs, rootFontSize)
-              : spacingLengthToPx(pDecl.value, pfs, rootFontSize);
+      // Ancestor walkers: `word-spacing` is inherited in CSS Text 3
+      // (initial normal, inherited: yes). Resolver slots for inherited
+      // percentage / em lengths are broken (viewport-width base for %,
+      // parentFontSize re-fold for em), so inherited lengths resolve from
+      // the declaring ancestor's own declaration against that ancestor's
+      // own font-size (root font-size for rem) — or as child-relative px
+      // for unitless line-height. `var()` reaches buildOwnLonghands
+      // already substituted via the declaring entry's rawCustom.
+      const lookupEntryOf = (ancestorNode) => {
+        if (typeof resolver._lookupSideEntry !== 'function') return null;
+        let ancestorEntry = safeTextField(() => resolver._lookupSideEntry(ancestorNode)) || null;
+        if (!ancestorEntry && typeof resolver.resolveNode === 'function') {
+          try {
+            resolver.resolveNode(ancestorNode, vp ? { viewport: vp } : undefined);
+            ancestorEntry = safeTextField(() => resolver._lookupSideEntry(ancestorNode)) || null;
+          } catch (_ancestorResolveError) {
+            ancestorEntry = null;
           }
-          if (pv === 'initial') return prop === 'line-height' && pfs !== undefined ? pfs * 1.2 : 0;
+        }
+        return ancestorEntry;
+      };
+      const walkAncestorsFor = (prop, visit) => {
+        if (!parentEntry) return undefined;
+        let current = safeTextField(() => (parentEntry.node || node.parentNode));
+        let guard = 0;
+        while (current && typeof current === 'object' && guard < 256) {
+          guard += 1;
+          const ancestorEntry = current === (parentEntry.node || node.parentNode)
+            ? parentEntry
+            : lookupEntryOf(current);
+          if (!ancestorEntry) return undefined;
+          const ownDecls = ancestorEntry === parentEntry && current === (parentEntry.node || node.parentNode)
+            ? parentOwn
+            : ownDeclarationsFor(current, ancestorEntry, vp);
+          const result = visit(ancestorEntry, ownDecls);
+          if (result !== undefined) return result;
+          current = safeTextField(() => current.parentNode);
         }
         return undefined;
       };
+      const declaredSpacingPx = (prop, ancestorEntry, ownDecls) => {
+        const decl = ownDecls.get(prop);
+        if (!decl || !decl.value) return undefined;
+        const value = decl.value.trim().toLowerCase();
+        if (value !== 'inherit' && value !== 'initial' && value !== 'normal') {
+          const fs = finiteOrUndefined(ancestorEntry.fontSize);
+          if (value.endsWith('%')) {
+            const pct = Number(value.slice(0, -1));
+            return Number.isFinite(pct) && fs !== undefined ? (pct / 100) * fs : undefined;
+          }
+          return spacingLengthToPx(decl.value, fs, rootFontSize);
+        }
+        if (value === 'inherit') return undefined;
+        return 0;
+      };
       const inheritedLetterSpacingPx = () => {
         if (!parentEntry) return undefined;
-        const fromParentOwn = parentDeclaredLengthPx('letter-spacing');
-        if (fromParentOwn !== undefined) return fromParentOwn;
+        const walked = walkAncestorsFor('letter-spacing', (ancestorEntry, ownDecls) => declaredSpacingPx('letter-spacing', ancestorEntry, ownDecls));
+        if (walked !== undefined) return walked;
+        // No declaring ancestor found: keep the immediate parent's slot as
+        // the last-resort computed-px echo (never re-multiply it here).
         const slot = finiteOrUndefined(recordSlot(parentEntry.record, STYLE_U32.LETTER_SPACING, readStyleF32));
         return slot !== undefined ? slot : undefined;
       };
+      const inheritedWordSpacingPx = () => {
+        if (!parentEntry) return undefined;
+        return walkAncestorsFor('word-spacing', (ancestorEntry, ownDecls) => declaredSpacingPx('word-spacing', ancestorEntry, ownDecls));
+      };
       const inheritedLineHeightPx = (childFs) => {
         if (!parentEntry) return undefined;
-        if (parentOwn.has('line-height')) {
-          const raw = parentOwn.get('line-height').value.trim().toLowerCase();
-          if (/^[+-]?(?:\d+\.?\d*|\.\d+)$/.test(raw)) {
+        const walked = walkAncestorsFor('line-height', (ancestorEntry, ownDecls) => {
+          const decl = ownDecls.get('line-height');
+          if (!decl || !decl.value) return undefined;
+          const raw = decl.value.trim().toLowerCase();
+          if (raw === 'inherit') return undefined;
+          if (raw === 'initial' || raw === 'normal') {
+            const fs = finiteOrUndefined(ancestorEntry.fontSize);
+            return fs !== undefined ? fs * 1.2 : undefined;
+          }
+          if (/^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/.test(raw)) {
             const factor = Number(raw);
             return Number.isFinite(factor) && factor >= 0 && childFs !== undefined ? factor * childFs : undefined;
           }
-        }
+          const fs = finiteOrUndefined(ancestorEntry.fontSize);
+          if (raw.endsWith('%')) {
+            const pct = Number(raw.slice(0, -1));
+            return Number.isFinite(pct) && pct >= 0 && fs !== undefined ? (pct / 100) * fs : undefined;
+          }
+          const px = lineHeightToPx(decl.value, fs, rootFontSize);
+          return px !== undefined && px >= 0 ? px : undefined;
+        });
+        if (walked !== undefined) return walked;
+        // No declaring ancestor (hand-built entries): an effective raw
+        // unitless factor on the parent entry still inherits as a factor.
         const rawEff = parentEntry.effective ? sideEffectiveGet(parentEntry.effective, 'line-height') : undefined;
-        if (!parentOwn.has('line-height') && typeof rawEff === 'string' && /^[+-]?(?:\d+\.?\d*|\.\d+)$/.test(rawEff.trim())) {
+        if (typeof rawEff === 'string' && /^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/.test(rawEff.trim())) {
           const factor = Number(rawEff.trim());
           if (Number.isFinite(factor) && factor >= 0 && childFs !== undefined) return factor * childFs;
         }
@@ -1699,17 +1756,11 @@ export function createResolverLayoutHooks(resolver, options = {}) {
         const v = decl.value;
         const low = v.trim().toLowerCase();
         if (low === 'inherit') {
-          if (prop === 'word-spacing') {
-            if (parentEntry && parentEntry.effective) {
-              const parentRaw = sideEffectiveGet(parentEntry.effective, 'word-spacing');
-              const fromParent = spacingLengthToPx(parentRaw, parentFontSize, rootFontSize);
-              if (fromParent !== undefined) out.wordSpacing = fromParent;
-            }
-            return;
-          }
           const inherited = prop === 'letter-spacing'
             ? inheritedLetterSpacingPx()
-            : inheritedLineHeightPx(fontSize);
+            : prop === 'word-spacing'
+              ? inheritedWordSpacingPx()
+              : inheritedLineHeightPx(fontSize);
           if (inherited !== undefined) out[targetKey] = inherited;
           else if (parentEntry && slotIdx !== undefined) {
             const slot = finiteOrUndefined(recordSlot(parentEntry.record, slotIdx, readStyleF32));
@@ -1719,6 +1770,12 @@ export function createResolverLayoutHooks(resolver, options = {}) {
         }
         if (low === 'initial') {
           out[targetKey] = targetKey === 'lineHeightPx' && fontSize !== undefined ? fontSize * 1.2 : 0;
+          return;
+        }
+        if (low === 'normal' && (prop === 'letter-spacing' || prop === 'word-spacing')) {
+          // `normal` is the initial value of both spacings (computed 0px);
+          // an own declaration resets inheritance instead of inheriting.
+          out[targetKey] = 0;
           return;
         }
         if (prop === 'line-height' && low.endsWith('%')) {
@@ -1785,13 +1842,13 @@ export function createResolverLayoutHooks(resolver, options = {}) {
       applyOwnKeyword('font-weight', 'fontWeight', normalizeFontWeightValue, STYLE_U32.FONT_WEIGHT);
       applyOwnKeyword('font-style', 'fontStyle', normalizeFontStyleKeyword);
 
-      // Effective side record: word-spacing is non-inherited in CSS, so
-      // any `word-spacing` in `effective` belongs to this node (unless it
-      // was an explicit `inherit` handled above). letter-spacing and
-      // line-height ARE inherited: if the raw string equals the parent
-      // element's raw string and this node declared no own value, it is an
-      // inherited value — keep the slot's computed px (letter-spacing) or
-      // re-apply the inherited unitless line-height factor below, never
+      // Effective side record: word-spacing is inherited in CSS Text 3,
+      // so a child with no own `word-spacing` inherits the parent's
+      // computed px via `inheritedWordSpacingPx()` below. letter-spacing
+      // and line-height ARE inherited too: if the raw string equals the
+      // parent element's raw string and this node declared no own value,
+      // it is an inherited value — resolve the declaring ancestor's
+      // computed px (or the unitless line-height factor below), never
       // re-multiplying a parent's em/% raw string by this node's font-size.
       const inheritedFromParent = (prop) => Boolean(
         !own.has(prop)
@@ -1805,11 +1862,35 @@ export function createResolverLayoutHooks(resolver, options = {}) {
         ? entry.effective
         : (!entry ? sideEffectiveFor(node, viewport) : null);
       if (effective) {
-        if (out.wordSpacing === undefined) {
-          const rawWs = sideEffectiveGet(effective, 'word-spacing');
-          const wsBase = !isElement && parentFontSize !== undefined ? parentFontSize : fontSize;
-          const value = spacingLengthToPx(rawWs, wsBase, rootFontSize);
-          if (value !== undefined) out.wordSpacing = value;
+        if (out.wordSpacing === undefined && !own.has('word-spacing')) {
+          if (isElement) {
+            // Inherited (CSS Text 3): resolve the declaring ancestor's
+            // computed px; never re-evaluate the parent's raw em/% string
+            // against this node's font-size, and never trust the resolver
+            // slot for inherited %/em lengths.
+            const inherited = inheritedWordSpacingPx();
+            if (inherited !== undefined) {
+              out.wordSpacing = inherited;
+            } else {
+              // No declaring ancestor answered (hand-built entries with no
+              // parent chain): `effective` then carries this node's own
+              // value — unless it is an inherited copy identical to the
+              // parent's raw string, which the walk above already handled.
+              const rawWs = sideEffectiveGet(effective, 'word-spacing');
+              const parentRaw = parentEntry && parentEntry.effective
+                ? sideEffectiveGet(parentEntry.effective, 'word-spacing')
+                : undefined;
+              if (!(parentRaw !== undefined && parentRaw === rawWs)) {
+                const value = spacingLengthToPx(rawWs, fontSize, rootFontSize);
+                if (value !== undefined) out.wordSpacing = value;
+              }
+            }
+          } else {
+            const rawWs = sideEffectiveGet(effective, 'word-spacing');
+            const wsBase = parentFontSize !== undefined ? parentFontSize : fontSize;
+            const value = spacingLengthToPx(rawWs, wsBase, rootFontSize);
+            if (value !== undefined) out.wordSpacing = value;
+          }
         }
         if (isElement && out.letterSpacing === undefined) {
           const value = inheritedFromParent('letter-spacing')
@@ -1924,6 +2005,13 @@ export function createResolverLayoutHooks(resolver, options = {}) {
         // (`lineHeightPx` is the strict-px M514 alias) — never emit a bare
         // multiplier where a px line box is expected.
         out.lineHeight = out.lineHeightPx;
+      }
+      if (isElement && out.wordSpacing === undefined && !own.has('word-spacing') && parentEntry) {
+        // CSS Text 3: word-spacing is inherited, but resolver records do
+        // not always carry it in `entry.effective` (hand-built resolvers /
+        // new rule sets). Fall back to the declaring ancestor's computed px.
+        const inherited = inheritedWordSpacingPx();
+        if (inherited !== undefined) out.wordSpacing = inherited;
       }
       return Object.keys(out).length > 0 ? out : undefined;
     } catch (_textStyleError) {
