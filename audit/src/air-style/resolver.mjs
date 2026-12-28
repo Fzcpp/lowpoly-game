@@ -7350,6 +7350,13 @@ export class StyleResolver {
    * A stylesheet without any of those selector features returns the merged
    * input records unchanged (zero fanout).
    *
+   * The returned expanded batch is single-use per mutation batch: call it
+   * once on the records produced for the current change, feed the result to
+   * resolveDirty, and start the next frame from that frame's fresh raw
+   * records. Re-expanding an already resolved batch is not the intended use;
+   * a consumed CHILD_LIST batch whose parent inputSnap has refreshed can take
+   * one bounded extra step before settling (safe superset, with extra records).
+   *
    * @param {Array<object>|object} records
    * @param {{viewport?:{width:number,height:number}, env?:object, media?:object, pseudoStates?:*} } [options]
    * @returns {Array<{node, mask:number}>}
