@@ -605,10 +605,21 @@ function isMathExpression(text) {
 function toFiniteNumberOrNull(raw) {
   try {
     const n = Number(raw);
-    return Number.isFinite(n) ? n : null;
+    return Number.isFinite(n) ? (Object.is(n, -0) ? 0 : n) : null;
   } catch {
     return null;
   }
+}
+
+// Scale a percentage/viewport coefficient by its base in px: compute
+// (value * base) / 100 so shared factors (e.g. 50% of 1e308) do not overflow
+// or underflow an intermediate product when the final length is finite, and
+// never leak NaN/Infinity.
+function percentBaseToPx(value, base) {
+  if (!Number.isFinite(value) || !Number.isFinite(base)) return null;
+  const product = value * base;
+  const scaled = Number.isFinite(product) && product !== 0 ? product / 100 : (value / 100) * base;
+  return Number.isFinite(scaled) ? (Object.is(scaled, -0) ? 0 : scaled) : null;
 }
 
 // Font-size bases: a negative or non-finite computed font size is not a
@@ -883,6 +894,12 @@ function evaluateCalcInner(text, ctx = {}) {
   const percentBase = percentRaw !== null ? percentRaw : vwBase;
   const chBase = resolveChBase(context);
 
+  const makeTerm = (kind, value) => (
+    typeof value === 'number' && Number.isFinite(value)
+      ? { kind, value: Object.is(value, -0) ? 0 : value }
+      : null
+  );
+
   let pos = 0;
   const n = source.length;
 
@@ -937,14 +954,14 @@ function evaluateCalcInner(text, ctx = {}) {
       unit = source.slice(uStart, pos).toLowerCase();
     }
     switch (unit) {
-      case '': return { kind: 'num', value: signed };
-      case 'px': return { kind: 'len', value: signed };
-      case 'em': return { kind: 'len', value: signed * parentFontSize };
-      case 'rem': return { kind: 'len', value: signed * rootFontSize };
-      case 'ch': return { kind: 'len', value: signed * chBase };
-      case 'vw': return { kind: 'len', value: (signed * vwBase) / 100 };
-      case 'vh': return { kind: 'len', value: (signed * vhBase) / 100 };
-      case '%': return { kind: 'len', value: (signed * percentBase) / 100 };
+      case '': return makeTerm('num', signed);
+      case 'px': return makeTerm('len', signed);
+      case 'em': return makeTerm('len', signed * parentFontSize);
+      case 'rem': return makeTerm('len', signed * rootFontSize);
+      case 'ch': return makeTerm('len', signed * chBase);
+      case 'vw': return makeTerm('len', percentBaseToPx(signed, vwBase));
+      case 'vh': return makeTerm('len', percentBaseToPx(signed, vhBase));
+      case '%': return makeTerm('len', percentBaseToPx(signed, percentBase));
       default: return null;
     }
   };
@@ -982,8 +999,7 @@ function evaluateCalcInner(text, ctx = {}) {
       if (args.length !== 3) return null;
       const kind = args[0].kind;
       if (args[1].kind !== kind || args[2].kind !== kind) return null;
-      const value = Math.max(args[0].value, Math.min(args[1].value, args[2].value));
-      return Number.isFinite(value) ? { kind, value } : null;
+      return makeTerm(kind, Math.max(args[0].value, Math.min(args[1].value, args[2].value)));
     }
     const kind = args[0].kind;
     for (let i = 1; i < args.length; i += 1) {
@@ -993,7 +1009,7 @@ function evaluateCalcInner(text, ctx = {}) {
     for (let i = 1; i < args.length; i += 1) {
       value = name === 'min' ? Math.min(value, args[i].value) : Math.max(value, args[i].value);
     }
-    return Number.isFinite(value) ? { kind, value } : null;
+    return makeTerm(kind, value);
   };
 
   const parseValue = () => {
@@ -1030,7 +1046,7 @@ function evaluateCalcInner(text, ctx = {}) {
       kind = left.kind;
       value = left.value / right.value;
     }
-    return Number.isFinite(value) ? { kind, value } : null;
+    return makeTerm(kind, value);
   };
 
   const parseProduct = () => {
@@ -1056,13 +1072,15 @@ function evaluateCalcInner(text, ctx = {}) {
       skipWs();
       const ch = source[pos];
       if (ch !== '+' && ch !== '-') break;
+      // CSS Values 4 §10.8: binary + and - require whitespace on both sides
+      // (`calc(10px-5px)` tokenizes as two adjacent dimensions, not a sum).
+      if (pos === 0 || !/\s/.test(source[pos - 1]) || pos + 1 >= n || !/\s/.test(source[pos + 1])) return null;
       pos += 1;
       const right = parseProduct();
       if (!right) return null;
       if (left.kind !== right.kind) return null;
-      const value = ch === '+' ? left.value + right.value : left.value - right.value;
-      if (!Number.isFinite(value)) return null;
-      left = { kind: left.kind, value };
+      left = makeTerm(left.kind, ch === '+' ? left.value + right.value : left.value - right.value);
+      if (!left) return null;
     }
     return left;
   };
@@ -1407,15 +1425,24 @@ function resolveLengthInner(len, ctx = {}) {
   const viewport = safeViewportDims(ctx);
   switch (len.unit) {
     case 'px': return lenValue;
-    case 'em': return lenValue * parentFontSize;
-    case 'rem': return lenValue * rootFontSize;
-    case 'ch': return lenValue * resolveChBase(ctx);
+    case 'em': {
+      const px = lenValue * parentFontSize;
+      return Number.isFinite(px) ? (Object.is(px, -0) ? 0 : px) : null;
+    }
+    case 'rem': {
+      const px = lenValue * rootFontSize;
+      return Number.isFinite(px) ? (Object.is(px, -0) ? 0 : px) : null;
+    }
+    case 'ch': {
+      const px = lenValue * resolveChBase(ctx);
+      return Number.isFinite(px) ? (Object.is(px, -0) ? 0 : px) : null;
+    }
     case '%': {
       const base = safeCtxFiniteNumber(ctx, 'percentBase', viewport.width);
-      return (lenValue / 100) * base;
+      return percentBaseToPx(lenValue, base);
     }
-    case 'vw': return (lenValue / 100) * viewport.width;
-    case 'vh': return (lenValue / 100) * viewport.height;
+    case 'vw': return percentBaseToPx(lenValue, viewport.width);
+    case 'vh': return percentBaseToPx(lenValue, viewport.height);
     case 'calc': {
       const res = evaluateCalc(len.expression, snapshotLengthCtx(ctx, {
         parentFontSize,
