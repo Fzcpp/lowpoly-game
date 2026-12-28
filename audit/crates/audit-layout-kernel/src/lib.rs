@@ -3,6 +3,7 @@
 pub(crate) mod input;
 pub(crate) mod layout;
 pub(crate) mod style;
+pub(crate) mod v2_session;
 pub(crate) mod v2_template;
 pub(crate) mod v2_tree;
 
