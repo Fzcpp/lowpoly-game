@@ -913,6 +913,39 @@ function normalizeLocalRect(localRect, label) {
   return Object.freeze([lx, ly, lw, lh]);
 }
 
+// Mirror of order.mjs normalizeZInfo/requireBoolean for the sort fields the
+// anchored plan handoff overwrites: validate before neutralizing so an
+// invalid value injected via extraItemFields fails closed instead of being
+// silently replaced. A finite zIndex takes precedence over zClass in
+// order.mjs, so zClass is only checked when no usable zIndex is present.
+function validatePlanSortFields(item) {
+  const label = `plan item ${String(item && item.id)}`;
+  if (typeof item.positioned !== 'boolean') {
+    throw new TypeError(`${label}.positioned: expected boolean, got ${typeof item.positioned}`);
+  }
+  if (item.zIndex !== undefined && item.zIndex !== null) {
+    requireFiniteNumber(item.zIndex, `${label}.zIndex`);
+    return;
+  }
+  const zc = item.zClass;
+  if (zc === undefined || zc === null) return;
+  if (typeof zc === 'number') {
+    requireFiniteNumber(zc, `${label}.zClass`);
+    return;
+  }
+  if (typeof zc === 'string') {
+    const key = zc.trim().toLowerCase();
+    const ok = key === 'negative' || key === 'neg' || key === 'negative-z' || key === '-1'
+      || key === 'zero' || key === 'normal' || key === 'flow' || key === '0'
+      || key === 'positive' || key === 'pos' || key === 'positive-z' || key === '1'
+      || key === 'textpass' || key === 'text-pass' || key === 'text_pass'
+      || key === 'text-pass-only' || key === 'textpassonly';
+    if (!ok) throw new RangeError(`${label}: unsupported zClass ${JSON.stringify(zc)}`);
+    return;
+  }
+  throw new TypeError(`${label}: unsupported zClass ${String(zc)}`);
+}
+
 function normalizeTemplateItem(raw, index, templateId) {
   if (!raw || typeof raw !== 'object') {
     throw new TypeError(`registerTemplateDrawItems(${String(templateId)})[${index}]: expected object`);
@@ -956,6 +989,32 @@ function normalizeTemplateItem(raw, index, templateId) {
     throw new RangeError(`${label}: liveBarrier and canvasBarrier are mutually exclusive`);
   }
 
+  // Fail-closed z validation mirroring order.mjs normalizeZInfo, so an invalid
+  // zClass/zIndex is rejected at registration instead of only surfacing (or,
+  // on the anchored neutralization path in commitFrame, being silently
+  // overwritten) at commit time. order.mjs lets a finite zIndex take
+  // precedence over zClass, so a bogus zClass string is accepted when a
+  // finite zIndex is present; everything else follows normalizeZInfo exactly.
+  const templateZIndex = raw.zIndex !== undefined && raw.zIndex !== null
+    ? requireFiniteNumber(raw.zIndex, `${label}.zIndex`)
+    : undefined;
+  const templateZClassRaw = raw.zClass !== undefined ? raw.zClass : (raw.zIndex !== undefined ? raw.zIndex : 'zero');
+  if (templateZIndex === undefined) {
+    if (typeof templateZClassRaw === 'number') {
+      requireFiniteNumber(templateZClassRaw, `${label}.zClass`);
+    } else if (typeof templateZClassRaw === 'string') {
+      const key = templateZClassRaw.trim().toLowerCase();
+      const zKeyOk = key === 'negative' || key === 'neg' || key === 'negative-z' || key === '-1'
+        || key === 'zero' || key === 'normal' || key === 'flow' || key === '0'
+        || key === 'positive' || key === 'pos' || key === 'positive-z' || key === '1'
+        || key === 'textpass' || key === 'text-pass' || key === 'text_pass'
+        || key === 'text-pass-only' || key === 'textpassonly';
+      if (!zKeyOk) throw new RangeError(`${label}: unsupported zClass ${JSON.stringify(templateZClassRaw)}`);
+    } else if (templateZClassRaw !== undefined && templateZClassRaw !== null) {
+      throw new TypeError(`${label}: unsupported zClass ${String(templateZClassRaw)}`);
+    }
+  }
+
   let passIsland = raw.passIsland !== undefined ? raw.passIsland : null;
   let itemGroupChain = raw.renderGroupChain !== undefined && raw.renderGroupChain !== null
     ? (Array.isArray(raw.renderGroupChain) ? raw.renderGroupChain.slice() : [raw.renderGroupChain])
@@ -994,8 +1053,8 @@ function normalizeTemplateItem(raw, index, templateId) {
     liveBarrier,
     canvasBarrier,
     textPass: raw.textPass === true || raw.textPassOnly === true,
-    zClass: raw.zClass !== undefined ? raw.zClass : (raw.zIndex !== undefined ? raw.zIndex : 'zero'),
-    zIndex: raw.zIndex,
+    zClass: templateZClassRaw,
+    zIndex: templateZIndex,
     subOrder: raw.subOrder !== undefined ? requireFiniteNumber(raw.subOrder, `${label}.subOrder`) : index,
     localOrder: raw.localOrder !== undefined ? requireFiniteNumber(raw.localOrder, `${label}.localOrder`) : index,
     positioned,
@@ -2073,7 +2132,39 @@ export class SceneBuilder {
         ? { kind: 'group', id: t.opacityGroupId }
         : undefined;
     }
-    if (t.extraItemFields) Object.assign(itemOut, t.extraItemFields);
+    if (t.extraItemFields) {
+      // extraItemFields land on the plan item unchecked; fail closed on the
+      // sort fields order.mjs validates (mirroring normalizeZInfo /
+      // requireBoolean) so an override cannot slip past commitFrame. A
+      // finite override zIndex still takes precedence over zClass there.
+      if (Object.prototype.hasOwnProperty.call(t.extraItemFields, 'positioned')
+        && typeof t.extraItemFields.positioned !== 'boolean') {
+        throw new TypeError(`plan item ${String(item.id)}.positioned: expected boolean, got ${typeof t.extraItemFields.positioned}`);
+      }
+      const extraZIndex = t.extraItemFields.zIndex;
+      const extraZClass = t.extraItemFields.zClass;
+      const extraHasZIndex = Object.prototype.hasOwnProperty.call(t.extraItemFields, 'zIndex')
+        && extraZIndex !== undefined && extraZIndex !== null;
+      if (extraHasZIndex) {
+        requireFiniteNumber(extraZIndex, `plan item ${String(item.id)}.zIndex`);
+      } else if (Object.prototype.hasOwnProperty.call(t.extraItemFields, 'zClass')
+        && extraZClass !== undefined && extraZClass !== null) {
+        if (typeof extraZClass === 'number') {
+          requireFiniteNumber(extraZClass, `plan item ${String(item.id)}.zClass`);
+        } else if (typeof extraZClass === 'string') {
+          const key = extraZClass.trim().toLowerCase();
+          const ok = key === 'negative' || key === 'neg' || key === 'negative-z' || key === '-1'
+            || key === 'zero' || key === 'normal' || key === 'flow' || key === '0'
+            || key === 'positive' || key === 'pos' || key === 'positive-z' || key === '1'
+            || key === 'textpass' || key === 'text-pass' || key === 'text_pass'
+            || key === 'text-pass-only' || key === 'textpassonly';
+          if (!ok) throw new RangeError(`plan item ${String(item.id)}: unsupported zClass ${JSON.stringify(extraZClass)}`);
+        } else {
+          throw new TypeError(`plan item ${String(item.id)}: unsupported zClass ${String(extraZClass)}`);
+        }
+      }
+      Object.assign(itemOut, t.extraItemFields);
+    }
     if (progressValue !== undefined) itemOut.progress = progressValue;
     return itemOut;
   }
@@ -2259,6 +2350,10 @@ export class SceneBuilder {
       && (it.liveBarrier === true || it.canvasBarrier === true));
     const planItems = hasCanvasSplit
       ? itemsForPlan.map((it) => {
+        // Template items were validated at registration, but extraItemFields
+        // overrides land on the plan item unchecked; validate the resolved
+        // sort fields before neutralizing so invalid values cannot fail open.
+        validatePlanSortFields(it);
         const isTextPassItem = it.textPass === true
           || (typeof it.zClass === 'string' && it.zClass.trim().toLowerCase().startsWith('text'));
         if (isTextPassItem) {
