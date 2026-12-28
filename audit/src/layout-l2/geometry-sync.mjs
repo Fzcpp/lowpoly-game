@@ -16,8 +16,36 @@ function isObject(v) {
   return v !== null && typeof v === 'object';
 }
 
+function safeIsArray(v) {
+  try {
+    return Array.isArray(v);
+  } catch {
+    return false;
+  }
+}
+
+function safeIsView(v) {
+  try {
+    return ArrayBuffer.isView(v);
+  } catch {
+    return false;
+  }
+}
+
+function safeIsMap(v) {
+  try {
+    return v instanceof Map;
+  } catch {
+    return false;
+  }
+}
+
 function isArrayLike(v) {
-  return (Array.isArray(v) || (ArrayBuffer.isView(v) && !(v instanceof DataView))) && typeof v.length === 'number';
+  try {
+    return (safeIsArray(v) || safeIsView(v)) && !(v instanceof DataView) && typeof v.length === 'number';
+  } catch {
+    return false;
+  }
 }
 
 function isRuntimeHandle(v) {
@@ -67,10 +95,18 @@ function safeNum(v) {
   }
 }
 
+const MAX_COLLECTION_LENGTH = 1 << 24;
+
+// Length reads must never trust a fabricated length: a proxy/array-like
+// claiming 4e9 elements (or a huge typed-array view) would otherwise drive
+// unbounded allocation/iteration. Real layout tables for one component are
+// orders of magnitude smaller; anything past the cap is treated as empty
+// (all-zero rects / no entries) rather than truncating valid payloads in
+// normal use. The cap applies to the claimed *element* length.
 function collectionLength(v) {
   try {
     const n = Math.floor(Number(v && v.length));
-    return Number.isFinite(n) && n > 0 ? n : 0;
+    return Number.isFinite(n) && n > 0 && n <= MAX_COLLECTION_LENGTH ? n : 0;
   } catch {
     return 0;
   }
@@ -84,18 +120,59 @@ function collectionGet(v, i) {
   }
 }
 
+// Bounded length of a plain array without invoking a hostile length getter:
+// real arrays report their length directly; over-cap lengths read as empty.
+function safeArrayLength(v) {
+  try {
+    const n = v.length;
+    return Number.isInteger(n) && n >= 0 && n <= MAX_COLLECTION_LENGTH ? n : 0;
+  } catch {
+    return 0;
+  }
+}
+
+// Read one property and write it back, both never-throw: a frozen/sealed
+// table or a hostile setter must not crash the sync pipeline. A failed
+// write leaves the previous value (callers read with safeGet).
+function safeSet(obj, key, value) {
+  try {
+    obj[key] = value;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function safeCall(fn, thisArg, ...args) {
+  try {
+    return fn.apply(thisArg, args);
+  } catch {
+    return undefined;
+  }
+}
+
+function nodeIdsLength(table) {
+  const ids = safeGet(table, 'nodeIds');
+  if (safeIsArray(ids)) return safeArrayLength(ids);
+  return collectionLength(ids);
+}
+
 function toNodeIdArray(value) {
   if (value == null) return [];
-  if (Array.isArray(value) || ArrayBuffer.isView(value)) {
+  if (safeIsArray(value) || safeIsView(value)) {
     const len = collectionLength(value);
     const out = new Array(len);
     for (let i = 0; i < len; i += 1) out[i] = collectionGet(value, i);
     return out;
   }
   try {
-    if (typeof value[Symbol.iterator] === 'function') {
+    const iterFn = safeGet(value, Symbol.iterator);
+    if (typeof iterFn === 'function') {
       const out = [];
-      for (const item of value) out.push(item);
+      for (const item of value) {
+        out.push(item);
+        if (out.length > MAX_COLLECTION_LENGTH) return [];
+      }
       return out;
     }
   } catch {
@@ -220,7 +297,9 @@ function applyLocalTransform(rect, transform) {
 function lookupTransform(transforms, key) {
   if (!transforms) return null;
   try {
-    if (typeof transforms.get === 'function') return transforms.get(key) || null;
+    const getFn = safeGet(transforms, 'get');
+    if (typeof getFn === 'function') return safeCall(getFn, transforms, key) || null;
+    // get present but not callable: fall through to own-property lookup.
   } catch {
     return null;
   }
@@ -229,7 +308,7 @@ function lookupTransform(transforms, key) {
       // Own-property lookup only: inherited keys such as '__proto__' or
       // 'constructor' must never resolve to a prototype-chain transform.
       if (key != null && Object.prototype.hasOwnProperty.call(transforms, key)) {
-        return transforms[key] || null;
+        return safeGet(transforms, key) || null;
       }
       return null;
     }
@@ -244,11 +323,7 @@ function isSoaShape(value) {
   // A read of boxRect on a hostile proxy throws; treat that as "not SoA".
   const boxRect = safeGet(value, 'boxRect');
   if (boxRect === undefined || boxRect === null) return false;
-  try {
-    return Array.isArray(boxRect) || ArrayBuffer.isView(boxRect);
-  } catch {
-    return false;
-  }
+  return safeIsArray(boxRect) || safeIsView(boxRect);
 }
 
 function optsRecord(options) {
@@ -343,10 +418,11 @@ function extractSoaEntriesInner(source, options) {
 
   // Own-property boxes check avoids matching an inherited 'boxes' array on a
   // prototype chain and keeps hostile proxies on the empty path.
-  if (Array.isArray(safeGet(source, 'boxes')) && Object.prototype.hasOwnProperty.call(source, 'boxes')) {
+  if (safeIsArray(safeGet(source, 'boxes')) && Object.prototype.hasOwnProperty.call(source, 'boxes')) {
     const boxes = safeGet(source, 'boxes');
+    const boxesLen = safeIsArray(boxes) ? collectionLength(boxes) : 0;
     const entries = [];
-    for (let i = 0; i < boxes.length; i += 1) {
+    for (let i = 0; i < boxesLen; i += 1) {
       const b = collectionGet(boxes, i);
       // Null / non-object box entries extract as an all-zero rect instead of
       // crashing the whole sync on one malformed element.
@@ -393,9 +469,14 @@ export function createGeometryTable(options) {
   // Accept plain number arrays as well as typed arrays: store.register
   // documents binding.relativeRects without restricting the container type,
   // and plain arrays previously crashed on `.subarray`.
-  const initial = (Array.isArray(initialRaw) || ArrayBuffer.isView(initialRaw)) && !(initialRaw instanceof DataView)
-    ? initialRaw
-    : (initialRaw != null && typeof initialRaw.length === 'number' ? initialRaw : null);
+  let initial = null;
+  try {
+    initial = initialRaw != null && collectionLength(initialRaw) > 0
+      ? ((safeIsArray(initialRaw) || safeIsView(initialRaw)) && !(initialRaw instanceof DataView) ? initialRaw : null)
+      : null;
+  } catch {
+    initial = null;
+  }
   const initialLen = initial != null ? collectionLength(initial) : 0;
   const count = Math.max(nodeIds.length, initial ? Math.floor(initialLen / 4) : 0, 1);
   const table = {
@@ -427,7 +508,7 @@ function isTableLike(table) {
   const local = safeGet(table, 'localRects');
   const rel = safeGet(table, 'relativeRects');
   const scr = safeGet(table, 'screenRects');
-  return ArrayBuffer.isView(local) && ArrayBuffer.isView(rel) && ArrayBuffer.isView(scr);
+  return safeIsView(local) && safeIsView(rel) && safeIsView(scr);
 }
 
 export function refreshTableScreenRects(table) {
@@ -437,26 +518,28 @@ export function refreshTableScreenRects(table) {
   const local = safeGet(table, 'localRects');
   const rel = safeGet(table, 'relativeRects');
   const scr = safeGet(table, 'screenRects');
-  const n = Math.min(local.length, rel.length, scr.length);
+  const n = Math.min(collectionLength(local), collectionLength(rel), collectionLength(scr));
   for (let i = 0; i + 3 < n; i += 4) {
-    rel[i] = safeCoord(local[i]);
-    rel[i + 1] = safeCoord(local[i + 1]);
-    rel[i + 2] = safeCoord(local[i + 2]);
-    rel[i + 3] = safeCoord(local[i + 3]);
-    scr[i] = safeCoord(safeNum(local[i]) + ox);
-    scr[i + 1] = safeCoord(safeNum(local[i + 1]) + oy);
-    scr[i + 2] = safeCoord(local[i + 2]);
-    scr[i + 3] = safeCoord(local[i + 3]);
+    rel[i] = safeCoord(collectionGet(local, i));
+    rel[i + 1] = safeCoord(collectionGet(local, i + 1));
+    rel[i + 2] = safeCoord(collectionGet(local, i + 2));
+    rel[i + 3] = safeCoord(collectionGet(local, i + 3));
+    scr[i] = safeCoord(safeNum(collectionGet(local, i)) + ox);
+    scr[i + 1] = safeCoord(safeNum(collectionGet(local, i + 1)) + oy);
+    scr[i + 2] = safeCoord(collectionGet(local, i + 2));
+    scr[i + 3] = safeCoord(collectionGet(local, i + 3));
   }
   return table;
 }
 
 export function setTableOrigin(table, x, y, scrollX, scrollY) {
   if (!isTableLike(table)) return table;
-  if (Number.isFinite(x)) table.originX = safeCoord(x);
-  if (Number.isFinite(y)) table.originY = safeCoord(y);
-  if (Number.isFinite(scrollX)) table.scrollX = safeCoord(scrollX);
-  if (Number.isFinite(scrollY)) table.scrollY = safeCoord(scrollY);
+  // Writes go through safeSet: a frozen/sealed table ignores origin updates
+  // instead of throwing TypeError into the caller (strict-mode assignment).
+  if (Number.isFinite(x)) safeSet(table, 'originX', safeCoord(x));
+  if (Number.isFinite(y)) safeSet(table, 'originY', safeCoord(y));
+  if (Number.isFinite(scrollX)) safeSet(table, 'scrollX', safeCoord(scrollX));
+  if (Number.isFinite(scrollY)) safeSet(table, 'scrollY', safeCoord(scrollY));
   refreshTableScreenRects(table);
   return table;
 }
@@ -472,67 +555,74 @@ export function syncGeometryTableFromSoA(table, soaOrResponse, options) {
   const opts = optsRecord(options);
   const extracted = extractSoaEntries(soaOrResponse, opts);
   const optNodeIds = safeGet(opts, 'nodeIds');
-  if (optNodeIds && !(Array.isArray(safeGet(table, 'nodeIds')) && safeGet(table, 'nodeIds').length > 0)) {
-    table.nodeIds = toNodeIdArray(optNodeIds);
-    table.localIndicesByKernelId = new Map(table.nodeIds.map((id, idx) => [id, idx]));
+  if (optNodeIds && nodeIdsLength(table) === 0) {
+    const ids = toNodeIdArray(optNodeIds);
+    safeSet(table, 'nodeIds', ids);
+    safeSet(table, 'localIndicesByKernelId', new Map(ids.map((id, idx) => [id, idx])));
   }
 
-  const needed = Math.max((safeGet(table, 'nodeIds') ? safeGet(table, 'nodeIds').length : 0) * 4, safeGet(table, 'localRects').length);
-  if (safeGet(table, 'localRects').length !== needed) {
-    const l = new Float32Array(needed); l.set(safeGet(table, 'localRects')); table.localRects = l;
-    const r = new Float32Array(needed); r.set(safeGet(table, 'relativeRects')); table.relativeRects = r;
-    const s = new Float32Array(needed); s.set(safeGet(table, 'screenRects')); table.screenRects = s;
+  const needed = Math.max(nodeIdsLength(table) * 4, collectionLength(safeGet(table, 'localRects')));
+  const localNow = safeGet(table, 'localRects');
+  if (collectionLength(localNow) !== needed) {
+    const l = new Float32Array(needed); l.set(localNow); safeSet(table, 'localRects', l);
+    const r = new Float32Array(needed); r.set(safeGet(table, 'relativeRects')); safeSet(table, 'relativeRects', r);
+    const s = new Float32Array(needed); s.set(safeGet(table, 'screenRects')); safeSet(table, 'screenRects', s);
   }
+  const localRects = safeGet(table, 'localRects');
+  const localLen = collectionLength(localRects);
 
   const isFull = extracted.fullSnapshot || safeGet(opts, 'kind') === 'full' || safeGet(opts, 'forceFull') === true;
   if (isFull) {
-    table.localRects.fill(0);
+    try { localRects.fill(0); } catch { /* read-only store: sync still refreshes derived rects */ }
   }
 
-  const indexMap = safeGet(table, 'localIndicesByKernelId') instanceof Map ? safeGet(table, 'localIndicesByKernelId') : new Map();
+  const indexMapRaw = safeGet(table, 'localIndicesByKernelId');
+  const indexMap = safeIsMap(indexMapRaw) ? indexMapRaw : new Map();
+  const indexMapGet = safeGet(indexMap, 'get');
   for (const rid of extracted.removedIds || []) {
     let idx;
-    try {
-      idx = indexMap.get(rid);
-    } catch {
-      continue;
-    }
+    if (typeof indexMapGet === 'function') idx = safeCall(indexMapGet, indexMap, rid);
     if (idx === undefined) continue;
     const b = Math.floor(Number(idx)) * 4;
-    if (!Number.isFinite(b) || b < 0 || b + 3 >= table.localRects.length) continue;
-    table.localRects[b] = 0; table.localRects[b + 1] = 0; table.localRects[b + 2] = 0; table.localRects[b + 3] = 0;
+    if (!Number.isFinite(b) || b < 0 || b + 3 >= localLen) continue;
+    localRects[b] = 0; localRects[b + 1] = 0; localRects[b + 2] = 0; localRects[b + 3] = 0;
   }
 
-  const nonAxis = new Set(safeGet(opts, 'resetNonAxis') ? [] : (Array.isArray(safeGet(table, 'nonAxisAlignedNodes')) ? safeGet(table, 'nonAxisAlignedNodes') : []));
-  const nodeIdsArr = Array.isArray(safeGet(table, 'nodeIds')) ? safeGet(table, 'nodeIds') : [];
-  const rootId = nodeIdsArr.length > 0 ? nodeIdsArr[0] : null;
+  const prevNonAxis = safeGet(table, 'nonAxisAlignedNodes');
+  const nonAxis = new Set(safeGet(opts, 'resetNonAxis') ? [] : (safeIsArray(prevNonAxis) ? prevNonAxis : []));
+  const tableNodeIdsRaw = safeGet(table, 'nodeIds');
+  const nodeIdsArr = safeIsArray(tableNodeIdsRaw) ? tableNodeIdsRaw : [];
+  const rootId = safeArrayLength(nodeIdsArr) > 0 ? collectionGet(nodeIdsArr, 0) : null;
   let rootRect = null;
   for (const e of extracted.entries) {
     if (rootId !== null && e.id === rootId) { rootRect = e.rect; break; }
   }
 
+  let krx;
+  let kry;
   if (rootRect) {
-    table._kernelRootX = safeNum(rootRect[0]);
-    table._kernelRootY = safeNum(rootRect[1]);
-  } else if (table._kernelRootX === undefined) {
-    table._kernelRootX = 0;
-    table._kernelRootY = 0;
+    krx = safeNum(rootRect[0]);
+    kry = safeNum(rootRect[1]);
+    safeSet(table, '_kernelRootX', krx);
+    safeSet(table, '_kernelRootY', kry);
+  } else if (safeGet(table, '_kernelRootX') === undefined) {
+    krx = 0;
+    kry = 0;
+    safeSet(table, '_kernelRootX', 0);
+    safeSet(table, '_kernelRootY', 0);
+  } else {
+    krx = safeNum(safeGet(table, '_kernelRootX'));
+    kry = safeNum(safeGet(table, '_kernelRootY'));
   }
-  const krx = safeNum(table._kernelRootX);
-  const kry = safeNum(table._kernelRootY);
 
   const hasTransformsOpt = safeGet(opts, 'transforms') != null;
   const localIndicesOpt = safeGet(opts, 'localIndices');
   let hasTransform = false;
   for (const entry of extracted.entries) {
     let idx;
-    try {
-      idx = indexMap.get(entry.id);
-    } catch {
-      idx = undefined;
-    }
+    if (typeof indexMapGet === 'function') idx = safeCall(indexMapGet, indexMap, entry.id);
     if (idx === undefined && safeGet(opts, 'byLocalIndex') === true
-      && Number.isInteger(entry.id) && entry.id >= 0 && entry.id < (table.localRects.length >>> 2)) {
+      && Number.isInteger(entry.id) && entry.id >= 0 && entry.id < (localLen >>> 2)) {
       idx = entry.id;
     }
     if (idx === undefined || !(Number.isFinite(Number(idx))) || Number(idx) < 0) continue;
@@ -542,11 +632,11 @@ export function syncGeometryTableFromSoA(table, soaOrResponse, options) {
     const srcRect = [safeCoord(entry.rect[0]), safeCoord(entry.rect[1]), safeCoord(entry.rect[2]), safeCoord(entry.rect[3])];
     const tr = applyLocalTransform(srcRect, transform);
     const b = idx * 4;
-    if (b + 3 >= table.localRects.length) continue;
-    table.localRects[b] = safeCoord(safeNum(tr.rect[0]) - krx);
-    table.localRects[b + 1] = safeCoord(safeNum(tr.rect[1]) - kry);
-    table.localRects[b + 2] = safeCoord(tr.rect[2]);
-    table.localRects[b + 3] = safeCoord(tr.rect[3]);
+    if (b + 3 >= localLen) continue;
+    localRects[b] = safeCoord(safeNum(tr.rect[0]) - krx);
+    localRects[b + 1] = safeCoord(safeNum(tr.rect[1]) - kry);
+    localRects[b + 2] = safeCoord(tr.rect[2]);
+    localRects[b + 3] = safeCoord(tr.rect[3]);
     if (tr.mode === TRANSFORM_NON_AXIS_ALIGNED) {
       nonAxis.add(idx);
       hasTransform = true;
@@ -556,18 +646,20 @@ export function syncGeometryTableFromSoA(table, soaOrResponse, options) {
     }
   }
 
-  table.nonAxisAlignedNodes = Array.from(nonAxis).sort((a, b) => a - b);
-  if (hasTransform || table.nonAxisAlignedNodes.length > 0) {
-    table.transformMode = table.nonAxisAlignedNodes.length > 0 ? TRANSFORM_NON_AXIS_ALIGNED : TRANSFORM_AXIS_ALIGNED;
+  const nonAxisArr = Array.from(nonAxis).sort((a, b) => a - b);
+  safeSet(table, 'nonAxisAlignedNodes', nonAxisArr);
+  if (hasTransform || nonAxisArr.length > 0) {
+    safeSet(table, 'transformMode', nonAxisArr.length > 0 ? TRANSFORM_NON_AXIS_ALIGNED : TRANSFORM_AXIS_ALIGNED);
   }
   const extractedStamp = safeNum(extracted.frameStamp);
-  table.frameStamp = extractedStamp || (safeNum(table.frameStamp) + 1);
-  if (safeGet(opts, 'originX') !== undefined) table.originX = safeCoord(safeGet(opts, 'originX'));
-  if (safeGet(opts, 'originY') !== undefined) table.originY = safeCoord(safeGet(opts, 'originY'));
-  if (safeGet(opts, 'scrollX') !== undefined) table.scrollX = safeCoord(safeGet(opts, 'scrollX'));
-  if (safeGet(opts, 'scrollY') !== undefined) table.scrollY = safeCoord(safeGet(opts, 'scrollY'));
+  const nextStamp = extractedStamp || (safeNum(safeGet(table, 'frameStamp')) + 1);
+  safeSet(table, 'frameStamp', nextStamp);
+  if (safeGet(opts, 'originX') !== undefined) safeSet(table, 'originX', safeCoord(safeGet(opts, 'originX')));
+  if (safeGet(opts, 'originY') !== undefined) safeSet(table, 'originY', safeCoord(safeGet(opts, 'originY')));
+  if (safeGet(opts, 'scrollX') !== undefined) safeSet(table, 'scrollX', safeCoord(safeGet(opts, 'scrollX')));
+  if (safeGet(opts, 'scrollY') !== undefined) safeSet(table, 'scrollY', safeCoord(safeGet(opts, 'scrollY')));
   refreshTableScreenRects(table);
-  table.lastSync = { appliedCount: extracted.entries.length, fullSnapshot: isFull, removedCount: (extracted.removedIds || []).length, frameStamp: table.frameStamp };
+  safeSet(table, 'lastSync', { appliedCount: (extracted.entries || []).length, fullSnapshot: isFull, removedCount: (extracted.removedIds || []).length, frameStamp: safeNum(safeGet(table, 'frameStamp')) });
   return table;
 }
 
@@ -627,7 +719,7 @@ export function buildGeometryStore(options) {
         scrollX: safeGet(bind, 'scrollX'),
         scrollY: safeGet(bind, 'scrollY'),
       });
-      const wrapped = { ...bind, nodeIds: Array.isArray(safeGet(table, 'nodeIds')) ? safeGet(table, 'nodeIds') : toNodeIdArray(nodeIdsIn), table };
+      const wrapped = { ...bind, nodeIds: safeIsArray(safeGet(table, 'nodeIds')) ? safeGet(table, 'nodeIds') : toNodeIdArray(nodeIdsIn), table };
       bindings.set(key, wrapped);
       return wrapped;
     },
@@ -648,8 +740,9 @@ export function buildGeometryStore(options) {
       const bound = key !== undefined ? bindings.get(key) : undefined;
       if (bound && record && safeGet(record, 'relativeRects')) {
         const source = safeGet(record, 'relativeRects');
-        const len = Math.min(collectionLength(source), safeGet(bound.table, 'localRects') ? safeGet(bound.table, 'localRects').length : 0);
-        for (let i = 0; i < len; i += 1) bound.table.localRects[i] = safeCoord(collectionGet(source, i));
+        const target = safeGet(bound.table, 'localRects');
+        const len = Math.min(collectionLength(source), target ? collectionLength(target) : 0);
+        for (let i = 0; i < len; i += 1) target[i] = safeCoord(collectionGet(source, i));
         refreshTableScreenRects(bound.table);
       }
       for (const fn of listeners) {
@@ -690,8 +783,8 @@ export function buildGeometryStore(options) {
       if (bound) setTableOrigin(bound.table, x, y, scrollX, scrollY);
       const rec = records.get(key);
       if (rec && Number.isFinite(x) && Number.isFinite(y)) {
-        rec.originX = safeCoord(x);
-        rec.originY = safeCoord(y);
+        safeSet(rec, 'originX', safeCoord(x));
+        safeSet(rec, 'originY', safeCoord(y));
       }
       return Boolean(bound || rec);
     },
@@ -787,7 +880,7 @@ export function buildGeometryStore(options) {
     nonAxisAlignedNodes(key) {
       const bound = bindings.get(key);
       const nodes = bound ? safeGet(safeGet(bound, 'table'), 'nonAxisAlignedNodes') : null;
-      return Array.isArray(nodes) ? nodes.slice() : [];
+      return safeIsArray(nodes) ? nodes.slice() : [];
     },
   };
 
