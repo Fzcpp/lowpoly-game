@@ -19,6 +19,11 @@
 //   (`offsetWidth`, `getBoundingClientRect`), `focus`/`blur`, synchronous event
 //   dispatch, or DOM queries. This module flushes pending net writes at every explicit
 //   barrier and supports synchronous visibility by flushing on demand.
+//   A failing coalesced write no longer throws out of
+//   `flushAll`/schedule-flush; it is isolated as `{ handled: false, error }` in
+//   the results, appended to `errors[]`, counted in `stats.errorCount`, and
+//   later writes still flush (a public-contract change from the pre-hardening
+//   throw-across-flush behavior).
 // - Plain text / empty-string innerHTML writes short-circuit before skeleton lookup,
 //   HTML parsing and reconcile (05 §8.2): `emptyClear` is strictly `=== ''` (whitespace
 //   such as `'   '` stays a Text node, matching Chrome), `textOnly` is a string with
@@ -425,15 +430,18 @@ function currentChildrenOf(element) {
 }
 
 function directSetText(target, value) {
-  const s = value == null ? '' : String(value);
+  // Safe string conversion: a throwing toString writes '' instead of
+  // propagating out of the op loop (P2-1a).
+  const s = value == null ? '' : safeStringify(value, '');
   if (target.nodeType === 3 || target.tagName === '#TEXT') {
-    if (target._text !== s) target._text = s;
+    // Guarded write: a throwing _text setter must not abort later ops (P2-1b).
+    try { if (target._text !== s) target._text = s; } catch { /* hostile setter contained */ }
   } else {
     for (const c of (target._children || []).slice()) {
       unlinkChildDirect(c);
     }
-    if (target._children) target._children.length = 0;
-    target._text = s;
+    try { if (target._children) target._children.length = 0; } catch { /* hostile children array */ }
+    try { target._text = s; } catch { /* hostile setter contained */ }
   }
 }
 
@@ -1658,26 +1666,28 @@ function commitTextTargetsFor(textChangedParents, element, textChangedConfirmed)
 
 export function commitReconcileOutcome(commitInfo) {
   const info = commitInfo && (typeof commitInfo === 'object' || typeof commitInfo === 'function') ? commitInfo : {};
-  const {
-    element,
-    adapter = null,
-    structureChanged = false,
-    valueChanged = false,
-    previous = [],
-    afterChildren = [],
-    fullRebuild = false,
-    reason = null,
-    suppressCommitNotifications = false,
-    textChangedParents = null,
-    structureParents = null,
-    removedNodes = null,
-    textChangedFlag = false,
-    styleChangedFlag = false,
-    styleChangedNodes = null,
-    styleChangedScopes = null,
-    styleRecordedNatively = null,
-    ranUnderSuspend = false,
-  } = info;
+  // Safe reads (never destructure): a hostile getter on commitInfo itself
+  // reads as absent so the dirty mark still runs (P2-2).
+  const element = safeReadProp(info, 'element');
+  const adapter = safeReadProp(info, 'adapter') ?? null;
+  const structureChanged = safeReadProp(info, 'structureChanged') ?? false;
+  const valueChanged = safeReadProp(info, 'valueChanged') ?? false;
+  const previousRaw = safeReadProp(info, 'previous');
+  const previous = Array.isArray(previousRaw) ? previousRaw : [];
+  const afterChildrenRaw = safeReadProp(info, 'afterChildren');
+  const afterChildren = Array.isArray(afterChildrenRaw) ? afterChildrenRaw : [];
+  const fullRebuild = safeReadProp(info, 'fullRebuild') ?? false;
+  const reason = safeReadProp(info, 'reason') ?? null;
+  const suppressCommitNotifications = safeReadProp(info, 'suppressCommitNotifications') ?? false;
+  const textChangedParents = safeReadProp(info, 'textChangedParents') ?? null;
+  const structureParents = safeReadProp(info, 'structureParents') ?? null;
+  const removedNodes = safeReadProp(info, 'removedNodes') ?? null;
+  const textChangedFlag = safeReadProp(info, 'textChangedFlag') ?? false;
+  const styleChangedFlag = safeReadProp(info, 'styleChangedFlag') ?? false;
+  const styleChangedNodes = safeReadProp(info, 'styleChangedNodes') ?? null;
+  const styleChangedScopes = safeReadProp(info, 'styleChangedScopes') ?? null;
+  const styleRecordedNatively = safeReadProp(info, 'styleRecordedNatively') ?? null;
+  const ranUnderSuspend = safeReadProp(info, 'ranUnderSuspend') ?? false;
 
   const result = {
     structureRecordsSent: 0,
@@ -2700,12 +2710,38 @@ function copyStateRecord(record) {
     contextFingerprint,
     mode,
     template,
-    slotData,
+    slotData: clonePlainData(slotData),
     children: Array.isArray(children) ? children.slice() : [],
     writeCount,
   };
   if (kind !== undefined) out.kind = kind;
   if (text !== undefined) out.text = text;
+  // Carry every additional enumerable own field through to the copy;
+  // a hostile getter on any extra field reads as absent (P2-3).
+  try {
+    for (const k of Object.keys(record)) {
+      if (Object.hasOwn(out, k)) continue;
+      try { out[k] = record[k]; } catch { /* reads as absent */ }
+    }
+  } catch { /* keep allowlisted copy */ }
+  return out;
+}
+
+function clonePlainData(value, seen = new Set(), depth = 0) {
+  if (value === null || typeof value !== 'object') return value;
+  if (seen.has(value)) return undefined;
+  seen.add(value);
+  if (Array.isArray(value)) {
+    const out = [];
+    for (const item of value) out.push(depth < 5 ? clonePlainData(item, seen, depth + 1) : item);
+    return out;
+  }
+  const proto = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null) return value;
+  const out = {};
+  for (const k of Object.keys(value)) {
+    try { out[k] = depth < 5 ? clonePlainData(value[k], seen, depth + 1) : value[k]; } catch { /* hostile reads as absent */ }
+  }
   return out;
 }
 
