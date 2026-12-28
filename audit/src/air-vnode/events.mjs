@@ -9,6 +9,8 @@
  * - `composedPath()` 在派发期间返回传播路径（target 起、无 window 段），派发后返回空数组；
  * - defaultView 作为传播路径末端参与 capture/bubble（VNode 形态）或以保持 target
  *   不变的包装事件投递给宿主视图（仅冒泡阶段、且未被 stopPropagation 阻断）；
+ * - 派发结束后按 DOM 规范清除 stop propagation / stop immediate propagation 标志，
+ *   同一事件对象可再次派发（defaultPrevented 保留）；
  * - 监听器异常路由到 doc._eventErrorHandler 或模块级 setEventListenerErrorHandler，
  *   默认静默，不中断同一事件其余监听器。
  */
@@ -431,6 +433,8 @@ export function dispatchTo(target, event) {
     event.currentTarget = null;
     event.eventPhase = EVENT_PHASE_NONE;
     event._inDispatch = false;
+    event._stop = false;
+    event._stopImmediate = false;
     event._dispatchPath = null;
   }
   return !event.defaultPrevented;
