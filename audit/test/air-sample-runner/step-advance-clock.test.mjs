@@ -573,6 +573,36 @@ test('m998 wiring r2: live boot evidence — scrubbed:false surfaces and detail 
   assert.equal(out.steps[0].framesRun, 5);
 });
 
+test('m1485 pump: advance ms not a multiple of frameMs lands exactly on start + ms (900 at 16ms = 56 x 16 + 4)', async () => {
+  const plan = resolveAdvancePlan({ ms: 900, frameMs: 16 });
+  assert.equal(plan.frames, 57, 'ceil(900 / 16) = 57 frames');
+  assert.equal(plan.exactMsTarget, 900, 'ms-derived frame budget carries the exact target');
+  const { win, game, getNow } = createMockPage({ seed: 1000 });
+  const result = await runPumpExpression(win, {
+    frameMs: plan.frameMs,
+    budget: plan.frames,
+    frames: plan.frames,
+    ms: plan.ms,
+    exactMs: plan.exactMsTarget,
+  }, null);
+  assert.equal(result.ok, true);
+  assert.equal(result.framesRun, 57);
+  assert.equal(result.simNowMs, 1900, 'start 1000 + 900 exact (no 912 lattice overshoot)');
+  assert.equal(getNow(), 1900);
+  assert.equal(game.updates.length, 57);
+  assert.equal(game.updates[56].ts, 1900);
+  assert.equal(game.updates[56].ts - game.updates[55].ts, 4, 'final frame advances only the 4ms remainder');
+  for (let i = 1; i < 56; i += 1) {
+    assert.equal(game.updates[i].ts - game.updates[i - 1].ts, 16, `full 16ms frame at ${i}`);
+  }
+  // Explicit `frames` keeps the legacy per-frame target (exactMsTarget null);
+  // ms not supplied also yields null.
+  assert.equal(resolveAdvancePlan({ frames: 5, frameMs: 16 }).exactMsTarget, null);
+  assert.equal(resolveAdvancePlan({ frames: 5, ms: 900, frameMs: 16 }).exactMsTarget, null);
+  // The staged plan run-sample hands to the page carries exactMs.
+  assert.match(RUNNER_ADVANCE_EXPRESSION, /plan\.exactMs/);
+});
+
 test('m998 wiring: shapeStepResult carries advance evidence additively and junk-safe', () => {
   const shaped = shapeStepResult({
     index: 2, type: 'advance', ok: true, framesRun: 60.9, simNowMs: 1000.4, untilMet: true, elapsedMs: 12,
