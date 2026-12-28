@@ -38,30 +38,24 @@ export function buildDocumentFromHtml(fullHtml, defaultView = null) {
   const headNodes = [];
   const bodyNodes = [];
 
-  const appendWrapper = (wrapper) => {
-    if (isHtmlWrapper(wrapper, 'head')) {
-      mergeMissingAttrs(docHead, wrapper);
-      for (const c of [...wrapper.childNodes]) headNodes.push(c);
-      return true;
+  const collect = (nodes, sink) => {
+    for (const c of nodes) {
+      if (isHtmlWrapper(c, 'html')) {
+        mergeMissingAttrs(docHtml, c);
+        collect([...c.childNodes], sink);
+      } else if (isHtmlWrapper(c, 'head')) {
+        mergeMissingAttrs(docHead, c);
+        collect([...c.childNodes], headNodes);
+      } else if (isHtmlWrapper(c, 'body')) {
+        mergeMissingAttrs(docBody, c);
+        collect([...c.childNodes], bodyNodes);
+      } else {
+        sink.push(c);
+      }
     }
-    if (isHtmlWrapper(wrapper, 'body')) {
-      mergeMissingAttrs(docBody, wrapper);
-      for (const c of [...wrapper.childNodes]) bodyNodes.push(c);
-      return true;
-    }
-    return false;
   };
 
-  for (const n of topNodes) {
-    if (isHtmlWrapper(n, 'html')) {
-      mergeMissingAttrs(docHtml, n);
-      for (const c of [...n.childNodes]) {
-        if (!appendWrapper(c)) bodyNodes.push(c);
-      }
-    } else if (!appendWrapper(n)) {
-      bodyNodes.push(n);
-    }
-  }
+  collect(topNodes, bodyNodes);
 
   for (const n of headNodes) docHead.appendChild(n);
   for (const n of bodyNodes) docBody.appendChild(n);
