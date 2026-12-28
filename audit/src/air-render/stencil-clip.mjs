@@ -89,7 +89,7 @@
  *   coverage draw; `triangulate(points)` overrides ear clipping for nonzero polygons;
  *   `maxDepth` (1..7, default 7) allows a smaller stencil depth budget.
  *
- * Pure browser/WeChat-safe ESM: zero `node:` imports, zero DOM globals, zero eval, LF.
+ * Pure browser/WeChat-safe ESM: zero Node built-in imports, zero DOM globals, zero eval, LF.
  */
 
 export const MAX_NESTED_STENCIL_DEPTH = 7;
