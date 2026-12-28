@@ -16,7 +16,26 @@ function errorDetail(err) {
 
 function toAirError(err) {
   try {
-    if (err instanceof AirFormatError) return err;
+    if (err instanceof AirFormatError) {
+      // Mirror errors.mjs toAirError: a genuine AirFormatError always carries a
+      // code. A codeless instance (e.g. Object.create(AirFormatError.prototype)
+      // thrown by a hostile getter) defaults to BAD_VALUE; if the code cannot
+      // be assigned (frozen/hostile object, module strict mode) fall back to a
+      // fresh BAD_INPUT error so no codeless error escapes decodeAirPackage.
+      let code;
+      try {
+        code = err.code;
+      } catch {
+        return airError(AIR_ERROR_CODES.BAD_INPUT, `air package bytes: ${errorDetail(err)}`);
+      }
+      if (code !== undefined) return err;
+      try {
+        err.code = AIR_ERROR_CODES.BAD_VALUE;
+        return err;
+      } catch {
+        return airError(AIR_ERROR_CODES.BAD_INPUT, `air package bytes: ${errorDetail(err)}`);
+      }
+    }
   } catch {
     // Hostile thrown value (revoked proxy, throwing getPrototypeOf) — normalize below.
   }
@@ -24,9 +43,15 @@ function toAirError(err) {
 }
 
 function parsePackage(bytes) {
+  // Snapshot first, then parse only the private copy. Parsing from the
+  // caller-supplied view would let a subclass whose `buffer` getter lies
+  // (returning a different same-length ArrayBuffer) produce an incoherent
+  // decode: header/directory from the shadow bytes, section contents from
+  // the element copy. `new Uint8Array(view)` copies element bytes (immune to
+  // slice()/iterator/subarray overrides; subclass buffer getter untouched).
   let u8;
   try {
-    u8 = toByteView(bytes, 'air package bytes');
+    u8 = new Uint8Array(toByteView(bytes, 'air package bytes'));
   } catch (err) {
     throw toAirError(err);
   }
@@ -35,11 +60,6 @@ function parsePackage(bytes) {
   try {
     header = parseHeader(u8);
     sections = parseDirectory(u8, header.sectionCount);
-  } catch (err) {
-    throw toAirError(err);
-  }
-  try {
-    u8 = new Uint8Array(u8);
   } catch (err) {
     throw toAirError(err);
   }

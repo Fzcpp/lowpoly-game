@@ -263,6 +263,59 @@ test('invariant: decodeAirPackage AirFormatErrors keep their original code', () 
   assert.notEqual(err.code, AIR_ERROR_CODES.BAD_INPUT);
 });
 
+test('invariant: lying buffer getter cannot make decode mix two byte sources', () => {
+  const pkg = samplePackage();
+  // Shadow bytes: same-length package copy with inflated dir aux fields; the
+  // element bytes keep aux 0/0. If parse ran on the getter-visible buffer,
+  // sections would report 777/888 while section contents come from the
+  // elements — an incoherent decode mixing two byte sources.
+  const shadow = pkg.slice();
+  const sdv = new DataView(shadow.buffer);
+  sdv.setUint32(16 + 0 * 24 + 16, 777, true);
+  sdv.setUint32(16 + 1 * 24 + 16, 888, true);
+  const holder = { buffer: shadow.buffer };
+  class LyingBufferUint8Array extends Uint8Array {
+    get buffer() { return holder.buffer; }
+  }
+  const lying = new LyingBufferUint8Array(pkg.length);
+  lying.set(pkg);
+  const dec = decodeAirPackage(lying);
+  assert.deepEqual(dec.sections.map((s) => s.aux), [0, 0]);
+  assert.equal(dec.getSection(K.STRINGS).aux, 0);
+  assert.deepEqual(dec.getSection(K.STRINGS).value, ['hello', 'world']);
+  assert.equal(dec.getSection(K.NODES).value[0].tagId, 7);
+  // A shadow itemCount edit must not corrupt a successful decode either.
+  const shadow2 = pkg.slice();
+  new DataView(shadow2.buffer).setUint32(16 + 0 * 24 + 12, 99, true);
+  holder.buffer = shadow2.buffer;
+  const dec2 = decodeAirPackage(lying);
+  assert.equal(dec2.sections[0].itemCount, 2);
+  assert.deepEqual(dec2.getSection(K.STRINGS).value, ['hello', 'world']);
+});
+
+test('invariant: codeless AirFormatError passthrough gets a default code', () => {
+  const pkg = samplePackage();
+  const fake = Object.create(AirFormatError.prototype);
+  fake.message = 'codeless fake';
+  const hostile = new Proxy(pkg, {
+    getPrototypeOf() { throw fake; },
+  });
+  let err1 = null;
+  try { decodeAirPackage(hostile); } catch (e) { err1 = e; }
+  assert.ok(err1 instanceof AirFormatError, `expected AirFormatError, got ${err1 && err1.constructor.name}`);
+  assert.equal(err1, fake);
+  assert.equal(err1.code, AIR_ERROR_CODES.BAD_VALUE);
+  // Frozen fake: assigning the default code throws (module strict mode), so
+  // decode falls back to a fresh coded AirFormatError.
+  const frozen = Object.freeze(Object.assign(Object.create(AirFormatError.prototype), { message: 'frozen fake' }));
+  const hostileFrozen = new Proxy(pkg, {
+    getPrototypeOf() { throw frozen; },
+  });
+  const err2 = assertAirError(() => decodeAirPackage(hostileFrozen), AIR_ERROR_CODES.BAD_INPUT);
+  assert.notEqual(err2, frozen);
+  assert.equal(err2.name, 'AirFormatError');
+});
+
 test('invariant: RESOURCES blob mutation does not poison later getSection calls', () => {
   const dec = decodeAirPackage(resourcesPackage());
   const first = dec.getSection(K.RESOURCES);
