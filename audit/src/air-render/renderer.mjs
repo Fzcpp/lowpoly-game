@@ -1096,6 +1096,10 @@ export class WebGL2InstancedRenderer {
     this._uploadViewsBytesLength = -1;
     this._uploadByteView = null;
     this._uploadWordView = null;
+    // M1447 R1 P1: >0 only while _drawPlanImpl runs its batch loop. Internal
+    // _bindInstanceAttribOffsets calls in that unbroken operation dedup through
+    // the bind cache; direct/external calls (depth 0) re-invalidate first.
+    this._drawBindScopeDepth = 0;
     this._instanceMirror = new Uint8Array(0);
     this._instanceMirrorU32 = new Uint32Array(0);
     this._instanceMirrorBytes = 0;
@@ -1653,6 +1657,9 @@ export class WebGL2InstancedRenderer {
 
   _restoreContextState() {
     const gl = this.gl;
+    // M1447 R1 P1: restore is an external-state boundary even when the
+    // snapshot is missing/invalid (early-return branch below).
+    this._invalidateBufferBindingCache();
     // M1077 P1-1: prefer the NEWER snapshot. The persistent external mirror
     // is refreshed by boot only while webgl2-3d shared-GL handoff is active;
     // once refreshing stops (canvas2d auto-flip, stand-alone renderer use)
@@ -2112,6 +2119,15 @@ export class WebGL2InstancedRenderer {
     }
   }
 
+  // M1447 R1 P1: public hook for external frame-reset helpers (e.g. a future
+  // boot.mjs resetRendererFrameCaches hookup) to drop the cached ARRAY_BUFFER
+  // binding after foreign GL work. Renderer entry points already invalidate
+  // themselves, so this is belt-and-suspenders; wiring boot.mjs is a follow-up
+  // outside this mission's scope.
+  invalidateBufferBindCache() {
+    this._invalidateBufferBindingCache();
+  }
+
   _invalidateInstanceUploadMirror() {
     this._instanceMirrorBytes = 0;
   }
@@ -2199,6 +2215,9 @@ export class WebGL2InstancedRenderer {
     let nextCap = this._gpuCapacityInstances;
     while (nextCap < count) nextCap *= 2;
     const gl = this.gl;
+    // M1447 R1 P1: growth may follow foreign GL work (direct/re-entrant call);
+    // always re-assert instanceBuffer before bufferData reallocates the store.
+    this._invalidateBufferBindingCache();
     this._bindArrayBuffer(this.instanceBuffer);
     this._gpuCapacityInstances = nextCap;
     this.instanceBufferBytes = nextPowerOfTwo(nextCap * INSTANCE_STRIDE_BYTES);
@@ -2212,6 +2231,12 @@ export class WebGL2InstancedRenderer {
   }
 
   _uploadInstances(instances, count, options) {
+    // M1447 R1 P1: public/re-entrant entry (also called directly by probes and
+    // tools). Foreign code may have rebound ARRAY_BUFFER since the last AIR
+    // bind, so never trust the cache for this upload's first bind (before the
+    // skip returns). Within one drawPlan operation the first bind still warms
+    // the cache for the subsequent post-upload/attrib binds.
+    this._invalidateBufferBindingCache();
     if (count <= 0) return 0;
     const gl = this.gl;
     const totalFloats = count * INSTANCE_STRIDE_FLOATS;
@@ -2333,6 +2358,10 @@ export class WebGL2InstancedRenderer {
     // one frame issue a single GL bind; the cache is invalidated at every
     // external-state handoff boundary (frame start, drawPlan restore, external
     // restore), so the bind is always re-issued when foreign code touched it.
+    // M1447 R1 P1: a direct/external call (outside the _drawPlanImpl batch
+    // scope) follows unknown foreign GL work, so invalidate before binding;
+    // internal batch calls inside one drawPlan operation keep deduping.
+    if (this._drawBindScopeDepth === 0) this._invalidateBufferBindingCache();
     this._bindArrayBuffer(this.instanceBuffer);
     const baseBytes = firstInstance * INSTANCE_STRIDE_BYTES;
     for (const attrib of INSTANCE_ATTRIBS) {
@@ -2601,6 +2630,12 @@ export class WebGL2InstancedRenderer {
   }
 
   _drawPlanImpl(planArg, packedArg, ctxArg) {
+    // M1447 R1 P1: every drawPlan entry — including the fast path inside an
+    // open explicit beginFrame — can follow foreign GL work (Three.js, custom
+    // present hooks, boot's resetRendererFrameCaches path). Start with an
+    // unknown ARRAY_BUFFER bind cache so the first bind in this drawPlan
+    // always issues gl.bindBuffer(ARRAY_BUFFER, instanceBuffer).
+    this._invalidateBufferBindingCache();
     if (this._disposed) throw new Error('air-render: renderer already disposed');
     if (!this._inFrame) {
       this._startFrame();
@@ -2807,6 +2842,12 @@ export class WebGL2InstancedRenderer {
     this._ensureVaoBound();
     this._bindArrayBuffer(this.instanceBuffer);
 
+    // M1447 R1 P1: internal batch binds run inside this unbroken drawPlan
+    // operation (entry already invalidated the cache), so they dedup through
+    // the cache; direct/external _bindInstanceAttribOffsets calls outside
+    // this scope re-invalidate and always bind.
+    this._drawBindScopeDepth += 1;
+    try {
     for (let biIndex = 0; biIndex < batches.length; biIndex += 1) {
       const b = batches[biIndex];
       if (!b) continue;
@@ -3039,6 +3080,9 @@ export class WebGL2InstancedRenderer {
           }
         }
       }
+    }
+    } finally {
+      this._drawBindScopeDepth -= 1;
     }
 
     if (this._scissorOn && gl.SCISSOR_TEST !== undefined) {

@@ -655,6 +655,49 @@ function assertFrameUploadStats(stats, calls, expectedBytes, expectedCalls) {
   assert.equal(stats.instanceUploadCalls, calls.length, '_stats.instanceUploadCalls equals actual call count');
 }
 
+function statsCounters(renderer) {
+  return {
+    instanceUploadBytes: renderer._stats.instanceUploadBytes,
+    uploadBytes: renderer._stats.uploadBytes,
+    instanceUploadCalls: renderer._stats.instanceUploadCalls,
+  };
+}
+
+// Within one explicit beginFrame frame the stats counters accumulate across
+// drawPlan calls, so per-drawPlan assertions compare the delta.
+function assertUploadDelta(before, after, calls, expectedBytes, expectedCalls) {
+  const actualBytes = calls.reduce((sum, call) => sum + call.byteLength, 0);
+  assert.equal(actualBytes, expectedBytes, 'recorded bufferSubData bytes equal expected');
+  if (expectedCalls !== undefined) assert.equal(calls.length, expectedCalls, 'recorded bufferSubData call count');
+  assert.equal(after.instanceUploadBytes - before.instanceUploadBytes, actualBytes, 'instanceUploadBytes delta equals uploaded bytes');
+  assert.equal(after.uploadBytes - before.uploadBytes, actualBytes, 'uploadBytes delta equals uploaded bytes');
+  assert.equal(after.instanceUploadCalls - before.instanceUploadCalls, calls.length, 'instanceUploadCalls delta equals call count');
+}
+
+// Mirrors audit/src/air-web-boot/boot.mjs resetRendererFrameCaches today:
+// resets the other renderer GL-state trackers but does NOT yet call
+// invalidateBufferBindCache() (boot hookup is a follow-up), so the renderer's
+// own entry invalidation must keep the bind target correct.
+function simulateBootResetRendererFrameCaches(renderer) {
+  if ('_vaoBoundThisFrame' in renderer) renderer._vaoBoundThisFrame = false;
+  if ('_stateReadyThisFrame' in renderer) renderer._stateReadyThisFrame = false;
+  if ('_frameProgram' in renderer) renderer._frameProgram = null;
+  if ('_frameTexture' in renderer) renderer._frameTexture = null;
+  if ('_frameGradTexture' in renderer) renderer._frameGradTexture = null;
+  if ('_frameClipTexture' in renderer) renderer._frameClipTexture = null;
+  if ('_samplersProgram' in renderer) renderer._samplersProgram = null;
+  if ('_uniformsDirty' in renderer) renderer._uniformsDirty = true;
+  if ('_foreignDirty' in renderer) renderer._foreignDirty = true;
+  if ('_scissorOn' in renderer) renderer._scissorOn = false;
+  if ('_hasLastClip' in renderer) renderer._hasLastClip = false;
+  if ('_lastClip' in renderer && Array.isArray(renderer._lastClip)) {
+    renderer._lastClip[0] = 0;
+    renderer._lastClip[1] = 0;
+    renderer._lastClip[2] = -1;
+    renderer._lastClip[3] = 0;
+  }
+}
+
 test('M1447 first frame uploads exact used span (never capacity) with a Float32Array subarray view and byte-identical GPU contents', () => {
   const gl = createStrictRecordGL();
   const r = createWebGL2Renderer({ gl, width: 320, height: 240, dpr: 1, initialCapacity: 256 });
@@ -1036,15 +1079,21 @@ test('M1447 bindBuffer dedup skips redundant binds while ARRAY_BUFFER is instanc
       }
     }
 
-    // Second drawPlan in the same frame with a partial change: zero binds yet
-    // the narrow upload and every pointer capture still see instanceBuffer.
+    // Second drawPlan in the same frame with a partial change: each drawPlan
+    // entry re-invalidates the ARRAY_BUFFER cache (M1447 R1 P1: foreign raw
+    // binds may have happened between calls), so exactly ONE real bind is
+    // issued for the entry (upload bind) and the post-upload/drawPlan/3×10
+    // attrib binds still collapse onto it.
     setColor(source, 0, [0.3, 0.6, 0.9, 1]);
     gl.clearLogs();
     r.drawPlan({ instances: source, count: 3, batchesInfo: batches });
-    assert.equal(gl.calls.bindBuffer.length, 0, 'cache skips binds already satisfied in the frame');
+    assert.equal(gl.calls.bindBuffer.length, 1, 'one entry bind per drawPlan, internal binds deduped');
+    assert.equal(gl.calls.bindBuffer[0].target, gl.ARRAY_BUFFER);
+    assert.equal(gl.calls.bindBuffer[0].buffer, r.instanceBuffer);
     assert.equal(gl.calls.bufferSubData.length, 1);
     assert.equal(gl.calls.bufferSubData[0].dstByteOffset, 0);
     assert.equal(gl.calls.bufferSubData[0].byteLength, STRIDE_BYTES);
+    assert.equal(gl.calls.bufferSubData[0].boundBuffer, r.instanceBuffer);
     for (const p of gl.calls.vertexAttribPointer) assert.equal(p.boundBufferAtCall, r.instanceBuffer);
     for (const d of gl.calls.drawArraysInstanced) assert.equal(d.arrayBufferAtDraw, r.instanceBuffer);
     r.endFrame();
@@ -1096,6 +1145,244 @@ test('M1447 bindBuffer dedup skips redundant binds while ARRAY_BUFFER is instanc
     assert.equal(gl.calls.bindBuffer[0].buffer, r.instanceBuffer, 'suffix draw re-binds instanceBuffer after handoff');
     for (const p of gl.calls.vertexAttribPointer) assert.equal(p.boundBufferAtCall, r.instanceBuffer);
     for (const d of gl.calls.drawArraysInstanced) assert.equal(d.arrayBufferAtDraw, r.instanceBuffer);
+    r.endFrame();
+  } finally {
+    r.dispose();
+  }
+});
+
+test('M1447 R1 P1 foreign raw ARRAY_BUFFER bind between in-frame drawPlans never poisons upload, growth, or vertexAttribPointer targets', () => {
+  const gl = createStrictRecordGL();
+  const r = createWebGL2Renderer({ gl, width: 320, height: 240, dpr: 1, initialCapacity: 4 });
+  try {
+    const model = createCpuReference();
+    model.allocate(r.instanceBufferBytes);
+    const source = boxInstances(4, 1);
+    gl.trackSourceView(source);
+    const plan = { instances: source, count: 4, batchesInfo: [{ firstInstance: 0, count: 4 }] };
+
+    // Prefix drawPlan in an open explicit frame warms the ARRAY_BUFFER cache.
+    r.beginFrame({ clear: false });
+    gl.clearLogs();
+    const prefixStats = r.drawPlan(plan);
+    assert.equal(gl.calls.bufferSubData.length, 1);
+    assert.equal(gl.calls.bufferSubData[0].boundBuffer, r.instanceBuffer);
+    assert.equal(gl.calls.bindBuffer.length, 1);
+    applyExpectedUpload(model, gl.calls.bufferSubData[0], source);
+    assert.deepEqual(r.instanceBuffer.bytes, model.bytes());
+    assertFrameUploadStats(prefixStats, gl.calls.bufferSubData, 4 * STRIDE_BYTES, 1);
+
+    // Foreign code (Three.js / custom present hook) issues a raw bindBuffer of
+    // its own 8192-byte VBO and leaves it bound between two AIR drawPlans.
+    const other = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, other);
+    gl.bufferData(gl.ARRAY_BUFFER, 8192, gl.DYNAMIC_DRAW);
+    assert.equal(other.byteLength, 8192);
+    gl.clearLogs();
+
+    // 1) Changed data in the fast-path suffix drawPlan: upload must target
+    // instanceBuffer, first bind must be instanceBuffer, and all attribs/draws
+    // must observe instanceBuffer.
+    setColor(source, 1, [0.2, 0.4, 0.6, 0.8]);
+    const beforeSuffix = statsCounters(r);
+    const suffixStats = r.drawPlan(plan);
+    assert.equal(gl.calls.bufferSubData.length, 1, 'mutated instance uploaded');
+    assert.equal(gl.calls.bufferSubData[0].boundBuffer, r.instanceBuffer, 'bufferSubData targets instanceBuffer, not foreign other');
+    assert.notEqual(gl.calls.bufferSubData[0].boundBuffer, other);
+    assert.deepEqual(
+      [gl.calls.bufferSubData[0].dstByteOffset, gl.calls.bufferSubData[0].byteLength],
+      [STRIDE_BYTES, STRIDE_BYTES],
+    );
+    assert.equal(gl.calls.bindBuffer.length, 1, 'one entry bind per drawPlan, rest deduped');
+    assert.equal(gl.calls.bindBuffer[0].target, gl.ARRAY_BUFFER);
+    assert.equal(gl.calls.bindBuffer[0].buffer, r.instanceBuffer, 'first bind after foreign raw bind is instanceBuffer');
+    assert.equal(other.byteLength, 8192, 'foreign VBO store untouched');
+    assert.ok(other.bytes.every((b) => b === 0), 'foreign VBO bytes untouched');
+    for (const p of gl.calls.vertexAttribPointer) {
+      assert.equal(p.boundBufferAtCall, r.instanceBuffer, `attrib ${p.location} captured instanceBuffer`);
+    }
+    for (const d of gl.calls.drawArraysInstanced) {
+      assert.equal(d.arrayBufferAtDraw, r.instanceBuffer, 'draw issued with instanceBuffer bound');
+    }
+    applyExpectedUpload(model, gl.calls.bufferSubData[0], source);
+    assert.deepEqual(r.instanceBuffer.bytes, model.bytes());
+    assertUploadDelta(beforeSuffix, suffixStats, gl.calls.bufferSubData, STRIDE_BYTES, 1);
+
+    // 2) Unchanged data after another foreign raw bind: upload is skipped, yet
+    // the entry still re-binds instanceBuffer before vertexAttribPointer/draws.
+    gl.bindBuffer(gl.ARRAY_BUFFER, other);
+    gl.clearLogs();
+    r.drawPlan(plan);
+    assert.equal(gl.calls.bufferSubData.length, 0, 'unchanged data skips upload');
+    assert.equal(gl.calls.bindBuffer.length, 1, 'entry re-binds even when upload was skipped');
+    assert.equal(gl.calls.bindBuffer[0].buffer, r.instanceBuffer);
+    for (const p of gl.calls.vertexAttribPointer) assert.equal(p.boundBufferAtCall, r.instanceBuffer);
+    for (const d of gl.calls.drawArraysInstanced) assert.equal(d.arrayBufferAtDraw, r.instanceBuffer);
+    assert.equal(other.byteLength, 8192);
+    assert.ok(other.bytes.every((b) => b === 0));
+
+    // 3) Growth after foreign raw bind: bufferData must reallocate
+    // instanceBuffer (4→8 instances → 2048 bytes), never the foreign VBO.
+    const grownSource = boxInstances(8, 1);
+    gl.trackSourceView(grownSource);
+    model.allocate(2048);
+    gl.bindBuffer(gl.ARRAY_BUFFER, other);
+    gl.clearLogs();
+    const beforeGrowth = statsCounters(r);
+    const growthStats = r.drawPlan({ instances: grownSource, count: 8, batchesInfo: [{ firstInstance: 0, count: 8 }] });
+    assert.equal(r.instanceBufferBytes, 2048);
+    assert.equal(r.instanceBuffer.byteLength, 2048, 'instanceBuffer reallocated');
+    assert.equal(other.byteLength, 8192, 'foreign VBO byteLength untouched by growth');
+    assert.equal(gl.calls.bufferData.length, 1);
+    assert.equal(gl.calls.bufferData[0].buffer, r.instanceBuffer, 'growth bufferData targets instanceBuffer');
+    assert.equal(gl.calls.bufferData[0].byteLength, 2048);
+    assert.ok(gl.calls.bufferSubData.length >= 1);
+    for (const c of gl.calls.bufferSubData) assert.equal(c.boundBuffer, r.instanceBuffer, 'post-growth uploads target instanceBuffer');
+    assert.ok(gl.calls.bindBuffer.every((c) => c.buffer === r.instanceBuffer), 'all binds in growth draw target instanceBuffer');
+    for (const p of gl.calls.vertexAttribPointer) assert.equal(p.boundBufferAtCall, r.instanceBuffer);
+    for (const d of gl.calls.drawArraysInstanced) assert.equal(d.arrayBufferAtDraw, r.instanceBuffer);
+    for (const c of gl.calls.bufferSubData) applyExpectedUpload(model, c, grownSource);
+    assert.deepEqual(r.instanceBuffer.bytes, model.bytes());
+    assertUploadDelta(beforeGrowth, growthStats, gl.calls.bufferSubData, 8 * STRIDE_BYTES, 1);
+    assert.ok(other.bytes.every((b) => b === 0), 'foreign VBO bytes untouched by growth');
+    r.endFrame();
+  } finally {
+    r.dispose();
+  }
+});
+
+test('M1447 R1 P1 boot resetRendererFrameCaches-style boundary re-binds before suffix upload, attribs and draws', () => {
+  const gl = createStrictRecordGL();
+  const r = createWebGL2Renderer({ gl, width: 320, height: 240, dpr: 1, initialCapacity: 16 });
+  try {
+    const model = createCpuReference();
+    model.allocate(r.instanceBufferBytes);
+    const source = boxInstances(4, 2);
+    gl.trackSourceView(source);
+    const plan = { instances: source, count: 4, batchesInfo: [{ firstInstance: 0, count: 4 }] };
+
+    r.beginFrame({ clear: false });
+    gl.clearLogs();
+    const prefixStats = r.drawPlan(plan); // prefix warms the bind cache
+    assert.equal(gl.calls.bufferSubData.length, 1);
+    assert.equal(gl.calls.bindBuffer.length, 1);
+    applyExpectedUpload(model, gl.calls.bufferSubData[0], source);
+    assert.deepEqual(r.instanceBuffer.bytes, model.bytes());
+    assertFrameUploadStats(prefixStats, gl.calls.bufferSubData, 4 * STRIDE_BYTES, 1);
+
+    // Foreign raw bind + boot.mjs resetRendererFrameCaches flags (without any
+    // ARRAY_BUFFER cache hookup, as boot.mjs is today) inside the open frame.
+    const other = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, other);
+    gl.bufferData(gl.ARRAY_BUFFER, 8192, gl.DYNAMIC_DRAW);
+    simulateBootResetRendererFrameCaches(r);
+    gl.clearLogs();
+    setColor(source, 2, [0.15, 0.35, 0.55, 0.75]);
+    const beforeSuffix = statsCounters(r);
+    const stats = r.drawPlan(plan);
+    assert.equal(gl.calls.bufferSubData.length, 1, 'suffix upload still happens');
+    assert.equal(gl.calls.bufferSubData[0].boundBuffer, r.instanceBuffer, 'suffix upload targets instanceBuffer, not foreign other');
+    assert.deepEqual(
+      [gl.calls.bufferSubData[0].dstByteOffset, gl.calls.bufferSubData[0].byteLength],
+      [2 * STRIDE_BYTES, STRIDE_BYTES],
+    );
+    assert.ok(gl.calls.bindBuffer.length >= 1);
+    assert.equal(gl.calls.bindBuffer[0].buffer, r.instanceBuffer, 'suffix draw re-binds instanceBuffer after boot-style reset');
+    assert.ok(gl.calls.bindBuffer.every((c) => c.buffer === r.instanceBuffer));
+    assert.equal(other.byteLength, 8192);
+    for (const p of gl.calls.vertexAttribPointer) assert.equal(p.boundBufferAtCall, r.instanceBuffer);
+    for (const d of gl.calls.drawArraysInstanced) assert.equal(d.arrayBufferAtDraw, r.instanceBuffer);
+    applyExpectedUpload(model, gl.calls.bufferSubData[0], source);
+    assert.deepEqual(r.instanceBuffer.bytes, model.bytes());
+    assertUploadDelta(beforeSuffix, stats, gl.calls.bufferSubData, STRIDE_BYTES, 1);
+
+    // Unchanged suffix after another foreign bind + boot-style reset: no
+    // upload, but still re-binds before every attrib pointer and draw.
+    gl.bindBuffer(gl.ARRAY_BUFFER, other);
+    simulateBootResetRendererFrameCaches(r);
+    gl.clearLogs();
+    const beforeIdle = statsCounters(r);
+    const idleStats = r.drawPlan(plan);
+    assert.equal(gl.calls.bufferSubData.length, 0, 'unchanged suffix uploads nothing');
+    assert.equal(idleStats.instanceUploadBytes - beforeIdle.instanceUploadBytes, 0);
+    assert.equal(idleStats.instanceUploadCalls - beforeIdle.instanceUploadCalls, 0);
+    assert.equal(gl.calls.bindBuffer.length, 1, 'unchanged suffix still re-binds once');
+    assert.equal(gl.calls.bindBuffer[0].buffer, r.instanceBuffer);
+    for (const p of gl.calls.vertexAttribPointer) assert.equal(p.boundBufferAtCall, r.instanceBuffer);
+    for (const d of gl.calls.drawArraysInstanced) assert.equal(d.arrayBufferAtDraw, r.instanceBuffer);
+    assert.ok(other.bytes.every((b) => b === 0));
+    r.endFrame();
+  } finally {
+    r.dispose();
+  }
+});
+
+test('M1447 R1 P1 direct _uploadInstances / _bindInstanceAttribOffsets / growth calls after a foreign raw bind always target instanceBuffer', () => {
+  const gl = createStrictRecordGL();
+  const r = createWebGL2Renderer({ gl, width: 320, height: 240, dpr: 1, initialCapacity: 4 });
+  try {
+    const source = boxInstances(4, 3);
+    gl.trackSourceView(source);
+    r.beginFrame({ clear: false });
+    gl.clearLogs();
+    r.drawPlan({ instances: source, count: 4, batchesInfo: [{ firstInstance: 0, count: 4 }] });
+    assert.equal(gl.calls.bindBuffer.length, 1);
+    assert.equal(gl.calls.bindBuffer[0].buffer, r.instanceBuffer);
+
+    const other = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, other);
+    gl.bufferData(gl.ARRAY_BUFFER, 8192, gl.DYNAMIC_DRAW);
+    gl.bindBuffer(gl.ARRAY_BUFFER, other); // leave the foreign VBO bound
+    gl.clearLogs();
+
+    // Direct _uploadInstances after foreign raw bind + mutated source.
+    setColor(source, 0, [0.6, 0.4, 0.2, 1]);
+    const uploaded = r._uploadInstances(source, 4);
+    assert.equal(uploaded, STRIDE_BYTES);
+    assert.equal(gl.calls.bindBuffer.length, 1, 'direct _uploadInstances entry re-binds');
+    assert.equal(gl.calls.bindBuffer[0].target, gl.ARRAY_BUFFER);
+    assert.equal(gl.calls.bindBuffer[0].buffer, r.instanceBuffer);
+    assert.equal(gl.calls.bufferSubData.length, 1);
+    assert.equal(gl.calls.bufferSubData[0].boundBuffer, r.instanceBuffer, 'direct _uploadInstances targets instanceBuffer, not other');
+    assert.equal(other.byteLength, 8192);
+    assert.ok(other.bytes.every((b) => b === 0));
+
+    // Direct _bindInstanceAttribOffsets after another foreign raw bind.
+    gl.bindBuffer(gl.ARRAY_BUFFER, other);
+    gl.clearLogs();
+    r._bindInstanceAttribOffsets(2);
+    assert.equal(gl.calls.bindBuffer.length, 1);
+    assert.equal(gl.calls.bindBuffer[0].buffer, r.instanceBuffer, 'direct _bindInstanceAttribOffsets re-binds instanceBuffer');
+    assert.equal(gl.calls.vertexAttribPointer.length, 10);
+    for (const p of gl.calls.vertexAttribPointer) {
+      assert.equal(p.boundBufferAtCall, r.instanceBuffer, `attrib ${p.location} captured instanceBuffer`);
+    }
+
+    // Direct growth call after foreign raw bind: bufferData reallocates
+    // instanceBuffer (4→16 capacity instances → 4096 bytes), never other.
+    assert.equal(r.instanceBuffer.byteLength, 1024);
+    gl.bindBuffer(gl.ARRAY_BUFFER, other);
+    gl.clearLogs();
+    r._ensureInstanceBufferCapacity(10);
+    assert.equal(gl.calls.bufferData.length, 1);
+    assert.equal(gl.calls.bufferData[0].buffer, r.instanceBuffer, 'direct growth bufferData targets instanceBuffer');
+    assert.equal(gl.calls.bufferData[0].byteLength, 4096);
+    assert.equal(r.instanceBuffer.byteLength, 4096);
+    assert.equal(other.byteLength, 8192, 'foreign VBO byteLength untouched by direct growth');
+    assert.ok(other.bytes.every((b) => b === 0));
+    assert.ok(gl.calls.bindBuffer.length >= 1);
+    assert.ok(gl.calls.bindBuffer.every((c) => c.buffer === r.instanceBuffer));
+    assert.equal(gl.calls.bindBuffer[0].buffer, r.instanceBuffer);
+
+    // Public invalidation hook for future boot.mjs resetRendererFrameCaches
+    // hookup: after it runs, the next cache-mediated bind is re-issued.
+    assert.equal(typeof r.invalidateBufferBindCache, 'function');
+    gl.bindBuffer(gl.ARRAY_BUFFER, other);
+    r.invalidateBufferBindCache();
+    gl.clearLogs();
+    r._bindArrayBuffer(r.instanceBuffer);
+    assert.equal(gl.calls.bindBuffer.length, 1, 'invalidateBufferBindCache forces the next bind');
+    assert.equal(gl.calls.bindBuffer[0].buffer, r.instanceBuffer);
     r.endFrame();
   } finally {
     r.dispose();
