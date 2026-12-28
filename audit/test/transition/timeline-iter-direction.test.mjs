@@ -235,6 +235,43 @@ test('zero-duration animation: never active, forwards fill pins directed end', (
   assert.equal(sampleAnimationTimeline({ durationMs: 0, iterations: 3 }, 0), null);
 });
 
+test('float-dust guards at delay/end boundaries (2.007s converts to 2007.0000000000002ms)', () => {
+  // Delay boundary: CSS-seconds delay overshoots 2007 by ~2e-13ms; the
+  // sample at exactly 2007ms must start active at progress 0, not be
+  // reported as before-start (null without fill / 'before' with backwards).
+  const fromString = { duration: '1s', delay: '2.007s', iterations: 1 };
+  const atStart = sampleAnimationTimeline(fromString, 2007);
+  assert.equal(atStart.phase, 'active');
+  approx(atStart.progress, 0);
+  const backfilled = sampleAnimationTimeline({ ...fromString, fillMode: 'backwards' }, 2007);
+  assert.equal(backfilled.phase, 'active');
+  // Just before the (dust-snapped) boundary the before phase still applies.
+  assert.equal(sampleAnimationTimeline(fromString, 2006), null);
+  assert.equal(sampleAnimationTimeline({ ...fromString, fillMode: 'backwards' }, 2006).phase, 'before');
+
+  // End boundary: duration '2.007s' totals a hair past 2007ms; @2007 with
+  // forwards fill must be 'after' at progress 1, not active at ~1-ulp.
+  const endSpec = { duration: '2.007s', iterations: 1, fillMode: 'forwards' };
+  const atEnd = sampleAnimationTimeline(endSpec, 2007);
+  assert.equal(atEnd.phase, 'after');
+  approx(atEnd.progress, 1);
+  assert.equal(sampleAnimationTimeline({ duration: '2.007s', iterations: 1 }, 2007), null);
+
+  // Plain-ms equivalent stays exact at both boundaries.
+  const msSpec = { durationMs: 1000, delayMs: 2007, iterations: 1 };
+  const msStart = sampleAnimationTimeline(msSpec, 2007);
+  assert.equal(msStart.phase, 'active');
+  approx(msStart.progress, 0);
+});
+
+test('negative duration rejected at intake on numeric and string paths alike', () => {
+  assert.equal(sampleAnimationTimeline({ durationMs: -500, fillMode: 'both' }, 0), null);
+  assert.equal(sampleAnimationTimeline({ duration: '-500ms', fillMode: 'both' }, 0), null);
+  assert.equal(sampleAnimationTimeline({ duration: -500, fillMode: 'both' }, 0), null);
+  // Negative delay (the one signed field) is still accepted.
+  approx(sampleAnimationTimeline({ durationMs: 1000, delayMs: -500 }, 0).progress, 0.5);
+});
+
 test('single-transition track behaviour is unchanged (regression guard for shared helpers)', () => {
   // The sampler above must not disturb the existing one-shot transition
   // semantics in TransitionTrack/TransitionController.

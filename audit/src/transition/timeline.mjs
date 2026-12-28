@@ -996,6 +996,8 @@ export function sampleAnimationTimeline(spec, elapsedMs) {
   } catch {
     return null;
   }
+  // Sign check at intake (not only late): CSS animation-duration must be
+  // >= 0 on every path (numeric and string alike).
   if (!Number.isFinite(durationMs) || durationMs < 0) return null;
   if (!Number.isFinite(delayMs)) return null;
 
@@ -1031,7 +1033,12 @@ export function sampleAnimationTimeline(spec, elapsedMs) {
     return { phase, iteration, localProgress, progress, easedProgress: easingFn(progress) };
   };
 
-  const localMs = elapsedMs - delayMs;
+  let localMs = elapsedMs - delayMs;
+  // Float-dust guards mirroring air-style sampleAnimationProgress: a CSS
+  // seconds delay can convert to a hair past the nominal instant
+  // (2.007 * 1000 = 2007.0000000000002). Snap to the boundary when within
+  // 1e-6 ms so boundary samples do not report a stale before/active phase.
+  if (localMs < 0 && localMs > -1e-6) localMs = 0;
   if (localMs < 0) {
     if (fill === 'backwards' || fill === 'both') return finish('before', 0, 0);
     return null;
@@ -1048,7 +1055,7 @@ export function sampleAnimationTimeline(spec, elapsedMs) {
     return null;
   }
 
-  if (localMs >= totalMs) {
+  if (localMs >= totalMs || (Number.isFinite(totalMs) && totalMs - localMs >= 0 && totalMs - localMs < 1e-6)) {
     if (fill === 'forwards' || fill === 'both') {
       const lastIteration = Math.ceil(iterations) - 1;
       const frac = iterations - Math.floor(iterations);
@@ -1058,14 +1065,34 @@ export function sampleAnimationTimeline(spec, elapsedMs) {
   }
 
   // Active: exact multiples roll into the next iteration at local 0.
-  const iteration = Math.floor(localMs / durationMs);
-  const localProgress = (localMs - iteration * durationMs) / durationMs;
+  let iteration = Math.floor(localMs / durationMs);
+  let localProgress = (localMs - iteration * durationMs) / durationMs;
+  if (localProgress > 1 - 1e-9 && localProgress <= 1 && Number.isFinite(totalMs) && iteration === Math.ceil(iterations) - 1) {
+    // Within dust of the end of the final iteration: report `after` so an
+    // exact-boundary sample converted through seconds does not linger an
+    // ulp short of done (same guard as the air-style sampler).
+    if (fill === 'forwards' || fill === 'both') {
+      const lastIteration = Math.ceil(iterations) - 1;
+      const frac = iterations - Math.floor(iterations);
+      return finish('after', lastIteration, frac === 0 ? 1 : frac);
+    }
+    return null;
+  }
+  if (localProgress > 1 - 1e-9 && localProgress <= 1) {
+    iteration += 1;
+    localProgress = 0;
+  } else if (localProgress < 1e-9 && localProgress >= 0) localProgress = 0;
   return finish('active', iteration, localProgress);
 }
 
 function parseTimeMsForAnimation(value, label) {
   if (typeof value === 'number') {
     if (!Number.isFinite(value)) throw new RangeError(`${label} must be finite, got ${value}`);
+    // Explicit intake sign check for duration (CSS duration >= 0); delay may
+    // be negative (mid-cycle seek). Same outcome as the string path.
+    if (label === 'animation-duration' && value < 0) {
+      throw new RangeError(`${label} must be >= 0 per CSS Animations 1, got ${value}ms`);
+    }
     return value;
   }
   if (typeof value === 'string') {
