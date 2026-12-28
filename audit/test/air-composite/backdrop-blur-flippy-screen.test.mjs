@@ -3,6 +3,24 @@ import assert from 'node:assert/strict';
 import { createMockGL, GL_CONSTANTS as GL, approxArray, srcModuleUrl } from './helpers.mjs';
 import { createFboPool } from '../../src/air-composite/fbo-pool.mjs';
 
+function installTrackingGetUniform(env) {
+  // The shared mock GL delegates uniform storage to program.uniformValues
+  // but exposes no getUniform (real WebGL2 always does). Wrap it here with
+  // an in-test getUniform that tracks what uniform1i actually uploaded, so
+  // the required-uniform readback has real state to verify against.
+  const gl = (env && env.gl) || env;
+  const realUniform1i = gl.uniform1i.bind(gl);
+  gl.uniform1i = (loc, v) => {
+    const recorded = realUniform1i(loc, v);
+    if (loc && loc.program && loc.name) loc.program.uniformValues.set(loc.name, v);
+    return recorded;
+  };
+  gl.getUniform = (program, loc) => (loc && loc.program && loc.program.uniformValues.has(loc.name)
+    ? loc.program.uniformValues.get(loc.name)
+    : undefined);
+  return env;
+}
+
 const blurMod = await import(srcModuleUrl('blur.mjs'));
 const backdropMod = await import(srcModuleUrl('backdrop-blur-pass.mjs'));
 
@@ -317,7 +335,7 @@ test('runBackdropPass wiring: copy pass uploads u_premultiply=1 and composite co
     ['kawase', ['copy', 'down', 'down', 'up', 'up', 'composite']],
     ['gaussian', ['copy', 'gaussianH', 'gaussianV', 'composite']],
   ]) {
-    const env = createMockGL({ defaultViewportWidth: 320, defaultViewportHeight: 240 });
+    const env = installTrackingGetUniform(createMockGL({ defaultViewportWidth: 320, defaultViewportHeight: 240 }));
     env.gl.viewport(0, 0, 320, 240);
     const pool = createFboPool({ gl: env.gl, maxWidth: 1024, maxHeight: 1024 });
     const res = runBackdropPass({
@@ -344,7 +362,7 @@ test('runBackdropPass wiring: copy pass uploads u_premultiply=1 and composite co
 
 test('runBackdropPass wiring: blur(0) skips the copy pass so the composite converts the raw straight snapshot once (sourceTexture and live snapshot)', () => {
   for (const useSourceTexture of [false, true]) {
-    const env = createMockGL({ defaultViewportWidth: 320, defaultViewportHeight: 240 });
+    const env = installTrackingGetUniform(createMockGL({ defaultViewportWidth: 320, defaultViewportHeight: 240 }));
     env.gl.viewport(0, 0, 320, 240);
     const pool = createFboPool({ gl: env.gl, maxWidth: 1024, maxHeight: 1024 });
     const opts = { gl: env.gl, fboPool: pool, region: [20, 20, 160, 120], blurPx: 0 };
@@ -391,7 +409,7 @@ test('review P2-1: blur(0) translucent edge texel near transparent black stays w
 });
 
 test('review P2-2: empty/clipped region result does not claim premultiplied conversion (honest provenance)', () => {
-  const env = createMockGL({ defaultViewportWidth: 320, defaultViewportHeight: 240 });
+  const env = installTrackingGetUniform(createMockGL({ defaultViewportWidth: 320, defaultViewportHeight: 240 }));
   env.gl.viewport(0, 0, 320, 240);
   const pool = createFboPool({ gl: env.gl, maxWidth: 1024, maxHeight: 1024 });
 
@@ -420,7 +438,7 @@ test('review P2-2: empty/clipped region result does not claim premultiplied conv
 });
 
 test('review P2-3: dropped u_premultiplyBg upload fails closed instead of drawing straight (blur(0)), handles released', () => {
-  const env = createMockGL({ defaultViewportWidth: 320, defaultViewportHeight: 240 });
+  const env = installTrackingGetUniform(createMockGL({ defaultViewportWidth: 320, defaultViewportHeight: 240 }));
   env.gl.viewport(0, 0, 320, 240);
   const pool = createFboPool({ gl: env.gl, maxWidth: 1024, maxHeight: 1024 });
   // Stub that drops every uniform1i upload but still reports read-back state
@@ -435,11 +453,12 @@ test('review P2-3: dropped u_premultiplyBg upload fails closed instead of drawin
   );
   env.gl.uniform1i = realUniform1i;
   delete env.gl.getUniform;
+  assert.equal(env.state.drawHistory.length, 0, 'no composite drew with the dropped upload');
   assert.equal(pool.getStats().inUse, 0, 'snapshot handle released after the fail-closed throw');
 });
 
 test('review P2-3: dropped u_premultiply upload fails closed before the copy draw (blurPx > 0)', () => {
-  const env = createMockGL({ defaultViewportWidth: 320, defaultViewportHeight: 240 });
+  const env = installTrackingGetUniform(createMockGL({ defaultViewportWidth: 320, defaultViewportHeight: 240 }));
   env.gl.viewport(0, 0, 320, 240);
   const pool = createFboPool({ gl: env.gl, maxWidth: 1024, maxHeight: 1024 });
   const realUniform1i = env.gl.uniform1i.bind(env.gl);
@@ -457,7 +476,7 @@ test('review P2-3: dropped u_premultiply upload fails closed before the copy dra
 });
 
 test('runBackdropPass wiring: explicit sourceTexture with blurPx > 0 premultiplies through its copy pass and composite does not double-multiply', () => {
-  const env = createMockGL({ defaultViewportWidth: 320, defaultViewportHeight: 240 });
+  const env = installTrackingGetUniform(createMockGL({ defaultViewportWidth: 320, defaultViewportHeight: 240 }));
   env.gl.viewport(0, 0, 320, 240);
   const pool = createFboPool({ gl: env.gl, maxWidth: 1024, maxHeight: 1024 });
   const source = env.createTexture();
@@ -479,7 +498,7 @@ test('runBackdropPass wiring: explicit sourceTexture with blurPx > 0 premultipli
 });
 
 test('flippy .screen wrapper: blur(5px) + rgba(12,22,32,.72) tint drives the premultiplied chain and premultiplied composite', () => {
-  const env = createMockGL({ defaultViewportWidth: 390, defaultViewportHeight: 844 });
+  const env = installTrackingGetUniform(createMockGL({ defaultViewportWidth: 390, defaultViewportHeight: 844 }));
   env.gl.viewport(0, 0, 390, 844);
   const pool = createFboPool({ gl: env.gl, maxWidth: 1024, maxHeight: 1024 });
   const pass = createBackdropBlurPass({
@@ -567,4 +586,104 @@ test('flippy .screen end-to-end CPU math: blurred translucent white backdrop und
     FLIPPY_SCREEN_TINT_END[2] * 0.94 + 0.06,
     1,
   ], 1e-12, 'opaque blurred backdrop + rgba(6,10,16,.94) tint');
+});
+
+test('review r2 P2-1: dropped u_premultiplyBg fails closed when gl.getUniform is absent (blur(0))', () => {
+  const env = createMockGL({ defaultViewportWidth: 320, defaultViewportHeight: 240 });
+  env.gl.viewport(0, 0, 320, 240);
+  const pool = createFboPool({ gl: env.gl, maxWidth: 1024, maxHeight: 1024 });
+  // The built-in mock GL deliberately has no getUniform (real WebGL2 always
+  // does). With uniform1i dropped there is no readback and no uploaded
+  // value recorded on the program, so the pass must throw instead of
+  // drawing the GL-default-0 straight fallback.
+  assert.equal(typeof env.gl.getUniform, 'undefined', 'mock GL starts without getUniform');
+  const realUniform1i = env.gl.uniform1i.bind(env.gl);
+  env.gl.uniform1i = () => {};
+  try {
+    assert.throws(
+      () => runBackdropPass({ gl: env.gl, fboPool: pool, region: [20, 20, 160, 120], blurPx: 0 }),
+      /uniform u_premultiplyBg upload failed \(expected 1, read back undefined\)/,
+      'dropped upload without readable proof must fail closed before the composite draw',
+    );
+  } finally {
+    env.gl.uniform1i = realUniform1i;
+  }
+  assert.equal(env.state.drawHistory.length, 0, 'no straight composite draw happened');
+  assert.equal(pool.getStats().inUse, 0, 'snapshot handle released after the fail-closed throw');
+});
+
+test('review r2 P2-1: dropped u_premultiply fails closed when gl.getUniform is absent (blurPx > 0)', () => {
+  const env = createMockGL({ defaultViewportWidth: 320, defaultViewportHeight: 240 });
+  env.gl.viewport(0, 0, 320, 240);
+  const pool = createFboPool({ gl: env.gl, maxWidth: 1024, maxHeight: 1024 });
+  assert.equal(typeof env.gl.getUniform, 'undefined', 'mock GL starts without getUniform');
+  const realUniform1i = env.gl.uniform1i.bind(env.gl);
+  env.gl.uniform1i = () => {};
+  try {
+    assert.throws(
+      () => runBackdropPass({ gl: env.gl, fboPool: pool, region: [20, 20, 160, 120], blurPx: 5 }),
+      /uniform u_premultiply upload failed \(expected 1, read back undefined\)/,
+      'dropped upload without readable proof must fail closed before the copy draw',
+    );
+  } finally {
+    env.gl.uniform1i = realUniform1i;
+  }
+  assert.equal(env.state.drawHistory.length, 0, 'no pass drew with the GL-default straight state');
+  assert.equal(pool.getStats().inUse, 0, 'handles released after the fail-closed throw');
+});
+
+test('review r2 P2-1: tracked getUniform proves an honest upload and draws normally (blurPx > 0 and blur(0))', () => {
+  for (const blurPx of [5, 0]) {
+    const env = installTrackingGetUniform(createMockGL({ defaultViewportWidth: 320, defaultViewportHeight: 240 }));
+    env.gl.viewport(0, 0, 320, 240);
+    const pool = createFboPool({ gl: env.gl, maxWidth: 1024, maxHeight: 1024 });
+    const res = runBackdropPass({ gl: env.gl, fboPool: pool, region: [20, 20, 160, 120], blurPx });
+    assert.equal(res.skipped, false);
+    assert.equal(res.premultipliedAlpha, true);
+    assert.ok(env.state.drawHistory.length > 0, 'verified uploads draw normally');
+    assert.deepEqual(env.errors, []);
+    assert.equal(pool.getStats().inUse, 0);
+  }
+});
+
+test('review r2 P2-1: dropped u_premultiplyBg fails closed when getUniform returns undefined (blur(0))', () => {
+  const env = installTrackingGetUniform(createMockGL({ defaultViewportWidth: 320, defaultViewportHeight: 240 }));
+  env.gl.viewport(0, 0, 320, 240);
+  const pool = createFboPool({ gl: env.gl, maxWidth: 1024, maxHeight: 1024 });
+  const realUniform1i = env.gl.uniform1i.bind(env.gl);
+  env.gl.uniform1i = () => {};
+  env.gl.getUniform = () => undefined;
+  try {
+    assert.throws(
+      () => runBackdropPass({ gl: env.gl, fboPool: pool, region: [20, 20, 160, 120], blurPx: 0 }),
+      /uniform u_premultiplyBg upload failed \(expected 1, read back undefined\)/,
+      'an undefined readback must fail closed before the composite draw',
+    );
+  } finally {
+    env.gl.uniform1i = realUniform1i;
+    delete env.gl.getUniform;
+  }
+  assert.equal(env.state.drawHistory.length, 0, 'no straight composite draw happened');
+  assert.equal(pool.getStats().inUse, 0, 'snapshot handle released after the fail-closed throw');
+});
+
+test('review r2 P2-1: dropped u_premultiply fails closed when getUniform returns undefined (blurPx > 0)', () => {
+  const env = installTrackingGetUniform(createMockGL({ defaultViewportWidth: 320, defaultViewportHeight: 240 }));
+  env.gl.viewport(0, 0, 320, 240);
+  const pool = createFboPool({ gl: env.gl, maxWidth: 1024, maxHeight: 1024 });
+  const realUniform1i = env.gl.uniform1i.bind(env.gl);
+  env.gl.uniform1i = () => {};
+  env.gl.getUniform = () => undefined;
+  try {
+    assert.throws(
+      () => runBackdropPass({ gl: env.gl, fboPool: pool, region: [20, 20, 160, 120], blurPx: 5 }),
+      /uniform u_premultiply upload failed \(expected 1, read back undefined\)/,
+      'an undefined readback must fail closed before the copy draw',
+    );
+  } finally {
+    env.gl.uniform1i = realUniform1i;
+    delete env.gl.getUniform;
+  }
+  assert.equal(env.state.drawHistory.length, 0, 'no pass drew with the GL-default straight state');
+  assert.equal(pool.getStats().inUse, 0, 'handles released after the fail-closed throw');
 });

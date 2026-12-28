@@ -1684,8 +1684,17 @@ function setUniform1i(gl, programs, key, name, v) {
 
 // Fail-closed variant for the M1263 premultiply switches: the GLSL default 0
 // is the old buggy straight-sample path, so a missing location or a dropped
-// upload must throw instead of silently drawing straight RGBA. When the
-// driver exposes getUniform, the uploaded value is read back and verified.
+// upload must throw instead of silently drawing straight RGBA. The upload
+// must be proven landed before any draw:
+//   1. When the driver exposes getUniform (real WebGL2 always does), the
+//      uploaded value is read back; an undefined or mismatching readback
+//      fails closed.
+//   2. Otherwise (partial wrappers, test doubles) the location is
+//      re-resolved on the program and the recorded uniform state exposed
+//      on the program object must show the uploaded value; an upload
+//      dropped by a no-op uniform1i leaves no such record and fails
+//      closed. A driver exposing neither proof fails closed too.
+// Diagnostics carry only the expected/observed value, never GL state.
 function setUniform1iRequired(gl, programs, key, name, v) {
   if (!programs) throw new Error(`blur: program '${key}' is unavailable for required uniform ${name}`);
   if (!gl || typeof gl.uniform1i !== 'function') throw new Error(`blur: gl.uniform1i is required to upload uniform ${name}`);
@@ -1694,9 +1703,21 @@ function setUniform1iRequired(gl, programs, key, name, v) {
   gl.uniform1i(loc, v);
   if (typeof gl.getUniform === 'function') {
     const readback = gl.getUniform(programs[key], loc);
-    if (readback !== undefined && readback !== v) {
+    if (readback === undefined || readback !== v) {
       throw new Error(`blur: uniform ${name} upload failed (expected ${v}, read back ${String(readback)})`);
     }
+    return;
+  }
+  const program = programs[key];
+  const fresh = typeof gl.getUniformLocation === 'function' ? gl.getUniformLocation(program, name) : null;
+  if (fresh === null || fresh === undefined) {
+    throw new Error(`blur: uniform ${name} upload failed (expected ${v}, read back undefined)`);
+  }
+  const recorded = (owner) => (owner && owner.uniformValues instanceof Map && owner.uniformValues.has(name)
+    ? owner.uniformValues.get(name)
+    : undefined);
+  if (recorded(program) !== v && recorded(loc && loc.program) !== v) {
+    throw new Error(`blur: uniform ${name} upload failed (expected ${v}, read back undefined)`);
   }
 }
 
