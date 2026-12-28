@@ -1686,6 +1686,29 @@ export function createResolverLayoutHooks(resolver, options = {}) {
         }
         return undefined;
       };
+      // Why an unresolvable declaration must stop the walk for
+      // letter-/word-spacing: tested against the real StyleResolver,
+      // `calc()`/`min()` declarations are valid CSS the resolver folds
+      // into the declaring element's computed slot (letter-spacing),
+      // while `bogus` values are dropped at parse time and never reach
+      // ownDecls at all. Stopping at the first declaring ancestor and
+      // falling back to its slot (letter-spacing) or `undefined`
+      // (word-spacing, which has no slot) therefore never leaks a higher
+      // ancestor's px past a valid declaration; continuing the walk
+      // past it did (grandparent 5px/7px replaced the declaring
+      // ancestor's 2px/undefined for deeper descendants).
+      const slotOrUndefined = (ancestorEntry) => {
+        const slot = finiteOrUndefined(recordSlot(ancestorEntry.record, STYLE_U32.LETTER_SPACING, readStyleF32));
+        return slot !== undefined ? slot : undefined;
+      };
+      // Report shape of a declaring ancestor's spacing value. The walk
+      // reports `undefined` both for "no declaration here, keep walking"
+      // and for "declared here, but left `undefined` below" (an
+      // unresolved word-spacing), so the unresolved case needs its own
+      // sentinel that stops the walk. `undefined` spacing values are
+      // never emitted into the output object, so a sentinel result
+      // degrades to an omitted field exactly like today.
+      const UNRESOLVED_SPACING = Symbol('m1057-unresolved-spacing');
       const declaredSpacingPx = (prop, ancestorEntry, ownDecls) => {
         const decl = ownDecls.get(prop);
         if (!decl || !decl.value) return undefined;
@@ -1696,7 +1719,16 @@ export function createResolverLayoutHooks(resolver, options = {}) {
             const pct = Number(value.slice(0, -1));
             return Number.isFinite(pct) && fs !== undefined ? (pct / 100) * fs : undefined;
           }
-          return spacingLengthToPx(decl.value, fs, rootFontSize);
+          const resolved = spacingLengthToPx(decl.value, fs, rootFontSize);
+          if (resolved !== undefined) return resolved;
+          // Declared but unresolved by the adapter parser (calc() etc.):
+          // stop the walk here. Letter-spacing falls back to the
+          // declaring ancestor's folded slot; word-spacing has no slot.
+          if (prop === 'letter-spacing') {
+            const slot = slotOrUndefined(ancestorEntry);
+            return slot !== undefined ? slot : UNRESOLVED_SPACING;
+          }
+          return UNRESOLVED_SPACING;
         }
         if (value === 'inherit') return undefined;
         return 0;
@@ -1704,15 +1736,34 @@ export function createResolverLayoutHooks(resolver, options = {}) {
       const inheritedLetterSpacingPx = () => {
         if (!parentEntry) return undefined;
         const walked = walkAncestorsFor('letter-spacing', (ancestorEntry, ownDecls) => declaredSpacingPx('letter-spacing', ancestorEntry, ownDecls));
+        if (walked === UNRESOLVED_SPACING) {
+          // Declaring ancestor found but its slot is unreadable: keep the
+          // immediate parent's slot as the last-resort computed-px echo
+          // (never a higher ancestor's declaration, never re-multiplied).
+          const slot = slotOrUndefined(parentEntry);
+          return slot !== undefined ? slot : undefined;
+        }
         if (walked !== undefined) return walked;
         // No declaring ancestor found: keep the immediate parent's slot as
         // the last-resort computed-px echo (never re-multiply it here).
-        const slot = finiteOrUndefined(recordSlot(parentEntry.record, STYLE_U32.LETTER_SPACING, readStyleF32));
+        const slot = slotOrUndefined(parentEntry);
         return slot !== undefined ? slot : undefined;
       };
       const inheritedWordSpacingPx = () => {
         if (!parentEntry) return undefined;
-        return walkAncestorsFor('word-spacing', (ancestorEntry, ownDecls) => declaredSpacingPx('word-spacing', ancestorEntry, ownDecls));
+        const walked = walkAncestorsFor('word-spacing', (ancestorEntry, ownDecls) => declaredSpacingPx('word-spacing', ancestorEntry, ownDecls));
+        // `UNRESOLVED_SPACING` (declared calc() with no slot to fall back
+        // to) degrades to `undefined` = omitted field; never the value
+        // of a higher ancestor past the declaring one.
+        return walked === UNRESOLVED_SPACING ? undefined : walked;
+      };
+      // Line-height slots are px (the resolver already folded `calc()`
+      // into the declaring element's slot), so a declaring ancestor's
+      // slot is a valid computed-px fallback whenever the adapter parser
+      // cannot resolve the raw declaration.
+      const lineHeightSlotOf = (ancestorEntry) => {
+        const slot = finiteOrUndefined(recordSlot(ancestorEntry.record, STYLE_U32.LINE_HEIGHT, readStyleF32));
+        return slot !== undefined && slot >= 0 ? slot : undefined;
       };
       const inheritedLineHeightPx = (childFs) => {
         if (!parentEntry) return undefined;
@@ -1723,20 +1774,34 @@ export function createResolverLayoutHooks(resolver, options = {}) {
           if (raw === 'inherit') return undefined;
           if (raw === 'initial' || raw === 'normal') {
             const fs = finiteOrUndefined(ancestorEntry.fontSize);
-            return fs !== undefined ? fs * 1.2 : undefined;
+            if (fs === undefined) return UNRESOLVED_SPACING;
+            return fs * 1.2;
           }
           if (/^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/.test(raw)) {
             const factor = Number(raw);
-            return Number.isFinite(factor) && factor >= 0 && childFs !== undefined ? factor * childFs : undefined;
+            if (!Number.isFinite(factor) || factor < 0 || childFs === undefined) return UNRESOLVED_SPACING;
+            return factor * childFs;
           }
           const fs = finiteOrUndefined(ancestorEntry.fontSize);
           if (raw.endsWith('%')) {
             const pct = Number(raw.slice(0, -1));
-            return Number.isFinite(pct) && pct >= 0 && fs !== undefined ? (pct / 100) * fs : undefined;
+            if (!Number.isFinite(pct) || pct < 0 || fs === undefined) return UNRESOLVED_SPACING;
+            return (pct / 100) * fs;
           }
           const px = lineHeightToPx(decl.value, fs, rootFontSize);
-          return px !== undefined && px >= 0 ? px : undefined;
+          if (px !== undefined && px >= 0) return px;
+          // Declared but unresolvable here (calc()/min()/clamp()): stop
+          // the walk at this ancestor and use its folded px slot. A
+          // missing/negative slot degrades to the sentinel, which the
+          // caller reads as an immediate-parent-slot fallback — never a
+          // higher ancestor's declaration.
+          const slot = lineHeightSlotOf(ancestorEntry);
+          return slot !== undefined ? slot : UNRESOLVED_SPACING;
         });
+        // Sentinel: a declaring ancestor exists but nothing above could
+        // resolve it — keep the immediate parent's slot as the only
+        // fallback (never keep walking past the declaring ancestor).
+        if (walked === UNRESOLVED_SPACING) return lineHeightSlotOf(parentEntry);
         if (walked !== undefined) return walked;
         // No declaring ancestor (hand-built entries): an effective raw
         // unitless factor on the parent entry still inherits as a factor.
@@ -1745,8 +1810,7 @@ export function createResolverLayoutHooks(resolver, options = {}) {
           const factor = Number(rawEff.trim());
           if (Number.isFinite(factor) && factor >= 0 && childFs !== undefined) return factor * childFs;
         }
-        const slot = finiteOrUndefined(recordSlot(parentEntry.record, STYLE_U32.LINE_HEIGHT, readStyleF32));
-        return slot !== undefined && slot >= 0 ? slot : undefined;
+        return lineHeightSlotOf(parentEntry);
       };
 
       const applyOwnLength = (prop, targetKey, convert, slotIdx) => {

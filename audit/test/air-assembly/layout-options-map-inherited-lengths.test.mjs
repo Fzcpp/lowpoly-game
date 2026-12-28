@@ -197,6 +197,103 @@ test('M1057 inherited var() letter-spacing resolves through declaring ancestor',
   assert.equal(hooks.getTextStyle(findByClass(root, 'c'), VP).letterSpacing, 2, 'grandchild inherits identical 2px');
 });
 
+// M1057 review round-1 P1 residue (calc): the ancestor walk must STOP at
+// the first declaring ancestor whose valid calc() value the adapter
+// parser leaves to the resolver slot, instead of continuing upward and
+// returning a higher ancestor's px. (Verified against the real
+// StyleResolver: `calc(0.1em)` at 20px folds to slot 2px; `bogus` is
+// dropped at parse time and never reaches the walk — it keeps inheriting
+// the grandparent, which is CSS-correct.)
+test('M1057 calc() mid-chain letter-spacing stops the ancestor walk at the declaring ancestor (3 generations)', () => {
+  const { doc, hooks } = setup(
+    '<div class="gp"><div class="p"><span class="c">x</span></div></div>',
+    [
+      decls('.gp', [['font-size', '20px'], ['letter-spacing', '5px']], 0),
+      decls('.p', [['font-size', '20px'], ['letter-spacing', 'calc(0.1em)']], 1),
+      decls('.c', [['font-size', '30px']], 2),
+    ],
+  );
+  const root = doc.documentElement;
+  assert.equal(hooks.getTextStyle(findByClass(root, 'gp'), VP).letterSpacing, 5, 'grandparent own 5px');
+  assert.equal(hooks.getTextStyle(findByClass(root, 'p'), VP).letterSpacing, 2, 'calc(0.1em) at 20px via resolver slot = 2px');
+  assert.equal(hooks.getTextStyle(findByClass(root, 'c'), VP).letterSpacing, 2, 'descendant inherits the declaring ancestor 2px, never the grandparent 5px past the calc declaration');
+});
+
+// Deeper variant: a non-declaring middle generation must not resurrect
+// the grandparent either — the walk stops at the calc() ancestor.
+test('M1057 calc() letter-spacing stays the inherited value through a non-declaring middle generation', () => {
+  const { doc, hooks } = setup(
+    '<div class="gp"><div class="p"><div class="mid"><span class="c">x</span></div></div></div>',
+    [
+      decls('.gp', [['font-size', '20px'], ['letter-spacing', '9px']], 0),
+      decls('.p', [['font-size', '20px'], ['letter-spacing', 'calc(0.1em)']], 1),
+      decls('.mid', [['font-size', '25px']], 2),
+      decls('.c', [['font-size', '30px']], 3),
+    ],
+  );
+  const root = doc.documentElement;
+  assert.equal(hooks.getTextStyle(findByClass(root, 'gp'), VP).letterSpacing, 9, 'grandparent own 9px');
+  assert.equal(hooks.getTextStyle(findByClass(root, 'p'), VP).letterSpacing, 2, 'calc(0.1em) at 20px = 2px');
+  assert.equal(hooks.getTextStyle(findByClass(root, 'mid'), VP).letterSpacing, 2, 'middle generation inherits 2px, never the grandparent 9px');
+  assert.equal(hooks.getTextStyle(findByClass(root, 'c'), VP).letterSpacing, 2, 'grandchild inherits identical 2px at every depth');
+});
+
+// Round-1 P1 residue: calc() line-height inherits identically at every
+// depth (the resolver-folded slot), never jumping mid-chain.
+test('M1057 calc() line-height is identical at every depth (no mid-chain jump)', () => {
+  const { doc, hooks } = setup(
+    '<div class="gp"><div class="m"><span class="gc">y</span></div></div>',
+    [
+      decls('.gp', [['font-size', '20px'], ['line-height', 'calc(2em)']], 0),
+      decls('.m', [['font-size', '30px']], 1),
+      decls('.gc', [['font-size', '30px']], 2),
+    ],
+  );
+  const root = doc.documentElement;
+  const lh = (cls) => hooks.getTextStyle(findByClass(root, cls), VP).lineHeightPx;
+  const gp = lh('gp');
+  assert.ok(Number.isFinite(gp) && gp > 0, 'declaring ancestor resolves a finite positive px');
+  assert.equal(lh('m'), gp, 'child inherits the identical computed px');
+  assert.equal(lh('gc'), gp, 'grandchild inherits the identical computed px (no 32/32/40 depth jump)');
+});
+
+// Round-1 P1 residue: word-spacing has no resolver slot, so a calc()
+// declaration yields `undefined` at the declaring ancestor — and the
+// grandparent value must never leak through it to descendants.
+test('M1057 calc() word-spacing never leaks the grandparent value past the declaring ancestor', () => {
+  const { doc, hooks } = setup(
+    '<div class="gp"><div class="p"><span class="c">x</span></div></div>',
+    [
+      decls('.gp', [['font-size', '20px'], ['word-spacing', '7px']], 0),
+      decls('.p', [['font-size', '20px'], ['word-spacing', 'calc(0.25em)']], 1),
+      decls('.c', [['font-size', '20px']], 2),
+    ],
+  );
+  const root = doc.documentElement;
+  const ws = (cls) => hooks.getTextStyle(findByClass(root, cls), VP).wordSpacing;
+  assert.equal(ws('gp'), 7, 'grandparent own 7px');
+  assert.equal(ws('p'), undefined, 'calc() word-spacing has no slot to fall back to');
+  assert.equal(ws('c'), undefined, 'descendant stays undefined — never the grandparent 7px past the calc declaration');
+});
+
+// Counter-case: an INVALID (bogus) mid-chain value is dropped at parse
+// time, so the walk correctly continues to the grandparent — stopping
+// must apply only to valid-but-unresolved declarations.
+test('M1057 invalid bogus mid-chain letter-spacing still inherits the grandparent (parse-dropped)', () => {
+  const { doc, hooks } = setup(
+    '<div class="gp"><div class="p"><span class="c">x</span></div></div>',
+    [
+      decls('.gp', [['font-size', '20px'], ['letter-spacing', '5px']], 0),
+      decls('.p', [['font-size', '20px'], ['letter-spacing', 'bogus']], 1),
+      decls('.c', [['font-size', '30px']], 2),
+    ],
+  );
+  const root = doc.documentElement;
+  assert.equal(hooks.getTextStyle(findByClass(root, 'gp'), VP).letterSpacing, 5, 'grandparent own 5px');
+  assert.equal(hooks.getTextStyle(findByClass(root, 'p'), VP).letterSpacing, 5, 'bogus dropped at parse time -> inherits 5px');
+  assert.equal(hooks.getTextStyle(findByClass(root, 'c'), VP).letterSpacing, 5, 'descendant inherits 5px (bogus never declared)');
+});
+
 // unset on an inherited property behaves as inherit (TEXT_INHERITED_PROPS).
 test('M1057 unset word-spacing inherits (inherited property); unset letter-spacing inherits too', () => {
   const { doc, hooks } = setup(
