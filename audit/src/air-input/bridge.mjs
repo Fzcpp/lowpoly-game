@@ -883,21 +883,23 @@ export function createAirInputBridge(options = {}) {
     return normalizeRect(raw);
   }
 
-  function mapClientCoordinates(rawX, rawY) {
+  function mapClientCoordinates(rawX, rawY, norm) {
     const rect = resolveHostRect();
     if (!rect) return { x: rawX, y: rawY };
     const viewport = resolveViewport();
     const scaleX = rect.width > 0 && viewport.width > 0 ? viewport.width / rect.width : 1;
     const scaleY = rect.height > 0 && viewport.height > 0 ? viewport.height / rect.height : 1;
+    // 逐轴纠偏：仅 client 来源的那一轴扣矩形原点并缩放；显式 x/y（文档坐标）
+    // 来源的那一轴原样透传，混合形态事件（如 {x, clientY}）不得连带污染另一轴。
     return {
-      x: (rawX - rect.x) * scaleX,
-      y: (rawY - rect.y) * scaleY,
+      x: norm && norm.xFromClient ? (rawX - rect.x) * scaleX : rawX,
+      y: norm && norm.yFromClient ? (rawY - rect.y) * scaleY : rawY,
     };
   }
 
   function mapCoordinates(rawX, rawY, rawEvent, norm) {
     if (!viewportToDocument) {
-      if (norm && (norm.xFromClient || norm.yFromClient)) return mapClientCoordinates(rawX, rawY);
+      if (norm && (norm.xFromClient || norm.yFromClient)) return mapClientCoordinates(rawX, rawY, norm);
       return { x: rawX, y: rawY };
     }
     let mapped;
@@ -3620,12 +3622,16 @@ export function createAirInputBridge(options = {}) {
       }
       if (!item || typeof item !== 'object') continue;
       const id = finiteOrNull(item.identifier);
-      // M1280：触点取数优先级 clientX/clientY > x/y > pageX/pageY，与顶层事件同口径；
-      // client 分支打 xFromClient 标记，映射时同样扣宿主矩形原点并除以 CSS 缩放。
-      const rawCx = finiteOrNull(item.clientX);
-      const rawCy = finiteOrNull(item.clientY);
-      const cx = rawCx ?? finiteOrNull(item.x) ?? finiteOrNull(item.pageX);
-      const cy = rawCy ?? finiteOrNull(item.y) ?? finiteOrNull(item.pageY);
+      // M1280：触点取数优先级 x/y（文档坐标，已归一化）> clientX/clientY（视口坐标，
+      // 映射时纠偏）> pageX/pageY，与顶层事件同口径。平台层归一化触点同时携带
+      // clientX（原始视口坐标）与 x（已扣原点逻辑坐标）：顶层 x/y 优先使已归一化
+      // 条目不再二次扣偏移；仅 client 分支打 xFromClient 标记走纠偏。
+      const itemX = finiteOrNull(item.x);
+      const rawCx = itemX !== null ? null : finiteOrNull(item.clientX);
+      const cx = itemX ?? rawCx ?? finiteOrNull(item.pageX);
+      const itemY = finiteOrNull(item.y);
+      const rawCy = itemY !== null ? null : finiteOrNull(item.clientY);
+      const cy = itemY ?? rawCy ?? finiteOrNull(item.pageY);
       if (id === null && cx === null && cy === null) continue;
       out.push({ identifier: id, x: cx, y: cy, xFromClient: rawCx !== null, yFromClient: rawCy !== null });
     }

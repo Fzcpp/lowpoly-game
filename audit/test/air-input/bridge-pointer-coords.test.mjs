@@ -20,6 +20,7 @@ import assert from 'node:assert/strict';
 
 import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
 import { createAirInputBridge } from '../../src/air-input/index.mjs';
+import { normalizePointerLike } from '../../src/air-platform/input-transform.mjs';
 
 function makeScene(bridgeOptions = {}) {
   const doc = createVirtualDocument(null);
@@ -205,6 +206,71 @@ test('touch changedTouches clientX path subtracts host rect offset', () => {
     changedTouches: [{ identifier: 5, clientX: 130, clientY: 145 }],
     timeStamp: 1000,
   });
+  assert.equal(bridge.getState().lastHit && bridge.getState().lastHit.target, btn);
+  assert.equal(seen[0].x, 100);
+  assert.equal(seen[0].y, 100);
+});
+
+// P2 (rev round 1): rect correction must be per-axis. An explicit x/y axis is a
+// document coordinate and passes through unchanged even when the other axis
+// came from clientX/clientY; whole-pair correction corrupted it (rect
+// {left:30, top:45}): {x:100, clientY:145} dispatched (70,100) and
+// {clientX:130, y:100} dispatched (100,55) instead of (100,100) both.
+test('mixed-axis event keeps explicit x while correcting clientY', () => {
+  const host = hostRect();
+  const { bridge, btn, seen } = makeScene({ canvasRectOf: () => host.getBoundingClientRect() });
+  bridge.handleInput({
+    type: 'pointerdown',
+    x: 100,
+    clientY: 145,
+    pointerId: 1,
+    pointerType: 'mouse',
+    button: 0,
+    buttons: 1,
+    timeStamp: 1000,
+  });
+  assert.equal(bridge.getState().lastHit && bridge.getState().lastHit.target, btn);
+  assert.equal(seen[0].x, 100);
+  assert.equal(seen[0].y, 100);
+});
+
+test('mixed-axis event keeps explicit y while correcting clientX', () => {
+  const host = hostRect();
+  const { bridge, btn, seen } = makeScene({ canvasRectOf: () => host.getBoundingClientRect() });
+  bridge.handleInput({
+    type: 'pointerdown',
+    clientX: 130,
+    y: 100,
+    pointerId: 1,
+    pointerType: 'mouse',
+    button: 0,
+    buttons: 1,
+    timeStamp: 1000,
+  });
+  assert.equal(bridge.getState().lastHit && bridge.getState().lastHit.target, btn);
+  assert.equal(seen[0].x, 100);
+  assert.equal(seen[0].y, 100);
+});
+
+// P2 context: air-platform mapTouchItem emits {clientX: cx, x: cx-left} on
+// every touch item, i.e. already offset-subtracted x/y alongside raw client
+// coords. Routed through the bridge with a rect source, the normalized x/y
+// must win (no second subtraction). Normalize with the real platform mapper
+// so this locks the shape the bridge actually receives.
+test('platform-normalized touch (x/y + raw clientX) is not re-offset by the bridge', () => {
+  const host = hostRect();
+  const { bridge, btn, seen } = makeScene({ canvasRectOf: () => host.getBoundingClientRect() });
+  const normalized = normalizePointerLike({
+    type: 'touchstart',
+    changedTouches: [{ identifier: 5, clientX: 130, clientY: 145 }],
+    timeStamp: 1000,
+  }, { canvasRect: { left: 30, top: 45, width: 1000, height: 900 } });
+  assert.ok(normalized, 'platform normalized the raw touch');
+  assert.equal(normalized.x, 100);
+  assert.equal(normalized.y, 100);
+  assert.equal(normalized.changedTouches[0].x, 100);
+  assert.equal(normalized.changedTouches[0].clientX, 130);
+  bridge.handleInput(normalized);
   assert.equal(bridge.getState().lastHit && bridge.getState().lastHit.target, btn);
   assert.equal(seen[0].x, 100);
   assert.equal(seen[0].y, 100);
