@@ -24,39 +24,58 @@ function readOwnField(source, key) {
   try {
     descriptor = Object.getOwnPropertyDescriptor(source, key);
   } catch {
-    return { ok: false, value: undefined };
+    return { ok: false, present: true, value: undefined };
   }
-  if (descriptor === undefined) return { ok: true, value: undefined };
-  if ('value' in descriptor) return { ok: true, value: descriptor.value };
+  if (descriptor === undefined) return { ok: true, present: false, value: undefined };
+  if ('value' in descriptor) return { ok: true, present: true, value: descriptor.value };
   if (typeof descriptor.get === 'function') {
     try {
-      return { ok: true, value: descriptor.get.call(source) };
+      return { ok: true, present: true, value: descriptor.get.call(source) };
     } catch {
-      return { ok: false, value: undefined };
+      return { ok: false, present: true, value: undefined };
     }
   }
-  return { ok: true, value: undefined };
+  return { ok: true, present: true, value: undefined };
 }
 
 function readInheritedField(source, key) {
   try {
-    return { ok: true, value: source[key] };
+    return { ok: true, present: false, value: source[key] };
   } catch {
-    return { ok: false, value: undefined };
+    return { ok: false, present: false, value: undefined };
   }
 }
 
-function readOptionField(source, key, label) {
+// Own descriptor wins whenever present — including an accessor that yields
+// undefined — so the field is read exactly once and never re-invoked through
+// the prototype fallback. Only an absent own descriptor falls back to a
+// single inherited `source[key]` read (prototype/class accessors, proxy
+// get traps), matching ordinary property lookup on the original module.
+function readChainField(source, key) {
   const own = readOwnField(source, key);
-  if (own.ok && own.value !== undefined) return own.value;
-  if (!own.ok) {
+  if (!own.ok || own.present) return own;
+  return readInheritedField(source, key);
+}
+
+function readOptionField(source, key, label) {
+  const field = readChainField(source, key);
+  if (!field.ok) {
     throw new TypeError(`${label}: ${key} could not be read`);
   }
-  const inherited = readInheritedField(source, key);
-  if (!inherited.ok) {
-    throw new TypeError(`${label}: ${key} could not be read`);
+  return field.value;
+}
+
+// Presence check across the prototype chain, descriptor-based so trap
+// errors propagate to the caller (which fails closed) instead of being
+// swallowed. Depth-capped so pathological chains stay cheap.
+function hasChainField(source, key) {
+  let cursor = source;
+  for (let depth = 0; depth < 1000; depth += 1) {
+    if (cursor === null) return false;
+    if (Object.getOwnPropertyDescriptor(cursor, key) !== undefined) return true;
+    cursor = Object.getPrototypeOf(cursor);
   }
-  return inherited.value;
+  throw new TypeError('prototype chain too deep');
 }
 
 function readErrorInfo(info, key) {
@@ -334,6 +353,8 @@ export class NodeIdAllocator {
     let ownerId;
     let baseId;
     let handleIdentity = null;
+    let ownerField = null;
+    let baseField = null;
     if (
       typeof ownerIdOrHandle === 'object'
       && ownerIdOrHandle !== null
@@ -342,8 +363,8 @@ export class NodeIdAllocator {
       throw new TypeError('freeBlock: pass either the handle object or positional owner/baseId arguments, not both');
     }
     if (typeof ownerIdOrHandle === 'object' && ownerIdOrHandle !== null) {
-      const ownerField = readOwnField(ownerIdOrHandle, 'ownerId');
-      const baseField = readOwnField(ownerIdOrHandle, 'baseId');
+      ownerField = readChainField(ownerIdOrHandle, 'ownerId');
+      baseField = readChainField(ownerIdOrHandle, 'baseId');
       if (!ownerField.ok || !baseField.ok) {
         throw new TypeError('freeBlock: handle fields could not be read');
       }
@@ -354,9 +375,9 @@ export class NodeIdAllocator {
       } else {
         let hasShape = false;
         try {
-          hasShape = Object.prototype.hasOwnProperty.call(ownerIdOrHandle, 'nodeCount')
-            || Object.prototype.hasOwnProperty.call(ownerIdOrHandle, 'span')
-            || Object.prototype.hasOwnProperty.call(ownerIdOrHandle, 'alignTo');
+          hasShape = hasChainField(ownerIdOrHandle, 'nodeCount')
+            || hasChainField(ownerIdOrHandle, 'span')
+            || hasChainField(ownerIdOrHandle, 'alignTo');
         } catch {
           throw new TypeError('freeBlock: handle fields could not be read');
         }
@@ -383,16 +404,14 @@ export class NodeIdAllocator {
         const ownerRec = readOwnField(handleIdentity, '_owner');
         const recField = readOwnField(handleIdentity, '_record');
         const f = {
-          ownerId: readOwnField(handleIdentity, 'ownerId'),
-          baseId: readOwnField(handleIdentity, 'baseId'),
-          nodeCount: readOwnField(handleIdentity, 'nodeCount'),
-          span: readOwnField(handleIdentity, 'span'),
-          alignTo: readOwnField(handleIdentity, 'alignTo'),
+          nodeCount: readChainField(handleIdentity, 'nodeCount'),
+          span: readChainField(handleIdentity, 'span'),
+          alignTo: readChainField(handleIdentity, 'alignTo'),
         };
         identityOk = ownerRec.ok && recField.ok
           && ownerRec.value === this
-          && f.ownerId.ok && f.ownerId.value === record.ownerId
-          && f.baseId.ok && f.baseId.value === record.baseId
+          && ownerField.ok && ownerField.value === record.ownerId
+          && baseField.ok && baseField.value === record.baseId
           && f.nodeCount.ok && f.nodeCount.value === record.nodeCount
           && f.span.ok && f.span.value === record.span
           && f.alignTo.ok && f.alignTo.value === record.alignTo
@@ -401,16 +420,14 @@ export class NodeIdAllocator {
         const snapOwner = readOwnField(handleIdentity, SNAPSHOT_OWNER);
         const snapToken = readOwnField(handleIdentity, SNAPSHOT_TOKEN);
         const f = {
-          ownerId: readOwnField(handleIdentity, 'ownerId'),
-          baseId: readOwnField(handleIdentity, 'baseId'),
-          nodeCount: readOwnField(handleIdentity, 'nodeCount'),
-          span: readOwnField(handleIdentity, 'span'),
-          alignTo: readOwnField(handleIdentity, 'alignTo'),
+          nodeCount: readChainField(handleIdentity, 'nodeCount'),
+          span: readChainField(handleIdentity, 'span'),
+          alignTo: readChainField(handleIdentity, 'alignTo'),
         };
         identityOk = snapOwner.ok && snapToken.ok
           && snapOwner.value === this
-          && f.ownerId.ok && f.ownerId.value === record.ownerId
-          && f.baseId.ok && f.baseId.value === record.baseId
+          && ownerField.ok && ownerField.value === record.ownerId
+          && baseField.ok && baseField.value === record.baseId
           && f.nodeCount.ok && f.nodeCount.value === record.nodeCount
           && f.span.ok && f.span.value === record.span
           && f.alignTo.ok && f.alignTo.value === record.alignTo
@@ -468,7 +485,7 @@ export class NodeIdAllocator {
   owns(ownerId, nodeId) {
     assertOwnerId(ownerId, 'owns');
     if (typeof nodeId === 'object' && nodeId !== null) {
-      const field = readOwnField(nodeId, 'nodeId');
+      const field = readChainField(nodeId, 'nodeId');
       if (!field.ok) return false;
       nodeId = field.value;
     }

@@ -204,12 +204,12 @@ test('M1158-10: freeBlock reads object-form ownerId/baseId exactly once (flip ge
   const flip = { nodeCount: handle.nodeCount, span: handle.span, alignTo: handle.alignTo };
   Object.defineProperty(flip, 'ownerId', { get() { ownerReads += 1; return ownerReads === 1 ? 'o' : 'evil'; } });
   Object.defineProperty(flip, 'baseId', { get() { baseReads += 1; return handle.baseId; } });
-  // First read claims ownership; a second read (identity phase) would see
-  // 'evil'. Single-read semantics mean the claim is evaluated once and the
-  // shape-token check still rejects it (no snapshot token), freeing nothing.
+  // The claim values are threaded into identity verification, so each field
+  // is read exactly once in total; the hand-built shape still fails the
+  // snapshot-token check and frees nothing.
   assert.throws(() => allocator.freeBlock(flip), StaleBlockError);
-  assert.equal(ownerReads, 2, 'ownerId is read once for the claim and once for identity verification, never more');
-  assert.equal(baseReads, 2, 'baseId is read once for the claim and once for identity verification, never more');
+  assert.equal(ownerReads, 1, 'ownerId is read exactly once, threaded claim-to-identity');
+  assert.equal(baseReads, 1, 'baseId is read exactly once, threaded claim-to-identity');
   assert.equal(allocator.owns('o', handle.baseId), true);
 });
 
