@@ -1224,6 +1224,10 @@ export function createAirGameBoot(input = {}) {
     compositeCalls: 0,
     compositeSnapshotCalls: 0,
     compositeBackdropRuns: 0,
+    // M1426: segmented-snapshot subset of compositeBackdropRuns (backdrop
+    // items handed to snapshot() presenters); published on diagnostics.frames
+    // only once > 0, beside the total.
+    compositeSnapshotBackdropRuns: 0,
     loopTicks: 0,
     // M840: per-tick game-drain honesty counters. `drainedCallbacks`/
     // `drainedFrames` aggregate every presented tick's drain (immediate,
@@ -1253,6 +1257,9 @@ export function createAirGameBoot(input = {}) {
   // any gate) so ONE real-Chrome boot.getDiagnostics() snapshot shows which
   // boolean blocked segmentation/composite live (M1151/M1191: Node thought
   // the gates pass; live clash compositeCalls/compositeBackdropRuns stay 0).
+  // M1426: on the segmented path those classic counters stay 0 by design —
+  // the pre-draw snapshot route counts into compositeSnapshotCalls and
+  // compositeSnapshotBackdropRuns (and the compositeBackdropRuns total).
   const backdropGates = {
     resolvedMode: resolvedMode || null,
     mode: resolvedMode || null,
@@ -7100,6 +7107,10 @@ export function createAirGameBoot(input = {}) {
       // This unblocks the M765 segmented backdrop path on the web-boot
       // route: without it the hook's missing snapshot() made
       // `hasCompositeSnapshot()` false and the runtime never segmented.
+      // M1426 counters: a delegated snapshot that succeeds with
+      // `itemCount > 0` backdrop items adds that count to both
+      // `compositeSnapshotBackdropRuns` and the `compositeBackdropRuns`
+      // total (counters only — delegation/return values unchanged).
       snapshot(ctx, options) {
         stats.compositeSnapshotCalls += 1;
         // M1206: wrapper-observed snapshot call count + last result kind.
@@ -7120,6 +7131,13 @@ export function createAirGameBoot(input = {}) {
             // M1206: side-effect-safe observation around the REAL call.
             try {
               const delegated = userComposite.snapshot(ctx, options);
+              // M1426 counter only: real pipeline snapshots carry
+              // `itemCount` (backdrop items in the segment).
+              if (delegated && delegated.ok === true
+                && typeof delegated.itemCount === 'number' && delegated.itemCount > 0) {
+                stats.compositeSnapshotBackdropRuns += delegated.itemCount;
+                stats.compositeBackdropRuns += delegated.itemCount;
+              }
               backdropGates.compositeHookSnapshotResultType = backdropGateResultType(delegated);
               backdropGates.compositeHookSnapshotError = null;
               return delegated;
@@ -7181,6 +7199,13 @@ export function createAirGameBoot(input = {}) {
         // no-ops through this hook when no backdrop work forwards.
         try {
           const delegated = bootCompositePipeline.snapshot(ctx, options);
+          // M1426 counter only: real pipeline snapshots carry
+          // `itemCount` (backdrop items in the segment).
+          if (delegated && delegated.ok === true
+            && typeof delegated.itemCount === 'number' && delegated.itemCount > 0) {
+            stats.compositeSnapshotBackdropRuns += delegated.itemCount;
+            stats.compositeBackdropRuns += delegated.itemCount;
+          }
           backdropGates.compositeHookSnapshotResultType = backdropGateResultType(delegated);
           backdropGates.compositeHookSnapshotError = null;
           return delegated;
@@ -7866,8 +7891,16 @@ export function createAirGameBoot(input = {}) {
         // M810: pre-draw snapshot() delegations through the boot hook
         // (segmented backdrop path; 0 when no snapshot was requested).
         compositeSnapshotCalls: stats.compositeSnapshotCalls,
-        // M737: default-pipeline forwards (0 when a user composite owns the
-        // pass or no GL was reachable at assembly creation).
+        // M1426: segmented-snapshot backdrop items (subset of the total
+        // below); present only once > 0 so legacy frames keep their exact
+        // diagnostics shape (same gate as segmentPrefixSkips).
+        ...(stats.compositeSnapshotBackdropRuns > 0 ? {
+          compositeSnapshotBackdropRuns: stats.compositeSnapshotBackdropRuns,
+        } : {}),
+        // M737/M1426: truthful backdrop-run total — classic composite()
+        // forwards (+1 each) plus segmented snapshot backdrop items
+        // (see compositeHook.snapshot). 0 when a user composite owns the
+        // pass or no GL was reachable at assembly creation.
         compositeBackdropRuns: stats.compositeBackdropRuns,
         // M933: later-segment root-prefix skips (cumulative replay guard);
         // present only once a skip actually fired so legacy frames keep
