@@ -80,10 +80,18 @@ function toTypedBlock(value, Ctor, label) {
       if (typeof v !== 'number' || Number.isNaN(v)) {
         throw new TypeError(`${label}[${i}]: expected non-NaN number, got ${v}`);
       }
-      if (Ctor === Float32Array && (!Number.isFinite(v) || !Number.isFinite(Math.fround(v)))) {
-        throw new RangeError(Number.isFinite(v)
-          ? `${label}[${i}]: float32 value overflows float32 (${v})`
-          : `${label}[${i}]: expected finite number, got ${v}`);
+      if (Ctor === Float32Array) {
+        if (!Number.isFinite(v) || !Number.isFinite(Math.fround(v))) {
+          throw new RangeError(Number.isFinite(v)
+            ? `${label}[${i}]: float32 value overflows float32 (${v})`
+            : `${label}[${i}]: expected finite number, got ${v}`);
+        }
+      } else {
+        const min = 0;
+        const max = Ctor === Uint32Array ? 0xffffffff : Ctor === Uint16Array ? 0xffff : 0xff;
+        if (!Number.isInteger(v) || v < min || v > max) {
+          throw new RangeError(`${label}[${i}]: integer out of range [${min}, ${max}], got ${v}`);
+        }
       }
       out[i] = v;
     }
@@ -591,7 +599,7 @@ export function buildTemplatePackage(input = {}, options = {}) {
   let nodesU32 = null;
   const templateNodeRanges = [];
   if (logical.nodes !== undefined && logical.nodes !== null) {
-    if (rawTemplates.some((t) => t && t.nodes !== undefined && t.nodes !== null && !(t.nodes instanceof Set))) {
+    if (rawTemplates.some((t) => t && t.nodes !== undefined && t.nodes !== null)) {
       throw new Error('buildTemplatePackage: use either per-template nodes or top-level nodes, not both');
     }
     const nodeList = normalizeListInput(logical.nodes, 'nodes');

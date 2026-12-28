@@ -130,6 +130,41 @@ test('variantOfTemplateId must be a row index inside the package', () => {
   }), /variantOfTemplateId 7 out of range/i);
 });
 
+test('cross-type integer defaults reject out-of-range values instead of wrapping', () => {
+  assert.throws(() => packDefaultFields({ u8: new Uint16Array([300]) }), /out of range/i);
+  assert.throws(() => packDefaultFields({ u8: new Float64Array([300]) }), /out of range/i);
+  assert.throws(() => packDefaultFields({ u8: new Float64Array([-1]) }), /out of range/i);
+  assert.throws(() => packDefaultFields({ u8: new Float64Array([1.5]) }), /out of range/i);
+  assert.throws(() => packDefaultFields({ u8: new Float64Array([Infinity]) }), /out of range/i);
+
+  assert.throws(() => packDefaultFields({ u16: new Float64Array([70000]) }), /out of range/i);
+  assert.throws(() => packDefaultFields({ u16: new Uint32Array([70000]) }), /out of range/i);
+  assert.throws(() => packDefaultFields({ u16: new Float64Array([-1]) }), /out of range/i);
+  assert.throws(() => packDefaultFields({ u16: new Float64Array([1.5]) }), /out of range/i);
+  assert.throws(() => packDefaultFields({ u16: new Float64Array([Infinity]) }), /out of range/i);
+
+  assert.throws(() => packDefaultFields({ u32: new Float64Array([-1]) }), /out of range/i);
+  assert.throws(() => packDefaultFields({ u32: new Float64Array([Infinity]) }), /out of range/i);
+  assert.throws(() => packDefaultFields({ u32: new Float64Array([1.5]) }), /out of range/i);
+  assert.throws(() => packDefaultFields({ u32: new Float64Array([4294967296]) }), /out of range/i);
+
+  assert.deepEqual(Array.from(packDefaultFields({ u8: new Uint16Array([255]) }).u8), [255]);
+  assert.deepEqual(Array.from(packDefaultFields({ u16: new Float64Array([65535]) }).u16), [65535]);
+  assert.deepEqual(Array.from(packDefaultFields({ u32: new Float64Array([4294967295]) }).u32), [4294967295]);
+});
+
+test('per-template Set nodes conflict with top-level nodes', () => {
+  assert.throws(() => buildTemplatePackage({
+    templates: [{ templateKeyU32: 1, nodes: new Set([[4294967295, 0, 0, 0, 0, 0, 0, 0]]) }],
+    nodes: [[4294967295, 0, 0, 0, 0, 0, 0, 0]],
+  }), /either per-template nodes or top-level nodes/i);
+
+  const ok = buildTemplatePackage({
+    templates: [{ templateKeyU32: 1, nodes: new Set([[4294967295, 0, 0, 0, 0, 0, 0, 0]]) }],
+  });
+  assert.ok(ok.length > 0);
+});
+
 test('null slot sub-fields fall back to documented defaults', () => {
   const b = buildTemplatePackage({
     templates: [{ templateKeyU32: 1, defaultBytes: { f32: [1] } }],
