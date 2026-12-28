@@ -187,6 +187,7 @@ function createHudRig(options = {}) {
   const runtime = createAirRuntime(deps);
   const rig = {
     runtime,
+    deps,
     root,
     hud,
     panel,
@@ -546,4 +547,183 @@ test('per-frame paint providers keep the rebuild path so their output is never c
   assert.equal(rig.runtime.getStats().planReuses, 0);
   assert.ok(rig.boxExtrasCalls.count > callsAfterFirst, 'provider is evaluated again on the render-only frame');
   assert.equal(rig.log.layoutTree, 1, 'layout stays skipped on the provider-backed render-only frame');
+});
+
+// M1400 review fix (P1-1): provider identity is part of the cache key. Replacing
+// deps.fontEngine between frames without a dirty record must refuse reuse and
+// rebuild from the new provider; an unchanged provider still hits the cache.
+test('replacing deps.fontEngine between clean render-only frames rejects cache reuse and emits the new provider output', () => {
+  const rig = createHudRig();
+  rig.init();
+  assert.equal(rig.render(16).rendered, true);
+  let plan = rig.composites[rig.composites.length - 1].plan;
+  assert.equal(glyphItemsOf(plan).length, 4);
+  assert.deepEqual(glyphItemsOf(plan).map((item) => item.rect[0]), [8, 18, 28, 38]);
+
+  rig.runtime.markRenderOnlyDirty('webgl2-3d-overlay');
+  assert.equal(rig.render(32).renderOnly, true);
+  assert.equal(rig.runtime.getStats().planBuilds, 1);
+  assert.equal(rig.runtime.getStats().planReuses, 1, 'unchanged provider hits the cache');
+
+  const altGlyphXs = [50, 62];
+  rig.deps.fontEngine = {
+    layoutTree() {},
+    measureText(text) {
+      return { width: [...String(text ?? '')].length * 30, height: 24 };
+    },
+    layoutText(node) {
+      if (!node || node.nodeType !== 3) return null;
+      const box = rig.boxes.get(node) || { x: 8, y: 130, width: 40, height: 24 };
+      return {
+        runs: [{
+          text: String(node.textContent ?? ''),
+          rect: [box.x, box.y, 24, 24],
+          glyphs: altGlyphXs.map((x) => ({ rect: [x, box.y + 2, 6, 12], uvs: [0, 0, 0.05, 1], textureRef: 2 })),
+        }],
+      };
+    },
+  };
+  rig.runtime.markRenderOnlyDirty('webgl2-3d-overlay');
+  const swappedComposites = rig.composites.length;
+  const swapped = rig.render(48);
+  assert.equal(swapped.rendered, true, swapped.error || 'swapped fontEngine frame failed');
+  assert.equal(swapped.renderOnly, true, 'render-only rebuild consumes the swapped provider without relayout');
+  let stats = rig.runtime.getStats();
+  assert.equal(stats.planBuilds, 2, 'changed fontEngine identity rejects cached-plan reuse');
+  assert.equal(stats.planReuses, 1);
+  assert.equal(rig.log.layoutTree, 1, 'provider swap on a render-only frame skips layout');
+  plan = compositePlansOfFrame(rig, swappedComposites)[0];
+  const swappedGlyphs = glyphItemsOf(plan);
+  assert.equal(swappedGlyphs.length, 2, 'plan emits the new provider glyph count');
+  assert.deepEqual(swappedGlyphs.map((item) => item.rect[0]), altGlyphXs, 'glyph rects come from the new provider');
+  assert.equal(swappedGlyphs[0].textureRef, 2, 'glyph texture ref comes from the new provider');
+  assert.deepEqual(plan.textRuns.map((run) => run.rect[2]), [24], 'text run width comes from the new provider');
+
+  // The new provider is stable again: clean render-only frames reuse the new cache.
+  rig.runtime.markRenderOnlyDirty('webgl2-3d-overlay');
+  const again = rig.render(64);
+  assert.equal(again.rendered, true, again.error || 'post-swap clean redraw failed');
+  assert.equal(again.renderOnly, true);
+  stats = rig.runtime.getStats();
+  assert.equal(stats.planBuilds, 2);
+  assert.equal(stats.planReuses, 2);
+  assert.equal(glyphItemsOf(rig.composites[rig.composites.length - 1].plan).length, 2);
+});
+
+test('replacing layoutEngine, textLayout or measureText identities also rejects clean-plan reuse', () => {
+  const rig = createHudRig();
+  rig.init();
+  assert.equal(rig.render(16).rendered, true);
+  rig.runtime.markRenderOnlyDirty('webgl2-3d-overlay');
+  assert.equal(rig.render(32).renderOnly, true);
+  assert.equal(rig.runtime.getStats().planBuilds, 1);
+  assert.equal(rig.runtime.getStats().planReuses, 1);
+
+  // layoutEngine identity: clean render-only frame rebuilds instead of reusing;
+  // the next real layout pass uses the rebound engine.
+  let engineCalls = 0;
+  rig.deps.layoutEngine = {
+    layoutTree() {
+      engineCalls += 1;
+      return { nodes: rig.boxes };
+    },
+  };
+  rig.runtime.markRenderOnlyDirty('webgl2-3d-overlay');
+  const afterLayoutSwap = rig.render(48);
+  assert.equal(afterLayoutSwap.rendered, true, afterLayoutSwap.error || 'layoutEngine swap frame failed');
+  assert.equal(afterLayoutSwap.renderOnly, true);
+  assert.equal(rig.runtime.getStats().planBuilds, 2, 'layoutEngine identity change rejects reuse');
+  assert.equal(rig.runtime.getStats().planReuses, 1);
+  assert.equal(engineCalls, 0, 'render-only rebuild skips layout');
+  rig.runtime.handleDirty([{ node: rig.root, mask: DIRTY.STYLE }]);
+  assert.equal(rig.render(64).rendered, true);
+  assert.equal(engineCalls, 1, 'later layout pass uses the rebound layoutEngine');
+  assert.equal(rig.log.layoutTree, 1, 'original engine hook is not called after the swap');
+
+  // textLayout identity change: render-only frame rebuilds; later layout pass would
+  // call the rebound hook (verified by a follow-up layout frame).
+  let textLayoutCalls = 0;
+  rig.deps.textLayout = () => {
+    textLayoutCalls += 1;
+  };
+  const beforeTextSwap = rig.runtime.getStats();
+  rig.runtime.markRenderOnlyDirty('webgl2-3d-overlay');
+  const afterTextSwap = rig.render(80);
+  assert.equal(afterTextSwap.rendered, true, afterTextSwap.error || 'textLayout swap frame failed');
+  assert.equal(afterTextSwap.renderOnly, true);
+  const statsAfterTextSwap = rig.runtime.getStats();
+  assert.equal(statsAfterTextSwap.planBuilds, beforeTextSwap.planBuilds + 1, 'textLayout identity change rejects reuse');
+  assert.equal(statsAfterTextSwap.planReuses, beforeTextSwap.planReuses);
+  assert.equal(textLayoutCalls, 0, 'render-only rebuild skips the text layout hook');
+  rig.runtime.handleDirty([{ node: rig.root, mask: DIRTY.STYLE }]);
+  assert.equal(rig.render(96).rendered, true);
+  assert.equal(textLayoutCalls, 1, 'later layout pass calls the rebound textLayout hook');
+
+  // measureText identity change.
+  rig.deps.measureText = (text) => ({ width: [...String(text ?? '')].length * 12, height: 24 });
+  const beforeMeasureSwap = rig.runtime.getStats();
+  rig.runtime.markRenderOnlyDirty('webgl2-3d-overlay');
+  const afterMeasureSwap = rig.render(112);
+  assert.equal(afterMeasureSwap.rendered, true, afterMeasureSwap.error || 'measureText swap frame failed');
+  assert.equal(afterMeasureSwap.renderOnly, true);
+  const statsAfterMeasureSwap = rig.runtime.getStats();
+  assert.equal(statsAfterMeasureSwap.planBuilds, beforeMeasureSwap.planBuilds + 1, 'measureText identity change rejects reuse');
+  assert.equal(statsAfterMeasureSwap.planReuses, beforeMeasureSwap.planReuses);
+
+  // Stable providers again: clean redraw reuses the rebuilt plan.
+  rig.runtime.markRenderOnlyDirty('webgl2-3d-overlay');
+  const clean = rig.render(128);
+  assert.equal(clean.rendered, true, clean.error || 'post-swap clean redraw failed');
+  assert.equal(clean.renderOnly, true);
+  assert.equal(rig.runtime.getStats().planBuilds, statsAfterMeasureSwap.planBuilds);
+  assert.equal(rig.runtime.getStats().planReuses, statsAfterMeasureSwap.planReuses + 1);
+});
+
+// M1400 review fix (P1-2): any SVG resource resolver on resourceMap (svgResourceOf /
+// getSvgResource) can change emitted SVG quads behind the same map object without a
+// dirty record, so it disables clean-plan reuse entirely; plain maps keep signature reuse.
+test('resourceMap SVG resolver disables clean-plan reuse on render-only frames', () => {
+  const rig = createHudRig({ withImage: true });
+  rig.resourceMap.svgResourceOf = () => null;
+  rig.init();
+  assert.equal(rig.render(16).rendered, true);
+  assert.equal(rig.runtime.getStats().planBuilds, 1);
+  assert.equal(rig.runtime.getStats().planReuses, 0);
+
+  for (let i = 1; i <= 3; i += 1) {
+    rig.runtime.markRenderOnlyDirty('webgl2-3d-overlay');
+    const res = rig.render(16 + i * 16);
+    assert.equal(res.rendered, true, res.error || `svg resolver frame ${i} failed`);
+    assert.equal(res.renderOnly, true);
+    const stats = rig.runtime.getStats();
+    assert.equal(stats.planReuses, 0, `svg resolver frame ${i} must not reuse the cached plan`);
+    assert.equal(stats.planBuilds, 1 + i, `svg resolver frame ${i} rebuilds the plan`);
+    assert.equal(rig.log.layoutTree, 1, 'style/layout stays skipped on the render-only frame');
+  }
+
+  delete rig.resourceMap.svgResourceOf;
+  rig.resourceMap.getSvgResource = () => null;
+  rig.runtime.markRenderOnlyDirty('webgl2-3d-overlay');
+  assert.equal(rig.render(80).rendered, true);
+  assert.equal(rig.runtime.getStats().planReuses, 0, 'getSvgResource resolver also disables reuse');
+  assert.equal(rig.runtime.getStats().planBuilds, 5);
+
+  // Without any SVG resolver the same image-bearing map reuses on clean frames and
+  // still invalidates on an in-place resource swap through the signature check.
+  const plainRig = createHudRig({ withImage: true });
+  plainRig.init();
+  assert.equal(plainRig.render(16).rendered, true);
+  plainRig.runtime.markRenderOnlyDirty('webgl2-3d-overlay');
+  assert.equal(plainRig.render(32).renderOnly, true);
+  assert.equal(plainRig.runtime.getStats().planBuilds, 1);
+  assert.equal(plainRig.runtime.getStats().planReuses, 1);
+  plainRig.resourceMap['logo.png'] = { page: 9, uv: [0.5, 0.5, 0.75, 0.75] };
+  plainRig.runtime.markRenderOnlyDirty('webgl2-3d-overlay');
+  const swappedComposites = plainRig.composites.length;
+  assert.equal(plainRig.render(48).rendered, true);
+  assert.equal(plainRig.runtime.getStats().planBuilds, 2);
+  assert.equal(plainRig.runtime.getStats().planReuses, 1);
+  const item = imageItemsOf(compositePlansOfFrame(plainRig, swappedComposites)[0])[0];
+  assert.equal(item.texOrAtlasPage, 9, 'plain resource map swap still rebuilds with the new page');
+  assert.deepEqual(item.uvRect, [0.5, 0.5, 0.75, 0.75]);
 });

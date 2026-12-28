@@ -111,12 +111,15 @@
  * `renderOnlyFrames`, `renderOnlyRequests` and `renderOnlyDirty` (pending), and `renderFrame` results carry
  * `renderOnly: boolean`. Clean render-only plan reuse (M1400): a render-only frame whose style/layout/text
  * dirty state is clean, with no queued dirty records, no time-dependent animation/transition sampling, no
- * per-frame paint providers or pseudo descriptors, and unchanged viewport, sticky paint displacements,
- * side-table and resource-map signatures, reuses the cached render plan and packed buffers instead of
- * calling `buildRenderPlan` again. Any dirty flag, text-content change (promoted before the frame gate),
- * input signature change or provider-backed input falls back to the normal rebuild, so HUD text/class
- * edits never serve a stale plan. `getStats()` adds `planBuilds` (plan build count) and `planReuses`
- * (cached-plan frame count).
+ * per-frame paint providers or pseudo descriptors, unchanged text/layout/measure provider identities
+ * (plus explicit provider version tokens) and unchanged viewport, sticky paint displacements, side-table
+ * and resource-map signatures, reuses the cached render plan and packed buffers instead of calling
+ * `buildRenderPlan` again. Replacing deps.fontEngine / layoutEngine / textLayout / measureText / textRunsProvider
+ * rebinds the runtime providers, invalidates the cache and forces a rebuild. A resource map carrying an
+ * svgResourceOf / getSvgResource resolver never reuses the cache (its registry can change behind the map).
+ * Any dirty flag, text-content change (promoted before the frame gate), input signature change or
+ * provider-backed input falls back to the normal rebuild, so HUD text/class edits never serve a stale
+ * plan. `getStats()` adds `planBuilds` (plan build count) and `planReuses` (cached-plan frame count).
  *
  * Layout box query (M547): `runtime.getLayoutBox(node)` and `runtime.layoutBoxes()` (also returned on the
  * `init({ root })` result as `getLayoutBox` / `layoutBoxes`) expose normalized `{ x, y, w, h, contentW }` boxes
@@ -508,6 +511,21 @@ function sideTablesSignatureOf(tables) {
   if (tables === null || tables === undefined) return 'none';
   if (typeof tables !== 'object') return 'primitive';
   return fingerprintPlanValue(tables, 0, new Set());
+}
+
+// M1400 review fix (P1-2): render-plan resolves inline SVG quads through a
+// `resourceMap.svgResourceOf(node)` / `getSvgResource` bridge whose backing registry can
+// change behind the same map object without changing the normalized resource fields.
+// Any such bridge disables clean-plan reuse, so a render-only frame always rebuilds.
+function hasSvgResourceResolver(resourceMap) {
+  if (!resourceMap || typeof resourceMap !== 'object') return false;
+  try {
+    if (typeof resourceMap.svgResourceOf === 'function') return true;
+    if (typeof resourceMap.getSvgResource === 'function') return true;
+  } catch (_svgResolverError) {
+    return true;
+  }
+  return false;
 }
 
 // M1400: shallow-copy a cached render plan for a frame that reuses it, giving every
@@ -2278,16 +2296,11 @@ export function createAirRuntime(deps) {
     return frames;
   }
 
-  const layoutEngine = deps.layoutEngine;
   const gradientTableBuilder = createGradientTableBuilder();
+  let layoutEngine = null;
   let layoutTreeFn = null;
-  if (layoutEngine && typeof layoutEngine.layoutTree === 'function') layoutTreeFn = (root, ctx) => layoutEngine.layoutTree(root, ctx);
-  else if (typeof deps.layoutTree === 'function') layoutTreeFn = deps.layoutTree;
-  if (!layoutTreeFn) {
-    throw new TypeError('createAirRuntime: deps.layoutEngine.layoutTree is required');
-  }
   const renderer = deps.renderer && typeof deps.renderer === 'object' ? deps.renderer : null;
-  const fontEngine = deps.fontEngine && typeof deps.fontEngine === 'object' ? deps.fontEngine : null;
+  let fontEngine = null;
   const textureManager = deps.textureManager && typeof deps.textureManager === 'object' ? deps.textureManager : null;
   const composite = deps.composite && typeof deps.composite === 'object' ? deps.composite : null;
   const compositePresentFn = composite && typeof composite.composite === 'function'
@@ -2322,11 +2335,6 @@ export function createAirRuntime(deps) {
   }
 
   let measureTextRaw = null;
-  if (fontEngine && typeof fontEngine.measureText === 'function') {
-    measureTextRaw = (text, style, extra) => fontEngine.measureText(text, style, extra);
-  } else if (typeof deps.measureText === 'function') {
-    measureTextRaw = (text, style, extra) => deps.measureText(text, style, extra);
-  }
 
   // Adapts the layout engine's `measureTextRun({ text, style, record })` hook to the injected text measure.
   function measureTextRunAdapted(input) {
@@ -2735,24 +2743,102 @@ export function createAirRuntime(deps) {
   }
 
   let textRunsProvider = null;
-  if (typeof deps.textRunsProvider === 'function') {
-    textRunsProvider = createTextProvider(deps.textRunsProvider, null, false);
-  } else if (fontEngine) {
-    const explicitOptionsMode = Boolean(fontEngine.layoutTextShape === 'options'
-      || fontEngine.layoutTextOptions === true
-      || fontEngine.layoutTextMode === 'options');
-    for (const name of ['layoutText', 'textRunsOf', 'glyphsOf']) {
-      if (typeof fontEngine[name] === 'function') {
-        const method = fontEngine[name];
-        const optionsFirst = name === 'layoutText' && (explicitOptionsMode || method.length <= 1);
-        textRunsProvider = createTextProvider(method, fontEngine, optionsFirst);
-        break;
+
+  // M1400 review fix (P1-1): text/layout/measure providers are rebound when their deps
+  // identity (or explicit provider version token) changes between frames, so a rebuilt
+  // plan consumes the replacement provider instead of a reference captured at creation.
+  function bindProviderInputs(options = {}) {
+    const nextLayoutEngine = deps.layoutEngine;
+    let nextLayoutTreeFn = null;
+    if (nextLayoutEngine && typeof nextLayoutEngine.layoutTree === 'function') {
+      const engine = nextLayoutEngine;
+      nextLayoutTreeFn = (rootNode, ctx) => engine.layoutTree(rootNode, ctx);
+    } else if (typeof deps.layoutTree === 'function') {
+      nextLayoutTreeFn = deps.layoutTree;
+    }
+    if (nextLayoutTreeFn) {
+      layoutEngine = nextLayoutEngine;
+      layoutTreeFn = nextLayoutTreeFn;
+    } else if (!options.preserveLayoutTree) {
+      throw new TypeError('createAirRuntime: deps.layoutEngine.layoutTree is required');
+    }
+    fontEngine = deps.fontEngine && typeof deps.fontEngine === 'object' ? deps.fontEngine : null;
+    measureTextRaw = null;
+    if (fontEngine && typeof fontEngine.measureText === 'function') {
+      const engine = fontEngine;
+      measureTextRaw = (text, style, extra) => engine.measureText(text, style, extra);
+    } else if (typeof deps.measureText === 'function') {
+      measureTextRaw = (text, style, extra) => deps.measureText(text, style, extra);
+    }
+    textRunsProvider = null;
+    if (typeof deps.textRunsProvider === 'function') {
+      textRunsProvider = createTextProvider(deps.textRunsProvider, null, false);
+    } else if (fontEngine) {
+      const explicitOptionsMode = Boolean(fontEngine.layoutTextShape === 'options'
+        || fontEngine.layoutTextOptions === true
+        || fontEngine.layoutTextMode === 'options');
+      for (const name of ['layoutText', 'textRunsOf', 'glyphsOf']) {
+        if (typeof fontEngine[name] === 'function') {
+          const method = fontEngine[name];
+          const optionsFirst = name === 'layoutText' && (explicitOptionsMode || method.length <= 1);
+          textRunsProvider = createTextProvider(method, fontEngine, optionsFirst);
+          break;
+        }
       }
     }
+    if (!textRunsProvider && measureTextRaw) {
+      textRunsProvider = measureTextProvider(measureTextRaw);
+    }
   }
-  if (!textRunsProvider && measureTextRaw) {
-    textRunsProvider = measureTextProvider(measureTextRaw);
+
+  function providerVersionToken(provider) {
+    if (!provider || (typeof provider !== 'object' && typeof provider !== 'function')) return '';
+    const parts = [];
+    try {
+      for (const key of ['version', 'revision', 'generation']) {
+        const raw = provider[key];
+        if (typeof raw === 'number' && Number.isFinite(raw)) parts.push(`${key}:${raw}`);
+        else if (typeof raw === 'string' && raw.length <= 64) parts.push(`${key}:${raw}`);
+      }
+    } catch (_providerVersionError) {
+      return 'opaque';
+    }
+    return parts.join(',');
   }
+
+  function snapshotProviderInputs() {
+    return {
+      layoutEngine: deps.layoutEngine,
+      layoutTree: deps.layoutTree,
+      fontEngine: deps.fontEngine,
+      measureText: deps.measureText,
+      textLayout: deps.textLayout,
+      textRunsProvider: deps.textRunsProvider,
+      layoutEngineVersion: providerVersionToken(deps.layoutEngine),
+      fontEngineVersion: providerVersionToken(deps.fontEngine),
+      measureTextVersion: providerVersionToken(deps.measureText),
+      textLayoutVersion: providerVersionToken(deps.textLayout),
+      textRunsProviderVersion: providerVersionToken(deps.textRunsProvider),
+    };
+  }
+
+  function providerInputsMatch(snapshot, current) {
+    if (!snapshot || !current) return false;
+    return snapshot.layoutEngine === current.layoutEngine
+      && snapshot.layoutTree === current.layoutTree
+      && snapshot.fontEngine === current.fontEngine
+      && snapshot.measureText === current.measureText
+      && snapshot.textLayout === current.textLayout
+      && snapshot.textRunsProvider === current.textRunsProvider
+      && snapshot.layoutEngineVersion === current.layoutEngineVersion
+      && snapshot.fontEngineVersion === current.fontEngineVersion
+      && snapshot.measureTextVersion === current.measureTextVersion
+      && snapshot.textLayoutVersion === current.textLayoutVersion
+      && snapshot.textRunsProviderVersion === current.textRunsProviderVersion;
+  }
+
+  bindProviderInputs();
+  let providerInputSnapshot = snapshotProviderInputs();
 
   const diagnostics = createDiagnosticsCollector({
     publish: typeof deps.publishDiagnostics === 'function' ? deps.publishDiagnostics : null,
@@ -2806,6 +2892,7 @@ export function createAirRuntime(deps) {
   let cachedStickyDisplacements = null;
   let cachedSideTablesSignature = null;
   let cachedResourceSignature = null;
+  let cachedProviderSnapshot = null;
   let planBuilds = 0;
   let planReuses = 0;
   // M745: this frame's viewport + adopted pseudo boxes for clip resolution
@@ -3096,6 +3183,7 @@ export function createAirRuntime(deps) {
     cachedStickyDisplacements = stickyDisplacements ? new Map(stickyDisplacements) : null;
     cachedSideTablesSignature = sideTablesSignatureOf(sideTables) ?? 'opaque';
     cachedResourceSignature = resourceSignatureOf(deps.resourceMap) ?? 'opaque';
+    cachedProviderSnapshot = providerInputSnapshot;
   }
 
   function clearCachedPlan() {
@@ -3107,6 +3195,7 @@ export function createAirRuntime(deps) {
     cachedStickyDisplacements = null;
     cachedSideTablesSignature = null;
     cachedResourceSignature = null;
+    cachedProviderSnapshot = null;
   }
 
   // M1400: a render-only frame reuses the cached plan only when every plan input is
@@ -3127,6 +3216,8 @@ export function createAirRuntime(deps) {
     if (deps.pseudoElements !== undefined && deps.pseudoElements !== null) return false;
     const packOptions = deps.packOptions;
     if (packOptions && (packOptions.target instanceof Float32Array || typeof packOptions.writeInstance === 'function')) return false;
+    if (!providerInputsMatch(cachedProviderSnapshot, providerInputSnapshot)) return false;
+    if (hasSvgResourceResolver(deps.resourceMap)) return false;
     if (!viewportMatchesCached(viewport)) return false;
     if (!stickyDisplacementsMatch(stickyDisplacements, cachedStickyDisplacements)) return false;
     const sideSignature = sideTablesSignatureOf(sideTables);
@@ -3139,6 +3230,15 @@ export function createAirRuntime(deps) {
   function renderFrame(timestamp) {
     framesAttempted += 1;
     if (!mounted || !root) return { rendered: false, reason: 'not-mounted' };
+    const nextProviderInputs = snapshotProviderInputs();
+    if (!providerInputsMatch(providerInputSnapshot, nextProviderInputs)) {
+      // M1400 review fix (P1-1): a replaced text/layout/measure provider invalidates any
+      // cached plan and forces a rebuild that consumes the new bindings.
+      providerInputSnapshot = nextProviderInputs;
+      bindProviderInputs({ preserveLayoutTree: true });
+      clearCachedPlan();
+      renderOnlyDirty = true;
+    }
     const frameTextEntries = scanTextContents();
     promoteChangedTextNodes(frameTextEntries);
     if (hasRenderedOnce && !fullResolve && !styleDirty && !layoutDirty && !renderOnlyDirty && dirtyNodes.size === 0) {
@@ -3238,7 +3338,8 @@ export function createAirRuntime(deps) {
             layoutMap = source.map;
             layoutOfExternal = false;
           } else if (layoutEngine && typeof layoutEngine.layoutOf === 'function') {
-            layoutOfFn = (node) => layoutEngine.layoutOf(node);
+            const layoutEngineForLookup = layoutEngine;
+            layoutOfFn = (node) => layoutEngineForLookup.layoutOf(node);
             layoutMap = null;
             layoutOfExternal = true;
           }
