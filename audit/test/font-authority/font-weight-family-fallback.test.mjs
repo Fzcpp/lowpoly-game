@@ -203,6 +203,11 @@ test('italic/oblique matching prefers the requested style, then falls back withi
     [{ fontFamily: 'Test Sans', fontWeight: 400, fontStyle: 'oblique 14deg' }, 124],
     [{ fontFamily: 'Test Sans', fontWeight: 400, fontStyle: 'normal' }, 104],
     [{ fontFamily: 'Test Sans', fontWeight: 700, fontStyle: 'normal' }, 107],
+    // Style-only requests rank with the default 400 weight.
+    [{ fontFamily: 'Test Sans', fontStyle: 'italic' }, 114],
+    [{ fontFamily: 'Test Sans', fontStyle: 'oblique' }, 124],
+    [{ fontFamily: 'Test Sans', fontStyle: 'oblique 14deg' }, 124],
+    [{ fontFamily: 'Test Sans', fontStyle: 'normal' }, 104],
   ];
   for (const [spec, expectedId] of cases) {
     assert.equal(selectedFontKeyId(auth, spec), expectedId, `spec ${JSON.stringify(spec)}`);
@@ -288,6 +293,46 @@ test('selection is deterministic across repeated calls and bind order', () => {
   ];
   assert.equal(selectedFontKeyId(boundAuthority(tie).auth, { fontFamily: 'Test Sans', fontWeight: 400 }), 801);
   assert.equal(selectedFontKeyId(boundAuthority(tie, [1, 0]).auth, { fontFamily: 'Test Sans', fontWeight: 400 }), 801);
+});
+
+test('unbound sizes derive the CSS-matched face deterministically in both bind orders', () => {
+  const reversedOrder = MAIN_SPECS.map((_, i) => MAIN_SPECS.length - 1 - i);
+  for (const bindOrder of [null, reversedOrder]) {
+    const { auth } = boundAuthority(MAIN_SPECS, bindOrder);
+    assert.equal(selectedFontKeyId(auth, { fontFamily: 'Test Sans', fontWeight: 700, fontSizePx: 24 }), 107, '700 @24px');
+    assert.equal(selectedFontKeyId(auth, { fontFamily: 'Test Sans', fontStyle: 'italic', fontSizePx: 24 }), 114, 'style-only italic @24px');
+    assert.equal(selectedFontKeyId(auth, { fontFamily: 'Test Sans', fontStyle: 'oblique', fontSizePx: 24 }), 124, 'style-only oblique @24px');
+    assert.equal(selectedFontKeyId(auth, { fontWeight: 700, fontSizePx: 24 }), 107, 'weight-only 700 @24px');
+    assert.equal(selectedFontKeyId(auth, { fontWeight: 900, fontStyle: 'italic', fontSizePx: 24 }), 117, 'weight+style-only @24px');
+    assert.equal(
+      auth.penRun('A', { fontFamily: 'Test Sans', fontWeight: 700, fontSizePx: 24 }).fastPath,
+      true,
+      '24px penRun fastPath',
+    );
+  }
+
+  const pair = [
+    { weight: 400, style: 'normal', advance: 600, id: 701, key: 'p400' },
+    { weight: 900, style: 'normal', advance: 800, id: 709, key: 'p900' },
+  ];
+  for (const bindOrder of [[0, 1], [1, 0]]) {
+    const auth = boundAuthority(pair, bindOrder).auth;
+    assert.equal(
+      selectedFontKeyId(auth, { fontFamily: 'Test Sans', fontWeight: 600, fontSizePx: 24 }),
+      709,
+      `family 600 @24px bind order ${bindOrder}`,
+    );
+    assert.equal(
+      selectedFontKeyId(auth, { fontWeight: 600, fontSizePx: 24 }),
+      709,
+      `weight-only 600 @24px bind order ${bindOrder}`,
+    );
+    assert.equal(
+      selectedFontKeyId(auth, { fontFamily: 'Test Sans', fontWeight: 400, fontSizePx: 24 }),
+      701,
+      `family 400 @24px bind order ${bindOrder}`,
+    );
+  }
 });
 
 test('face weight/style come from the fingerprint unless bind options override them', () => {

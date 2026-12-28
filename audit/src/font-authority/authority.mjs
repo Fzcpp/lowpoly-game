@@ -514,6 +514,9 @@ function resolveFaceWeight(face, specWeight) {
     const normalized = normalizeRequestedWeight(specWeight, 400);
     if (normalized > 0) return normalized;
   }
+  if (face && typeof face.fontWeight === 'number' && Number.isFinite(face.fontWeight) && face.fontWeight > 0) {
+    return Math.min(1000, Math.max(1, Math.floor(face.fontWeight)));
+  }
   const fingerprintWeight = face && face.fingerprint ? face.fingerprint.weightClass : null;
   if (typeof fingerprintWeight === 'number' && Number.isFinite(fingerprintWeight) && fingerprintWeight > 0) {
     return Math.min(1000, Math.max(1, Math.floor(fingerprintWeight)));
@@ -522,6 +525,9 @@ function resolveFaceWeight(face, specWeight) {
 }
 
 function resolveFaceStyle(face) {
+  if (face && typeof face.fontStyle === 'string' && face.fontStyle !== '') {
+    return normalizeRequestedStyle(face.fontStyle);
+  }
   if (face && face.fingerprint && face.fingerprint.isItalic === true) return 'italic';
   const fsSelection = face && face.fingerprint ? face.fingerprint.fsSelection : null;
   if (typeof fsSelection === 'number') {
@@ -2439,10 +2445,14 @@ export class FontMetricsAuthority {
     const targetFace = targetChain.find((face) => face && !face.retired) || null;
 
     if (targetFace) {
-      const candidates = this._facesOfFamily(targetFace).flatMap((face) => this._bindingsByFontKeyId.get(face.fontKeyId) || []);
-      const match = this._pickMatchingBinding(candidates, spec, opts, undefined, null, true);
+      const familyFaces = this._facesOfFamily(targetFace);
+      const candidates = familyFaces.flatMap((face) => this._bindingsByFontKeyId.get(face.fontKeyId) || []);
+      const rankedFace = this._selectFaceForRequest(familyFaces, spec, fallbackWeight);
+      const matchPool = rankedFace ? candidates.filter((b) => b.face === rankedFace) : candidates;
+      const match = this._pickMatchingBinding(matchPool, spec, opts, undefined, null, true);
       if (match) return { binding: match };
-      const derived = this._tryDeriveBinding({ ...spec, fontKeyId: targetFace.fontKeyId }, targetFace);
+      const deriveFace = rankedFace || targetFace;
+      const derived = this._tryDeriveBinding({ ...spec, fontKeyId: deriveFace.fontKeyId }, deriveFace);
       if (derived) return { binding: derived };
       const hardErr = this._explainRequestMismatch(candidates, spec, opts);
       return { error: hardErr };
@@ -2486,13 +2496,21 @@ export class FontMetricsAuthority {
       return { error: { reasonCode: REJECT_REASONS.FONT_NOT_BOUND } };
     }
 
-    const match = this._pickMatchingBinding(pool, spec, opts, undefined, null, true);
+    const rankedPoolFace = this._selectFaceForRequest(
+      Array.from(this._faces.values()).filter((face) => face && !face.retired),
+      spec,
+      fallbackWeight,
+    );
+    const matchPool = rankedPoolFace ? pool.filter((b) => b.face === rankedPoolFace) : pool;
+    const match = this._pickMatchingBinding(matchPool, spec, opts, undefined, null, true);
     if (match) {
       if (!opts.keepActive && opts.makeActive === true) this._activeBinding = match;
       return { binding: match };
     }
 
-    const derived = this._tryDeriveBinding(spec, this._activeFace);
+    const derived = rankedPoolFace
+      ? this._tryDeriveBinding({ ...spec, fontKeyId: rankedPoolFace.fontKeyId }, rankedPoolFace)
+      : this._tryDeriveBinding(spec, this._activeFace);
     if (derived) return { binding: derived };
     return { error: this._explainRequestMismatch(pool, spec, opts) };
   }
@@ -2682,6 +2700,29 @@ export class FontMetricsAuthority {
     return out;
   }
 
+  _selectFaceForRequest(faces, spec, fallbackWeight, parsedFace = null) {
+    const hasWeight = spec.fontWeight !== undefined && spec.fontWeight !== null;
+    const hasStyle = spec.fontStyle !== undefined && spec.fontStyle !== null;
+    if (!hasWeight && !hasStyle) return null;
+    const parsed = parsedFace || parseRequestFaceIndex(spec.faceIndex);
+    if (!parsed.ok) return null;
+    const reqFaceDigest = this._requestFaceDigest(spec);
+    const eligible = (faces || []).filter((face) => {
+      if (!face || face.retired) return false;
+      if (parsed.value !== undefined && parsed.value !== Number(face.faceIndex)) return false;
+      if (spec.fontHash !== undefined && spec.fontHash !== null && !hashValuesEqual(spec.fontHash, face.fontHash)) return false;
+      if (reqFaceDigest !== null) {
+        const digest = face.fontFaceDigest || (face.fingerprint && face.fingerprint.digest) || null;
+        if (!digest || !this._requestDigestMatches(spec, digest)) return false;
+      }
+      return true;
+    });
+    if (eligible.length === 0) return null;
+    const wantedWeight = hasWeight ? normalizeRequestedWeight(spec.fontWeight, fallbackWeight) : 400;
+    const wantedStyle = normalizeRequestedStyle(spec.fontStyle);
+    return this._selectFaceByWeightStyle(eligible, wantedWeight, wantedStyle);
+  }
+
   _selectFaceByWeightStyle(faces, targetWeight, targetStyle) {
     const live = (faces || []).filter((face) => face && !face.retired);
     if (live.length === 0) return null;
@@ -2709,9 +2750,11 @@ export class FontMetricsAuthority {
     const familyFaces = targetFace ? this._facesOfFamily(targetFace) : [];
     const fallbackFace = this._activeFace && !this._activeFace.retired ? this._activeFace : null;
     const fallbackWeight = fallbackFace ? resolveFaceWeight(fallbackFace) : 400;
-    const wantedWeight = spec.fontWeight !== undefined
+    const hasWeightRequest = spec.fontWeight !== undefined && spec.fontWeight !== null;
+    const hasStyleRequest = spec.fontStyle !== undefined && spec.fontStyle !== null;
+    const wantedWeight = hasWeightRequest
       ? normalizeRequestedWeight(spec.fontWeight, fallbackWeight)
-      : null;
+      : (hasStyleRequest ? 400 : null);
     const wantedStyle = normalizeRequestedStyle(spec.fontStyle);
     const eligible = [];
     for (const b of candidates) {
