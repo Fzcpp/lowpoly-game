@@ -336,7 +336,10 @@
  *   aPosSize=[x,y,w,h] | aMatLoc1=[a,b,c,d] aMatLoc2=[tx,ty,originX,originY] | aRadius=[tl,tr,br,bl]
  *   aColor=non-premultiplied RGBA 0..1 | aParams=[kind, texOrAtlasPage, auxHandle, flags]
  *   aExtra=[slot0, slot1, slot2, slot3]:
- *     BOX / border: [borderWidth, 0, 0, 0];
+ *     BOX / border: [borderWidth, borderPattern, 0, 0] (M1391: borderPattern 0 solid,
+ *       2 dashed, 3 dotted in aExtra[EXTRA_SLOTS.borderPattern]; dashed/dotted border
+ *       items carry `borderStyle` + an explicit `aExtra` quad so batch.mjs repack keeps
+ *       the slot; solid/none borders stay [borderWidth, 0, 0, 0]);
  *     BOX + OUTER_SHADOW / INSET_SHADOW flag: [blur, spread, offsetX, offsetY] on the unexpanded element rect;
  *     LINEAR_GRAD: [angleDeg, stopBase, stopCount, borderWidth];
  *     RADIAL_GRAD: [rx, ry, centerX, centerY] with aUVRect=[stopBase, stopCount, 0, 0];
@@ -7485,6 +7488,15 @@ export function buildRenderPlan(input = {}) {
     }
   }
 
+  // M1391: pattern code carried for non-solid visible borders (matches the shader's
+  // BORDER_PATTERN / EXTRA_SLOTS.borderPattern contract in air-render/shaders.mjs).
+  // `style.borderStyle` is the normalized BORDER_STYLE enum (solid=1, dashed=2, dotted=3);
+  // solid/none yield 0 so legacy item shapes and packed slots stay byte-identical.
+  function borderPatternCode(raw) {
+    if (raw === BORDER_STYLE.DASHED || raw === BORDER_STYLE.DOTTED) return raw;
+    return 0;
+  }
+
   // M1069: attach `borderWidths: [top, right, bottom, left]` only when a box-family item
   // has a visible border whose four side widths are not all equal (and at least one side
   // is positive). Uniform widths, zero borders, invisible border color, and non-box kinds
@@ -7650,6 +7662,15 @@ export function buildRenderPlan(input = {}) {
       && Array.isArray(item.borderColor) && item.borderColor[3] > 0) {
       const perSide = nonUniformBorderWidths4(fields.borderWidths);
       if (perSide) item.borderWidths = perSide;
+    }
+    // M1391: non-solid visible borders carry their pattern (`borderStyle` + explicit `aExtra`
+    // [borderWidth, borderPattern, 0, 0]) through the packed instance to the shader. Only the
+    // dashed/dotted branches attach these fields; solid borders omit both (byte-identical).
+    // The explicit `aExtra` quad is what air-render/batch.mjs `createInstanceFields` keeps
+    // verbatim through renderer repack (its generic BOX `extra` path resets to [bw, 0, 0, 0]).
+    if (fields.borderStyle === BORDER_STYLE.DASHED || fields.borderStyle === BORDER_STYLE.DOTTED) {
+      item.borderStyle = fields.borderStyle;
+      item.aExtra = [item.borderWidth, fields.borderStyle, 0, 0];
     }
     const index = items.length;
     items.push(item);
@@ -8307,6 +8328,7 @@ export function buildRenderPlan(input = {}) {
     for (const shadow of outerShadows) emitShadow(shadow);
 
     const borderVisible = style.borderWidth > 0 && style.borderStyle !== BORDER_STYLE.NONE && style.borderColor[3] > 0;
+    const borderPattern = borderVisible ? borderPatternCode(style.borderStyle) : 0;
     const bgColor = style.bgColor;
     const bgVisible = bgColor[3] > 0;
 
@@ -8613,6 +8635,7 @@ export function buildRenderPlan(input = {}) {
         borderColor,
         borderWidth,
         borderWidths: style.borderWidths,
+        borderStyle: borderPattern,
         matrix: localMatrix,
         clipRect: clipScreen,
         textureRef: null,
@@ -8647,6 +8670,7 @@ export function buildRenderPlan(input = {}) {
         borderColor,
         borderWidth: style.borderWidth,
         borderWidths: style.borderWidths,
+        borderStyle: borderPattern,
         matrix: localMatrix,
         clipRect: clipScreen,
         textureRef: null,
@@ -9587,6 +9611,20 @@ export function renderPlanItemToInstanceFields(item) {
   let flags = exactInt(item.flags, 0);
   let packedExtra = extra;
   let packedBorderColor = borderColor;
+  // M1391: BOX border pattern lives in aExtra[EXTRA_SLOTS.borderPattern] = aExtra[1], read by
+  // MAIN_FRAGMENT_SHADER as vExtra.y (int(vExtra.y + 0.5) = borderPattern). Emitted dashed/
+  // dotted border items carry the explicit `aExtra` quad; manually built items with only
+  // `borderStyle` derive the same slot so the two paths never drift.
+  if (kind === RENDER_KIND.BOX || kind === 0) {
+    if (Array.isArray(item.aExtra) && item.aExtra.length >= 4) {
+      packedExtra = [0, 1, 2, 3].map((i) => finiteOr(Number(item.aExtra[i]), 0));
+    } else {
+      const pattern = enumFrom(item.borderStyle, BORDER_STYLE_BY_NAME, 0);
+      if (pattern === BORDER_STYLE.DASHED || pattern === BORDER_STYLE.DOTTED) {
+        packedExtra = [extra[0], pattern, extra[2], extra[3]];
+      }
+    }
+  }
   // M625: GLYPH text-stroke encodes exactly like air-render batch.mjs (flag bit 6,
   // aExtra [width, sdfRadiusPx=1.5, 0, 0], stroke color in aBorderColor). Items without
   // a valid stroke keep their historical flags/extra/borderColor byte-identically.
