@@ -353,6 +353,53 @@ test('directory elementStride * elementCount mismatch is rejected at open when s
   assert.equal(relaxedOpened.section(0).elementCount, 4);
   assert.deepEqual(Array.from(relaxedOpened.viewU8(0)), Array.from(payload));
   assert.throws(() => openContainer(relaxed, { allowInconsistentStrideCount: false }), /does not match byteLength 16/i);
+
+  // P2-1 (M1383): the open-side guard must not pre-empt deeper fixed-stride
+  // layers. Those layers own the *expected* stride for their section type
+  // (SEC_STRINGS must be 0, LK2 dir/slots must be 16, template layouts must
+  // match SECTION_LAYOUTS); a generic container cannot know them, so each
+  // such layer must be able to open with validateStrideCount:false and then
+  // surface its own rejection. The guard is generic-only: it checks
+  // elementCount * elementStride == byteLength for the *declared* stride,
+  // never against a type-specific expected stride. validateStrideCount is
+  // a strict-false opt-out exactly like the build-side precedent, and the
+  // default stays fail-closed.
+  const relaxed2 = openContainer(relaxed, { validateStrideCount: false });
+  assert.equal(relaxed2.section(0).elementStride, 6);
+  assert.deepEqual(Array.from(relaxed2.viewU8(0)), Array.from(payload));
+  assert.throws(() => openContainer(relaxed, { validateStrideCount: true }), /does not match byteLength 16/i);
+  assert.throws(() => openContainer(relaxed, { validateStrideCount: 0 }), /does not match byteLength 16/i);
+  assert.throws(() => openContainer(relaxed, { validateStrideCount: null }), /does not match byteLength 16/i);
+
+  // SPEC §8.7.3 layering, exercised at the boundary this module owns: a
+  // SEC_STRINGS-shaped section (stride 2, count 1, 22-byte body) is not a
+  // generic-container error once the caller defers stride validation --
+  // the deeper pool reader is the layer that must reject it with
+  // "elementStride must be 0". Equally, a LK2_FRAME_DIR-shaped section
+  // (declared stride 32 on a 16-byte body, or stride 16 on a truncated
+  // 12-byte body) defers to decodeLk2Sections, which owns the
+  // "SEC_LK2_FRAME_DIR stride ... != 16" / "byteLength 12 != elementCount * 16"
+  // messages. Here we only pin that the container opens in defer mode and
+  // still rejects by default; the deeper messages are pinned by their own
+  // suites once they thread validateStrideCount:false.
+  const poolBad = buildContainer({
+    allowInconsistentStrideCount: true,
+    sections: [{ sectionType: 2, elementStride: 2, elementCount: 1, bytes: patternBytes(22, 3) }],
+  });
+  assert.throws(() => openContainer(poolBad), /does not match byteLength 22/i);
+  assert.equal(openContainer(poolBad, { validateStrideCount: false }).section(0).elementStride, 2);
+  const lk2Bad = buildContainer({
+    allowInconsistentStrideCount: true,
+    sections: [{ sectionType: 0x0012, elementStride: 32, elementCount: 1, bytes: patternBytes(16, 4) }],
+  });
+  assert.throws(() => openContainer(lk2Bad), /does not match byteLength 16/i);
+  assert.equal(openContainer(lk2Bad, { validateStrideCount: false }).section(0).elementStride, 32);
+  const lk2Short = buildContainer({
+    allowInconsistentStrideCount: true,
+    sections: [{ sectionType: 0x0012, elementStride: 16, elementCount: 1, bytes: patternBytes(12, 5) }],
+  });
+  assert.throws(() => openContainer(lk2Short), /does not match byteLength 12/i);
+  assert.equal(openContainer(lk2Short, { validateStrideCount: false }).section(0).byteLength, 12);
 });
 
 test('section counts at the headerSize u16 ceiling build and open; beyond it they are rejected', () => {
