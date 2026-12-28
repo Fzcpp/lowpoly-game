@@ -338,3 +338,41 @@ test('SVG <body>/<head> lookalikes and <template> content are not treated as doc
   assert.equal(tpl.querySelector('#tp')?.textContent, 'x');
   assertParentLinks(tplDoc.documentElement, tplDoc);
 });
+
+test('thousands-deep wrapper nesting unwraps without call-stack overflow (iterative collect)', { timeout: 120000 }, () => {
+  const depth = 10000;
+  const doc = buildDocumentFromHtml(
+    '<body class="outer" data-d="1">'
+      + '<body>'.repeat(depth - 2)
+      + '<body class="inner" id="inner-body"><p id="deep">d</p>'
+      + '</body>'.repeat(depth),
+  );
+  assert.equal(doc.querySelectorAll('body').length, 1);
+  assert.equal(doc.querySelectorAll('head').length, 1);
+  assert.equal(doc.querySelectorAll('html').length, 1);
+  assert.equal(doc.body.getAttribute('class'), 'outer', 'first-wins through the whole nest');
+  assert.equal(doc.body.getAttribute('data-d'), '1');
+  assert.equal(doc.body.id, 'inner-body', 'deepest wrapper attrs still merge');
+  assert.equal(doc.getElementById('deep').textContent, 'd');
+  assert.equal(doc.getElementById('deep').parentNode, doc.body);
+  assertParentLinks(doc.documentElement, doc);
+});
+
+test('mixed wrapper nesting: encounter-order sinks and first-wins attrs hold at depth', () => {
+  const doc = buildDocumentFromHtml(
+    '<html lang="outer"><body class="b1"><head data-h="h1"><title>T</title></head>'
+      + '<p id="a">a</p><html data-mid="m"><body class="b2" id="b2"><p id="b">b</p>'
+      + '<head><meta name="m2" content="2"></head></body></html>'
+      + '<p id="c">c</p></body></html>',
+  );
+  assert.equal(doc.documentElement.getAttribute('lang'), 'outer');
+  assert.equal(doc.documentElement.getAttribute('data-mid'), 'm');
+  assert.equal(doc.body.getAttribute('class'), 'b1', 'outer body wins over nested body');
+  assert.equal(doc.body.id, 'b2', 'missing attrs merge from nested body');
+  assert.equal(doc.head.getAttribute('data-h'), 'h1');
+  assert.deepEqual(kinds(doc.head), ['TITLE', 'META']);
+  assert.deepEqual(doc.body.childNodes.map((n) => n.id), ['a', 'b', 'c']);
+  assert.equal(doc.querySelectorAll('body').length, 1);
+  assert.equal(doc.querySelectorAll('head').length, 1);
+  assertParentLinks(doc.documentElement, doc);
+});
