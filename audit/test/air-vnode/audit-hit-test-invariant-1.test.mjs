@@ -201,3 +201,48 @@ test('readViewportSize skips a throwing _viewport getter', () => {
   doc.viewport = { width: 800, height: 600 };
   assert.deepEqual(readViewportSize(doc), { width: 800, height: 600 });
 });
+
+// ---------- round-1 review regressions: breadth cap + cross-context sharing ----------
+
+test('flat sibling list beyond 256 children is fully hit (no breadth cap)', () => {
+  const root = el('root', null);
+  const count = 300;
+  const kids = [];
+  for (let i = 0; i < count; i += 1) kids.push(el('k' + i, BOX));
+  root.childNodes = kids;
+  const hits = names(collectHitElementsAtPoint(docOf(root), 10, 10));
+  assert.equal(hits.length, count);
+  const expected = [];
+  for (let i = count - 1; i >= 0; i -= 1) expected.push('k' + i);
+  assert.deepEqual(hits, expected);
+});
+
+function sharedTree(noneFirst) {
+  const root = el('root', null);
+  const noneParent = el('noneParent', null, { style: { pointerEvents: 'none' } });
+  const autoParent = el('autoParent', null);
+  const shared = el('shared', BOX);
+  noneParent.childNodes = [shared];
+  autoParent.childNodes = [shared];
+  root.childNodes = noneFirst ? [noneParent, autoParent] : [autoParent, noneParent];
+  return root;
+}
+
+test('shared node under none-parent first still hits via auto-parent', () => {
+  assert.deepEqual(names(collectHitElementsAtPoint(docOf(sharedTree(true)), 10, 10)), ['shared']);
+});
+
+test('shared node under auto-parent first still hits via auto-parent', () => {
+  assert.deepEqual(names(collectHitElementsAtPoint(docOf(sharedTree(false)), 10, 10)), ['shared']);
+});
+
+test('shared node under hidden-visibility parent first still hits via visible parent', () => {
+  const root = el('root', null);
+  const hiddenParent = el('hiddenParent', null, { style: { visibility: 'hidden' } });
+  const autoParent = el('autoParent', null);
+  const shared = el('shared', BOX);
+  hiddenParent.childNodes = [shared];
+  autoParent.childNodes = [shared];
+  root.childNodes = [hiddenParent, autoParent];
+  assert.deepEqual(names(collectHitElementsAtPoint(docOf(root), 10, 10)), ['shared']);
+});

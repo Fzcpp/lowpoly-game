@@ -6,9 +6,11 @@
  * （优先）或行内 `style` 读取；宿主在 boot 时挂上的布局提供者同样生效。
  * 本文件不访问任何宿主全局标识符，全部读取失败按「无盒/无样式」隔离，
  * 绝不抛错穿透（敌对 getter、抛错 provider、病态矩形均按未命中处理）；
- * 遍历先对每节点 `childNodes` 做长度封顶快照，环/共享子树每轮只访问一次，
- * 超过 MAX_CHAIN_DEPTH（256）的深链在该深度停止下行（防御性上限，真实 UI
- * 嵌套远小于此；不会把上限内的正常命中改成未命中）。
+ * 遍历先对每节点 `childNodes` 做全长快照（兄弟广度不封顶：长列表的
+ * 第 257 个之后仍是正常命中），环靠祖先链集合（onPath）断环，同一节点经
+ * 不同父上下文出现时逐上下文重新判定（继承语义要求如此），最终命中按
+ * 元素去重；超过 MAX_CHAIN_DEPTH（256）的深链在该深度停止下行（防御性
+ * 上限，真实 UI 嵌套远小于此；不会把上限内的正常命中改成未命中）。
  *
  * 语义与 air-input 的 hitTestDocument 对齐（同一套层叠键、裁剪与变换口径，
  * 使文档命中查询与桥的真实点击命中一致）：
@@ -988,7 +990,7 @@ export function collectHitElementsAtPoint(doc, x, y) {
 
     const state = {
       visited: 0, order: 0, candidates: [],
-      seenNodes: new Set(), onPath: new Set(),
+      onPath: new Set(),
     };
 
     function pointInBoxes(boxes, transform) {
@@ -1008,12 +1010,13 @@ export function collectHitElementsAtPoint(doc, x, y) {
       try { children = node.childNodes; } catch { return; }
       if (!Array.isArray(children)) return;
       // 快照：遍历期间的 mutation（自适应布局回写/敌对 getter）不得改变本轮
-      // 已开始的子节点迭代；快照长度独立封顶（深链敌人不能借此绕过深度上限）。
+      // 已开始的子节点迭代。兄弟广度不设深度式封顶——第 257 个之后的兄弟
+      // 同样是合法命中；总量由 MAX_VISITED 预算兜底。
       let snapshot;
       try {
         const len = children.length;
         if (typeof len !== 'number' || !Number.isFinite(len) || len < 0) return;
-        const n = Math.min(Math.floor(len), MAX_CHAIN_DEPTH);
+        const n = Math.floor(len);
         if (n === 0) return;
         snapshot = new Array(n);
         let count = 0;
@@ -1061,10 +1064,11 @@ export function collectHitElementsAtPoint(doc, x, y) {
       if (depth > MAX_DEPTH || depth > MAX_CHAIN_DEPTH) return;
       state.visited += 1;
       if (state.visited > MAX_VISITED) return;
-      // 环/共享防护：节点同一轮只访问一次——自引用或共享子树既不重复命中，
-      // 也不靠 MAX_VISITED 预算空转（防御性终止，非语义必需）。
-      if (state.onPath.has(node) || state.seenNodes.has(node)) return;
-      state.seenNodes.add(node);
+      // 环防护仅用 onPath（祖先链）：自引用/互引在回到祖先时断环，不靠
+      // MAX_VISITED 预算空转。共享节点（同一节点挂在多个父下）必须按每个
+      // 父上下文重新判定——全局去重会把 auto 父下的合法命中被先访的
+      // none/hidden/clip 父上下文吞掉；重复候选在最终收集时按元素去重。
+      if (state.onPath.has(node)) return;
       state.onPath.add(node);
       try {
         visitNode(node, ctx, depth, nodeTypeOf(node));
