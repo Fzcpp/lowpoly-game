@@ -1506,6 +1506,29 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
   // object axes resolve against the instance rect (left/right/center horizontally,
   // top/bottom/center vertically), matching air-input resolveTransformOrigin.
   // Array origins keep the historical `[ox, oy]` px behavior byte-identically.
+  // M1392: CSS string origins (`'0 50%'`, `'left'`, `'bottom center'`,
+  // `'center 80%'`, ...) and token array origins (`['0%', '50%']`,
+  // `['left', 'center']`) resolved to (0, 0) here, so a left-anchored
+  // `scaleX` bar (`.combo-bar i`, `transform-origin: 0 50%`) pivoted about
+  // the box top-left instead of its left edge, and the CSS-default center
+  // pivot (`50% 50%`, emitted by the resolver whenever a transform is
+  // present) collapsed to the corner too. Strings split into 1-2 position
+  // tokens (a third z token is ignored, mirroring air-input
+  // `resolveTransformOrigin`); a lone top/bottom keyword names the y axis
+  // with x centered, any other lone token names x with y centered; two
+  // tokens whose first is a vertical keyword (or whose second is a
+  // horizontal keyword) swap axes, so `'bottom center'` is (50%, 100%)
+  // and `'top left'` is (0%, 0%). Array elements now resolve through the
+  // same per-axis token reader (numbers verbatim, so numeric `[ox, oy]`
+  // stays byte-identical; an unresolvable element falls back to that
+  // axis's `originX`/`originY` pick, exactly like the object branch).
+  // A partial `{x}` / `{y}` object keeps its given axis resolved and the
+  // missing axis at the CSS-default box center (air-input /
+  // render-plan `normalizeTransformOriginRecord` parity) instead of the
+  // legacy (0, 0) fallback; wholly invalid axes keep the legacy
+  // `originX`/`originY` picks. No-origin specs stay (0, 0): the shader
+  // pivot is then the box top-left, the historical byte identity every
+  // origin-free instance relies on.
   const originTokenPx = (tok, axis) => {
     if (typeof tok === 'number') return Number.isFinite(tok) ? tok : null;
     if (typeof tok !== 'string') return null;
@@ -1525,16 +1548,75 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
     if (!Number.isFinite(v)) return null;
     return (!m[2] || m[2] === 'px') ? v : (v * base) / 100;
   };
+  const originTokens = (value) => {
+    let xTok;
+    let yTok;
+    try {
+      if (typeof value === 'string') {
+        const tokens = value.trim().split(/[\s,]+/).filter((t) => t !== '');
+        if (tokens.length === 0) return null;
+        if (tokens.length === 1) {
+          const low = tokens[0].toLowerCase();
+          if (low === 'top' || low === 'bottom') {
+            xTok = 'center';
+            yTok = tokens[0];
+          } else {
+            xTok = tokens[0];
+            yTok = 'center';
+          }
+        } else {
+          const first = tokens[0].toLowerCase();
+          const second = tokens[1].toLowerCase();
+          const isH = (t) => t === 'left' || t === 'right';
+          const isV = (t) => t === 'top' || t === 'bottom';
+          if ((isV(first) && !isV(second)) || (isH(second) && !isH(first))) {
+            xTok = tokens[1];
+            yTok = tokens[0];
+          } else {
+            xTok = tokens[0];
+            yTok = tokens[1];
+          }
+        }
+      } else if (value && typeof value === 'object' && value.length >= 1) {
+        xTok = value[0];
+        yTok = value.length > 1 ? value[1] : undefined;
+        if (yTok === undefined && typeof xTok === 'string' && xTok.trim() !== '') {
+          const low = xTok.trim().toLowerCase();
+          if (low === 'top' || low === 'bottom') {
+            yTok = xTok;
+            xTok = 'center';
+          } else {
+            yTok = 'center';
+          }
+        }
+      }
+    } catch (_e) {
+      return null;
+    }
+    if (xTok === undefined && yTok === undefined) return null;
+    return { xTok, yTok };
+  };
+  const originCenterPx = (axis) => (axis === 'x' ? posSize[2] * 0.5 : posSize[3] * 0.5);
   let ox;
   let oy;
-  if (origin && typeof origin === 'object' && origin.length >= 2) {
-    ox = finiteOr(origin[0], 0);
-    oy = finiteOr(origin[1], 0);
+  const originPair = originTokens(origin);
+  if (originPair) {
+    const oxTok = originTokenPx(originPair.xTok, 'x');
+    const oyTok = originTokenPx(originPair.yTok, 'y');
+    ox = oxTok === null ? finiteOr(pick('originX'), 0) : oxTok;
+    oy = oyTok === null ? finiteOr(pick('originY'), 0) : oyTok;
   } else if (origin && typeof origin === 'object' && !Array.isArray(origin) && !ArrayBuffer.isView(origin)) {
+    const hasX = origin.x !== undefined;
+    const hasY = origin.y !== undefined;
     const oxObj = originTokenPx(origin.x, 'x');
     const oyObj = originTokenPx(origin.y, 'y');
-    ox = oxObj === null ? finiteOr(pick('originX'), 0) : oxObj;
-    oy = oyObj === null ? finiteOr(pick('originY'), 0) : oyObj;
+    if (!hasX && !hasY) {
+      ox = finiteOr(pick('originX'), 0);
+      oy = finiteOr(pick('originY'), 0);
+    } else {
+      ox = oxObj === null ? (hasX ? finiteOr(pick('originX'), 0) : originCenterPx('x')) : oxObj;
+      oy = oyObj === null ? (hasY ? finiteOr(pick('originY'), 0) : originCenterPx('y')) : oyObj;
+    }
   } else {
     ox = finiteOr(pick('originX'), 0);
     oy = finiteOr(pick('originY'), 0);
