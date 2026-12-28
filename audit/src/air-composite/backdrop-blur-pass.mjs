@@ -20,12 +20,19 @@
  *      its half-resolution kernel, so the effective sigma is exactly N *
  *      blurScale — see `resolveBackdropBlurUnits`);
  *   3. composites (`rounded-mask-composite-back`) back over `region` on the target framebuffer
- *      using the item's supported coverage mask (per-corner `radius` scaled and clamped to half
- *      the region size for rounded-rect; polygon / inset / circle / ellipse geometry from the
- *      item's `mask` / `resolvedClipPath` / polygon `clipPath` at the same scale, see
- *      `normalizeBackdropMask` in `blur.mjs`; all anti-aliased in
- *      `BACKDROP_COMPOSITE_FRAGMENT`) and `u_opacity = opacity`
- *      with premultiplied `(ONE, ONE_MINUS_SRC_ALPHA)` blending.
+ *      using the item's supported coverage mask: rounded-rect per-corner `radius` scaled and
+ *      clamped against the element's own scaled bounds (`shapeRect`), never the clipped
+ *      region, and evaluated by the exact per-corner elliptical rounded-box SDF
+ *      (`u_shapeRect`/`u_radius`/`u_radiusY`); elliptical radii are accepted as per-corner
+ *      `[rx, ry]` / `{ rx, ry }` pairs or `{ radii, verticalRadii }` quads (rx normalized
+ *      against width, ry against height). `clipRect`/viewport clipping stays in the composite
+ *      region (`u_rect` discard + quad), so clipped rounded elements keep their true corners
+ *      instead of bleeding blurred backdrop outside the outline (M1489). Polygon / inset /
+ *      circle / ellipse geometry comes from the item's `mask` / `resolvedClipPath` / polygon
+ *      `clipPath` at the same scale (see `normalizeBackdropMask` in `blur.mjs`; inset round
+ *      corners use the same per-corner elliptical SDF); all anti-aliased in
+ *      `BACKDROP_COMPOSITE_FRAGMENT`, with `u_opacity = opacity` and premultiplied
+ *      `(ONE, ONE_MINUS_SRC_ALPHA)` blending.
  *   Premultiplied-alpha contract (M1263): the snapshot (live canvas copy or the
  *   pre-draw `snapshot()` texture handed back as `sourceTexture`) holds STRAIGHT
  *   (unpremultiplied) RGBA. Items with `blur > 0` convert each texel to
@@ -472,58 +479,159 @@ function rectScale(rect, sx, sy) {
   return [rect[0] * sx, rect[1] * sy, rect[2] * sx, rect[3] * sy];
 }
 
+function finiteScaledRadius(raw, label, scale, detail) {
+  const n = Number(raw);
+  if (!Number.isFinite(n)) {
+    throw createBackdropBlurPassError(
+      BACKDROP_BLUR_ERROR_CODES.INVALID_ITEM,
+      `${label} must be finite, got ${String(raw)}`,
+      detail,
+      undefined,
+      RangeError,
+    );
+  }
+  return Math.max(0, n) * scale;
+}
+
+function isRadiusPair(value) {
+  if (Array.isArray(value) || ArrayBuffer.isView(value)) return value.length === 2;
+  if (value && typeof value === 'object') {
+    const hasX = (value.rx !== undefined && value.rx !== null) || (value.x !== undefined && value.x !== null);
+    const hasY = (value.ry !== undefined && value.ry !== null) || (value.y !== undefined && value.y !== null);
+    return hasX && hasY;
+  }
+  return false;
+}
+
+function readRadiusPair(value, label, scale, detail) {
+  if (Array.isArray(value) || ArrayBuffer.isView(value)) {
+    return [
+      finiteScaledRadius(value[0], `${label}[0]`, scale, detail),
+      finiteScaledRadius(value[1], `${label}[1]`, scale, detail),
+    ];
+  }
+  const rawX = value.rx !== undefined && value.rx !== null ? value.rx : value.x;
+  const rawY = value.ry !== undefined && value.ry !== null ? value.ry : value.y;
+  return [
+    finiteScaledRadius(rawX, `${label}.rx`, scale, detail),
+    finiteScaledRadius(rawY, `${label}.ry`, scale, detail),
+  ];
+}
+
+function expandRadiusPairs(pairs) {
+  if (pairs.length === 1) return [pairs[0], pairs[0], pairs[0], pairs[0]];
+  if (pairs.length === 2) return [pairs[0], pairs[1], pairs[0], pairs[1]];
+  if (pairs.length === 3) return [pairs[0], pairs[1], pairs[2], pairs[1]];
+  return pairs.slice(0, 4);
+}
+
+// Resolve an item's corner radii into horizontal + vertical quads (page px,
+// already scaled by `scale`). Accepted forms:
+//   - number / numeric string               -> circular uniform radius
+//   - array of 1..4 numbers                 -> circular per-corner radii
+//   - array of 1..4 [rx, ry] / {rx, ry} pairs -> elliptical per-corner radii
+//   - { topLeft, topRight, bottomRight, bottomLeft } (aliases tl/tr/br/bl)
+//     with scalar corners or [rx, ry] / { rx, ry } pairs
+//   - { radii | horizontal, verticalRadii | vertical } quads (M769 round shape)
+// Circular radii keep normalizeRadii's min(width, height)/2 clamp. Elliptical
+// pairs normalize `rx` against width (<= width/2) and `ry` against height
+// (<= height/2), mirroring the inset round rules in normalizeBackdropMask
+// (percentages are resolved to px by the caller: horizontal % of width,
+// vertical % of height). Both quads are returned; circular inputs mirror the
+// horizontal quad into verticalRadii.
 function parseRadii(rawRadius, width, height, scale) {
-  if (rawRadius === undefined || rawRadius === null) return [0, 0, 0, 0];
+  const circular = (scaledList) => {
+    const radii = normalizeRadii(scaledList, width, height);
+    return { radii, verticalRadii: radii.slice() };
+  };
+  const elliptical = (pairs) => {
+    const expanded = expandRadiusPairs(pairs);
+    return {
+      radii: normalizeRadii(expanded.map((pair) => pair[0]), width, width),
+      verticalRadii: normalizeRadii(expanded.map((pair) => pair[1]), height, height),
+    };
+  };
+  if (rawRadius === undefined || rawRadius === null) {
+    const zero = [0, 0, 0, 0];
+    return { radii: zero, verticalRadii: zero.slice() };
+  }
   const value = rawRadius;
   if (typeof value === 'string' || typeof value === 'number') {
-    const n = Number(value);
-    if (!Number.isFinite(n)) {
-      throw createBackdropBlurPassError(
-        BACKDROP_BLUR_ERROR_CODES.INVALID_ITEM,
-        `radius must be finite, got ${String(rawRadius)}`,
-        { radius: rawRadius },
-        undefined,
-        RangeError,
-      );
-    }
-    return normalizeRadii(Math.max(0, n) * scale, width, height);
+    return circular([finiteScaledRadius(value, 'radius', scale, { radius: rawRadius })]);
   }
   if (Array.isArray(value) || ArrayBuffer.isView(value)) {
     if (value.length >= 1 && value.length <= 4) {
-      const list = Array.from(value, (entry, i) => {
-        const n = Number(entry);
-        if (!Number.isFinite(n)) {
+      const entries = Array.from(value);
+      const pairLike = entries.some((entry) => Array.isArray(entry) || ArrayBuffer.isView(entry)
+        || (entry !== null && typeof entry === 'object'));
+      if (pairLike) {
+        if (!entries.every((entry) => isRadiusPair(entry))) {
           throw createBackdropBlurPassError(
             BACKDROP_BLUR_ERROR_CODES.INVALID_ITEM,
-            `radius[${i}] must be finite, got ${String(entry)}`,
-            { radius: Array.from(value) },
+            'radius pair entries must be [rx, ry] or { rx, ry } with 2 finite entries',
+            { radius: entries },
             undefined,
-            RangeError,
+            TypeError,
           );
         }
-        return Math.max(0, n) * scale;
-      });
-      return normalizeRadii(list, width, height);
+        const pairs = entries.map((entry, i) => readRadiusPair(entry, `radius[${i}]`, scale, { radius: entries }));
+        return elliptical(pairs);
+      }
+      const list = entries.map((entry, i) => finiteScaledRadius(entry, `radius[${i}]`, scale, { radius: entries }));
+      return circular(list);
     }
-  }
-  if (typeof value === 'object') {
+  } else if (typeof value === 'object') {
     const keys = ['topLeft', 'topRight', 'bottomRight', 'bottomLeft'];
     const aliases = ['tl', 'tr', 'br', 'bl'];
-    const scaled = keys.map((key, i) => {
-      const rawVal = value[key] !== undefined ? value[key] : value[aliases[i]];
-      const n = Number(rawVal);
-      if (!Number.isFinite(n)) {
-        throw createBackdropBlurPassError(
-          BACKDROP_BLUR_ERROR_CODES.INVALID_ITEM,
-          `radius.${key} must be finite, got ${String(rawVal)}`,
-          { radius: rawRadius },
-          undefined,
-          RangeError,
-        );
+    const cornerEntries = keys.map((key, i) => (value[key] !== undefined ? value[key] : value[aliases[i]]));
+    const hasCorner = cornerEntries.some((entry) => entry !== undefined && entry !== null);
+    const rawHorizontal = value.radii !== undefined && value.radii !== null ? value.radii : value.horizontal;
+    const rawVertical = value.verticalRadii !== undefined && value.verticalRadii !== null
+      ? value.verticalRadii
+      : value.vertical;
+    if (!hasCorner && (rawHorizontal !== undefined && rawHorizontal !== null || rawVertical !== undefined && rawVertical !== null)) {
+      const quad = (raw, label) => {
+        if (Array.isArray(raw) || ArrayBuffer.isView(raw)) {
+          if (raw.length < 1 || raw.length > 4) {
+            throw createBackdropBlurPassError(
+              BACKDROP_BLUR_ERROR_CODES.INVALID_ITEM,
+              `${label} must have 1..4 entries`,
+              { radius: rawRadius },
+              undefined,
+              RangeError,
+            );
+          }
+          return expandRadiusPairs(Array.from(raw, (entry, i) => finiteScaledRadius(entry, `${label}[${i}]`, scale, { radius: rawRadius })));
+        }
+        if (raw && typeof raw === 'object') {
+          return keys.map((key, i) => finiteScaledRadius(
+            raw[key] !== undefined ? raw[key] : raw[aliases[i]],
+            `${label}.${key}`,
+            scale,
+            { radius: rawRadius },
+          ));
+        }
+        const v = finiteScaledRadius(raw, label, scale, { radius: rawRadius });
+        return [v, v, v, v];
+      };
+      if (rawVertical !== undefined && rawVertical !== null) {
+        const verticalQuad = quad(rawVertical, 'radius.verticalRadii');
+        const horizontalQuad = rawHorizontal !== undefined && rawHorizontal !== null
+          ? quad(rawHorizontal, 'radius.radii')
+          : verticalQuad.slice();
+        return {
+          radii: normalizeRadii(horizontalQuad, width, width),
+          verticalRadii: normalizeRadii(verticalQuad, height, height),
+        };
       }
-      return Math.max(0, n) * scale;
-    });
-    return normalizeRadii(scaled, width, height);
+      return circular(quad(rawHorizontal, 'radius.radii'));
+    }
+    if (cornerEntries.every((entry) => isRadiusPair(entry))) {
+      const pairs = cornerEntries.map((entry, i) => readRadiusPair(entry, `radius.${keys[i]}`, scale, { radius: rawRadius }));
+      return elliptical(pairs);
+    }
+    const scaled = cornerEntries.map((rawVal, i) => finiteScaledRadius(rawVal, `radius.${keys[i]}`, scale, { radius: rawRadius }));
+    return circular(scaled);
   }
   throw createBackdropBlurPassError(
     BACKDROP_BLUR_ERROR_CODES.INVALID_ITEM,
@@ -1350,12 +1458,20 @@ function computeRegionFromItem(item, context) {
   }
 
   const skipForRegion = Boolean(reason);
-  const radiiRefW = skipForRegion ? Math.max(0, scaledBounds[2]) : region[2];
-  const radiiRefH = skipForRegion ? Math.max(0, scaledBounds[3]) : region[3];
+  // M1489: corner radii normalize against the element's own scaled bounds
+  // (never the clipRect/viewport-clipped region). Normalizing against the
+  // clipped region shrank radii to half the clipped height/width (a 200x60
+  // pill clipped to 40px lost radius 30 -> 20, a strip clipped to 30px lost
+  // 30 -> 15) and the rounded-box SDF then painted blurred backdrop outside
+  // the element's real rounded outline.
+  const radiiRefW = Math.max(0, scaledBounds[2]);
+  const radiiRefH = Math.max(0, scaledBounds[3]);
   const rawRadius = item.radius !== undefined && item.radius !== null
     ? item.radius
     : (item.backdrop && item.backdrop.radius !== undefined ? item.backdrop.radius : 0);
-  const radii = parseRadii(rawRadius, radiiRefW, radiiRefH, scale);
+  const parsedRadii = parseRadii(rawRadius, radiiRefW, radiiRefH, scale);
+  const radii = parsedRadii.radii;
+  const verticalRadii = parsedRadii.verticalRadii;
   // M769: validated even for skipped items so a bad mask fails closed before
   // any GL work; the normalized shape rides along to the composite-back step.
   // Scroll shift (P2-1): resolved geometry is layout coords; `bounds` is the
@@ -1372,11 +1488,13 @@ function computeRegionFromItem(item, context) {
   return {
     bounds: boundsCss,
     boundsTarget: scaledBounds,
+    shapeRect: scaledBounds.slice(),
     clipRect: clipRectTarget,
     region: skipped ? [0, 0, 0, 0] : region,
     rect: skipped ? [0, 0, 0, 0] : region.slice(),
     radius: radii,
     radii: radii.slice(),
+    verticalRadii: verticalRadii.slice(),
     mask,
     maskType: mask ? mask.type : 'rounded-rect',
     maskOversize: false,
@@ -1449,8 +1567,10 @@ export function computeBackdropBlurRegion(item, options = {}) {
     region: geo.region.slice(),
     rect: geo.region.slice(),
     clampedRect: geo.region.slice(),
+    shapeRect: geo.shapeRect.slice(),
     radius: geo.radius.slice(),
     radii: geo.radius.slice(),
+    verticalRadii: geo.verticalRadii.slice(),
     mask: geo.mask ? JSON.parse(JSON.stringify(geo.mask)) : null,
     maskType: geo.maskType,
     maskOversize: Boolean(geo.maskOversize),
@@ -1481,7 +1601,9 @@ function makeSkippedItemResult(item, itemIndex, order, geo) {
     bounds: geo.bounds.slice(),
     region: geo.region.slice(),
     rect: geo.region.slice(),
+    shapeRect: geo.shapeRect.slice(),
     radius: geo.radius.slice(),
+    verticalRadii: geo.verticalRadii.slice(),
     mask: geo.mask ? JSON.parse(JSON.stringify(geo.mask)) : null,
     maskType: geo.maskType,
     maskOversize: Boolean(geo.maskOversize),
@@ -1865,7 +1987,9 @@ export function createBackdropBlurPass(options = {}) {
           bounds: geo.bounds.slice(),
           region: geo.region.slice(),
           rect: geo.region.slice(),
+          shapeRect: geo.shapeRect.slice(),
           radius: geo.radius.slice(),
+          verticalRadii: geo.verticalRadii.slice(),
           mask: geo.mask ? JSON.parse(JSON.stringify(geo.mask)) : null,
           maskType: geo.maskType,
           maskOversize: Boolean(geo.maskOversize),
@@ -1905,8 +2029,10 @@ export function createBackdropBlurPass(options = {}) {
           region: geo.region.slice(),
           bounds: geo.region.slice(),
           scaledBounds: geo.boundsTarget.slice(),
+          shapeRect: geo.shapeRect.slice(),
           radius: geo.radius.slice(),
           radii: geo.radius.slice(),
+          verticalRadii: geo.verticalRadii.slice(),
           mask: geo.mask ? JSON.parse(JSON.stringify(geo.mask)) : null,
           maskType: geo.maskType,
           maskOversize: Boolean(geo.maskOversize),
@@ -2064,6 +2190,16 @@ export function createBackdropBlurPass(options = {}) {
             passOpts.viewportHeight = texH;
             if (padY > 0) {
               passOpts.region = [geo.region[0], geo.region[1] + padY, geo.region[2], geo.region[3]];
+              // M1489: the unclipped rounded-box SDF frame rides the same
+              // virtual padded frame shift as region/mask.
+              if (passOpts.shapeRect) {
+                passOpts.shapeRect = [
+                  passOpts.shapeRect[0],
+                  passOpts.shapeRect[1] + padY,
+                  passOpts.shapeRect[2],
+                  passOpts.shapeRect[3],
+                ];
+              }
               if (passOpts.mask) passOpts.mask = shiftBackdropMaskY(passOpts.mask, padY);
               const baseOriginY = passOpts.targetOriginY !== undefined ? passOpts.targetOriginY : 0;
               passOpts.targetOriginY = baseOriginY + padY;
