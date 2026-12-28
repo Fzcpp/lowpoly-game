@@ -507,6 +507,94 @@ test('minimal mock GL (no getParameter / throwing optional params) and non-share
   assert.notEqual(minimal.state.boundVao, r.vao);
 });
 
+test('P1-1 stale external mirror never resurrects after boot stops refreshing it (standalone + auto-flip shape)', () => {
+  const gl = createStatefulGameGL();
+  const r = createWebGL2Renderer({ gl, width: WIDTH, height: HEIGHT, dpr: 1 });
+  try {
+    // Boot webgl2-3d era: external code owns [0,0,640,360]; mirror captured once.
+    gl.viewport(0, 0, 640, 360);
+    gl.enable(gl.DEPTH_TEST);
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE);
+    const gameVao = gl.createVertexArray();
+    gl.bindVertexArray(gameVao);
+    assert.equal(r.captureExternalGlState(), true);
+    assert.equal(r._externalGlState.valid, true);
+    assert.deepEqual(r._externalGlState.viewport, [0, 0, 640, 360], 'precondition: mirror holds the webgl2-3d era [0,0,640,360] external state');
+    assert.ok(typeof r._externalGlState._seq === 'number' && r._externalGlState._seq > 0, 'mirror carries a monotonic snapshot stamp');
+
+    // External code (or a new canvas2d auto-flip frame) moves on WITHOUT any
+    // further captureExternalGlState: the live GL and the next frame entry
+    // snapshot now hold [0,0,800,600] / no DEPTH_TEST / AIR premultiplied blend.
+    const gameVao2 = gl.createVertexArray();
+    gl.viewport(0, 0, 800, 600);
+    gl.disable(gl.DEPTH_TEST);
+    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    gl.bindVertexArray(gameVao2);
+
+    // Stand-alone explicit beginFrame frame (no boot wrapper refreshing the mirror).
+    r.beginFrame({ timestamp: 16, clear: false });
+    assert.ok(r._savedState && r._savedState.valid, 'frame entry snapshot captured');
+    assert.ok(r._savedState._seq > r._externalGlState._seq, 'frame entry snapshot is NEWER than the stale external mirror');
+    r.drawPlan({ instances: new Float32Array(40), count: 1, batchesInfo: [{ firstInstance: 0, count: 1 }] });
+    r.endFrame();
+    assert.deepEqual(gl.state.viewport, [0, 0, 800, 600], 'endFrame restores the fresher frame-entry viewport, never the stale [0,0,640,360] mirror');
+    assert.deepEqual(gl.state.blendFunc, [gl.ONE, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA], 'endFrame restores the fresher frame-entry blend');
+    assert.equal(gl.state.enabledCaps.has(gl.DEPTH_TEST), false, 'endFrame restores the fresher frame-entry DEPTH_TEST=false');
+    assert.equal(gl.state.boundVao, gameVao2, 'endFrame restores the fresher frame-entry VAO, never the stale mirrored VAO');
+
+    // Stand-alone drawPlan (implicit frame; per-call entry restore path).
+    gl.viewport(0, 0, 400, 300);
+    gl.bindVertexArray(gameVao);
+    r.drawPlan({ instances: new Float32Array(40), count: 1, batchesInfo: [{ firstInstance: 0, count: 1 }] });
+    r.endFrame();
+    assert.deepEqual(gl.state.viewport, [0, 0, 400, 300], 'stand-alone drawPlan+endFrame also restores the fresher entry viewport');
+    assert.equal(gl.state.boundVao, gameVao, 'stand-alone drawPlan+endFrame restores the fresher entry VAO');
+
+    // Inverse order (boot webgl2-3d shape): a post-frame external capture
+    // newer than the frame snapshot must still win at frame completion.
+    gl.viewport(0, 0, 1000, 900);
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE);
+    gl.bindVertexArray(gameVao);
+    assert.equal(r.captureExternalGlState(), true);
+    r.beginFrame({ timestamp: 32, clear: false });
+    r.drawPlan({ instances: new Float32Array(40), count: 1, batchesInfo: [{ firstInstance: 0, count: 1 }] });
+    gl.viewport(0, 0, 1000, 900);
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE);
+    gl.bindVertexArray(gameVao);
+    assert.equal(r.captureExternalGlState(), true);
+    r.endFrame();
+    assert.deepEqual(gl.state.viewport, [0, 0, 1000, 900], 'newer post-drain external capture still wins at endFrame (boot webgl2-3d contract intact)');
+    assert.deepEqual(gl.state.blendFunc, [gl.SRC_ALPHA, gl.ONE, gl.SRC_ALPHA, gl.ONE], 'newer post-drain external blend wins at endFrame');
+  } finally {
+    r.dispose();
+  }
+});
+
+test('P1-1 invalid external captures always re-read the current VAO (no frozen first VAO)', () => {
+  const gl = createStatefulGameGL();
+  const r = createWebGL2Renderer({ gl, width: WIDTH, height: HEIGHT, dpr: 1 });
+  try {
+    const vaoA = gl.createVertexArray();
+    const vaoB = gl.createVertexArray();
+    gl.getParameter = () => { throw new Error('mock getParameter unavailable'); };
+    gl.bindVertexArray(vaoA);
+    // Not inside a frame: each invalid capture re-reads live GL.
+    assert.equal(r.captureExternalGlState(), true);
+    assert.equal(r._externalGlState.valid, false, 'precondition: snapshot failed, invalid marker recorded');
+    assert.equal(r._externalGlState.vao, null, 'unreadable VAO recorded as null on first invalid capture');
+    gl.bindVertexArray(vaoB);
+    assert.equal(r.captureExternalGlState(), true);
+    assert.equal(r._externalGlState.vao, null, 'repeated invalid capture re-reads live GL instead of replaying the first recorded VAO');
+    // Restore from the invalid mirror binds its current VAO (never the AIR VAO).
+    assert.equal(r.restoreExternalGlState(), true);
+    assert.equal(gl.state.boundVao, null, 'restoreExternalGlState from invalid mirror binds the re-read VAO');
+    assert.notEqual(gl.state.boundVao, r.vao, 'never leaves AIR VAO bound');
+  } finally {
+    r.dispose();
+  }
+});
+
 test('non-vacuity (in-process legacy rewind): applying _startFrame [0,0,1,1] snapshot before game drain breaks the exact assertions above', async () => {
   const state = await createRoundTripBoot();
   const { boot, renderer, three, gl } = state;
