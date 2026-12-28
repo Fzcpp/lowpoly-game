@@ -4263,6 +4263,11 @@ export function expandGlyphStrokeSpecs(spec) {
 // rectangular clip only, never to partial geometry. Prepacked instances
 // (array / Float32Array specs) pass through byte-identically: their
 // auxHandle/flags are the caller's responsibility (documented follow-up).
+// M1420: plan-level packing (`render-plan.mjs` `packRenderPlan`) now interns
+// concrete shapes / tree-inherited clips at pack time and returns the
+// `clipTable` descriptor, so prepacked plan buffers (including sliced /
+// cumulative-segment views that skip the renderer's canonical repack) carry
+// valid CLIP_PATH slots; raw array specs stay caller-owned per M788.
 const OFF_AUX = attribOffset('aParams') + 2;
 const OFF_FLAGS = attribOffset('aParams') + 3;
 
