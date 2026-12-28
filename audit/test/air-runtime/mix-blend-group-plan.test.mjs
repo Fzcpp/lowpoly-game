@@ -361,6 +361,81 @@ test('m1474 opacity: non-isolated opacity keeps the legacy per-item multiplicati
   close(single.items[1].color[3], 0.5, 1e-6);
 });
 
+test('m1474 opacity regression (R1): group-forming element without an emitted boundary keeps its opacity on painting descendants', () => {
+  // (1) zero-height isolation wrapper with a real-box child: no group markers
+  // can enclose the child, so the legacy per-item multiplication must carry 0.5.
+  const zeroChild = makeEl(2);
+  const zeroRoot = makeEl(1);
+  appendNode(zeroRoot, zeroChild);
+  const zeroPlan = buildRenderPlan({
+    root: zeroRoot,
+    styleOf: (n) => (n === zeroRoot ? { bgColor: [1, 0, 0, 1], opacity: 0.5, isolation: 'isolate' } : { bgColor: [0, 1, 0, 1] }),
+    layoutOf: (n) => (n === zeroRoot ? { x: 0, y: 0, width: 400, height: 0 } : { x: 0, y: 0, width: 100, height: 100 }),
+    viewport: VP,
+  });
+  assert.deepEqual(zeroPlan.groups, [], 'zero-height wrapper emits no group boundary');
+  assert.equal(zeroPlan.items.length, 1);
+  assert.equal(zeroPlan.items[0].nodeId, 2);
+  close(zeroPlan.items[0].color[3], 0.5, 1e-6, 'child alpha carries parent opacity 0.5 (not silently dropped)');
+  close(zeroPlan.items[0].opacity, 0.5, 1e-6, 'child item opacity carries parent opacity 0.5');
+
+  // (2) missing layout box on a blend root with a laid-out child.
+  const noBoxChild = makeEl(4);
+  const noBoxRoot = makeEl(3);
+  appendNode(noBoxRoot, noBoxChild);
+  const noBoxPlan = buildRenderPlan({
+    root: noBoxRoot,
+    styleOf: (n) => (n === noBoxRoot ? { bgColor: [1, 0, 0, 1], opacity: 0.5, mixBlendMode: 'multiply' } : { bgColor: [0, 1, 0, 1] }),
+    layoutOf: (n) => (n === noBoxRoot ? null : { x: 0, y: 0, width: 100, height: 100 }),
+    viewport: VP,
+  });
+  assert.deepEqual(noBoxPlan.groups, [], 'unlaid-out blend root emits no group boundary');
+  assert.equal(noBoxPlan.items.length, 1);
+  assert.equal(noBoxPlan.items[0].nodeId, 4);
+  close(noBoxPlan.items[0].color[3], 0.5, 1e-6, 'no-layout-box root still applies 0.5 to its child');
+  close(noBoxPlan.items[0].opacity, 0.5, 1e-6);
+
+  // (3) visibility: hidden blend parent with a visibility: visible child.
+  const hiddenChild = makeEl(6);
+  const hiddenRoot = makeEl(5);
+  appendNode(hiddenRoot, hiddenChild);
+  const hiddenPlan = buildRenderPlan({
+    root: hiddenRoot,
+    styleOf: (n) => (n === hiddenRoot
+      ? { bgColor: [1, 0, 0, 1], opacity: 0.5, mixBlendMode: 'multiply', visibility: 'hidden', visibilityExplicit: true }
+      : { bgColor: [0, 1, 0, 1], visibility: 'visible', visibilityExplicit: true }),
+    layoutOf: () => ({ x: 0, y: 0, width: 100, height: 100 }),
+    viewport: VP,
+  });
+  assert.deepEqual(hiddenPlan.groups, [], 'hidden blend parent emits no group boundary');
+  assert.equal(hiddenPlan.items.length, 1);
+  assert.equal(hiddenPlan.items[0].nodeId, 6);
+  close(hiddenPlan.items[0].color[3], 0.5, 1e-6, 'visible child of a hidden blend parent keeps 0.5');
+  close(hiddenPlan.items[0].opacity, 0.5, 1e-6);
+
+  // (4) zero-height opacity parent with a blend-group child: the parent 0.5
+  // folds into the child blend group composite exactly once; child content
+  // stays alpha 1 (never 0.5 content * 0.5 group = 0.25).
+  const blendChild = makeEl(8);
+  const shortRoot = makeEl(7);
+  appendNode(shortRoot, blendChild);
+  const nestedPlan = buildRenderPlan({
+    root: shortRoot,
+    styleOf: (n) => (n === shortRoot ? { bgColor: [1, 0, 0, 1], opacity: 0.5 } : { bgColor: [0, 1, 0, 1], mixBlendMode: 'multiply' }),
+    layoutOf: (n) => (n === shortRoot ? { x: 0, y: 0, width: 400, height: 0 } : { x: 0, y: 0, width: 100, height: 100 }),
+    viewport: VP,
+  });
+  assert.equal(nestedPlan.groups.length, 1);
+  const blendGroup = nestedPlan.groups[0];
+  assert.equal(blendGroup.nodeId, 8);
+  assert.equal(blendGroup.mixBlendMode, 'multiply');
+  assert.equal(blendGroup.opacity, 0.5, 'parent 0.5 folds into the child blend group composite once');
+  assert.deepEqual(nestedPlan.items.map((i) => i.role), ['group-open', 'background', 'group-close']);
+  assert.equal(nestedPlan.items[1].color[3], 1, 'child content stays alpha 1; group opacity applies once at composite');
+  assert.equal(nestedPlan.items[1].opacity, 1);
+  assert.equal(nestedPlan.items[0].opacity, 0.5);
+});
+
 // ---------------------------------------------------------------------------
 // 3. Runtime execution: CSS declaration -> resolver effective map -> runtime
 //    extras -> plan group -> composite ctx -> group-layer beginGroup blend.

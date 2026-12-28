@@ -115,6 +115,11 @@
  *     trigger (`mix-blend-mode` != normal, `isolation: isolate`, paint-bearing `filter`, `backdrop-filter`);
  *     otherwise it forms a group boundary whose `opacity` is applied once to the composited group result
  *     and inner items keep their own alpha (element filter/backdrop at opacity 1 keep m851/M544 emission).
+ *     R1: the per-item suppression only applies when the boundary is actually emitted (`visible` with a
+ *     non-empty layout rect); invisible / zero-size / unlaid-out wrappers with painting descendants keep
+ *     the legacy `ctx.opacity * style.opacity` multiplication so their opacity is never dropped, and a
+ *     nested group under such an ungrouped opacity folds the incoming opacity into its own group opacity
+ *     once (content stays alpha 1 — never 0.5 content * 0.5 group).
  *
  * Coordinates: `layoutOf(node)` and text providers report in layout logical pixels; every emitted rect is
  * converted to screen logical pixels with `viewport.scrollX/scrollY` subtracted. Rect arrays are [x, y, w, h].
@@ -9873,9 +9878,11 @@ export function buildRenderPlan(input = {}) {
     const ownIsolationTrigger = ownBlendGroup || elementFilterState !== null || style.backdropBlur > 0;
     const formsGroup = ownBlendGroup || (style.opacity < 1 && ownIsolationTrigger);
     // M1474 (§4.2): group-forming pseudo content composites through a group
-    // FBO; the pseudo opacity applies once on the group descriptor and is not
-    // pre-multiplied into its own paint items.
-    const opacity = formsGroup ? clamp01(ctx.opacity) : clamp01(ctx.opacity * style.opacity);
+    // FBO (the boundary is always emitted here — early returns above already
+    // require the pseudo to be visible with a non-empty rect); all accumulated
+    // opacity (incoming ctx.opacity + pseudo style.opacity) applies once on
+    // the group descriptor and is not pre-multiplied into its paint items.
+    const opacity = formsGroup ? 1 : clamp01(ctx.opacity * style.opacity);
     const groupOpacity = formsGroup ? clamp01(ctx.opacity * style.opacity) : opacity;
     const localMatrix = elementLocalTransform(originNode, style, rect, true).matrix;
     const styleExtras = extrasItemFields(style);
@@ -10180,13 +10187,21 @@ export function buildRenderPlan(input = {}) {
     const ownIsolationTrigger = ownBlendGroup || elementFilterState !== null || style.backdropBlur > 0;
     const opacityGroup = style.opacity < 1 && (ownIsolationTrigger || subtreeHasOpacityIsolationTrigger(node));
     const formsGroup = ownBlendGroup || opacityGroup;
-    // M1474 (§4.2): group-forming elements apply opacity ONCE at the group
-    // composite (`groupOpacity`); their own paint and descendants carry only
-    // the incoming non-group opacity so child/item colors never pre-multiply
-    // the group alpha. Non-isolated elements keep the legacy per-item
-    // accumulated-opacity multiplication fast path.
-    const opacity = formsGroup ? clamp01(ctx.opacity) : clamp01(ctx.opacity * style.opacity);
-    const groupOpacity = formsGroup ? clamp01(ctx.opacity * style.opacity) : opacity;
+    // M1474 R1: the opacity suppression below is only valid when a group
+    // boundary is actually emitted for this element. Invisible elements and
+    // zero-size / unlaid-out wrappers with painting descendants emit no
+    // boundary, so they keep the legacy per-item multiplication
+    // (`ctx.opacity * style.opacity`) — otherwise the element's own opacity
+    // would be silently dropped from overflowing / visibility: visible
+    // descendants. When the boundary IS emitted, all accumulated opacity
+    // (incoming ctx.opacity + this element's style.opacity) is applied ONCE
+    // at the group composite (`groupOpacity`) and the group content paints at
+    // full alpha, so child/item colors never pre-multiply the group alpha and
+    // a nested blend group under an ungrouped ancestor opacity never squares
+    // its alpha (0.5 content * 0.5 group).
+    const groupEmitted = formsGroup && visible && rect && rect.w > 0 && rect.h > 0;
+    const opacity = groupEmitted ? 1 : clamp01(ctx.opacity * style.opacity);
+    const groupOpacity = groupEmitted ? clamp01(ctx.opacity * style.opacity) : opacity;
     const ownResolvedClip = resolvedClipShapeOf(style);
     recordNodeAncestry(nodeId, ctx.parentNodeId, ownResolvedClip);
     const inheritedClip = clipChainFor(ownResolvedClip, nodeId, ctx.inheritedClip || null);
@@ -10203,7 +10218,7 @@ export function buildRenderPlan(input = {}) {
     // M1474: emit the group-open boundary before this element's own paint so
     // the [itemStart, itemEnd) range covers own paint + backdrop + filter
     // items + descendants; the matching close item is emitted in `finally`.
-    if (formsGroup && visible && rect && rect.w > 0 && rect.h > 0) {
+    if (groupEmitted) {
       groupScreen = toScreenRect(rect, viewport);
       groupClipScreen = ctx.clipScreen;
       groupDescriptor = openGroupBoundary(nodeId, style, rect, groupScreen, groupClipScreen, localMatrix, groupOpacity, blendInfo.mixBlendMode, blendInfo.isolation, null, styleExtras);
