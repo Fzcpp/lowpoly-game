@@ -64,14 +64,16 @@
  *     known `type` with finite length carriers (numbers, `{ value, unit }`
  *     tokens, keyword strings) — see `validateSymbolicClip`.
  *
- * Polygon capacity: `side-records.mjs` accepts up to 4096 points, but the
- * GPU clip table (`air-render/shaders.mjs`) holds only 64 points per shape;
- * a 65-point polygon is silently dropped to unclipped paint downstream.
- * This validator therefore fails fast on overflow when the caller declares
- * the real capacity: pass `options.clipCapacityPoints` (the GPU limit) or
- * `options.maxPolygonPoints`. With neither option there is no capacity
- * check (only the >= 3 point rule), so `clipCapacityPoints` is the strict
- * API — callers with a fixed GPU table must pass it.
+ * Polygon capacity: `side-records.mjs` accepts up to 4096 points and the GPU
+ * clip table (`air-render/shaders.mjs` MAX_CLIP_POLYGON_POINTS = 4096, M1473
+ * dynamic row width) accepts the same 4096-point domain; there is no
+ * 64-point GPU cap and legal polygons are never dropped to unclipped paint.
+ * Polygons above the 4096-point domain ceiling fail fast at clip
+ * normalization (`RangeError` with code `CLIP_POLYGON_POINTS_EXCEEDED`). This
+ * validator optionally enforces a stricter caller-declared capacity: pass
+ * `options.clipCapacityPoints` or `options.maxPolygonPoints`. With neither
+ * option there is no capacity check (only the >= 3 point rule), matching the
+ * 4096-point domain contract.
  *
  * Options (all optional, validated defensively — hostile option values such
  * as revoked proxies or throwing iterators become structured
