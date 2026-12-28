@@ -5701,6 +5701,14 @@ export function createAirGameBoot(input = {}) {
       }
     };
     if (options.strictCanvasErrors === true) backendOptions.strictErrors = true;
+    // M1192: inject the texture-source unwrap installer into the canvas
+    // backend so every WebGL2 context it vends (isolated, probe, and
+    // canvas2d-mode direct contexts) gets virtual-canvas source unwrapping,
+    // not only the boot shared context. air-canvas-host stays layer-clean
+    // (no import of gl-sources.mjs); a deps-supplied backend factory that
+    // cannot accept the option simply ignores it (boot's own getSharedGL
+    // unwrap below still covers the shared path).
+    backendOptions.installGlSourceUnwrap = installGlSourceUnwrap;
     const createBackendFn = typeof deps.createCanvasBackend === 'function' ? deps.createCanvasBackend : createCanvasBackend;
     try {
       backend = createBackendFn(backendOptions);
