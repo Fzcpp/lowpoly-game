@@ -152,9 +152,12 @@ test('invariant: non-finite CSS radius tokens throw instead of slipping into the
   assert.throws(() => canonicalizeClipEntry({ rect: [0, 0, 10, 10], style: { borderRadius: NaN } }), RangeError);
   assert.throws(() => canonicalizeClipEntry({ rect: [0, 0, 10, 10], radius: 'Infinitypx' }), RangeError);
   assert.equal(canonicalizeClipEntry({ rect: [0, 0, 10, 10], style: { borderRadius: 'abc' } }).radii[0], 0);
-  // Overflow from percent scaling must not produce Infinity radii.
-  const huge = canonicalizeClipEntry({ rect: [0, 0, 1e38, 1e38], style: { borderRadius: '1e308%' } });
-  assert.ok(huge.radii.every((v) => Number.isFinite(v)), 'pct overflow clamps to finite');
+  // Overflow from percent scaling must fail closed: distinct oversized radii
+  // must never collapse onto the zero-radius canonical key.
+  assert.throws(
+    () => canonicalizeClipEntry({ rect: [0, 0, 1e38, 1e38], style: { borderRadius: '1e308%' } }),
+    RangeError,
+  );
 });
 
 test('invariant: clipPath objects with throwing getters fail closed as TypeError', () => {
