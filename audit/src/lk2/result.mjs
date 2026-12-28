@@ -53,6 +53,115 @@ function isSafeNonNegativeInt(value) {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 }
 
+const SOA_META_WRITE_FIELDS = [
+  'frameId', 'status', 'flags', 'fullSnapshot',
+  'frameStamp', 'boxCount', 'lineGroupCount', 'lineCount', 'removedCount',
+];
+
+function findDescriptor(obj, key) {
+  let cur = obj;
+  while (cur !== null && cur !== undefined) {
+    const desc = Object.getOwnPropertyDescriptor(cur, key);
+    if (desc !== undefined) return desc;
+    cur = Object.getPrototypeOf(cur);
+  }
+  return undefined;
+}
+
+function assertWritableDataField(obj, key, label) {
+  let desc;
+  try {
+    desc = findDescriptor(obj, key);
+  } catch {
+    throw new TypeError(`readResultToSoA: ${label} must be writable (use createResultSoA())`);
+  }
+  if (desc === undefined) {
+    let extensible;
+    try {
+      extensible = Object.isExtensible(obj);
+    } catch {
+      throw new TypeError(`readResultToSoA: ${label} must be writable (use createResultSoA())`);
+    }
+    if (!extensible) {
+      throw new TypeError(`readResultToSoA: ${label} must be writable (use createResultSoA())`);
+    }
+    return;
+  }
+  if (!('value' in desc) || desc.writable !== true) {
+    throw new TypeError(`readResultToSoA: ${label} must be writable (use createResultSoA())`);
+  }
+}
+
+function assertSoaMetaWritable(soa) {
+  for (const field of SOA_META_WRITE_FIELDS) {
+    assertWritableDataField(soa, field, `soa.${field}`);
+  }
+}
+
+function assertSoaStatsWritable(stats) {
+  for (let i = 0; i < 8; i += 1) {
+    assertWritableDataField(stats, String(i), 'soa.stats');
+  }
+}
+
+function assertSoaSectionsWritable(soa, counts) {
+  const statics = [
+    'boxDirtyStamp', 'lineDirtyStamp', 'removedSlots',
+    'boxIds', 'boxFlags', 'boxRect', 'boxContent',
+    'lineNodeIds', 'lineNodeRev', 'nodeLineOffset', 'nodeLineCount',
+    'lineStart', 'lineEnd', 'lineX', 'lineWidth',
+    'lineBaseline', 'removedIds',
+  ];
+  for (const name of statics) {
+    let arr;
+    try {
+      arr = soa[name];
+    } catch {
+      throw new TypeError(`readResultToSoA: soa.${name} must be writable (use createResultSoA())`);
+    }
+    if (arr === undefined || arr === null) continue;
+    const isIdx = (idx) => {
+      if (typeof idx !== 'number' || !Number.isInteger(idx) || idx < 0) return;
+      const isTypedView = ArrayBuffer.isView(arr);
+      if (isTypedView) return;
+      let desc;
+      try {
+        desc = findDescriptor(arr, String(idx));
+      } catch {
+        throw new TypeError(`readResultToSoA: soa.${name} must be writable (use createResultSoA())`);
+      }
+      if (desc === undefined || desc === null) {
+        let arrExtensible;
+        try {
+          arrExtensible = Object.isExtensible(arr);
+        } catch {
+          throw new TypeError(`readResultToSoA: soa.${name} must be writable (use createResultSoA())`);
+        }
+        if (!arrExtensible) {
+          throw new TypeError(`readResultToSoA: soa.${name} must be writable (use createResultSoA())`);
+        }
+        return;
+      }
+      if (!('value' in desc) || desc.writable !== true) {
+        throw new TypeError(`readResultToSoA: soa.${name} must be writable (use createResultSoA())`);
+      }
+    };
+    if (name === 'boxDirtyStamp' || name === 'lineDirtyStamp' || name === 'removedSlots') {
+      if (counts.removedCount > 0) isIdx(0);
+      if (counts.boxCount > 0 && name !== 'removedSlots') isIdx(0);
+      if (counts.lineGroupCount > 0 && name === 'lineDirtyStamp') isIdx(0);
+    } else if (name === 'removedIds') {
+      if (counts.removedCount > 0) isIdx(0);
+    } else if (name.startsWith('box')) {
+      if (counts.boxCount > 0) isIdx(0);
+    } else if (name.startsWith('lineNode') || name.startsWith('nodeLine')) {
+      if (counts.lineGroupCount > 0) isIdx(0);
+    } else {
+      if (counts.lineCount > 0) isIdx(0);
+    }
+  }
+}
+
 function readNonNegIntOption(obj, key, label) {
   const value = safeOptionGet(obj, key);
   if (value === undefined) return undefined;
@@ -785,18 +894,9 @@ function writeSoASections(view, header, soa, soaMeta, counts, options) {
   if (typeof currentStamp === 'number' && Number.isSafeInteger(currentStamp) && currentStamp >= 0) {
     nextStamp = ((currentStamp >>> 0) + 1) >>> 0 || 1;
   }
-  let frameIdDesc;
-  try {
-    frameIdDesc = Object.getOwnPropertyDescriptor(soa, 'frameId');
-  } catch {
-    frameIdDesc = undefined;
-  }
-  const requiresWritableMeta = frameIdDesc !== undefined && frameIdDesc !== null && 'value' in frameIdDesc && frameIdDesc.writable === false;
-  if (requiresWritableMeta || !Object.isExtensible(soa)) {
-    if (requiresWritableMeta) {
-      throw new TypeError('readResultToSoA: soa must be writable (use createResultSoA())');
-    }
-  }
+  assertSoaMetaWritable(soa);
+  assertSoaStatsWritable(soa.stats);
+  assertSoaSectionsWritable(soa, counts);
   for (let i = 0; i < 8; i += 1) soa.stats[i] = header.stats[i];
   soa.frameId = header.frameId;
   soa.status = header.status;
@@ -961,6 +1061,14 @@ export function peekLko2Header(source, byteLengthOrOptions, maybeOptions) {
     resolved = resolveView(source, undefined, undefined, byteLengthOrOptions, label);
   } else if (typeof byteLengthOrOptions === 'object' || typeof byteLengthOrOptions === 'function') {
     resolved = resolveView(source, undefined, undefined, byteLengthOrOptions, label);
+  } else if (
+    typeof byteLengthOrOptions === 'number'
+    || typeof byteLengthOrOptions === 'string'
+    || typeof byteLengthOrOptions === 'bigint'
+    || typeof byteLengthOrOptions === 'symbol'
+    || typeof byteLengthOrOptions === 'boolean'
+  ) {
+    throw new TypeError(`${label}: byteLength must be a non-negative safe integer`);
   } else {
     resolved = resolveView(source, undefined, undefined, byteLengthOrOptions, label);
   }

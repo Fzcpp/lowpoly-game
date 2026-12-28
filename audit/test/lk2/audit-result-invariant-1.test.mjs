@@ -37,9 +37,31 @@ function buildFull({ boxId = 10, frameId = 7 } = {}) {
   return w.finish().slice();
 }
 
-function buildDelta() {
-  const full = buildFull();
-  return full;
+function buildDelta({ frameId = 7 } = {}) {
+  const w = new ByteWriter(256);
+  for (const byte of LKO2_MAGIC_BYTES) w.u8(byte);
+  w.u16(LKO2_VERSION);
+  w.u8(0);
+  w.u32(frameId);
+  w.u8(0);
+  for (const value of [1, 2, 3, 4, 5, 6, 7, 8]) w.varint(value);
+  w.varint(1);
+  w.varint(10);
+  w.varint(1);
+  w.varint(10);
+  w.u8(1);
+  for (const value of [1, 2, 3, 4]) w.f32(value);
+  for (const value of [5, 6, 7, 8]) w.f32(value);
+  w.varint(1);
+  w.varint(10);
+  w.u32(3);
+  w.varint(1);
+  w.varint(0);
+  w.varint(2);
+  w.f32(1);
+  w.f32(2);
+  w.f32(3);
+  return w.finish().slice();
 }
 
 function withOffsetView(bytes, offset = 10) {
@@ -184,6 +206,74 @@ test('frozen SoA fails before mutating stats (atomicity)', () => {
   assert.throws(() => readResultToSoA(full, soa), TypeError);
   assert.deepEqual(Array.from(soa.stats), [0, 0, 0, 0, 0, 0, 0, 0]);
   assert.equal(soa.frameId, 0);
+});
+
+test('non-writable or accessor meta fields fail before any mutation (atomicity)', () => {
+  const full = buildFull();
+  const assertUntouched = (soa, label) => {
+    assert.deepEqual(Array.from(soa.stats), [0, 0, 0, 0, 0, 0, 0, 0], `${label}: stats must be untouched`);
+    assert.equal(soa.boxCount, 0, `${label}: boxCount must be untouched`);
+    assert.equal(soa.frameStamp, 0, `${label}: frameStamp must be untouched`);
+  };
+  const getterOnly = createResultSoA(2);
+  Object.defineProperty(getterOnly, 'frameId', { get() { return 99; }, configurable: true });
+  assert.throws(() => readResultToSoA(full, getterOnly), TypeError);
+  assert.equal(getterOnly.frameId, 99);
+  assertUntouched(getterOnly, 'getterOnly frameId');
+
+  const throwingSetter = createResultSoA(2);
+  Object.defineProperty(throwingSetter, 'frameId', {
+    get() { return 0; },
+    set() { throw new Error('set-boom'); },
+    configurable: true,
+  });
+  assert.throws(
+    () => readResultToSoA(full, throwingSetter),
+    (error) => error instanceof TypeError && /soa\.frameId/.test(error.message) && !/set-boom/.test(error.message),
+  );
+  assertUntouched(throwingSetter, 'throwing setter frameId');
+
+  for (const field of ['status', 'frameStamp', 'boxCount']) {
+    const soa = createResultSoA(2);
+    Object.defineProperty(soa, field, { writable: false, value: 0, configurable: true });
+    assert.throws(() => readResultToSoA(full, soa), TypeError);
+    assertUntouched(soa, `read-only ${field}`);
+  }
+
+  const roStats = createResultSoA(2);
+  const statsArr = new Array(8).fill(0);
+  Object.defineProperty(statsArr, '1', { get() { return 0; }, configurable: true });
+  roStats.stats = statsArr;
+  assert.throws(() => readResultToSoA(full, roStats), TypeError);
+  assert.deepEqual(Array.from({ length: 8 }, (_, i) => roStats.stats[i]), [0, 0, 0, 0, 0, 0, 0, 0]);
+
+  const roRemovedSlots = createResultSoA(2);
+  const slotArr = new Array(2).fill(0);
+  Object.defineProperty(slotArr, '0', { writable: false, value: 0, configurable: true });
+  roRemovedSlots.removedSlots = slotArr;
+  assert.throws(() => readResultToSoA(buildDelta(), roRemovedSlots), TypeError);
+  assert.deepEqual(Array.from(roRemovedSlots.stats), [0, 0, 0, 0, 0, 0, 0, 0]);
+  assert.equal(roRemovedSlots.boxCount, 0);
+  assert.equal(roRemovedSlots.frameStamp, 0);
+});
+
+test('peekLko2Header rejects present-but-invalid non-options byteLength arguments', () => {
+  const full = buildFull();
+  for (const bad of ['5', 1.5, -1, 2 ** 53, 5n, Symbol('bl'), NaN, Infinity, true]) {
+    assert.throws(
+      () => peekLko2Header(full, bad),
+      (error) => error instanceof TypeError && /byteLength/.test(error.message),
+      `byteLength ${typeof bad} must be rejected`,
+    );
+  }
+  assert.equal(peekLko2Header(full, full.byteLength).frameId, 7);
+  assert.throws(
+    () => peekLko2Header(full, 0),
+    (error) => error instanceof Lko2DecodeError && error.code === 'TRUNCATED',
+  );
+  assert.equal(peekLko2Header(full, { expectedFrameId: 7 }).frameId, 7);
+  assert.equal(peekLko2Header(full).frameId, 7);
+  assert.equal(peekLko2Header(full, null).frameId, 7);
 });
 
 test('Lko2DecodeError tolerates hostile info objects', () => {
