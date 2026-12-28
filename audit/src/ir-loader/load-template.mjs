@@ -126,6 +126,9 @@ function internalValidatePackage(source, options, label) {
   if (!IS_LITTLE_ENDIAN) throw new Error(`${label}: host must be little-endian for TypedArray views`);
 
   const opts = options || {};
+  if (opts.expected !== null && opts.expected !== undefined && typeof opts.expected !== 'object') {
+    throw new TypeError(`${label}: options.expected must be an object`);
+  }
   const expectedVersion = opts.expectedVersion === undefined ? undefined : opts.expectedVersion;
   const container = openContainer(source, expectedVersion === undefined ? {} : { expectedVersion });
   const bytes = container.bytes;
@@ -825,20 +828,35 @@ export function materializeStateOps(templateState, instanceBaseByteOffset = 0) {
     ]);
   }
 
-  return ops.map((op) => {
+  const rebaseOffset = (value, opLabel) => {
+    if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
+      throw new RangeError(`materializeStateOps: ${opLabel} byte offset must be a non-negative finite number, got ${value}`);
+    }
+    const rebased = instanceBaseByteOffset + value;
+    if (!Number.isSafeInteger(rebased)) {
+      throw new RangeError(`materializeStateOps: ${opLabel} rebased byte offset ${rebased} is not a safe integer`);
+    }
+    return rebased;
+  };
+
+  return ops.map((op, opIndex) => {
+    const opLabel = `ops[${opIndex}]`;
     if (Array.isArray(op)) {
       if (op[0] === APPLY_STATE_PATCH) {
-        const base = op[1] != null && typeof op[1][Symbol.iterator] === 'function' ? instanceBaseByteOffset : instanceBaseByteOffset + (op[1] || 0);
-        return op[1] != null && typeof op[1][Symbol.iterator] === 'function' ? [op[0], base, op[1]] : [op[0], base, op[2]];
+        const tableLike = (v) => v != null && typeof v[Symbol.iterator] === 'function';
+        if (tableLike(op[1])) return [op[0], instanceBaseByteOffset, op[1]];
+        if (!tableLike(op[2])) throw new TypeError(`materializeStateOps: ${opLabel} APPLY_STATE_PATCH requires a patch table`);
+        return [op[0], rebaseOffset(op[1] === undefined ? 0 : op[1], opLabel), op[2]];
       }
-      return [op[0], op[1] + instanceBaseByteOffset, op[2]];
+      return [op[0], rebaseOffset(op[1], opLabel), op[2]];
     }
     if (op.op === APPLY_STATE_PATCH) {
-      const oldBase = op.instanceByteOffset !== undefined ? op.instanceByteOffset : (op.baseByteOffset || 0);
-      return { ...op, instanceByteOffset: instanceBaseByteOffset + oldBase, baseByteOffset: instanceBaseByteOffset + oldBase };
+      const oldBase = op.instanceByteOffset !== undefined ? op.instanceByteOffset : (op.baseByteOffset === undefined ? 0 : op.baseByteOffset);
+      const rebased = rebaseOffset(oldBase, opLabel);
+      return { ...op, instanceByteOffset: rebased, baseByteOffset: rebased };
     }
     const oldOffset = op.byteOffset !== undefined ? op.byteOffset : op.offset;
-    if (typeof oldOffset === 'number') return { ...op, byteOffset: oldOffset + instanceBaseByteOffset };
+    if (oldOffset !== undefined) return { ...op, byteOffset: rebaseOffset(oldOffset, opLabel) };
     return { ...op };
   });
 }
