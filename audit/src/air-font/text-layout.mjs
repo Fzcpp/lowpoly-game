@@ -90,6 +90,10 @@
  *   原始 advance；tabSize 显式传 0 时退化为 provider advance（旧契约）且结果中不回显该字段。
  * - textAlign center/right 默认相对文本块内容宽（rect.width = max(line.width)）对齐；
  *   若显式传入 options.width（固定容器宽）则相对 options.width 对齐且 rect.width = options.width。
+ *   center/right 的对齐量度去掉行尾最后一个可见字素簇折叠的 trailing letterSpacing
+ *   （M1222，CSS Text 3 §7.2 行尾间距不计入行对齐宽度，Chrome 居中/右对齐按去尾宽定位、
+ *   墨迹外接框恰居中）：仅对齐偏移受影响，字形 advancePx 与 pen 步进、line.width 仍保留
+ *   折叠后的尾步（仓内统一约定不变），hidden Cf 尾巴不触发去尾，justify 不受影响。
  *   textAlign justify（CSS Text 3 §7.3）把剩余宽度等额分摊到非段落末行的可展开空格推进
  *   （字形 advancePx 不变，分摊量记在空格字形的 justifyExtra 上，行宽按对齐盒宽计）：
  *   段落末行（硬换行前/段尾软折行收尾/末行）不拉伸；只有 kind 'space' 的 U+0020 空格
@@ -1762,9 +1766,31 @@ export function layoutText(options = {}) {
   const lines = rawLines.map((rl, lineIndex) => {
     const lineTop = lineIndex * lineHeightPx;
     const baselineY = lineTop + (lineHeightPx - (ascentPx + descentPx)) / 2 + ascentPx;
+    // M1222: center/right alignment measures the line WITHOUT the trailing
+    // letter-spacing folded into the last cluster's advance (CSS Text
+    // Level 3 §7.2: letter-spacing is added after each character, but the
+    // trailing spacing at the end of a line is not part of the line's
+    // alignment extent — Chrome centres/right-aligns on the trimmed
+    // extent, so the ink bbox centres exactly in the container). Only the
+    // alignment extent changes: glyph advancePx values and pens keep the
+    // folded trailing step (step uniformity is the pinned repo
+    // convention), line.width keeps the folded sum, and the extent only
+    // ever trims when it ends in a visible cluster that actually carried
+    // letterSpacing (hidden Cf tails and empty lines keep the full width).
+    // textAlign 'justify' offsets are 0 and unaffected.
+    let alignExtent = rl.width;
+    if ((textAlign === 'center' || textAlign === 'right') && letterSpacing !== 0) {
+      for (let gi = rl.glyphs.length - 1; gi >= 0; gi -= 1) {
+        const g = rl.glyphs[gi];
+        if (g.hidden) continue;
+        if (g.spacingAfter) alignExtent = rl.width - letterSpacing;
+        break;
+      }
+    }
     let xOffset = 0;
-    if (textAlign === 'center') xOffset = (alignWidth - rl.width) / 2;
-    else if (textAlign === 'right') xOffset = alignWidth - rl.width;
+    if (textAlign === 'center') xOffset = (alignWidth - alignExtent) / 2;
+    else if (textAlign === 'right') xOffset = alignWidth - alignExtent;
+    if (xOffset === 0) xOffset = 0; // normalize -0 produced by (W - W) edge cases
 
     // text-align: justify（CSS Text 3 §7.3）：仅软折行收尾的非段落末行参与拉伸——硬换行前
     // （endKind 'hard-break'）与段尾/末行（'paragraph-end'/末行）都是段落末行，不得拉伸。
@@ -1879,7 +1905,7 @@ function buildRawLine(items, start, contentEnd, letterSpacing, wordSpacing, read
       let hyphAdvance = Math.max(0, reader ? Number(reader.getAdvance(0x2d)) : 0);
       if (!Number.isFinite(hyphAdvance)) hyphAdvance = 0;
       const advancePx = hyphAdvance + (it.spacingAfter ? letterSpacing : 0);
-      const glyph = { codePoint: 0x2d, char: '-', advancePx, relX: pen, hidden: false, softHyphen: true, justifySpace: false };
+      const glyph = { codePoint: 0x2d, char: '-', advancePx, relX: pen, hidden: false, softHyphen: true, justifySpace: false, spacingAfter: !!it.spacingAfter };
       if (reader && reader.getFontId) {
         const hyphFontId = reader.getFontId(0x2d);
         if (hyphFontId !== undefined) glyph.fontId = hyphFontId;
@@ -1898,6 +1924,7 @@ function buildRawLine(items, start, contentEnd, letterSpacing, wordSpacing, read
       relX: pen,
       hidden: !!it.hidden,
       justifySpace: it.kind === 'space',
+      spacingAfter: !!it.spacingAfter,
     };
     if (it.fontId !== undefined) glyph.fontId = it.fontId;
     glyphs.push(glyph);
