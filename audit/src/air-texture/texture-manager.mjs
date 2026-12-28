@@ -83,7 +83,7 @@ const FALLBACK_GL = Object.freeze({
   REPEAT: 0x2900,
   MIRRORED_REPEAT: 0x8370,
   SRGB8: 0x8c41,
-  SRGB8_ALPHA8: 0x805b,
+  SRGB8_ALPHA8: 0x8c43,
   ACTIVE_TEXTURE: 0x84e0,
   UNPACK_ALIGNMENT: 0x0cf5,
   UNPACK_SKIP_PIXELS: 0x0cf4,
@@ -251,7 +251,8 @@ function normalizeColorSpaceOption(options) {
   const compact = hint.replace(/[^a-z0-9]/g, '');
   if (compact === '' || compact === 'srgb' || compact === 'srgb8' || compact === 'srgbalpha8'
     || compact === 'srgb8alpha8' || compact === 'srgblinear') return 'srgb';
-  if (compact === 'linear' || compact === 'linearrgb' || compact === 'nocolorspace'
+  if (compact === 'linear' || compact === 'linearrgb' || compact === 'linearsrgb' || compact === 'displayp3'
+    || compact === 'nocolorspace'
     || compact === 'rgba8' || compact === 'rgba16f' || compact === 'rgba32f') return 'linear';
   throw new RangeError(`createTexture: unsupported colorSpace "${describeValue(raw)}" (expected srgb or linear)`);
 }

@@ -37,8 +37,7 @@ function enableUnpackReadback(gl) {
   };
 }
 
-const SRGB8 = 0x8058; // GL.RGBA8
-const SRGB8_ALPHA8 = 0x805b; // GL.SRGB8_ALPHA8
+const SRGB8_ALPHA8 = 0x8c43; // WebGL2 GL.SRGB8_ALPHA8 (mock omits the constant, so the fallback must be this enum)
 const RGBA8 = 0x8058; // GL.RGBA8 (linear storage)
 
 function storageFormats(gl) {
@@ -94,10 +93,18 @@ test('colorSpace: srgb vs linear/no-color-space on the same source+key do not co
   assert.equal(tm.getTextureInfo(linear).refCount, 2);
   assert.equal(tm.getTextureInfo(srgb).refCount, 1, 'srgb entry untouched by the linear dedupe hit');
 
-  // Unknown color spaces are rejected loudly instead of silently
-  // aliasing onto the srgb storage.
+  // Standard canvas colorSpace spellings ('linear-srgb', 'display-p3')
+  // map to linear storage instead of throwing, and dedupe with the
+  // explicit linear entry.
+  const linearSrgb = tm.createTexture({ key: 'hero', width: 2, height: 2, source: src, colorSpace: 'linear-srgb' });
+  assert.equal(linearSrgb, linear, "'linear-srgb' resolves to the linear entry");
+  const displayP3 = tm.createTexture({ key: 'hero', width: 2, height: 2, source: src, colorSpace: 'display-p3' });
+  assert.equal(displayP3, linear, "'display-p3' resolves to the linear entry");
+  assert.equal(tm.getTextureInfo(displayP3).colorSpace, 'linear');
+
+  // Truly unknown color spaces are rejected loudly.
   assert.throws(
-    () => tm.createTexture({ key: 'hero', width: 2, height: 2, source: src, colorSpace: 'display-p3' }),
+    () => tm.createTexture({ key: 'hero', width: 2, height: 2, source: src, colorSpace: 'bogus-space' }),
     /colorSpace/,
   );
 });
