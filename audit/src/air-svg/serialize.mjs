@@ -443,18 +443,32 @@ function xmlSafeText(value) {
   return out;
 }
 
+// Already-escaped XML references (the predefined entities this serializer
+// itself emits) pass through verbatim: a stored value arriving pre-escaped
+// — a literal `&amp;` set via setAttribute, carried by a duck-typed node,
+// or left over from an earlier serialization — keeps its single escape
+// instead of growing a second one (`&amp;amp;`). A bare `&` and non-XML
+// references (`&copy;`, `&amp` without `;`, numeric refs) still escape
+// once, so emitted markup stays well-formed standalone XML.
+const XML_ESCAPED_REF_RE = /&(?:amp|lt|gt|quot|apos);|[&<>]/g;
+const XML_ESCAPED_REF_ATTR_RE = /&(?:amp|lt|gt|quot|apos);|[&"<]/g;
+
 function escapeText(s) {
-  return xmlSafeText(s)
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;');
+  return xmlSafeText(s).replace(XML_ESCAPED_REF_RE, (m) => {
+    if (m === '&') return '&amp;';
+    if (m === '<') return '&lt;';
+    if (m === '>') return '&gt;';
+    return m;
+  });
 }
 
 function escapeAttr(s) {
-  return xmlSafeText(s)
-    .replace(/&/g, '&amp;')
-    .replace(/"/g, '&quot;')
-    .replace(/</g, '&lt;');
+  return xmlSafeText(s).replace(XML_ESCAPED_REF_ATTR_RE, (m) => {
+    if (m === '&') return '&amp;';
+    if (m === '"') return '&quot;';
+    if (m === '<') return '&lt;';
+    return m;
+  });
 }
 
 function clamp01(n) {
