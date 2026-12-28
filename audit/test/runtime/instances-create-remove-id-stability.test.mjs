@@ -430,7 +430,6 @@ test('interleaved live instances keep independent ids and records across churn',
 
   const replacement = store.mountInstance('stab.basic', { a: 300 });
   assert.equal(replacement.slotIndex, ephemeral.slotIndex);
-  assert.equal(kept.slotIndex, replacement.slotIndex === kept.slotIndex ? kept.slotIndex : kept.slotIndex);
   assert.notEqual(replacement.slotIndex, kept.slotIndex);
   assert.equal(store.mountedCount, 2);
 
