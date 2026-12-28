@@ -21,7 +21,13 @@
  *       BOX 分支按 vExtra.y（= aExtra[1]）走 borderPerimeterS + borderDashCoverage 周期
  *       遮罩：dashed 的 dash=gap=2×borderWidth、dotted 的 dash=gap=borderWidth（CSS px，
  *       周期分别 4w/2w，1–2px 边框周期 4–8px）；周期由 borderW 推导且下限 0.0001，既不
- *       额外占槽也不除零。实边走原 combineFillAndBorder 路径，数值不变。M996 非均匀逐边边框
+ *       额外占槽也不除零。实边走原 combineFillAndBorder 路径，数值不变。非均匀虚线/点线
+ *       （M1391 rework，rev r1 P2）：per-side 宽度改挂空闲的 BOX `aUVRect` 槽
+ *       （[top,right,bottom,left] CSS px，均匀虚线写 [0,0,0,0] sentinel），且 plan item
+ *       不再携带 `borderWidths`，batch.mjs 逐边分解因此不触发、走统一 shader 路径：
+ *       BOX 分支按全盒弧长 borderPerimeterS 取遮罩，但某侧宽度为 0 时该侧不画、
+ *       dash 周期用该侧自身宽度。实边非均匀仍走 batch.mjs 条带分解（逐字节不变）。
+ *       M996 非均匀逐边边框
  *       （border-top:1px、其余 0 等）不在 shader 内展开：打包层
  *       （batch.mjs expandPerSideBorderSpecs）在写入前把逐边宽度分解为
  *       去描边填充副本（宽度 0）+ 每条非零边一条纯填充条带 BOX 实例，
@@ -251,6 +257,11 @@ export const EXTRA_SLOTS = Object.freeze({
   // M1391: BOX border style code (0 solid/none, 2 dashed, 3 dotted). GLSL
   // reads vExtra.y = aExtra[1]; render-plan packs the same slot.
   borderPattern: 1,
+  // M1391 rework: non-uniform dashed/dotted per-side widths do NOT live in
+  // aExtra (no free aExtra slot on BOX) — render-plan packs them into the
+  // idle BOX aUVRect attribute ([top, right, bottom, left] CSS px; uniform
+  // dashed packs the [0, 0, 0, 0] sentinel). GLSL reads vUVRect in the BOX
+  // branch only when borderPattern is dashed/dotted.
   shadowBlur: 0,
   shadowSpread: 1,
   shadowOffsetX: 2,
@@ -856,9 +867,29 @@ export const MAIN_FRAGMENT_SHADER = [
   '    }',
   '    int borderPattern = int(vExtra.y + 0.5);',
   '    // M1391: dashed/dotted border ring (vExtra.y = aExtra[1] borderPattern).',
+  '    // M1391 rework: non-uniform widths ride vUVRect [top,right,bottom,left] CSS px',
+  '    // ([0,0,0,0] sentinel = uniform). A side paints only when its width > 0, and',
+  '    // the dash period uses that side width on the full-box arc; the covInner ring',
+  '    // (max borderW) keeps side seams hard while outer/inner edges stay AA.',
   '    vec4 outC;',
   '    if (borderW > 0.0 && (borderPattern == BORDER_PATTERN_DASHED || borderPattern == BORDER_PATTERN_DOTTED)) {',
-  '      float ringMask = borderDashCoverage(borderPerimeterS(vLocalPx, vHalfSizePx, radiiPx), borderW, borderPattern);',
+  '      vec4 sideW = vUVRect * uDpr;',
+  '      bool uniformW = sideW.x == sideW.y && sideW.y == sideW.z && sideW.z == sideW.w;',
+  '      float ringMask = 0.0;',
+  '      if (uniformW) {',
+  '        ringMask = borderDashCoverage(borderPerimeterS(vLocalPx, vHalfSizePx, radiiPx), borderW, borderPattern);',
+  '      } else if (vBorderColor.a > 0.0) {',
+  '        vec2 lp = vLocalPx + vHalfSizePx;',
+  '        float arc = borderPerimeterS(vLocalPx, vHalfSizePx, radiiPx);',
+  '        vec4 sd4 = vec4(lp.y, vHalfSizePx.x * 2.0 - lp.x, vHalfSizePx.y * 2.0 - lp.y, lp.x);',
+  '        for (int side = 0; side < 4; side++) {',
+  '          float sw = sideW[side];',
+  '          if (sw <= 0.0 || sd4[side] > sw) continue;',
+  '          float sideMask = borderDashCoverage(arc, sw, borderPattern);',
+  '          if (sideMask > ringMask) ringMask = sideMask;',
+  '        }',
+  '        if (covOuter - covInner <= 0.0) ringMask = 0.0;',
+  '      }',
   '      outC = combineFillAndBorderMasked(toPremul(vColor), covOuter, covInner, ringMask, borderW, vBorderColor) * clipCov;',
   '    } else {',
   '      outC = combineFillAndBorder(toPremul(vColor), covOuter, covInner, borderW, vBorderColor) * clipCov;',

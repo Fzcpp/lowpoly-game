@@ -339,7 +339,12 @@
  *     BOX / border: [borderWidth, borderPattern, 0, 0] (M1391: borderPattern 0 solid,
  *       2 dashed, 3 dotted in aExtra[EXTRA_SLOTS.borderPattern]; dashed/dotted border
  *       items carry `borderStyle` + an explicit `aExtra` quad so batch.mjs repack keeps
- *       the slot; solid/none borders stay [borderWidth, 0, 0, 0]);
+ *       the slot; solid/none borders stay [borderWidth, 0, 0, 0]). M1391 rework:
+ *       non-uniform dashed/dotted BOX items additionally carry the four widths in
+ *       `uvRect`/`aUVRect` ([top, right, bottom, left] CSS px; uniform dashed uses
+ *       the [0, 0, 0, 0] sentinel) and omit `borderWidths`, so batch.mjs keeps the
+ *       uniform fast path and the shader masks per side (solid non-uniform still
+ *       decomposes into strips there, byte-identical);
  *     BOX + OUTER_SHADOW / INSET_SHADOW flag: [blur, spread, offsetX, offsetY] on the unexpanded element rect;
  *     LINEAR_GRAD: [angleDeg, stopBase, stopCount, borderWidth];
  *     RADIAL_GRAD: [rx, ry, centerX, centerY] with aUVRect=[stopBase, stopCount, 0, 0];
@@ -7671,6 +7676,21 @@ export function buildRenderPlan(input = {}) {
     if (fields.borderStyle === BORDER_STYLE.DASHED || fields.borderStyle === BORDER_STYLE.DOTTED) {
       item.borderStyle = fields.borderStyle;
       item.aExtra = [item.borderWidth, fields.borderStyle, 0, 0];
+      // M1391 rework (rev r1 P2): non-uniform dashed/dotted BOX borders keep the
+      // uniform shader path instead of batch.mjs per-side strip decomposition
+      // (which painted those strips solid). The four widths ride the otherwise
+      // unused BOX `uvRect` slot ([top, right, bottom, left] CSS px; the shader
+      // reads vUVRect), and `borderWidths` is dropped so
+      // expandPerSideBorderSpecs sees a uniform spec and leaves the item intact.
+      // Uniform dashed writes the [0, 0, 0, 0] sentinel (all-equal in GLSL).
+      if (item.kind === RENDER_KIND.BOX) {
+        if (item.borderWidths) {
+          item.uvRect = item.borderWidths.slice();
+          delete item.borderWidths;
+        } else {
+          item.uvRect = [0, 0, 0, 0];
+        }
+      }
     }
     const index = items.length;
     items.push(item);
@@ -9625,6 +9645,25 @@ export function renderPlanItemToInstanceFields(item) {
       }
     }
   }
+  // M1391 rework: dashed/dotted BOX items pack their per-side widths into the
+  // idle aUVRect slot (GLSL vUVRect; see emitItem). Manually built items with
+  // `borderWidths` derive the same encoding; uniform dashed packs the
+  // all-zero sentinel so the shader's all-equal check stays on the uniform
+  // path. Solid BOX UVs are untouched (byte-identical).
+  let packedUV = uv;
+  if (kind === RENDER_KIND.BOX || kind === 0) {
+    const packedPattern = Math.round(finiteOr(packedExtra[1], 0));
+    if (packedPattern === BORDER_STYLE.DASHED || packedPattern === BORDER_STYLE.DOTTED) {
+      if (Array.isArray(item.borderWidths) && item.borderWidths.length >= 4) {
+        const widths4 = [0, 1, 2, 3].map((i) => Math.max(0, finiteOr(Number(item.borderWidths[i]), 0)));
+        packedUV = (widths4[0] === widths4[1] && widths4[1] === widths4[2] && widths4[2] === widths4[3])
+          ? [0, 0, 0, 0]
+          : widths4;
+      } else if (!Array.isArray(item.uvRect)) {
+        packedUV = [0, 0, 0, 0];
+      }
+    }
+  }
   // M625: GLYPH text-stroke encodes exactly like air-render batch.mjs (flag bit 6,
   // aExtra [width, sdfRadiusPx=1.5, 0, 0], stroke color in aBorderColor). Items without
   // a valid stroke keep their historical flags/extra/borderColor byte-identically.
@@ -9662,7 +9701,7 @@ export function renderPlanItemToInstanceFields(item) {
     aExtra: packedExtra,
     aBorderColor: packedBorderColor,
     aClipRect: clip,
-    aUVRect: uv,
+    aUVRect: packedUV,
   };
 }
 

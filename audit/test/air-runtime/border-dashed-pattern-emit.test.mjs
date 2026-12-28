@@ -275,8 +275,15 @@ test('M1391 GLSL BOX branch masks only the border ring for dashed/dotted and kee
     'if (borderW > 0.0 && (borderPattern == BORDER_PATTERN_DASHED || borderPattern == BORDER_PATTERN_DOTTED)) {',
   ));
   assert.ok(MAIN_FRAGMENT_SHADER.includes(
-    'float ringMask = borderDashCoverage(borderPerimeterS(vLocalPx, vHalfSizePx, radiiPx), borderW, borderPattern);',
-  ));
+    'ringMask = borderDashCoverage(borderPerimeterS(vLocalPx, vHalfSizePx, radiiPx), borderW, borderPattern);',
+  ), 'uniform dashed branch stays on the mirrored full-box arc');
+  // M1391 rework (rev r1 P2): non-uniform widths ride vUVRect (BOX aUVRect slot);
+  // a zero-width side paints nothing and each side dashes at its own width.
+  assert.ok(MAIN_FRAGMENT_SHADER.includes('vec4 sideW = vUVRect * uDpr;'));
+  assert.ok(MAIN_FRAGMENT_SHADER.includes('bool uniformW = sideW.x == sideW.y && sideW.y == sideW.z && sideW.z == sideW.w;'));
+  assert.ok(MAIN_FRAGMENT_SHADER.includes('float sideMask = borderDashCoverage(arc, sw, borderPattern);'));
+  assert.ok(MAIN_FRAGMENT_SHADER.includes('if (sw <= 0.0 || sd4[side] > sw) continue;'));
+  assert.ok(MAIN_FRAGMENT_SHADER.includes('if (covOuter - covInner <= 0.0) ringMask = 0.0;'));
   assert.ok(MAIN_FRAGMENT_SHADER.includes(
     'outC = combineFillAndBorderMasked(toPremul(vColor), covOuter, covInner, ringMask, borderW, vBorderColor) * clipCov;',
   ));
@@ -393,4 +400,59 @@ test('M1391 borderPerimeterS: rounded-rect arc length is continuous across sides
 
   // Degenerate box (zero half size) returns 0 instead of NaN.
   assert.equal(borderPerimeterS(0, 0, 0, 0, [0, 0, 0, 0]), 0);
+});
+
+test('M1391 rework non-uniform dashed/dotted BOX borders keep the uniform shader path (no per-side strip decomposition)', () => {
+  const OFF_UV = INSTANCE_ATTRIBS.find((a) => a.name === 'aUVRect').offsetFloats;
+  const OFF_EX2 = INSTANCE_ATTRIBS.find((a) => a.name === 'aExtra').offsetFloats;
+
+  // [2,0,2,0] dashed: widths ride uvRect, borderWidths is dropped, packed
+  // slots and the batch repack match, and expandPerSideBorderSpecs is a no-op.
+  const planNu = planForStyle(() => ({ borderWidths: [2, 0, 2, 0], borderStyle: 'dashed', borderColor: [1, 0, 0, 1], bgColor: [0, 0, 1, 1] }));
+  const itemNu = planNu.items[0];
+  assert.equal(itemNu.borderStyle, BORDER_STYLE.DASHED);
+  assert.equal('borderWidths' in itemNu, false, 'non-uniform dashed item carries no borderWidths (decomposition trigger removed)');
+  assert.deepEqual(itemNu.uvRect, [2, 0, 2, 0], 'per-side widths ride the BOX uvRect slot');
+  assert.deepEqual(itemNu.aExtra, [2, 2, 0, 0]);
+  const packedNu = packRenderPlan(planNu);
+  assert.deepEqual(Array.from(packedNu.buffer.slice(OFF_UV, OFF_UV + 4)), [2, 0, 2, 0]);
+  assert.deepEqual(Array.from(packedNu.buffer.slice(OFF_EX2, OFF_EX2 + 4)), [2, 2, 0, 0]);
+  assert.equal(expandPerSideBorderSpecs(itemNu).length, 1, 'batch.mjs leaves the item on the uniform fast path');
+  const fieldsNu = createInstanceFields(itemNu, null);
+  assert.deepEqual(fieldsNu.aUVRect, [2, 0, 2, 0], 'batch repack preserves the width slot verbatim');
+  assert.deepEqual(fieldsNu.aExtra, [2, 2, 0, 0], 'batch repack preserves the pattern slot verbatim');
+  const targetNu = new Float32Array(INSTANCE_STRIDE_FLOATS * 2);
+  writeInstanceWithTextShadow(targetNu, 0, itemNu, null);
+  assert.deepEqual(Array.from(targetNu.slice(OFF_UV, OFF_UV + 4)), [2, 0, 2, 0]);
+  assert.deepEqual(Array.from(targetNu.slice(OFF_EX2, OFF_EX2 + 4)), [2, 2, 0, 0]);
+
+  // Right/left-only dotted carries its widths and code 3 the same way.
+  const planDot = planForStyle(() => ({ borderWidths: [0, 3, 0, 3], borderStyle: 'dotted', borderColor: [1, 0, 0, 1] }));
+  assert.deepEqual(planDot.items[0].uvRect, [0, 3, 0, 3]);
+  assert.equal(planDot.items[0].aExtra[1], BORDER_STYLE.DOTTED);
+  assert.equal('borderWidths' in planDot.items[0], false);
+
+  // Uniform dashed writes the all-zero sentinel; the shader treats it as uniform.
+  const planUni = planForStyle(() => ({ borderWidths: [2, 2, 2, 2], borderStyle: 'dashed', borderColor: [0, 0, 1, 1] }));
+  assert.deepEqual(planUni.items[0].uvRect, [0, 0, 0, 0]);
+  assert.deepEqual(Array.from(packRenderPlan(planUni).buffer.slice(OFF_UV, OFF_UV + 4)), [0, 0, 0, 0]);
+
+  // Regression: non-uniform SOLID keeps borderWidths, null uvRect, the legacy
+  // packed UV and full strip decomposition (byte-identical).
+  const planSolid = planForStyle(() => ({ borderWidths: [2, 0, 2, 0], borderStyle: 'solid', borderColor: [1, 0, 0, 1], bgColor: [0, 0, 1, 1] }));
+  const itemSolid = planSolid.items[0];
+  assert.deepEqual(itemSolid.borderWidths, [2, 0, 2, 0]);
+  assert.equal(itemSolid.uvRect, null);
+  assert.equal('borderStyle' in itemSolid, false);
+  assert.ok(expandPerSideBorderSpecs(itemSolid).length > 1, 'solid non-uniform still decomposes into strips');
+  assert.deepEqual(Array.from(packRenderPlan(planSolid).buffer.slice(OFF_UV, OFF_UV + 4)), [0, 0, 1, 1]);
+
+  // Manually built dashed items with borderWidths derive the same encoding.
+  const manualFields = renderPlanItemToInstanceFields({
+    kind: RENDER_KIND.BOX, rect: [0, 0, 50, 30], borderWidth: 2,
+    borderWidths: [2, 0, 2, 0], borderStyle: BORDER_STYLE.DASHED,
+    borderColor: [1, 0, 0, 1], color: [0, 0, 1, 1],
+  });
+  assert.deepEqual(manualFields.aUVRect, [2, 0, 2, 0]);
+  assert.equal(manualFields.aExtra[1], BORDER_STYLE.DASHED);
 });
