@@ -440,12 +440,14 @@ function normalizeHueDegrees(h) {
   return ((h % 360) + 360) % 360;
 }
 
-// CSS Color 4 sample code marks hue as missing (NaN) for achromatic colors;
-// a missing hue takes the other operand's hue during interpolation.
+// CSS Color 4 §4.4.1 powerless color components: converting to a polar
+// space treats the hue as missing (NaN) when chroma/saturation is at or
+// below the space's epsilon, zeroes the colorfulness component, and a
+// missing hue takes the other operand's hue during interpolation.
 function polarCoordsFromCartesian(l, a, b, hueEpsilon) {
   const c = Math.hypot(a, b);
-  const hue = c <= hueEpsilon ? NaN : normalizeHueDegrees((Math.atan2(b, a) * 180) / Math.PI);
-  return [l, c, hue];
+  if (c <= hueEpsilon) return [l, 0, NaN];
+  return [l, c, normalizeHueDegrees((Math.atan2(b, a) * 180) / Math.PI)];
 }
 
 function oklchFromSrgb(r, g, b) {
@@ -459,12 +461,17 @@ function lchFromSrgb(r, g, b) {
 }
 
 function hslFromSrgb(r, g, b) {
+  // CSS Color 4 §4.4.1 / §7.1 sample code: HSL saturation <= 0.001 (1e-5 on
+  // the 0..1 scale) or near-black/near-white lightness makes hue powerless;
+  // hue becomes missing (NaN) and saturation is zeroed.
+  const eps = 1e-5;
   const max = Math.max(r, g, b);
   const min = Math.min(r, g, b);
   const l = (max + min) / 2;
   const d = max - min;
-  if (d === 0) return [NaN, 0, l];
+  if (d === 0 || Math.min(l, 1 - l) <= eps) return [NaN, 0, l];
   const s = (max - l) / Math.min(l, 1 - l);
+  if (s <= eps) return [NaN, 0, l];
   let h;
   if (max === r) h = (g - b) / d + (g < b ? 6 : 0);
   else if (max === g) h = (b - r) / d + 2;
@@ -473,8 +480,13 @@ function hslFromSrgb(r, g, b) {
 }
 
 function hwbFromSrgb(r, g, b) {
+  // CSS Color 4 §4.4.1 / §8.1 sample code: whiteness + blackness >= 99.999%
+  // (1 - 1e-5 on the 0..1 scale) makes the HWB hue powerless (missing/NaN).
+  const w = Math.min(r, g, b);
+  const bl = 1 - Math.max(r, g, b);
+  if (w + bl >= 1 - 1e-5) return [NaN, w, bl];
   const [h] = hslFromSrgb(r, g, b);
-  return [h, Math.min(r, g, b), 1 - Math.max(r, g, b)];
+  return [h, w, bl];
 }
 
 function rgbFromHwb(h, w, b, a) {

@@ -146,9 +146,10 @@ function refSrgbFromLab([l, a, b]) {
 }
 
 function refPolarFromCartesian(l, a, b, epsilon) {
+  // CSS Color 4 §4.4.1: once hue is powerless/missing, chroma is zeroed too.
   const c = Math.hypot(a, b);
-  const hue = c <= epsilon ? NaN : refNormHue((Math.atan2(b, a) * 180) / Math.PI);
-  return [l, c, hue];
+  if (c <= epsilon) return [l, 0, NaN];
+  return [l, c, refNormHue((Math.atan2(b, a) * 180) / Math.PI)];
 }
 
 function refCartesianFromPolar(l, c, h) {
@@ -195,13 +196,18 @@ function refHslToRgb(h, s, l) {
   return [refHueChannel(p, q, hh + 1 / 3), refHueChannel(p, q, hh), refHueChannel(p, q, hh - 1 / 3)];
 }
 
+// CSS Color 4 §4.4.1 / §7.1 sample code: saturation <= 1e-5 (0.001% on the
+// 0..100 scale) or near-black/near-white lightness (|L| <= 1e-5 or
+// |1 - L| <= 1e-5) makes hue powerless -> sat 0 and hue NaN.
 function refRgbToHsl([r, g, b]) {
+  const eps = 1e-5;
   const max = Math.max(r, g, b);
   const min = Math.min(r, g, b);
   const l = (max + min) / 2;
   const d = max - min;
-  if (d === 0) return [NaN, 0, l];
+  if (d === 0 || Math.min(l, 1 - l) <= eps) return [NaN, 0, l];
   const s = (max - l) / Math.min(l, 1 - l);
+  if (s <= eps) return [NaN, 0, l];
   let h;
   if (max === r) h = (g - b) / d + (g < b ? 6 : 0);
   else if (max === g) h = (b - r) / d + 2;
@@ -219,9 +225,13 @@ function refHwbToRgb(h, w, b) {
   return [pure[0] * f + w, pure[1] * f + w, pure[2] * f + w];
 }
 
+// CSS Color 4 §4.4.1 / §8.1 sample code: whiteness + blackness >= 99.999%
+// (1 - 1e-5 on the 0..1 scale) makes the HWB hue powerless (NaN).
 function refRgbToHwb(rgb) {
-  const [h] = refRgbToHsl(rgb);
-  return [h, Math.min(...rgb), 1 - Math.max(...rgb)];
+  const w = Math.min(...rgb);
+  const bl = 1 - Math.max(...rgb);
+  if (w + bl >= 1 - 1e-5) return [NaN, w, bl];
+  return [refRgbToHsl(rgb)[0], w, bl];
 }
 
 const REF_SPACES = {
@@ -618,6 +628,81 @@ test('M1502 hwb: alpha premultiplication, under-total alpha and transparent', ()
   // w = 1 dominates -> white at alpha .5 (w + b >= 1 gray normalization).
   assertColor('color-mix(in hwb, rgba(255,0,0,0) 50%, white 50%)', [1, 1, 1, 0.5], 1e-9);
   assertColor('color-mix(in hwb, transparent, transparent)', [0, 0, 0, 0], 0);
+});
+
+test('M1502 R1: HSL/HWB powerless-hue epsilons (CSS Color 4 §4.4.1/§7.1/§8.1) match review repro goldens', () => {
+  const cases = [
+    ['color-mix(in hsl, color(display-p3 0.5 0.5 0.5), blue)', [0.25, 0.25, 0.75, 1]],
+    ['color-mix(in hwb, color(display-p3 0.5 0.5 0.5), blue)', [0.25, 0.25, 0.75, 1]],
+    ['color-mix(in hsl, lab(50 0 0), blue)', [0.24158165, 0.24158165, 0.72474496, 1]],
+    ['color-mix(in hsl, oklab(0.55 0 0), blue)', [0.23617399, 0.23617399, 0.70852196, 1]],
+    ['color-mix(in hsl, oklch(0.9 0 0), blue)', [0.52736242, 0.52736242, 0.84245414, 1]],
+    ['color-mix(in hwb, lab(50 0 0), blue)', [0.2331633, 0.2331633, 0.73316331, 1]],
+    ['color-mix(in hwb, hwb(120 59.999% 40%), blue)', [0.299995, 0.299995, 0.8, 1]],
+    ['color-mix(in hsl, rgb(0.00001% 0 0), blue)', [0.125, 0.125, 0.375, 1]],
+  ];
+  const lefts = [
+    'color(display-p3 0.5 0.5 0.5)',
+    'lab(50 0 0)',
+    'oklab(0.55 0 0)',
+    'oklch(0.9 0 0)',
+    'rgb(0.00001% 0 0)',
+  ];
+  // Every left operand is achromatic within the CSS Color 4 epsilons: both
+  // hsl and hwb forward conversions must mark hue powerless (NaN) and hsl
+  // must zero saturation once the hue is missing.
+  for (const css of lefts) {
+    const left = parseColor(css);
+    assert.ok(left, `${css} parses`);
+    const hsl = refRgbToHsl([left.r, left.g, left.b]);
+    assert.ok(Number.isNaN(hsl[0]), `${css}: hsl hue powerless (NaN), got ${hsl[0]}`);
+    assert.equal(hsl[1], 0, `${css}: hsl saturation zeroed`);
+    assert.ok(Number.isNaN(hsl[0]) || Number.isFinite(hsl[0]), `${css}: hue is NaN or finite`);
+    assert.ok(Number.isFinite(hsl[2]) && hsl[2] >= 0 && hsl[2] <= 1, `${css}: hsl lightness finite in [0,1]`);
+    const hwb = refRgbToHwb([left.r, left.g, left.b]);
+    assert.ok(Number.isNaN(hwb[0]), `${css}: hwb hue powerless (NaN), got ${hwb[0]}`);
+    assert.ok(Number.isNaN(hwb[0]) || Number.isFinite(hwb[0]), `${css}: hwb hue is NaN or finite`);
+  }
+  // hwb(120 59.999% 40%): W + B = 99.999% >= 1 - 1e-5 -> HWB hue powerless,
+  // while HSL saturation (~1.25e-5) sits just above the HSL epsilon so hsl
+  // still sees hue 120deg.
+  const edge = parseColor('hwb(120 59.999% 40%)');
+  assert.ok(edge);
+  const edgeRgb = [edge.r, edge.g, edge.b];
+  assert.ok(Number.isNaN(refRgbToHwb(edgeRgb)[0]), 'hwb edge: hue powerless');
+  assert.ok(Math.abs(refRgbToHsl(edgeRgb)[0] - 120) < 1e-3, 'hwb edge: hsl hue stays 120');
+  for (const [css, expected] of cases) {
+    const mixed = assertColor(css, expected, EPS);
+    for (const k of ['r', 'g', 'b', 'a']) {
+      assert.ok(Number.isFinite(mixed[k]), `${css}: ${k} finite (NaN hue never leaks): ${mixed[k]}`);
+    }
+  }
+  // The test-side oracle with the same epsilon rules reproduces every golden.
+  const p3Gray = parseColor('color(display-p3 0.5 0.5 0.5)');
+  assert.ok(p3Gray);
+  const p3Rgba = [p3Gray.r, p3Gray.g, p3Gray.b, p3Gray.a];
+  assertRgba(parseColor('color-mix(in hsl, color(display-p3 0.5 0.5 0.5), blue)'), referenceMix('hsl', p3Rgba, BLUE, 0.5, 0.5), TIGHT, 'oracle hsl p3 gray');
+  assertRgba(parseColor('color-mix(in hwb, color(display-p3 0.5 0.5 0.5), blue)'), referenceMix('hwb', p3Rgba, BLUE, 0.5, 0.5), TIGHT, 'oracle hwb p3 gray');
+  const labGray = parseColor('lab(50 0 0)');
+  assert.ok(labGray);
+  const labRgba = [labGray.r, labGray.g, labGray.b, labGray.a];
+  assertRgba(parseColor('color-mix(in hsl, lab(50 0 0), blue)'), referenceMix('hsl', labRgba, BLUE, 0.5, 0.5), TIGHT, 'oracle hsl lab gray');
+  assertRgba(parseColor('color-mix(in hwb, lab(50 0 0), blue)'), referenceMix('hwb', labRgba, BLUE, 0.5, 0.5), TIGHT, 'oracle hwb lab gray');
+  const oklabGray = parseColor('oklab(0.55 0 0)');
+  assert.ok(oklabGray);
+  assertRgba(parseColor('color-mix(in hsl, oklab(0.55 0 0), blue)'), referenceMix('hsl', [oklabGray.r, oklabGray.g, oklabGray.b, 1], BLUE, 0.5, 0.5), TIGHT, 'oracle hsl oklab gray');
+  const oklchGray = parseColor('oklch(0.9 0 0)');
+  assert.ok(oklchGray);
+  assertRgba(parseColor('color-mix(in hsl, oklch(0.9 0 0), blue)'), referenceMix('hsl', [oklchGray.r, oklchGray.g, oklchGray.b, 1], BLUE, 0.5, 0.5), TIGHT, 'oracle hsl oklch gray');
+  assertRgba(parseColor('color-mix(in hwb, hwb(120 59.999% 40%), blue)'), referenceMix('hwb', [edge.r, edge.g, edge.b, 1], BLUE, 0.5, 0.5), TIGHT, 'oracle hwb edge');
+  const nearBlack = parseColor('rgb(0.00001% 0 0)');
+  assert.ok(nearBlack);
+  assertRgba(parseColor('color-mix(in hsl, rgb(0.00001% 0 0), blue)'), referenceMix('hsl', [nearBlack.r, nearBlack.g, nearBlack.b, 1], BLUE, 0.5, 0.5), TIGHT, 'oracle hsl near-black');
+  // §4.4.1: polarCoordsFromCartesian zeroes tiny chroma once hue is missing.
+  assertColor('color-mix(in lch, white, white)', WHITE, TIGHT);
+  assertColor('color-mix(in oklch, white, white)', WHITE, TIGHT);
+  const okGrayMix = assertColor('color-mix(in oklch, white, black)', [0.388572859, 0.388572859, 0.388572859, 1], TIGHT);
+  for (const k of ['r', 'g', 'b', 'a']) assert.ok(Number.isFinite(okGrayMix[k]), `oklch white/black ${k} finite`);
 });
 
 // ---------------------------------------------------------------------------
