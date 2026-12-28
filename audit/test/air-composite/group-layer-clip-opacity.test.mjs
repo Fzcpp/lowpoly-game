@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createMockGL, srcModuleUrl } from './helpers.mjs';
 import { createFboPool } from '../../src/air-composite/fbo-pool.mjs';
+import { RenderContractError } from '../../src/air-contracts/scene-validate.mjs';
 
 // Namespace import so a missing `shouldAllocateGroupLayer` export fails its own
 // assertions below instead of aborting the whole file at link time.
@@ -90,7 +91,7 @@ test('m1262: top-level boxShadow on the group expands the layer for the badge', 
   assert.deepEqual(env.errors, []);
 });
 
-test('m1262: finite guards — Infinity bounds fail closed, huge finite reach caps inside the pool', () => {
+test('m1262: finite guards — Infinity bounds fail closed, huge finite reach fails fast with RenderContractError', () => {
   const { env, pool, comp, acquireSizes } = setup();
   assert.throws(
     () => comp.beginGroup({ opacity: 0.5, bounds: [0, 0, Infinity, 40] }),
@@ -106,17 +107,25 @@ test('m1262: finite guards — Infinity bounds fail closed, huge finite reach ca
   }]);
   assert.deepEqual(inf, { x: 10, y: 10, width: 120, height: 40 });
 
-  // Finite-but-enormous spread caps to the pool limits while containing the badge.
-  const h = comp.beginGroup({
-    opacity: 0.5,
-    bounds: BADGE,
-    children: [{ bounds: BADGE, boxShadow: '0 0 0 10000px black' }],
-  });
-  assert.ok(h.layerRect.width <= 2048 && h.layerRect.height <= 2048, 'within pool max');
-  assert.ok(h.layerRect.x <= 10 && h.layerRect.y <= 10, 'badge stays inside the capped layer');
-  assert.ok(h.layerRect.x + h.layerRect.width >= 130 && h.layerRect.y + h.layerRect.height >= 50);
-  assert.ok([h.layerRect.x, h.layerRect.y, h.layerRect.width, h.layerRect.height].every(Number.isFinite));
-  comp.endGroup(h);
+  // M1477 (blueprint §4.3): finite-but-enormous spread exceeding the pool/
+  // device limit fails fast with RenderContractError BEFORE acquire instead
+  // of silently clamping to the pool max and drawing a clipped shadow window.
+  assert.throws(
+    () => comp.beginGroup({
+      opacity: 0.5,
+      bounds: BADGE,
+      children: [{ bounds: BADGE, boxShadow: '0 0 0 10000px black' }],
+    }),
+    (err) => err instanceof RenderContractError
+      && err.code === 'FBO_EXTENT_EXCEEDS_LIMIT'
+      && err.context.maxWidth === 2048
+      && err.context.maxHeight === 2048
+      && err.context.requiredWidth > 2048
+      && err.context.requiredHeight > 2048,
+    'huge finite spread throws RenderContractError instead of clamping inside the pool',
+  );
+  assert.equal(acquireSizes.length, 0, 'no FBO acquired for over-limit spread');
+  assert.equal(comp.getStackDepth(), 0);
   assert.equal(pool.getStats().inUse, 0);
   assert.deepEqual(env.errors, []);
 });
