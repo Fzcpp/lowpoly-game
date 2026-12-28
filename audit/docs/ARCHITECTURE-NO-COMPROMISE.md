@@ -4,7 +4,7 @@
 >
 > 术语锚定：`AIR1` = 离线预编译模板包格式；`预烘焙/prebake` = 构建期离线编译 CSS 规则、选择器表、静态模板与字体资产，运行期只加载二进制产物；`无妥协 WebGL2` = 唯一共享主 WebGL2 context 与唯一有序场景 pass 图，见 §4；`浏览器工作流高速迭代、面向微信` = 浏览器（Chrome 原版像素门）是开发期唯一像素 oracle，微信小游戏与 Web 共用同一内核与同一文档树契约（Phase E），真机验收分层另行登记，不冒称。
 >
-> 与既有文档的关系：本文取代 `01-ARCHITECTURE-OVERVIEW.md` 中与双树、双引擎、三模式机相关的旧表述；硬边界与统一硬门数字继续以 `00-VISION-AND-BOUNDARIES.md` §3（H1–H8）与 §4/§5 为准，本文不得放宽其中任何阈值。被本文判死刑的旧路径在 §7 给出完整退役清单，删除前以各 Phase 的零引用 grep 为凭据。
+> 与既有文档的关系：本文取代 `01-ARCHITECTURE-OVERVIEW.md` 中与双树、双引擎、三模式机相关的旧表述；硬边界与统一硬门数字继续以 `00-VISION-AND-BOUNDARIES.md` §3（H1–H8）与 §4/§5 为准，本文不得放宽其中任何阈值。被本文判死刑的旧路径在 §6 给出完整退役清单，删除前以各 Phase 的零引用 grep 为凭据。
 
 ## 目录
 
@@ -279,7 +279,7 @@
 | table | `air-style/table-style.mjs` | js-layout 第二份 border-spacing |
 | kinsoku 禁则表 | Rust FontAsset 烘焙类表（§3.3），JS 仅图集期一张镜像且只读 | `js-layout` 自有表删除；`text-layout` 表与烘焙表同源生成 |
 
-漂移裁决原则：两份解析器结果不一致时，以**部 CSS 规范文本 + 原版 Chrome 实测**为准定唯一实现，先落 per-property golden fixture 再删重复（S2 §3.6 Phase 0），禁止取任一现有实现「先赢后补」。
+漂移裁决原则：两份解析器结果不一致时，以**权威 CSS 规范文本 + 原版 Chrome 实测**为准定唯一实现，先落 per-property golden fixture 再删重复（S2 §3.6 Phase 0），禁止取任一现有实现「先赢后补」。
 
 **StyleRecord v2 紧凑二进制槽**：新建带版本字段的固定步长记录，取代 80 字记录+BoxExtras+隐藏键三轨。步长取 **128 个 u32 字（512B）**：前段为现 80 槽的等价物（布局/绘制热字段：display/position/尺寸/边距/边框/背景/字体/flex 基础），后段补齐现无槽字段；全部 extras 与 side 数据按 `style_id` 索引进入 §3.2.1 的唯一 side-table 集合。硬约束：
 
@@ -378,7 +378,7 @@
 2. **静态模板/组件 IR 直载**：`tools/compiler` 产物必须消除空壳——`SEC_DRAW_PLAN elementCount=0`、`statePatch 0 记录`、`synthetic-layout-v1` 槽偏移三项现状（S1 §2.2）逐项消除，产物经 `air-assembly` 直载到唯一文档树（模板骨架节点 + 槽位表），浏览器 boot 与微信 wx-entry 消费同一包格式与同一契约测试。`src/air-ir`（0 引用死代码）与 `tools/compiler` 的容器实现二选一收敛为唯一 AIR1 实现，另一删除（Phase B 决策，证据写进 PR）。
 3. **字体 FontAsset**：§3.3.3 烘焙器产物随游戏包进分包（微信主包零增量约束见 §5.2 门禁：烘焙数据进分包不进主包，与愿景 B1b 的分包口径一致）。
 4. **动态层**：预编译只覆盖静态规则/模板/字体；内联样式、脚本新增样式与动态类变更走运行期增量级联产出同一 StyleRecord v2（§3.2）——预编译与增量产出同 schema，不存在「烘焙样式」与「运行时样式」两套记录。
-5. **禁止二次预热**：与愿景「启动期 prewarm 已整层删除」结论一致（`ARCHITECTURE-AND-VISION.md` 记录）：预烘焙是构建期数据，不是运行期自采样；运行期不做 Live Self-Warm 类自举。
+5. **禁止二次预热**：与 `audit/docs/00-VISION-AND-BOUNDARIES.md` §6「防回潮与已证伪路线止损红线」的「启动期 `prewarm` 已整层删除」结论一致（该节表格行：`c335c73` 决策删除、`src/page/prewarm.js` 已物理删除，禁止任何形式的启动加载预热水层/manifest 网络请求）：预烘焙是构建期数据，不是运行期自采样；运行期不做 Live Self-Warm 类自举。
 
 ### 3.5 唯一资源/GL 设施与字体管线
 
