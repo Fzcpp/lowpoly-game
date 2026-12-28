@@ -19,6 +19,7 @@ struct Scan {
     exp10: i32,
     negative: bool,
     too_long: bool,
+    frac_saturated: bool,
 }
 
 fn scan_number(text: &str) -> Option<Scan> {
@@ -38,6 +39,7 @@ fn scan_number(text: &str) -> Option<Scan> {
     let mut mantissa = 0u64;
     let mut sig_digits = 0u32;
     let mut frac_digits = 0i32;
+    let mut frac_saturated = false;
     let mut too_long = false;
     let mut saw_digit = false;
     while i < len {
@@ -65,9 +67,11 @@ fn scan_number(text: &str) -> Option<Scan> {
             if c.is_ascii_digit() {
                 saw_digit = true;
                 // Saturating count: a multi-GB fractional run must not
-                // overflow i32 in debug builds; any count past the cap is
-                // already far outside the fast domain.
-                if frac_digits < 1_000_000 { frac_digits += 1; }
+                // overflow i32 in debug builds. `frac_saturated` forces the
+                // std fallback: a capped count can be compensated by a large
+                // positive exponent back into the fast domain with a wrong
+                // exp10 (true 10^-1000002 vs capped 10^-1), breaking bit-exactness.
+                if frac_digits < 1_000_000 { frac_digits += 1; } else { frac_saturated = true; }
                 let d = (c - b'0') as u64;
                 if sig_digits == 0 && d == 0 {
                     // leading fractional zero
@@ -89,9 +93,11 @@ fn scan_number(text: &str) -> Option<Scan> {
     // M1229: frac_digits counts every fractional digit, including leading
     // zeros. A pathological literal like `0.` followed by ~2^31 zeros would
     // overflow the i32 counter in debug builds (panic). Saturate at a bound
-    // far beyond any real exponent: `exp10 = exp - frac_digits` stays very
-    // negative, the value is out of the fast domain (overflow/underflow
-    // check below), and parse_* falls back to std -- bit-exact either way.
+    // far beyond any real exponent. The saturation flag forces the std
+    // fallback: a capped count alone leaves `exp10 = exp - frac_digits`
+    // very negative (out of fast domain), but a large positive `exp` can
+    // compensate the capped count back into the fast domain with a wrong
+    // exp10, breaking bit-exactness against std.
     let frac_digits = frac_digits.min(1_000_000);
     let mut exp = 0i32;
     if i < len && (bytes[i] == b'e' || bytes[i] == b'E') {
@@ -128,6 +134,7 @@ fn scan_number(text: &str) -> Option<Scan> {
         exp10: exp - frac_digits,
         negative,
         too_long,
+        frac_saturated,
     })
 }
 
@@ -160,7 +167,7 @@ pub(crate) fn parse_f64(text: &str) -> Result<f64, ()> {
     if scan.mantissa == 0 {
         return Ok(if scan.negative { -0.0f64 } else { 0.0f64 });
     }
-    if scan.too_long || scan.mantissa > (1u64 << 53) - 1 || scan.exp10 < -22 || scan.exp10 > 22 {
+    if scan.frac_saturated || scan.too_long || scan.mantissa > (1u64 << 53) - 1 || scan.exp10 < -22 || scan.exp10 > 22 {
         return parse_f64_slow(text);
     }
     let mut scale = 1.0f64;
@@ -185,7 +192,7 @@ pub(crate) fn parse_f32(text: &str) -> Result<f32, ()> {
     if scan.mantissa == 0 {
         return Ok(if scan.negative { -0.0f32 } else { 0.0f32 });
     }
-    if scan.too_long || scan.mantissa > (1u64 << 24) - 1 || scan.exp10 < -10 || scan.exp10 > 10 {
+    if scan.frac_saturated || scan.too_long || scan.mantissa > (1u64 << 24) - 1 || scan.exp10 < -10 || scan.exp10 > 10 {
         return parse_f32_slow(text);
     }
     let mut scale = 1.0f32;
@@ -305,6 +312,30 @@ mod tests {
             let mut long_int = "1".repeat(400);
             long_int.push_str("e-400");
             check(&long_int);
+        }
+        // M1229 fresh-review P2-1: compensating-exponent literals past the
+        // 1_000_000 frac_digits cap. A large positive exponent can offset the
+        // capped count back into the fast domain with a wrong exp10 (true
+        // 10^-1000002 = 0.0 vs capped 10^-1 = 0.1); the frac_saturated flag
+        // forces std fallback so bit-exactness vs std holds. check() asserts
+        // both widths.
+        {
+            let mut comp = String::from("0.");
+            comp.push_str(&"0".repeat(2_000_000));
+            comp.push_str("1e999999");
+            check(&comp);
+            let mut comp_f64 = String::from("0.");
+            comp_f64.push_str(&"0".repeat(2_000_000));
+            comp_f64.push_str("1e999980");
+            check(&comp_f64);
+            let mut comp_neg = String::from("1.");
+            comp_neg.push_str(&"3".repeat(2_000_000));
+            comp_neg.push_str("e-999999");
+            check(&comp_neg);
+            let mut comp_zero = String::from("0.");
+            comp_zero.push_str(&"0".repeat(2_000_000));
+            comp_zero.push_str("e999999");
+            check(&comp_zero);
         }
         // M1229: multi-byte UTF-8 / non-ASCII must never panic on byte
         // slicing. scan_number works on bytes; the sign/word checks use
