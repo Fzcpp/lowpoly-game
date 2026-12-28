@@ -404,6 +404,56 @@ function lookupTexture(textures, page) {
   return sanitizeTextureHandle(raw);
 }
 
+// M1478: draw-call reason breakdown. Every emitted gl.drawArraysInstanced is
+// attributed to exactly ONE primary reason why it could not merge with the
+// previously emitted draw in the same frame:
+//   program  - bound program changed since the previous emitted draw
+//   scissor  - effective scissor state (enabled/disabled or rect) changed
+//   texture  - main texture binding (unit 0) changed
+//   grad     - gradient table texture (unit 1) changed
+//   clip     - clip table texture (unit 2) changed
+//   pass     - pass/state boundary: full render state was re-applied
+//              (_applyRenderState after a boot-style cache reset or external
+//              GL restore) or restoreRendererContextState rewound the context
+//   blend    - reserved for per-draw blend/depth/colorMask changes; this
+//              renderer applies one fixed premultiplied blend per pass, so no
+//              per-draw blend state exists and the bucket stays 0
+//   other    - first draw of the frame (no previous draw yet) or a separate
+//              draw whose effective state did not change (e.g. backdrop-split
+//              runs, or page-split runs whose pages alias one texture handle)
+// Priority when several states changed at once:
+// pass > program > scissor > texture > grad > clip > other.
+// `total` is incremented together with `drawCalls`, so the reason counters
+// always sum to `total` === `drawCalls`. `batchCount` counts batch entries
+// that emitted at least one draw (drawCalls - batchCount = extra split runs).
+function makeEmptyDrawReasonStats() {
+  return {
+    program: 0,
+    texture: 0,
+    grad: 0,
+    clip: 0,
+    scissor: 0,
+    pass: 0,
+    blend: 0,
+    other: 0,
+    total: 0,
+    batchCount: 0,
+  };
+}
+
+function resetDrawReasonStats(reasonStats) {
+  reasonStats.program = 0;
+  reasonStats.texture = 0;
+  reasonStats.grad = 0;
+  reasonStats.clip = 0;
+  reasonStats.scissor = 0;
+  reasonStats.pass = 0;
+  reasonStats.blend = 0;
+  reasonStats.other = 0;
+  reasonStats.total = 0;
+  reasonStats.batchCount = 0;
+}
+
 function makeEmptyFrameStats(frameIndex, instanceBufferBytes, timed) {
   return {
     frameMs: null,
@@ -413,6 +463,7 @@ function makeEmptyFrameStats(frameIndex, instanceBufferBytes, timed) {
     drawMs: timed ? 0 : null,
     instanceCount: 0,
     drawCalls: 0,
+    drawCallsByReason: makeEmptyDrawReasonStats(),
     textureUploads: 0,
     programSwitches: 0,
     textureBinds: 0,
@@ -439,6 +490,7 @@ function resetFrameStats(stats, frameIndex, instanceBufferBytes, timed) {
   stats.drawMs = timed ? 0 : null;
   stats.instanceCount = 0;
   stats.drawCalls = 0;
+  resetDrawReasonStats(stats.drawCallsByReason);
   stats.textureUploads = 0;
   stats.programSwitches = 0;
   stats.textureBinds = 0;
@@ -1020,6 +1072,13 @@ export class WebGL2InstancedRenderer {
     // (boot brackets its own game drain meanwhile).
     this._drawPlanOpenedFrame = false;
     this._scissorOn = false;
+    // M1478: effective scissor rect (GL bottom-left origin) last applied by
+    // _applyBatchScissor, tracked for draw reason attribution without
+    // getParameter queries.
+    this._scissorX = 0;
+    this._scissorY = 0;
+    this._scissorW = 0;
+    this._scissorH = 0;
 
     this._textures = options.textures !== undefined ? options.textures : options.textureBindings;
     this._textureBindings = options.textureBindings !== undefined ? options.textureBindings : options.textures;
@@ -1078,6 +1137,21 @@ export class WebGL2InstancedRenderer {
     this._frameViewToggle = 0;
     this._lastFrameView = this._lastFrameViews[0];
     this.lastFrame = this._lastFrameView;
+
+    // M1478: draw reason attribution state — effective GL state observed at
+    // the previously emitted drawArraysInstanced in this frame (scalars only,
+    // reused every frame; never returned directly to callers).
+    this._drawReasonHasPrev = false;
+    this._passBoundaryPending = false;
+    this._drawReasonProgram = UNKNOWN;
+    this._drawReasonTexture = UNKNOWN;
+    this._drawReasonGradTexture = UNKNOWN;
+    this._drawReasonClipTexture = UNKNOWN;
+    this._drawReasonScissorOn = false;
+    this._drawReasonScissorX = 0;
+    this._drawReasonScissorY = 0;
+    this._drawReasonScissorW = 0;
+    this._drawReasonScissorH = 0;
 
     this._lastClip = [0, 0, -1, 0];
     this._hasLastClip = false;
@@ -1259,6 +1333,14 @@ export class WebGL2InstancedRenderer {
     this._lastClip[2] = -1;
     this._lastClip[3] = 0;
     this._scissorOn = false;
+    this._scissorX = 0;
+    this._scissorY = 0;
+    this._scissorW = 0;
+    this._scissorH = 0;
+    // M1478: fresh frame stats start with no previous emitted draw; the
+    // first draw of the frame is always attributed to `other`.
+    this._drawReasonHasPrev = false;
+    this._passBoundaryPending = false;
     this._uploadViewSource = null;
     this._uploadViewCount = -1;
     // M1447: a new frame is an external-state boundary (foreign game code may
@@ -1569,6 +1651,9 @@ export class WebGL2InstancedRenderer {
         return false;
       }
       this._applyContextState(saved);
+      // M1478: rewinding the shared context to the pre-AIR snapshot is a pass
+      // boundary; the next emitted AIR draw starts a new pass.
+      this._passBoundaryPending = true;
       return true;
     } catch (_err) {
       return false;
@@ -1724,6 +1809,11 @@ export class WebGL2InstancedRenderer {
     gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
     if (typeof gl.colorMask === 'function') gl.colorMask(true, true, true, true);
     this._stateReadyThisFrame = true;
+    // M1478: re-applying the full render state is a pass boundary (boot's
+    // resetRendererFrameCaches / external GL restore handoff). The next
+    // emitted draw of an already-drawn frame is attributed to `pass`; the
+    // first draw of a fresh frame resolves to `other` first.
+    this._passBoundaryPending = true;
   }
 
   _ensureVaoBound() {
@@ -2348,6 +2438,50 @@ export class WebGL2InstancedRenderer {
     };
   }
 
+  // M1478: account for one emitted gl.drawArraysInstanced call. Reads only
+  // renderer state already in scope (no GL queries, no allocations): compares
+  // the effective state at this draw against the previously emitted draw in
+  // the same frame and increments exactly one reason bucket plus `total`, so
+  // the reason counters always sum to `total` === `drawCalls`.
+  _recordDrawCall() {
+    const s = this._stats;
+    const b = s.drawCallsByReason;
+    s.drawCalls += 1;
+    if (!this._drawReasonHasPrev) {
+      b.other += 1;
+    } else if (this._passBoundaryPending) {
+      b.pass += 1;
+    } else if (this._frameProgram !== this._drawReasonProgram) {
+      b.program += 1;
+    } else if (this._scissorOn !== this._drawReasonScissorOn
+      || (this._scissorOn && (this._scissorX !== this._drawReasonScissorX
+        || this._scissorY !== this._drawReasonScissorY
+        || this._scissorW !== this._drawReasonScissorW
+        || this._scissorH !== this._drawReasonScissorH))) {
+      b.scissor += 1;
+    } else if (this._frameTexture !== this._drawReasonTexture) {
+      b.texture += 1;
+    } else if (this._frameGradTexture !== this._drawReasonGradTexture) {
+      b.grad += 1;
+    } else if (this._frameClipTexture !== this._drawReasonClipTexture) {
+      b.clip += 1;
+    } else {
+      b.other += 1;
+    }
+    b.total += 1;
+    this._passBoundaryPending = false;
+    this._drawReasonHasPrev = true;
+    this._drawReasonProgram = this._frameProgram;
+    this._drawReasonTexture = this._frameTexture;
+    this._drawReasonGradTexture = this._frameGradTexture;
+    this._drawReasonClipTexture = this._frameClipTexture;
+    this._drawReasonScissorOn = this._scissorOn;
+    this._drawReasonScissorX = this._scissorX;
+    this._drawReasonScissorY = this._scissorY;
+    this._drawReasonScissorW = this._scissorW;
+    this._drawReasonScissorH = this._scissorH;
+  }
+
   _bindInstanceAttribOffsets(firstInstance) {
     const gl = this.gl;
     // M989: vertexAttribPointer captures the ARRAY_BUFFER bound at call time
@@ -2486,6 +2620,12 @@ export class WebGL2InstancedRenderer {
       const h = Math.max(0, Math.round(Number(scissor[3]) * dpr));
       // aClipRect/aPosSize use top-left CSS coordinates; GL scissor origin is bottom-left.
       const yGl = this.pixelHeight - (y + h);
+      // M1478: record the effective scissor rect for draw reason attribution
+      // (pure state tracking; no extra GL calls).
+      this._scissorX = x;
+      this._scissorY = yGl;
+      this._scissorW = w;
+      this._scissorH = h;
       gl.scissor(x, yGl, w, h);
     } else if (this._scissorOn && gl.SCISSOR_TEST !== undefined) {
       gl.disable(gl.SCISSOR_TEST);
@@ -2974,11 +3114,13 @@ export class WebGL2InstancedRenderer {
       }
 
       this._applyBatchScissor(b.scissor);
+      let drewBatch = false;
       if (!skipBackdrop && !splitMixedPages) {
         this._trackInstanceClips(uploadData, first, n);
         this._bindInstanceAttribOffsets(first);
         gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, n);
-        this._stats.drawCalls += 1;
+        this._recordDrawCall();
+        drewBatch = true;
         this._stats.instanceCount += n;
       } else if (splitMixedPages) {
         // G4 split path: contiguous runs keyed by textured page; non-textured
@@ -3059,7 +3201,8 @@ export class WebGL2InstancedRenderer {
           this._trackInstanceClips(uploadData, first + i, runLen);
           this._bindInstanceAttribOffsets(first + i);
           gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, runLen);
-          this._stats.drawCalls += 1;
+          this._recordDrawCall();
+          drewBatch = true;
           this._stats.instanceCount += runLen;
           i = j;
         }
@@ -3074,12 +3217,14 @@ export class WebGL2InstancedRenderer {
             this._trackInstanceClips(uploadData, first + runStart, runCount);
             this._bindInstanceAttribOffsets(first + runStart);
             gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, runCount);
-            this._stats.drawCalls += 1;
+            this._recordDrawCall();
+            drewBatch = true;
             this._stats.instanceCount += runCount;
             runStart = -1;
           }
         }
       }
+      if (drewBatch) this._stats.drawCallsByReason.batchCount += 1;
     }
     } finally {
       this._drawBindScopeDepth -= 1;
@@ -3106,6 +3251,22 @@ export class WebGL2InstancedRenderer {
     v.drawMs = s.drawMs;
     v.instanceCount = s.instanceCount;
     v.drawCalls = s.drawCalls;
+    // M1478: fresh shallow copy per snapshot so a caller mutating the
+    // returned breakdown never corrupts the reused internal counters or the
+    // other double-buffered lastFrame view.
+    const rb = s.drawCallsByReason;
+    v.drawCallsByReason = {
+      program: rb.program,
+      texture: rb.texture,
+      grad: rb.grad,
+      clip: rb.clip,
+      scissor: rb.scissor,
+      pass: rb.pass,
+      blend: rb.blend,
+      other: rb.other,
+      total: rb.total,
+      batchCount: rb.batchCount,
+    };
     v.textureUploads = s.textureUploads;
     v.programSwitches = s.programSwitches;
     v.textureBinds = s.textureBinds;
