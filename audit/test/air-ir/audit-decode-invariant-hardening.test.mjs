@@ -1,0 +1,188 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+import { SECTION_KIND as K } from '../../src/air-contracts/abi.mjs';
+import {
+  AirFormatError,
+  AIR_ERROR_CODES,
+  decodeAirPackage,
+  encodeAirPackage,
+} from '../../src/air-ir/index.mjs';
+
+function samplePackage() {
+  return encodeAirPackage({
+    sections: [
+      { kind: K.STRINGS, value: ['hello', 'world'] },
+      {
+        kind: K.NODES,
+        value: [
+          {
+            parent: 0, firstChild: 0, nextSibling: 0,
+            tagId: 7, flags: 0, textStrId: 0, styleClassId: 0,
+            attrStart: 0, attrCount: 0, aux: 0,
+          },
+        ],
+      },
+    ],
+  });
+}
+
+function assertAirError(fn, code) {
+  let err = null;
+  try {
+    fn();
+  } catch (e) {
+    err = e;
+  }
+  assert.ok(err, 'expected AirFormatError');
+  assert.ok(err instanceof AirFormatError, `expected AirFormatError, got ${err.constructor.name}: ${err.message}`);
+  assert.equal(err.name, 'AirFormatError');
+  if (code) assert.equal(err.code, code, `expected code ${code}, got ${err.code} (${err.message})`);
+  return err;
+}
+
+function revokedLike() {
+  return new Proxy({}, {
+    get() { throw new TypeError('revoked proxy'); },
+    getPrototypeOf() { throw new TypeError('revoked proxy'); },
+  });
+}
+
+test('invariant: caller buffer mutation after decode does not change getSection results', () => {
+  const pkg = samplePackage();
+  const dec = decodeAirPackage(pkg);
+  const entry = dec.sections[0];
+  assert.equal(entry.kind, K.STRINGS);
+  const contentOffset = entry.offset + (2 + 2) * 4;
+  assert.equal(String.fromCharCode(pkg[contentOffset]), 'h');
+  pkg[contentOffset] = 0x58;
+  assert.deepEqual(dec.getSection(K.STRINGS).value, ['hello', 'world']);
+});
+
+test('invariant: caller buffer corruption after decode does not break a previously valid package', () => {
+  const pkg = samplePackage();
+  const dec = decodeAirPackage(pkg);
+  const dv = new DataView(pkg.buffer, pkg.byteOffset, pkg.byteLength);
+  dv.setUint32(16 + 12, 99, true);
+  const nodes = dec.getSection(K.NODES);
+  assert.equal(nodes.itemCount, 1);
+  assert.equal(nodes.value[0].tagId, 7);
+  assert.equal(dec.hasSection(K.NODES), true);
+});
+
+test('invariant: returned header and sections are immutable snapshots', () => {
+  const dec = decodeAirPackage(samplePackage());
+  assert.ok(Object.isFrozen(dec.header));
+  assert.ok(Object.isFrozen(dec.sections));
+  for (const s of dec.sections) assert.ok(Object.isFrozen(s), 'section entry must be frozen');
+  assert.throws(() => { dec.header.sectionCount = 999; }, TypeError);
+  assert.throws(() => { dec.sections[0].kind = 999; }, TypeError);
+  assert.throws(() => { dec.sections.push({ kind: 999 }); }, TypeError);
+  assert.equal(dec.header.sectionCount, 2);
+  assert.equal(dec.sections[0].kind, K.STRINGS);
+  assert.equal(dec.getSection(K.STRINGS).value[0], 'hello');
+});
+
+test('invariant: mutating a getSection result does not poison later calls', () => {
+  const dec = decodeAirPackage(samplePackage());
+  const first = dec.getSection(K.STRINGS);
+  first.kind = 999;
+  first.itemCount = 999;
+  first.value.push('evil');
+  const second = dec.getSection(K.STRINGS);
+  assert.equal(second.kind, K.STRINGS);
+  assert.equal(second.itemCount, 2);
+  assert.deepEqual(second.value, ['hello', 'world']);
+});
+
+test('invariant: kindName never throws for hostile kinds', () => {
+  const dec = decodeAirPackage(samplePackage());
+  assert.equal(dec.kindName(K.STRINGS), 'STRINGS');
+  assert.equal(dec.kindName(999), 'UNKNOWN(999)');
+  assert.equal(dec.kindName(null), 'UNKNOWN(null)');
+  assert.equal(dec.kindName(undefined), 'UNKNOWN(undefined)');
+  assert.equal(dec.kindName(true), 'UNKNOWN(true)');
+  assert.equal(dec.kindName('1'), 'UNKNOWN(1)');
+  assert.equal(dec.kindName(1n), 'UNKNOWN(1)');
+  assert.equal(dec.kindName(-0), 'UNKNOWN(0)');
+  assert.equal(dec.kindName(1.5), 'UNKNOWN(1.5)');
+  assert.equal(dec.kindName(NaN), 'UNKNOWN(NaN)');
+  assert.equal(dec.kindName(Infinity), 'UNKNOWN(Infinity)');
+  assert.equal(dec.kindName([1, 2]), 'UNKNOWN(1,2)');
+  assert.equal(dec.kindName({}), 'UNKNOWN([object Object])');
+  assert.equal(dec.kindName(Symbol('k')), 'UNKNOWN(Symbol(k))');
+  assert.equal(dec.kindName({ toString() { throw new Error('boom'); } }), 'UNKNOWN([object Object])');
+  const getterObj = {};
+  Object.defineProperty(getterObj, 'toString', { get() { throw new Error('getter boom'); } });
+  assert.equal(dec.kindName(getterObj), 'UNKNOWN([object Object])');
+  const symPrim = {};
+  symPrim[Symbol.toPrimitive] = () => { throw new Error('symprim boom'); };
+  assert.equal(dec.kindName(symPrim), 'UNKNOWN([object Object])');
+  assert.equal(dec.kindName(revokedLike()), 'UNKNOWN(object)');
+});
+
+test('invariant: hasSection/getSection accept hostile kinds without throwing', () => {
+  const dec = decodeAirPackage(samplePackage());
+  const hosts = [
+    Symbol('x'), 1n, null, undefined, NaN, Infinity, -Infinity, -0, 1.5,
+    'STRINGS', '1', 'constructor', '__proto__', {}, [], true,
+    { toString() { throw new Error('boom'); } },
+    { valueOf() { throw new Error('boom'); } },
+    revokedLike(),
+  ];
+  for (const kind of hosts) {
+    assert.equal(dec.hasSection(kind), false, `hasSection(${typeof kind})`);
+    assert.equal(dec.getSection(kind), null, `getSection(${typeof kind})`);
+  }
+  assert.equal(dec.hasSection(K.STRINGS), true);
+  assert.equal(dec.hasSection(1.0), true);
+  assert.equal(dec.hasSection(), false);
+  assert.equal(dec.getSection(), null);
+});
+
+test('invariant: hostile byte inputs throw AirFormatError bad-input, never a bare TypeError/Error', () => {
+  assertAirError(() => decodeAirPackage(null), AIR_ERROR_CODES.BAD_INPUT);
+  assertAirError(() => decodeAirPackage(undefined), AIR_ERROR_CODES.BAD_INPUT);
+  assertAirError(() => decodeAirPackage('AIR2'), AIR_ERROR_CODES.BAD_INPUT);
+  assertAirError(() => decodeAirPackage(42), AIR_ERROR_CODES.BAD_INPUT);
+  assertAirError(() => decodeAirPackage({}), AIR_ERROR_CODES.BAD_INPUT);
+  assertAirError(() => decodeAirPackage([65, 73, 82]), AIR_ERROR_CODES.BAD_INPUT);
+  assertAirError(() => decodeAirPackage(revokedLike()), AIR_ERROR_CODES.BAD_INPUT);
+  const pkg = samplePackage();
+  const throwingLength = new Proxy(pkg, {
+    get(target, prop) {
+      if (prop === 'byteLength') throw new Error('length boom');
+      return Reflect.get(target, prop, target);
+    },
+  });
+  assertAirError(() => decodeAirPackage(throwingLength), AIR_ERROR_CODES.BAD_INPUT);
+});
+
+test('invariant: valid inputs still decode through every documented entry point', () => {
+  const pkg = samplePackage();
+  const fromView = decodeAirPackage(pkg);
+  assert.equal(fromView.header.version, 2);
+  assert.equal(fromView.header.sectionCount, 2);
+  assert.deepEqual(fromView.sections.map((s) => s.kind), [K.STRINGS, K.NODES]);
+  assert.deepEqual(fromView.getSection(K.STRINGS).value, ['hello', 'world']);
+  assert.equal(fromView.getSection(K.NODES).value[0].tagId, 7);
+  assert.equal(fromView.hasSection(K.BLOB), false);
+  assert.equal(fromView.getSection(K.BLOB), null);
+  assert.deepEqual(Object.keys(fromView), ['header', 'sections', 'getSection', 'hasSection', 'kindName']);
+  assert.deepEqual(Object.keys(fromView.getSection(K.STRINGS)), ['kind', 'byteLength', 'itemCount', 'aux', 'offset', 'value']);
+  const fromBuffer = decodeAirPackage(pkg.buffer.slice(pkg.byteOffset, pkg.byteOffset + pkg.byteLength));
+  assert.deepEqual(fromBuffer.getSection(K.STRINGS).value, ['hello', 'world']);
+  const wrapped = new Uint8Array(pkg.byteLength + 5);
+  wrapped.set(pkg, 5);
+  const fromOffset = decodeAirPackage(wrapped.subarray(5));
+  assert.deepEqual(fromOffset.getSection(K.STRINGS).value, ['hello', 'world']);
+});
+
+test('invariant: empty package snapshots stay stable', () => {
+  const dec = decodeAirPackage(encodeAirPackage({ sections: [] }));
+  assert.equal(dec.header.sectionCount, 0);
+  assert.deepEqual(dec.sections, []);
+  assert.ok(Object.isFrozen(dec.sections));
+  assert.equal(dec.getSection(K.STRINGS), null);
+  assert.equal(dec.hasSection(K.STRINGS), false);
+});
