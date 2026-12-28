@@ -989,18 +989,21 @@ export class WebGL2InstancedRenderer {
       }
     }
     const tex = gl.createTexture();
-    gl.activeTexture(gl.TEXTURE0 + TEXTURE_UNIT_GRAD);
-    gl.bindTexture(gl.TEXTURE_2D, tex);
-    gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA32F, 2, 1);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-    const seed = new Float32Array([1, 1, 1, 1, 0, 0, 0, 0]);
-    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 2, 1, gl.RGBA, gl.FLOAT, seed);
-    gl.bindTexture(gl.TEXTURE_2D, null);
-    if (typeof gl.activeTexture === 'function') {
-      gl.activeTexture(prevActive !== undefined && prevActive !== null ? prevActive : (gl.TEXTURE0 !== undefined ? gl.TEXTURE0 : GL.TEXTURE0));
+    try {
+      gl.activeTexture(gl.TEXTURE0 + TEXTURE_UNIT_GRAD);
+      gl.bindTexture(gl.TEXTURE_2D, tex);
+      gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA32F, 2, 1);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      const seed = new Float32Array([1, 1, 1, 1, 0, 0, 0, 0]);
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 2, 1, gl.RGBA, gl.FLOAT, seed);
+      gl.bindTexture(gl.TEXTURE_2D, null);
+    } finally {
+      if (typeof gl.activeTexture === 'function') {
+        gl.activeTexture(prevActive !== undefined && prevActive !== null ? prevActive : (gl.TEXTURE0 !== undefined ? gl.TEXTURE0 : GL.TEXTURE0));
+      }
     }
     return tex;
   }
@@ -1016,18 +1019,21 @@ export class WebGL2InstancedRenderer {
       }
     }
     const tex = gl.createTexture();
-    gl.activeTexture(gl.TEXTURE0 + TEXTURE_UNIT_CLIP);
-    gl.bindTexture(gl.TEXTURE_2D, tex);
-    gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA32F, CLIP_TABLE_WIDTH, 1);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-    const seed = new Float32Array(CLIP_TABLE_WIDTH * 4);
-    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, CLIP_TABLE_WIDTH, 1, gl.RGBA, gl.FLOAT, seed);
-    gl.bindTexture(gl.TEXTURE_2D, null);
-    if (typeof gl.activeTexture === 'function') {
-      gl.activeTexture(prevActive !== undefined && prevActive !== null ? prevActive : (gl.TEXTURE0 !== undefined ? gl.TEXTURE0 : GL.TEXTURE0));
+    try {
+      gl.activeTexture(gl.TEXTURE0 + TEXTURE_UNIT_CLIP);
+      gl.bindTexture(gl.TEXTURE_2D, tex);
+      gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA32F, CLIP_TABLE_WIDTH, 1);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      const seed = new Float32Array(CLIP_TABLE_WIDTH * 4);
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, CLIP_TABLE_WIDTH, 1, gl.RGBA, gl.FLOAT, seed);
+      gl.bindTexture(gl.TEXTURE_2D, null);
+    } finally {
+      if (typeof gl.activeTexture === 'function') {
+        gl.activeTexture(prevActive !== undefined && prevActive !== null ? prevActive : (gl.TEXTURE0 !== undefined ? gl.TEXTURE0 : GL.TEXTURE0));
+      }
     }
     return tex;
   }
@@ -1128,13 +1134,18 @@ export class WebGL2InstancedRenderer {
       if (typeof gl.activeTexture === 'function') {
         // M989: only units AIR itself binds (0/1/2). A foreign active unit
         // (e.g. a game's TEXTURE5) is recorded, never re-scanned, and is put
-        // back exactly by the final activeTexture() below.
-        for (let i = 0; i < AIR_TEXTURE_UNITS.length; i += 1) {
-          const unit = AIR_TEXTURE_UNITS[i];
-          gl.activeTexture(texture0Enum + unit);
-          textures[unit] = gl.getParameter(GL.TEXTURE_BINDING_2D);
+        // back exactly by the finally below. M1298: the active-unit restore
+        // also runs when a unit read throws mid-scan, so a failed snapshot can
+        // never strand physical ACTIVE_TEXTURE on a loop unit.
+        try {
+          for (let i = 0; i < AIR_TEXTURE_UNITS.length; i += 1) {
+            const unit = AIR_TEXTURE_UNITS[i];
+            gl.activeTexture(texture0Enum + unit);
+            textures[unit] = gl.getParameter(GL.TEXTURE_BINDING_2D);
+          }
+        } finally {
+          gl.activeTexture(activeTexture !== undefined && activeTexture !== null ? activeTexture : texture0Enum);
         }
-        gl.activeTexture(activeTexture !== undefined && activeTexture !== null ? activeTexture : texture0Enum);
       } else {
         const onlyBinding = gl.getParameter(GL.TEXTURE_BINDING_2D);
         textures[TEXTURE_UNIT_MAIN] = onlyBinding;
@@ -1219,16 +1230,22 @@ export class WebGL2InstancedRenderer {
     if (typeof gl.activeTexture === 'function' && typeof gl.bindTexture === 'function') {
       const target2d = gl.TEXTURE_2D !== undefined ? gl.TEXTURE_2D : GL.TEXTURE_2D;
       const savedTextures = saved.textures || {};
-      for (let i = 0; i < AIR_TEXTURE_UNITS.length; i += 1) {
-        const unit = AIR_TEXTURE_UNITS[i];
-        // M989: skip the bind when the saved binding is unknown (undefined
-        // from a partial mock snapshot) instead of clobbering the unit with
-        // null. A known null still restores as null.
-        if (savedTextures[unit] === undefined) continue;
-        gl.activeTexture(texture0Enum + unit);
-        gl.bindTexture(target2d, savedTextures[unit]);
+      try {
+        for (let i = 0; i < AIR_TEXTURE_UNITS.length; i += 1) {
+          const unit = AIR_TEXTURE_UNITS[i];
+          // M989: skip the bind when the saved binding is unknown (undefined
+          // from a partial mock snapshot) instead of clobbering the unit with
+          // null. A known null still restores as null.
+          if (savedTextures[unit] === undefined) continue;
+          gl.activeTexture(texture0Enum + unit);
+          gl.bindTexture(target2d, savedTextures[unit]);
+        }
+      } finally {
+        // M1298: the saved ACTIVE_TEXTURE is restored LAST and even when a
+        // unit bind throws mid-loop, so physical ACTIVE_TEXTURE is never left
+        // on loop unit 0/1/2 (Three's JS cache relies on it matching).
+        gl.activeTexture(saved.activeTexture !== undefined && saved.activeTexture !== null ? saved.activeTexture : texture0Enum);
       }
-      gl.activeTexture(saved.activeTexture !== undefined && saved.activeTexture !== null ? saved.activeTexture : texture0Enum);
     }
     if (typeof gl.useProgram === 'function') {
       // The saved program always wins: a foreign program may have been left
