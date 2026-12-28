@@ -178,7 +178,9 @@
  *
  * ## 滚轮与触摸滚动（默认滚动链，M887）
  * - `wheel` 命中测试后向目标派发 `wheel`（bubbles/cancelable，含 `deltaX/deltaY/deltaMode` 与修饰键），
- *   无命中回退根元素；不改变 hover/active/焦点，不合成兼容鼠标事件。
+ *   无命中回退根元素；若输入自带已连接且可派发的 `target` 则优先派发到该 `target`（含仅传 target
+ *   不传坐标场景）；`type: 'mousewheel'` 输入归一化为 `wheel` 派发并兼容 `wheelDeltaX/wheelDeltaY/wheelDelta`
+ *   （符号取反），事件本身 `bubbles: true, cancelable: true`；不改变 hover/active/焦点，不合成兼容鼠标事件。
  * - 原始 `deltaX/deltaY/deltaMode` 原样透传（浏览器规范口径）；需要逻辑像素增量时调用
  *   `normalizeWheelDeltas(deltaX, deltaY, deltaMode, viewport)`（行 ×16、页 ×视口尺寸）。
  * - 默认滚动链（`options.defaultScroll !== false`，缺省启用）：`wheel` 未被
@@ -195,7 +197,13 @@
  *   （`bubbles: false, cancelable: false`，同 `scrollIntoView` 写入路径；宿主
  *   若自管滚动并在 `scroll*` 赋值时自行派发，桥不重复派发）。`handleInput`
  *   在已消费/已传播（含被 `contain` 边界截断）时仍返回 true；增量全被
- *   `preventDefault()` 阻止时返回 false（与既有口径一致）。
+ *   `preventDefault()` 阻止时返回 false（与既有口径一致，且 `preventDefault()` 在目标、祖先、
+ *   `document` 或 `window`（`defaultView`）监听中调用均可阻断默认滚动）。
+ * - 自定义默认滚动钩子：配置 `options.onDefaultScroll`（或 `options.defaultScrollHook`、函数形态的
+ *   `options.defaultScroll`）后，未 `preventDefault()` 的 `wheel` 改调钩子 `(event, target, { deltaX, deltaY, deltaMode })`
+ *   替代内建滚动链；事件一旦 `defaultPrevented === true`（含钩子内调 `ev.preventDefault()`），
+ *   `handleInput` 返回 false。钩子自身返回 false（如已到滚动边界未滚动）不改写 `defaultPrevented`。
+ *   `options.defaultScroll === false` 仍完全关闭默认滚动（钩子也不调用）。
  * - 触摸按压（`options.touchScroll !== false`，缺省启用）：touch 指针
  *   `pointerType === 'touch'` 的 `pointermove` 先经 `touch-action` 门控判定
  *   浏览器将接管的轴：`touch-action` 解析见 `parseTouchAction`（缺省 `auto`
@@ -338,6 +346,7 @@ export const BRIDGE_INPUT_TYPES = Object.freeze([
   ...MOUSE_EVENT_TYPES,
   ...TOUCH_EVENT_TYPES,
   'wheel',
+  'mousewheel',
   'contextmenu',
   'keydown',
   'keyup',
@@ -607,7 +616,9 @@ function isMouseCompatiblePointer(pointerType, compatEnabled) {
  *   clickThresholdPx?: number,
  *   clickIntervalMs?: number,
  *   compatMouse?: boolean,
- *   defaultScroll?: boolean,
+ *   defaultScroll?: boolean | ((event: object, target: object, deltas: { deltaX: number, deltaY: number, deltaMode: number }) => any),
+ *   onDefaultScroll?: (event: object, target: object, deltas: { deltaX: number, deltaY: number, deltaMode: number }) => any,
+ *   defaultScrollHook?: (event: object, target: object, deltas: { deltaX: number, deltaY: number, deltaMode: number }) => any,
  *   touchScroll?: boolean,
  *   now?: () => number,
  * }} [options]
@@ -634,6 +645,11 @@ export function createAirInputBridge(options = {}) {
   const preventScrollOnFocus = opts.preventScroll === true;
   // M887：默认滚动链（wheel）与 touch-action 手势接管门控开关（缺省启用）。
   const defaultScrollEnabled = opts.defaultScroll !== false;
+  const wheelScrollHook = typeof opts.onDefaultScroll === 'function'
+    ? opts.onDefaultScroll
+    : (typeof opts.defaultScrollHook === 'function'
+      ? opts.defaultScrollHook
+      : (typeof opts.defaultScroll === 'function' ? opts.defaultScroll : null));
   const touchScrollEnabled = opts.touchScroll !== false;
 
   const stats = {
@@ -2717,8 +2733,10 @@ export function createAirInputBridge(options = {}) {
   function readNormalized(raw) {
     if (!raw || typeof raw !== 'object') return null;
     const rawType = safeField(raw, 'type');
-    const type = typeof rawType === 'string' && rawType.length > 0 ? rawType : null;
-    if (!type) return null;
+    const rawTypeStr = typeof rawType === 'string' && rawType.length > 0 ? rawType : null;
+    if (!rawTypeStr) return null;
+    const isWheelInput = rawTypeStr === 'wheel' || rawTypeStr === 'mousewheel';
+    const type = rawTypeStr === 'mousewheel' ? 'wheel' : rawTypeStr;
     let x = finiteOrNull(safeField(raw, 'x'));
     if (x === null) x = finiteOrNull(safeField(raw, 'clientX'));
     if (x === null) x = 0;
@@ -2735,6 +2753,16 @@ export function createAirInputBridge(options = {}) {
       : null;
     const repeatRaw = safeField(raw, 'repeat');
     const isPrimaryRawVal = safeField(raw, 'isPrimary');
+    let deltaX = finiteOrNull(safeField(raw, 'deltaX'));
+    if (deltaX === null && isWheelInput) {
+      const legacyX = finiteOrNull(safeField(raw, 'wheelDeltaX'));
+      if (legacyX !== null) deltaX = -legacyX;
+    }
+    let deltaY = finiteOrNull(safeField(raw, 'deltaY'));
+    if (deltaY === null && isWheelInput) {
+      const legacyY = finiteOrNull(safeField(raw, 'wheelDeltaY')) ?? finiteOrNull(safeField(raw, 'wheelDelta'));
+      if (legacyY !== null) deltaY = -legacyY;
+    }
     return {
       raw,
       type,
@@ -2745,8 +2773,8 @@ export function createAirInputBridge(options = {}) {
       buttons,
       pointerIdRaw,
       pointerTypeRaw,
-      deltaX: finiteOrNull(safeField(raw, 'deltaX')) ?? 0,
-      deltaY: finiteOrNull(safeField(raw, 'deltaY')) ?? 0,
+      deltaX: deltaX ?? 0,
+      deltaY: deltaY ?? 0,
       deltaMode: finiteOrNull(safeField(raw, 'deltaMode')) ?? 0,
       key: typeof safeField(raw, 'key') === 'string' ? safeField(raw, 'key') : '',
       code: typeof safeField(raw, 'code') === 'string' ? safeField(raw, 'code') : '',
@@ -3589,12 +3617,27 @@ export function createAirInputBridge(options = {}) {
   }
 
   // ---- 滚轮 ----
+  function resolveWheelTarget(norm, resolved) {
+    const rawTarget = safeField(norm.raw, 'target');
+    if (rawTarget && typeof rawTarget === 'object' && typeof rawTarget.dispatchEvent === 'function') {
+      if (rawTarget === doc || connectedToDoc(rawTarget)) return rawTarget;
+    }
+    return resolved.hit ? resolved.hit.target : rootElement();
+  }
+
   function handleWheel(norm) {
-    const resolved = resolveHit(norm);
-    const hit = resolved.hit;
+    const explicitTarget = safeField(norm.raw, 'target');
+    const hasExplicitTarget = !!(explicitTarget && typeof explicitTarget === 'object'
+      && typeof explicitTarget.dispatchEvent === 'function'
+      && (explicitTarget === doc || connectedToDoc(explicitTarget)));
+    const hasCoords = safeField(norm.raw, 'x') !== undefined || safeField(norm.raw, 'y') !== undefined
+      || safeField(norm.raw, 'clientX') !== undefined || safeField(norm.raw, 'clientY') !== undefined;
+    const resolved = (hasExplicitTarget && !hasCoords)
+      ? { hit: null, x: norm.x, y: norm.y }
+      : resolveHit(norm);
     const x = resolved.x;
     const y = resolved.y;
-    const target = hit ? hit.target : rootElement();
+    const target = resolveWheelTarget(norm, resolved);
     // M862：与 pointer/mouse 通道同口径，wheel 目标同样获得惰性捕获 API。
     ensureCaptureApiOnPath(target);
     const init = {
@@ -3616,15 +3659,28 @@ export function createAirInputBridge(options = {}) {
     };
     if (norm.pointerIdRaw !== null) init.pointerId = norm.pointerIdRaw;
     const ev = buildEvent('wheel', init);
-    dispatchEventSafe(target, ev);
+    const dispatchOk = dispatchEventSafe(target, ev);
     // M887：默认滚动链——未被阻止的 wheel 按滚动链语义消费到可滚动祖先，
     // overscroll-behavior 在可滚动容器处截断传播（见 applyWheelScrollChain）。
-    if (!ev.defaultPrevented && defaultScrollEnabled) {
-      if (applyWheelScrollChain(target, norm)) stats.wheelScrolled += 1;
+    if (dispatchOk && !ev.defaultPrevented && defaultScrollEnabled) {
+      if (wheelScrollHook) {
+        let hookResult;
+        try {
+          hookResult = wheelScrollHook(ev, target, {
+            deltaX: norm.deltaX, deltaY: norm.deltaY, deltaMode: norm.deltaMode,
+          });
+        } catch {
+          stats.errors += 1;
+        }
+        if (hookResult !== false && !ev.defaultPrevented) stats.wheelScrolled += 1;
+      } else {
+        const scrollOrigin = target && target.nodeType === 1 ? target : rootElement();
+        if (applyWheelScrollChain(scrollOrigin, norm)) stats.wheelScrolled += 1;
+      }
     }
     stats.wheel += 1;
     recordLastEvent('wheel', { x, y, timeStamp: norm.timeStamp });
-    return !ev.defaultPrevented;
+    return dispatchOk && !ev.defaultPrevented;
   }
 
   // M828 rev round2：contextmenu 去重按压绑定（见上方 state 声明处注释）。
