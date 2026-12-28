@@ -359,15 +359,17 @@ export function cullItemsByViewport(items, viewport, opts = {}) {
     }
     let isHidden;
     try {
-      // Hidden vocabularies (must match order.mjs buildDrawPlan): visible===false,
-      // visibility 'hidden'/'collapse', opacity===0, display 'none'.
-      if (item.visible === false) isHidden = true;
-      else if (typeof item.visibility === 'string') {
+      // Hidden vocabularies (must match order.mjs buildDrawPlan / isItemHiddenForPaint):
+      // each vocabulary is evaluated independently (OR semantics) — a present-but-shown
+      // vocabulary (e.g. visibility:'visible') must never mask another hiding one
+      // (opacity:0 / display:'none').
+      isHidden = item.visible === false;
+      if (!isHidden && typeof item.visibility === 'string') {
         const v = item.visibility.trim().toLowerCase();
         isHidden = v === 'hidden' || v === 'collapse';
-      } else if (typeof item.opacity === 'number' && Number.isFinite(item.opacity) && item.opacity === 0) isHidden = true;
-      else if (typeof item.display === 'string' && item.display.trim().toLowerCase() === 'none') isHidden = true;
-      else isHidden = false;
+      }
+      if (!isHidden && typeof item.opacity === 'number' && Number.isFinite(item.opacity) && item.opacity === 0) isHidden = true;
+      if (!isHidden && typeof item.display === 'string' && item.display.trim().toLowerCase() === 'none') isHidden = true;
     } catch (err) {
       throw failClosedTypeError(err, `cullItemsByViewport: items[${index}].visible`);
     }

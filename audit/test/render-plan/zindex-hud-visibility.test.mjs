@@ -231,3 +231,46 @@ test('offscreen culling still applies to otherwise-visible HUD items', () => {
   assert.deepEqual(r.visible.map((i) => i.id), ['hud']);
   assert.equal(r.culled[0].reason, 'outside-viewport');
 });
+
+test('conflicting hidden vocabularies: order and visibility layers agree (OR semantics)', () => {
+  // Review P2: visibility.mjs must not let a string visibility (e.g. 'visible')
+  // mask opacity:0 / display:none. Both layers implement the same vocabulary:
+  // visible===false OR visibility hidden/collapse OR opacity===0 OR display none.
+  const vp = { width: 100, height: 100 };
+  const conflictCases = [
+    ['vis-visible+opacity0', { visibility: 'visible', opacity: 0 }],
+    ['vis-visible+display-none', { visibility: 'visible', display: 'none' }],
+    ['vis-visible+opacity0+display-block', { visibility: 'visible', opacity: 0, display: 'block' }],
+    ['vis-visible+opacity0+display-none', { visibility: 'visible', opacity: 0, display: 'none' }],
+    ['display-block+opacity0', { display: 'block', opacity: 0 }],
+    ['visible-true+opacity0', { visible: true, opacity: 0 }],
+    ['vis-visible+visible-true+opacity0', { visibility: 'visible', visible: true, opacity: 0 }],
+  ];
+  conflictCases.forEach(([name, extra], idx) => {
+    const slotBase = 9600 + idx * 10;
+    // order.mjs side: plan drops the item, hiddenCount counts it.
+    const hidden = mk({ id: `conflict-${name}`, slotId: slotBase, orderPath: [0], ...extra });
+    const shown = mk({ id: `shown-${name}`, slotId: slotBase + 1, orderPath: [1] });
+    const plan = buildDrawPlan([hidden, shown]);
+    assert.deepEqual(planItemIds(plan), [`shown-${name}`], `${name} suppressed in draw plan`);
+    assert.equal(plan.stats.hiddenCount, 1, `${name} hiddenCount=1`);
+    // visibility.mjs side: culler must agree, reason 'hidden'.
+    const cullItem = { id: `conflict-${name}`, slotId: slotBase, rect: [0, 0, 10, 10], ...extra };
+    const r = cullItemsByViewport([cullItem], vp, { cullMargin: 0 });
+    assert.deepEqual(r.visible, [], `${name} culled in visibility layer`);
+    assert.equal(r.culled.length, 1, `${name} one culled entry`);
+    assert.equal(r.culled[0].reason, 'hidden', `${name} reason hidden`);
+    assert.equal(r.culled[0].id, `conflict-${name}`);
+  });
+  // Non-conflicting shown control: no vocabulary hides, both layers keep it.
+  const shownExtra = { visibility: 'visible', opacity: 0.5, display: 'block' };
+  const shownPlanItem = mk({ id: 'conflict-shown', slotId: 9701, orderPath: [0], ...shownExtra });
+  const shownPlan = buildDrawPlan([shownPlanItem]);
+  assert.deepEqual(planItemIds(shownPlan), ['conflict-shown'], 'shown control paints');
+  assert.equal(shownPlan.stats.hiddenCount, 0);
+  const shownCull = cullItemsByViewport(
+    [{ id: 'conflict-shown', slotId: 9701, rect: [0, 0, 10, 10], ...shownExtra }],
+    vp, { cullMargin: 0 });
+  assert.deepEqual(shownCull.visible.map((i) => i.id), ['conflict-shown'], 'shown control culled-visible');
+  assert.equal(shownCull.culledCount, 0);
+});
