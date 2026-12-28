@@ -67,6 +67,11 @@ test('parseLinearGradient result is immutable and double-position stops do not s
   assert.ok(Object.isFrozen(parsed._entries[0].color));
   assert.throws(() => { parsed.stops.push({}); }, TypeError);
   assert.throws(() => { parsed._entries[0].color[0] = 9; }, TypeError);
+  // M1098 round-2 (P2-1): the _entries array itself is frozen, so a holder
+  // cannot grow it and poison later builds from the same parsed object.
+  assert.ok(Object.isFrozen(parsed._entries));
+  assert.throws(() => { parsed._entries.push({ color: [9, 9, 9, 9] }); }, TypeError);
+  assert.equal(parsed._entries.length, parsed.stopCount);
 
   const corner = parseLinearGradient('linear-gradient(to top right, red, blue)');
   assert.ok(Object.isFrozen(corner.cornerVector));
@@ -80,6 +85,11 @@ test('a mutating color resolver cannot poison a parsed gradient for later builds
   const row = packLinearGradientRow(parsed, (token, info) => {
     assert.ok(Object.isFrozen(info.stop), 'resolver receives a frozen snapshot');
     if (info.stop.color) assert.ok(Object.isFrozen(info.stop.color));
+    // M1098 round-2 (P2-1): the resolver's `gradient` handle is the live
+    // parsed object — its _entries array must stay frozen against push.
+    assert.ok(Object.isFrozen(info.gradient._entries), 'resolver-facing gradient._entries is frozen');
+    assert.throws(() => { info.gradient._entries.push({ color: [9, 9, 9, 9] }); }, TypeError);
+    assert.equal(info.gradient._entries.length, info.gradient.stopCount);
     return '#00ff00';
   }, { box: [100, 100] });
   assert.equal(row[13], 0, 'first stop red channel from #00ff00');
@@ -88,6 +98,17 @@ test('a mutating color resolver cannot poison a parsed gradient for later builds
   // The parsed gradient is untouched: a later build with currentColor still resolves red.
   const spec = linearGradientSpec(parsed, null, { box: [100, 100], ctx: { currentColor: '#ff0000' } });
   assert.deepEqual(spec.stops[0].color, [1, 0, 0, 1]);
+
+  // A direct holder-side push attempt throws and leaves later builds unchanged.
+  assert.throws(() => { parsed._entries.push({ color: [9, 9, 9, 9] }); }, TypeError);
+  assert.throws(() => { parsed._entries.pop(); }, TypeError);
+  assert.equal(parsed._entries.length, parsed.stopCount);
+  const rebuilt = linearGradientSpec(parsed, null, { box: [100, 100], ctx: { currentColor: '#ff0000' } });
+  assert.deepEqual(rebuilt.stops.map((s) => s.color), spec.stops.map((s) => s.color));
+  assert.deepEqual(
+    packLinearGradientRow(parsed, null, { box: [100, 100], ctx: { currentColor: '#ff0000' } }),
+    packLinearGradientRow(parsed, null, { box: [100, 100], ctx: { currentColor: '#ff0000' } }),
+  );
 });
 
 test('buildGradientSpecFromParsed copies caller-owned stop colors (manual parsed objects)', () => {

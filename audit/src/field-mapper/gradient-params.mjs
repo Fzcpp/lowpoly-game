@@ -392,10 +392,10 @@ export function parseLinearGradient(css, ctx) {
     cornerVector: cornerVector ? Object.freeze(cornerVector.slice()) : null,
     stops: Object.freeze(stops),
     stopCount: stops.length,
-    _entries: entries.map((entry) => Object.freeze({
+    _entries: Object.freeze(entries.map((entry) => Object.freeze({
       ...entry,
       color: entry.color ? Object.freeze(entry.color.slice()) : null,
-    })),
+    }))),
   });
 }
 
