@@ -102,8 +102,12 @@ test('formatStyleValue normalizes -0 and never emits non-finite px text', () => 
     if (out !== undefined) assert.ok(Number.isFinite(parseFloat(out)), `rootPx=${badRoot} produced ${out}`);
   }
   assert.equal(formatStyleValue('width', '2rem', NaN), '32px');
-  assert.equal(formatStyleValue('width', '2rem', 20n), '32px');
-  assert.equal(formatStyleValue('width', '2rem', '20'), '32px');
+  // rootPx coerces numeric strings/BigInt via Number() (original behavior);
+  // a hostile rootPx without a usable numeric coercion falls back to 16.
+  assert.equal(formatStyleValue('width', '2rem', '20'), '40px');
+  assert.equal(formatStyleValue('width', '2rem', 20n), '40px');
+  assert.equal(formatStyleValue('width', '2rem', evilPrimitive()), '32px');
+  assert.equal(formatStyleValue('width', '1rem', '20'), '20px');
 });
 
 test('normalizeKernelStyle skips throwing getters per-property without losing siblings', () => {
@@ -151,7 +155,9 @@ test('normalizeKernelStyle tolerates proxy ownKeys/get traps and hostile option 
 
   assert.deepEqual(normalizeKernelStyle({ width: '2rem' }, null), { width: '32px' });
   assert.deepEqual(normalizeKernelStyle({ width: '2rem' }, { rootPx: NaN }), { width: '32px' });
-  assert.deepEqual(normalizeKernelStyle({ width: '2rem' }, { rootPx: 20n }), { width: '32px' });
+  // Numeric rootPx strings/BigInt coerce via Number() (original behavior).
+  assert.deepEqual(normalizeKernelStyle({ width: '2rem' }, { rootPx: 20n }), { width: '40px' });
+  assert.deepEqual(normalizeKernelStyle({ width: '2rem' }, { rootPx: '20' }), { width: '40px' });
   const badOpts = throwingGetter('rootPx', 'rootPx boom');
   assert.deepEqual(normalizeKernelStyle({ width: '2rem' }, badOpts), { width: '32px' });
 });
@@ -365,6 +371,130 @@ test('buildTextBundle does not mutate caller inline entries', () => {
   buildTextBundle(input);
   assert.deepEqual(entry, { kind: 'element', nodeId: 3 });
   assert.deepEqual(textEntry, { text: 'AB', width: 16, advances: [8, 8] });
+});
+
+test('M1170-R1 buildTextBundle mixed-inline gate tolerates throwing kind/type getters', () => {
+  const withSibling = buildTextBundle({
+    text: 'AB',
+    inline: [throwingGetter('kind', 'kind boom'), { text: 'AB' }],
+  });
+  assert.equal(withSibling.text, 'AB');
+  assert.deepEqual(withSibling.inline.map((e) => e.kind), ['text']);
+
+  const aloneKind = buildTextBundle({ text: 'AB', inline: [throwingGetter('kind', 'kind boom')] });
+  assert.equal(aloneKind.text, 'AB');
+  assert.deepEqual(aloneKind.inline.map((e) => e.kind), ['text']);
+
+  const aloneType = buildTextBundle({ text: 'AB', inline: [throwingGetter('type', 'type boom')] });
+  assert.equal(aloneType.text, 'AB');
+});
+
+test('M1170-R1 buildTextBundle bundle passthrough guards hostile spreads and sanitizes in-bundle metricsRev', () => {
+  const hostile = { text: 'AB', inline: null, metricsRev: 2 };
+  Object.defineProperty(hostile, 'inlineHostile', {
+    enumerable: true,
+    configurable: true,
+    get() { throw new Error('extra getter boom'); },
+  });
+  const spreadGuarded = buildTextBundle({ bundle: hostile });
+  assert.equal(spreadGuarded.text, 'AB');
+  assert.equal(spreadGuarded.metricsRev, 2);
+
+  const throwingInline = { text: 'AB', metricsRev: 0 };
+  Object.defineProperty(throwingInline, 'inline', {
+    enumerable: true,
+    configurable: true,
+    get() { throw new Error('inline boom'); },
+  });
+  assert.equal(buildTextBundle({ bundle: throwingInline }).text, 'AB');
+
+  assert.equal(buildTextBundle({ bundle: { text: 'AB', inline: null, metricsRev: -9 } }).metricsRev, 0);
+  assert.equal(buildTextBundle({ bundle: { text: 'AB', inline: null, metricsRev: null } }).metricsRev, 0);
+  assert.equal(buildTextBundle({ bundle: { text: 'AB', inline: null, metricsRev: 5 } }).metricsRev, 5);
+  assert.equal(
+    buildTextBundle({ text: 'AB', bundle: { text: 'AB', inline: [{ kind: 'element', nodeId: 3 }], metricsRev: -9 } }).metricsRev,
+    0,
+  );
+
+  // Passthrough spread guard also survives a Proxy whose ownKeys trap throws.
+  const throwingKeys = new Proxy({ text: 'AB' }, {
+    ownKeys() { throw new Error('ownKeys boom'); },
+  });
+  assert.equal(buildTextBundle({ bundle: throwingKeys }).text, '');
+
+  // Remaining in-bundle contents stay strict-gated by lk2 (documented):
+  // a non-object textMetrics in a passthrough bundle still throws.
+  assert.throws(
+    () => buildTextBundle({ bundle: { text: 'AB', inline: null, textMetrics: 42 } }),
+    (err) => err && err.code === 'INVALID_TYPE',
+  );
+});
+
+test('M1170-R1 buildTextBundle sanitizes own/font metrics uniformly on empty, mixed and single paths', () => {
+  const mixedNaN = buildTextBundle({
+    text: 'AB',
+    inline: [{ kind: 'element', nodeId: 3 }, { text: 'AB' }],
+    textMetrics: { width: NaN },
+  });
+  assert.ok(Number.isFinite(mixedNaN.textMetrics.width));
+  assert.equal(mixedNaN.textMetrics.width, 16);
+
+  const mixedInfFont = buildTextBundle({
+    text: 'AB',
+    inline: [{ kind: 'element', nodeId: 3 }, { text: 'AB' }],
+    fontMetrics: { ascent: Infinity },
+  });
+  assert.ok(Number.isFinite(mixedInfFont.fontMetrics.ascent));
+
+  const emptyBadFont = buildTextBundle({ text: '', fontMetrics: { ascent: 'x' } });
+  assert.ok(Number.isFinite(emptyBadFont.fontMetrics.ascent));
+
+  const singleBadFont = buildTextBundle({ text: 'AB', fontMetrics: { ascent: 'x' } });
+  assert.ok(Number.isFinite(singleBadFont.fontMetrics.ascent));
+
+  // A caller fontMetrics with only undefined fields falls back to the
+  // estimated metrics instead of zeroed fields.
+  const mixedEmptyFont = buildTextBundle({
+    text: 'AB',
+    inline: [{ kind: 'element', nodeId: 3 }, { text: 'AB' }],
+    fontMetrics: {},
+  });
+  const estimated = buildTextBundle({ text: 'AB' }).fontMetrics;
+  assert.equal(mixedEmptyFont.fontMetrics.ascent, estimated.ascent);
+  assert.equal(mixedEmptyFont.fontMetrics.lineBoxHeight, estimated.lineBoxHeight);
+});
+
+test('M1170-R1 buildTextBundle tolerates throwing metrics getters and preserves valid caller metrics', () => {
+  const entry = { text: 'AB' };
+  Object.defineProperty(entry, 'width', {
+    enumerable: true,
+    configurable: true,
+    get() { throw new Error('entry width boom'); },
+  });
+  const deep = buildTextBundle({ text: 'AB', inline: [{ kind: 'element', nodeId: 3 }, entry] });
+  assert.equal(deep.inline.length, 2);
+  assert.ok(Number.isFinite(deep.inline[1].width));
+
+  const badInput = { text: 'AB' };
+  Object.defineProperty(badInput, 'fontMetrics', {
+    enumerable: true,
+    configurable: true,
+    get() { throw new Error('input fontMetrics boom'); },
+  });
+  assert.ok(Number.isFinite(buildTextBundle(badInput).fontMetrics.ascent));
+
+  const mixedValid = buildTextBundle({
+    text: 'AB',
+    inline: [{ kind: 'element', nodeId: 3 }, { text: 'AB' }],
+    textMetrics: {
+      width: 99, ascent: 7, descent: 2, normalLineHeight: 11,
+      xHeight: 5, strutAscent: 7, lineAscent: 7, lineBoxHeight: 11,
+    },
+  });
+  assert.deepEqual(mixedValid.textMetrics, {
+    width: 99, ascent: 7, descent: 2, normalLineHeight: 11,
+    xHeight: 5, strutAscent: 7, lineAscent: 7, lineBoxHeight: 11,
+  });
 });
 
 test('PAINT_ONLY_STYLE_KEYS remains a frozen sorted array', () => {
