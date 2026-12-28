@@ -64,7 +64,10 @@ fn scan_number(text: &str) -> Option<Scan> {
             let c = bytes[i];
             if c.is_ascii_digit() {
                 saw_digit = true;
-                frac_digits += 1;
+                // Saturating count: a multi-GB fractional run must not
+                // overflow i32 in debug builds; any count past the cap is
+                // already far outside the fast domain.
+                if frac_digits < 1_000_000 { frac_digits += 1; }
                 let d = (c - b'0') as u64;
                 if sig_digits == 0 && d == 0 {
                     // leading fractional zero
@@ -83,6 +86,13 @@ fn scan_number(text: &str) -> Option<Scan> {
     if !saw_digit {
         return None;
     }
+    // M1229: frac_digits counts every fractional digit, including leading
+    // zeros. A pathological literal like `0.` followed by ~2^31 zeros would
+    // overflow the i32 counter in debug builds (panic). Saturate at a bound
+    // far beyond any real exponent: `exp10 = exp - frac_digits` stays very
+    // negative, the value is out of the fast domain (overflow/underflow
+    // check below), and parse_* falls back to std -- bit-exact either way.
+    let frac_digits = frac_digits.min(1_000_000);
     let mut exp = 0i32;
     if i < len && (bytes[i] == b'e' || bytes[i] == b'E') {
         i += 1;
@@ -104,11 +114,15 @@ fn scan_number(text: &str) -> Option<Scan> {
         if i == exp_start {
             return None;
         }
+        // acc saturates below 100_000 in the loop, so negation is safe.
         exp = if exp_negative { -acc } else { acc };
     }
     if i != len {
         return None;
     }
+    // exp is bounded by the saturating accumulator (|exp| < 100_000) and
+    // frac_digits by the M1229 cap above, so this subtraction cannot
+    // overflow i32 even in debug builds.
     Some(Scan {
         mantissa,
         exp10: exp - frac_digits,
@@ -255,6 +269,52 @@ mod tests {
                 }
             }
             check(&s);
+        }
+
+        // M1229: exponent accumulator saturates instead of overflowing.
+        // `acc` stops growing at <100_000, so negation/subtraction stay in
+        // i32 range and the values fall back to std (out of fast domain).
+        for s in [
+            "1e99999999999999999999", "1e-99999999999999999999",
+            "1e2147483647", "1e-2147483648", "9.9e999999999",
+            "0e999999999999999999999999999", "0e-99999999999999999999",
+            "123e+0000000000000000000000002", "123e-0000000000000000000000002",
+            "1e100000", "1e-100000", "2.5e9999999999999999999999",
+        ] {
+            check(s);
+        }
+        // M1229: long fractional runs. A zero mantissa short-circuits to
+        // signed zero regardless of exponent; non-zero mantissas with many
+        // fractional digits are out of the fast domain (frac_digits drives
+        // exp10 far negative) and must match std bit-for-bit.
+        {
+            let mut zeros_frac = String::from("0.");
+            zeros_frac.push_str(&"0".repeat(4096));
+            check(&zeros_frac);
+            let mut zeros_frac_exp = String::from("0.");
+            zeros_frac_exp.push_str(&"0".repeat(4096));
+            zeros_frac_exp.push_str("e999999999999");
+            check(&zeros_frac_exp);
+            let mut small_frac = String::from("0.");
+            small_frac.push_str(&"0".repeat(64));
+            small_frac.push('1');
+            check(&small_frac);
+            let mut long_frac = String::from("1.");
+            long_frac.push_str(&"3".repeat(512));
+            check(&long_frac);
+            let mut long_int = "1".repeat(400);
+            long_int.push_str("e-400");
+            check(&long_int);
+        }
+        // M1229: multi-byte UTF-8 / non-ASCII must never panic on byte
+        // slicing. scan_number works on bytes; the sign/word checks use
+        // `get`, so arbitrary valid UTF-8 (and these fixtures) are safe.
+        for s in [
+            "é", "1é", "é1", "+é2", "-é", "1.5é", "１２３", ".５", "1e٣",
+            "\u{200b}1", "1\u{00a0}", "infé", "nané", "π", "-π", "+πe2",
+            "1.5e2é", "…", "1…2", "12ß", "４.５",
+        ] {
+            check(s);
         }
 
         // Dense sweep of the fast-path domain for both widths.
