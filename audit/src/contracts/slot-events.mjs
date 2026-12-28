@@ -21,12 +21,14 @@ function safeRead(obj, key) {
 }
 
 // safeRead variant that also returns the thrown value, so a hostile getter's
-// error can ride along as the ContractError cause instead of being lost.
+// error can ride along as the ContractError cause instead of being lost. The
+// explicit `threw` flag distinguishes a getter that threw `undefined` from a
+// successful read (the thrown value itself would be indistinguishable).
 function safeReadWithError(obj, key) {
   try {
-    return { value: obj != null ? obj[key] : undefined, error: undefined };
+    return { value: obj != null ? obj[key] : undefined, error: undefined, threw: false };
   } catch (error) {
-    return { value: undefined, error };
+    return { value: undefined, error, threw: true };
   }
 }
 
@@ -46,7 +48,15 @@ function isErrorInstance(value) {
   }
 }
 
-const CAUSE_KEY_SKIP = new Set(['cause']);
+// Enumerable-own check for one key without invoking any getter; a revoked
+// or hostile source simply reports false.
+function hasEnumerableOwn(obj, key) {
+  try {
+    return Object.prototype.propertyIsEnumerable.call(obj, key);
+  } catch {
+    return false;
+  }
+}
 
 function isArrayValue(value) {
   try {
@@ -56,19 +66,24 @@ function isArrayValue(value) {
   }
 }
 
+// Options for snapshotDetails' frozen output. The skip set drops named
+// keys without a second read (the ContractError constructor has already
+// resolved details.cause once); `reinject` maps such a skipped key to the
+// already-resolved value so the historical entry survives in the frozen
+// copy without re-reading the caller's getter.
+const CAUSE_KEY_SKIP = new Set(['cause']);
+
 // Shallow-copy `value` into a fresh frozen object, reading every own
-// enumerable key exactly once: `__proto__` must be installed via
-// defineProperty (plain assignment would retarget the copy's prototype
-// instead of creating the own data property the M183-G fixture pins),
-// throwing getters are omitted, keys in `skipKeys` are dropped without a
-// second read (the ContractError constructor has already resolved
-// details.cause once), and a revoked/hostile source degrades to an empty
-// object instead of throwing.
-function snapshotDetails(value, skipKeys) {
+// enumerable key (strings and symbols alike) exactly once: `__proto__`
+// must be installed via defineProperty (plain assignment would retarget
+// the copy's prototype instead of creating the own data property the
+// M183-G fixture pins), throwing getters are omitted, and a revoked or
+// hostile source degrades to an empty object instead of throwing.
+function snapshotDetails(value, { skipKeys, reinject } = {}) {
   if (!value || typeof value !== 'object') return Object.freeze({});
   let keys;
   try {
-    keys = Object.keys(value);
+    keys = Reflect.ownKeys(value).filter((key) => Object.prototype.propertyIsEnumerable.call(value, key));
   } catch {
     return Object.freeze({});
   }
@@ -85,6 +100,11 @@ function snapshotDetails(value, skipKeys) {
       Object.defineProperty(out, key, { value: entry, writable: true, enumerable: true, configurable: true });
     } else {
       out[key] = entry;
+    }
+  }
+  if (reinject) {
+    for (const [key, entry] of Object.entries(reinject)) {
+      Object.defineProperty(out, key, { value: entry, writable: true, enumerable: true, configurable: true });
     }
   }
   return Object.freeze(out);
@@ -140,27 +160,32 @@ export class ContractError extends Error {
       && typeof codeOrInit === 'object'
       && !isErrorInstance(codeOrInit)
       && !isContractErrorInstance(codeOrInit);
+    let detailsCause;
+    let hadDetailsCause = false;
     if (objectForm) {
       code = safeRead(codeOrInit, 'code');
       msg = safeRead(codeOrInit, 'message');
       info = safeRead(codeOrInit, 'details');
       const causeRead = safeReadWithError(codeOrInit, 'cause');
-      cause = causeRead.error !== undefined ? causeRead.error : causeRead.value;
+      cause = causeRead.threw ? causeRead.error : causeRead.value;
     } else {
       code = codeOrInit;
       msg = message;
       info = details;
       if (info && typeof info === 'object') {
-        // Read details.cause exactly once. The snapshot below re-reads the
-        // enumerable entries, so the cause entry is dropped from the
-        // snapshot by key order (a safe read) rather than by re-reading the
-        // getter a second time.
+        // Read details.cause exactly once. The snapshot below drops the
+        // cause key by name when enumerating (so its getter is never read
+        // a second time), then the already-resolved value is re-inserted
+        // into the frozen copy — preserving the historical shape where an
+        // enumerable own `details.cause` entry survives next to `.cause`.
         const causeRead = safeReadWithError(info, 'cause');
-        if (causeRead.error !== undefined) {
+        if (causeRead.threw) {
           cause = causeRead.error;
         } else if (isErrorInstance(causeRead.value)) {
           cause = causeRead.value;
         }
+        detailsCause = causeRead.value;
+        hadDetailsCause = !causeRead.threw && hasEnumerableOwn(info, 'cause');
       }
     }
     if (typeof code !== 'string' || code.length === 0) {
@@ -169,11 +194,18 @@ export class ContractError extends Error {
     super(typeof msg === 'string' && msg.length > 0 ? msg : code, cause !== undefined ? { cause } : undefined);
     this.name = 'ContractError';
     this.code = code;
-    // Positional form resolved details.cause above: skip it in the snapshot
-    // so the caller's getter is read exactly once per construction. The
-    // object form keeps the historical behavior (cause also lands in
+    // Positional form: the snapshot skips the cause entry so its getter is
+    // read exactly once per construction; the already-resolved value is
+    // then re-inserted before freezing, keeping the historical shape where
+    // an enumerable own `details.cause` entry survives next to `.cause`.
+    // The object form keeps the historical behavior (cause also lands in
     // details when enumerable).
-    this.details = objectForm ? snapshotDetails(info) : snapshotDetails(info, CAUSE_KEY_SKIP);
+    this.details = objectForm
+      ? snapshotDetails(info)
+      : snapshotDetails(info, {
+        skipKeys: CAUSE_KEY_SKIP,
+        reinject: hadDetailsCause ? { cause: detailsCause } : undefined,
+      });
   }
 
   toJSON() {
@@ -249,10 +281,10 @@ function assertSlotValueForKind(kind, value, label, { allowAbsent = false } = {}
         const asArray = isArrayValue(value);
         const xRead = safeReadWithError(value, asArray ? '0' : 'x');
         const yRead = safeReadWithError(value, asArray ? '1' : 'y');
-        if (xRead.error !== undefined) {
+        if (xRead.threw) {
           throwContractError(CONTRACT_ERRORS.ERR_INVALID_SLOT_VALUE, `${label}: offset must have finite x/y`, { kind }, xRead.error);
         }
-        if (yRead.error !== undefined) {
+        if (yRead.threw) {
           throwContractError(CONTRACT_ERRORS.ERR_INVALID_SLOT_VALUE, `${label}: offset must have finite x/y`, { kind }, yRead.error);
         }
         const ox = xRead.value;
@@ -298,25 +330,25 @@ export function createSlotChangeEvent(init) {
   const oldValue = oldValueRead.value;
   const newValue = newValueRead.value;
   const timestamp = timestampRead.value;
-  if (instanceIdRead.error !== undefined) {
+  if (instanceIdRead.threw) {
     throwContractError(CONTRACT_ERRORS.ERR_INVALID_INSTANCE_ID, `createSlotChangeEvent: invalid instanceId ${describeValue(instanceId)}`, { instanceId }, instanceIdRead.error);
   }
   if (!isValidInstanceId(instanceId)) {
     throw new ContractError(CONTRACT_ERRORS.ERR_INVALID_INSTANCE_ID, `createSlotChangeEvent: invalid instanceId ${describeValue(instanceId)}`, { instanceId });
   }
-  if (slotNameRead.error !== undefined) {
+  if (slotNameRead.threw) {
     throwContractError(CONTRACT_ERRORS.ERR_INVALID_SLOT_VALUE, 'createSlotChangeEvent: slotName must be a non-empty string', { slotName }, slotNameRead.error);
   }
   if (typeof slotName !== 'string' || slotName.length === 0) {
     throw new ContractError(CONTRACT_ERRORS.ERR_INVALID_SLOT_VALUE, 'createSlotChangeEvent: slotName must be a non-empty string', { slotName });
   }
-  if (kindRead.error !== undefined) {
+  if (kindRead.threw) {
     throwContractError(CONTRACT_ERRORS.ERR_INVALID_SLOT_KIND, `createSlotChangeEvent: unsupported kind '${describeValue(kind)}' (expected ${SLOT_CHANGE_KINDS.join(' | ')})`, { kind }, kindRead.error);
   }
   if (!SLOT_CHANGE_KIND_SET.has(kind)) {
     throw new ContractError(CONTRACT_ERRORS.ERR_INVALID_SLOT_KIND, `createSlotChangeEvent: unsupported kind '${describeValue(kind)}' (expected ${SLOT_CHANGE_KINDS.join(' | ')})`, { kind });
   }
-  if (timestampRead.error !== undefined) {
+  if (timestampRead.threw) {
     // A throwing timestamp getter is a given-but-invalid timestamp, never
     // the omitted case: it must not silently fall back to Date.now().
     throwContractError(CONTRACT_ERRORS.ERR_INVALID_SLOT_VALUE, `createSlotChangeEvent: timestamp must be a finite non-negative number, got ${describeValue(timestamp)}`, { timestamp }, timestampRead.error);
@@ -330,10 +362,10 @@ export function createSlotChangeEvent(init) {
   const outTimestamp = ts === 0 ? 0 : ts;
 
   // oldValue/newValue getter failures surface as that field's value error.
-  if (oldValueRead.error !== undefined) {
+  if (oldValueRead.threw) {
     throwContractError(CONTRACT_ERRORS.ERR_INVALID_SLOT_VALUE, `createSlotChangeEvent.oldValue: kind '${kind}' value could not be read`, { kind }, oldValueRead.error);
   }
-  if (newValueRead.error !== undefined) {
+  if (newValueRead.threw) {
     throwContractError(CONTRACT_ERRORS.ERR_INVALID_SLOT_VALUE, `createSlotChangeEvent.newValue: kind '${kind}' value could not be read`, { kind }, newValueRead.error);
   }
   const oldAbsent = oldValue === undefined || oldValue === null;
