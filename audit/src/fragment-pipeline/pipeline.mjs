@@ -2811,7 +2811,35 @@ export function createFragmentPipeline(options = {}) {
         // use live-DOM reconcile or honest L3 full rebuild.
         return executeReconcileOrL3ForMarkup(host, cls.newHtml, writeOptions, 'key-identity-change-fell-back-from-patch-slots');
       }
-      const d = applyClassifiedPatchSlots(host, cls, writeOptions, oldHtml);
+      let d;
+      try {
+        d = applyClassifiedPatchSlots(host, cls, writeOptions, oldHtml);
+      } catch (err) {
+        // Executor-stage failure: later stages of this run are skipped and the
+        // write degrades to honest L3 (mirrors the coalesced-commit contract),
+        // so the host ledger stays balanced instead of stranding totalWrites.
+        const msg = 'slot-patch-error:' + (err && err.message ? String(err.message) : String(err));
+        try {
+          return runL3Path(host, cls.newHtml, writeOptions, {
+            reason: msg,
+            reasonCode: FALLBACK_REASON_CODES.BRIDGE_REJECT,
+            extraReasons: ['slot-patch-fell-back-l3'],
+          });
+        } catch {
+          bump(host, 'coalescedSuppressedCount', 1);
+          bump(host, 'coalescedSupersededCount', 1);
+          return finishDecision(host, {
+            route: 'l3',
+            reasons: [msg, 'slot-patch-unrecoverable'],
+            slotDetails: [],
+            noop: false,
+            action: 'fallback-l3',
+            error: msg,
+            domWriteCount: 0,
+            kernelStepCalls: 0,
+          }, host._decisionPlanStart);
+        }
+      }
       if (typeof writeOptions.onClassified === 'function') callSafe(writeOptions.onClassified, [cls, d]);
       // Verify the applied slot patch actually converged DOM to target; if not, reconcile honestly.
       const targetParsed = parseHtmlTracked(cls.newHtml, host);
@@ -3095,6 +3123,23 @@ export function createFragmentPipeline(options = {}) {
       const s = irSlots[key];
       host.slotStates[s.slotName || key] = { text: undefined, lastTier: null, lastResult: null };
     }
+    // Duplicate slot identity: two registry keys naming the same slotName are
+    // one slot. Keep the first binding (declared order) and drop later
+    // aliases so the degenerate single-slot fast path stays unambiguous and
+    // a text update patches the slot exactly once.
+    {
+      const seenSlotNames = new Set();
+      for (const key of Object.keys(irSlots)) {
+        const s = irSlots[key];
+        const name = s && (s.slotName || key);
+        if (!name) continue;
+        if (seenSlotNames.has(name)) {
+          delete irSlots[key];
+        } else {
+          seenSlotNames.add(name);
+        }
+      }
+    }
 
     noteHostAttrNamesFromHtml(host, [typeof host.templateNorm.templateSource === 'string' ? host.templateNorm.templateSource : '']);
     for (const kt of knownTemplates) {
@@ -3157,7 +3202,40 @@ export function createFragmentPipeline(options = {}) {
 
     const pinned = circuitIsPinned(host);
     noteHostAttrNamesFromHtml(host, [strHtml]);
-    const desc = describeInnerHTMLInput(html, wOpts.slotData, wOpts);
+    let desc;
+    try {
+      desc = describeInnerHTMLInput(html, wOpts.slotData, wOpts);
+    } catch (err) {
+      // Describe-stage failure (e.g. a hostile writeOptions.slotData getter):
+      // later stages of this run are skipped. Degrade to honest L3 so the
+      // counted write is accounted by an execution bucket instead of
+      // stranding totalWrites; if even L3 cannot run, account suppressed.
+      if (commitQueue.hasPending(hostId)) supersedePendingQueueForHost(host, 'describe-error-immediate');
+      const msg = 'describe-error:' + (err && err.message ? String(err.message) : String(err));
+      try {
+        const d = runL3Path(host, strHtml, wOpts, {
+          reason: msg,
+          reasonCode: FALLBACK_REASON_CODES.BRIDGE_REJECT,
+          extraReasons: ['describe-stage-fell-back-l3'],
+        });
+        host.lastRequestedHtml = strHtml;
+        return d;
+      } catch {
+        bump(host, 'coalescedSuppressedCount', 1);
+        bump(host, 'coalescedSupersededCount', 1);
+        host.lastRequestedHtml = strHtml;
+        return finishDecision(host, {
+          route: 'l3',
+          reasons: [msg, 'describe-error-unrecoverable'],
+          slotDetails: [],
+          noop: false,
+          action: 'fallback-l3',
+          error: msg,
+          domWriteCount: 0,
+          kernelStepCalls: 0,
+        }, host._decisionPlanStart);
+      }
+    }
 
     const isCoalesced = wOpts.coalesce !== undefined
       ? wOpts.coalesce === true
