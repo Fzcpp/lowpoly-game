@@ -349,14 +349,48 @@ export function createGlStateGuard(options = {}) {
   function restoreSnapshot(saved) {
     stats.snapshotRestores += 1;
     const errors = [];
+    let length = 0;
+    try {
+      length = saved.length;
+    } catch (error) {
+      errors.push({ name: 'SNAPSHOT_ENTRY', param: null, error });
+    }
+    if (typeof length !== 'number' || !Number.isFinite(length) || length < 0) length = 0;
+    length = Math.floor(length);
+    const records = [];
+    for (let i = 0; i < length; i += 1) {
+      try {
+        records.push({ entry: saved[i], error: null });
+      } catch (error) {
+        records.push({ entry: null, error });
+      }
+    }
     const blendSaved = new Map();
-    for (const entry of saved) {
-      if (BLEND_FACTOR_SET.has(entry.name)) blendSaved.set(entry.name, entry.value);
+    for (const record of records) {
+      if (record.error) continue;
+      try {
+        const { entry } = record;
+        if (entry && BLEND_FACTOR_SET.has(entry.name)) blendSaved.set(entry.name, entry.value);
+      } catch (error) {
+        if (!record.error) record.error = error;
+      }
     }
     let blendRestored = false;
-    for (let i = saved.length - 1; i >= 0; i -= 1) {
-      const entry = saved[i];
-      if (BLEND_FACTOR_SET.has(entry.name)) {
+    for (let i = records.length - 1; i >= 0; i -= 1) {
+      const record = records[i];
+      if (record.error) {
+        errors.push({ name: 'SNAPSHOT_ENTRY', param: null, error: record.error });
+        continue;
+      }
+      const { entry } = record;
+      let name;
+      try {
+        name = entry ? entry.name : undefined;
+      } catch (error) {
+        errors.push({ name: 'SNAPSHOT_ENTRY', param: null, error });
+        continue;
+      }
+      if (BLEND_FACTOR_SET.has(name)) {
         if (blendRestored) continue;
         blendRestored = true;
         try {
@@ -369,7 +403,13 @@ export function createGlStateGuard(options = {}) {
       try {
         restoreEntry(entry);
       } catch (error) {
-        errors.push({ name: entry.name, param: entry.param, error });
+        let param = null;
+        try {
+          param = entry ? entry.param : null;
+        } catch {
+          param = null;
+        }
+        errors.push({ name: typeof name === 'string' ? name : 'SNAPSHOT_ENTRY', param, error });
       }
     }
     if (errors.length > 0) {
@@ -414,9 +454,16 @@ export function createGlStateGuard(options = {}) {
       applyUiState();
     } catch (err) {
       // Apply failed partway: drop this snapshot from the stack so isActive()
-      // does not report a pass that never fully entered, then propagate.
+      // does not report a pass that never fully entered, then best-effort
+      // restore the pre-pass state so the operations that already ran do not
+      // leak UI state into the session, and propagate the apply error.
       const idx = stack.lastIndexOf(saved);
       if (idx >= 0) stack.splice(idx, 1);
+      try {
+        restoreSnapshot(saved);
+      } catch {
+        // 恢复失败不掩盖原始 apply 异常；失败项已计入 stats.restoreErrors
+      }
       throw err;
     }
     return saved;
