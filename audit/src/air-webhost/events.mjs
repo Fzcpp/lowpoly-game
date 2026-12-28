@@ -360,8 +360,13 @@ function safeSet(target, key, value) {
  * is a no-op when the slot already ran (or rethrows its recorded error so
  * host reporting records it once), while calling it with any other event
  * runs the current slot plainly. The stand-in drops itself on first call
- * and on any reassignment or new dispatch, so the getter returns the plain
- * handler again outside the immediate host follow-up window.
+ * and on any reassignment or new dispatch. It is only installed when a
+ * slot is currently set (a dispatch with listeners but no on* handler, or
+ * with the slot cleared to null, leaves the getter returning null), and
+ * its lifetime is bounded to the synchronous follow-up window: a pending
+ * entry expires on the next microtask, so a dispatch nobody follows up
+ * still leaves the getter returning the plain handler (or null) once the
+ * current synchronous execution finishes.
  *
  * `onerror` on host-managed dispatch is the one exception: host.mjs calls
  * it with legacy 5 arguments (message, filename, lineno, colno, error) and
@@ -390,7 +395,8 @@ function installWindowEventHandlerProperties(target, hostReplay, slotInvocation)
         enumerable: false,
         get() {
           const entry = hostReplay ? hostReplay.get(type) : null;
-          if (entry) return entry.standIn;
+          if (entry && !entry.state.consumed && !entry.state.expired) return entry.standIn;
+          if (entry) hostReplay.delete(type);
           return getEventHandler(target, type);
         },
         set(value) {
@@ -428,9 +434,32 @@ function makeHostReplayEntry(type, state, hostReplay, getSlot, runSlot) {
   // slot plainly. In every case the entry is dropped on first call, so the
   // getter never sticks on a stale no-op or stale error afterward.
   entry.standIn = function hostFollowupStandIn(...args) {
+    const consumedBefore = entry.state.consumed;
+    const expiredBefore = entry.state.expired;
     entry.state.consumed = true;
     if (hostReplay.get(type) === entry) hostReplay.delete(type);
     const [callEvent] = args;
+    if (consumedBefore) {
+      // A saved reference called again after its one replay: the exact
+      // dispatched event was already delivered/replayed, so it is a no-op
+      // (never a second slot run or stale rethrow); any other event runs
+      // the current slot plainly like a fresh handler call.
+      if (callEvent !== entry.state.event) runSlot(...args);
+      return undefined;
+    }
+    if (expiredBefore) {
+      // The synchronous follow-up window closed without a call (entry
+      // expired on a microtask). The getter no longer hands this out; a
+      // saved reference with the dispatched event must not replay the
+      // stale outcome, except host 'error' where the slot never ran.
+      if (entry.state.notRun) {
+        const slot = getSlot();
+        if (slot != null) runSlot(...args);
+      } else if (callEvent !== entry.state.event) {
+        runSlot(...args);
+      }
+      return undefined;
+    }
     if (entry.state.event != null && callEvent !== entry.state.event) {
       runSlot(...args);
       return undefined;
@@ -445,6 +474,25 @@ function makeHostReplayEntry(type, state, hostReplay, getSlot, runSlot) {
     return undefined;
   };
   return entry;
+}
+
+// Bound the stand-in's lifetime to the synchronous host follow-up window:
+// host code always calls win.on<type> immediately after dispatching
+// returns, in the same synchronous execution. Once that window closes
+// (next microtask) the entry expires, so the getter returns the plain
+// handler — or null — instead of a stale stand-in, even when nobody ever
+// performed the follow-up call. A saved stand-in reference called after
+// expiry no longer replays the recorded outcome (see makeHostReplayEntry),
+// except host 'error' where the slot never ran from the table.
+function scheduleHostReplayExpiry(entry, hostReplay, type) {
+  entry.state.expired = false;
+  try {
+    queueMicrotask(() => {
+      if (entry.state.consumed) return;
+      entry.state.expired = true;
+      if (hostReplay.get(type) === entry) hostReplay.delete(type);
+    });
+  } catch { /* ignore: the entry still drops on call/reassignment/dispatch */ }
 }
 
 // Matches the stack frame of air-web-boot/boot.mjs notifyInitialResize(),
@@ -588,16 +636,22 @@ export function bindWindowEventTarget(target, options = {}) {
         // slot replays its one error there instead of reaching
         // onListenerError. The getter hands out a stand-in keyed to this
         // exact event, so an unrelated later call runs the slot plainly.
-        const replayState = replay.get(event.type) || { threw: false, error: undefined };
-        const state = { ...replayState, event };
-        const entry = makeHostReplayEntry(
-          event.type,
-          state,
-          hostReplay,
-          () => getEventHandler(target, event.type),
-          (...args) => { invokeWindowHandler(event.type, ...args); },
-        );
-        hostReplay.set(event.type, entry);
+        // No slot was tracked for this dispatch (listeners only, slot never
+        // set or cleared to null): install nothing, so the getter keeps
+        // returning the plain handler (null) instead of a function.
+        if (replay.has(event.type) || getEventHandler(target, event.type) != null) {
+          const replayState = replay.get(event.type) || { threw: false, error: undefined };
+          const state = { ...replayState, event };
+          const entry = makeHostReplayEntry(
+            event.type,
+            state,
+            hostReplay,
+            () => getEventHandler(target, event.type),
+            (...args) => { invokeWindowHandler(event.type, ...args); },
+          );
+          hostReplay.set(event.type, entry);
+          scheduleHostReplayExpiry(entry, hostReplay, event.type);
+        }
       } else if (
         trackLifecycle
         && !HOST_TABLE_LIFECYCLE_TYPES.has(event.type)
@@ -617,6 +671,7 @@ export function bindWindowEventTarget(target, options = {}) {
           (...args) => { invokeWindowHandler(event.type, ...args); },
         );
         hostReplay.set(event.type, entry);
+        scheduleHostReplayExpiry(entry, hostReplay, event.type);
       }
     }
   }

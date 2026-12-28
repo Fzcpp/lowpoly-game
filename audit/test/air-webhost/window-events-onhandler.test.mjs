@@ -754,3 +754,138 @@ test('invokeWindowHandler helper invokes the slot with this=window and returns w
   assert.equal(events.invokeWindowHandler('resize', 'a', 'b'), true);
   assert.deepEqual(seen, [[true, 'a', 'b']]);
 });
+
+test('lifecycle dispatch with listeners but no on* slot leaves the getter returning null, never a stand-in', async () => {
+  for (const type of ['resize', 'load', 'hashchange', 'popstate', 'message']) {
+    // Public path.
+    const winP = {};
+    const apiP = bindWindowEventTarget(winP);
+    let heard = 0;
+    winP.addEventListener(type, () => { heard += 1; });
+    assert.equal(winP[`on${type}`], null, `${type}: null before dispatch (public)`);
+    winP.dispatchEvent(new VEvent(type));
+    assert.equal(heard, 1, `${type}: listener ran (public)`);
+    assert.equal(winP[`on${type}`], null, `${type}: still null right after public dispatch`);
+    assert.equal(typeof winP[`on${type}`], 'object');
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(winP[`on${type}`], null, `${type}: still null after microtasks (public)`);
+
+    // Host-helper path.
+    assert.equal(apiP.dispatchEvent(new VEvent(type)), true);
+    assert.equal(heard, 2, `${type}: listener ran (host helper)`);
+    assert.equal(winP[`on${type}`], null, `${type}: still null right after host dispatch`);
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(winP[`on${type}`], null, `${type}: still null after microtasks (host helper)`);
+
+    // Slot explicitly cleared to null before dispatch behaves the same.
+    const winN = {};
+    bindWindowEventTarget(winN);
+    winN[`on${type}`] = () => {};
+    winN[`on${type}`] = null;
+    winN.addEventListener(type, () => {});
+    winN.dispatchEvent(new VEvent(type));
+    assert.equal(winN[`on${type}`], null, `${type}: null-cleared slot stays null after dispatch`);
+  }
+
+  // Host.resize end to end: listener-only resize must not mint a function.
+  const doc = buildDocumentFromHtml('<html><body></body></html>');
+  const host = createAirWebHost({ doc, viewport: { width: 800, height: 600, dpr: 1 } });
+  try {
+    const win = host.window;
+    let heard = 0;
+    win.addEventListener('resize', () => { heard += 1; });
+    host.resize({ width: 1024, height: 768, dpr: 1 });
+    assert.equal(heard, 1);
+    assert.equal(win.onresize, null, 'host.resize with no onresize slot leaves getter null');
+  } finally {
+    host.dispose();
+  }
+});
+
+test('host follow-up stand-in expires after the synchronous window: getter returns the handler without any follow-up call', async () => {
+  const win = {};
+  const api = bindWindowEventTarget(win);
+  let calls = 0;
+  const handler = () => { calls += 1; };
+  win.onresize = handler;
+  win.addEventListener('resize', () => {});
+  const event = new VEvent('resize');
+  api.dispatchEvent(event);
+  assert.equal(calls, 1, 'slot ran once from the table');
+  const stale = win.onresize;
+  assert.equal(typeof stale, 'function', 'synchronously after dispatch the getter hands out the follow-up stand-in');
+  assert.notEqual(stale, handler);
+  // No follow-up call is performed. Once the synchronous window closes the
+  // getter must return the plain handler again.
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(win.onresize, handler, 'expired stand-in: getter returns the original handler');
+  // A saved stale reference with the dispatched event is a no-op now.
+  stale.call(win, event);
+  assert.equal(calls, 1, 'stale saved reference must not re-run the slot for the dispatched event');
+  // A fresh call with a different event runs the current slot plainly.
+  win.onresize.call(win, new VEvent('resize'));
+  assert.equal(calls, 2);
+});
+
+test('expired host stand-in does not replay a stale slot error through a saved reference', async () => {
+  const listenerErrors = [];
+  const win = {};
+  const api = bindWindowEventTarget(win, {
+    onListenerError: (err) => listenerErrors.push(err.message),
+  });
+  let calls = 0;
+  const handler = () => { calls += 1; throw new Error('stale boom'); };
+  win.onresize = handler;
+  const event = new VEvent('resize');
+  assert.doesNotThrow(() => api.dispatchEvent(event));
+  assert.equal(calls, 1);
+  assert.deepEqual(listenerErrors, []);
+  const stale = win.onresize;
+  assert.notEqual(stale, handler);
+  // Nobody performs the immediate follow-up; the window closes.
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(win.onresize, handler, 'getter restored after expiry even for a throwing slot');
+  assert.doesNotThrow(() => stale.call(win, event), 'stale reference must not rethrow the old error after expiry');
+  assert.equal(calls, 1, 'stale reference call must not re-invoke the slot');
+  assert.throws(() => win.onresize.call(win, new VEvent('resize')), /stale boom/);
+  assert.equal(calls, 2, 'fresh unrelated call runs the slot again');
+});
+
+test('public dispatch stand-in also expires: getter returns the handler after the synchronous window with no follow-up', async () => {
+  const win = {};
+  bindWindowEventTarget(win);
+  let calls = 0;
+  const handler = () => { calls += 1; };
+  win.onresize = handler;
+  win.addEventListener('resize', () => {});
+  const event = new VEvent('resize');
+  win.dispatchEvent(event);
+  assert.equal(calls, 1);
+  const stale = win.onresize;
+  assert.notEqual(stale, handler, 'synchronously after public dispatch the follow-up stand-in is armed');
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(win.onresize, handler, 'public stand-in expired: getter returns the original handler');
+  stale.call(win, event);
+  assert.equal(calls, 1, 'stale public stand-in must not re-run the slot for the dispatched event');
+});
+
+test('consumed stand-in called again via a saved reference does not replay twice', () => {
+  const win = {};
+  const api = bindWindowEventTarget(win);
+  let calls = 0;
+  const handler = () => { calls += 1; throw new Error('once boom'); };
+  win.onresize = handler;
+  const event = new VEvent('resize');
+  assert.doesNotThrow(() => api.dispatchEvent(event));
+  const saved = win.onresize;
+  assert.throws(() => saved.call(win, event), /once boom/);
+  assert.equal(calls, 1);
+  assert.doesNotThrow(() => saved.call(win, event), 'second call via saved reference is a no-op, not a second replay');
+  assert.equal(calls, 1);
+  assert.equal(win.onresize, handler, 'getter restored after consumption');
+});
