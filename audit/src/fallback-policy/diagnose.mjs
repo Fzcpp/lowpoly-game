@@ -21,7 +21,6 @@ const REASON_CODE_BY_ALIAS = (() => {
 
 function safeDescribe(value) {
   try {
-    if (typeof value === 'string') return JSON.stringify(value);
     return String(value);
   } catch {
     return '[unprintable]';
@@ -353,7 +352,7 @@ export function diagnosePolicySnapshot(policySnapshot, options = {}) {
     const retryAfterMs = toNonNegNumber(toFiniteNumber(inst.retryAfterMs));
     return {
       instanceId: inst.instanceId,
-      state: inst.state || (inst.pinned ? POLICY_STATE.OPEN : POLICY_STATE.CLOSED),
+      state: inst.state || inst.phase || (inst.pinned ? POLICY_STATE.OPEN : POLICY_STATE.CLOSED),
       pinned: Boolean(inst.pinned),
       halfOpen: Boolean(inst.halfOpen),
       l3EventsInWindow: toNonNegNumber(toFiniteNumber(inst.l3EventsInWindow)),
@@ -371,9 +370,9 @@ export function diagnosePolicySnapshot(policySnapshot, options = {}) {
   const pinnedInstancesLen = Array.isArray(pinnedInstancesRaw) ? pinnedInstancesRaw.length : 0;
   return {
     timestamp: safeGet(snapshot, 'timestamp'),
-    pinnedCount: toFiniteNumber(safeGet(snapshot, 'pinnedCount') ?? pinnedInstancesLen),
-    halfOpenCount: toFiniteNumber(safeGet(snapshot, 'halfOpenCount')),
-    closedCount: toFiniteNumber(safeGet(snapshot, 'closedCount')),
+    pinnedCount: Math.floor(safeNonNeg(() => safeGet(snapshot, 'pinnedCount') ?? pinnedInstancesLen)),
+    halfOpenCount: Math.floor(safeNonNeg(() => safeGet(snapshot, 'halfOpenCount'))),
+    closedCount: Math.floor(safeNonNeg(() => safeGet(snapshot, 'closedCount'))),
     instances: reports,
     circuits: reports.filter((item) => item.state !== POLICY_STATE.CLOSED),
   };

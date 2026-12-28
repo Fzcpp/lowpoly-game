@@ -222,6 +222,60 @@ test('invariant: stateless instances count as closed and never leak into circuit
   assert.deepEqual(diag.circuits, []);
 });
 
+test('review P2-1: phase-only instances read one effective state across diagnose and summary', () => {
+  const cases = [
+    { phase: 'open', pinned: 1, halfOpen: 0, closed: 0, circuits: 1 },
+    { phase: 'half-open', pinned: 0, halfOpen: 1, closed: 0, circuits: 1 },
+    { phase: 'closed', pinned: 0, halfOpen: 0, closed: 1, circuits: 0 },
+  ];
+  for (const item of cases) {
+    const snap = { instances: [{ instanceId: 'x', phase: item.phase }] };
+    const summary = summarizeFallbackMetrics({}, snap);
+    assert.equal(summary.pinnedCount, item.pinned, `summary pinnedCount for phase ${item.phase}`);
+    assert.equal(summary.halfOpenCount, item.halfOpen, `summary halfOpenCount for phase ${item.phase}`);
+    assert.equal(summary.closedCount, item.closed, `summary closedCount for phase ${item.phase}`);
+    assert.equal(summary.circuits.length, item.circuits, `summary circuits for phase ${item.phase}`);
+    assert.equal(summary.diagnosis.instances[0].state, item.phase);
+    assert.equal(summary.diagnosis.circuits.length, item.circuits, `diagnosis circuits for phase ${item.phase}`);
+    const diag = diagnosePolicySnapshot(snap);
+    assert.equal(diag.instances[0].state, item.phase);
+    assert.equal(diag.circuits.length, item.circuits);
+  }
+});
+
+test('review P2-2: diagnosePolicySnapshot top-level counts are non-negative integers (floored, never NaN/negative)', () => {
+  const cases = [
+    [{ pinnedCount: 2.7 }, 'pinnedCount', 2],
+    [{ pinnedCount: -3 }, 'pinnedCount', 0],
+    [{ pinnedCount: true }, 'pinnedCount', 1],
+    [{ pinnedCount: [3] }, 'pinnedCount', 3],
+    [{ pinnedCount: '4' }, 'pinnedCount', 4],
+    [{ pinnedCount: Symbol('s') }, 'pinnedCount', 0],
+    [{ halfOpenCount: -2 }, 'halfOpenCount', 0],
+    [{ halfOpenCount: 1.9 }, 'halfOpenCount', 1],
+    [{ closedCount: -2 }, 'closedCount', 0],
+    [{ closedCount: 2.5 }, 'closedCount', 2],
+    [{ closedCount: Symbol('s') }, 'closedCount', 0],
+  ];
+  for (const [snap, field, expected] of cases) {
+    let diag;
+    assert.doesNotThrow(() => { diag = diagnosePolicySnapshot(snap); });
+    assert.equal(diag[field], expected, `${field} sanitization for ${String(snap[field])}`);
+    assert.ok(Number.isInteger(diag[field]) && diag[field] >= 0 && Number.isFinite(diag[field]));
+  }
+  // The pinnedInstances-length fallback still applies when pinnedCount is absent.
+  assert.equal(diagnosePolicySnapshot({ pinnedInstances: [{}, {}] }).pinnedCount, 2);
+});
+
+test('review P2-3: UNKNOWN description presents string identifiers verbatim, other values via String()', () => {
+  assert.equal(
+    diagnoseFallback('UNKNOWN_KEY').description,
+    '未识别的降级原因标识：UNKNOWN_KEY',
+  );
+  const hostile = { toString() { throw new Error('bang'); } };
+  assert.equal(diagnoseFallback(hostile).description, '未识别的降级原因标识：[unprintable]');
+});
+
 test('locks: documented valid lookups and summaries are unchanged', () => {
   assert.equal(getFallbackDiagnosis(FALLBACK_REASON_CODES.BRIDGE_REJECT).key, 'BRIDGE_REJECT');
   assert.equal(getFallbackDiagnosis('BRIDGE_REJECT').code, FALLBACK_REASON_CODES.BRIDGE_REJECT);
