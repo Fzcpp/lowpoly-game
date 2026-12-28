@@ -49,19 +49,37 @@ function writeLayout(scheduler, styleId) {
 }
 
 test('M1082 single guarded read enters and exits cleanly: depth returns to 0, clean hit counted, no flush', () => {
+  let observedDepth = null;
+  let guardRef = null;
   const state = { width: 100 };
   const { scheduler } = makeScheduler(state);
-  const guard = createSyncReadGuard({ scheduler });
+  // readNativeOffset runs INSIDE every guarded read: depth must read 1
+  // there (proving the public entry -- direct method AND installed
+  // getter -- is depth-tracked via runGuardedRead), and 0 at rest.
+  const guard = createSyncReadGuard({
+    scheduler,
+    readNativeOffset() {
+      observedDepth = guardRef.readDepth;
+      return undefined; // fall through to the scheduler record (100)
+    },
+  });
+  guardRef = guard;
 
   assert.equal(guard.readDepth, 0, 'fresh guard starts unlocked at depth 0');
   assert.equal(guard.offsetWidth('inst-1'), 100);
-  assert.equal(guard.readDomainDepthState?.() ?? guard.readDepth, 0, 'direct method path leaves depth at 0');
-  // Entry/exit is observable through the installed getter path (readGuarded).
+  assert.equal(observedDepth, 1, 'direct method read holds depth 1 while inside the callback');
+  assert.equal(guard.readDepth, 0, 'direct method path balanced after exit (try/finally decrement)');
+  // Installed getter and Proxy paths go through readGuarded -> runGuardedRead too.
   const el = makeInstallTarget();
   guard.install(el);
   assert.equal(el.offsetWidth, 100);
+  assert.equal(observedDepth, 1, 'installed getter holds depth 1 while inside the callback');
   assert.equal(guard.readDepth, 0, 'installed getter balanced after clean read');
-  assert.equal(guard.cleanReadHits, 2);
+  const proxied = guard.wrap(el);
+  assert.equal(proxied.offsetWidth, 100);
+  assert.equal(observedDepth, 1, 'Proxy path holds depth 1 while inside the callback');
+  assert.equal(guard.readDepth, 0, 'Proxy path balanced after clean read');
+  assert.equal(guard.cleanReadHits, 3);
   assert.equal(guard.syncFlushCount, 0);
 });
 
@@ -90,8 +108,8 @@ test('M1082 nested guarded reads keep depth balanced and unwind fully on inner t
   assert.equal(guard.offsetWidth('inst-1'), 180, 'outer read still receives the flushed fresh box');
   assert.ok(nestedErr, 'nested read during active flush throws loudly instead of serving stale geometry');
   assert.match(nestedErr.message, /during active flush/);
-  assert.equal(outerDepth, 1, 'during flush the outer read holds depth 1');
-  assert.equal(innerDepth, 1, 'nested read released its depth in finally before the throw propagated');
+  assert.equal(outerDepth, 1, 'during flush the outer read holds depth 1 (runGuardedRead entry)');
+  assert.equal(innerDepth, 1, 'nested read released its depth in finally back to the outer 1 before the throw propagated');
   assert.equal(guard.readDepth, 0, 'guard fully unlocked after the throwing nested read');
   assert.equal(scheduler.flushing, false, 'scheduler flush flag released');
   assert.equal(guard.syncFlushCount, 1, 'only the outer flush counted; the nested throw did not flush');
@@ -225,6 +243,39 @@ test('M1082 resetMetrics returns depth to 0 and clears counters without wedging 
   assert.equal(guard.offsetWidth('inst-1'), 220, 'dirty read after reset flushes fresh geometry');
   assert.equal(guard.syncFlushCount, 1);
   assert.equal(guard.readDepth, 0);
+});
+
+test('M1082 resetMetrics from inside the flush never drives readDepth negative (P2-1 regression)', () => {
+  const state = { width: 100 };
+  let guardRef = null;
+  let depthAfterReset = null;
+  let inDeltaDepth = null;
+  const { scheduler } = makeScheduler(state, () => {
+    // Runs inside scheduler.flush, driven by the outer guarded read.
+    inDeltaDepth = guardRef.readDepth;
+    guardRef.resetMetrics();
+    depthAfterReset = guardRef.readDepth;
+  });
+  // A second dirty instance keeps the flush non-empty after the reset.
+  scheduler.registerInstance({ instanceId: 'inst-2', relativeRects: [0, 0, 50, 10] });
+  const guard = createSyncReadGuard({ scheduler });
+  guardRef = guard;
+
+  writeLayout(scheduler, 180);
+  scheduler.markStyleChange('inst-2', { kind: 'layout', ops: [{ op: 0x05, nodeId: 202, styleId: 180 }] });
+  assert.equal(guard.offsetWidth('inst-1'), 180, 'read returns fresh geometry despite mid-flush resetMetrics');
+  assert.equal(inDeltaDepth, 1, 'outer read holds depth 1 inside the flush');
+  assert.equal(depthAfterReset, 1, 'resetMetrics during an active read must not zero the outstanding increment');
+  assert.equal(guard.readDepth, 0, 'depth unwinds to 0 exactly once -- never -1');
+
+  // The guard stays usable: a fresh dirty read still tracks depth in
+  // and out (no stuck or drifted counter). The same onDelta hook fires
+  // again and observes a live in-flush depth.
+  state.width = 260;
+  writeLayout(scheduler, 260);
+  assert.equal(guard.offsetWidth('inst-1'), 260);
+  assert.equal(guard.readDepth, 0, 'balanced after the post-reset dirty read');
+  assert.equal(inDeltaDepth, 1, 'second in-flush read still observed depth 1');
 });
 
 test('M1082 failed install rolls back atomically and leaves no half-installed state', () => {

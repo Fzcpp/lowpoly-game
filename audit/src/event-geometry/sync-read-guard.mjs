@@ -411,12 +411,9 @@ export function createSyncReadGuard(options = {}) {
     const decision = evaluateNeed(resolved);
     stats.readCount += 1;
     if (decision.need) {
-      readDepth += 1;
-      try {
-        performSyncFlush(resolved, apiName, decision.trigger);
-      } finally {
-        readDepth -= 1;
-      }
+      // Depth is tracked by runGuardedRead at the public entry point, so
+      // it already reads >=1 here during the flush-critical section.
+      performSyncFlush(resolved, apiName, decision.trigger);
       return { ...resolved, flushed: true, trigger: decision.trigger };
     }
     stats.cleanReadHits += 1;
@@ -496,6 +493,10 @@ export function createSyncReadGuard(options = {}) {
   }
 
   function getBoundingClientRect(target, options = {}) {
+    return runGuardedRead(() => getBoundingClientRectImpl(target, options));
+  }
+
+  function getBoundingClientRectImpl(target, options = {}) {
     const prep = prepare(target, 'getBoundingClientRect');
     const ctx = { api: 'getBoundingClientRect', instanceId: prep.instanceId, record: prep.record, scheduler, guard };
     if (typeof readNativeRect === 'function') {
@@ -517,6 +518,10 @@ export function createSyncReadGuard(options = {}) {
   }
 
   function getClientRects(target) {
+    return runGuardedRead(() => getClientRectsImpl(target));
+  }
+
+  function getClientRectsImpl(target) {
     const prep = prepare(target, 'getClientRects');
     const ctx = { api: 'getClientRects', instanceId: prep.instanceId, record: prep.record, scheduler, guard };
     const customReader = typeof options.readNativeClientRects === 'function' ? options.readNativeClientRects : null;
@@ -562,6 +567,10 @@ export function createSyncReadGuard(options = {}) {
   }
 
   function readNumericProp(target, prop) {
+    return runGuardedRead(() => readNumericPropImpl(target, prop));
+  }
+
+  function readNumericPropImpl(target, prop) {
     const prep = prepare(target, prop);
     const ctx = { api: prop, prop, instanceId: prep.instanceId, record: prep.record, scheduler, guard };
     if (SCROLL_NAMES.has(prop)) {
@@ -620,6 +629,10 @@ export function createSyncReadGuard(options = {}) {
   }
 
   function ensureFresh(target, info = {}) {
+    return runGuardedRead(() => ensureFreshImpl(target, info));
+  }
+
+  function ensureFreshImpl(target, info = {}) {
     const apiName = (info && (info.api || info.apiName)) || 'ensureFresh';
     let explicitId = info && (info.instanceId !== undefined && info.instanceId !== null ? info.instanceId : null);
     if (explicitId === null && (target === undefined || target === null) && info && Array.isArray(info.instanceIds) && info.instanceIds.length === 1) {
@@ -674,7 +687,9 @@ export function createSyncReadGuard(options = {}) {
     try {
       return fn();
     } finally {
-      readDepth -= 1;
+      // Clamp at 0: resetMetrics() may run mid-read from a flush-driven
+      // callback, and its finally must never drive depth negative.
+      readDepth = Math.max(0, readDepth - 1);
     }
   }
 
@@ -858,7 +873,10 @@ export function createSyncReadGuard(options = {}) {
     getDescriptor,
     descriptors,
     resetMetrics() {
-      readDepth = 0;
+      // Zero depth only when idle: sections already on the stack hold
+      // outstanding increments whose finally blocks will unwind them;
+      // zeroing here would drive depth negative (clamped regardless).
+      if (readDepth <= 0) readDepth = 0;
       stats.syncFlushCount = 0;
       stats.cleanReadHits = 0;
       stats.readCount = 0;
