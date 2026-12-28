@@ -78,6 +78,7 @@ mod engine;
 mod flex;
 mod grid;
 pub(crate) mod numparse;
+pub(crate) mod rich_output;
 mod inline;
 mod intrinsic;
 mod multicol;
