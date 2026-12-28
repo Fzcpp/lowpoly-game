@@ -344,6 +344,7 @@ import {
   serializeAnimationShorthand,
   serializeTransitionShorthand,
   shorthandLonghands,
+  splitTopLevel,
   splitValueTokens,
 } from './values.mjs';
 import {
@@ -1664,6 +1665,28 @@ function parseTransformLength(raw, parentFontSize, rootFontSize, viewport, perce
   return resolveLength(len, { parentFontSize, rootFontSize, viewport, percentBase });
 }
 
+// True when a % term sits inside a min()/max()/clamp() branch (including
+// nested spreads), where the result is not affine in the percent base.
+function mathHasPercentUnderBranchDecision(expression) {
+  if (typeof expression !== 'string') return false;
+  const stack = [];
+  for (let i = 0; i < expression.length; i += 1) {
+    const ch = expression[i];
+    if (ch === '(') {
+      let start = i - 1;
+      while (start >= 0 && /[A-Za-z0-9_-]/.test(expression[start])) start -= 1;
+      const name = expression.slice(start + 1, i).toLowerCase();
+      const inside = stack.length > 0 && stack[stack.length - 1];
+      stack.push(inside || name === 'min' || name === 'max' || name === 'clamp');
+    } else if (ch === ')') {
+      stack.pop();
+    } else if (ch === '%' && stack.length > 0 && stack[stack.length - 1]) {
+      return true;
+    }
+  }
+  return false;
+}
+
 // M922: percentage lengths inside translate functions reference the
 // element's OWN border-box size (CSS Transforms L1 §5.2), which is unknown
 // at style-resolve time. A translate length is therefore split into an
@@ -1681,6 +1704,7 @@ function parseTransformTranslateParts(raw, parentFontSize, rootFontSize, viewpor
   if (s === '0') return { abs: 0, pct: 0 };
   const len = parseLength(s);
   if (!len || len.unit === 'auto' || len.unit === 'none') return null;
+  if (len.unit === 'calc' && mathHasPercentUnderBranchDecision(len.expression)) return null;
   const at = (percentBase) => resolveLength(len, { parentFontSize, rootFontSize, viewport, percentBase });
   const v0 = at(0);
   if (v0 === null || !Number.isFinite(v0)) return null;
@@ -2013,7 +2037,7 @@ export function parseTransform(text, ctx = {}) {
     const argsRaw = s.slice(open, i - 1);
     pos = i;
     consumed += 1;
-    const args = argsRaw.split(',').map((a) => a.trim()).filter((a) => a !== '');
+    const args = splitTopLevel(argsRaw, ',').map((a) => a.trim()).filter((a) => a !== '');
     let m;
     if (fn === 'translate' || fn === 'translatex' || fn === 'translatey' || fn === 'translatez' || fn === 'translate3d') {
       if (fn === 'translate') {
