@@ -5,7 +5,9 @@
 // hardened source; the module suite (attach-subtree.test.mjs,
 // adversarial-lazy-hooks.test.mjs, review-r1/r3-regressions.test.mjs,
 // source-scan.test.mjs, typora-baseline-integration.test.mjs) stays GREEN
-// throughout. Pure Node only (helpers.mjs fake DOM env).
+// throughout. Pure Node only (helpers.mjs fake DOM env). Round 2 adds the
+// iterable-children pre-vetting case (P2-1) and the text-only single child
+// case (P2-2), both RED on the round-1 tip.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
@@ -170,6 +172,34 @@ test('invariant m1183: factory children normalization accepts single specs/itera
   );
 });
 
+test('invariant m1183 r2: factory accepts single text-only and minimal child specs', () => {
+  const env = createFakeDomEnv();
+  const factory = mkFactory(env);
+
+  // A bare {text: ...} spec has no tag, so it builds exactly what the array
+  // form builds (missing tag defaults to div); the single form must not be
+  // rejected for lacking tag/tagName/type/nodeType.
+  const textOnly = factory({ tag: 'div', children: { text: 'hi' } });
+  const textArray = factory({ tag: 'div', children: [{ text: 'hi' }] });
+  assert.equal(textOnly._children.length, 1, 'text-only single child becomes one child');
+  assert.equal(textOnly._children[0].tagName, textArray._children[0].tagName, 'single form matches array form');
+  assert.equal(textOnly._children[0].nodeType, textArray._children[0].nodeType);
+
+  const underscoreText = factory({ tag: 'div', children: { _text: 'yo' } });
+  assert.equal(underscoreText._children.length, 1);
+
+  // A typed text spec still builds a real text node as a single child.
+  const typedText = factory({ tag: 'div', children: { type: 'text', text: 'hi' } });
+  assert.equal(typedText._children.length, 1);
+  assert.equal(typedText._children[0].nodeType, 3, 'typed text spec builds a text node');
+  assert.equal(typedText._children[0]._text, 'hi');
+
+  const minimalPrebuilt = plain('SPAN');
+  const withPrebuilt = factory({ tag: 'div', children: minimalPrebuilt });
+  assert.equal(withPrebuilt._children.length, 1, 'node-like single child links as-is');
+  assert.equal(withPrebuilt._children[0], minimalPrebuilt);
+});
+
 test('invariant m1183: factory rejects non-spec values and arrays, defaults empty tags to div', () => {
   const env = createFakeDomEnv();
   const factory = mkFactory(env);
@@ -325,6 +355,46 @@ test('invariant m1183: attach pre-checks built subtrees so a parent-embedding sp
   assert.equal(parent._children.length, 0, 'parent gains no cyclic children');
   assert.equal(stolen.parentElement, other, 'later siblings are not detached before the cycle check');
   assert.equal(other._children.length, 1);
+});
+
+test('invariant m1183 r2: attach pre-checks iterable children so a parent-embedding spec steals nothing', () => {
+  const env = createFakeDomEnv();
+  const factory = mkFactory(env);
+
+  const cases = [
+    ['Set', (p) => new Set([p])],
+    ['array-iterator', (p) => [p][Symbol.iterator]()],
+    ['Map values', (p) => new Map([['k', p]]).values()],
+    ['generator', (p) => function* () { yield p; }()],
+  ];
+  for (const [shape, makeKids] of cases) {
+    const home = plain('HOME');
+    const parent = plain('PARENT');
+    home._children.push(parent);
+    parent.parentElement = home;
+    parent.parentNode = home;
+    assert.throws(
+      () => attachCompiledSubtree(parent, [{ tag: 'div', children: makeKids(parent) }], { factory }),
+      (e) => isCycleErr(e),
+      `${shape}: parent embedding must throw before linking`,
+    );
+    assert.equal(parent.parentElement, home, `${shape}: parent keeps its previous parent`);
+    assert.equal(parent.parentNode, home);
+    assert.equal(home._children.length, 1);
+    assert.equal(home._children[0], parent);
+    assert.equal(parent._children.length, 0, 'parent gains no cyclic children');
+  }
+});
+
+test('invariant m1183 r2: attach still builds one-shot iterable children after vetting', () => {
+  const env = createFakeDomEnv();
+  const factory = mkFactory(env);
+  function* gen() { yield { tag: 'span' }; }
+  const parent = plain();
+  attachCompiledSubtree(parent, [{ tag: 'div', children: gen() }], { factory });
+  assert.equal(parent._children.length, 1);
+  assert.equal(parent._children[0]._children.length, 1, 'generator child survives the pre-vetting walk');
+  assert.equal(parent._children[0]._children[0].tagName, 'SPAN');
 });
 
 test('invariant m1183: attach commit hooks are contained and remaining steps still run', () => {

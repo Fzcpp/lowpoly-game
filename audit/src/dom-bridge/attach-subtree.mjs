@@ -449,6 +449,11 @@ function collectAttrMap(spec, isText, preserveCase) {
   return attrs;
 }
 
+// Elements drained from one-shot child iterables (generators) by the
+// attach pre-vetting walk, keyed by the iterable itself. The factory
+// reads the snapshot back so vetting never starves its own build.
+const iteratedChildrenSnapshots = new WeakMap();
+
 function isSlotKey(value) {
   return (typeof value === 'object' && value !== null) || typeof value === 'function';
 }
@@ -760,9 +765,12 @@ export function createLazyNodeFactory(UINodeClass, options = {}) {
         let iteratorErr;
         try { iteratorFn = rawChildSpecs[Symbol.iterator]; } catch (e) { iteratorErr = e; }
         if (iteratorErr) throw iteratorErr;
-        if (typeof iteratorFn === 'function') {
+        const snapshot = iteratedChildrenSnapshots.get(rawChildSpecs);
+        if (snapshot !== undefined) {
+          childSpecs = snapshot;
+        } else if (typeof iteratorFn === 'function') {
           childSpecs = Array.from(rawChildSpecs);
-        } else if (isNodeLikeObject(rawChildSpecs, UINodeClass) || 'tag' in rawChildSpecs || 'tagName' in rawChildSpecs || 'type' in rawChildSpecs || rawChildSpecs.nodeType !== undefined) {
+        } else if (isNodeLikeObject(rawChildSpecs, UINodeClass) || 'tag' in rawChildSpecs || 'tagName' in rawChildSpecs || 'type' in rawChildSpecs || rawChildSpecs.nodeType !== undefined || 'text' in rawChildSpecs || '_text' in rawChildSpecs || 'textContent' in rawChildSpecs || 'children' in rawChildSpecs || '_children' in rawChildSpecs || 'name' in rawChildSpecs || 'attrs' in rawChildSpecs || 'style' in rawChildSpecs || 'class' in rawChildSpecs || 'id' in rawChildSpecs) {
           childSpecs = [rawChildSpecs];
         } else {
           throw new TypeError('createLazyNodeFactory: spec.children must be an array or a single spec');
@@ -1067,7 +1075,23 @@ export function attachCompiledSubtree(parent, irChildren, adapter = {}) {
         if (Array.isArray(rawKids)) {
           for (let i = rawKids.length - 1; i >= 0; i -= 1) stack.push(rawKids[i]);
         } else if (rawKids && (typeof rawKids === 'object' || typeof rawKids === 'function')) {
-          stack.push(rawKids);
+          let iteratorFn = null;
+          try { iteratorFn = rawKids[Symbol.iterator]; } catch { iteratorFn = null; }
+          if (typeof iteratorFn === 'function') {
+            // Iterable children carry the same embedding risk as arrays: the
+            // factory drains them element-wise, so a parent hidden inside a
+            // Set must be spotted here — before the build links it and
+            // steals it from its previous home. One-shot iterables
+            // (generators) are snapshotted for the factory build below.
+            let elements = null;
+            try { elements = Array.from(rawKids); } catch { elements = null; }
+            if (elements !== null) {
+              try { iteratedChildrenSnapshots.set(rawKids, elements); } catch { /* revoked/hostile iterable */ }
+              for (let i = elements.length - 1; i >= 0; i -= 1) stack.push(elements[i]);
+            }
+          } else {
+            stack.push(rawKids);
+          }
         }
       }
       return false;
