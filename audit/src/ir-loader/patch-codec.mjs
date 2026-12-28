@@ -38,6 +38,9 @@ export function assertU16(value, label) {
 }
 
 export function validatePatchWrite(valueTypeCode, byteOffset, value, label = 'statePatch entry') {
+  // PATCH_VALUE_SPEC keys are numbers, but object lookup coerces: '1'/true-ish keys
+  // must not smuggle a string code through to writePatchEntry's strict switch.
+  if (typeof valueTypeCode !== 'number') throw new Error(`${label}: unsupported patch valueType ${String(valueTypeCode)}`);
   const spec = PATCH_VALUE_SPEC[valueTypeCode];
   if (!spec) throw new Error(`${label}: unsupported patch valueType ${String(valueTypeCode)}`);
   assertNonNegInt(byteOffset, `${label} byteOffset`);
@@ -49,12 +52,14 @@ export function validatePatchWrite(valueTypeCode, byteOffset, value, label = 'st
   }
   if (spec.isFloat) {
     if (Number.isNaN(value)) throw new TypeError(`${label}: f32 value must not be NaN`);
+    if (!Number.isFinite(value)) throw new TypeError(`${label}: f32 value must be a finite number`);
+    if (!Number.isFinite(Math.fround(value))) throw new RangeError(`${label}: f32 value overflows float32 (${value})`);
   } else {
     if (!Number.isInteger(value) || value < spec.min || value > spec.max) {
       throw new RangeError(`${label}: value for ${spec.name} out of range [${spec.min}, ${spec.max}], got ${value}`);
     }
   }
-  return { byteOffset, valueTypeCode, value: spec.isFloat ? Math.fround(value) : value, valueTypeName: spec.name };
+  return { byteOffset, valueTypeCode, value: spec.isFloat ? Math.fround(value) : (value === 0 ? 0 : value), valueTypeName: spec.name };
 }
 
 export function normalizeSlotTargetType(targetType, label = 'slot targetType') {
@@ -74,7 +79,7 @@ export function normalizeSlotTargetType(targetType, label = 'slot targetType') {
 }
 
 function normalizeTupleEntry(entry, label) {
-  if (entry.length < 3) throw new TypeError(`${label}: patch tuple requires [slotByteOffsetInPool, valueType, value]`);
+  if (!Array.isArray(entry) || entry.length < 3) throw new TypeError(`${label}: patch tuple requires [slotByteOffsetInPool, valueType, value]`);
   const byteOffset = entry[0];
   const valueTypeCode = normalizePatchValueType(entry[1]);
   if (valueTypeCode === null) throw new Error(`${label}: unsupported patch valueType ${String(entry[1])}`);
@@ -82,12 +87,15 @@ function normalizeTupleEntry(entry, label) {
 }
 
 function normalizeEntryObject(entry, label) {
+  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+    throw new TypeError(`${label}: patch entry must be an array or object`);
+  }
   const rawOffset = entry.slotByteOffsetInPool !== undefined ? entry.slotByteOffsetInPool
     : entry.byteOffsetInPool !== undefined ? entry.byteOffsetInPool
       : entry.byteOffset !== undefined ? entry.byteOffset : entry.offset;
   const rawType = entry.valueType !== undefined ? entry.valueType
     : entry.valueTypeCode !== undefined ? entry.valueTypeCode
-      : entry.type !== undefined && typeof entry.type !== 'number' ? entry.type
+      : entry.type !== undefined ? entry.type
         : entry.kind;
   const valueTypeCode = normalizePatchValueType(rawType);
   if (valueTypeCode === null) throw new Error(`${label}: unsupported patch valueType ${String(rawType)}`);
@@ -109,10 +117,14 @@ export function collectEntriesFromOps(ops, label = 'statePatch.ops') {
     if (Array.isArray(item)) {
       const code = item[0];
       if (code === APPLY_STATE_PATCH) {
-        const table = item[1] != null && typeof item[1][Symbol.iterator] === 'function' ? item[1] : item[2];
-        if (!table || typeof table[Symbol.iterator] !== 'function') throw new TypeError(`${itemLabel}: APPLY_STATE_PATCH requires table`);
+        const hasInlineTable = item[1] != null && typeof item[1] !== 'string' && typeof item[1][Symbol.iterator] === 'function';
+        const table = hasInlineTable ? item[1] : item[2];
+        if (!table || typeof table === 'string' || typeof table[Symbol.iterator] !== 'function') throw new TypeError(`${itemLabel}: APPLY_STATE_PATCH requires table`);
+        const base = hasInlineTable ? 0 : (item[1] === undefined ? 0 : item[1]);
+        assertNonNegInt(base, `${itemLabel} APPLY_STATE_PATCH basePoolOffset`);
         for (const entry of table) {
-          out.push(Array.isArray(entry) ? normalizeTupleEntry(entry, itemLabel) : normalizeEntryObject(entry, itemLabel));
+          const normalized = Array.isArray(entry) ? normalizeTupleEntry(entry, itemLabel) : normalizeEntryObject(entry, itemLabel);
+          out.push(base === 0 ? normalized : validatePatchWrite(normalized.valueTypeCode, normalized.byteOffset + base, normalized.value, itemLabel));
         }
         continue;
       }
@@ -126,15 +138,19 @@ export function collectEntriesFromOps(ops, label = 'statePatch.ops') {
       throw new Error(`${itemLabel}: unknown slot opcode ${String(code)}`);
     }
 
-    const code = item.op !== undefined ? item.op : item.opcode;
+    const code = item.op !== undefined ? item.op : item.opcode !== undefined ? item.opcode : item.type;
     if (code === APPLY_STATE_PATCH) {
       const table = item.patches !== undefined ? item.patches
         : item.patchTable !== undefined ? item.patchTable
           : item.table !== undefined ? item.table : item.patch;
       if (table !== undefined) {
-        if (!table || typeof table[Symbol.iterator] !== 'function') throw new TypeError(`${itemLabel}: APPLY_STATE_PATCH patches must be iterable`);
+        if (!table || typeof table === 'string' || typeof table[Symbol.iterator] !== 'function') throw new TypeError(`${itemLabel}: APPLY_STATE_PATCH patches must be iterable`);
+        const base = item.instanceByteOffset !== undefined ? item.instanceByteOffset
+          : item.baseByteOffset !== undefined ? item.baseByteOffset : 0;
+        assertNonNegInt(base, `${itemLabel} APPLY_STATE_PATCH basePoolOffset`);
         for (const entry of table) {
-          out.push(Array.isArray(entry) ? normalizeTupleEntry(entry, itemLabel) : normalizeEntryObject(entry, itemLabel));
+          const normalized = Array.isArray(entry) ? normalizeTupleEntry(entry, itemLabel) : normalizeEntryObject(entry, itemLabel);
+          out.push(base === 0 ? normalized : validatePatchWrite(normalized.valueTypeCode, normalized.byteOffset + base, normalized.value, itemLabel));
         }
         continue;
       }
@@ -164,6 +180,8 @@ export function collectEntriesFromOps(ops, label = 'statePatch.ops') {
 // - .patches / 裸数组中的三元组：[slotByteOffsetInPool, valueType('f32'|'u32'|... 或 PATCH_VALUE_TYPES 数值), value]，
 //   或补丁对象 { byteOffset / slotByteOffsetInPool, valueType, value }。
 function normalizePatchEntryOrOp(item, label) {
+  if (typeof item === 'string') throw new TypeError(`${label}: patch tuple requires [slotByteOffsetInPool, valueType, value]`);
+  if (!item || typeof item !== 'object') throw new TypeError(`${label}: patch entry must be an array or object`);
   if (Array.isArray(item)) {
     const isTableLike = (v) => v != null && typeof v !== 'string' && typeof v[Symbol.iterator] === 'function';
     const isPatchTableOp = item[0] === APPLY_STATE_PATCH && (isTableLike(item[1]) || isTableLike(item[2]));
@@ -211,7 +229,11 @@ export function collectStatePatchEntries(spec, label = 'statePatch') {
 }
 
 export function writePatchEntry(writer, entry) {
-  writer.u32(entry.byteOffset).u32(entry.valueTypeCode);
+  if (!entry || typeof entry !== 'object') throw new TypeError('writePatchEntry: entry must be an object { byteOffset, valueTypeCode, value }');
+  // Validate before touching the writer so a bad entry never leaves a partial
+  // 16B record behind (build-sections appends straight into the ops pool).
+  const checked = validatePatchWrite(entry.valueTypeCode, entry.byteOffset, entry.value, 'writePatchEntry entry');
+  writer.u32(checked.byteOffset).u32(checked.valueTypeCode);
   switch (entry.valueTypeCode) {
     case PATCH_VALUE_TYPES.F32:
       writer.f32(entry.value);
@@ -263,11 +285,11 @@ export function entryByteLengthForType(valueTypeCode) {
 
 // 解码 SEC_STATE_PATCH_OPS 中 [startByteOffset, startByteOffset + entryCount*16) 的定长 entry，
 // 同时校验高位保留字节全 0、valueType 合法、数值范围与非 NaN、字节偏移按类型对齐。
-export function decodeAndValidatePatchEntries(opBytes, startByteOffset, entryCount, label) {
+export function decodeAndValidatePatchEntries(opBytes, startByteOffset, entryCount, label = 'statePatch') {
   assertNonNegInt(startByteOffset, `${label} entryByteOffsetInPatchOps`);
   assertNonNegInt(entryCount, `${label} entryCount`);
-  if (startByteOffset % 4 !== 0) {
-    throw new RangeError(`${label}: entryByteOffsetInPatchOps ${startByteOffset} is not 4-byte aligned`);
+  if (startByteOffset % STATE_PATCH_OP_STRIDE !== 0) {
+    throw new RangeError(`${label}: entryByteOffsetInPatchOps ${startByteOffset} is not ${STATE_PATCH_OP_STRIDE}-byte aligned`);
   }
   const byteLength = entryCount * STATE_PATCH_OP_STRIDE;
   if (startByteOffset > opBytes.byteLength || byteLength > opBytes.byteLength - startByteOffset) {
@@ -311,11 +333,15 @@ export function buildSlotMinMaxBits(min, max, label = 'slot') {
   let maxBits = 0;
   if (min !== undefined && min !== null) {
     if (typeof min !== 'number' || Number.isNaN(min)) throw new TypeError(`${label}: min must be a non-NaN number, got ${min}`);
+    if (!Number.isFinite(min)) throw new RangeError(`${label}: min must be a finite number, got ${min}`);
+    if (!Number.isFinite(Math.fround(min))) throw new RangeError(`${label}: min overflows float32 (${min})`);
     extFlags |= EXT_FLAG_HAS_MIN;
     minBits = floatBits(min);
   }
   if (max !== undefined && max !== null) {
     if (typeof max !== 'number' || Number.isNaN(max)) throw new TypeError(`${label}: max must be a non-NaN number, got ${max}`);
+    if (!Number.isFinite(max)) throw new RangeError(`${label}: max must be a finite number, got ${max}`);
+    if (!Number.isFinite(Math.fround(max))) throw new RangeError(`${label}: max overflows float32 (${max})`);
     extFlags |= EXT_FLAG_HAS_MAX;
     maxBits = floatBits(max);
   }
@@ -332,6 +358,9 @@ function floatBits(value) {
 }
 
 export function decodeSlotMinMax(extFlags, minBits, maxBits, label = 'slot') {
+  if (!Number.isInteger(extFlags) || extFlags < 0 || extFlags > 0xffffffff) {
+    throw new Error(`${label}: unknown SEC_SLOT_META_EXT flags ${String(extFlags)}`);
+  }
   if ((extFlags & ~3) !== 0) {
     throw new Error(`${label}: unknown SEC_SLOT_META_EXT flags 0x${extFlags.toString(16)}`);
   }
@@ -339,6 +368,9 @@ export function decodeSlotMinMax(extFlags, minBits, maxBits, label = 'slot') {
   const max = (extFlags & EXT_FLAG_HAS_MAX) !== 0 ? bitsToFloat(maxBits) : null;
   if (Number.isNaN(min) || Number.isNaN(max)) {
     throw new Error(`${label}: slot min/max bound decoded to NaN`);
+  }
+  if ((min !== null && !Number.isFinite(min)) || (max !== null && !Number.isFinite(max))) {
+    throw new Error(`${label}: slot min/max bound decoded to Infinity`);
   }
   if (min !== null && max !== null && min > max) {
     throw new Error(`${label}: slot min ${min} exceeds max ${max}`);
