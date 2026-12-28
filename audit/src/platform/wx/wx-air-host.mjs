@@ -30,7 +30,10 @@
  * - rasterizeGlyph(codePoint, font): synchronous, delegates to rasterizeWxGlyph
  *   with a stable per-host canvasFactory (options.glyphCanvasFactory or a
  *   factory that first ensures the screen canvas exists, then uses
- *   wx.createCanvas() — the second+ call is an offscreen canvas).
+ *   wx.createCanvas() — the second+ call is an offscreen canvas). The host's
+ *   screen-canvas keys (options.canvas / options.screenCanvas) are stripped
+ *   before delegation because rasterizeWxGlyph's options.canvas names the
+ *   glyph raster canvas; screen-canvas options never reach glyph drawing.
  * - decodeImage(src): delegates to decodeWxImage (string paths/data URIs or
  *   bytes with PNG/JPEG/GIF/SVG/WebP handling, temp file or base64 data URI).
  * - fetchBytes(url): local/package/subpackage paths via FileSystemManager
@@ -478,8 +481,21 @@ export function createWxAirHost(options = {}) {
     ? options.glyphCanvasFactory
     : defaultGlyphCanvasFactory;
 
+  // Host-canvas options (options.canvas / options.screenCanvas) refer to the
+  // SCREEN canvas on this API. rasterizeWxGlyph treats options.canvas as the
+  // glyph raster canvas, so strip both keys before delegating: glyph drawing
+  // must never bind 2D on or resize the main screen canvas (which would break
+  // the WebGL2 boot on WeChat's fixed-context-type canvases). Non-canvas glyph
+  // options (padding, color, metrics, includeAlphaData, reuseCanvas,
+  // fontRegistry, registeredFamily) keep flowing through.
+  const {
+    canvas: _hostScreenCanvasAlias,
+    screenCanvas: _hostScreenCanvas,
+    ...glyphRasterOptions
+  } = options;
+
   function rasterizeGlyph(codePoint, font) {
-    return rasterizeWxGlyph(wx, glyphCanvasFactory, codePoint, font, options);
+    return rasterizeWxGlyph(wx, glyphCanvasFactory, codePoint, font, glyphRasterOptions);
   }
 
   function decodeImage(src) {

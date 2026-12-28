@@ -67,6 +67,40 @@ function createMock2d() {
   };
 }
 
+function createFixedTypeCanvas() {
+  // WeChat-style canvas: the first getContext(type) call permanently binds the
+  // canvas context type; requesting a different type afterwards returns null.
+  let boundType = null;
+  const calls = [];
+  const ctx2d = createMock2d();
+  const gl2 = makeGl2();
+  const canvas = {
+    width: 300,
+    height: 150,
+    calls,
+    get boundType() { return boundType; },
+    getContext(type) {
+      calls.push(type);
+      if (boundType === null) boundType = type;
+      if (type !== boundType) return null;
+      if (type === '2d') return ctx2d;
+      if (type === 'webgl2') return gl2;
+      return null;
+    },
+  };
+  return { canvas, ctx2d, gl2, calls };
+}
+
+function createGlyphCanvas2d() {
+  const ctx = createMock2d();
+  return {
+    width: 0,
+    height: 0,
+    ctx,
+    getContext(type) { return type === '2d' ? ctx : null; },
+  };
+}
+
 function createTouchWx() {
   const handlers = { touchstart: [], touchmove: [], touchend: [], touchcancel: [] };
   const offCalls = [];
@@ -520,6 +554,118 @@ test('default glyph factory creates the screen canvas first and reuses one offsc
   assert.notEqual(g3.source, screen2);
   assert.equal(screen2.width, 390);
   assert.equal(screen2.height, 844);
+});
+
+test('P1 regression: options.canvas screen-canvas alias is never used as the glyph raster canvas', () => {
+  const { canvas: screen, ctx2d, gl2, calls } = createFixedTypeCanvas();
+  const glyphCanvas = createGlyphCanvas2d();
+  let createCanvasCalls = 0;
+  const wx = { createCanvas() { createCanvasCalls += 1; return glyphCanvas; } };
+  const host = createWxAirHost({ wx, canvas: screen });
+  assert.equal(host.getScreenCanvas(), screen);
+
+  const glyph = host.rasterizeGlyph(0x41, { family: 'Noto Sans SC', weight: 400, style: 'normal', sizePx: 16 });
+  assert.equal(glyph.source, glyphCanvas);
+  assert.notEqual(glyph.source, screen);
+  assert.equal(createCanvasCalls, 1, 'glyph canvas comes from wx.createCanvas(), not the screen canvas alias');
+  assert.equal(screen.width, 300, 'screen canvas dimensions must stay untouched');
+  assert.equal(screen.height, 150);
+  assert.deepEqual(calls, [], 'screen canvas getContext must not be touched by rasterizeGlyph');
+  assert.equal(ctx2d.calls.length, 0, 'no 2d drawing on the screen canvas context');
+  assert.equal(screen.boundType, null);
+
+  // Normal startup order (rasterize text before creating the GL context): the
+  // screen canvas stays unbound so the first screen context is WebGL2.
+  const gl = host.getWebGL2Context();
+  assert.equal(gl, gl2);
+  assert.deepEqual(calls, ['webgl2']);
+  assert.equal(screen.boundType, 'webgl2');
+});
+
+test('P1 regression: options.canvas alias also stays isolated when getWebGL2Context runs first or glyphCanvasFactory is injected', () => {
+  // GL first, then glyph rasterization: the 2D context request must never hit
+  // the already-webgl2-bound screen canvas (fixed-type canvas returns null).
+  const { canvas: screen, calls } = createFixedTypeCanvas();
+  const glyphCanvas = createGlyphCanvas2d();
+  const wx = { createCanvas: () => glyphCanvas };
+  const host = createWxAirHost({ wx, canvas: screen });
+  assert.ok(host.getWebGL2Context());
+  const glyph = host.rasterizeGlyph(0x41, { family: 'Noto Sans SC', weight: 400, style: 'normal', sizePx: 16 });
+  assert.equal(glyph.source, glyphCanvas);
+  assert.deepEqual(calls, ['webgl2']);
+  assert.equal(screen.width, 300);
+  assert.equal(screen.height, 150);
+
+  // screenCanvas + canvas same reference + injected glyphCanvasFactory.
+  const { canvas: screen2, calls: calls2 } = createFixedTypeCanvas();
+  const factoryCanvas = createGlyphCanvas2d();
+  let createCanvasCalls = 0;
+  const hostFactory = createWxAirHost({
+    wx: { createCanvas() { createCanvasCalls += 1; return screen2; } },
+    screenCanvas: screen2,
+    canvas: screen2,
+    glyphCanvasFactory: () => factoryCanvas,
+  });
+  const g1 = hostFactory.rasterizeGlyph(0x41, { family: 'Noto Sans SC', weight: 400, style: 'normal', sizePx: 16 });
+  assert.equal(g1.source, factoryCanvas);
+  assert.equal(createCanvasCalls, 0);
+  assert.deepEqual(calls2, []);
+  assert.equal(screen2.width, 300);
+  assert.equal(screen2.height, 150);
+
+  // screenCanvas injection alone (previously working mode) stays isolated and
+  // uses the default wx.createCanvas() glyph canvas.
+  const { canvas: screen3, calls: calls3 } = createFixedTypeCanvas();
+  const offscreen3 = createGlyphCanvas2d();
+  let createCalls3 = 0;
+  const hostScreen = createWxAirHost({
+    wx: { createCanvas() { createCalls3 += 1; return offscreen3; } },
+    screenCanvas: screen3,
+  });
+  const g2 = hostScreen.rasterizeGlyph(0x41, { family: 'Noto Sans SC', weight: 400, style: 'normal', sizePx: 16 });
+  assert.equal(g2.source, offscreen3);
+  assert.equal(createCalls3, 1);
+  assert.deepEqual(calls3, []);
+  assert.equal(screen3.width, 300);
+  assert.equal(screen3.height, 150);
+});
+
+test('P1 edge: options.canvas alias with no wx.createCanvas fails glyph rasterization instead of drawing into the screen canvas', () => {
+  const { canvas: screen, calls, ctx2d } = createFixedTypeCanvas();
+  const host = createWxAirHost({ wx: {}, canvas: screen });
+  assert.throws(
+    () => host.rasterizeGlyph(0x41, { family: 'Noto Sans SC', sizePx: 16 }),
+    (err) => err && /wx\.createCanvas is unavailable/.test(err.message)
+      && err.cause instanceof WxAirHostError
+      && err.cause.code === WX_AIR_HOST_ERROR_CODES.CANVAS_UNAVAILABLE,
+  );
+  assert.deepEqual(calls, [], 'screen canvas getContext must never be called as glyph fallback');
+  assert.equal(ctx2d.calls.length, 0);
+  assert.equal(screen.width, 300);
+  assert.equal(screen.height, 150);
+});
+
+test('rasterizeGlyph still forwards non-canvas glyph options (padding, color, fontRegistry) after host-key stripping', () => {
+  const { canvas: screen, calls } = createFixedTypeCanvas();
+  const glyphCanvas = createGlyphCanvas2d();
+  const registry = new Map([['Noto Sans SC', 'REG-FAMILY']]);
+  const host = createWxAirHost({
+    wx: { createCanvas: () => glyphCanvas },
+    canvas: screen,
+    glyphCanvasFactory: () => glyphCanvas,
+    padding: 3,
+    color: '#123456',
+    fontRegistry: registry,
+  });
+  const glyph = host.rasterizeGlyph(0x41, { family: 'Noto Sans SC', weight: 400, style: 'normal', sizePx: 16 });
+  assert.equal(glyph.source, glyphCanvas);
+  assert.equal(glyph.padding, 3);
+  assert.equal(glyph.bearingX, 3);
+  assert.equal(glyph.font, 'normal 400 16px "REG-FAMILY"');
+  assert.equal(glyphCanvas.ctx.fillStyle, '#123456');
+  assert.deepEqual(calls, []);
+  assert.equal(screen.width, 300);
+  assert.equal(screen.height, 150);
 });
 
 test('decodeImage delegates to the wx image decoder (string and byte inputs)', async () => {

@@ -22,8 +22,11 @@
  * - Synchronous (wx Canvas 2D is synchronous; also await-compatible) so it
  *   satisfies the synchronous AirHostPlatform.rasterizeGlyph contract consumed
  *   by air-input/air-runtime + glyph-atlas `addGlyphFromPlatform`.
- * - Uses `canvasFactory()` (or `options.canvas`, else `wx.createCanvas()`);
- *   never calls wx.createOffscreenCanvas. The canvas is cached per factory/wx
+ * - Uses `options.canvas` (explicit glyph raster canvas, direct calls only),
+ *   else `canvasFactory()`, else `wx.createCanvas()`; never calls
+ *   wx.createOffscreenCanvas. Callers holding a host options object must not
+ *   forward the host screen canvas under `canvas` (wx-air-host strips its
+ *   canvas/screenCanvas keys before delegating). The canvas is cached per factory/wx
  *   (reuseCanvas !== false) and reused across glyphs: `source`/`canvas` pixels
  *   are only valid until the next rasterize call — stable glyph pixels come
  *   from the returned alpha `data` Uint8Array (what glyph-atlas copies into

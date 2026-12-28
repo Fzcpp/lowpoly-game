@@ -624,6 +624,10 @@ test('rasterizeWxGlyph reuses one canvas by default, creates fresh ones with reu
   const injected = createMockCanvas();
   const g3 = rasterizeWxGlyph({}, null, 0x41, FONT, { canvas: injected });
   assert.equal(g3.source, injected);
+  assert.throws(
+    () => rasterizeWxGlyph({}, factory, 0x41, FONT, { canvas: 'not-a-canvas' }),
+    (err) => err instanceof WxGlyphRasterError && err.code === WX_GLYPH_ERROR_CODES.CANVAS_UNAVAILABLE,
+  );
 
   // A factory that returns null is not cached: the next call retries it.
   let attempts = 0;
