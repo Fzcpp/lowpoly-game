@@ -591,7 +591,7 @@ export class GlyphAtlasTable {
       if (input.codePoint !== undefined || input.cp !== undefined || input.ch !== undefined) {
         rawCp = input.codePoint !== undefined ? input.codePoint : (input.cp !== undefined ? input.cp : input.ch);
       }
-      bucket = input.sizeBucketPx !== undefined ? input.sizeBucketPx : (typeof c === 'number' ? c : (input.fontSizePx !== undefined ? this.sizeBucketOf(input.fontSizePx) : 0));
+      bucket = input.sizeBucketPx !== undefined ? input.sizeBucketPx : (c != null ? normalizeBucket(c) : (input.fontSizePx !== undefined ? this.sizeBucketOf(input.fontSizePx) : 0));
       subkey = input.subkey !== undefined ? normalizeSubkey(input.subkey) : normalizeSubkey(c);
       glyphKey = input.glyphKey;
       explicitPage = input.atlasPage !== undefined ? input.atlasPage : (input.page !== undefined && Number.isInteger(input.page) ? input.page : undefined);
@@ -604,12 +604,13 @@ export class GlyphAtlasTable {
       if (c != null && typeof c === 'object') {
         parts = extractUvParts(c);
         if (d != null && typeof d === 'object') parts = Object.assign(parts, extractUvParts(d));
-        bucket = parts.sizeBucketPx !== undefined ? parts.sizeBucketPx : 0;
+        bucket = parts.sizeBucketPx !== undefined ? parts.sizeBucketPx : (parts.sizeBucket !== undefined ? parts.sizeBucket : 0);
+        if (d !== undefined && (d == null || typeof d !== 'object')) subkey = normalizeSubkey(d);
       } else {
-        bucket = typeof c === 'number' ? c : 0;
+        bucket = c != null ? normalizeBucket(c) : 0;
         parts = d != null && typeof d === 'object' ? extractUvParts(d) : {};
         if (e != null && typeof e === 'object') parts = Object.assign(parts, extractUvParts(e));
-        if (typeof d === 'string') subkey = d;
+        if (d !== undefined && (d == null || typeof d !== 'object')) subkey = normalizeSubkey(d);
       }
       if (parts.subkey !== undefined) subkey = normalizeSubkey(parts.subkey);
       if (parts.fontKeyId !== undefined) fk = parts.fontKeyId;
