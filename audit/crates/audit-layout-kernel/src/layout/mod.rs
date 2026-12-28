@@ -76,6 +76,7 @@ pub(crate) mod clip_resolve;
 mod compiled_style;
 mod engine;
 mod flex;
+pub(crate) mod font_advance;
 mod grid;
 pub(crate) mod numparse;
 pub(crate) mod rich_output;
