@@ -586,3 +586,73 @@ test('DUP-3: repeated textOnly writes at the same value are noops after the firs
   assert.equal(st.noopCount, 3);
   assert.equal(st.planReconcileCalls, 0);
 });
+
+test('ERROR-11: hostile layoutBridge getters on patch-slots and fast-path do not poison the ledger', () => {
+  for (const field of ['layoutDelta', 'kernelStep', 'step', 'markDirty']) {
+    // patch-slots slot-l2-text: bridge getter throws after bucket bump; healed write must still balance
+    {
+      let boom = true;
+      const bridge = {};
+      Object.defineProperty(bridge, field, {
+        enumerable: true,
+        get() { if (boom) throw new Error(`bridge-${field}-boom`); return undefined; },
+      });
+      const dom = createTestDom();
+      const pipe = createFragmentPipeline({ domAdapter: dom, layoutBridge: bridge });
+      const root = registerSimple(pipe, dom, 'h', '<div>a</div>');
+      let d1;
+      assert.doesNotThrow(() => { d1 = pipe.writeHtml('h', '<div>b</div>'); }, `${field} patch-slots w1`);
+      assertDomMatchesHtml(dom, root, '<div>b</div>');
+      let d2;
+      assert.doesNotThrow(() => { d2 = pipe.writeHtml('h', '<div>c</div>'); }, `${field} patch-slots w2`);
+      assertDomMatchesHtml(dom, root, '<div>c</div>');
+      boom = false;
+      const d3 = pipe.writeHtml('h', '<div>d</div>');
+      assertHostLedger(pipe, 'h', `ERROR-11 ${field} patch-slots`);
+      assert.equal(pipe.getHostState('h').lastCommittedHtml, '<div>d</div>', `${field} patch-slots committed`);
+      assertDomMatchesHtml(dom, root, '<div>d</div>');
+    }
+    // fast-path textOnly-l2
+    {
+      let boom = true;
+      const bridge = {};
+      Object.defineProperty(bridge, field, {
+        enumerable: true,
+        get() { if (boom) throw new Error(`bridge-${field}-boom`); return undefined; },
+      });
+      const dom = createTestDom();
+      const pipe = createFragmentPipeline({ domAdapter: dom, layoutBridge: bridge });
+      const root = dom.createElement('div');
+      pipe.registerFragmentHost('h', { rootNode: root, htmlInitial: 'a' });
+      let d1;
+      assert.doesNotThrow(() => { d1 = pipe.writeHtml('h', 'b'); }, `${field} fast-path w1`);
+      assert.equal(d1.route, 'textOnly-l2', `${field} fast-path route`);
+      let d2;
+      assert.doesNotThrow(() => { d2 = pipe.writeHtml('h', 'c'); }, `${field} fast-path w2`);
+      boom = false;
+      pipe.writeHtml('h', 'd');
+      assertHostLedger(pipe, 'h', `ERROR-11 ${field} fast-path`);
+      assert.equal(dom.getText(root), 'd', `${field} fast-path DOM`);
+    }
+  }
+});
+
+test('ERROR-12: hostile keyed hooks keep keyed-reconcile route and balanced ledger', () => {
+  for (const field of ['onSlotsRemap', 'onL2StructuralChange']) {
+    const dom = createTestDom();
+    const pipe = createFragmentPipeline({ domAdapter: dom });
+    const root = dom.createElement('div');
+    pipe.registerFragmentHost('list', {
+      rootNode: root, templateSpec: LIST_TPL, htmlInitial: LIST_0,
+    });
+    const hostile = {};
+    Object.defineProperty(hostile, field, { get() { throw new Error(`${field}-boom`); } });
+    let d;
+    assert.doesNotThrow(() => { d = pipe.writeHtml('list', LIST_1, hostile); }, `${field} keyed must not throw`);
+    assert.equal(d.route, 'keyed-reconcile', `${field} keyed route preserved`);
+    assertHostLedger(pipe, 'list', `ERROR-12 ${field}`);
+    assertDomMatchesHtml(dom, root, LIST_1);
+    const d2 = pipe.writeHtml('list', LIST_0.replace('B', 'B2'));
+    assertHostLedger(pipe, 'list', `ERROR-12 ${field} recovery`);
+  }
+});

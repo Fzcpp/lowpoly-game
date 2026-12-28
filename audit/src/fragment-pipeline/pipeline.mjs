@@ -865,11 +865,23 @@ export function createFragmentPipeline(options = {}) {
     }
   }
 
+  function safeBridgeFn(obj, key) {
+    // layoutBridge/layoutScheduler is a caller-supplied options object; a
+    // throwing getter must never abort a write after an execution bucket
+    // was already bumped (that strands totalWrites and poisons the ledger).
+    try {
+      const fn = obj ? obj[key] : undefined;
+      return typeof fn === 'function' ? fn.bind(obj) : null;
+    } catch {
+      return null;
+    }
+  }
+
   function recordL2Delta(host, writeOptions, info) {
     bump(host, 'l2DeltaTriggers', 1);
     const deltaFn = safeRead(writeOptions, 'onLayoutDelta')
-      || (layoutBridge && typeof layoutBridge.layoutDelta === 'function' ? layoutBridge.layoutDelta.bind(layoutBridge) : null)
-      || (layoutBridge && typeof layoutBridge.markDirty === 'function' ? layoutBridge.markDirty.bind(layoutBridge) : null);
+      || safeBridgeFn(layoutBridge, 'layoutDelta')
+      || safeBridgeFn(layoutBridge, 'markDirty');
     if (typeof deltaFn === 'function') {
       try {
         deltaFn(host.hostId, { rootNode: host.rootNode, ...info });
@@ -879,9 +891,7 @@ export function createFragmentPipeline(options = {}) {
     const shouldKernel = safeRead(writeOptions, 'runKernelStep') === true
       || (host.kernelStepOnL2 === true)
       || (options.kernelStepOnL2 === true);
-    const kernelFn = layoutBridge && typeof layoutBridge.kernelStep === 'function'
-      ? layoutBridge.kernelStep.bind(layoutBridge)
-      : (layoutBridge && typeof layoutBridge.step === 'function' ? layoutBridge.step.bind(layoutBridge) : null);
+    const kernelFn = safeBridgeFn(layoutBridge, 'kernelStep') || safeBridgeFn(layoutBridge, 'step');
     if (shouldKernel && typeof kernelFn === 'function') {
       try {
         kernelFn({ hostId: host.hostId, rootNode: host.rootNode, reason: info.reason || 'l2-delta' });
@@ -2575,7 +2585,7 @@ export function createFragmentPipeline(options = {}) {
     }
     const phase2OpsApplied = [];
 
-    const l2Fn = (writeOptions && writeOptions.onL2StructuralChange) || host.onL2StructuralChange || options.onL2StructuralChange;
+    const l2Fn = safeRead(writeOptions, 'onL2StructuralChange') || host.onL2StructuralChange || options.onL2StructuralChange;
     if (typeof l2Fn === 'function') {
       let hookResult;
       let hookThrew = false;
@@ -2614,7 +2624,7 @@ export function createFragmentPipeline(options = {}) {
     syncCommittedFromDom(host);
     host.committedAst = targetCanonical;
 
-    const remapFn = (writeOptions && writeOptions.onSlotsRemap) || host.onSlotsRemap || options.onSlotsRemap;
+    const remapFn = safeRead(writeOptions, 'onSlotsRemap') || host.onSlotsRemap || options.onSlotsRemap;
     if (typeof remapFn === 'function') {
       callSafe(remapFn, [host.hostId, {
         reason: 'keyed-reconcile',
@@ -2855,6 +2865,8 @@ export function createFragmentPipeline(options = {}) {
         // so the host ledger stays balanced instead of stranding totalWrites.
         const msg = 'slot-patch-error:' + (err && err.message ? String(err.message) : String(err));
         if (executionBucketSum(host) > bucketsBeforePatch) {
+          try { syncCommittedFromDom(host); } catch {}
+          host.lastRequestedHtml = cls.newHtml;
           return finishDecision(host, { route: 'l3', reasons: [msg, 'slot-patch-error-already-accounted'], slotDetails: [], noop: false, action: 'fallback-l3', error: msg, domWriteCount: 0, kernelStepCalls: 0 }, host._decisionPlanStart);
         }
         try {
@@ -2865,6 +2877,8 @@ export function createFragmentPipeline(options = {}) {
           });
         } catch {
           accountSuppressedOnce(host, bucketsBeforePatch);
+          try { syncCommittedFromDom(host); } catch {}
+          host.lastRequestedHtml = cls.newHtml;
           return finishDecision(host, {
             route: 'l3',
             reasons: [msg, 'slot-patch-unrecoverable'],
@@ -3346,6 +3360,7 @@ export function createFragmentPipeline(options = {}) {
         // stranding totalWrites; if even L3 cannot run, account suppressed.
         const msg = 'fast-path-error:' + (err && err.message ? String(err.message) : String(err));
         if (executionBucketSum(host) > bucketsBeforeFastPath) {
+          try { syncCommittedFromDom(host); } catch {}
           host.lastRequestedHtml = strHtml;
           return finishDecision(host, { route: 'l3', reasons: [msg, 'fast-path-error-already-accounted'], slotDetails: [], noop: false, action: 'fallback-l3', fastPath: true, error: msg, domWriteCount: 0, kernelStepCalls: 0 }, host._decisionPlanStart);
         }
