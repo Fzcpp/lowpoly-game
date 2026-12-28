@@ -2,8 +2,10 @@
  * M1302: DOM event dispatch semantics on a root > parent > child tree —
  * exact capture/target/bubble order, event.target vs event.currentTarget,
  * stopPropagation vs stopImmediatePropagation, non-bubbling events still
- * running the capture phase, cancelable-gated preventDefault, and stop-flag
- * reset so the same event object can be dispatched again.
+ * running the capture phase, cancelable-gated preventDefault, stop-flag reset
+ * so the same event object can be dispatched again, and stop flags staying
+ * observable to an enclosing composed (window capture -> document target ->
+ * window bubble) dispatcher.
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -230,4 +232,84 @@ test('M1302 stopImmediatePropagation flag resets after dispatch: same event obje
   stopImmediate = false;
   assert.equal(child.dispatchEvent(ev), true);
   assert.deepEqual(log, ['root-capture', 'target-1', 'target-2', 'root-bubble']);
+});
+
+// Mirrors the air-webhost composed contract (window capture -> document target
+// via dispatchTo -> window bubble): the outer wrapper clears _inDispatch only
+// around the inner target dispatch and reads event._stop afterwards to decide
+// whether the window bubble phase runs.
+function composedDocumentDispatch(doc, event, winCapture, winBubble) {
+  event._inDispatch = true;
+  try {
+    if (!event._stop) winCapture();
+    if (!event._stop) {
+      event._inDispatch = false;
+      try {
+        doc.dispatchEvent(event);
+      } finally {
+        event._inDispatch = true;
+      }
+    }
+    if (event.bubbles && !event._stop) winBubble();
+    return !event.defaultPrevented;
+  } finally {
+    event._inDispatch = false;
+  }
+}
+
+test('M1302 stopPropagation at composed document target survives inner dispatchTo and suppresses window bubble', () => {
+  const doc = createVirtualDocument();
+  const log = [];
+  let stopAtDoc = true;
+  doc.addEventListener('docstop', (e) => {
+    log.push('doc');
+    if (stopAtDoc) e.stopPropagation();
+  });
+
+  const ev = new VEvent('docstop', { bubbles: true });
+  assert.equal(
+    composedDocumentDispatch(doc, ev, () => log.push('win-capture'), () => log.push('win-bubble')),
+    true,
+  );
+  assert.deepEqual(log, ['win-capture', 'doc'], 'document stopPropagation must suppress the enclosing window bubble phase');
+  assert.equal(ev._stop, true, 'inner dispatchTo must leave the stop flag readable by the enclosing dispatch');
+  assert.equal(ev._inDispatch, false);
+
+  // The next top-level dispatch of the same event object starts with clean
+  // stop flags, so the listener runs again and reports it was not stopped.
+  log.length = 0;
+  const phases = [];
+  doc.addEventListener('docstop', (e) => phases.push(e.eventPhase));
+  stopAtDoc = false;
+  assert.equal(doc.dispatchEvent(ev), true);
+  assert.deepEqual(log, ['doc']);
+  assert.deepEqual(phases, [EVENT_PHASE_AT_TARGET]);
+});
+
+test('M1302 stopImmediatePropagation at composed document target survives inner dispatchTo, skips same-node listeners and window bubble', () => {
+  const doc = createVirtualDocument();
+  const log = [];
+  doc.addEventListener('docimm', (e) => {
+    log.push('doc-1');
+    e.stopImmediatePropagation();
+  });
+  doc.addEventListener('docimm', () => log.push('doc-2'));
+
+  const ev = new VEvent('docimm', { bubbles: true });
+  composedDocumentDispatch(doc, ev, () => log.push('win-capture'), () => log.push('win-bubble'));
+  assert.deepEqual(log, ['win-capture', 'doc-1']);
+  assert.equal(ev._stop, true);
+  assert.equal(ev._stopImmediate, true);
+  assert.equal(ev._inDispatch, false);
+});
+
+test('M1302 composed document dispatch without stop still delivers window bubble and normal document listeners', () => {
+  const doc = createVirtualDocument();
+  const log = [];
+  doc.addEventListener('docplain', () => log.push('doc'));
+
+  const ev = new VEvent('docplain', { bubbles: true });
+  composedDocumentDispatch(doc, ev, () => log.push('win-capture'), () => log.push('win-bubble'));
+  assert.deepEqual(log, ['win-capture', 'doc', 'win-bubble']);
+  assert.equal(ev._inDispatch, false);
 });
