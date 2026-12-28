@@ -200,8 +200,13 @@ function validateTypedValue(value, valueType, label) {
   throw new RangeError(`${label}: unsupported valueType '${valueType}'`);
 }
 
-function assertWriteByteOffset(byteOffset, valueType, view, label) {
-  const alignment = view === 'visible' ? 2 : (TYPE_BYTES[valueType] || 4);
+function assertWriteByteOffset(byteOffset, valueType, view, label, visibleBpe) {
+  // SET_VISIBLE alignment follows the resolved visible element size (1-byte
+  // alignment for u8 pools, 2 for u16), matching applySlotOps which aligns by
+  // the target view's BYTES_PER_ELEMENT. Non-visible writes align by value type.
+  const alignment = view === 'visible'
+    ? ((Number.isInteger(visibleBpe) && visibleBpe >= 1) ? visibleBpe : 2)
+    : (TYPE_BYTES[valueType] || 4);
   if (!Number.isInteger(byteOffset) || byteOffset < 0 || byteOffset % alignment !== 0) {
     throw new RangeError(`${label}: byteOffset must be a non-negative ${alignment}-byte aligned integer, got ${String(byteOffset)}`);
   }
@@ -211,7 +216,7 @@ function buildOpForWrite(write) {
   const { view, valueType, byteOffset, value } = write;
   if (view === 'visible' || write.opcode === SET_VISIBLE) {
     if (value !== 0 && value !== 1) throw new RangeError(`SET_VISIBLE value must be 0 or 1, got ${value}`);
-    assertWriteByteOffset(byteOffset, 'u16', 'visible', `SET_VISIBLE@${String(byteOffset)}`);
+    assertWriteByteOffset(byteOffset, 'u16', 'visible', `SET_VISIBLE@${String(byteOffset)}`, write.visibleElementBytes);
     return [SET_VISIBLE, byteOffset, value];
   }
   assertWriteByteOffset(byteOffset, valueType, view, `${valueType}@${String(byteOffset)}`);
@@ -718,8 +723,11 @@ function compileInternal(inputEntries, options, mode) {
         if (lower === 'none') {
           const writes = [];
           const fillPrimParam = ctx.fillPrimParam !== undefined ? ctx.fillPrimParam : encodePrimParam(PRIM_MODE.FILL, ctx.subFlags || 0);
-          if (!Number.isInteger(fillPrimParam) || fillPrimParam < 0 || fillPrimParam > 255) {
-            throw new RangeError(`background-image: fillPrimParam ${fillPrimParam} must be an integer primParam in [0, 255]`);
+          // Encodable primParam domain is primMode + subFlags*256 in [0, 65295]
+          // (see encodePrimParam/decodePrimParam); the fallback above yields
+          // 256*subFlags for FILL, so the bound must cover the full domain.
+          if (!Number.isInteger(fillPrimParam) || fillPrimParam < 0 || fillPrimParam > 65295) {
+            throw new RangeError(`background-image: fillPrimParam ${fillPrimParam} must be an integer encodable primParam in [0, 65295]`);
           }
           if (opts.setPrimMode !== false && ctx.setPrimMode !== false && !override) {
             writes.push(makeNumericF32Write(V_PRIM_PARAM, fillPrimParam, 'f32'));

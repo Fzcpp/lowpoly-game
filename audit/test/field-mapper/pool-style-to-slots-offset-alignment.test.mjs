@@ -41,6 +41,8 @@ test('M1099: misaligned visible byteOffset rejected for u16 visible views, accep
   // u8 visible view: byteOffset 2 is unit-aligned and must keep working.
   const r = compileStyleDelta({ visibility: 'hidden' }, { poolByteOffset: 1000, visibleByteOffset: 2, visibleBytesPerElement: 1 });
   assert.deepEqual(r.dirtyRanges, [{ start: 1002, end: 1003 }]);
+  // Odd u8 offsets (@1, @3) are 1-byte aligned and valid too; covered
+  // end-to-end in pool-style-to-slots-review-r1.test.mjs (P1-1).
 });
 
 test('M1099: truncated override offsets fail cleanly instead of NaN dirty ranges', () => {

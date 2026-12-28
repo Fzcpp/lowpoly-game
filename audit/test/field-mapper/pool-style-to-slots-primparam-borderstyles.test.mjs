@@ -6,7 +6,9 @@ import { decodePrimParam } from '../../src/field-mapper/vec-layout.mjs';
 import { DIRTY_MASK } from '../../src/field-mapper/vec-layout.mjs';
 
 test('M1099: invalid fillPrimParam values throw instead of writing a bogus primParam', () => {
-  for (const bad of [-1, 1.5, 256, 70000, NaN, Infinity]) {
+  // Encodable domain is [0, 65295] (primMode + subFlags*256); 256 is valid
+  // (see pool-style-to-slots-review-r1.test.mjs, P1-2).
+  for (const bad of [-1, 1.5, 65296, 70000, NaN, Infinity]) {
     assert.throws(
       () => compileStyleDelta({ 'background-image': 'none' }, { fillPrimParam: bad }),
       (err) => err instanceof RangeError && /fillPrimParam/.test(err.message),
