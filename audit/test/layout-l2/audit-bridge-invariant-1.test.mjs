@@ -181,3 +181,18 @@ test('M1142 invariant: mount with a BigInt rootPx falls back to the default root
   assert.equal(m.ok, true);
   assert.equal(bridge.getInstanceState('A').rootPx, 16);
 });
+
+test('M1142 invariant: throwing registry/fontMetricsProvider option getters degrade to null', () => {
+  const { session } = createMockLk2Session({ poolSize: 8 });
+  const evilRegistryOptions = { lk2Session: session };
+  Object.defineProperty(evilRegistryOptions, 'registry', { get() { throw new Error('reg boom'); } });
+  let bridge1;
+  assert.doesNotThrow(() => { bridge1 = createLk2LayoutBridge(evilRegistryOptions); });
+  assert.equal(bridge1.mount('A', makeCardTemplate()).ok, true);
+
+  const evilFontsOptions = { lk2Session: session };
+  Object.defineProperty(evilFontsOptions, 'fontMetricsProvider', { get() { throw new Error('font boom'); } });
+  let bridge2;
+  assert.doesNotThrow(() => { bridge2 = createLk2LayoutBridge(evilFontsOptions); });
+  assert.equal(bridge2.mount('B', makeCardTemplate()).ok, true);
+});

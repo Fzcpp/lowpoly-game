@@ -350,8 +350,8 @@ export function createLk2LayoutBridge(options = {}) {
     throw new TypeError('createLk2LayoutBridge: lk2Session with sendFull and sendDelta is required');
   }
 
-  const registry = safeGet(opts, 'registry') !== undefined ? safeGet(opts, 'registry') : (opts.registry || null);
-  const fontMetricsProvider = safeGet(opts, 'fontMetricsProvider') !== undefined ? safeGet(opts, 'fontMetricsProvider') : (opts.fontMetricsProvider || null);
+  const registry = safeGet(opts, 'registry') || null;
+  const fontMetricsProvider = safeGet(opts, 'fontMetricsProvider') || null;
   const metricsRevSource = safeGet(opts, 'metricsRev');
   const defaultRootPx = normalizeRootPx(safeGet(opts, 'rootPx'), 16);
   const defaultFlags = normalizeFlags(safeGet(opts, 'flags'));
