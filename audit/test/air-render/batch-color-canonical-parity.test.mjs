@@ -88,6 +88,10 @@ const COLOR_FN_COLORS = [
   'color(srgb 1 0 0.5)', 'color(srgb 100% 0% 50% / 50%)', 'color(srgb 0 0 0)',
   'color(srgb 1 1 1 / 0.25)', 'color(srgb none none none)',
   'color(srgb 2 0 0)', 'color(srgb -1 0 0)',
+  // M1467: canonical owner gained srgb-linear + display-p3; batch forwards
+  // both at parity (golden values pinned in color-function-spaces.test.mjs).
+  'color(srgb-linear 0.25 0.5 1)', 'color(srgb-linear 0 0 0 / 0.5)',
+  'color(display-p3 1 0 0)', 'color(display-p3 0.2 0.4 0.6)',
 ];
 
 const COLOR_MIX_COLORS = [
@@ -158,7 +162,7 @@ const RANGE_ERROR_STRINGS = [
   'hwb(120,20%,30%)', 'hwb(120 20% 30% / blah)',
   'lab(50%,20,-30)', 'lab(50% 20)', 'lab(50% 20 -30 / blah)',
   'lch(50% 30 120 / blah)', 'oklch(0.5 0.1)', 'oklch(0.5 0.1 180 / blah)',
-  'oklab(0.5 0.1 0.1 / blah)', 'color(display-p3 1 0 0)', 'color(srgb 1 0)',
+  'oklab(0.5 0.1 0.1 / blah)', 'color(srgb 1 0)',
   'color(srgb 0.1 0.2 0.3 / blah)', 'color(undefined)',
   '#12345', '#zz', '#', '#12',
   'color-mix(in hsl, red, blue)', 'color-mix(in srgb, red)',
@@ -170,6 +174,20 @@ test('M1446 malformed color-shaped strings still throw RangeError', () => {
   for (const css of RANGE_ERROR_STRINGS) {
     assert.equal(parseCanonicalColor(css), null, `canonical rejects ${css}`);
     assert.throws(() => parseColor(css), RangeError, `batch RangeError for ${css}`);
+  }
+});
+
+test('M1467 color(display-p3 1 0 0) canonical + batch parity (no longer malformed)', () => {
+  const canonical = parseCanonicalColor('color(display-p3 1 0 0)');
+  assert.ok(canonical, 'canonical parses color(display-p3 1 0 0)');
+  for (const [k, want] of [['r', 1], ['g', 0], ['b', 0], ['a', 1]]) {
+    assert.ok(Math.abs(canonical[k] - want) <= 1e-6, `canonical ${k}: ${canonical[k]} vs ${want}`);
+  }
+  const batch = parseColor('color(display-p3 1 0 0)');
+  assert.ok(Array.isArray(batch) && batch.length === 4, `batch array: ${JSON.stringify(batch)}`);
+  const want = [canonical.r, canonical.g, canonical.b, canonical.a];
+  for (let i = 0; i < 4; i += 1) {
+    assert.ok(Math.abs(batch[i] - want[i]) <= 1e-6, `batch[${i}]: ${batch[i]} vs canonical ${want[i]}`);
   }
 });
 

@@ -69,10 +69,22 @@ test('m685 parseColor parses lab/lch and oklab/oklch to sRGB', () => {
   assert.equal(parseColor('oklch(calc(0.5) 0.1 180)'), null);
 });
 
-test('m685 parseColor parses color(srgb ...) and rejects other color() spaces', () => {
+test('m685 parseColor parses color(srgb/srgb-linear/display-p3 ...) and rejects unknown color() spaces', () => {
   colorNear(parseColor('color(srgb 1 0 0)'), { r: 1, g: 0, b: 0, a: 1 }, 1e-9);
   colorNear(parseColor('color(srgb 100% 0% 0% / 50%)'), { r: 1, g: 0, b: 0, a: 0.5 }, 1e-9);
-  assert.equal(parseColor('color(display-p3 1 0 0)'), null);
+  // M1467: srgb-linear compands linear-light components; display-p3 takes
+  // linear-light P3 components (golden values pinned in
+  // color-function-spaces.test.mjs).
+  colorNear(parseColor('color(srgb-linear 0.5 0 0)'), { r: 0.7353569830524495, g: 0, b: 0, a: 1 }, 1e-9);
+  colorNear(parseColor('color(display-p3 1 0 0)'), { r: 1, g: 0, b: 0, a: 1 });
+  colorNear(
+    parseColor('color(display-p3 0.2 0.4 0.6)'),
+    { r: 0.4301819492927318, g: 0.6714569711362696, b: 0.8115457855146261, a: 1 },
+    1e-6,
+  );
+  assert.equal(parseColor('color(display-p3-linear 1 0 0)'), null);
+  assert.equal(parseColor('color(unknownspace 1 0 0)'), null);
+  assert.equal(parseColor('color(foo 1 0 0)'), null);
   assert.equal(parseColor('color(srgb 1 0)'), null);
 });
 

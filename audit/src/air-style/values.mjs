@@ -559,25 +559,78 @@ function parseColorMix(text, currentColor, depth = 0) {
   );
 }
 
-function parseSrgbColorFunction(text) {
+// CSS Color 4 extended sRGB companding (linear-light sRGB -> gamma sRGB):
+// the sign is preserved around the piecewise curve so negative linear
+// values keep the curve's symmetry instead of following the linear
+// segment's slope downward; callers still clamp the result to [0,1].
+function srgbLinearChannelToGamma(c) {
+  const abs = Math.abs(c);
+  const mag = abs <= 0.0031308 ? 12.92 * abs : 1.055 * Math.pow(abs, 1 / 2.4) - 0.055;
+  return c < 0 ? -mag : mag;
+}
+
+// CSS Color 4 reference matrices (row-major, out = M * [x, y, z]^T):
+// linear Display P3 (D65) -> XYZ (D65) -> linear sRGB (D65).
+const LINEAR_P3_TO_XYZ_D65 = [
+  [0.4865709486482162, 0.26566769316909306, 0.1982172852343625],
+  [0.2289745640697488, 0.6917385218365064, 0.079286914093745],
+  [0.0, 0.04511338185890264, 1.043944368900976],
+];
+const XYZ_D65_TO_LINEAR_SRGB = [
+  [3.240969941904521, -1.537383177570093, -0.498610760293],
+  [-0.96924363628087, 1.87596750150772, 0.041555057407175],
+  [0.055630079696993, -0.20397695888897, 1.056971514242878],
+];
+
+function applyMatrix3(m, x, y, z) {
+  return [
+    m[0][0] * x + m[0][1] * y + m[0][2] * z,
+    m[1][0] * x + m[1][1] * y + m[1][2] * z,
+    m[2][0] * x + m[2][1] * y + m[2][2] * z,
+  ];
+}
+
+function parseColorFunction(text) {
   const m = /^color\((.*)\)$/is.exec(text);
   if (!m) return null;
   if (m[1].includes(',')) return null;
   const parsed = splitFunctionalArgs(m[1]);
   if (!parsed || parsed.channels.length !== 4) return null;
-  if (parsed.channels[0].trim().toLowerCase() !== 'srgb') return null;
+  const space = parsed.channels[0].trim().toLowerCase();
   const r = parseScaledToken(parsed.channels[1], 1, 0);
   const g = parseScaledToken(parsed.channels[2], 1, 0);
   const b = parseScaledToken(parsed.channels[3], 1, 0);
   const a = colorAlpha(parsed);
   if (r === null || g === null || b === null || a === null) return null;
-  return rgba(r, g, b, a);
+  if (space === 'srgb') return rgba(r, g, b, a);
+  if (space === 'srgb-linear') {
+    return rgba(
+      srgbLinearChannelToGamma(r),
+      srgbLinearChannelToGamma(g),
+      srgbLinearChannelToGamma(b),
+      a,
+    );
+  }
+  if (space === 'display-p3') {
+    // color(display-p3 ...) components are linear-light P3 values;
+    // CSS Color 4 defines no separate display-p3-linear space.
+    const xyz = applyMatrix3(LINEAR_P3_TO_XYZ_D65, r, g, b);
+    const lin = applyMatrix3(XYZ_D65_TO_LINEAR_SRGB, xyz[0], xyz[1], xyz[2]);
+    return rgba(
+      srgbLinearChannelToGamma(lin[0]),
+      srgbLinearChannelToGamma(lin[1]),
+      srgbLinearChannelToGamma(lin[2]),
+      a,
+    );
+  }
+  return null;
 }
 
 /**
  * Parse a CSS color into normalized `{ r, g, b, a }` floats (0..1 each).
  * Supports #rgb/#rgba/#rrggbb/#rrggbbaa, rgb()/rgba() both comma and space/slash
- * syntax, hsl()/hsla(), hwb(), lab(), lch(), oklab(), oklch(), color(srgb ...)
+ * syntax, hsl()/hsla(), hwb(), lab(), lch(), oklab(), oklch(),
+ * color(srgb ...), color(srgb-linear ...) and color(display-p3 ...)
  * and color-mix(in srgb / srgb-linear, ...) in every color context (nested
  * mixes included; other interpolation spaces yield null),
  * `transparent`, common named colors and `currentColor` (resolved from
@@ -585,7 +638,12 @@ function parseSrgbColorFunction(text) {
  * Comma and space/slash forms are accepted where CSS defines them; `none`
  * components take their initial value (0, or 1 for alpha). Lab/LCH and
  * OKLab/OKLCH results are converted to sRGB with out-of-gamut channels
- * clamped. `calc()`/`var()` inside a color are not resolved here (callers
+ * clamped. color(srgb-linear ...) applies the CSS Color 4 extended sRGB
+ * companding curve (sign-preserving) to the linear-light components;
+ * color(display-p3 ...) treats its components as linear-light Display P3
+ * and converts them through XYZ (D65) to linear sRGB before the same
+ * companding; both clamp the resulting channels to sRGB [0,1].
+ * `calc()`/`var()` inside a color are not resolved here (callers
  * resolve `var()` first) and yield null. Returns null for anything
  * unrecognized or unsupported.
  *
@@ -615,7 +673,7 @@ export function parseColor(text, currentColor = null, mixDepth = 0) {
   if (/^lab\(/i.test(trimmed)) return parseLabColor(trimmed);
   if (/^lch\(/i.test(trimmed)) return parseLchColor(trimmed);
   if (/^color-mix\(/i.test(trimmed)) return parseColorMix(trimmed, currentColor, mixDepth);
-  if (/^color\(/i.test(trimmed)) return parseSrgbColorFunction(trimmed);
+  if (/^color\(/i.test(trimmed)) return parseColorFunction(trimmed);
   const named = NAMED_COLORS[lower];
   if (named) return rgba(named[0] / 255, named[1] / 255, named[2] / 255, named[3]);
   return null;
