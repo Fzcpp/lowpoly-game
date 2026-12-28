@@ -4365,11 +4365,22 @@ function computeBatchesInto(data, count, options, outBatches, pool) {
     // tells the renderer to bind the clip data texture for this batch.
     const hasClip = (Math.round(data[base + OFF_FLAGS_FIELD]) & INSTANCE_FLAGS.CLIP_PATH) !== 0;
 
-    // Merge compatibility: same program, same texture handle/page key, same gradTable, same scissor.
-    // textureKey already encodes texPage whenever no shared handle is proven, so pages never cross-merge.
+    // Merge compatibility: same program, same texture binding, same
+    // gradTable, same scissor. The binding is the resolved handle plus
+    // the declared textureKey identity: an explicit textureKey alone
+    // never proves two instances share one binding — items carrying
+    // different handles (or resolved from different pages through the
+    // textures table) under one key must still flush, or the batch
+    // would bind the first handle for every quad. With no handle to
+    // prove sharing, textureKey is the identity only within one page.
+    // M1294.
+    const sameTextureBinding = open !== null
+      && Object.is(open.textureKey, textureKey)
+      && Object.is(open.texture, texHandle == null ? null : texHandle)
+      && (texHandle != null || open.texture != null || open.texturePage === texPage);
     if (open
       && Object.is(open.programKey, programKey)
-      && Object.is(open.textureKey, textureKey)
+      && sameTextureBinding
       && Object.is(open._gradKey, gradKey)
       && sameScissor(open.scissor, scissor)) {
       open.count += 1;
@@ -4455,18 +4466,27 @@ export function groupInstances(instances, count, options = {}) {
     data = new Float32Array(expandedCount * INSTANCE_STRIDE_FLOATS);
     if (!gradBuilder) gradBuilder = new GradientTableBuilder();
     if (!clipBuilder) clipBuilder = new ClipShapeTableBuilder();
-    if (!meta) {
-      meta = new Array(expandedCount);
-      localOptions = { ...localOptions, meta };
-    }
+    // M1294: caller meta is indexed per input spec, but expansion shifts
+    // instance indices — an expanding spec's copies inherit that spec's
+    // meta, so a later spec's texture binding can never be read off an
+    // earlier spec's expanded fill. Build a fresh per-instance array
+    // whenever caller meta is present (never write into the caller's).
+    const callerMeta = meta || null;
+    meta = new Array(expandedCount);
+    localOptions = { ...localOptions, meta };
     let writeIndex = 0;
     for (let i = 0; i < n; i += 1) {
       const written = [];
+      const specMeta = callerMeta ? callerMeta[i] : undefined;
       writeIndex = writeInstanceWithTextShadow(data, writeIndex, instances[i], gradBuilder, (item, index) => {
         written[index] = item;
       }, clipBuilder);
       for (let k = 0; k < written.length; k += 1) {
-        if (written[k] !== undefined && meta[k] === undefined && written[k] && typeof written[k] === 'object') {
+        if (written[k] === undefined) continue;
+        const inherited = specMeta && typeof specMeta === 'object' ? specMeta : undefined;
+        if (inherited !== undefined) {
+          meta[k] = inherited;
+        } else if (meta[k] === undefined && written[k] && typeof written[k] === 'object') {
           meta[k] = written[k];
         }
       }
@@ -5246,7 +5266,13 @@ export class RenderBatcher {
   }
 
   _finishBatch(options) {
-    const meta = options.meta || (this._meta.length >= this._instanceCount && this._instanceCount > 0 ? this._meta : undefined);
+    // M1294: a caller-provided meta array is indexed per input spec; when
+    // expansion wrote more instances than specs, push() already aligned
+    // this._meta per instance (each copy inherits its spec's meta), so
+    // the raw caller array must not be read as per-instance meta.
+    const meta = this._instanceCount > 0 && this._meta.length >= this._instanceCount
+      ? this._meta
+      : (options.meta || undefined);
     const batchOptions = { ...options, meta };
     computeBatchesInto(this._data, this._instanceCount, batchOptions, this._batches, this._batchPool);
     const gradTable = options.gradTable !== undefined
