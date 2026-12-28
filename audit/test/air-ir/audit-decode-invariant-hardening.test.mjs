@@ -186,3 +186,92 @@ test('invariant: empty package snapshots stay stable', () => {
   assert.equal(dec.getSection(K.STRINGS), null);
   assert.equal(dec.hasSection(K.STRINGS), false);
 });
+
+class EvilSliceUint8Array extends Uint8Array {
+  slice() { return this; }
+}
+
+function resourcesPackage() {
+  return encodeAirPackage({
+    sections: [
+      {
+        kind: K.RESOURCES,
+        value: {
+          descriptors: [
+            { id: 1, kind: 2, offset: 0, byteLength: 3, aux: 0 },
+            { id: 2, kind: 3, offset: 3, byteLength: 3, aux: 0 },
+          ],
+          blob: new Uint8Array([1, 2, 3, 4, 5, 6]),
+        },
+      },
+    ],
+  });
+}
+
+test('invariant: subclassed slice() override cannot defeat the private byte snapshot', () => {
+  const pkg = samplePackage();
+  const evil = new EvilSliceUint8Array(pkg.length);
+  evil.set(pkg);
+  const dec = decodeAirPackage(evil);
+  const entry = dec.sections[0];
+  assert.equal(entry.kind, K.STRINGS);
+  const contentOffset = entry.offset + (2 + 2) * 4;
+  assert.equal(String.fromCharCode(evil[contentOffset]), 'h');
+  evil[contentOffset] = 0x58;
+  assert.deepEqual(dec.getSection(K.STRINGS).value, ['hello', 'world']);
+});
+
+test('invariant: errors thrown during decode with hostile name/message are normalized to BAD_INPUT', () => {
+  const pkg = samplePackage();
+  class ThrowingNameError extends Error {}
+  Object.defineProperty(ThrowingNameError.prototype, 'name', {
+    get() { throw new Error('name-boom'); },
+  });
+  class ThrowingMessageError extends Error {}
+  Object.defineProperty(ThrowingMessageError.prototype, 'message', {
+    get() { throw new Error('message-boom'); },
+  });
+  
+  const thrownValues = [
+    revokedLike(),
+    { name: 'AirFormatError', message: 'fake-spoof' },
+    new ThrowingNameError('name-boom-instance'),
+    new ThrowingMessageError('hidden'),
+    Object.assign(new Error('x'), { message: { toString() { throw new Error('msg-toString-boom'); } } }),
+    'plain string boom',
+    new Error('benign boom'),
+  ];
+  for (const thrown of thrownValues) {
+    const hostile = new Proxy(pkg, {
+      get(target, prop) {
+        if (prop === 'byteLength') throw thrown;
+        return Reflect.get(target, prop, target);
+      },
+    });
+    assertAirError(() => decodeAirPackage(hostile), AIR_ERROR_CODES.BAD_INPUT);
+  }
+});
+
+test('invariant: decodeAirPackage AirFormatErrors keep their original code', () => {
+  const pkg = samplePackage();
+  const badMagic = pkg.slice();
+  badMagic[0] = 0x00;
+  let err = null;
+  try { decodeAirPackage(badMagic); } catch (e) { err = e; }
+  assert.ok(err instanceof AirFormatError, `expected AirFormatError, got ${err && err.constructor.name}`);
+  assert.equal(err.name, 'AirFormatError');
+  assert.notEqual(err.code, AIR_ERROR_CODES.BAD_INPUT);
+});
+
+test('invariant: RESOURCES blob mutation does not poison later getSection calls', () => {
+  const dec = decodeAirPackage(resourcesPackage());
+  const first = dec.getSection(K.RESOURCES);
+  assert.deepEqual([...first.value.blob], [1, 2, 3, 4, 5, 6]);
+  assert.equal(first.value.descriptors.length, 2);
+  first.value.blob[0] = 99;
+  first.value.descriptors[0].id = 999;
+  const second = dec.getSection(K.RESOURCES);
+  assert.deepEqual([...second.value.blob], [1, 2, 3, 4, 5, 6]);
+  assert.equal(second.value.descriptors[0].id, 1);
+  assert.notEqual(second.value.blob, first.value.blob);
+});
