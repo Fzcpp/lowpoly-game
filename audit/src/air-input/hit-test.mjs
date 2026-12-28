@@ -835,12 +835,14 @@ export function hitTestDocument(input) {
     }
   }
 
+  let lastRawFirst = null;
   function readBoxesAndRaw(node) {
     let raw;
     try {
       raw = layoutFn(node);
     } catch {
-      return { boxes: null, rawFirst: null };
+      lastRawFirst = null;
+      return null;
     }
     return boxesFromRaw(raw);
   }
@@ -857,14 +859,17 @@ export function hitTestDocument(input) {
 
   // 把 layoutFn 返回值归一化为 boxes 列表，并返回原始首记录（携带 transform / localMatrix 等字段）。
   function boxesFromRaw(raw) {
-    if (!raw || typeof raw !== 'object') return { boxes: null, rawFirst: null };
+    lastRawFirst = null;
+    if (!raw || typeof raw !== 'object') return null;
     const isList = Array.isArray(raw)
       || (typeof raw.length === 'number' && typeof raw.width !== 'number' && typeof raw.w !== 'number');
     if (!isList) {
       const single = normalizeLayoutBox(raw);
-      return { boxes: single ? [single] : null, rawFirst: raw };
+      lastRawFirst = raw;
+      return single ? [single] : null;
     }
     const boxes = [];
+    let rawFirst = null;
     const seen = new Set();
     const limit = Math.min(raw.length, 64);
     for (let i = 0; i < limit; i += 1) {
@@ -875,12 +880,14 @@ export function hitTestDocument(input) {
       } catch {
         continue;
       }
-      if (!item || typeof item !== 'object' || seen.has(item)) continue;
+      if (!item || typeof item !== 'object') continue;
+      if (rawFirst === null) rawFirst = item;
+      if (seen.has(item)) continue;
       seen.add(item);
       const box = normalizeLayoutBox(item);
       if (box) boxes.push(box);
     }
-    if (boxes.length === 0) return { boxes: null, rawFirst: null };
+    if (boxes.length === 0) return null;
     const first = boxes[0];
     for (let i = 1; i < boxes.length; i += 1) {
       if (!first.clipRect && boxes[i].clipRect) {
@@ -888,14 +895,8 @@ export function hitTestDocument(input) {
         break;
       }
     }
-    let rawFirst = null;
-    for (let i = 0; i < limit; i += 1) {
-      try {
-        const item = raw[i];
-        if (item && typeof item === 'object') { rawFirst = item; break; }
-      } catch { /* continue */ }
-    }
-    return { boxes, rawFirst };
+    lastRawFirst = rawFirst;
+    return boxes;
   }
 
   function originFieldOf(src) {
@@ -911,47 +912,42 @@ export function hitTestDocument(input) {
     return undefined;
   }
 
-  function hasStyleTransform(rawStyle) {
-    if (!rawStyle || typeof rawStyle !== 'object') return false;
-    try {
-      if (isStyleRecordLike(rawStyle)) {
-        const ref = readStyleU32(rawStyle, STYLE_U32.TRANSFORM_REF);
-        if (typeof ref === 'number' && ref !== 0xffffffff) return true;
-        return rawStyle.transform != null || rawStyle.transformRef != null;
-      }
-      if (rawStyle.transform !== undefined && rawStyle.transform !== null) return true;
-      return rawStyle.transformRef !== undefined && rawStyle.transformRef !== null;
-    } catch {
-      return false;
-    }
-  }
-
-  // 直接内联读取矩阵来源，避免每节点多次函数调用与临时对象分配。
-  // 返回 1 = localMatrix（场景图局部矩阵），2 = 普通 transform/matrix，0 = 无。
-  function pickMatrixField(holder) {
-    if (!holder || typeof holder !== 'object') return null;
-    try {
-      const lm = holder.localMatrix;
-      if (lm !== undefined && lm !== null) return { v: lm, lm: true };
-      const tr = holder.transform;
-      if (tr !== undefined && tr !== null && tr !== '' && tr !== 'none') return { v: tr, lm: false };
-      const m = holder.matrix;
-      if (m !== undefined && m !== null) return { v: m, lm: false };
-    } catch { /* hostile getter ignored */ }
-    return null;
-  }
-
   // 解析节点自身变换：返回 { matrix, inverse, origin, composesChildren } 或 null。
   // `localMatrix` 是场景图局部矩阵（沿祖先链按 parentLocal ∘ ownLocal 累乘，`composesChildren: true`）；
   // 其余 transform/matrix/style.transform 保持每节点独立矩阵语义（`composesChildren: false`）。
-  function nodeOwnTransform(node, rawFirst, rawStyle, box, extras) {
+  function nodeOwnTransform(node, rawFirst, rawStyle, box, extras, baseCtxLocal) {
     if (!box) return null;
-    const src = pickMatrixField(rawFirst) || pickMatrixField(node) || pickMatrixField(extras);
-    if (src) {
+    let srcV = null;
+    let srcLM = false;
+    let haveSrc = false;
+    try {
+      if (rawFirst && typeof rawFirst === 'object') {
+        if (rawFirst.localMatrix != null) { srcV = rawFirst.localMatrix; srcLM = true; haveSrc = true; }
+        else if (rawFirst.transform != null && rawFirst.transform !== '' && rawFirst.transform !== 'none') { srcV = rawFirst.transform; haveSrc = true; }
+        else if (rawFirst.matrix != null) { srcV = rawFirst.matrix; haveSrc = true; }
+      }
+    } catch { /* hostile getter ignored */ }
+    if (!haveSrc) {
       try {
-        const m = normalizeTransformMatrix(src.v, { boxWidth: box.width, boxHeight: box.height });
+        if (node && typeof node === 'object') {
+          if (node.localMatrix != null) { srcV = node.localMatrix; srcLM = true; haveSrc = true; }
+          else if (node.transform != null && node.transform !== '' && node.transform !== 'none') { srcV = node.transform; haveSrc = true; }
+          else if (node.matrix != null) { srcV = node.matrix; haveSrc = true; }
+        }
+      } catch { /* hostile getter ignored */ }
+    }
+    if (!haveSrc && extras && typeof extras === 'object') {
+      try {
+        if (extras.localMatrix != null) { srcV = extras.localMatrix; srcLM = true; haveSrc = true; }
+        else if (extras.transform != null && extras.transform !== '' && extras.transform !== 'none') { srcV = extras.transform; haveSrc = true; }
+        else if (extras.matrix != null) { srcV = extras.matrix; haveSrc = true; }
+      } catch { /* hostile getter ignored */ }
+    }
+    if (haveSrc) {
+      try {
+        const m = normalizeTransformMatrix(srcV, { boxWidth: box.width, boxHeight: box.height });
         if (m && !isIdentityTransform(m)) {
-          if (src.lm) {
+          if (srcLM) {
             return { matrix: m, inverse: inverseTransform(m), origin: null, composesChildren: true };
           }
           const extrasOrigin = extras ? boxExtrasOriginOf(extras) : undefined;
@@ -963,7 +959,7 @@ export function hitTestDocument(input) {
         }
       } catch { /* fall through to style transform */ }
     }
-    if (!hasStyleTransform(rawStyle)) return null;
+    if (baseCtxLocal && !rawStyle) return null;
     let info;
     try {
       info = readStyleTransform(rawStyle, sideTables, { boxWidth: box.width, boxHeight: box.height });
@@ -1026,23 +1022,37 @@ export function hitTestDocument(input) {
     return false;
   }
 
+  function radiusLonghandOf(src) {
+    return (src.borderTopLeftRadius != null && src.borderTopLeftRadius !== '' && src.borderTopLeftRadius !== '0px' && src.borderTopLeftRadius !== 0)
+      || (src['border-top-left-radius'] != null && src['border-top-left-radius'] !== '')
+      || (src.borderTopRightRadius != null && src.borderTopRightRadius !== '' && src.borderTopRightRadius !== '0px')
+      || (src.borderBottomRightRadius != null && src.borderBottomRightRadius !== '' && src.borderBottomRightRadius !== '0px')
+      || (src.borderBottomLeftRadius != null && src.borderBottomLeftRadius !== '' && src.borderBottomLeftRadius !== '0px');
+  }
+
   function radiiForNode(rawStyle, extras, rawFirst, box) {
     if (!box || !(box.width > 0) || !(box.height > 0)) return null;
     // 单次 try 内直接读取候选字段，无圆角声明时零额外分配立即返回。
     let hasRadius = false;
     let radiusSource = null;
     try {
-      for (let i = 0; i < 3; i += 1) {
-        const src = i === 0 ? rawStyle : i === 1 ? extras : rawFirst;
-        if (!src || typeof src !== 'object' || isStyleRecordLike(src)) continue;
-        if (src.borderRadius != null && src.borderRadius !== '' && src.borderRadius !== 0) { hasRadius = true; break; }
-        if (src['border-radius'] != null && src['border-radius'] !== '' && src['border-radius'] !== 0) { hasRadius = true; break; }
-        if (src.radius != null && src.radius !== '' && src.radius !== 0) { hasRadius = true; break; }
-        if (src.borderTopLeftRadius != null && src.borderTopLeftRadius !== '' && src.borderTopLeftRadius !== '0px' && src.borderTopLeftRadius !== 0) { radiusSource = src; break; }
-        if (src['border-top-left-radius'] != null && src['border-top-left-radius'] !== '') { radiusSource = src; break; }
-        if (src.borderTopRightRadius != null && src.borderTopRightRadius !== '' && src.borderTopRightRadius !== '0px') { radiusSource = src; break; }
-        if (src.borderBottomRightRadius != null && src.borderBottomRightRadius !== '' && src.borderBottomRightRadius !== '0px') { radiusSource = src; break; }
-        if (src.borderBottomLeftRadius != null && src.borderBottomLeftRadius !== '' && src.borderBottomLeftRadius !== '0px') { radiusSource = src; break; }
+      if (rawStyle && typeof rawStyle === 'object') {
+        if ((rawStyle.borderRadius != null && rawStyle.borderRadius !== '' && rawStyle.borderRadius !== 0)
+          || (rawStyle['border-radius'] != null && rawStyle['border-radius'] !== '' && rawStyle['border-radius'] !== 0)
+          || (rawStyle.radius != null && rawStyle.radius !== '' && rawStyle.radius !== 0)) hasRadius = true;
+        else if (radiusLonghandOf(rawStyle)) radiusSource = rawStyle;
+      }
+      if (!hasRadius && !radiusSource && extras && typeof extras === 'object') {
+        if ((extras.borderRadius != null && extras.borderRadius !== '' && extras.borderRadius !== 0)
+          || (extras['border-radius'] != null && extras['border-radius'] !== '' && extras['border-radius'] !== 0)
+          || (extras.radius != null && extras.radius !== '' && extras.radius !== 0)) hasRadius = true;
+        else if (radiusLonghandOf(extras)) radiusSource = extras;
+      }
+      if (!hasRadius && !radiusSource && rawFirst && typeof rawFirst === 'object') {
+        if ((rawFirst.borderRadius != null && rawFirst.borderRadius !== '' && rawFirst.borderRadius !== 0)
+          || (rawFirst['border-radius'] != null && rawFirst['border-radius'] !== '' && rawFirst['border-radius'] !== 0)
+          || (rawFirst.radius != null && rawFirst.radius !== '' && rawFirst.radius !== 0)) hasRadius = true;
+        else if (radiusLonghandOf(rawFirst)) radiusSource = rawFirst;
       }
     } catch {
       return null;
@@ -1075,33 +1085,22 @@ export function hitTestDocument(input) {
   }
 
   const orderRef = { value: 0 };
-  const styleInfoCache = new Map();
 
-  function infoOf(rawStyle) {
-    if (!rawStyle || typeof rawStyle !== 'object') return EMPTY_STYLE_INFO;
-    let info = styleInfoCache.get(rawStyle);
-    if (info === undefined) {
-      info = readStyleInfo(rawStyle);
-      styleInfoCache.set(rawStyle, info);
-    }
-    return info;
-  }
-
-  function visit(node, ctx, inheritedClip, overflowClip, cbOverflowClip, ctxLocal) {
+  function visit(node, ctx, inheritedClip, overflowClip, cbOverflowClip) {
     if (!node || typeof node !== 'object') return;
     const nt = node.nodeType;
     if (nt === 9 || nt === 11) {
       const children = Array.isArray(node.childNodes) ? node.childNodes : [];
       for (let i = 0; i < children.length; i += 1) {
-        visit(children[i], ctx, inheritedClip, overflowClip, cbOverflowClip, ctxLocal);
+        visit(children[i], ctx, inheritedClip, overflowClip, cbOverflowClip);
       }
       return;
     }
     if (nt === 8) return;
-    const localChain = ctxLocal !== undefined ? ctxLocal : (ctx.ctxLocal || null);
+    const localChain = ctx.ctxLocal || null;
     if (isElementNode(node)) {
       const rawStyle = safeStyle(node);
-      const info = rawStyle ? infoOf(rawStyle) : EMPTY_STYLE_INFO;
+      const info = readStyleInfo(rawStyle);
       if (info.displayNone) return;
       orderRef.value += 1;
       const myOrder = orderRef.value;
@@ -1119,10 +1118,11 @@ export function hitTestDocument(input) {
         key = ctx.baseKey.concat([1, 0, myOrder]);
         childBaseKey = ctx.baseKey;
       }
-      const { boxes, rawFirst } = readBoxesAndRaw(node);
+      const boxes = readBoxesAndRaw(node);
+      const rawFirst = lastRawFirst;
       const box = boxes ? boxes[0] : null;
       const extras = boxExtrasFn ? safeBoxExtras(node) : null;
-      const ownTransform = nodeOwnTransform(node, rawFirst, rawStyle, box, extras);
+      const ownTransform = nodeOwnTransform(node, rawFirst, rawStyle, box, extras, localChain);
       const transform = ownTransform ? localComposeOf(localChain, ownTransform) : (localChain || null);
       let clip = inheritedClip;
       if (box && box.clipRect) {
@@ -1146,11 +1146,9 @@ export function hitTestDocument(input) {
 
       const effVisibility = resolveVisibilityState(info) || ctx.effVisibility || 'visible';
       const effPointer = resolvePointerState(info) || ctx.effPointer || 'auto';
-      const radii = boxes ? radiiForNode(rawStyle, extras, rawFirst, box) : null;
-
       if (boxes && effVisibility !== 'hidden' && effPointer !== 'none'
-        && pointInBoxes(boxes, transform, radii)
-        && (!inheritedOverflow || clipContainsPoint(inheritedOverflow, x, y))) {
+        && (!inheritedOverflow || clipContainsPoint(inheritedOverflow, x, y))
+        && pointInBoxes(boxes, transform, radiiForNode(rawStyle, extras, rawFirst, box))) {
         consider(node, key, myOrder);
       }
 
@@ -1175,7 +1173,7 @@ export function hitTestDocument(input) {
         }
       }
       const cbOutside = isPositioned ? false : ctx.containingBlockOutside;
-      const childLocalChain = localMatrixForChildren(localChain, ownTransform);
+      const childLocalChain = ownTransform && ownTransform.composesChildren ? localMatrixForChildren(localChain, ownTransform) : localChain;
       const textFrameTransform = ownTransform && !ownTransform.composesChildren ? transform : childLocalChain;
       const childCtx = {
         baseKey: childBaseKey,
@@ -1193,15 +1191,16 @@ export function hitTestDocument(input) {
         parentIsFlexGrid: isFlexGridContainerStyle(rawStyle),
       };
       for (let i = 0; i < children.length; i += 1) {
-        visit(children[i], childCtx, clip, childOverflow, childCbOverflow, childLocalChain);
+        visit(children[i], childCtx, clip, childOverflow, childCbOverflow);
       }
       return;
     }
     if (isTextNode(node)) {
       const ownStyle = safeStyle(node);
-      const info = ownStyle ? infoOf(ownStyle) : null;
+      const info = ownStyle ? readStyleInfo(ownStyle) : null;
       if (info && info.displayNone) return;
-      const { boxes, rawFirst } = readBoxesAndRaw(node);
+      const boxes = readBoxesAndRaw(node);
+      const rawFirst = lastRawFirst;
       const box = boxes ? boxes[0] : null;
       if (!box) return;
       // 文本沿用父元素/祖先 localMatrix 链；仅当文本自带独立样式对象时解析其自身 transform。
@@ -1244,12 +1243,12 @@ export function hitTestDocument(input) {
     parentIsFlexGrid: false,
   };
   if (isElementNode(doc)) {
-    visit(doc, rootCtx, null, null, null, null);
+    visit(doc, rootCtx, null, null, null);
   } else {
     const children = Array.isArray(doc.childNodes) && doc.childNodes.length
       ? doc.childNodes
       : (doc.documentElement ? [doc.documentElement] : []);
-    for (let i = 0; i < children.length; i += 1) visit(children[i], rootCtx, null, null, null, null);
+    for (let i = 0; i < children.length; i += 1) visit(children[i], rootCtx, null, null, null);
   }
 
   if (!state.best) return null;
