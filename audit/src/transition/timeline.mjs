@@ -1,5 +1,6 @@
 import {
   parseEasing,
+  resolveEasing,
   isEasingToken,
   splitTopLevelList,
   splitTopLevelWhitespace,
@@ -910,4 +911,165 @@ function normalizeControllerTiming(spec) {
 
 export function createTransitionController(options) {
   return new TransitionController(options);
+}
+
+/* ------------------------------------------------------------------ */
+/* CSS Animations 1 iteration / direction progress (pure maths).       */
+/*                                                                     */
+/* Transitions above are a single from->to run with no iteration      */
+/* count or direction. Animations add delay + duration * iterations   */
+/* with normal/reverse/alternate/alternate-reverse and fill modes.    */
+/* `sampleAnimationTimeline` mirrors the phase model of the air-style */
+/* sampler (`sampleAnimationProgress`, seconds in/out) but takes      */
+/* milliseconds, returns null instead of throwing on malformed       */
+/* specs, and additionally applies the timing function so callers    */
+/* get the eased progress directly. Omitted easing means linear.     */
+/* ------------------------------------------------------------------ */
+
+export const ANIMATION_DIRECTIONS = Object.freeze([
+  'normal', 'reverse', 'alternate', 'alternate-reverse',
+]);
+export const ANIMATION_FILL_MODES = Object.freeze([
+  'none', 'forwards', 'backwards', 'both',
+]);
+
+const ANIMATION_DIRECTION_SET = new Set(ANIMATION_DIRECTIONS);
+const ANIMATION_FILL_SET = new Set(ANIMATION_FILL_MODES);
+
+/** Direction-adjust a local (per-iteration) progress per CSS Animations 1 §4. */
+export function directedAnimationProgress(localProgress, iterationIndex, direction = 'normal') {
+  switch (direction) {
+    case 'reverse': return 1 - localProgress;
+    case 'alternate': return (iterationIndex % 2 === 1) ? 1 - localProgress : localProgress;
+    case 'alternate-reverse': return (iterationIndex % 2 === 0) ? 1 - localProgress : localProgress;
+    default: return localProgress;
+  }
+}
+
+/**
+ * Sample the iteration/direction/fill timeline of one animation.
+ *
+ * `spec`: `{ durationMs|duration, delayMs|delay, iterations|iterationCount,
+ *            direction, fillMode|fill, easing|timingFunction }` with times in
+ * ms (seconds only if the key ends in `Ms` is absent and value <= typical
+ * second-scale? No: bare `duration`/`delay` numbers are ms here).
+ * `elapsedMs` is virtual time since the animation was scheduled; the active
+ * time is `elapsedMs - delay` (a negative delay therefore starts the
+ * animation part-way through, possibly mid-cycle).
+ *
+ * Boundary rule (CSS Animations 1 §4 / Web Animations "current iteration"):
+ * an active time that is an exact multiple of `durationMs` belongs to the
+ * NEXT iteration at local progress 0 — except at the very end of the active
+ * interval, where it belongs to the END of the last iteration:
+ *   - duration 1000ms, iterations 2, normal: t=1000 -> iteration 1, local 0;
+ *     t=2000 -> phase 'after' with fill, else null.
+ *   - fractional iteration counts (e.g. 2.5) end mid-iteration: the 'after'
+ *     progress is the direction-adjusted 0.5 of iteration 2.
+ *   - zero duration never enters 'active' (forwards/both fill yields the
+ *     directed end of the last iteration only), matching the air-style
+ *     sampler; unbounded `iterations: 'infinite'` never reaches 'after'.
+ *
+ * Before start (active time < 0): `backwards`/`both` fill yields
+ * `{ phase: 'before', iteration: 0, progress: <directed 0 of iteration 0> }`
+ * (so `reverse`/`alternate-reverse` fill with progress 1); otherwise null.
+ *
+ * Returns `{ phase, iteration, localProgress, progress, easedProgress }`
+ * where `progress` is the direction-adjusted local progress in [0, 1] and
+ * `easedProgress` is `easingFn(progress)` (linear when easing is omitted).
+ * Returns null for malformed specs (negative/non-finite duration, non-finite
+ * delay, iteration count that is not positive / `'infinite'`, unknown
+ * direction/fillMode, or an unparseable easing token).
+ */
+export function sampleAnimationTimeline(spec, elapsedMs) {
+  if (!spec || typeof spec !== 'object') return null;
+  if (!Number.isFinite(elapsedMs)) return null;
+
+  const rawDuration = spec.durationMs !== undefined ? spec.durationMs
+    : (spec.duration !== undefined ? spec.duration : 0);
+  const rawDelay = spec.delayMs !== undefined ? spec.delayMs
+    : (spec.delay !== undefined ? spec.delay : 0);
+  let durationMs;
+  let delayMs;
+  try {
+    durationMs = parseTimeMsForAnimation(rawDuration, 'animation-duration');
+    delayMs = parseTimeMsForAnimation(rawDelay, 'animation-delay');
+  } catch {
+    return null;
+  }
+  if (!Number.isFinite(durationMs) || durationMs < 0) return null;
+  if (!Number.isFinite(delayMs)) return null;
+
+  const direction = spec.direction === undefined ? 'normal' : String(spec.direction).toLowerCase();
+  if (!ANIMATION_DIRECTION_SET.has(direction)) return null;
+  const fillMode = (spec.fillMode !== undefined ? spec.fillMode
+    : (spec.fill !== undefined ? spec.fill : 'none'));
+  const fill = String(fillMode).toLowerCase();
+  if (!ANIMATION_FILL_SET.has(fill)) return null;
+
+  const rawIterations = spec.iterations !== undefined ? spec.iterations
+    : (spec.iterationCount !== undefined ? spec.iterationCount : 1);
+  let infinite = false;
+  let iterations = 1;
+  if (typeof rawIterations === 'string' && rawIterations.toLowerCase() === 'infinite') {
+    infinite = true;
+  } else {
+    iterations = Number(rawIterations);
+    if (!Number.isFinite(iterations) || !(iterations > 0)) return null;
+  }
+
+  const easingInput = spec.easing !== undefined ? spec.easing
+    : (spec.timingFunction !== undefined ? spec.timingFunction : undefined);
+  let easingFn;
+  try {
+    easingFn = resolveEasing(easingInput);
+  } catch {
+    return null;
+  }
+
+  const finish = (phase, iteration, localProgress) => {
+    const progress = directedAnimationProgress(localProgress, iteration, direction);
+    return { phase, iteration, localProgress, progress, easedProgress: easingFn(progress) };
+  };
+
+  const localMs = elapsedMs - delayMs;
+  if (localMs < 0) {
+    if (fill === 'backwards' || fill === 'both') return finish('before', 0, 0);
+    return null;
+  }
+
+  const totalMs = infinite ? Infinity : durationMs * iterations;
+  if (!(durationMs > 0)) {
+    // Zero-duration: never active; forwards fill pins the directed end.
+    if (fill === 'forwards' || fill === 'both') {
+      const lastIteration = infinite ? 0 : Math.max(0, Math.ceil(iterations) - 1);
+      const frac = infinite ? 1 : (iterations - Math.floor(iterations) || 1);
+      return finish('after', lastIteration, frac);
+    }
+    return null;
+  }
+
+  if (localMs >= totalMs) {
+    if (fill === 'forwards' || fill === 'both') {
+      const lastIteration = Math.ceil(iterations) - 1;
+      const frac = iterations - Math.floor(iterations);
+      return finish('after', lastIteration, frac === 0 ? 1 : frac);
+    }
+    return null;
+  }
+
+  // Active: exact multiples roll into the next iteration at local 0.
+  const iteration = Math.floor(localMs / durationMs);
+  const localProgress = (localMs - iteration * durationMs) / durationMs;
+  return finish('active', iteration, localProgress);
+}
+
+function parseTimeMsForAnimation(value, label) {
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) throw new RangeError(`${label} must be finite, got ${value}`);
+    return value;
+  }
+  if (typeof value === 'string') {
+    return parseCssTimeToMs(value, { allowNegative: label === 'animation-delay', label });
+  }
+  throw new TypeError(`${label} must be a number (ms) or CSS time string, got ${typeof value}`);
 }
