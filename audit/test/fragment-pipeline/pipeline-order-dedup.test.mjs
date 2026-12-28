@@ -399,6 +399,150 @@ test('ERROR-7: describe-stage failure on an already-pinned host stays a pinned w
   assertHostLedger(pipe, 'h', 'ERROR-7 after recovery');
 });
 
+test('ERROR-8: hostile classify/getter reads (classifyArgs, fragmentSlotName, onClassified) never strand totalWrites', () => {
+  const mkHostile = (field) => {
+    const o = {};
+    Object.defineProperty(o, field, { get() { throw new Error(`${field}-boom`); } });
+    return o;
+  };
+  for (const field of ['classifyArgs', 'fragmentSlotName']) {
+    for (const coalesce of [false, true]) {
+      const dom = createTestDom();
+      const pipe = createFragmentPipeline({ domAdapter: dom });
+      const root = registerSimple(pipe, dom, 'h', '<div>a</div>');
+      const opts = mkHostile(field);
+      if (coalesce) opts.coalesce = true;
+      let d;
+      assert.doesNotThrow(() => { d = pipe.writeHtml('h', '<div>b</div>', opts); }, `${field} coalesce=${coalesce} must not throw`);
+      if (coalesce) {
+        // Coalesced writes are pending (unaccounted) until flush by design;
+        // the hostile classify read must not strand the flush either.
+        pipe.flush('h');
+        assert.equal(pipe.commitQueue.hasPending('h'), false);
+      }
+      const st = assertHostLedger(pipe, 'h', `ERROR-8 ${field} coalesce=${coalesce}`);
+      assert.equal(st.totalWrites, 1);
+      assert.equal(st.executionBucketSum + st.coalescedSuppressedCount, 1);
+      assertDomMatchesHtml(dom, root, '<div>b</div>');
+      pipe.writeHtml('h', '<div>c</div>', { coalesce: false });
+      assertDomMatchesHtml(dom, root, '<div>c</div>');
+      assertHostLedger(pipe, 'h', `ERROR-8 ${field} coalesce=${coalesce} recovery`);
+    }
+  }
+  // onClassified hostile getter: patch already applied; must not throw / strand
+  {
+    const dom = createTestDom();
+    const pipe = createFragmentPipeline({ domAdapter: dom });
+    const root = registerSimple(pipe, dom, 'h', '<div>a</div>');
+    const hostile = mkHostile('onClassified');
+    let d;
+    assert.doesNotThrow(() => { d = pipe.writeHtml('h', '<div>b</div>', hostile); });
+    assert.equal(d.route, 'slot-l2-text');
+    assertHostLedger(pipe, 'h', 'ERROR-8 onClassified');
+    assertDomMatchesHtml(dom, root, '<div>b</div>');
+    pipe.writeHtml('h', '<div>c</div>');
+    assertHostLedger(pipe, 'h', 'ERROR-8 onClassified recovery');
+  }
+});
+
+test('ERROR-9: hostile runKernelStep/onLayoutDelta on fast-path and patch-slots do not double-account', () => {
+  for (const field of ['runKernelStep', 'onLayoutDelta']) {
+    // fast-path textOnly-l2
+    {
+      const dom = createTestDom();
+      const pipe = createFragmentPipeline({ domAdapter: dom });
+      const root = dom.createElement('div');
+      pipe.registerFragmentHost('h', { rootNode: root, htmlInitial: 'a' });
+      const hostile = {};
+      Object.defineProperty(hostile, field, { get() { throw new Error(`${field}-boom`); } });
+      let d;
+      assert.doesNotThrow(() => { d = pipe.writeHtml('h', 'b', hostile); }, `${field} fast-path must not throw`);
+      assert.equal(d.route, 'textOnly-l2');
+      const st = assertHostLedger(pipe, 'h', `ERROR-9 ${field} fast-path`);
+      assert.equal(st.totalWrites, 1);
+      assert.equal(st.coalescedSuppressedCount, 0, `${field} fast-path: no suppressed double-count`);
+      assert.equal(dom.getText(root), 'b');
+      pipe.writeHtml('h', 'c');
+      assertHostLedger(pipe, 'h', `ERROR-9 ${field} fast-path recovery`);
+    }
+    // patch-slots slot-l2-text
+    {
+      const dom = createTestDom();
+      const pipe = createFragmentPipeline({ domAdapter: dom });
+      const root = registerSimple(pipe, dom, 'h', '<div>a</div>');
+      const hostile = {};
+      Object.defineProperty(hostile, field, { get() { throw new Error(`${field}-boom`); } });
+      let d;
+      assert.doesNotThrow(() => { d = pipe.writeHtml('h', '<div>b</div>', hostile); }, `${field} patch-slots must not throw`);
+      assert.equal(d.route, 'slot-l2-text');
+      const st = assertHostLedger(pipe, 'h', `ERROR-9 ${field} patch-slots`);
+      assert.equal(st.totalWrites, 1);
+      assert.equal(st.coalescedSuppressedCount, 0, `${field} patch-slots: no suppressed double-count`);
+      assertDomMatchesHtml(dom, root, '<div>b</div>');
+      pipe.writeHtml('h', '<div>c</div>');
+      assertHostLedger(pipe, 'h', `ERROR-9 ${field} patch-slots recovery`);
+    }
+    // patch-slots via forced L3 degrade after setText failure + hostile getter (reviewer probe shape)
+    {
+      const dom = createDomAdapter();
+      let failSetText = true;
+      const origSetText = dom.setText.bind(dom);
+      dom.setText = (node, value, opts) => {
+        if (failSetText) throw new Error('setText-boom');
+        return origSetText(node, value, opts);
+      };
+      const pipe = createFragmentPipeline({ domAdapter: dom });
+      const root = registerSimple(pipe, dom, 'h', '<div>a</div>');
+      const hostile = {};
+      Object.defineProperty(hostile, field, { get() { throw new Error(`${field}-boom`); } });
+      let d;
+      assert.doesNotThrow(() => { d = pipe.writeHtml('h', '<div>b</div>', hostile); }, `${field} degrade must not throw`);
+      assert.equal(d.route, 'l3');
+      const st = assertHostLedger(pipe, 'h', `ERROR-9 ${field} degrade`);
+      assert.equal(st.totalWrites, 1);
+      assert.equal(st.executionBucketSum + st.coalescedSuppressedCount, 1);
+      assertDomMatchesHtml(dom, root, '<div>b</div>');
+      failSetText = false;
+      pipe.writeHtml('h', '<div>c</div>');
+      assertHostLedger(pipe, 'h', `ERROR-9 ${field} degrade recovery`);
+    }
+  }
+});
+
+test('ERROR-10: hostile getters on emptyClear and coalesced-flush paths keep ledger balanced', () => {
+  for (const field of ['runKernelStep', 'onLayoutDelta']) {
+    const dom = createTestDom();
+    const pipe = createFragmentPipeline({ domAdapter: dom });
+    const root = registerSimple(pipe, dom, 'h', '<div>a</div>');
+    const hostile = {};
+    Object.defineProperty(hostile, field, { get() { throw new Error(`${field}-boom`); } });
+    let d;
+    assert.doesNotThrow(() => { d = pipe.writeHtml('h', '', hostile); }, `${field} emptyClear must not throw`);
+    assert.equal(d.route, 'emptyClear');
+    const st = assertHostLedger(pipe, 'h', `ERROR-10 ${field} emptyClear`);
+    assert.equal(st.coalescedSuppressedCount, 0);
+    assertDomMatchesHtml(dom, root, '');
+    pipe.writeHtml('h', '<div>c</div>');
+    assertHostLedger(pipe, 'h', `ERROR-10 ${field} emptyClear recovery`);
+  }
+  // coalesced flush with classifyArgs hostile snapshot: spread at enqueue copies the getter?
+  // host._pendingWriteOptions = {...wOpts} copies enumerable own getters by value (throws at enqueue would
+  // be caught as classify/options degrade); either way ledger must balance and flush must not throw.
+  {
+    const dom = createTestDom();
+    const pipe = createFragmentPipeline({ domAdapter: dom });
+    const root = registerSimple(pipe, dom, 'h', '<div>a</div>');
+    const hostile = { coalesce: true };
+    Object.defineProperty(hostile, 'fragmentSlotName', { get() { throw new Error('fragmentSlotName-boom'); } });
+    assert.doesNotThrow(() => { pipe.writeHtml('h', '<div>b</div>', hostile); });
+    assert.doesNotThrow(() => { pipe.flush('h'); });
+    assertHostLedger(pipe, 'h', 'ERROR-10 coalesced flush hostile');
+    pipe.writeHtml('h', '<div>c</div>');
+    assertHostLedger(pipe, 'h', 'ERROR-10 coalesced flush recovery');
+    assertDomMatchesHtml(dom, root, '<div>c</div>');
+  }
+});
+
 test('DUP-2: duplicate slot identity in one host spec resolves to one slot patched exactly once', () => {
   const dom = createDomAdapter();
   const pipe = createFragmentPipeline({ domAdapter: dom });
