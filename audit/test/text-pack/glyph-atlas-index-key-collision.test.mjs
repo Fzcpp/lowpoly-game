@@ -134,6 +134,43 @@ test('M1321: many insert/lookup stays exact across the font x size x subkey grid
   assert.equal(table.lookup(1, 65, 48, ''), null);
 });
 
+test('M1321: same glyphKey+font at two buckets/subkeys keeps both records reachable by glyphKey spelling', () => {
+  const table = new GlyphAtlasTable({ capacity: 64 });
+  const small = table.register({ fontKeyId: 7, codePoint: 65, glyphKey: 'g1', sizeBucketPx: 32, subkey: '', u0: 0.1 }).record;
+  const large = table.register({ fontKeyId: 7, codePoint: 65, glyphKey: 'g1', sizeBucketPx: 64, subkey: '', u0: 0.2 }).record;
+  assert.notEqual(large, small);
+  assert.equal(table.lookup(7, 'g1', 32), small, 'earlier bucket must survive a later same-glyphKey registration');
+  assert.equal(table.lookup(7, 'g1', 64), large);
+  assert.equal(table.lookup(7, 65, 32), small);
+  assert.equal(table.lookup(7, 65, 64), large);
+
+  const bold = table.register({ fontKeyId: 7, codePoint: 65, glyphKey: 'g1', sizeBucketPx: 32, subkey: 'bold', u0: 0.3 }).record;
+  assert.notEqual(bold, small);
+  assert.equal(table.lookup(7, 'g1', 32), small, 'plain glyphKey lookup must not be overwritten by the bold record');
+  assert.equal(table.lookup(7, 'g1', 32, 'bold'), bold);
+  assert.equal(table.lookup(7, 'g1', 64), large, 'plain 64 bucket must survive the bold registration');
+  assert.equal(table.lookup(7, 'g1', 64, 'bold'), null, 'unregistered bucket+subkey combo must miss');
+});
+
+test('M1321: advance and kerning maps fold numeric/string/bigint font spellings', () => {
+  const table = new GlyphAtlasTable({ capacity: 64 });
+  assert.equal(table.registerAdvance(7n, 66, 9), true);
+  assert.equal(table.getAdvance(7, 66), 9);
+  assert.equal(table.getAdvance('7', 66), 9);
+  assert.equal(table.getAdvance(7n, 66), 9);
+  assert.equal(table.registerAdvance('7', 67, 10), true);
+  assert.equal(table.getAdvance(7n, 67), 10);
+  assert.equal(table.getAdvance(8, 66), undefined, 'distinct font must not see the advance');
+
+  assert.equal(table.setKerning(7n, 65, 66, -2), true);
+  assert.equal(table.getKerning(7, 65, 66), -2);
+  assert.equal(table.getKerning('7', 65, 66), -2);
+  assert.equal(table.getKerning(7n, 65, 66), -2);
+  table.registerKerning('7', 66, 67, -3);
+  assert.equal(table.getKerning(7n, 66, 67), -3);
+  assert.equal(table.getKerning(8, 65, 66), 0, 'distinct font must not see the kern pair');
+});
+
 test('M1321: clear empties every index and a re-register starts from index 0', () => {
   const table = new GlyphAtlasTable({ capacity: 64 });
   const plain = table.register({ fontKeyId: 7, codePoint: 65, sizeBucketPx: 32, subkey: 'bold', glyphKey: 'g1', u0: 0.1 }).record;
