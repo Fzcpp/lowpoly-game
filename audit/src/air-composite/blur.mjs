@@ -703,6 +703,105 @@ export function computeBackdropComposite({
   ];
 }
 
+function strictRgbaChannels(rgba, label) {
+  if ((!Array.isArray(rgba) && !ArrayBuffer.isView(rgba)) || rgba.length < 4) {
+    throw new TypeError(`${label}: expected RGBA array-like with 4 entries`);
+  }
+  const out = [0, 0, 0, 0];
+  for (let i = 0; i < 4; i += 1) {
+    const n = strictFiniteNumber(rgba[i]);
+    if (!Number.isFinite(n)) {
+      throw new RangeError(`${label}: channel ${i} must be finite, got ${String(rgba[i])}`);
+    }
+    out[i] = clamp01(n);
+  }
+  return out;
+}
+
+/**
+ * Premultiplied-alpha reference for the backdrop blur chain (M1263).
+ *
+ * The backdrop snapshot copied from the live target holds STRAIGHT
+ * (unpremultiplied) RGBA: transparent texels are (0,0,0,0) while translucent
+ * texels keep full-brightness RGB. Blurring raw straight RGBA without alpha
+ * weighting mixes transparent black into the RGB of brighter neighbours (and
+ * leaves blurred rgb unscaled by alpha while BACKDROP_COMPOSITE_FRAGMENT
+ * consumes its bg as premultiplied), so the chain converts each snapshot texel
+ * to premultiplied RGBA ONCE at the copy-pass boundary — `vec4(c.rgb * c.a,
+ * c.a)` per texel before the copy pass's bilinear weights in COPY_FRAGMENT
+ * (`u_premultiply = 1`, manual 4-tap texelFetch so hardware LINEAR never mixes
+ * straight RGB ahead of the alpha multiply), mirrored by `premultiplyRgba` /
+ * `blurPremultipliedSample`. Every weighted blur sum is then linear in
+ * premultiplied space (rgb and alpha scale together, transparent texels
+ * contribute zero to both), and the composite consumes the blurred sample as
+ * premultiplied. When blur(0) skips the copy pass, BACKDROP_COMPOSITE_FRAGMENT
+ * converts the raw straight sample once instead (`u_premultiplyBg = 1`).
+ *
+ * `premultiplyRgba` / `unpremultiplyRgba` clamp channels to [0,1] and fail
+ * closed (TypeError on shape, RangeError on non-finite) like the composite
+ * reference above. `blurPremultipliedSample(taps, { premultiplied })` models
+ * one weighted blur sum: each tap is `{ rgba, weight }` with a finite
+ * non-negative weight; weights are normalized by their sum, straight inputs
+ * (default) are premultiplied per tap before weighting, premultiplied inputs
+ * (`{ premultiplied: true }`, the linear blur passes) are summed as-is, and the
+ * result is premultiplied RGBA clamped to [0,1]. Empty taps or zero total
+ * weight return transparent [0,0,0,0].
+ */
+export function premultiplyRgba(rgba) {
+  const [r, g, b, a] = strictRgbaChannels(rgba, 'premultiplyRgba');
+  return [r * a, g * a, b * a, a];
+}
+
+export function unpremultiplyRgba(rgba) {
+  const [r, g, b, a] = strictRgbaChannels(rgba, 'unpremultiplyRgba');
+  if (a <= 0) return [0, 0, 0, 0];
+  return [clamp01(r / a), clamp01(g / a), clamp01(b / a), a];
+}
+
+export function blurPremultipliedSample(taps, options = {}) {
+  if (!Array.isArray(taps)) {
+    throw new TypeError('blurPremultipliedSample: taps must be an array of { rgba, weight }');
+  }
+  const premultipliedInput = Boolean(options && options.premultiplied === true);
+  let totalWeight = 0;
+  const parsed = new Array(taps.length);
+  for (let i = 0; i < taps.length; i += 1) {
+    const tap = taps[i];
+    if (!tap || typeof tap !== 'object') {
+      throw new TypeError(`blurPremultipliedSample: tap ${i} must be an object { rgba, weight }`);
+    }
+    const weight = strictFiniteNumber(tap.weight);
+    if (!Number.isFinite(weight) || weight < 0) {
+      throw new RangeError(`blurPremultipliedSample: tap ${i} weight must be a non-negative finite number, got ${String(tap.weight)}`);
+    }
+    const channels = strictRgbaChannels(tap.rgba, `blurPremultipliedSample tap ${i}`);
+    totalWeight += weight;
+    parsed[i] = { channels, weight };
+  }
+  if (!(totalWeight > 0)) return [0, 0, 0, 0];
+  let r = 0;
+  let g = 0;
+  let b = 0;
+  let a = 0;
+  for (let i = 0; i < parsed.length; i += 1) {
+    const { channels, weight } = parsed[i];
+    const w = weight / totalWeight;
+    if (w === 0) continue;
+    const alpha = channels[3];
+    if (premultipliedInput) {
+      r += channels[0] * w;
+      g += channels[1] * w;
+      b += channels[2] * w;
+    } else {
+      r += channels[0] * alpha * w;
+      g += channels[1] * alpha * w;
+      b += channels[2] * alpha * w;
+    }
+    a += alpha * w;
+  }
+  return [clamp01(r), clamp01(g), clamp01(b), clamp01(a)];
+}
+
 /**
  * Backdrop pass plan. All rects are page pixels with top-left origin.
  * `uvClamp` / `kClamp` are page-normalized top-left UV of the element border box.
@@ -898,14 +997,48 @@ void main() {
 }
 `;
 
+// M1263 premultiplied-alpha boundary: the backdrop snapshot holds STRAIGHT
+// RGBA (transparent texels are (0,0,0,0), translucent texels keep full RGB).
+// runBackdropPass uploads u_premultiply = 1 on its copy pass. That branch
+// premultiplies EVERY texel BEFORE bilinear weighting (`vec4(c.rgb * c.a, c.a)`,
+// mirrored by `premultiplyRgba` / `blurPremultipliedSample` in JS) using a
+// manual 4-tap texelFetch filter: hardware LINEAR filtering of straight
+// texels would blend transparent black into rgb ahead of the alpha multiply
+// and leave a dark halo at the half-res block edges. The gaussian /
+// dual-kawase passes then weight premultiplied samples linearly so rgb and
+// alpha stay scaled together, and BACKDROP_COMPOSITE_FRAGMENT consumes the
+// blurred result as premultiplied. Non-backdrop callers of the copy program
+// leave u_premultiply at its GL default 0 and keep the verbatim filtered copy.
 const COPY_FRAGMENT = `#version 300 es
 precision highp float;
 in vec2 v_uv;
 uniform sampler2D u_texture;
 uniform vec4 u_uvRect;
+uniform int u_premultiply;
 out vec4 outColor;
+vec4 premultiplyAlpha(vec4 c) {
+  return vec4(c.rgb * c.a, c.a);
+}
+vec4 fetchPremultiplied(ivec2 p, ivec2 hi) {
+  ivec2 q = ivec2(min(max(p.x, 0), hi.x), min(max(p.y, 0), hi.y));
+  return premultiplyAlpha(texelFetch(u_texture, q, 0));
+}
 void main() {
   vec2 uv = u_uvRect.xy + v_uv * (u_uvRect.zw - u_uvRect.xy);
+  if (u_premultiply == 1) {
+    ivec2 size = textureSize(u_texture, 0);
+    ivec2 hi = size - ivec2(1);
+    vec2 texel = uv * vec2(size) - 0.5;
+    vec2 base = floor(texel);
+    vec2 f = texel - base;
+    ivec2 p = ivec2(base);
+    vec4 c00 = fetchPremultiplied(p, hi);
+    vec4 c10 = fetchPremultiplied(p + ivec2(1, 0), hi);
+    vec4 c01 = fetchPremultiplied(p + ivec2(0, 1), hi);
+    vec4 c11 = fetchPremultiplied(p + ivec2(1, 1), hi);
+    outColor = mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
+    return;
+  }
   outColor = texture(u_texture, uv);
 }
 `;
@@ -926,6 +1059,9 @@ vec2 mapWindowUv(vec2 windowUv) {
   return u_uvRect.xy + clamped * (u_uvRect.zw - u_uvRect.xy);
 }
 void main() {
+  // M1263: samples are already premultiplied RGBA (the copy pass converts the
+  // straight snapshot once). The linear weighted sum keeps premultiplied rgb
+  // and alpha scaled together; rgb must not be multiplied by alpha again.
   vec4 sum = texture(u_texture, mapWindowUv(v_uv)) * u_weights[u_radius];
   for (int i = 1; i <= 64; i++) {
     if (i > u_radius) break;
@@ -951,6 +1087,8 @@ vec2 mapWindowUv(vec2 windowUv) {
   return u_uvRect.xy + clamped * (u_uvRect.zw - u_uvRect.xy);
 }
 void main() {
+  // M1263: premultiplied RGBA in, premultiplied RGBA out (linear weights, no
+  // second rgb * alpha multiply).
   vec2 halfStep = u_texelSize * (u_offset + 0.5);
   vec4 sum = texture(u_texture, mapWindowUv(v_uv)) * 4.0;
   sum += texture(u_texture, mapWindowUv(v_uv - halfStep));
@@ -977,6 +1115,8 @@ vec2 mapWindowUv(vec2 windowUv) {
 void main() {
   // Symmetric 12-weight 8-tap kernel (sum = 12, centroid = (0, 0)):
   // (-2,0):1, (-1,-1):2, (0,-2):1, (1,-1):2, (2,0):1, (1,1):2, (0,2):1, (-1,1):2.
+  // M1263: premultiplied RGBA in, premultiplied RGBA out (linear weights, no
+  // second rgb * alpha multiply).
   vec2 stepUv = u_texelSize * (u_offset + 0.5);
   vec4 sum = texture(u_texture, mapWindowUv(v_uv + vec2(-2.0 * stepUv.x, 0.0)));
   sum += texture(u_texture, mapWindowUv(v_uv + vec2(-stepUv.x, -stepUv.y))) * 2.0;
@@ -1001,6 +1141,12 @@ uniform vec4 u_window;
 uniform vec4 u_radius;
 uniform vec4 u_tintColor;
 uniform float u_opacity;
+// M1263 premultiplied-alpha contract: bg is premultiplied RGBA. The blur
+// chain's copy pass converts the straight snapshot once (u_premultiply), so
+// u_premultiplyBg stays 0; when blur(0) skips the copy pass the composite
+// samples the raw straight snapshot and u_premultiplyBg = 1 premultiplies it
+// here once before the premultiplied tint mix.
+uniform int u_premultiplyBg;
 // M769 clip-mask uniforms. u_maskType: 0 = rounded-rect (plain radii),
 // 1 = polygon, 2 = inset (rounded), 3 = circle, 4 = ellipse. All geometry is
 // in page pixels (top-left origin), matching u_rect/u_window.
@@ -1126,6 +1272,7 @@ void main() {
   vec2 windowUv = vec2((frag.x - u_window.x) / u_window.z, 1.0 - (frag.y - u_window.y) / u_window.w);
   vec2 uv = u_uvRect.xy + clamp(windowUv, 0.0, 1.0) * (u_uvRect.zw - u_uvRect.xy);
   vec4 bg = texture(u_texture, uv);
+  if (u_premultiplyBg == 1) bg = vec4(bg.rgb * bg.a, bg.a);
   float t = u_tintColor.a;
   vec3 srcPremultRgb = u_tintColor.rgb * t + bg.rgb * (1.0 - t);
   float srcA = t + bg.a * (1.0 - t);
@@ -1668,6 +1815,14 @@ function drawQuad(gl, state, count = 4) {
  *   via `targetViewport` / saved viewport, with optional `targetOriginX`/`targetOriginY`).
  *   The default framebuffer composites over the full saved viewport with page-coordinate
  *   `u_quadRect = [0, 0, viewport.width, viewport.height]`.
+ * - Premultiplied-alpha contract (M1263): the snapshot / `sourceTexture` holds straight
+ *   (unpremultiplied) RGBA. When the blur chain runs, its `copy` pass uploads `u_premultiply = 1`
+ *   (COPY_FRAGMENT converts each texel once with `vec4(c.rgb * c.a, c.a)`) so the gaussian /
+ *   dual-kawase weighted sums operate on premultiplied samples and the composite consumes
+ *   premultiplied bg (`u_premultiplyBg = 0`). With `blurPx = 0` no copy pass runs, so the
+ *   composite samples the raw straight snapshot and uploads `u_premultiplyBg = 1` to premultiply
+ *   it once before the tint mix. `result.premultipliedAlpha` is always true, and
+ *   `result.bgPremultipliedByComposite` reports which branch converted the snapshot.
  */
 export function runBackdropPass(options = {}) {
   const {
@@ -1749,6 +1904,8 @@ export function runBackdropPass(options = {}) {
     liveCanvas: !sourceTexture,
     snapshotFlushed: false,
     snapshotSource: sourceTexture ? 'sourceTexture' : 'live-canvas',
+    premultipliedAlpha: true,
+    bgPremultipliedByComposite: false,
   };
 
   if (plan.empty) {
@@ -1820,6 +1977,9 @@ export function runBackdropPass(options = {}) {
         setUniform2f(gl, programs, programKey, 'u_texelSize', uniforms.texelSize[0], uniforms.texelSize[1]);
       }
       if (uniforms.offset !== undefined) setUniform1f(gl, programs, programKey, 'u_offset', uniforms.offset);
+      if (uniforms.premultiply !== undefined) {
+        setUniform1i(gl, programs, programKey, 'u_premultiply', uniforms.premultiply);
+      }
       if (uniforms.weights) {
         setUniform1fv(gl, programs, programKey, 'u_weights', uniforms.weights);
         setUniform1i(gl, programs, programKey, 'u_radius', uniforms.radius);
@@ -1958,12 +2118,15 @@ export function runBackdropPass(options = {}) {
       };
     }
 
+    let chainPremultiplied = false;
     for (const step of plan.passes) {
       const dst = acquireTracked(step.width, step.height);
       let programKey;
       const uniforms = { uvRect: working.uvRect.slice() };
       if (step.kind === 'copy') {
         programKey = 'copy';
+        // M1263: convert the straight snapshot / sourceTexture to premultiplied RGBA once.
+        uniforms.premultiply = 1;
       } else if (step.kind === 'gaussianH' || step.kind === 'gaussianV') {
         const sigma = plan.blurPx / 2;
         const radiusCap = Math.min(MAX_GAUSSIAN_KERNEL_RADIUS, Math.ceil(sigma * 3));
@@ -1982,6 +2145,7 @@ export function runBackdropPass(options = {}) {
         uniforms.offset = step.offset;
       }
       drawPassTo(programKey, dst, step.width, step.height, working.texture, uniforms);
+      if (step.kind === 'copy') chainPremultiplied = true;
       result.passCount += 1;
       result.passes.push({
         kind: step.kind,
@@ -2078,6 +2242,10 @@ export function runBackdropPass(options = {}) {
     setUniform4f(gl, programs, 'composite', 'u_radius', plan.radii);
     setUniform4f(gl, programs, 'composite', 'u_tintColor', result.tintColor);
     setUniform1f(gl, programs, 'composite', 'u_opacity', opacity);
+    // M1263: blurred chain output is premultiplied; blur(0) skips the copy pass
+    // so the composite converts the raw straight snapshot once instead.
+    result.bgPremultipliedByComposite = !chainPremultiplied;
+    setUniform1i(gl, programs, 'composite', 'u_premultiplyBg', chainPremultiplied ? 0 : 1);
     // M769 clip-mask uniforms (rounded-rect default: type 0 + zeroed data keeps
     // the pre-existing composite behavior byte-identical). Polygon points are
     // uploaded as a flat Float32Array of [x0, y0, x1, y1, ...] page coords.
