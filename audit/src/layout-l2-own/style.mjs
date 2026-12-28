@@ -7,7 +7,9 @@ const LAYOUT_SHORTHAND_KEYS = new Set([
   'margin', 'marginBlock', 'marginInline',
   'flex', 'flexFlow',
   'borderWidth', 'border', 'borderTop', 'borderRight', 'borderBottom', 'borderLeft',
-  'inset',
+  'borderBlock', 'borderInline',
+  'borderBlockStart', 'borderBlockEnd', 'borderInlineStart', 'borderInlineEnd',
+  'inset', 'insetBlock', 'insetInline',
 ]);
 
 const LENGTH_KEYS = new Set([
@@ -54,8 +56,8 @@ function safeErrorText(value) {
   }
 }
 
-function failStyle(code, message) {
-  throw new Lk2EncodeError(message, code);
+function failStyle(code, message, path) {
+  throw new Lk2EncodeError(message, code, path);
 }
 
 function guardedStyleRead(source, key, label) {
@@ -67,28 +69,35 @@ function guardedStyleRead(source, key, label) {
   }
 }
 
-function resolveRootPx(options, fallback = 16) {
-  if (options === null || options === undefined) return fallback;
-  if (typeof options !== 'object') return fallback;
-  let rootPx;
-  try {
-    rootPx = options.rootPx;
-  } catch (error) {
-    failStyle('INVALID_TYPE', `style options: rootPx could not be read: ${safeErrorText(error?.message ?? error)}`);
+function assertRootPxNumber(rootPx, label, path) {
+  if (typeof rootPx !== 'number') {
+    failStyle('INVALID_TYPE', `${label}: expected number, got ${typeof rootPx}`, path);
   }
-  if (rootPx === undefined || rootPx === null) return fallback;
-  if (typeof rootPx !== 'number' || !Number.isFinite(rootPx) || rootPx <= 0) {
-    failStyle('OUT_OF_RANGE', `style options.rootPx: expected positive finite number, got ${typeof rootPx === 'number' ? String(rootPx) : typeof rootPx}`);
+  if (!Number.isFinite(rootPx) || rootPx <= 0) {
+    failStyle('OUT_OF_RANGE', `${label}: expected positive finite number, got ${String(rootPx)}`, path);
   }
   return rootPx;
 }
 
+function resolveRootPx(options, fallback = 16) {
+  if (options === null || options === undefined) return fallback;
+  if (typeof options !== 'object' || Array.isArray(options) || !isPlainObject(options)) {
+    failStyle('INVALID_TYPE', `style options: expected plain object, got ${styleValueTypeName(options)}`, 'options');
+  }
+  let rootPx;
+  try {
+    rootPx = options.rootPx;
+  } catch (error) {
+    if (error instanceof Lk2EncodeError) throw error;
+    failStyle('INVALID_TYPE', `style options: rootPx could not be read: ${safeErrorText(error?.message ?? error)}`, 'options.rootPx');
+  }
+  if (rootPx === undefined || rootPx === null) return fallback;
+  return assertRootPxNumber(rootPx, 'style options.rootPx', 'options.rootPx');
+}
+
 function resolveRootPxValue(rootPx) {
   if (rootPx === undefined || rootPx === null) return 16;
-  if (typeof rootPx !== 'number' || !Number.isFinite(rootPx) || rootPx <= 0) {
-    failStyle('OUT_OF_RANGE', `rootPx: expected positive finite number, got ${typeof rootPx === 'number' ? String(rootPx) : typeof rootPx}`);
-  }
-  return rootPx;
+  return assertRootPxNumber(rootPx, 'rootPx', 'rootPx');
 }
 
 function styleValueTypeName(value) {
@@ -139,6 +148,16 @@ function splitCssTokens(value) {
   return out;
 }
 
+/**
+ * Format one style value.
+ *
+ * Numeric values gain a `px` suffix only for length-like keys (LENGTH_KEYS
+ * and other known STYLE_FIELD_KEYS); unitless keys (UNITLESS_NUMBER_KEYS,
+ * lineHeight below 4, fontWeight/grid lines) and unknown keys stay bare.
+ * Unknown keys are dropped by normalizeStyle anyway, so bare digits match
+ * the public contract: callers must not expect `px` for keys the kernel
+ * does not know. Relative `rem` strings resolve through the optional rootPx.
+ */
 export function formatStyleValue(key, value, rootPx = 16) {
   if (value === null) return null;
   if (value === undefined || value === '') return undefined;
@@ -228,7 +247,7 @@ function expandFlexShorthand(rawVal, rootPx, expanded) {
   if (isNumToken(parts[1])) {
     expanded.flexShrink = String(Number(parts[1]) === 0 ? 0 : Number(parts[1]));
     expanded.flexBasis = parts.length >= 3 ? formatBasisValue(parts[2], rootPx) : '0%';
-  } else if (parts.length === 2 && !FLEX_KEYWORDS.has(parts[1].toLowerCase())) {
+  } else if (parts.length === 2 && (parts[1].toLowerCase() === 'auto' || !FLEX_KEYWORDS.has(parts[1].toLowerCase()))) {
     expanded.flexShrink = '1';
     expanded.flexBasis = formatBasisValue(parts[1], rootPx);
   } else {

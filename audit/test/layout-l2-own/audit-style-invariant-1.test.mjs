@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import {
   expandStyleShorthands,
   formatStyleValue,
+  isLayoutStyleProp,
   mergeOwnKernelStyle,
   normalizeCssPropName,
   normalizeOwnKernelStyle,
@@ -11,11 +12,12 @@ import {
   textBundleContentKeyOf,
 } from '../../src/layout-l2-own/style.mjs';
 
-function assertStyleError(fn, code, label) {
+function assertStyleError(fn, code, label, path) {
   assert.throws(fn, (err) => {
     assert.equal(err.name, 'Lk2EncodeError', `${label}: error name`);
     assert.equal(err.code, code, `${label}: error code`);
     assert.ok(typeof err.message === 'string' && err.message.length > 0, `${label}: error message`);
+    if (path !== undefined) assert.equal(err.path, path, `${label}: error path`);
     return true;
   }, `${label}: must throw`);
 }
@@ -39,6 +41,9 @@ test('M1205 invariant: numeric unitless style values never gain a px suffix (fon
   // Controls: length keys still gain px and string unitless values pass through.
   assert.equal(formatStyleValue('fontSize', 14), '14px', 'length number control still gains px');
   assert.equal(formatStyleValue('fontWeight', '700'), '700', 'string fontWeight control unchanged');
+  // Documented unknown-key rule: bare digits (unknown keys are dropped by
+  // normalizeStyle, so no px is promised for keys outside the field set).
+  assert.equal(formatStyleValue('someUnknownKey', 5), '5', 'unknown-key numbers stay bare (documented on formatStyleValue)');
 });
 
 test('M1205 invariant: paddingBlock/marginBlock expand only the block axis (pair, not four-sided box)', () => {
@@ -194,10 +199,21 @@ test('M1205 invariant: invalid flex shorthand grow/shrink tokens reject instead 
     'INVALID_STYLE_VALUE',
     'comma flex-grow token',
   );
+  assertStyleError(
+    () => normalizeOwnKernelStyle({ flex: '1 none' }),
+    'INVALID_STYLE_VALUE',
+    'flex none as two-token basis',
+  );
+  assertStyleError(
+    () => normalizeOwnKernelStyle({ flex: '1 initial' }),
+    'INVALID_STYLE_VALUE',
+    'flex initial as two-token basis',
+  );
   // Valid controls from the CSS flex grammar keep working.
   assert.deepEqual(normalizeOwnKernelStyle({ flex: 'none' }), { flexBasis: 'auto', flexGrow: '0', flexShrink: '0' }, 'flex none control');
   assert.deepEqual(normalizeOwnKernelStyle({ flex: '1' }), { flexBasis: '0%', flexGrow: '1', flexShrink: '1' }, 'flex <number> control');
   assert.deepEqual(normalizeOwnKernelStyle({ flex: '1 100px' }), { flexBasis: '100px', flexGrow: '1', flexShrink: '1' }, 'flex <grow> <basis> control');
+  assert.deepEqual(normalizeOwnKernelStyle({ flex: '1 auto' }), { flexBasis: 'auto', flexGrow: '1', flexShrink: '1' }, 'flex <grow> <basis:auto> control');
   assert.deepEqual(normalizeOwnKernelStyle({ flex: '1 2 150px' }), { flexBasis: '150px', flexGrow: '1', flexShrink: '2' }, 'flex three-token control');
 });
 
@@ -236,6 +252,37 @@ test('M1205 invariant: rootPx resolution tolerates null options/rootPx and rejec
     () => normalizeOwnKernelStyle({ width: '1rem' }, styleWithThrowingGetter('rootPx')),
     'INVALID_TYPE',
     'throwing rootPx getter',
+    'options.rootPx',
+  );
+  assertStyleError(
+    () => normalizeOwnKernelStyle({ width: '1rem' }, { rootPx: '16' }),
+    'INVALID_TYPE',
+    'string rootPx inside options is a type error',
+    'options.rootPx',
+  );
+  assertStyleError(
+    () => formatStyleValue('fontSize', '1.5rem', '16'),
+    'INVALID_TYPE',
+    'string positional rootPx is a type error',
+    'rootPx',
+  );
+  assertStyleError(
+    () => normalizeOwnKernelStyle({ width: '1rem' }, 42),
+    'INVALID_TYPE',
+    'non-object options reject instead of silently falling back',
+    'options',
+  );
+  assertStyleError(
+    () => normalizeOwnKernelStyle({ width: '1rem' }, 'str'),
+    'INVALID_TYPE',
+    'string options reject instead of silently falling back',
+    'options',
+  );
+  assertStyleError(
+    () => normalizeOwnKernelStyle({ width: '1rem' }, []),
+    'INVALID_TYPE',
+    'array options reject instead of silently falling back',
+    'options',
   );
   // Valid custom root control.
   assert.equal(formatStyleValue('fontSize', '1.5rem', 20), '30px', 'valid custom root control');
@@ -282,5 +329,28 @@ test('M1205 invariant: keyword border shorthands and valid rem/plain values keep
     mergeOwnKernelStyle({ width: '10px' }, { width: '20px' }),
     { width: '20px' },
     'plain merge control',
+  );
+});
+
+test('M1205 invariant: expanded axis/border shorthands are classified as layout props', () => {
+  for (const key of [
+    'insetBlock', 'insetInline',
+    'borderBlock', 'borderInline',
+    'borderBlockStart', 'borderBlockEnd', 'borderInlineStart', 'borderInlineEnd',
+  ]) {
+    assert.equal(isLayoutStyleProp(key), true, `${key} is a layout shorthand`);
+  }
+  assert.equal(isLayoutStyleProp('paddingBlock'), true, 'paddingBlock control stays layout');
+  assert.equal(isLayoutStyleProp('color'), false, 'color control stays paint-only');
+  assert.equal(isLayoutStyleProp('inset-block'), true, 'kebab inset-block camelizes to the layout shorthand');
+  assert.deepEqual(
+    expandStyleShorthands({ insetBlock: '4px' }),
+    { bottom: '4px', top: '4px' },
+    'insetBlock expands to top/bottom longhands the classifier now sees',
+  );
+  assert.deepEqual(
+    expandStyleShorthands({ borderBlockStart: '2px solid' }),
+    { borderTopWidth: '2px' },
+    'borderBlockStart expands to borderTopWidth as a layout longhand',
   );
 });
