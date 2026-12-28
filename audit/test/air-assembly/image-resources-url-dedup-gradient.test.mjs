@@ -19,9 +19,11 @@ import assert from 'node:assert/strict';
 
 import {
   IMAGE_PAGE_BASE,
+  createImageElementLike,
   createImageResourceLoader,
   extractCssUrlTarget,
   fetchableImageSourceOf,
+  firstCssUrlTargetOf,
   isEmptyImageSource,
   isNonFetchableImageValue,
   normalizeImageDescriptors,
@@ -152,6 +154,42 @@ test('extractCssUrlTarget unpacks quoted, spaced and parenthesised urls intact',
   assert.equal(extractCssUrlTarget(42), null);
 });
 
+test('shorthand/mixed layer text extracts its first url() target instead of dropping whole', async () => {
+  // Bare-token strictness is preserved above; the scanner recovers the first
+  // well-formed token from shorthand / comma-joined layer text.
+  assert.equal(firstCssUrlTargetOf('url(assets/hero.png) no-repeat'), 'assets/hero.png');
+  assert.equal(firstCssUrlTargetOf('linear-gradient(red, blue), url("assets/a b.png") center'), 'assets/a b.png');
+  assert.equal(firstCssUrlTargetOf('url(assets/icon(1).png) repeat-x'), 'assets/icon(1).png');
+  assert.equal(firstCssUrlTargetOf('URL(assets/hero.png)'), 'assets/hero.png');
+  assert.equal(firstCssUrlTargetOf('url()'), null);
+  assert.equal(firstCssUrlTargetOf('none'), null);
+  assert.equal(firstCssUrlTargetOf('myurl(assets/hero.png)'), null, 'identifier-prefixed url( is not a token');
+  assert.equal(firstCssUrlTargetOf(42), null);
+  assert.equal(fetchableImageSourceOf('url(a.png) no-repeat'), 'a.png');
+  assert.equal(fetchableImageSourceOf('linear-gradient(red, blue), url(b.png)'), 'b.png');
+  assert.equal(isEmptyImageSource('url(a.png) no-repeat'), false);
+  assert.equal(isEmptyImageSource('linear-gradient(red, blue), url(b.png)'), false);
+  assert.equal(resolveImageSource('url(a.png) no-repeat', 'https://example.test/g/'), 'https://example.test/g/a.png');
+  // A pure gradient layer list still yields nothing.
+  assert.deepEqual(normalizeImageDescriptors(['linear-gradient(red, blue), radial-gradient(circle, red, blue)']), []);
+  assert.deepEqual(normalizeImageDescriptors(['url() no-repeat']), []);
+
+  const descriptors = normalizeImageDescriptors([
+    'url(assets/hero.png) no-repeat',
+    'linear-gradient(red, blue), url(assets/card.png)',
+  ]);
+  assert.deepEqual(descriptors.map((d) => d.src), ['url(assets/hero.png) no-repeat', 'linear-gradient(red, blue), url(assets/card.png)']);
+  const { loader, decodeCalls, pipeline } = makeRecordingLoader(descriptors, { baseUrl: BASE });
+  const result = await loader.load();
+  assert.equal(result.ok, true);
+  assert.deepEqual(decodeCalls, [
+    'https://example.test/games/demo/assets/hero.png',
+    'https://example.test/games/demo/assets/card.png',
+  ]);
+  assert.equal(pipeline.textures.length, 2);
+  assert.equal(loader.resourceMap['url(assets/hero.png) no-repeat'].page, IMAGE_PAGE_BASE);
+});
+
 test('data: urls with parentheses survive url() unpacking and resolution intact', () => {
   const svg = 'data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg"><path d="M0 (1) 2"/></svg>';
   const escaped = svg.replaceAll('"', String.raw`\"`);
@@ -243,9 +281,10 @@ test('missing/empty url() and none are ignored cleanly without broken handles', 
     assert.deepEqual(normalizeImageDescriptors([value]), [], `dropped: ${JSON.stringify(value)}`);
     assert.deepEqual(normalizeImageDescriptors(value), [], `single dropped: ${JSON.stringify(value)}`);
   }
-  // Malformed wrappers (unterminated, trailing garbage) are dropped too.
+  // Unterminated wrappers are dropped too. Trailing shorthand text is NOT
+  // malformed for recovery purposes: `url(a.png) no-repeat` keeps its url()
+  // layer (covered by the shorthand test above).
   assert.deepEqual(normalizeImageDescriptors(['url("assets/hero.png']), []);
-  assert.deepEqual(normalizeImageDescriptors(['url(assets/hero.png) no-repeat']), []);
 
   const descriptors = normalizeImageDescriptors(['url()', 'none', '', 'assets/real.png']);
   assert.deepEqual(descriptors.map((d) => d.src), ['assets/real.png']);
@@ -262,6 +301,31 @@ test('missing/empty url() and none are ignored cleanly without broken handles', 
   await assert.rejects(element.decode(), (err) => err.name === 'EncodingError');
   assert.equal(element.naturalWidth, 0);
   assert.equal(element.complete, true);
+});
+
+test('keyed fallback entries actually load: an unusable value over a usable key decodes the key', async () => {
+  // Review P2-2: normalize kept the keyed entry (src='hero.png', gradient as
+  // alias) but the loader skipped it on its gradient sourceInput — the
+  // resource vanished silently. It must decode the key instead.
+  const descriptors = normalizeImageDescriptors(new Map([
+    ['hero.png', 'linear-gradient(red, blue)'],
+    ['card.png', 'url()'],
+    ['tile.png', 'assets/tile.png'],
+  ]));
+  const { loader, decodeCalls, pipeline } = makeRecordingLoader(descriptors, { baseUrl: 'https://example.test/g/' });
+  const result = await loader.load();
+  assert.equal(result.ok, true);
+  assert.deepEqual(decodeCalls, [
+    'https://example.test/g/hero.png',
+    'https://example.test/g/card.png',
+    'https://example.test/g/assets/tile.png',
+  ]);
+  assert.equal(pipeline.textures.length, 3);
+  assert.equal(loader.resourceMap['hero.png'].page, IMAGE_PAGE_BASE);
+  assert.equal(loader.resourceMap['card.png'].page, IMAGE_PAGE_BASE + 1);
+  assert.equal(loader.resourceMap['tile.png'].page, IMAGE_PAGE_BASE + 2);
+  assert.deepEqual(loader.getStats(), { requested: 3, loaded: 3, pages: [IMAGE_PAGE_BASE, IMAGE_PAGE_BASE + 1, IMAGE_PAGE_BASE + 2] });
+  assert.deepEqual(loader.getEntries().map((e) => e.src), ['hero.png', 'card.png', 'tile.png']);
 });
 
 test('keyed string values that are unusable fall back to a usable key; objects stay strict', () => {
@@ -290,6 +354,84 @@ test('keyed string values that are unusable fall back to a usable key; objects s
   const [unpacked] = normalizeImageDescriptors([{ src: 'url("assets/a b.png")' }]);
   assert.equal(unpacked.src, 'assets/a b.png');
   assert.deepEqual(unpacked.aliases, ['url("assets/a b.png")']);
+});
+
+test('dedup respects decode-hook identity and dimension hints (review P2-3)', async () => {
+  const callsA = [];
+  const callsB = [];
+  const hookA = (input, descriptor) => {
+    callsA.push(input);
+    // Dimension-less result: normalizeDecoded falls back to the
+    // per-descriptor width/height hints (hero.png hints are null here, so
+    // inherit a fixed size), which is exactly the path that must not
+    // share across differing hints (card.png 10x4 vs ./card.png 20x8).
+    return Promise.resolve({
+      image: { from: 'A', w: descriptor?.width, h: descriptor?.height },
+      width: descriptor?.width ?? 8,
+      height: descriptor?.height ?? 6,
+    });
+  };
+  const hookB = (input) => {
+    callsB.push(input);
+    return Promise.resolve({ image: { from: 'B' }, width: 8, height: 6 });
+  }; // hero.png carries no size hints, but hookB returns dims directly
+  const pipeline = makeFakeTexturePipeline();
+  const loader = createImageResourceLoader({
+    platform: {
+      decodeImage() {
+        throw new Error('platform decoder must not run for hooked descriptors');
+      },
+    },
+    texturePipeline: pipeline,
+    baseUrl: 'https://example.test/g/',
+    descriptors: normalizeImageDescriptors([
+      { src: 'hero.png', decodeImage: hookA },
+      { src: './hero.png', decodeImage: hookB },
+      { src: 'hero.png', decodeImage: hookA },
+      { src: 'card.png', width: 10, height: 4, decodeImage: hookA },
+      { src: './card.png', width: 20, height: 8, decodeImage: hookA },
+    ]),
+  });
+  const result = await loader.load();
+  assert.equal(result.ok, true);
+  assert.deepEqual(callsA, ['https://example.test/g/hero.png', 'https://example.test/g/card.png', 'https://example.test/g/card.png'],
+    'distinct hook and differing size hints each decode; the identical-hook duplicate shares');
+  assert.deepEqual(callsB, ['https://example.test/g/hero.png'], 'second distinct hook runs (never silently dropped)');
+  assert.equal(pipeline.textures.length, 4, 'four decodes upload four textures');
+  assert.equal(loader.resourceMap['hero.png'].page, IMAGE_PAGE_BASE, 'first hook wins its key');
+  assert.equal(loader.resourceMap['./hero.png'].page, IMAGE_PAGE_BASE + 1, 'second hook gets its own page');
+  assert.equal(loader.resourceMap['card.png'].width, 10, 'first size hint wins its key');
+  assert.equal(loader.resourceMap['./card.png'].width, 20, 'differing size hint keeps its own dims');
+  assert.deepEqual(loader.getStats(), {
+    requested: 5,
+    loaded: 5,
+    pages: [IMAGE_PAGE_BASE, IMAGE_PAGE_BASE + 1, IMAGE_PAGE_BASE + 2, IMAGE_PAGE_BASE + 3],
+  });
+});
+
+test('standalone createImageElementLike settles gradient/empty src broken without calling a permissive loader', async () => {
+  let goodCalls = 0;
+  const element = createImageElementLike({
+    loadImage(src) {
+      goodCalls += 1;
+      return Promise.resolve({ image: { src }, width: 2, height: 2 });
+    },
+    src: 'linear-gradient(red, blue)',
+  });
+  await assert.rejects(element.decode(), (err) => err.name === 'EncodingError');
+  assert.equal(element.complete, true);
+  assert.equal(element.naturalWidth, 0);
+  assert.equal(element.naturalHeight, 0);
+  assert.equal(goodCalls, 0, 'gradient never reaches the injected loader');
+  // Bare paths still load through the same permissive loader, and shorthand
+  // text loads via its first url() target.
+  element.src = 'assets/plain.png';
+  await element.decode();
+  assert.equal(element.naturalWidth, 2);
+  assert.equal(goodCalls, 1);
+  element.src = 'url()';
+  await assert.rejects(element.decode(), (err) => err.name === 'EncodingError');
+  assert.equal(goodCalls, 1, 'empty url() does not reach the loader either');
 });
 
 test('loader skips gradient/empty descriptors handed in directly (bypassing normalize)', async () => {
