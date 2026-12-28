@@ -134,17 +134,38 @@ test('loading twice returns independent descriptors; mutating one slot copy cann
   assert.notEqual(a.slots[0], b.slots[0]);
   assert.equal(a.slots[0].name, b.slots[0].name);
 
-  // Descriptors are frozen: a stray write must not take effect silently.
+  // Template metadata and state entries are frozen (pre-existing contract);
+  // slot descriptors stay mutable plain objects so callers such as
+  // air1-runtime-bridge can attach per-mount overlays (contentByteOffset) or
+  // override byteOffset on their own opened copy.
   assert.equal(Object.isFrozen(a), true);
-  assert.equal(Object.isFrozen(a.slots[0]), true);
-  assert.throws(() => { a.slots[0].name = 'hacked'; }, TypeError);
-  assert.equal(a.slots[0].name, 'slotAlpha');
-  assert.equal(b.slots[0].name, 'slotAlpha');
-  assert.equal(openTemplatePackage(bytes).slots[0].name, 'slotAlpha');
-
-  // States were already frozen; keep that contract pinned alongside slots.
+  assert.equal(Object.isFrozen(a.slots[0]), false);
   assert.equal(Object.isFrozen(a.states[0]), true);
   assert.equal(Object.isFrozen(a.states[0].ops), true);
+
+  // Mutating one instance's slot copy only affects that instance...
+  a.slots[0].name = 'hacked';
+  a.slots[0].contentByteOffset = 0;
+  a.slots[0].byteOffset = 16;
+  assert.equal(a.slots[0].name, 'hacked');
+  assert.equal(a.slots[0].contentByteOffset, 0);
+  assert.equal(a.slots[0].byteOffset, 16);
+
+  // ...and cannot corrupt the sibling open or the template default for the
+  // next mount: every open rebuilds slot descriptors from source bytes.
+  assert.equal(b.slots[0].name, 'slotAlpha');
+  assert.equal(b.slots[0].byteOffset, 0);
+  assert.equal(b.slots[0].contentByteOffset, undefined);
+  const fresh = openTemplatePackage(bytes);
+  assert.equal(fresh.slots[0].name, 'slotAlpha');
+  assert.equal(fresh.slots[0].byteOffset, 0);
+  assert.equal(fresh.slots[0].contentByteOffset, undefined);
+  assert.equal(fresh.slots[1].name, 'slotBeta');
+
+  // Frozen template metadata still rejects stray writes.
+  assert.throws(() => { a.templateId = 999; }, TypeError);
+  assert.equal(a.templateId, 42);
+  assert.equal(b.templateId, 42);
 });
 
 test('zero-copy defaultBytes aliasing is shared-by-contract; copy mode isolates mutations', () => {

@@ -622,7 +622,10 @@ function buildStateDescriptor(ctx, stateDirIndex, localStateIndex) {
 function buildSlotDescriptor(ctx, slotIdx, localSlotIndex) {
   const meta = ctx.slotDecodedMeta[slotIdx];
   const sb = slotIdx * SLOT_U32_FIELDS;
-  return Object.freeze({
+  // 槽位描述符保持可变纯对象：air1-runtime-bridge 等消费者会在自己打开的副本上
+  // 挂载 contentByteOffset 或覆写 byteOffset；每次 open 都从源重建描述符，
+  // 因此单次打开的改写不会污染后续挂载的默认值。
+  return {
     index: slotIdx,
     slotIndex: slotIdx,
     localIndex: localSlotIndex,
@@ -647,7 +650,7 @@ function buildSlotDescriptor(ctx, slotIdx, localSlotIndex) {
     param0: ctx.slotsU32[sb + 5],
     param1: ctx.slotsU32[sb + 6],
     param2: ctx.slotsU32[sb + 7],
-  });
+  };
 }
 
 function buildTemplateDescriptor(ctx, templateIndex, options) {
