@@ -101,10 +101,6 @@ jobs:
           echo "CHROME=$CHROME_BIN" >> "$GITHUB_ENV"
           echo "使用 Chrome: $CHROME_BIN"
 
-      - name: Run Audit mutation self-check (gate teeth)
-        run: |
-          node audit/tools/visual-regression/mutation-gate.mjs             --site-root site             --games boxhead,random-dice             --ci             --out out/mutation-gate             --playwright-from "$PWD/node_modules"             --chrome "$CHROME"
-
       - name: Run Audit main-screen visual regression gate
         run: |
           node audit/tools/visual-regression/main-screen-gate.mjs \
@@ -121,6 +117,5 @@ jobs:
           name: audit-visual-gate-report
           path: |
             out/visual-gate/
-            out/mutation-gate/
           if-no-files-found: warn
           retention-days: 7

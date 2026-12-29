@@ -123,7 +123,7 @@ site/                   生成产物，不提交（site/audit/<id>/ 是 Audit AI
 - 校验目录：`npm run check`。
 - 建模工具：`npm i -g sculta-3d`（命令 `sculta`，仓库 https://github.com/wrong-nebula/sculta）；旧包 `forma-3d` / 命令 `forma` 已弃用。只有改 `.forma` 源文件时才需要它，CI 和普通构建不依赖。
 - CI：push `main` 触发 `.github/workflows/deploy.yml`；checkout 使用 `submodules: recursive`，然后 `node scripts/build-site.mjs` 执行各游戏的 `npm ci` / `npm run build` / `npm run stage`。
-- PR 检查：`.github/workflows/ci.yml` 的 `Build check` 包含 `build` 与 `audit-visual-gate` 两个必过 job；后者在 Ubuntu Chrome 上跑主界面视觉+点击流程回归门（`audit/tools/visual-regression/main-screen-gate.mjs`）与变异自检门（`mutation-gate.mjs`，验证注入 bug 必判红），两份报告随 PR artifact 上传。本地预检可用 `node scripts/verify-audit-adapters.mjs --audit-engine <audit 目录> --games <ids>`。
+- PR 检查：`.github/workflows/ci.yml` 的 `Build check` 包含 `build` 与 `audit-visual-gate` 两个必过 job；后者在 Ubuntu Chrome 上跑主界面视觉+点击流程回归门（`audit/tools/visual-regression/main-screen-gate.mjs`），报告随 PR artifact 上传。变异自检门（`mutation-gate.mjs`，验证注入 bug 必判红）不再阻塞每个 PR，改为在 `audit-tencent`（4 核 8G Ubuntu）上周期性运行（命令：`node audit/tools/visual-regression/mutation-gate.mjs --site-root site --games boxhead,random-dice --ci --out out/mutation-gate --playwright-from "$PWD/node_modules" --chrome /usr/bin/google-chrome`，走 `/usr/local/bin/audit-with-browser-lock` 串行锁）。本地预检可用 `node scripts/verify-audit-adapters.mjs --audit-engine <audit 目录> --games <ids>`。
 - Node 20+；总站没有 lint/typecheck；typora 有自己的 `npm test`（132/132）和浏览器门。改完必须做浏览器 smoke test；只测自己负责的游戏，全站 smoke test 只在改总站或做接入验收时执行。
 
 ## 添加 / 更新游戏

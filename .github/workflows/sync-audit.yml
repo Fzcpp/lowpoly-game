@@ -57,8 +57,8 @@ jobs:
       - name: Bump audit gitlink and open pull request
         if: steps.resolve.outputs.changed == 'true'
         env:
-          GH_TOKEN: ${{ github.token }}
-          GITHUB_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.SYNC_AUDIT_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.SYNC_AUDIT_TOKEN }}
           LATEST_SHA: ${{ steps.resolve.outputs.latest }}
           SHORT: ${{ steps.resolve.outputs.short }}
           BRANCH_NAME: ${{ steps.resolve.outputs.branch }}
