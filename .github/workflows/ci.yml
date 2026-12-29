@@ -14,7 +14,7 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -30,6 +30,9 @@ jobs:
 
       - name: Build all games and the hub
         run: node scripts/build-site.mjs
+
+      - name: Verify Audit adapter output (static, fail-closed)
+        run: node scripts/check-audit-site.mjs --site-root site
 
       - name: Upload built site artifact
         uses: actions/upload-artifact@v4
@@ -83,56 +86,7 @@ jobs:
             echo "::error::site 产物缺少 index.html，拒绝跳过视觉门" >&2
             exit 1
           fi
-          node <<'EOF'
-          const fs = require('node:fs');
-          const path = require('node:path');
-          const requiredGames = [
-            'boxhead', 'metro-dash', 'fruit-ninja', 'brick-breaker', 'crossy-road',
-            'clash-royale', 'flippy-knife', 'sheep-sheep', 'random-dice',
-          ];
-          const siteRoot = path.resolve('site');
-          const gamesJsonPath = path.join(siteRoot, 'games.json');
-          let data;
-          try {
-            data = JSON.parse(fs.readFileSync(gamesJsonPath, 'utf8'));
-          } catch (err) {
-            console.error(`::error::site/games.json 不可解析：${err.message}`);
-            process.exit(1);
-          }
-          const list = Array.isArray(data) ? data : (data && Array.isArray(data.games) ? data.games : null);
-          if (!Array.isArray(list)) {
-            console.error('::error::site/games.json 缺少 games 数组');
-            process.exit(1);
-          }
-          const byId = new Map(list.filter((g) => g && typeof g.id === 'string').map((g) => [g.id, g]));
-          const problems = [];
-          for (const id of requiredGames) {
-            const entry = byId.get(id);
-            if (!entry) {
-              problems.push(`${id}: 不在 site/games.json 中`);
-              continue;
-            }
-            const auditUrl = entry.auditUrl;
-            if (typeof auditUrl !== 'string' || auditUrl.trim() === '') {
-              problems.push(`${id}: auditUrl 为空（${JSON.stringify(auditUrl === undefined ? null : auditUrl)}）`);
-              continue;
-            }
-            const cleanRel = auditUrl.split(/[?#]/)[0].replace(/^\/+/, '');
-            const abs = path.resolve(siteRoot, cleanRel);
-            if (!abs.startsWith(siteRoot + path.sep)) {
-              problems.push(`${id}: auditUrl 越出 site 目录（${auditUrl}）`);
-              continue;
-            }
-            if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) {
-              problems.push(`${id}: auditUrl 对应文件不存在（${abs}）`);
-            }
-          }
-          if (problems.length > 0) {
-            console.error('::error::Audit 适配产物不完整，拒绝跳过视觉门：\n' + problems.join('\n'));
-            process.exit(1);
-          }
-          console.log(`9 款目标游戏 auditUrl 校验通过（共 ${requiredGames.length} 款）`);
-          EOF
+          node scripts/check-audit-site.mjs --site-root site
           CHROME_BIN=""
           for candidate in /usr/bin/google-chrome /usr/bin/chromium /usr/bin/chromium-browser; do
             if [ -x "$candidate" ]; then

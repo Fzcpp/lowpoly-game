@@ -56,7 +56,7 @@ docs/lowpoly.schema.json
 games/<id>/             独立游戏仓库的 git submodule
 typora/                 历史/基线适配与判定集参考引擎的 git submodule（总站不再为其生成游戏适配版）
 audit/                  新一代渲染引擎 audit 的 git submodule（own-rust 内核 + WebGL2 + 组件 IR；提供 Audit 适配预览构建器）
-site/                   生成产物，不提交（site/audit/<id>/ 是 Audit 适配预览版，site/audit/engine/ 是共享运行时；不再生成 site/typora/）
+site/                   生成产物，不提交（site/audit/<id>/ 是 Audit AIR1 适配预览版，site/audit/__engine/ 是共享运行时；不再生成 site/typora/）
 .gitmodules             子仓库地址
 ```
 
@@ -71,7 +71,16 @@ site/                   生成产物，不提交（site/audit/<id>/ 是 Audit �
 - 改 typora 只动 `typora/` 和登记它所需的总站文件，不碰其他游戏。
 - 发布顺序（仅发布节点）：typora 子仓库 commit + push → 总站 `git add typora` bump gitlink → 提交 `main` → 等 CI。
 - **迭代期不部署**：日常改 typora 只提交子仓库，不 bump 总站、不推总站、不等 CI；线上看板允许滞后，本地用 `npm run build` + 本地静态服务看效果。发布节点由用户点名或里程碑达门（T0/T1…）决定，一次发布可以攒多个子仓库提交。需要备份时可单独 push typora——它不触发总站部署；但总站 gitlink 在迭代期会显示 `M typora`，这是预期，不要提交，提交前必须确认 typora 已推送。
-- Audit 适配预览：构建脚本对声明 `"audit": true`（或兼容旧 `"typora": true` 作为 opt-in 别名）的游戏调用 `audit/tools/browser-adapter/build-game-adapter.mjs` 生成 `site/audit/<id>/`（共享运行时在 `site/audit/engine/`），并写进 `games.json` 的 `auditUrl`；构建失败的游戏该字段为 `null`（按钮禁用）。注意：Audit 适配页由 `audit/tools/browser-adapter/build-game-adapter.mjs` 构建，复制原游戏 `site/` 产物并注入 `__audit/overlay.mjs`（own-rust 内核 + WebGL2 UI 覆盖层运行时与 per-game overrides），不是早期静态组件模板预览，也不等同于完整替代原版玩法。`audit` 子模块未初始化或 wasm 缺失时跳过适配构建并 warn。
+- Audit 适配预览：构建脚本对声明 `"audit": true`（或兼容旧 `"typora": true` 作为 opt-in 别名）的游戏调用 `audit/tools/browser-adapter/build-game-adapter.mjs` 生成 `site/audit/<id>/`（共享运行时在 `site/audit/__engine/`），并写进 `games.json` 的 `auditUrl`；**fail-closed**：缺适配构建器/双 wasm、任一 opt-in 游戏构建失败、缺 `<id>/index.html` 或 `scene.json`（schema 必须为 `audit-air1-project/2`）、缺共享 `__engine/` 或 scene 指向的 `game/`、`__engine/` 不存在，都直接让 `build-site.mjs` 退出 1，绝不 warn 后静默关掉该游戏的 Audit 开关；成功才写 `auditUrl`。注意：Audit 适配页由 `audit/tools/browser-adapter/build-game-adapter.mjs` 构建为 AIR1 适配器产物（`<id>/index.html` + `<id>/game/**` + `<id>/scene.json`，schema `audit-air1-project/2`），不是早期 overlay 注入版，也不等同于完整替代原版玩法。
+
+## Audit 适配自动同步
+
+只要 bump 总站 `audit` gitlink（人工 `git add audit`，或 `.github/workflows/sync-audit.yml` 自动开 bump PR 并合入 `main`），CI 即自动用 audit 子模块构建 9 款 AIR1 适配页（boxhead、metro-dash、fruit-ninja、brick-breaker、crossy-road、clash-royale、flippy-knife、sheep-sheep、random-dice），经 `scripts/check-audit-site.mjs` 静态校验与 audit 视觉门（`audit/tools/visual-regression/main-screen-gate.mjs`）校验，再由 `Deploy game hub` 自动部署；任何一步失败 CI 红，不允许静默跳过。
+
+- `scripts/build-site.mjs`：适配构建 fail-closed，见上条；且在生成 `site/games.json` 前断言 9 款目标游戏都有 `auditUrl` 且对应文件存在（大小写不敏感比较）。
+- `scripts/check-audit-site.mjs`：零依赖（Node 20）校验已构建 `site/`——9 款 `audit/<id>/index.html`、`scene.json` schema `audit-air1-project/2`、共享 `site/audit/__engine/` 的双 wasm 与 web boot 入口、`game/index.html`，并拒绝旧 overlay 标记（`__audit/overlay.mjs`）；`--browser` 可选再逐款用 headless Chrome 等待 `document.documentElement.dataset.auditAdapterState === 'ready'`（超时默认 30000ms）。退出码 0 全过、1 校验失败、2 参数/环境错。深度像素/点击流程仍由 audit 仓视觉门负责。
+- `.github/workflows/sync-audit.yml`：`workflow_dispatch`、`repository_dispatch`（`audit-main-updated`）触发（不设定时 schedule）；`git ls-remote https://github.com/Fzcpp/audit.git refs/heads/main` 取最新 audit SHA，与 `git ls-tree HEAD audit` 比较，不同则在 `chore/bump-audit-<short7>` 分支上 `git update-index --cacheinfo 160000,<sha>,audit` 提交 `chore(audit): bump audit gitlink to <short7>`，push 后经 GitHub REST API（`GITHUB_TOKEN`，不落盘不打印）查重后开 PR 到 `main`；相同则 no-op。它只开 PR、不自动合并，合入后才触发部署。
+- `ci.yml` 与 `deploy.yml` 的 build 超时均为 30 分钟且构建后必跑 `node scripts/check-audit-site.mjs --site-root site`（失败即红）；`ci.yml` 的 `audit-visual-gate` 前置校验改用该脚本（旧内联 auditUrl 检查已替换，视觉门断言本身不放宽）。
 
 ## typora 引擎
 
