@@ -103,7 +103,7 @@ jobs:
             `- 短 SHA: ${short}`,
             '- 来源 workflow: sync-audit (.github/workflows/sync-audit.yml)',
             '',
-            '合并后 CI 会用 audit 子模块重建 9 款 AIR1 适配页，并经 check-audit-site.mjs 与 audit 视觉门校验后部署。',
+            '合并后 CI 会用 audit 子模块重建 9 款 AIR1 适配页，经 check-audit-site.mjs 静态校验后部署；浏览器视觉/变异门在 audit-tencent 周期跑。',
           ].join('\n');
           async function request(method, path, payload) {
             const res = await fetch(`${api}${path}`, {

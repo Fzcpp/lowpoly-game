@@ -40,12 +40,12 @@
 
 ## Audit 适配自动同步
 
-只要总站 `audit` gitlink 被 bump（人工 `git add audit`，或 `.github/workflows/sync-audit.yml` 自动开 bump PR 并合入），CI 会自动用 audit 子模块构建 9 款 AIR1 适配页（boxhead、metro-dash、fruit-ninja、brick-breaker、crossy-road、clash-royale、flippy-knife、sheep-sheep、random-dice），经 `scripts/check-audit-site.mjs` 静态校验与 audit 视觉门校验后，再由 `Deploy game hub` 部署。任何一步失败 CI 直接红，不静默跳过、也不静默关掉某款游戏的 Audit 开关。
+只要总站 `audit` gitlink 被 bump（人工 `git add audit`，或 `.github/workflows/sync-audit.yml` 自动开 bump PR 并合入），CI 会自动用 audit 子模块构建 9 款 AIR1 适配页（boxhead、metro-dash、fruit-ninja、brick-breaker、crossy-road、clash-royale、flippy-knife、sheep-sheep、random-dice），经 `scripts/check-audit-site.mjs` 静态校验后，再由 `Deploy game hub` 部署；浏览器视觉/变异门在 `audit-tencent` 周期跑，不阻塞 Actions。任何一步失败 CI 直接红，不静默跳过、也不静默关掉某款游戏的 Audit 开关。
 
 - `scripts/build-site.mjs`：`audit:true`（或兼容旧 `typora:true`）游戏适配构建 fail-closed——缺构建器/双 wasm、构建失败、缺 `<id>/index.html` 或 `scene.json`（schema 必须为 `audit-air1-project/2`）、缺共享 `site/audit/__engine/` 都直接退出 1；成功才写 `games.json` 的 `auditUrl`，且 9 款都有 auditUrl 并文件存在才通过完整性断言。
 - `scripts/check-audit-site.mjs`：对已构建的 `site/` 做静态严格校验（9 款 index/scene schema、双 wasm 与 web boot、`game/<scene.entry>`，并拒绝旧 `__audit/overlay.mjs` 标记）；`--browser` 可选地再逐款用 headless Chrome 等待 `dataset.auditAdapterState === 'ready'`。
 - `.github/workflows/sync-audit.yml`：手动 `workflow_dispatch` 与 `repository_dispatch`（`audit-main-updated`）触发（不设定时 schedule）；比较 `Fzcpp/audit` `main` 与当前 gitlink，不同则以 `chore/bump-audit-<short7>` 分支开 PR 到 `main`，相同则 no-op。
-- 仍需 bump PR 合入（或人工 bump）后才触发部署：`sync-audit` 只负责开 PR，不自动合并。合入后 `ci.yml` 的 build 与 `audit-visual-gate`、`deploy.yml` 的 build 都会先跑构建与 `check-audit-site`，失败即红。
+- 仍需 bump PR 合入（或人工 bump）后才触发部署：`sync-audit` 只负责开 PR，不自动合并。合入后 `ci.yml` 的 build 与 `deploy.yml` 的 build 都会先跑构建与 `check-audit-site`，失败即红。
 
 ## 适配引擎 typora（历史基线参考，不再接入播放器开关）
 
