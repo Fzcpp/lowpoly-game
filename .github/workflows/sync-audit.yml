@@ -1,0 +1,141 @@
+name: Sync audit gitlink
+
+on:
+  workflow_dispatch:
+  repository_dispatch:
+    types: [audit-main-updated]
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: sync-audit
+  cancel-in-progress: false
+
+jobs:
+  bump-audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: true
+
+      - name: Resolve audit main and current gitlink
+        id: resolve
+        shell: bash
+        run: |
+          set -euo pipefail
+          LATEST_SHA="$(git ls-remote https://github.com/Fzcpp/audit.git refs/heads/main | awk '{print $1}')"
+          if [ -z "$LATEST_SHA" ]; then
+            echo "::error::未能从 https://github.com/Fzcpp/audit.git refs/heads/main 取得 SHA" >&2
+            exit 1
+          fi
+          CURRENT_LINE="$(git ls-tree HEAD audit || true)"
+          CURRENT_SHA="$(printf '%s\n' "$CURRENT_LINE" | awk '{print $3}')"
+          if [ -z "$CURRENT_SHA" ]; then
+            echo "::error::未能从 HEAD 取得当前 audit gitlink（git ls-tree HEAD audit 为空）" >&2
+            exit 1
+          fi
+          SHORT="$(printf '%s' "$LATEST_SHA" | cut -c1-7)"
+          echo "branch=chore/bump-audit-${SHORT}" >> "$GITHUB_OUTPUT"
+          echo "latest=$LATEST_SHA" >> "$GITHUB_OUTPUT"
+          echo "current=$CURRENT_SHA" >> "$GITHUB_OUTPUT"
+          echo "short=$SHORT" >> "$GITHUB_OUTPUT"
+          if [ "$LATEST_SHA" = "$CURRENT_SHA" ]; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "audit gitlink already at $SHORT — no-op"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            echo "audit gitlink $CURRENT_SHA -> $LATEST_SHA ($SHORT)"
+          fi
+
+      - name: Bump audit gitlink and open pull request
+        if: steps.resolve.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.SYNC_AUDIT_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.SYNC_AUDIT_TOKEN }}
+          LATEST_SHA: ${{ steps.resolve.outputs.latest }}
+          SHORT: ${{ steps.resolve.outputs.short }}
+          BRANCH_NAME: ${{ steps.resolve.outputs.branch }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          BRANCH="chore/bump-audit-${SHORT}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "$BRANCH" origin/main
+          git update-index --cacheinfo "160000,${LATEST_SHA},audit"
+          git add audit
+          if git diff --cached --quiet; then
+            echo "no staged audit gitlink change — no-op"
+            exit 0
+          fi
+          git commit -m "chore(audit): bump audit gitlink to ${SHORT}"
+          git push origin "$BRANCH" --force-with-lease
+
+          node <<'EOF'
+          const token = process.env.GH_TOKEN || process.env.GITHUB_TOKEN;
+          if (!token) {
+            console.error('::error::缺少 GITHUB_TOKEN，无法创建/查找 bump PR');
+            process.exit(1);
+          }
+          const owner = process.env.GITHUB_REPOSITORY_OWNER;
+          const repo = (process.env.GITHUB_REPOSITORY || '').split('/')[1];
+          const short = process.env.SHORT;
+          const latest = process.env.LATEST_SHA;
+          const api = 'https://api.github.com';
+          const headers = {
+            Authorization: `Bearer ${token}`,
+            Accept: 'application/vnd.github+json',
+            'X-GitHub-Api-Version': '2022-11-28',
+            'User-Agent': 'lowpoly-sync-audit',
+          };
+          const title = `chore(audit): bump audit gitlink to ${short}`;
+          const body = [
+            '自动同步：总站 audit 子模块 gitlink 已更新到 Fzcpp/audit main 最新提交。',
+            '',
+            `- 新 audit SHA: ${latest}`,
+            `- 短 SHA: ${short}`,
+            '- 来源 workflow: sync-audit (.github/workflows/sync-audit.yml)',
+            '',
+            '合并后 CI 会用 audit 子模块重建 9 款 AIR1 适配页，经 check-audit-site.mjs 静态校验后部署；浏览器视觉/变异门在 audit-tencent 周期跑。',
+          ].join('\n');
+          async function request(method, path, payload) {
+            const res = await fetch(`${api}${path}`, {
+              method,
+              headers: { ...headers, 'Content-Type': 'application/json' },
+              body: payload ? JSON.stringify(payload) : undefined,
+            });
+            const text = await res.text();
+            let json = null;
+            try { json = text ? JSON.parse(text) : null; } catch { json = null; }
+            if (!res.ok) {
+              throw new Error(`${method} ${path} -> ${res.status}: ${text.slice(0, 500)}`);
+            }
+            return json;
+          }
+          (async () => {
+            const branch = `chore/bump-audit-${short}`;
+            const headParam = encodeURIComponent(`${owner}:${branch}`);
+            const existing = await request('GET', `/repos/${owner}/${repo}/pulls?state=open&head=${headParam}&base=main`);
+            if (Array.isArray(existing) && existing.length) {
+              console.log(`already-open PR #${existing[0].number}: ${existing[0].html_url}`);
+              return;
+            }
+            const created = await request('POST', `/repos/${owner}/${repo}/pulls`, {
+              title,
+              head: branch,
+              base: 'main',
+              body,
+            });
+            console.log(`created PR #${created.number}: ${created.html_url}`);
+          })().catch((err) => {
+            console.error(`::error::${err.message}`);
+            process.exit(1);
+          });
+          EOF

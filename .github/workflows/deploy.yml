@@ -17,7 +17,7 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -34,6 +34,9 @@ jobs:
 
       - name: Build all games and the hub
         run: node scripts/build-site.mjs
+
+      - name: Verify Audit adapter output (static, fail-closed)
+        run: node scripts/check-audit-site.mjs --site-root site
 
       - name: Configure Pages
         uses: actions/configure-pages@v5

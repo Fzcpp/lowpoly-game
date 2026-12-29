@@ -11,6 +11,9 @@
  *   --install                         即使本地已有 node_modules 也执行安装
  *   --only=boxhead[,other]            只处理指定游戏
  *   --quiet                           少输出
+ * Audit 适配在 audit opt-in 存在时 fail-closed：缺构建器/双 wasm、构建失败、
+ * 缺 <id>/index.html 或 scene.json（schema 必须 audit-air1-project/2）、缺
+ * site/audit/__engine 都直接退出 1；成功才写 games.json 的 auditUrl。
  */
 
 import { createHash } from 'node:crypto';
@@ -22,9 +25,10 @@ import {
   readFileSync,
   readdirSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from 'node:fs';
-import { dirname, extname, join, relative, resolve, sep } from 'node:path';
+import { dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { gzipSync } from 'node:zlib';
@@ -36,6 +40,13 @@ const HUB_DIR = join(ROOT, 'hub');
 // 支持 AUDIT_ENGINE_DIR / AUDIT_ROOT 环境变量覆盖，便于测试和本地指定 audit 检出。
 const AUDIT_ENGINE_DIR = resolve(process.env.AUDIT_ENGINE_DIR || process.env.AUDIT_ROOT || join(ROOT, 'audit'));
 const SITE_DIR = join(ROOT, 'site');
+const AUDIT_SCENE_SCHEMA = 'audit-air1-project/2';
+const AUDIT_TARGET_GAMES = [
+  'boxhead', 'metro-dash', 'fruit-ninja', 'brick-breaker', 'crossy-road',
+  'clash-royale', 'flippy-knife', 'sheep-sheep', 'random-dice',
+];
+const AUDIT_LAYOUT_WASM_REL = join('crates', 'audit-layout-kernel', 'dist', 'audit_layout_kernel.wasm');
+const AUDIT_FONT_WASM_REL = join('crates', 'audit-font-shaper', 'dist', 'audit_font_shaper.wasm');
 
 const argv = process.argv.slice(2);
 const flags = new Set(argv.filter((arg) => arg.startsWith('--') && !arg.includes('=')));
@@ -318,6 +329,10 @@ function copyHub() {
  *
  * 适配构建器在 audit 引擎仓 tools/browser-adapter/build-game-adapter.mjs；
  * 双 wasm 已在 audit 仓提交，CI 不需要 Rust 工具链。
+ * fail-closed：缺适配构建器/双 wasm、任一 opt-in 游戏构建失败、缺产物或
+ * scene.json schema 不是 audit-air1-project/2、缺共享 __engine、或 scene
+ * 指向的 game/、__engine/ 不存在，一律直接 fail()，绝不 warn 后静默关掉
+ * 播放器 Audit 开关。构建成功才写 game.auditUrl。
  */
 function stageAuditBuilds(games) {
   const wanted = games.filter((game) => game.audit === true);
@@ -325,17 +340,14 @@ function stageAuditBuilds(games) {
 
   const builderPath = join(AUDIT_ENGINE_DIR, 'tools', 'browser-adapter', 'build-game-adapter.mjs');
   if (!existsSync(builderPath)) {
-    warn('audit/ 子模块未初始化或缺少适配构建器：跳过 audit 适配版（git submodule update --init audit）');
-    return;
+    fail(`缺少 audit 适配构建器：${relative(ROOT, builderPath)}（audit 子模块未初始化或 checkout 不完整，请运行 git submodule update --init audit）`);
   }
 
-  const missingWasm = [
-    join(AUDIT_ENGINE_DIR, 'crates', 'audit-layout-kernel', 'dist', 'audit_layout_kernel.wasm'),
-    join(AUDIT_ENGINE_DIR, 'crates', 'audit-font-shaper', 'dist', 'audit_font_shaper.wasm'),
-  ].filter((wasm) => !existsSync(wasm));
+  const missingWasm = [AUDIT_LAYOUT_WASM_REL, AUDIT_FONT_WASM_REL]
+    .map((rel) => join(AUDIT_ENGINE_DIR, rel))
+    .filter((wasm) => !existsSync(wasm));
   if (missingWasm.length) {
-    warn(`audit 内核 wasm 缺失：跳过 audit 适配版（${missingWasm.map((wasm) => relative(AUDIT_ENGINE_DIR, wasm)).join('、')}）`);
-    return;
+    fail(`缺少 audit 内核 wasm（fail-closed）：${missingWasm.map((wasm) => relative(AUDIT_ENGINE_DIR, wasm)).join('、')}`);
   }
 
   const outAuditDir = join(SITE_DIR, 'audit');
@@ -348,11 +360,154 @@ function stageAuditBuilds(games) {
       '--engine-root', AUDIT_ENGINE_DIR,
       '--out-root', outAuditDir,
     ], { cwd: AUDIT_ENGINE_DIR, stdio: 'inherit', env: process.env });
-    if (result.status === 0 && existsSync(join(outAuditDir, game.id, 'index.html'))) {
-      game.auditUrl = `audit/${game.id}/index.html`;
-    } else {
-      warn(`audit 适配构建失败：${game.id}（该游戏不启用 Audit 开关）`);
+    if (result.error) {
+      fail(`audit 适配构建器启动失败：${game.id}（${result.error.message}）`);
     }
+    if (result.status !== 0) {
+      fail(`audit 适配构建失败：${game.id}（退出码 ${result.status}）`);
+    }
+    validateAuditOutput(outAuditDir, game.id);
+    game.auditUrl = `audit/${game.id}/index.html`;
+  }
+
+  const engineDir = join(outAuditDir, '__engine');
+  if (!existsSync(engineDir) || !statSync(engineDir).isDirectory()) {
+    fail(`audit 适配产物缺共享引擎目录：site/audit/__engine/（fail-closed）`);
+  }
+}
+
+function validateAuditOutput(outAuditDir, id) {
+  const root = resolve(outAuditDir, id);
+  const label = `audit/${id}`;
+  const problems = [];
+  if (!existsSync(root) || !statSync(root).isDirectory()) {
+    fail(`${label} 不存在：适配构建器未产出该游戏目录（fail-closed）`);
+  }
+  const indexPath = join(root, 'index.html');
+  if (!existsSync(indexPath) || !statSync(indexPath).isFile()) {
+    fail(`${label}/index.html 不存在`);
+  }
+  const scenePath = join(root, 'scene.json');
+  if (!existsSync(scenePath) || !statSync(scenePath).isFile()) {
+    fail(`${label}/scene.json 不存在`);
+  }
+  let scene;
+  try {
+    scene = JSON.parse(readFileSync(scenePath, 'utf8'));
+  } catch (error) {
+    fail(`${label}/scene.json 不是合法 JSON：${error.message}`);
+  }
+  if (!scene || typeof scene !== 'object' || Array.isArray(scene)) {
+    fail(`${label}/scene.json 顶层必须是对象`);
+  }
+  if (scene.schema !== AUDIT_SCENE_SCHEMA) {
+    fail(`${label}/scene.json schema 必须是 ${AUDIT_SCENE_SCHEMA}，实际 ${JSON.stringify(scene.schema)}`);
+  }
+  if (typeof scene.gameId === 'string' && scene.gameId !== id) {
+    problems.push(`scene.gameId 必须是 "${id}"，实际 ${JSON.stringify(scene.gameId)}`);
+  }
+  assertSceneRef(outAuditDir, root, label, problems, scene, 'game', ['game', 'gameRoot', 'gameDir'], 'game');
+  assertSceneRef(outAuditDir, root, label, problems, scene, 'engineRoot', ['engineRoot', 'engine', 'engineDir'], '__engine');
+  if (problems.length) {
+    fail(`${label} 的 scene.json 引用不完整：\n${problems.join('\n')}`);
+  }
+}
+
+function isInsideDirCaseInsensitive(parent, child) {
+  const parentAbs = resolve(parent);
+  const childAbs = resolve(child);
+  const norm = (p) => (process.platform === 'win32' ? p.toLowerCase() : p);
+  const parentNorm = norm(parentAbs);
+  const childNorm = norm(childAbs);
+  if (childNorm === parentNorm) return true;
+  const prefix = parentNorm.endsWith(sep) ? parentNorm : parentNorm + sep;
+  return childNorm.startsWith(prefix);
+}
+
+function collectSceneRefs(scene, keys) {
+  const found = [];
+  const holders = [scene, scene.assets, scene.paths, scene.directories];
+  for (const holder of holders) {
+    if (!holder || typeof holder !== 'object' || Array.isArray(holder)) continue;
+    for (const key of keys) {
+      const value = holder[key];
+      if (typeof value === 'string' && value.trim()) found.push(value.trim());
+    }
+  }
+  return found;
+}
+
+function assertSceneRef(outAuditDir, root, label, problems, scene, kind, keys, fallbackRel) {
+  const refs = collectSceneRefs(scene, keys);
+  const candidates = refs.length ? refs : [fallbackRel];
+  const bases = [root, outAuditDir];
+  let resolved = null;
+  for (const ref of candidates) {
+    const cleanRef = ref.replaceAll('\\', '/');
+    for (const base of bases) {
+      const abs = isAbsolute(cleanRef) ? resolve(cleanRef) : resolve(base, cleanRef);
+      if (!isInsideDirCaseInsensitive(base, abs) && !isInsideDirCaseInsensitive(outAuditDir, abs)) continue;
+      if (existsSync(abs)) {
+        resolved = abs;
+        break;
+      }
+      if (!resolved) resolved = abs;
+    }
+    if (resolved && existsSync(resolved)) break;
+  }
+  if (!resolved || !existsSync(resolved)) {
+    problems.push(`scene.${kind} 指向的目录不存在（${candidates.join('、')}）`);
+    return;
+  }
+  if (!statSync(resolved).isDirectory()) {
+    problems.push(`scene.${kind} 指向的不是目录：${relative(ROOT, resolved)}`);
+    return;
+  }
+  if (kind === 'game') {
+    const entryRaw = typeof scene.entry === 'string'
+      ? scene.entry.trim().replace(/\\/g, '/').replace(/^\.\//, '')
+      : '';
+    if (!entryRaw || entryRaw.startsWith('/') || entryRaw.split('/').includes('..')) {
+      problems.push(`scene.entry 非法或缺失：${JSON.stringify(scene.entry)}`);
+    } else {
+      const gameEntry = resolve(resolved, entryRaw);
+      if (!isInsideDirCaseInsensitive(resolved, gameEntry)) {
+        problems.push(`scene.entry 越出 game 目录：${entryRaw}`);
+      } else if (!existsSync(gameEntry) || !statSync(gameEntry).isFile()) {
+        problems.push(`scene.game 缺少入口文件：${relative(ROOT, gameEntry)}`);
+      }
+    }
+  }
+}
+
+function assertAuditIntegrity(gamesList) {
+  const byId = new Map(gamesList.filter((g) => g && typeof g.id === 'string').map((g) => [g.id, g]));
+  const problems = [];
+  for (const id of AUDIT_TARGET_GAMES) {
+    const entry = byId.get(id);
+    if (!entry) {
+      problems.push(`${id}: 不在 site/games.json 中`);
+      continue;
+    }
+    const auditUrl = entry.auditUrl;
+    if (typeof auditUrl !== 'string' || !auditUrl.trim()) {
+      problems.push(`${id}: auditUrl 为空（${JSON.stringify(auditUrl === undefined ? null : auditUrl)}）`);
+      continue;
+    }
+    const cleanRel = auditUrl.split(/[?#]/)[0].replace(/\\/g, '/').replace(/^\/+/, '');
+    const abs = resolve(SITE_DIR, cleanRel);
+    const root = resolve(SITE_DIR);
+    const rel = relative(root, abs).replaceAll('\\', '/').toLowerCase();
+    if (rel.startsWith('../') || rel === '..' || /^[a-z]:/.test(rel)) {
+      problems.push(`${id}: auditUrl 越出 site 目录（${auditUrl}）`);
+      continue;
+    }
+    if (!existsSync(abs) || !statSync(abs).isFile()) {
+      problems.push(`${id}: auditUrl 对应文件不存在（${relative(ROOT, abs)}）`);
+    }
+  }
+  if (problems.length) {
+    fail(`Audit 适配完整性断言失败（fail-closed）：\n${problems.join('\n')}`);
   }
 }
 
@@ -466,6 +621,7 @@ function main() {
       }))
       .sort((a, b) => a.order - b.order || a.title.localeCompare(b.title, 'zh-CN'));
 
+    assertAuditIntegrity(games);
     copyHub();
     writeFileSync(join(SITE_DIR, 'games.json'), `${JSON.stringify({
       schemaVersion: 1,
