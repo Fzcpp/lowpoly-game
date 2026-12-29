@@ -464,9 +464,18 @@ function assertSceneRef(outAuditDir, root, label, problems, scene, kind, keys, f
     return;
   }
   if (kind === 'game') {
-    const gameIndex = join(resolved, 'index.html');
-    if (!existsSync(gameIndex) || !statSync(gameIndex).isFile()) {
-      problems.push(`scene.game 目录缺少 index.html：${relative(ROOT, resolved)}/index.html`);
+    const entryRaw = typeof scene.entry === 'string'
+      ? scene.entry.trim().replace(/\\/g, '/').replace(/^\.\//, '')
+      : '';
+    if (!entryRaw || entryRaw.startsWith('/') || entryRaw.split('/').includes('..')) {
+      problems.push(`scene.entry 非法或缺失：${JSON.stringify(scene.entry)}`);
+    } else {
+      const gameEntry = resolve(resolved, entryRaw);
+      if (!isInsideDirCaseInsensitive(resolved, gameEntry)) {
+        problems.push(`scene.entry 越出 game 目录：${entryRaw}`);
+      } else if (!existsSync(gameEntry) || !statSync(gameEntry).isFile()) {
+        problems.push(`scene.game 缺少入口文件：${relative(ROOT, gameEntry)}`);
+      }
     }
   }
 }

@@ -5,7 +5,7 @@
  * 默认静态校验（零第三方依赖，Node 20+）：
  *   node scripts/check-audit-site.mjs --site-root site
  *   校验 9 款 audit/<id>/index.html、scene.json schema（audit-air1-project/2）、
- *   共享 site/audit/__engine（双 wasm + web boot 入口）、每款 game/index.html，
+ *   共享 site/audit/__engine（双 wasm + web boot 入口）、每款 game/<scene.entry>，
  *   并拒绝任何旧 overlay 标记（scene.schema 不是 AIR1、页面含 __audit/overlay.mjs、
  *   或 __audit/overlay.mjs 作为运行时被引用）。
  *
@@ -299,8 +299,20 @@ function checkStatic(siteRoot, games) {
             ?? (gameRefs.length ? null : (isDir(join(root, 'game')) ? join(root, 'game') : null));
           if (!gameDirAbs || !isDir(gameDirAbs)) {
             problems.push(`scene.game 指向的目录不存在（${gameCandidates.join('、')}）`);
-          } else if (!isFile(join(gameDirAbs, 'index.html'))) {
-            problems.push(`scene.game 目录缺少 index.html：${toPosix(relative(siteRoot, join(gameDirAbs, 'index.html')))}`);
+          } else {
+            const entryRaw = typeof scene.entry === 'string'
+              ? scene.entry.trim().replace(/\\/g, '/').replace(/^\.\//, '')
+              : '';
+            if (!entryRaw || entryRaw.startsWith('/') || entryRaw.split('/').includes('..')) {
+              problems.push(`scene.entry 非法或缺失：${JSON.stringify(scene.entry)}`);
+            } else {
+              const gameEntry = resolve(gameDirAbs, entryRaw);
+              if (!isInside(gameDirAbs, gameEntry)) {
+                problems.push(`scene.entry 越出 game 目录：${entryRaw}`);
+              } else if (!isFile(gameEntry)) {
+                problems.push(`scene.game 缺少入口文件：${toPosix(relative(siteRoot, gameEntry))}`);
+              }
+            }
           }
           const engineRefs = collectSceneRefs(scene, ['engineRoot', 'engine', 'engineDir']);
           const engineCandidates = engineRefs.length ? engineRefs : ['__engine'];
