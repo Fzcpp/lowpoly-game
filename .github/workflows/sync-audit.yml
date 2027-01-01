@@ -87,6 +87,8 @@ jobs:
           const owner = process.env.GITHUB_REPOSITORY_OWNER;
           const repo = (process.env.GITHUB_REPOSITORY || '').split('/')[1];
           const short = process.env.SHORT;
+          const branch = 'chore/bump-audit-' + short;
+          const headParam = owner + ':' + branch;
           const latest = process.env.LATEST_SHA;
           const api = 'https://api.github.com';
           const headers = {
