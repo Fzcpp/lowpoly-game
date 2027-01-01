@@ -5,7 +5,7 @@
  * 默认静态校验（零第三方依赖，Node 20+）：
  *   node scripts/check-audit-site.mjs --site-root site
  *   校验 9 款 audit/<id>/index.html、scene.json schema（audit-air1-project/2）、
- *   共享 site/audit/__engine（双 wasm + web boot 入口）、每款 game/<scene.entry>，
+ *   共享 site/audit/__engine（统一核心 audit_core.wasm 与 .wasm.br + 运行时入口）、每款 game/<scene.entry>，
  *   并拒绝任何旧 overlay 标记（scene.schema 不是 AIR1、页面含 __audit/overlay.mjs、
  *   或 __audit/overlay.mjs 作为运行时被引用）。
  *
@@ -140,12 +140,14 @@ function listFilesRecursive(dir) {
 function findEngineFiles(engineDir) {
   const files = listFilesRecursive(engineDir);
   const rels = new Map(files.map((f) => [toPosix(relative(engineDir, f)).toLowerCase(), f]));
-  const layoutWasm = [...rels.entries()].find(([rel]) => rel.endsWith('audit_layout_kernel.wasm'));
-  const fontWasm = [...rels.entries()].find(([rel]) => rel.endsWith('audit_font_shaper.wasm'));
-  const boot = [...rels.entries()].find(([rel]) => /(?:^|\/)boot[^/]*\.(?:mjs|js)$/.test(rel));
+  const coreWasm = [...rels.entries()].find(([rel]) => rel.endsWith('crates/audit-core/dist/audit_core.wasm'))
+    || [...rels.entries()].find(([rel]) => rel.endsWith('audit_core.wasm'));
+  const coreWasmBr = [...rels.entries()].find(([rel]) => rel.endsWith('audit_core.wasm.br'));
+  const boot = [...rels.entries()].find(([rel]) => rel.endsWith('tools/browser-adapter/runtime/air-adapter.mjs'))
+    || [...rels.entries()].find(([rel]) => /(?:^|\/)boot[^/]*\.(?:mjs|js)$/.test(rel));
   return {
-    layoutWasm: layoutWasm ? layoutWasm[1] : null,
-    fontWasm: fontWasm ? fontWasm[1] : null,
+    coreWasm: coreWasm ? coreWasm[1] : null,
+    coreWasmBr: coreWasmBr ? coreWasmBr[1] : null,
     boot: boot ? boot[1] : null,
   };
 }
@@ -240,11 +242,11 @@ function checkStatic(siteRoot, games) {
   if (!isDir(engineDir)) {
     for (const id of games) problemsByGame.get(id).push('缺共享引擎目录 site/audit/__engine/');
   } else {
-    const { layoutWasm, fontWasm, boot } = findEngineFiles(engineDir);
-    if (!layoutWasm) for (const id of games) problemsByGame.get(id).push('__engine 缺布局内核 wasm（audit_layout_kernel.wasm）');
-    if (!fontWasm) for (const id of games) problemsByGame.get(id).push('__engine 缺字体整形 wasm（audit_font_shaper.wasm）');
-    if (!boot) for (const id of games) problemsByGame.get(id).push('__engine 缺 web boot 入口（boot*.mjs/js）');
-    engineOk = Boolean(layoutWasm && fontWasm && boot);
+    const { coreWasm, coreWasmBr, boot } = findEngineFiles(engineDir);
+    if (!coreWasm) for (const id of games) problemsByGame.get(id).push('__engine 缺统一核心 wasm（audit_core.wasm）');
+    if (!coreWasmBr) for (const id of games) problemsByGame.get(id).push('__engine 缺统一核心压缩孪生（audit_core.wasm.br）');
+    if (!boot) for (const id of games) problemsByGame.get(id).push('__engine 缺运行时入口（air-adapter.mjs 或 boot*.mjs）');
+    engineOk = Boolean(coreWasm && coreWasmBr && boot);
   }
 
   checkGamesJson(siteRoot, games, problemsByGame);

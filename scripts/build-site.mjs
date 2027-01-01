@@ -11,7 +11,7 @@
  *   --install                         即使本地已有 node_modules 也执行安装
  *   --only=boxhead[,other]            只处理指定游戏
  *   --quiet                           少输出
- * Audit 适配在 audit opt-in 存在时 fail-closed：缺构建器/双 wasm、构建失败、
+ * Audit 适配在 audit opt-in 存在时 fail-closed：缺构建器/统一核心 wasm、构建失败、
  * 缺 <id>/index.html 或 scene.json（schema 必须 audit-air1-project/2）、缺
  * site/audit/__engine 都直接退出 1；成功才写 games.json 的 auditUrl。
  */
@@ -45,8 +45,44 @@ const AUDIT_TARGET_GAMES = [
   'boxhead', 'metro-dash', 'fruit-ninja', 'brick-breaker', 'crossy-road',
   'clash-royale', 'flippy-knife', 'sheep-sheep', 'random-dice',
 ];
-const AUDIT_LAYOUT_WASM_REL = join('crates', 'audit-layout-kernel', 'dist', 'audit_layout_kernel.wasm');
-const AUDIT_FONT_WASM_REL = join('crates', 'audit-font-shaper', 'dist', 'audit_font_shaper.wasm');
+const AUDIT_CORE_WASM_REL = join('crates', 'audit-core', 'dist', 'audit_core.wasm');
+
+function firstExistingPath(candidates) {
+  return candidates.find((p) => p && existsSync(p)) || null;
+}
+
+function resolveAuditFontOptions() {
+  const primaryRaw = firstExistingPath([
+    process.env.AUDIT_FONT_PATH || '',
+    '/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc',
+    '/usr/share/fonts/truetype/wqy/wqy-microhei.ttc',
+    '/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc',
+    'C:/Windows/Fonts/msyh.ttc',
+    'C:/Windows/Fonts/simhei.ttf',
+    'C:/Windows/Fonts/simsun.ttc',
+    '/System/Library/Fonts/PingFang.ttc',
+  ]);
+  if (!primaryRaw) {
+    return { error: '未找到可用中文字体（Linux CI 需安装 fonts-noto-cjk，Windows 需 msyh.ttc）' };
+  }
+  const fallbacks = [];
+  const seen = new Set([resolve(primaryRaw)]);
+  const candidates = [
+    process.env.AUDIT_FONT_FALLBACK_PATH || '',
+    '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf',
+    'C:/Windows/Fonts/arial.ttf',
+    'C:/Windows/Fonts/seguisym.ttf',
+    '/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf',
+  ];
+  for (const cand of candidates) {
+    if (!cand || !existsSync(cand)) continue;
+    const abs = resolve(cand);
+    if (seen.has(abs)) continue;
+    seen.add(abs);
+    fallbacks.push(abs);
+  }
+  return { primary: resolve(primaryRaw), fallbacks };
+}
 
 const argv = process.argv.slice(2);
 const flags = new Set(argv.filter((arg) => arg.startsWith('--') && !arg.includes('=')));
@@ -328,8 +364,8 @@ function copyHub() {
  * 不残留任何 typora 目录）。
  *
  * 适配构建器在 audit 引擎仓 tools/browser-adapter/build-game-adapter.mjs；
- * 双 wasm 已在 audit 仓提交，CI 不需要 Rust 工具链。
- * fail-closed：缺适配构建器/双 wasm、任一 opt-in 游戏构建失败、缺产物或
+ * 统一核心 audit_core.wasm（ABI 5）已在 audit 仓提交，CI 不需要 Rust 工具链。
+ * fail-closed：缺适配构建器/统一核心 wasm/中文字体、任一 opt-in 游戏构建失败、缺产物或
  * scene.json schema 不是 audit-air1-project/2、缺共享 __engine、或 scene
  * 指向的 game/、__engine/ 不存在，一律直接 fail()，绝不 warn 后静默关掉
  * 播放器 Audit 开关。构建成功才写 game.auditUrl。
@@ -343,11 +379,16 @@ function stageAuditBuilds(games) {
     fail(`缺少 audit 适配构建器：${relative(ROOT, builderPath)}（audit 子模块未初始化或 checkout 不完整，请运行 git submodule update --init audit）`);
   }
 
-  const missingWasm = [AUDIT_LAYOUT_WASM_REL, AUDIT_FONT_WASM_REL]
+  const missingWasm = [AUDIT_CORE_WASM_REL]
     .map((rel) => join(AUDIT_ENGINE_DIR, rel))
     .filter((wasm) => !existsSync(wasm));
   if (missingWasm.length) {
-    fail(`缺少 audit 内核 wasm（fail-closed）：${missingWasm.map((wasm) => relative(AUDIT_ENGINE_DIR, wasm)).join('、')}`);
+    fail(`缺少 audit 统一核心 wasm（fail-closed）：${missingWasm.map((wasm) => relative(AUDIT_ENGINE_DIR, wasm)).join('、')}`);
+  }
+
+  const fontOpts = resolveAuditFontOptions();
+  if (fontOpts.error) {
+    fail(`${fontOpts.error}（FontAsset 预烘焙 fail-closed）`);
   }
 
   const outAuditDir = join(SITE_DIR, 'audit');
@@ -359,6 +400,8 @@ function stageAuditBuilds(games) {
       '--games-root', GAMES_DIR,
       '--engine-root', AUDIT_ENGINE_DIR,
       '--out-root', outAuditDir,
+      '--font', fontOpts.primary,
+      ...fontOpts.fallbacks.flatMap((f) => ['--font-fallback', f]),
     ], { cwd: AUDIT_ENGINE_DIR, stdio: 'inherit', env: process.env });
     if (result.error) {
       fail(`audit 适配构建器启动失败：${game.id}（${result.error.message}）`);

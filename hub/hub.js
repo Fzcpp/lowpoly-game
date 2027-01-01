@@ -75,7 +75,7 @@
   }
 
   /**
-   * Audit 适配版（own-rust 内核 + WebGL2 组件 IR 渲染预览）。关掉开关就是原版页面。
+   * Audit 适配版（AIR1 + Rust 布局内核 + WebGL2 渲染）。关掉开关就是原版页面。
    */
   function adapterUrl(game) {
     if (!game) return null;

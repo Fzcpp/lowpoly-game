@@ -32,6 +32,13 @@ jobs:
           cache-dependency-path: |
             games/*/package-lock.json
 
+      - name: Install CJK and DejaVu fonts for Audit FontAsset prebake
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends fonts-noto-cjk fonts-dejavu-core
+          fc-cache -f || true
+
       - name: Build all games and the hub
         run: node scripts/build-site.mjs
 
