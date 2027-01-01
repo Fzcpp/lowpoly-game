@@ -120,21 +120,70 @@ jobs:
             return json;
           }
           (async () => {
-            const branch = `chore/bump-audit-${short}`;
-            const headParam = encodeURIComponent(`${owner}:${branch}`);
-            const existing = await request('GET', `/repos/${owner}/${repo}/pulls?state=open&head=${headParam}&base=main`);
-            if (Array.isArray(existing) && existing.length) {
-              console.log(`already-open PR #${existing[0].number}: ${existing[0].html_url}`);
-              return;
+            const pr = await (async () => {
+              const existing = await request('GET', `/repos/${owner}/${repo}/pulls?state=open&head=${headParam}&base=main`);
+              if (Array.isArray(existing) && existing.length) {
+                console.log(`already-open PR #${existing[0].number}: ${existing[0].html_url}`);
+                return existing[0];
+              }
+              const created = await request('POST', `/repos/${owner}/${repo}/pulls`, {
+                title,
+                head: branch,
+                base: 'main',
+                body,
+              });
+              console.log(`created PR #${created.number}: ${created.html_url}`);
+              return created;
+            })();
+
+            // Keep repository auto-merge enabled so bump PRs merge as soon as Build check passes
+            try {
+              await request('PATCH', `/repos/${owner}/${repo}`, { allow_auto_merge: true });
+            } catch (err) {
+              console.warn(`allow_auto_merge update warning: ${err.message}`);
             }
-            const created = await request('POST', `/repos/${owner}/${repo}/pulls`, {
-              title,
-              head: branch,
-              base: 'main',
-              body,
-            });
-            console.log(`created PR #${created.number}: ${created.html_url}`);
-          })().catch((err) => {
+            try {
+              const gqlRes = await fetch(`${api}/graphql`, {
+                method: 'POST',
+                headers: { ...headers, 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  query: 'mutation($id:ID!){enablePullRequestAutoMerge(input:{pullRequestId:$id,mergeMethod:MERGE}){pullRequest{number}}}',
+                  variables: { id: pr.node_id },
+                }),
+              });
+              const gqlJson = await gqlRes.json();
+              if (!gqlRes.ok || (gqlJson && gqlJson.errors && gqlJson.errors.length)) {
+                console.warn(`enablePullRequestAutoMerge warning: ${JSON.stringify(gqlJson && gqlJson.errors || gqlJson).slice(0, 300)}`);
+              } else {
+                console.log(`auto-merge enabled on PR #${pr.number}`);
+              }
+            } catch (err) {
+              console.warn(`enablePullRequestAutoMerge exception: ${err.message}`);
+            }
+
+            // Close superseded open bump PRs so stale auto-bump PRs never pile up
+            try {
+              const allOpen = await request('GET', `/repos/${owner}/${repo}/pulls?state=open&per_page=100`);
+              let closedCount = 0;
+              for (const other of Array.isArray(allOpen) ? allOpen : []) {
+                if (!other || other.number === pr.number) continue;
+                if (typeof other.title !== 'string' || !other.title.startsWith('chore(audit): bump audit gitlink to ')) continue;
+                if (!other.head || typeof other.head.ref !== 'string' || !other.head.ref.startsWith('chore/bump-audit-')) continue;
+                try {
+                  await request('POST', `/repos/${owner}/${repo}/issues/${other.number}/comments`, {
+                    body: `已被更新的 audit gitlink 同步 PR #${pr.number}（${latest.slice(0, 7)}）取代，自动关闭旧 bump PR。`,
+                  });
+                  await request('PATCH', `/repos/${owner}/${repo}/pulls/${other.number}`, { state: 'closed' });
+                  closedCount += 1;
+                } catch (err) {
+                  console.warn(`close superseded PR #${other.number} warning: ${err.message}`);
+                }
+              }
+              console.log(`closed ${closedCount} superseded bump PR(s)`);
+            } catch (err) {
+              console.warn(`superseded cleanup warning: ${err.message}`);
+            }
+                    })().catch((err) => {
             console.error(`::error::${err.message}`);
             process.exit(1);
           });
