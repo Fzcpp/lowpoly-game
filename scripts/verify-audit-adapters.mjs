@@ -14,7 +14,6 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { statSync as __fsStatSync } from 'node:fs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const DEFAULT_GAMES = [
@@ -226,6 +225,20 @@ function stageHubAndGames({ root, tmpSite, gameIds, gamesRoot, sourceSitesRoot }
   }, null, 2)}\n`, 'utf8');
 }
 
+function vaIsFile(p) { try { return fs.statSync(p).isFile(); } catch { return false; } }
+function vaFirstFont(list) { return list.find((p) => p && vaIsFile(p)) || null; }
+function vaFontFallbackArgs() {
+  const out = [];
+  const seen = new Set();
+  for (const f of [process.env.AUDIT_FONT_FALLBACK_PATH, '/usr/share/fonts/truetype/ancient-scripts/Symbola_hint.ttf', '/usr/share/fonts/truetype/ancient-scripts/Symbola.ttf', '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf', 'C:/Windows/Fonts/arial.ttf', 'C:/Windows/Fonts/seguisym.ttf']) {
+    if (!f || !vaIsFile(f)) continue;
+    const k = f.toLowerCase();
+    if (seen.has(k)) continue;
+    seen.add(k);
+    out.push('--font-fallback', f);
+  }
+  return out;
+}
 function runBuilder({ gameId, builderPath, gamesRoot, auditEngine, outRoot }) {
   console.log(`\n[verify-audit] ▶ audit 适配构建 · ${gameId}`);
   const result = spawnSync(process.execPath, [
@@ -234,6 +247,8 @@ function runBuilder({ gameId, builderPath, gamesRoot, auditEngine, outRoot }) {
     '--games-root', gamesRoot,
     '--engine-root', auditEngine,
     '--out-root', outRoot,
+    '--font', vaFirstFont([process.env.AUDIT_FONT_PATH, '/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc', 'C:/Windows/Fonts/msyh.ttc']),
+    ...vaFontFallbackArgs(),
   ], { cwd: auditEngine, stdio: 'inherit', env: process.env });
   if (result.error) {
     fail(`audit 适配构建启动失败（${gameId}）：${result.error.message}`);

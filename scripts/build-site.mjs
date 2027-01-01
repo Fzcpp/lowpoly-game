@@ -69,6 +69,8 @@ function resolveAuditFontOptions() {
   const seen = new Set([resolve(primaryRaw)]);
   const candidates = [
     process.env.AUDIT_FONT_FALLBACK_PATH || '',
+    '/usr/share/fonts/truetype/ancient-scripts/Symbola_hint.ttf',
+    '/usr/share/fonts/truetype/ancient-scripts/Symbola.ttf',
     '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf',
     'C:/Windows/Fonts/arial.ttf',
     'C:/Windows/Fonts/seguisym.ttf',
